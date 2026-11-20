@@ -108,5 +108,7 @@ rocksdb services/sqs/cmd/sqs_node/sqs_module_registrar.cpp
 rocksdb services/sqs/tests/sqs_module_test.cpp
 rocksdb services/sqs/tests/sqs_migration_test.cpp
 rocksdb services/sqs/tests/docker/sqs_path_scenario_test.cpp
+rocksdb services/s3/cmd/s3_gateway_node/run_raft.cpp
+rocksdb services/s3/cmd/s3_gateway_node/s3_module_registrar.cpp
 
 no-cloud tests/multi_raft_node_s3_unavailable_test.cpp
