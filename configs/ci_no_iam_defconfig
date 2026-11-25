@@ -62,3 +62,4 @@ CONFIG_EC2=y
 # coverage and clang-tidy cover it. Needs only OpenSSL and Boost, which every
 # leg has. configs/ci_no_metal_defconfig is this file without it.
 CONFIG_METAL=y
+CONFIG_KHOLD=y
