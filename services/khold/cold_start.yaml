@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# What this module needs before it can serve after a full power outage
+# (.kiro/specs/az-cold-start/ Requirement 1.4). Must match
+# config/cold_start_graph.yaml; tools/cold_start_graph/ checks both on
+# every pull request. module_number is include/raft/service_module.hpp's.
+#
+# Empty for now: the module is a skeleton that serves nothing yet. The
+# graph's khold_storage_bootstrap and khold_storage stay `planned` until
+# khold's storage nodes serve volumes; that change gives them
+# `module: khold`, drops `planned` and lists them here.
+
+module_number: 12
+components: {}
