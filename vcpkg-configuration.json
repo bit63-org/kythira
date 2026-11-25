@@ -26,6 +26,7 @@
     "./vcpkg-overlays/cantcoap",
     "./vcpkg-overlays/libnyoci",
     "./vcpkg-overlays/lua51",
-    "./vcpkg-overlays/libunwind"
+    "./vcpkg-overlays/libunwind",
+    "./vcpkg-overlays/antikythera-proto"
   ]
 }

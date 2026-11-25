@@ -653,6 +653,7 @@ source "services/sns/Kconfig"
 source "services/ec2/Kconfig"
 source "services/s3/Kconfig"
 source "services/metal/Kconfig"
+source "services/khold/Kconfig"
 
 endmenu # Service Modules
 
