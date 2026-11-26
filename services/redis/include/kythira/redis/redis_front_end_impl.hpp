@@ -4133,6 +4133,14 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (sub == "WATCH" || sub == "WOKEN") {
         return handle_block_data(s, cmd);
     }
+    // A node without `data` answers for no group: one that left the data
+    // layer (task 19) has an empty host, and its empty route table would
+    // replace a caller's good routes. The caller asks another data node.
+    // WATCH and WOKEN come first: a front end without data takes its
+    // blocked clients' wakes from the group leaders that way.
+    if (!_config._layer_roles.has(layers::role::data)) {
+        return s._writer.error("TRYAGAIN this node holds no data; ask a data node");
+    }
     if (sub == "SSUBSCRIBE" || sub == "SPUBLISH") {
         return handle_shard_data(s, cmd);
     }
@@ -4166,17 +4174,24 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
             }
         }
     }
+    // Groups cover the whole keyspace, so no row means this node knows
+    // none yet (a data node that joined and was not added to a group):
+    // the same refusal as above, not an answer that no group owns it.
+    auto route_answer = [&](auto rows) {
+        if (rows.empty()) {
+            return s._writer.error("TRYAGAIN this node knows no route for that range yet");
+        }
+        return s._writer.bulk(redis_data_wire::encode_routes(data_routes_payload(std::move(rows))));
+    };
     if (sub == "ROUTE") {
-        return s._writer.bulk(
-            redis_data_wire::encode_routes(data_routes_payload(host->route_row(cmd._argv[2]))));
+        return route_answer(host->route_row(cmd._argv[2]));
     }
     if (sub == "ROUTES") {
         auto range = redis_data_wire::decode_range(cmd._argv[2]);
         if (!range) {
             return s._writer.error("ERR malformed range for 'kythira.data routes'");
         }
-        return s._writer.bulk(
-            redis_data_wire::encode_routes(data_routes_payload(host->routes(*range))));
+        return route_answer(host->routes(*range));
     }
     if (sub == "PROPOSE") {
         return s._writer.bulk(data_propose(*host, cmd));
