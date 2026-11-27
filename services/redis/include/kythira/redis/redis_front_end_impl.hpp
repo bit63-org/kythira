@@ -1039,6 +1039,13 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_data(s, cmd);
     }
 
+    // A node built without the phase 1 data types answers their commands
+    // as one from before the spec does (Requirement 37.1).
+    if (const auto* info = find_redis_command(upper);
+        info != nullptr && info->task > 0 && !serves(info)) {
+        return unknown_command(s, cmd);
+    }
+
     if (s._txn_view != nullptr) {
         // EXEC evaluating its queue: every write is an `exec` record the
         // view takes, so the plain SET/SETEX/DEL paths and the
@@ -1375,13 +1382,7 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_internal_exec(s, cmd);
     }
 
-    // Requirement 1.8: unknown commands are an error, not a disconnect.
-    std::string args;
-    for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
-        args += "'" + cmd._argv[i].substr(0, 32) + "' ";
-    }
-    return s._writer.error("ERR unknown command '" + cmd._argv[0] +
-                           "', with args beginning with: " + args);
+    return unknown_command(s, cmd);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -1972,7 +1973,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
         return *e;
     }
     const auto accepted = [this](const redis_command_info& c) {
-        if (c.status != redis_command_status::shipped) {
+        if (!serves(&c)) {
             return false;
         }
         const bool txn = c.name == "MULTI" || c.name == "EXEC" || c.name == "DISCARD" ||
@@ -2953,8 +2954,7 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
         info != nullptr && !k_string_only_store && (upper == "PING" || upper == "ECHO");
     const bool queueable =
         script || keyless ||
-        (keyed_group && info->status == redis_command_status::shipped &&
-         (info->flags & redis_command_flag::no_multi) == 0 &&
+        (keyed_group && serves(info) && (info->flags & redis_command_flag::no_multi) == 0 &&
          // A blocking command runs without blocking at EXEC (task 24,
          // Requirement 27.5), where the build accepts it at all.
          ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking) &&
