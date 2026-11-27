@@ -111,7 +111,6 @@ components:
     tier: 0
     restart: local
     module: ec2
-    planned: true
     description: >-
       EC2 data layer; servers, instances, standing sets and the recovery-mode
       state
@@ -121,7 +120,6 @@ components:
     tier: 0
     restart: local
     module: ec2
-    planned: true
     description: >-
       EC2 fleet layer (the controller, with khold's controller library);
       starts in recovery mode
@@ -188,7 +186,6 @@ components:
     tier: 2
     restart: controller
     module: ec2
-    planned: true
     description: EC2 API front
     needs: [hull, ec2_fleet, iam, ec2_data]
 
