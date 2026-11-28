@@ -668,3 +668,93 @@ BOOST_AUTO_TEST_CASE(bootstrapped_rejects_a_lower_time_floor) {
     sm.restore_from_snapshot(higher, 9);
     BOOST_TEST(sm.time_floor() == 1'795'000'600);
 }
+
+// ── Intermediate CAs (az-cold-start Requirements 3.4 and 9.4) ──────────────
+
+namespace {
+
+auto intermediate(std::string kind, std::string cert, std::int64_t not_after) -> ca_intermediate {
+    return {.kind = std::move(kind),
+            .certificate_pem = std::move(cert),
+            .chain_pem = "root-A",
+            .encrypted_key_pem = encrypt_ca_private_key("inter-key", "pass"),
+            .not_after = not_after};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(intermediates_are_appended_and_the_newest_unexpired_signs) {
+    ca_state_machine sm;
+    sm.apply(encode_bootstrap_ca_command("root-A", encrypt_ca_private_key("key-A", "pass")), 1);
+    BOOST_TEST(sm.current_intermediate(k_online_intermediate, 100) == nullptr);
+
+    BOOST_TEST(sm.apply(encode_record_intermediate_command(intermediate("online", "on-1", 1000)), 2)
+                   .empty());
+    BOOST_TEST(
+        sm.apply(encode_record_intermediate_command(intermediate("bootstrap", "bs-1", 5000)), 3)
+            .empty());
+    BOOST_TEST(sm.apply(encode_record_intermediate_command(intermediate("online", "on-2", 2000)), 4)
+                   .empty());
+    BOOST_TEST(sm.intermediates().size() == 3U);
+
+    BOOST_REQUIRE(sm.current_intermediate(k_online_intermediate, 100) != nullptr);
+    BOOST_TEST(sm.current_intermediate(k_online_intermediate, 100)->certificate_pem == "on-2");
+    BOOST_TEST(sm.current_intermediate(k_bootstrap_intermediate, 100)->certificate_pem == "bs-1");
+    // Past the newest's end, none: an expired intermediate never signs.
+    BOOST_TEST(sm.current_intermediate(k_online_intermediate, 2000) == nullptr);
+
+    // A repeat is refused without changing anything.
+    auto err =
+        sm.apply(encode_record_intermediate_command(intermediate("online", "on-1", 1000)), 5);
+    BOOST_TEST(!err.empty());
+    BOOST_TEST(sm.intermediates().size() == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(malformed_intermediates_are_refused) {
+    ca_state_machine sm;
+    BOOST_CHECK_THROW(
+        sm.apply(encode_record_intermediate_command(intermediate("offline", "x", 1)), 1),
+        std::invalid_argument);
+    auto incomplete = intermediate("online", "x", 1);
+    incomplete.encrypted_key_pem.clear();
+    BOOST_CHECK_THROW(sm.apply(encode_record_intermediate_command(incomplete), 2),
+                      std::invalid_argument);
+    BOOST_TEST(sm.intermediates().empty());
+}
+
+BOOST_AUTO_TEST_CASE(intermediates_survive_a_snapshot_and_cannot_be_dropped_by_one) {
+    auto sm = bootstrapped_with_revoked_serial();
+    // No intermediates: the snapshot format is unchanged.
+    BOOST_TEST(json_of(sm.get_state()).if_contains("intermediates") == nullptr);
+
+    sm.apply(encode_record_intermediate_command(intermediate("online", "on-1", 1000)), 5);
+    sm.apply(encode_record_intermediate_command(intermediate("bootstrap", "bs-1", 5000)), 6);
+
+    ca_state_machine copy;
+    copy.restore_from_snapshot(sm.get_state(), 6);
+    BOOST_TEST(copy.intermediates() == sm.intermediates());
+
+    // A successor with one more is fine.
+    auto grown = sm.get_state();
+    {
+        ca_state_machine next;
+        next.restore_from_snapshot(grown, 6);
+        next.apply(encode_record_intermediate_command(intermediate("online", "on-2", 2000)), 7);
+        BOOST_CHECK_NO_THROW(sm.restore_from_snapshot(next.get_state(), 7));
+        BOOST_TEST(sm.intermediates().size() == 3U);
+    }
+
+    // Dropping, altering or reordering one is refused.
+    auto dropped = forged_snapshot(sm, [](auto& o) { o["intermediates"].as_array().pop_back(); });
+    BOOST_CHECK_THROW(sm.restore_from_snapshot(dropped, 9), std::invalid_argument);
+    auto swapped = forged_snapshot(sm, [](auto& o) {
+        o["intermediates"].as_array()[0].as_object()["encrypted_key_pem"] = "attacker";
+    });
+    BOOST_CHECK_THROW(sm.restore_from_snapshot(swapped, 9), std::invalid_argument);
+    auto reordered = forged_snapshot(sm, [](auto& o) {
+        auto& a = o["intermediates"].as_array();
+        std::swap(a[0], a[1]);
+    });
+    BOOST_CHECK_THROW(sm.restore_from_snapshot(reordered, 9), std::invalid_argument);
+    BOOST_TEST(sm.intermediates().size() == 3U);
+}

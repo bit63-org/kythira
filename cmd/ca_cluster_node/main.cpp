@@ -12,6 +12,7 @@
 //                    --data-dir <path> --unseal-key-file <path>
 //                    --peers <id>:<rpc_host>:<rpc_port>@<http_address>[,...]
 //                    [--rpc-address <addr>] [--http-address <addr>] [--bootstrap-ca]
+//                    [--ca-hierarchy]
 //                    [--tls-cert <path> --tls-key <path>] [--peer-tls-ca <path>]
 //                    [--rpc-tls-cert <path> --rpc-tls-key <path>]
 //                    [--allow-plaintext-rpc] [--allow-plaintext-http]
@@ -86,6 +87,7 @@
 
 #include "config.hpp"
 
+#include <raft/bootstrap_identity.hpp>
 #include <raft/ca_http_helpers.hpp>
 #include <raft/ca_state_machine.hpp>
 #include <raft/certificate_authority.hpp>
@@ -212,6 +214,20 @@ auto read_ca_state(kythira::node<Types>& node, std::chrono::milliseconds timeout
     raft::testing::ca_state_machine sm;
     sm.restore_from_snapshot(bytes, 0);
     return sm;
+}
+
+// A certificate as PEM text.
+auto pem_of(X509* cert) -> std::string {
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr || PEM_write_bio_X509(bio, cert) != 1) {
+        BIO_free(bio);
+        throw std::runtime_error("cannot encode a certificate as PEM");
+    }
+    char* data = nullptr;
+    const long len = BIO_get_mem_data(bio, &data);  // NOLINT(google-runtime-int)
+    std::string out(data, static_cast<std::size_t>(len));
+    BIO_free(bio);
+    return out;
 }
 
 auto json_error(const std::string& error) -> std::string {
@@ -804,6 +820,22 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
     // term from already-replicated, already-encrypted material.
     std::mutex signer_mu;
     std::unique_ptr<raft::testing::certificate_authority> signer;
+    // --ca-hierarchy (az-cold-start Requirements 3.4 and 9.4): the
+    // intermediates' signers by kind ("online", "bootstrap"), each with the
+    // certificate it was built from. Guarded by signer_mu and cleared with
+    // `signer` when leadership is lost.
+    struct intermediate_signer {
+        std::string certificate_pem;
+        std::unique_ptr<raft::testing::certificate_authority> ca;
+    };
+    std::map<std::string, intermediate_signer, std::less<>> intermediate_signers;
+    // The root's options: a cluster bootstrapped with --ca-hierarchy gets the
+    // hierarchy's 20-year root, so its intermediates can have their full
+    // lifetimes.
+    const auto root_options =
+        cfg.ca_hierarchy ? raft::testing::bootstrap::root_options(
+                               {.common_name = "Kythira Root CA", .organization = "Kythira"})
+                         : raft::testing::ca_options{};
 
     // --ca-key-uri: the root key on a PKCS#11 token. The replicated state
     // marks a token-held key with this prefix where a sealed key would be.
@@ -992,8 +1024,7 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
             // never the key.
             try {
                 root_pem = raft::testing::certificate_authority::make_external_root(
-                    raft::testing::ca_options{},
-                    kythira::pkcs11::public_key_pem(ca_token_key->public_key()),
+                    root_options, kythira::pkcs11::public_key_pem(ca_token_key->public_key()),
                     ca_token_key->as_ca_key());
             } catch (const std::exception& ex) {
                 std::cerr << "[warn] ca_cluster_node: cannot make the CA root on "
@@ -1002,7 +1033,7 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
             }
             key_record = ca_token_key_record;  // "pkcs11:..." (k_token_key_marker)
         } else {
-            raft::testing::certificate_authority fresh_ca;
+            raft::testing::certificate_authority fresh_ca(root_options);
             auto root_material = fresh_ca.export_root_material();
             root_pem = root_material.certificate_pem;
             key_record = raft::testing::encrypt_ca_private_key(root_material.private_key_pem,
@@ -1016,6 +1047,142 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
         } catch (const std::exception& ex) {
             std::cerr << "[warn] ca_cluster_node: bootstrap_ca submission failed, will retry: "
                       << ex.what() << "\n";
+        }
+    };
+
+    // ── Intermediate CAs (--ca-hierarchy; az-cold-start Requirements 3.4,
+    //    9.4) ─────────────────────────────────────────────────────────────────
+    // The leader keeps one current intermediate of each kind: it issues one
+    // when there is none or the current one is due for renewal (the online
+    // one with three months left, the bootstrap one with a year left),
+    // signing it with the root here, outside apply(), and committing it with
+    // its key sealed like the root's. A successor must end later than the
+    // one it replaces; once the root's own end caps both, nothing is issued
+    // until the root is replaced. Then it builds each kind's signer from the
+    // replicated record. Checked every ten seconds, not every tick, since
+    // each check is a linearisable read.
+    std::chrono::steady_clock::time_point next_intermediate_check{};
+    auto maybe_maintain_intermediates = [&] {
+        if (!cfg.ca_hierarchy || !raft_node.is_leader()) {
+            return;
+        }
+        const auto steady_now = std::chrono::steady_clock::now();
+        if (steady_now < next_intermediate_check) {
+            return;
+        }
+        next_intermediate_check = steady_now + std::chrono::seconds(10);
+        raft::testing::ca_state_machine state;
+        try {
+            state = read_ca_state(raft_node, std::chrono::milliseconds(5000));
+        } catch (const std::exception&) {
+            return;
+        }
+        if (!state.has_root_material()) {
+            return;
+        }
+        namespace bs = raft::testing::bootstrap;
+        const auto now = std::chrono::system_clock::now();
+        const auto now_s =
+            std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+        const auto root_end =
+            raft::testing::read_certificate_validity(state.root_certificate_pem()).not_after;
+        for (const std::string_view kind :
+             {raft::testing::k_online_intermediate, raft::testing::k_bootstrap_intermediate}) {
+            const bool online = kind == raft::testing::k_online_intermediate;
+            const auto* current = state.current_intermediate(kind, now_s);
+            bool due = root_end - now > std::chrono::hours(1);
+            if (current != nullptr) {
+                const auto v = raft::testing::read_certificate_validity(current->certificate_pem);
+                due = (online ? bs::online_intermediate_renewal_due(v, now)
+                              : v.not_after - now < std::chrono::days(365)) &&
+                      root_end - std::chrono::minutes(1) > v.not_after;
+            }
+            if (due) {
+                auto opts = online ? bs::online_intermediate_options(
+                                         {.common_name = "Kythira Online Intermediate CA",
+                                          .organization = "Kythira"},
+                                         now)
+                                   : bs::bootstrap_intermediate_options(
+                                         {.common_name = "Kythira Bootstrap Intermediate CA",
+                                          .organization = "Kythira"},
+                                         now);
+                const auto limit = std::chrono::duration_cast<std::chrono::seconds>(
+                    root_end - std::chrono::minutes(1) - opts.not_before);
+                opts.validity = std::min(opts.validity, limit);
+                raft::testing::pem_material material;
+                std::string chain;
+                {
+                    std::lock_guard lock(signer_mu);
+                    if (signer == nullptr) {
+                        return;  // the root signer is not ready yet; next check
+                    }
+                    try {
+                        material = signer->issue_intermediate(opts);
+                    } catch (const std::exception& ex) {
+                        std::cerr << "[warn] ca_cluster_node: cannot issue the " << kind
+                                  << " intermediate: " << ex.what() << "\n";
+                        return;
+                    }
+                    chain = signer->ca_chain_pem();
+                }
+                raft::testing::ca_intermediate record{
+                    .kind = std::string(kind),
+                    .certificate_pem = material.certificate_pem,
+                    .chain_pem = chain,
+                    .encrypted_key_pem = raft::testing::encrypt_ca_private_key(
+                        material.private_key_pem, unseal_passphrase),
+                    .not_after =
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            raft::testing::read_certificate_validity(material.certificate_pem)
+                                .not_after.time_since_epoch())
+                            .count()};
+                OPENSSL_cleanse(material.private_key_pem.data(), material.private_key_pem.size());
+                try {
+                    raft_node
+                        .submit_command(raft::testing::encode_record_intermediate_command(record),
+                                        k_command_timeout)
+                        .get();
+                    std::cerr << "[info] ca_cluster_node: committed a new " << kind
+                              << " intermediate (serial " << material.serial.to_hex() << ")\n";
+                } catch (const std::exception& ex) {
+                    std::cerr << "[warn] ca_cluster_node: " << kind
+                              << " intermediate not committed, will retry: " << ex.what() << "\n";
+                }
+                next_intermediate_check = {};  // re-plan from the new state at once
+                return;
+            }
+            if (current == nullptr) {
+                continue;
+            }
+            {
+                std::lock_guard lock(signer_mu);
+                const auto it = intermediate_signers.find(kind);
+                if (it != intermediate_signers.end() &&
+                    it->second.certificate_pem == current->certificate_pem) {
+                    continue;
+                }
+            }
+            std::unique_ptr<raft::testing::certificate_authority> ca;
+            try {
+                auto key_pem = raft::testing::decrypt_ca_private_key(current->encrypted_key_pem,
+                                                                     unseal_passphrase);
+                ca = std::make_unique<raft::testing::certificate_authority>(
+                    raft::testing::certificate_authority::from_existing(
+                        current->certificate_pem, key_pem, current->chain_pem));
+                OPENSSL_cleanse(key_pem.data(), key_pem.size());
+            } catch (const std::exception& ex) {
+                std::cerr << "[warn] ca_cluster_node: cannot load the " << kind
+                          << " intermediate: " << ex.what() << "\n";
+                continue;
+            }
+            for (const auto& entry : state.ledger()) {
+                if (entry.revoked_at.has_value()) {
+                    ca->mark_revoked_externally(entry.serial, *entry.revoked_at);
+                }
+            }
+            std::lock_guard lock(signer_mu);
+            intermediate_signers[std::string(kind)] = {.certificate_pem = current->certificate_pem,
+                                                       .ca = std::move(ca)};
         }
     };
 
@@ -1575,10 +1742,13 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 maybe_bootstrap();
                 ensure_signer();
                 maybe_commit_time_floor();
+                maybe_maintain_intermediates();
                 maybe_rotate_oidc();
             } else if (was_leader) {
                 std::lock_guard lock(signer_mu);
                 signer.reset();
+                intermediate_signers.clear();
+                next_intermediate_check = {};
             }
             was_leader = is_leader_now;
 #ifdef KYTHIRA_HAS_OPENSSL
@@ -2060,8 +2230,51 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 if (!clock_allows_issuing(res)) {
                     return;
                 }
+                // "profile": "bootstrap" asks for a bootstrap identity
+                // certificate (az-cold-start Requirement 3.4) from the
+                // bootstrap intermediate; ordinary certificates come from the
+                // online intermediate when the cluster has one. Raft peer
+                // enrollment stays on the root, which is all RPC TLS trusts.
+                std::string profile = "ordinary";
+                if (auto* p = body.if_contains("profile")) {
+                    if (!p->is_string()) {
+                        throw std::invalid_argument("profile must be a string");
+                    }
+                    profile = std::string(p->as_string());
+                }
+                if (profile != "ordinary" && profile != "bootstrap") {
+                    throw std::invalid_argument("profile must be ordinary or bootstrap");
+                }
+                if (profile == "bootstrap" && enrollment.node_id.has_value()) {
+                    throw std::invalid_argument("peer enrollment takes no profile");
+                }
+
                 std::unique_lock signer_lock(signer_mu);
-                if (signer == nullptr) {
+                raft::testing::certificate_authority* issuer = signer.get();
+                if (!enrollment.node_id.has_value()) {
+                    const auto kind = profile == "bootstrap"
+                                          ? raft::testing::k_bootstrap_intermediate
+                                          : raft::testing::k_online_intermediate;
+                    const auto it = intermediate_signers.find(kind);
+                    if (it != intermediate_signers.end()) {
+                        issuer = it->second.ca.get();
+                    } else if (profile == "bootstrap" || cfg.ca_hierarchy) {
+                        // With the hierarchy on, never fall back to the root:
+                        // the signer is loaded within one maintenance pass.
+                        res.status = 503;
+                        res.set_header("Retry-After", "10");
+                        res.set_content(
+                            json_error(profile == "bootstrap" ? "no_bootstrap_intermediate"
+                                                              : "no_online_intermediate"),
+                            "application/json");
+                        return;
+                    }
+                    if (profile == "bootstrap") {
+                        options =
+                            raft::testing::bootstrap::identity_csr_options(std::move(options));
+                    }
+                }
+                if (issuer == nullptr) {
                     res.status = 503;
                     res.set_content(json_error("not_ready"), "application/json");
                     return;
@@ -2069,7 +2282,7 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 // sign_csr() performs the non-deterministic OpenSSL signing here,
                 // outside apply() — the state machine only ever commits the
                 // already-computed result (Requirement 17.1/17.8).
-                auto material = signer->sign_csr(csr_pem, options);
+                auto material = issuer->sign_csr(csr_pem, options);
                 signer_lock.unlock();
 
                 auto entry = ledger_entry_for(material, options);
@@ -2153,9 +2366,11 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                         auto serial = raft::testing::serial_of(peer_cert);
                         evidence.cert = kythira::oidc::cert_facts_of(
                             peer_cert, serial ? serial->to_hex() : std::string{});
-                        evidence.chains_to_ca = serial.has_value() && state.has_root_material() &&
-                                                raft::testing::cert_chains_to_root(
-                                                    peer_cert, state.root_certificate_pem());
+                        evidence.chains_to_ca =
+                            serial.has_value() && state.has_root_material() &&
+                            raft::testing::cert_chains_to_root(
+                                peer_cert, state.root_certificate_pem(),
+                                SSL_get_peer_cert_chain(static_cast<const SSL*>(req.ssl)));
                         for (const auto& e : state.ledger()) {
                             if (serial && e.serial == *serial && e.revoked_at.has_value()) {
                                 evidence.revoked = true;
@@ -2221,9 +2436,13 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 return;
             }
             raft::testing::x509_ptr_generic peer_cert_owner{peer_cert};
+            // The intermediates the client sent with its certificate: a
+            // certificate from an intermediate verifies only through them.
+            STACK_OF(X509)* peer_chain = SSL_get_peer_cert_chain(static_cast<const SSL*>(req.ssl));
             try {
                 auto state = read_ca_state(raft_node, k_command_timeout);
-                if (!raft::testing::cert_chains_to_root(peer_cert, state.root_certificate_pem())) {
+                if (!raft::testing::cert_chains_to_root(peer_cert, state.root_certificate_pem(),
+                                                        peer_chain)) {
                     res.status = 401;
                     res.set_content(
                         json_error("presented certificate does not chain to this CA's root"),
@@ -2272,13 +2491,46 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 if (!clock_allows_issuing(res)) {
                     return;
                 }
+                // Renewal keeps the presented certificate's issuer kind: a
+                // bootstrap identity renews from the bootstrap intermediate
+                // (with its policy and lifetime), a Raft peer identity from
+                // the root, and anything else from the online intermediate
+                // when there is one.
+                const auto ids = cfg.all_node_ids();
+                std::set<std::string> peer_names;
+                for (const auto& id : ids) {
+                    peer_names.insert(raft::testing::peer_identity_name(id));
+                }
+                const bool peer_identity =
+                    raft::testing::cert_has_peer_name_in<node_id_type>(peer_cert, peer_names);
+                const bool bootstrap_identity =
+                    !peer_identity &&
+                    raft::testing::bootstrap::is_bootstrap_identity(pem_of(peer_cert));
                 std::unique_lock signer_lock(signer_mu);
-                if (signer == nullptr) {
+                raft::testing::certificate_authority* issuer = signer.get();
+                if (!peer_identity) {
+                    const auto it = intermediate_signers.find(
+                        bootstrap_identity ? raft::testing::k_bootstrap_intermediate
+                                           : raft::testing::k_online_intermediate);
+                    if (it != intermediate_signers.end()) {
+                        issuer = it->second.ca.get();
+                    } else if (bootstrap_identity || cfg.ca_hierarchy) {
+                        // Never renew a bootstrap identity into an ordinary
+                        // certificate, nor anything onto the root once the
+                        // hierarchy is on.
+                        issuer = nullptr;
+                    }
+                    if (bootstrap_identity) {
+                        options =
+                            raft::testing::bootstrap::identity_csr_options(std::move(options));
+                    }
+                }
+                if (issuer == nullptr) {
                     res.status = 503;
                     res.set_content(json_error("not_ready"), "application/json");
                     return;
                 }
-                auto material = signer->sign_csr(csr_pem, options);
+                auto material = issuer->sign_csr(csr_pem, options);
                 signer_lock.unlock();
 
                 auto entry = ledger_entry_for(material, options);
@@ -2334,6 +2586,11 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                     if (signer != nullptr) {
                         signer->mark_revoked_externally(serial, revoked_at);
                     }
+                    // A serial is unique across issuers, so every CRL may
+                    // list it; each verifier matches it with its issuer.
+                    for (auto& [kind, inter] : intermediate_signers) {
+                        inter.ca->mark_revoked_externally(serial, revoked_at);
+                    }
 
                     res.status = 200;
                     res.set_content(R"({"revoked":true})", "application/json");
@@ -2357,6 +2614,58 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 return;
             }
             res.set_content(signer->crl_pem(), "application/x-pem-file");
+        });
+
+        // --ca-hierarchy: each intermediate's CRL, and the intermediates
+        // themselves (public certificates and chains, never keys).
+        for (const std::string_view kind :
+             {raft::testing::k_online_intermediate, raft::testing::k_bootstrap_intermediate}) {
+            server->Get("/v1/crl/" + std::string(kind),
+                        [&, kind](const httplib::Request& req, httplib::Response& res) {
+                            if (!require_leader_or_redirect(req, res)) {
+                                return;
+                            }
+                            std::lock_guard signer_lock(signer_mu);
+                            const auto it = intermediate_signers.find(kind);
+                            if (it == intermediate_signers.end()) {
+                                res.status = 503;
+                                res.set_content(json_error("no_intermediate"), "application/json");
+                                return;
+                            }
+                            res.set_content(it->second.ca->crl_pem(), "application/x-pem-file");
+                        });
+        }
+        server->Get("/v1/intermediates", [&](const httplib::Request& req, httplib::Response& res) {
+            if (!require_leader_or_redirect(req, res)) {
+                return;
+            }
+            try {
+                auto state = read_ca_state(raft_node, k_command_timeout);
+                const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+                boost::json::array arr;
+                std::lock_guard lock(signer_mu);
+                for (const auto& i : state.intermediates()) {
+                    const auto* current = state.current_intermediate(i.kind, now);
+                    const auto it = intermediate_signers.find(i.kind);
+                    arr.push_back(boost::json::object{
+                        {"kind", i.kind},
+                        {"certificate_pem", i.certificate_pem},
+                        {"chain_pem", i.chain_pem},
+                        {"not_after", i.not_after},
+                        {"current",
+                         current != nullptr && current->certificate_pem == i.certificate_pem},
+                        // whether this leader is issuing from it right now
+                        {"signing", it != intermediate_signers.end() &&
+                                        it->second.certificate_pem == i.certificate_pem}});
+                }
+                res.set_content(boost::json::serialize(boost::json::object{{"intermediates", arr}}),
+                                "application/json");
+            } catch (const std::exception& ex) {
+                res.status = 503;
+                res.set_content(json_error(ex.what()), "application/json");
+            }
         });
     };
 
