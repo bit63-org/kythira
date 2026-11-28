@@ -32,9 +32,21 @@ target_compile_definitions(hsm_chaos_test PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 set_target_properties(hsm_chaos_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/docker_chaos")
 
+# .kiro/specs/hsm-independent-layers/ task 6 (Requirement 10.3): nine
+# hsm_node containers from hsm-layers-compose.yml taken along the whole
+# migration path both ways, with a kill of each layer and a seal each way
+# (docker-hsm-layers-tests). Same image as the chaos scenario.
+add_docker_chaos_scenario_test(hsm_layers_chaos_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/hsm_layers_chaos_test.cpp")
+target_include_directories(hsm_layers_chaos_test PRIVATE "${KYTHIRA_HSM_SOURCE_DIR}/tests")
+target_link_libraries(hsm_layers_chaos_test PRIVATE kythira_hsm kythira_test_support boost_json)
+set_target_properties(hsm_layers_chaos_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/docker_chaos")
+
 set(_HSM_CHAOS_DOCKERFILE   "${KYTHIRA_HSM_SOURCE_DIR}/docker/hsm-chaos/Dockerfile")
 set(_HSM_CHAOS_DIST         "${KYTHIRA_HSM_SOURCE_DIR}/docker/hsm-chaos/dist")
 set(_HSM_CHAOS_COMPOSE_FILE "${KYTHIRA_HSM_SOURCE_DIR}/docker/hsm-chaos-compose.yml")
+set(_HSM_LAYERS_COMPOSE_FILE "${KYTHIRA_HSM_SOURCE_DIR}/docker/hsm-layers-compose.yml")
 
 # The co-located layout runs the HSM beside Redis; without the Redis module
 # in kythira_node only the stand-alone case could run, so the target says so.
@@ -78,14 +90,25 @@ if(_RUNTIME_EXE AND "redis" IN_LIST _hsm_chaos_modules)
         COMMENT "Running the virtual HSM chaos container scenario (runtime: ${CONTAINER_RUNTIME})"
         WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
     )
-    message(STATUS "Container runtime: docker-hsm-chaos-image, docker-hsm-chaos-tests targets available")
+    add_custom_target(docker-hsm-layers-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+                ${_RT_ENV}
+                KYTHIRA_HSM_LAYERS_COMPOSE_FILE=${_HSM_LAYERS_COMPOSE_FILE}
+                $<TARGET_FILE:hsm_layers_chaos_test>
+                --log_level=message
+        DEPENDS docker-hsm-chaos-image hsm_layers_chaos_test
+        COMMENT "Running the HSM layer migration container scenario (runtime: ${CONTAINER_RUNTIME})"
+        WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
+    )
+    message(STATUS "Container runtime: docker-hsm-chaos-image, docker-hsm-chaos-tests, "
+                   "docker-hsm-layers-tests targets available")
 else()
     if(_RUNTIME_EXE)
         set(_hsm_chaos_why "needs the redis module in kythira_node (compiled in: ${_hsm_chaos_modules})")
     else()
         set(_hsm_chaos_why "requires docker or podman on PATH")
     endif()
-    foreach(_t docker-hsm-chaos-image docker-hsm-chaos-tests)
+    foreach(_t docker-hsm-chaos-image docker-hsm-chaos-tests docker-hsm-layers-tests)
         add_custom_target(${_t}
             COMMAND ${CMAKE_COMMAND} -E echo "'${_t}' ${_hsm_chaos_why}"
             COMMAND ${CMAKE_COMMAND} -E false
