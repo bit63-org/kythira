@@ -120,6 +120,17 @@
 // written, before, during and after, in order under each key, and take
 // new writes.
 
+// The four-way split case (kinesis-independent-layers task 15,
+// Requirements 12.3, 15.2 and 15.5) runs the last layout of the migration
+// as a cluster of its own: kin-1..kin-3 with only `data`, their segments on
+// three segment nodes, kin-fe the only front end and kin-gw the only
+// gateway clients use. The AWS CLI, boto3 and aws-sdk-cpp create, write
+// and read through kin-gw and kin-fe; KPL aggregates through kin-gw and
+// KCL 2.x (leases on the cluster) and 3.x (leases in Kythira's DynamoDB)
+// read every user record back through it; and the differential suite
+// checks kin-gw and kin-fe answer alike and that kin-gw answers the AWS
+// recordings as AWS did.
+
 #define BOOST_TEST_MODULE kinesis_node_scenario_test
 #include <boost/test/results_collector.hpp>
 #include <boost/test/unit_test.hpp>
@@ -352,11 +363,13 @@ struct stack_fixture {
         }
     }
     ~stack_fixture() {
-        os::try_exec(os::real_exec,
-                     compose_cmd({"--profile", "clients", "--profile", "kcl", "--profile",
-                                  "kcl-efo", "--profile", "s3", "--profile", "tables", "--profile",
-                                  "leases", "--profile", "aws-leases", "--profile", "migration",
-                                  "down", "-v", "--remove-orphans"}));
+        os::try_exec(
+            os::real_exec,
+            compose_cmd(
+                {"--profile", "clients",    "--profile", "kcl",       "--profile",       "kcl-efo",
+                 "--profile", "s3",         "--profile", "tables",    "--profile",       "leases",
+                 "--profile", "aws-leases", "--profile", "migration", "--profile",       "kpl",
+                 "--profile", "split",      "down",      "-v",        "--remove-orphans"}));
     }
     stack_fixture(const stack_fixture&) = delete;
     stack_fixture& operator=(const stack_fixture&) = delete;
@@ -2006,4 +2019,184 @@ BOOST_AUTO_TEST_CASE(a_lost_segment_node_s_volume_moves_and_no_acknowledged_writ
     consume(pair, "after", 200);
 
     os::checked_exec(os::real_exec, compose_cmd({"start", service(stopped)}));
+}
+
+// Task 15: the four-way split as a layout of its own, every client through
+// the gateway layer. Runs last: it recreates every node.
+BOOST_AUTO_TEST_CASE(every_client_runs_against_the_four_way_split) {
+    const logs_on_failure logs;
+    os::try_exec(
+        os::real_exec,
+        compose_cmd({"--profile", "clients",   "--profile",       "kcl",    "--profile", "kcl-efo",
+                     "--profile", "s3",        "--profile",       "tables", "--profile", "leases",
+                     "--profile", "migration", "--profile",       "kpl",    "--profile", "split",
+                     "down",      "-v",        "--remove-orphans"}));
+    ::setenv("KINESIS_SCENARIO_SEGMENT_NODES",
+             "21=kin-seg-1:4567,22=kin-seg-2:4567,23=kin-seg-3:4567", 1);
+    ::setenv("KINESIS_SCENARIO_KIN1_ROLES", "data", 1);
+    ::setenv("KINESIS_SCENARIO_KIN1_DATA_NODES", "", 1);
+    ::setenv("KINESIS_SCENARIO_DATA_ROLES", "data", 1);
+    ::setenv("KINESIS_SCENARIO_GW_FRONT_ENDS", "kin-fe:4567", 1);
+    struct restore_env {
+        ~restore_env() {
+            for (const auto* v : {"KINESIS_SCENARIO_SEGMENT_NODES", "KINESIS_SCENARIO_KIN1_ROLES",
+                                  "KINESIS_SCENARIO_KIN1_DATA_NODES", "KINESIS_SCENARIO_DATA_ROLES",
+                                  "KINESIS_SCENARIO_GW_FRONT_ENDS"}) {
+                ::unsetenv(v);
+            }
+        }
+    } restore;
+    os::checked_exec(os::real_exec, compose_cmd({"--profile", "migration", "up", "-d", "kin-seg-1",
+                                                 "kin-seg-2", "kin-seg-3"}));
+    os::checked_exec(os::real_exec,
+                     compose_cmd({"up", "-d", "--no-deps", "kin-1", "kin-2", "kin-3"}));
+    os::checked_exec(os::real_exec, compose_cmd({"up", "-d", "--no-deps", "kin-fe", "kin-gw"}));
+    const auto& gw = k_gateway_endpoint;
+    const auto& fe = k_front_end_endpoint;
+    BOOST_REQUIRE_MESSAGE(
+        eventually([&] { return aws_cli_at(gw, {"list-streams"}).code == 0; }, 240s),
+        "kin-gw never answered ListStreams over the split layers");
+
+    // 1. The AWS CLI: created through the gateway, ACTIVE through both
+    //    layers, a write through the gateway read back with an iterator the
+    //    front end issued.
+    BOOST_REQUIRE_MESSAGE(
+        eventually(
+            [&] {
+                auto r = aws_cli_at(
+                    gw, {"create-stream", "--stream-name", "split-cli", "--shard-count", "2"},
+                    k_admin_id, k_admin_secret);
+                return r.code == 0 || r.out.find("ResourceInUseException") != std::string::npos;
+            },
+            120s),
+        "CreateStream through kin-gw never succeeded");
+    for (const auto& url : {gw, fe}) {
+        BOOST_TEST(eventually(
+                       [&] {
+                           auto r = aws_cli_at(
+                               url, {"describe-stream-summary", "--stream-name", "split-cli"});
+                           return r.code == 0 && r.out.find("\"ACTIVE\"") != std::string::npos;
+                       },
+                       60s),
+                   url << " never saw split-cli ACTIVE");
+    }
+    std::string shard;
+    {
+        auto r =
+            aws_cli_at(gw, {"put-record", "--stream-name", "split-cli", "--partition-key", "pk",
+                            "--data", "aGVsbG8gc3BsaXQ=", "--cli-binary-format", "base64"});
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "put-record through kin-gw failed:\n" << r.out);
+        const auto j = last_json(r.out);
+        BOOST_REQUIRE(j.has_value());
+        shard = text_at(*j, {"ShardId"});
+    }
+    std::string iterator;
+    {
+        auto r = aws_cli_at(fe, {"get-shard-iterator", "--stream-name", "split-cli", "--shard-id",
+                                 shard, "--shard-iterator-type", "TRIM_HORIZON"});
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "get-shard-iterator through kin-fe failed:\n" << r.out);
+        const auto j = last_json(r.out);
+        BOOST_REQUIRE(j.has_value());
+        iterator = text_at(*j, {"ShardIterator"});
+    }
+    BOOST_TEST(eventually(
+                   [&] {
+                       auto r = aws_cli_at(gw, {"get-records", "--shard-iterator", iterator});
+                       return r.code == 0 && r.out.find("aGVsbG8gc3BsaXQ=") != std::string::npos;
+                   },
+                   30s),
+               "kin-gw never served the record through kin-fe's iterator");
+
+    // 2. boto3: 500 records in through the gateway, all out across both
+    //    layers, once each and in order per shard.
+    {
+        auto r = boto3({"create", "--endpoint", gw, "--stream", "split-py", "--shards", "3"},
+                       k_admin_id, k_admin_secret);
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "boto3 create through kin-gw failed:\n" << r.out);
+        auto p = boto3(
+            {"produce", "--endpoint", gw, "--stream", "split-py", "--count", "500", "--tag", "s"});
+        BOOST_REQUIRE_MESSAGE(p.code == 0, "boto3 produce through kin-gw failed:\n" << p.out);
+        auto c = boto3(
+            {"consume", "--endpoints", gw + "," + fe, "--stream", "split-py", "--expect", "500"});
+        BOOST_REQUIRE_MESSAGE(c.code == 0, "boto3 consume through the split failed:\n" << c.out);
+        BOOST_TEST(c.out.find("\"consumed\": 500") != std::string::npos, c.out);
+    }
+
+    // 3. aws-sdk-cpp: written through the front end, read through the
+    //    gateway, and boto3 reads the same records.
+    {
+        auto r = sdk_cpp({"create", "--endpoint", gw, "--stream", "split-cpp", "--shards", "2"},
+                         k_admin_id, k_admin_secret);
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "sdk-cpp create through kin-gw failed:\n" << r.out);
+        auto p = sdk_cpp(
+            {"produce", "--endpoint", fe, "--stream", "split-cpp", "--count", "300", "--tag", "c"});
+        BOOST_REQUIRE_MESSAGE(p.code == 0, "sdk-cpp produce through kin-fe failed:\n" << p.out);
+        auto c =
+            sdk_cpp({"consume", "--endpoints", gw, "--stream", "split-cpp", "--expect", "300"});
+        BOOST_REQUIRE_MESSAGE(c.code == 0, "sdk-cpp consume through kin-gw failed:\n" << c.out);
+        auto b = boto3({"consume", "--endpoints", gw, "--stream", "split-cpp", "--expect", "300"});
+        BOOST_REQUIRE_MESSAGE(b.code == 0, "boto3 could not read sdk-cpp's records:\n" << b.out);
+    }
+
+    // 4. KPL aggregates through the gateway; KCL 2.x and 3.x deaggregate
+    //    every user record through it, one with its leases on the cluster
+    //    and one in Kythira's DynamoDB.
+    {
+        auto r = boto3({"create", "--endpoint", gw, "--stream", "split-kpl", "--shards", "2"},
+                       k_admin_id, k_admin_secret);
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "boto3 create split-kpl failed:\n" << r.out);
+    }
+    constexpr int k_count = 500;
+    {
+        auto r = os::real_exec(
+            compose_cmd({"--profile", "clients", "run", "--rm", "-T", "kpl", "kin-gw:4567",
+                         "split-kpl", std::to_string(k_count), "kpl"}));
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "KPL through kin-gw failed:\n" << r.out);
+        const auto out = last_json(r.out);
+        BOOST_REQUIRE_MESSAGE(out.has_value(), "no JSON from KPL:\n" << r.out);
+        BOOST_TEST(out->at("produced").as_int64() == k_count, r.out);
+        BOOST_TEST(out->at("kinesis_records").as_int64() < k_count / 2, "KPL did not aggregate:\n"
+                                                                            << r.out);
+    }
+    std::set<std::string> expected;
+    for (int i = 0; i < k_count; ++i) {
+        expected.insert("kpl-" + std::to_string(i));
+    }
+    os::checked_exec(os::real_exec, compose_cmd({"--profile", "leases", "--profile", "split", "up",
+                                                 "-d", "ddb-leases", "kcl2-split", "kcl3-split"}));
+    for (const auto* worker : {"kcl2-split", "kcl3-split"}) {
+        const auto seen = [&] {
+            return kcl_records(kcl_events(
+                {"--profile", "leases", "--profile", "split", "logs", "--no-color", worker}));
+        };
+        // KCL 3.x waits for its lease table's index before taking a lease.
+        BOOST_TEST(eventually(
+                       [&] {
+                           const auto s = seen();
+                           return std::includes(s.begin(), s.end(), expected.begin(),
+                                                expected.end());
+                       },
+                       360s),
+                   worker << " never read every KPL user record through kin-gw");
+        const auto s = seen();
+        std::vector<std::string> missing;
+        std::set_difference(expected.begin(), expected.end(), s.begin(), s.end(),
+                            std::back_inserter(missing));
+        BOOST_TEST(missing.empty(), worker << ": " << missing.size() << " records never read");
+    }
+    os::try_exec(os::real_exec, compose_cmd({"--profile", "leases", "--profile", "split", "stop",
+                                             "kcl2-split", "kcl3-split", "ddb-leases"}));
+
+    // 5. The differential suite against the split: the gateway and the
+    //    front end answer a seeded operation mix alike, and the gateway
+    //    answers the AWS recordings as AWS did.
+    {
+        auto self = differential(
+            {"self-check", "--endpoints", gw + "," + fe, "--seed", "15", "--steps", "80"});
+        BOOST_TEST(self.code == 0, "self-check across kin-gw and kin-fe failed:\n" << self.out);
+        auto replay = differential({"compare", "--endpoint", gw, "--recording",
+                                    "/usr/local/share/kinesis-diff/", "--allow",
+                                    "/usr/local/share/kinesis-diff/allow.json"});
+        BOOST_TEST(replay.code == 0, "replay through kin-gw failed:\n" << replay.out);
+    }
 }
