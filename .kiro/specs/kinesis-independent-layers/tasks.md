@@ -436,5 +436,8 @@ every role (7, 8, 10).
     exports OTLP logs and metrics, no spans yet), gateways and front ends
     in the listing (they come with task 11's membership group), the
     gateway's calls-per-front-end and the segment store's barrier latency
-    metrics, and the document
+    metrics. The document is `services/kinesis/doc/independent-layers.md`
+    (layers and layouts, settings by layer, identity, sizing, trade-offs,
+    failure behaviour, observing, and the migration runbook both ways),
+    linked from `kinesis.md`'s roles row and from the Kinesis design
   - _Requirements: 11.8, 14.1-14.3, 16.1-16.3_
