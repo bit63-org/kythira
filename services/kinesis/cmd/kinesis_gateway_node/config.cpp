@@ -8,6 +8,7 @@
 #include <kythira/kinesis/kinesis_compat_profile.hpp>
 #include <kythira/kinesis/kinesis_peer_client.hpp>
 
+#include <raft/layer_identity_uri.hpp>
 #include <raft/net_bind.hpp>
 #include <raft/pkcs11_uri.hpp>
 
@@ -177,6 +178,36 @@ void read_roles(const reader& r, node_options& o) {
 }
 
 /// `KINESIS_SEGMENT_NODES` and the role set against it (task 10).
+/// `KINESIS_LAYER_CLUSTER` (kinesis-independent-layers task 3,
+/// Requirements 7.1 and 7.3). A node that runs fewer than all four layers
+/// talks to nodes of other roles, and those calls must carry layer
+/// identities over mutual TLS: over TLS it refuses to start without one.
+/// Plaintext (KINESIS_ALLOW_PLAINTEXT, or KYTHIRA_NODE_INSECURE_PLAINTEXT=1
+/// in kythira_node) is the explicit opt-out tests on loopback use.
+void read_layer_identity(const reader& r, node_options& o) {
+    o._layer_cluster = r.opt("KINESIS_LAYER_CLUSTER", "");
+    if (o._layer_cluster.empty()) {
+        if (!o._allow_plaintext && o._roles != kythira::layers::role_set::all()) {
+            fail("KINESIS_ROLES=" + o._roles.to_string() +
+                 " talks to nodes of other layers, which must prove their roles: set "
+                 "KINESIS_LAYER_CLUSTER (and give every node a certificate naming its layer "
+                 "identity), or KINESIS_ALLOW_PLAINTEXT=true (KYTHIRA_NODE_INSECURE_PLAINTEXT=1 in "
+                 "kythira_node) on a network you trust");
+        }
+        return;
+    }
+    if (!kythira::layers::valid_identity_part(o._layer_cluster)) {
+        fail("KINESIS_LAYER_CLUSTER: '" + o._layer_cluster +
+             "' is not a valid identity part (letters, digits, '-', '.', '_' and '~')");
+    }
+    if (o._allow_plaintext) {
+        fail("KINESIS_LAYER_CLUSTER needs TLS: layer identities are client certificates");
+    }
+    if (o._peer_ca_path.empty()) {
+        fail("KINESIS_LAYER_CLUSTER needs KINESIS_PEER_CA: the CA the peers' identities chain to");
+    }
+}
+
 void read_segment_layer(const reader& r, node_options& o) {
     try {
         o._segment_nodes = kythira::parse_segment_nodes(r.opt("KINESIS_SEGMENT_NODES", ""));
@@ -496,6 +527,7 @@ void read_kinesis_side(const reader& r, node_options& o) {
         }
     }
     o._peer_ca_path = r.opt("KINESIS_PEER_CA", "");
+    read_layer_identity(r, o);
 
     for (const auto& item : split_list(r.opt("KINESIS_COMPAT", ""))) {
         const auto eq = item.find('=');
@@ -879,6 +911,10 @@ auto describe(const node_options& o) -> std::string {
     if (o._internal_port != 0) {
         out << "internal=" << o._internal_host << ':' << o._internal_port << '\n';
     }
+    if (!o._layer_cluster.empty()) {
+        out << "layer_identity=kythira://kinesis/" << o._layer_cluster << '/'
+            << kythira::host_node_id_text(o._node_id) << "?roles=" << o._roles.to_string() << '\n';
+    }
     out << "region=" << o._region << " partition=" << o._partition << '\n'
         << "data_dir=" << o._data_dir.string() << '\n'
         << "auth="
@@ -1014,6 +1050,8 @@ auto usage() -> std::string {
            "                                   (default: derived from the forward secret)\n"
            "  KINESIS_PEER_GATEWAYS            id=host:port,... (default: Raft host, own port)\n"
            "  KINESIS_PEER_CA                  CA bundle for peer gateways (system store)\n"
+           "  KINESIS_LAYER_CLUSTER            cluster in this node's layer identity: mutual TLS\n"
+           "                                   and per-route role checks between layers\n"
            "  KINESIS_COMPAT                   cluster compatibility settings, k=v,...\n"
            "  KINESIS_MAX_BODY_BYTES           request body limit (8388608)\n"
            "  KINESIS_MAX_CONNECTIONS          concurrent API connections, a thread each (256)\n"

@@ -124,6 +124,10 @@ auto admin_command(const kythira::kinesis_node::node_options& opt, std::string_v
     const k::peer_client client(k::peer_client_config{
         ._tls = !opt._allow_plaintext,
         ._ca_path = opt._peer_ca_path,
+        // The admin calls take data nodes' identities (task 3): the client
+        // presents its own node's.
+        ._cert_path = opt._layer_cluster.empty() ? std::string() : opt._tls_cert_path,
+        ._key_path = opt._layer_cluster.empty() ? std::string() : opt._tls_key_path,
         ._timeout = std::chrono::milliseconds{10000},
         ._user_agent = std::string(k::k_peer_user_agent),
     });

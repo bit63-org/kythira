@@ -56,9 +56,18 @@ every role (7, 8, 10).
     still accepted between co-located data nodes without TLS
   - Status: the core pieces are on `main` (`include/raft/layer_roles.hpp`,
     `include/raft/layer_identity.hpp`, the Beast server's `tls_source`
-    rotation, `tests/layer_identity_test.cpp`); loading it in the two nodes
-    lands with task 4, after the channel delivery PRs that edit the
-    Kinesis node's configuration
+    rotation, `tests/layer_identity_test.cpp`). The Kinesis module (in
+    both nodes) loads it with `KINESIS_LAYER_CLUSTER`:
+    `kinesis_layer_rules.hpp` names the roles per route, the node checks
+    its own certificate at start, presents it on every peer call
+    (`https_peer_client.hpp` client certificates), and its listeners and
+    segment nodes refuse callers without an allowed identity; over TLS a
+    node with fewer than all four roles refuses to start without it
+    (7.3). Tests: `kinesis_layer_rules_test`, the gateway case
+    `with_a_layer_cluster_every_internal_route_needs_an_identity`, the
+    config cases. Open: Raft RPC under layer TLS (7.1's second half),
+    reloading the listener's certificate from disk without restart and a
+    revocation list (7.5)
   - _Requirements: 7.1-7.5_
 
 - [x] 4. `KINESIS_ROLES` and role validation
