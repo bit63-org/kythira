@@ -61,7 +61,7 @@ every role (7, 8, 10).
     Kinesis node's configuration
   - _Requirements: 7.1-7.5_
 
-- [ ] 4. `KINESIS_ROLES` and role validation
+- [x] 4. `KINESIS_ROLES` and role validation
   - Config, aliases in `kythira_node`, start-time validation with messages
     naming what is missing, `KYTHIRA_PEERS` may omit self without `data`,
     no Raft log or store opened without `data`, roles in `/healthz` and
@@ -76,12 +76,16 @@ every role (7, 8, 10).
     the Kinesis API, the Lease API and `SubscribeToShard` with a 404
     naming its roles. The roles appear in `describe`, in an
     `x-kythira-roles` header, and as `kythira_kinesis_role{role=...}`.
-    Still open:
-    - roles in `/healthz` through `module_health::roles` (it comes with
-      the DynamoDB layers' #863);
-    - `KYTHIRA_PEERS` without self, and no Raft log without `data`, which
-      only become reachable with task 6;
-    - relaxing service colocation's same-module-set check.
+    The rest is done too:
+    - `kythira_node`'s `/healthz` names the Kinesis module's roles through
+      `module_health::roles`, healthy or not;
+    - a node without `data` opens no Raft log or segment store and need
+      not be in `KYTHIRA_PEERS` (tasks 7 and 8 built those nodes); in
+      `kythira_node` the voters' `KYTHIRA_NODE_PEERS` can leave out a node
+      that runs Kinesis without `data` (`kinesis_node_config_test`);
+    - service colocation's same-module-set rule was never a check in
+      `kythira_node` (each node enables its own modules); its design now
+      says the rule covers only the Raft members of a module's groups.
 
 - [x] 5. Route cache in core
   - `include/raft/route_cache.hpp`: range map with epochs, leader hints,
