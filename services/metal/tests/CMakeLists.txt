@@ -41,6 +41,13 @@ kythira_metal_test(metal_registry_test metal_registry_test.cpp)
 set_tests_properties(metal_registry_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 4a, Requirements 1.5, 5.1, 5.6, 5.7, 16.1, 16.3: the workflow
+# engine and boot-node step agent over simulated hosts, with every step
+# replayed twice and registry commands lost or duplicated.
+kythira_metal_test(metal_workflow_test metal_workflow_test.cpp)
+set_tests_properties(metal_workflow_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

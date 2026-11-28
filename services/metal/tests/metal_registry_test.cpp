@@ -747,6 +747,14 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     ops.emplace_back(
         m::set_goal_command{.host_id = 3, .goal = m::host_goal::retired, .expected_version = 4});
     ops.emplace_back(m::open_window_command{.host_id = 3, .duration_ms = 60'000});
+    ops.emplace_back(m::begin_step_command{.host_id = 3,
+                                           .state = booting,
+                                           .state_entered = 4,
+                                           .kind = m::step_kind::netboot,
+                                           .deadline_ms = 99});
+    ops.emplace_back(m::step_power_command{
+        .host_id = 3, .seq = 2, .phase = m::power_phase::failed, .detail = "BMC timeout"});
+    ops.emplace_back(m::report_step_command{.host_id = 3, .seq = 2, .ok = false, .detail = "x"});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 1);
 
     std::mt19937_64 rng(42);

@@ -272,6 +272,8 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
             return "goal";
         case event_kind::enrollment_window:
             return "enrollment_window";
+        case event_kind::step:
+            return "step";
     }
     return "unknown";
 }
