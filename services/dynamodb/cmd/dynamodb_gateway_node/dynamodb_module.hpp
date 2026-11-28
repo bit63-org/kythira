@@ -42,6 +42,7 @@
 #include <kythira/dynamodb/dynamodb_actions.hpp>
 #include <kythira/dynamodb/gateway.hpp>
 #include <kythira/dynamodb/kinesis_destination.hpp>
+#include <kythira/dynamodb/migration.hpp>
 #include <kythira/dynamodb/table_key_providers.hpp>
 
 #include <raft/memory_kv_engine.hpp>
@@ -280,6 +281,12 @@ public:
             return *e;
         }
         _cfg = std::get<ddb::gateway_config>(std::move(parsed));
+        // Without the data role, replicas held here would be abandoned
+        // (independent layers task 7): refuse, unless an evacuation released
+        // this node or KYTHIRA_DYNAMODB_DISCARD_REPLICAS says to delete them.
+        if (auto e = ddb::migration::check_held_replicas(_cfg)) {
+            return e;
+        }
         if (auto e = configure_table_keys(env)) {
             return e;
         }

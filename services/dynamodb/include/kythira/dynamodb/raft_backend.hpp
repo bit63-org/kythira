@@ -217,6 +217,18 @@ public:
         _route_addresses = std::move(f);
     }
 
+    /// Where an op goes when no node named a leader: the `turn`th peer to
+    /// try, or none for this node (.kiro/specs/dynamodb-independent-layers/
+    /// task 7). A joining data node holds no replica, so it cannot resolve
+    /// a key or name a leader itself until an evacuation gives it one;
+    /// without this it would only ever ask itself. Unset (every founding
+    /// voter), an op with no hint starts over from this node, as before.
+    /// Set before serving.
+    auto set_fallback_peers(std::function<std::optional<node_id_type>(std::size_t turn)> f)
+        -> void {
+        _fallback = std::move(f);
+    }
+
     /// The node's change record store (task 15), whose segments this node
     /// serves to peers (the `segment` op). Set before `start()`.
     auto set_change_log(kythira::segment_store* store) -> void { _change_log = store; }
@@ -672,9 +684,13 @@ private:
                 continue;
             }
             // Nobody knows the leader yet (an election), or the hints go in
-            // circles: pause and start over from this node.
+            // circles: pause and start over from this node, or on a node
+            // that may hold no replica, from the next peer.
             std::this_thread::sleep_for(_options.retry_backoff);
             target.reset();
+            if (_fallback) {
+                target = _fallback(_fallback_turn.fetch_add(1, std::memory_order_relaxed));
+            }
             hops = 0;
         }
     }
@@ -1501,6 +1517,8 @@ private:
     raft_backend_options _options;
     clock_fn _clock;
     std::function<std::optional<std::string>(const node_id_type&)> _route_addresses;
+    std::function<std::optional<node_id_type>(std::size_t)> _fallback;
+    std::atomic<std::size_t> _fallback_turn{0};
     capacity_throttler _throttler;
 
     std::mutex _worker_mu;

@@ -956,6 +956,45 @@ BOOST_AUTO_TEST_CASE(bad_cluster_settings_are_refused_with_the_variable_named) {
                "KYTHIRA_DYNAMODB_PEERS (it may list only this node)");
 }
 
+// Independent layers task 7: KYTHIRA_DYNAMODB_VOTERS names the voters the
+// cluster formed with (a data node outside them joins as an evacuation's
+// target), and KYTHIRA_DYNAMODB_DISCARD_REPLICAS lets a node give up its
+// replicas.
+BOOST_AUTO_TEST_CASE(founding_voters_and_discarding_replicas_are_configured) {
+    const auto parsed = [](const std::map<std::string, std::string>& v) {
+        return std::get<ddb::gateway_config>(ddb::gateway_config_from_env(env_of(v))).cluster;
+    };
+    // Unset, every peer founded the cluster, as before.
+    const auto all = parsed(cluster_env());
+    BOOST_TEST(all.voters.empty());
+    BOOST_TEST(all.founding_voters() == (std::vector<std::string>{"1", "2", "3"}));
+    BOOST_TEST(!all.outside_voters());
+    BOOST_TEST(!all.discard_replicas);
+    BOOST_TEST(all.capacity_share() == 1.0 / 3.0);
+
+    // Listed in any order, kept sorted (a voter's position is its split id
+    // range); a node left out is outside them.
+    auto v = cluster_env();
+    v["KYTHIRA_DYNAMODB_VOTERS"] = "3, 2";
+    const auto two = parsed(v);
+    BOOST_TEST(two.founding_voters() == (std::vector<std::string>{"2", "3"}));
+    BOOST_TEST(two.outside_voters());
+    // Each front end's share counts the founding voters, not the peers.
+    BOOST_TEST(two.capacity_share() == 0.5);
+    v["KYTHIRA_DYNAMODB_VOTERS"] = "1,2,3,1";
+    BOOST_TEST(parsed(v).voters == (std::vector<std::string>{"1", "2", "3"}));
+    BOOST_TEST(!parsed(v).outside_voters());
+
+    v["KYTHIRA_DYNAMODB_VOTERS"] = "1,7";
+    BOOST_TEST(config_error(v) == "KYTHIRA_DYNAMODB_VOTERS: '7' is not in KYTHIRA_DYNAMODB_PEERS");
+    v.erase("KYTHIRA_DYNAMODB_VOTERS");
+
+    v["KYTHIRA_DYNAMODB_DISCARD_REPLICAS"] = "1";
+    BOOST_TEST(parsed(v).discard_replicas);
+    v["KYTHIRA_DYNAMODB_DISCARD_REPLICAS"] = "yes";
+    BOOST_TEST(config_error(v) == "KYTHIRA_DYNAMODB_DISCARD_REPLICAS: expected 0 or 1, got 'yes'");
+}
+
 namespace {
 
 constexpr std::string_view k_strong_secret = "0123456789abcdef-strong";
@@ -1772,6 +1811,37 @@ BOOST_AUTO_TEST_CASE(a_call_written_without_an_answer_is_not_tried_again) {
     BOOST_TEST(type_name(r) == "InternalServerError");
     BOOST_TEST(*calls == 1);
     BOOST_TEST(s.gate->relay()->stats().failed.load() == 1U);
+}
+
+// Independent layers task 7: the live migration calls are POSTs under
+// k_migration_admin_prefix, signed with the forward secret over the path and
+// body, handed to the node's migration admin (a data node's); a node with
+// none answers 404, and an unsigned or wrongly signed call never reaches it.
+BOOST_AUTO_TEST_CASE(migration_calls_are_signed_and_reach_the_admin_handler) {
+    split_pair s;
+    const auto fport = s.front->port();
+    const auto path = std::string(ddb::k_migration_admin_prefix) + "evacuate/status";
+    BOOST_TEST(signed_post(fport, path, "{}", k_forward_secret).result_int() == 404U);
+    std::vector<std::string> seen;
+    s.front->set_admin_handler([&seen](const kythira::https::request& req, std::string_view op) {
+        seen.emplace_back(op);
+        kythira::https::response res{boost::beast::http::status::ok, req.version()};
+        res.body() = req.body();
+        res.prepare_payload();
+        return res;
+    });
+    BOOST_TEST(exchange(fport, http::request<http::string_body>{http::verb::post, path, 11})
+                   .result_int() == 403U);
+    BOOST_TEST(signed_post(fport, path, "{}", "the-wrong-secret-entirely").result_int() == 403U);
+    // Signed for another path: a signature cannot be replayed onto this one.
+    BOOST_TEST(
+        signed_post(fport, path, "{}", k_forward_secret, ddb::handoff::k_drain_path).result_int() ==
+        403U);
+    BOOST_TEST(seen.empty());
+    const auto r = signed_post(fport, path, R"({"scope":"node"})", k_forward_secret);
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(r.body() == R"({"scope":"node"})");
+    BOOST_TEST(seen == (std::vector<std::string>{"evacuate/status"}));
 }
 
 BOOST_AUTO_TEST_CASE(a_signed_drain_request_drains_a_node) {

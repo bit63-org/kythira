@@ -51,12 +51,14 @@
 /// | | `KYTHIRA_DYNAMODB_ENGINE` | `memory` | `memory`, or `rocksdb` (needs `PEERS`, `DATA_DIR`) |
 /// | `KYTHIRA_DYNAMODB_NODE_ID` | | this node's id, with `PEERS` |
 /// | `KYTHIRA_DYNAMODB_PEERS` | | `id=http://host:port,...`: every voter's Raft address |
-/// | `KYTHIRA_DYNAMODB_RAFT_BIND`, `_RAFT_PORT` | `0.0.0.0`, `7000` | the Raft listener |
-/// | `KYTHIRA_DYNAMODB_PEER_GATEWAYS` | | `id=host:port,...`: every other voter's gateway |
-/// | `KYTHIRA_DYNAMODB_FORWARD_SECRET` | | the secret gateways forward with (16+ chars) |
-/// | `KYTHIRA_DYNAMODB_FORWARD_CA` | system roots | PEM bundle peers' certificates chain to |
-/// | `KYTHIRA_DYNAMODB_LOG_LEVEL` | `info` | the Raft groups' log level, `trace` to `critical` |
-/// | `KYTHIRA_DYNAMODB_COMPAT` | AWS's | `switch=value,...`: the cluster's compatibility profile,
+/// | `KYTHIRA_DYNAMODB_VOTERS` | `PEERS` | `id,...`: the founding voters (a data node outside
+/// joins) | | `KYTHIRA_DYNAMODB_DISCARD_REPLICAS` | `0` | `1`: start without `data` and delete held
+/// replicas | | `KYTHIRA_DYNAMODB_RAFT_BIND`, `_RAFT_PORT` | `0.0.0.0`, `7000` | the Raft listener
+/// | | `KYTHIRA_DYNAMODB_PEER_GATEWAYS` | | `id=host:port,...`: every other voter's gateway | |
+/// `KYTHIRA_DYNAMODB_FORWARD_SECRET` | | the secret gateways forward with (16+ chars) | |
+/// `KYTHIRA_DYNAMODB_FORWARD_CA` | system roots | PEM bundle peers' certificates chain to | |
+/// `KYTHIRA_DYNAMODB_LOG_LEVEL` | `info` | the Raft groups' log level, `trace` to `critical` | |
+/// `KYTHIRA_DYNAMODB_COMPAT` | AWS's | `switch=value,...`: the cluster's compatibility profile,
 /// e.g. `throttling=off` |
 /// | `KYTHIRA_DYNAMODB_BACKUP_DIR` | | directory backups live in (shared by a cluster's nodes) |
 /// | `KYTHIRA_DYNAMODB_BACKUP_S3_BUCKET` | | S3 bucket backups live in (builds with the AWS SDK) |
@@ -227,6 +229,17 @@ struct cluster_config {
     /// Every voter, this node included: id text to Raft URL
     /// (`http://host:port`).
     std::map<std::string, std::string> peers;
+    /// The voters every group was created with (`KYTHIRA_DYNAMODB_VOTERS`,
+    /// .kiro/specs/dynamodb-independent-layers/ task 7), sorted; empty is
+    /// every peer. A data node outside them joins: it creates no group and
+    /// takes replicas only as an evacuation adds it. Their count is the
+    /// replication factor an evacuation keeps, and each one's position is
+    /// its split id range, so the list never changes once the cluster has
+    /// formed.
+    std::vector<std::string> voters;
+    /// `KYTHIRA_DYNAMODB_DISCARD_REPLICAS`: start without the data role
+    /// even though replicas are held here, deleting them.
+    bool discard_replicas = false;
     std::string raft_bind = "0.0.0.0";
     std::uint16_t raft_port = 7000;
     /// Every other voter's gateway listener, for forwarded ops (and this
@@ -258,9 +271,26 @@ struct cluster_config {
     static constexpr std::uint64_t k_default_split_keys = 960'000;
 
     [[nodiscard]] auto enabled() const -> bool { return !peers.empty(); }
+    /// The founding voters: `voters`, or every peer.
+    [[nodiscard]] auto founding_voters() const -> std::vector<std::string> {
+        if (!voters.empty()) {
+            return voters;
+        }
+        std::vector<std::string> out;
+        for (const auto& [id, url] : peers) {
+            out.push_back(id);
+        }
+        return out;
+    }
+    /// Whether this node is outside the founding voters.
+    [[nodiscard]] auto outside_voters() const -> bool {
+        const auto v = founding_voters();
+        return std::find(v.begin(), v.end(), node_id) == v.end();
+    }
     /// Each front end's share of a capacity limit (Requirement 5.2).
     [[nodiscard]] auto capacity_share() const -> double {
-        const auto n = front_ends != 0 ? front_ends : std::max<std::size_t>(peers.size(), 1);
+        const auto n =
+            front_ends != 0 ? front_ends : std::max<std::size_t>(founding_voters().size(), 1);
         return 1.0 / static_cast<double>(n);
     }
     [[nodiscard]] auto splits_enabled() const -> bool {
@@ -521,6 +551,11 @@ inline constexpr std::string_view k_gateway_env_help =
     "  KYTHIRA_DYNAMODB_PEERS                id=http://host:port,... every voter's\n"
     "                                        Raft address, self included; unset\n"
     "                                        runs one node with no Raft\n"
+    "  KYTHIRA_DYNAMODB_VOTERS               id,... the voters the cluster formed\n"
+    "                                        with (PEERS); a data node left out\n"
+    "                                        joins as an evacuation's target\n"
+    "  KYTHIRA_DYNAMODB_DISCARD_REPLICAS     1: start without the data role and\n"
+    "                                        delete the replicas held here (0)\n"
     "  KYTHIRA_DYNAMODB_RAFT_BIND            Raft listener address (0.0.0.0)\n"
     "  KYTHIRA_DYNAMODB_RAFT_PORT            Raft listener port (7000)\n"
     "  KYTHIRA_DYNAMODB_PEER_GATEWAYS        id=host:port,... every other voter's\n"
@@ -613,6 +648,11 @@ inline constexpr std::string_view k_gateway_env_help =
 /// The header `GET /` and a data node's refusals carry the node's role set
 /// in.
 inline constexpr std::string_view k_roles_header = "x-kythira-roles";
+
+/// Where a data node serves the live migration calls
+/// (.kiro/specs/dynamodb-independent-layers/ task 7, migration.hpp), each
+/// signed with the forward secret over its path and body.
+inline constexpr std::string_view k_migration_admin_prefix = "/_kythira/dynamodb/v1/admin/";
 
 namespace gateway_detail {
 
@@ -719,6 +759,12 @@ namespace gateway_detail {
         }
         k.drain_timeout = std::chrono::milliseconds{static_cast<std::int64_t>(*n)};
     }
+    if (auto v = env("KYTHIRA_DYNAMODB_DISCARD_REPLICAS")) {
+        if (*v != "0" && *v != "1") {
+            return "KYTHIRA_DYNAMODB_DISCARD_REPLICAS: expected 0 or 1, got '" + *v + "'";
+        }
+        k.discard_replicas = *v == "1";
+    }
     const auto peers = env("KYTHIRA_DYNAMODB_PEERS");
     if (!peers || trim(*peers).empty()) {
         if (c.engine != "memory") {
@@ -738,6 +784,26 @@ namespace gateway_detail {
     }
     if (!k.peers.contains(k.node_id)) {
         return "KYTHIRA_DYNAMODB_PEERS must include this node's own id '" + k.node_id + "'";
+    }
+    if (auto v = env("KYTHIRA_DYNAMODB_VOTERS"); v && !trim(*v).empty()) {
+        std::string_view rest = *v;
+        while (!rest.empty()) {
+            const auto comma = rest.find(',');
+            const auto entry = std::string(trim(rest.substr(0, comma)));
+            rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            if (entry.empty()) {
+                continue;
+            }
+            if (!k.peers.contains(entry)) {
+                return "KYTHIRA_DYNAMODB_VOTERS: '" + entry + "' is not in KYTHIRA_DYNAMODB_PEERS";
+            }
+            if (std::find(k.voters.begin(), k.voters.end(), entry) == k.voters.end()) {
+                k.voters.push_back(entry);
+            }
+        }
+        // Sorted as the peers are, so a voter's position (its split id
+        // range) is the same whatever order the list is written in.
+        std::sort(k.voters.begin(), k.voters.end());
     }
     k.raft_bind = env("KYTHIRA_DYNAMODB_RAFT_BIND").value_or("0.0.0.0");
     if (auto v = env("KYTHIRA_DYNAMODB_RAFT_PORT")) {
@@ -1758,6 +1824,16 @@ public:
     /// unset, the forward channel's client. For tests. Set before `start`.
     void set_relay_transport(relay_transport transport) { _relay_transport = std::move(transport); }
 
+    /// Answers the live migration calls (task 7): `op` is the path after
+    /// `k_migration_admin_prefix`, the request already checked against the
+    /// forward secret.
+    using admin_handler =
+        std::function<https::response(const https::request&, std::string_view op)>;
+    void set_admin_handler(admin_handler h) {
+        const std::lock_guard lock(_admin_mu);
+        _admin = std::move(h);
+    }
+
     /// Begins draining (task 5): `GET /` answers 503, every answer closes
     /// its connection, handoffs are answered as not executed and the
     /// listener stops accepting. Idempotent.
@@ -1843,6 +1919,9 @@ private:
         }
         if (target == handoff::k_drain_path) {
             return drain_request(req);
+        }
+        if (target.starts_with(k_migration_admin_prefix)) {
+            return admin_request(req, target);
         }
         // Layer identities, when the cluster uses them (Requirement 8.1):
         // a refused caller never reaches the route.
@@ -1944,6 +2023,27 @@ private:
         res.body() = handoff::encode_answer(_front->execute(*call));
         res.prepare_payload();
         return res;
+    }
+
+    /// `POST k_migration_admin_prefix<op>` (task 7), signed with the
+    /// forward secret over the path and body, handed to the node's
+    /// migration admin; 404 on a node that has none (no data role).
+    auto admin_request(const https::request& req, std::string_view target) -> https::response {
+        namespace http = boost::beast::http;
+        if (req.method() != http::verb::post ||
+            !handoff::signed_by_secret(req, target, _config.cluster.forward_secret)) {
+            return gateway_detail::text_reply(http::status::forbidden, req.version(), "refused\n");
+        }
+        admin_handler handler;
+        {
+            const std::lock_guard lock(_admin_mu);
+            handler = _admin;
+        }
+        if (!handler) {
+            return gateway_detail::text_reply(http::status::not_found, req.version(),
+                                              "this node runs no migration calls\n");
+        }
+        return handler(req, target.substr(k_migration_admin_prefix.size()));
     }
 
     /// `POST k_drain_path`, signed with the forward secret over the path.
@@ -2165,6 +2265,8 @@ private:
     /// A gateway without the front_end role hands calls through it.
     std::unique_ptr<front_end_relay> _relay;
     std::atomic<bool> _draining{false};
+    std::mutex _admin_mu;
+    admin_handler _admin;
     std::atomic<std::uint64_t> _in_flight{0};
     std::unique_ptr<https::server> _server;
     std::atomic<bool> _ready{false};
