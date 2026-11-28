@@ -6,17 +6,21 @@
 // cluster_driver (.kiro/specs/virtual-hsm/ task 11 and
 // .kiro/specs/hsm-independent-layers/ tasks 1, 5 and 6). Each slot is one
 // node: its id (slot index + 1), ports, certificate, data directory and
-// KYTHIRA_HSM_ROLES ("" runs all three layers). The founding slots are
-// the store set, whose members are the groups' voters; slots added later
-// run crypto only or endpoint only beside them, or join the store set
-// through a store move.
+// KYTHIRA_HSM_ROLES ("" runs all three layers). The founding slots and
+// any planned store slots form the address book; the founding slots are
+// the groups' first voters. Slots added later run crypto only or endpoint
+// only beside them; a planned slot joins the groups through a store move.
 //
 // What every node is told:
 //
-//   * KYTHIRA_HSM_API_URLS and KYTHIRA_HSM_PEER_IDENTITIES name the store
-//     set (the members a crypto-only node reads through, and the members
-//     forwarding and the share routes trust);
-//   * KYTHIRA_NODE_PEERS is the store set's Raft address book on a store
+//   * KYTHIRA_HSM_API_URLS and KYTHIRA_HSM_PEER_IDENTITIES name the address
+//     book (the nodes a crypto-only node reads through, and the members
+//     forwarding and the share routes trust), less the node itself when it
+//     runs no store;
+//   * KYTHIRA_HSM_VOTERS, on a store node, is voters(): a node not in it
+//     joins the groups as a learner (set_voters changes it for later
+//     starts);
+//   * KYTHIRA_NODE_PEERS is the address book's Raft addresses on a store
 //     node and the node alone elsewhere (a crypto-only or endpoint node
 //     joins no group);
 //   * KYTHIRA_HSM_STORE_CLIENTS names every identity a crypto-only slot or
@@ -118,10 +122,11 @@ public:
     };
 
     /// One founding slot per entry of `roles` (three when empty), all
-    /// started; then, unless `initialize_now` is false, the HSM is
-    /// initialized through slot `via` (cluster_driver::initialize).
+    /// started, and `planned` store-only slots after them, in the address
+    /// book but not started; then, unless `initialize_now` is false, the
+    /// HSM is initialized through slot `via` (cluster_driver::initialize).
     explicit process_cluster(std::vector<std::string> roles = {}, std::size_t via = 0,
-                             bool initialize_now = true)
+                             bool initialize_now = true, std::size_t planned = 0)
         : cluster_driver(pki) {
         std::random_device rd;
         _dir = std::filesystem::temp_directory_path() /
@@ -132,9 +137,13 @@ public:
         }
         for (std::size_t i = 0; i < roles.size(); ++i) {
             (void)add_slot(roles[i], member_identity(i));
-            _store_set.push_back(i);
+            _book.push_back(i);
+            _voters.push_back(i);
         }
-        for (std::size_t i = 0; i < _slots.size(); ++i) {
+        for (std::size_t p = 0; p < planned; ++p) {
+            _book.push_back(add_slot("store", member_identity(_slots.size())));
+        }
+        for (std::size_t i = 0; i < roles.size(); ++i) {
             start(i);
         }
         if (initialize_now) {
@@ -183,8 +192,21 @@ public:
 
     [[nodiscard]] auto at(std::size_t i) const -> const slot& { return _slots.at(i); }
 
-    /// The slots whose members are the groups' voters.
-    [[nodiscard]] auto store_set() const -> const std::vector<std::size_t>& { return _store_set; }
+    /// The slots whose nodes a store node starts its groups with as voters
+    /// (the founding slots until set_voters).
+    [[nodiscard]] auto store_set() const -> const std::vector<std::size_t>& { return _voters; }
+    void set_voters(std::vector<std::size_t> voters) { _voters = std::move(voters); }
+
+    /// The node ids of `slots`, as KYTHIRA_HSM_VOTERS and the store-move
+    /// routes write them.
+    [[nodiscard]] static auto ids_of(const std::vector<std::size_t>& slots)
+        -> std::vector<std::string> {
+        std::vector<std::string> out;
+        for (const auto i : slots) {
+            out.push_back(std::to_string(i + 1));
+        }
+        return out;
+    }
 
     /// A new slot, not started: its own ports, certificate and directory.
     /// `identity` defaults to the slot's member identity.
@@ -212,19 +234,27 @@ public:
         const auto dir = slot_dir(i);
         std::filesystem::create_directories(dir);
         const bool runs_store = store(i);
+        const bool in_book = std::find(_book.begin(), _book.end(), i) != _book.end();
         std::string peers;
         std::string api_urls;
         std::string identities;
-        for (const auto q : _store_set) {
+        for (const auto q : _book) {
             const auto& m = _slots[q];
+            if (q == i && !runs_store) {
+                continue;  // no member of the groups: not its own store member
+            }
             const auto sep = std::string(api_urls.empty() ? "" : ",");
             peers += sep + std::to_string(q + 1) + "=127.0.0.1:" + std::to_string(m.raft);
             api_urls += sep + std::to_string(q + 1) + "=https://localhost:" + std::to_string(m.api);
             identities += sep + m.identity;
         }
-        if (!runs_store || std::find(_store_set.begin(), _store_set.end(), i) == _store_set.end()) {
+        if (!runs_store || !in_book) {
             // Not a member of the groups: its node core lists only itself.
             peers = std::to_string(i + 1) + "=127.0.0.1:" + std::to_string(s.raft);
+        }
+        std::string voters;
+        for (const auto& id : ids_of(_voters)) {
+            voters += (voters.empty() ? "" : ",") + id;
         }
         std::string clients;
         for (const auto& c : k_store_clients) {
@@ -255,6 +285,9 @@ public:
         };
         if (!s.roles.empty()) {
             env.push_back("KYTHIRA_HSM_ROLES=" + s.roles);
+        }
+        if (runs_store) {
+            env.push_back("KYTHIRA_HSM_VOTERS=" + voters);
         }
         env.insert(env.end(), s.env.begin(), s.env.end());
         s.pid = spawn_hsm_node(env, (dir / "node.log").string());
@@ -348,6 +381,14 @@ public:
         return slot_dir(i) / "data";
     }
 
+    /// Deletes slot i's data directory (it must be stopped): it starts
+    /// again as a fresh replica.
+    void wipe(std::size_t i) {
+        BOOST_REQUIRE(!running(i));
+        std::error_code ec;
+        std::filesystem::remove_all(data_dir(i), ec);
+    }
+
     /// Where slot i's files live: its data directory and its log.
     [[nodiscard]] auto slot_dir(std::size_t i) const -> std::filesystem::path {
         return _dir / ("node-" + std::to_string(i + 1));
@@ -367,7 +408,6 @@ public:
 
 protected:
     [[nodiscard]] auto mutable_slot(std::size_t i) -> slot& { return _slots.at(i); }
-    [[nodiscard]] auto mutable_store_set() -> std::vector<std::size_t>& { return _store_set; }
 
 private:
     [[nodiscard]] auto has_role(std::size_t i, std::string_view role) const -> bool {
@@ -389,7 +429,9 @@ private:
 
     std::filesystem::path _dir;
     std::vector<slot> _slots;
-    std::vector<std::size_t> _store_set;
+    /// Slots in KYTHIRA_HSM_API_URLS and the Raft address book.
+    std::vector<std::size_t> _book;
+    std::vector<std::size_t> _voters;
     std::size_t _last_added = 0;
     unsigned _crypto_slots = 0;
 };
