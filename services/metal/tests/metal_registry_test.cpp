@@ -1,0 +1,1100 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Task 2: the host registry (.kiro/specs/metal-host-lifecycle/
+// Requirements 1.1-1.6, 2.3 and 2.5). The transition table checked against
+// an independent copy of Requirement 1.3 and applied from every state; the
+// registration, update, enrollment, image, boot-node and unclaimed rules;
+// client tokens; the codec; and a property test that drives random
+// operations through a simulated Raft log with leader changes (entries lost
+// or kept, clients retrying through the new leader) and replicas restored
+// from each other's snapshots, then checks that every allowed transition was
+// taken, every replica agrees byte for byte, ids are never reused, every
+// history is append-only and replays through the table, and no two live
+// hosts share an identity.
+
+#define BOOST_TEST_MODULE metal_registry_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/registry.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <ostream>
+#include <memory>
+#include <optional>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace m = kythira::metal;
+
+namespace kythira::metal {
+auto operator<<(std::ostream& os, host_state s) -> std::ostream& {
+    return os << to_string(s);
+}
+auto operator<<(std::ostream& os, registry_status s) -> std::ostream& {
+    return os << static_cast<int>(s);
+}
+}  // namespace kythira::metal
+
+namespace {
+
+using sm_type = m::registry_state_machine<>;
+using enum m::host_state;
+
+auto mac_of(std::uint64_t machine, std::uint8_t port = 0) -> std::string {
+    char buf[18];
+    std::snprintf(buf, sizeof(buf), "02:00:%02x:%02x:%02x:%02x", static_cast<unsigned>(port),
+                  static_cast<unsigned>((machine >> 16U) & 0xFFU),
+                  static_cast<unsigned>((machine >> 8U) & 0xFFU),
+                  static_cast<unsigned>(machine & 0xFFU));
+    return buf;
+}
+
+auto hash_of(std::uint64_t seed) -> m::bytes {
+    m::bytes out(32);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::uint8_t>((seed * 131U + i * 7U) & 0xFFU);
+    }
+    return out;
+}
+
+auto identity_of(std::uint64_t machine) -> m::host_identity {
+    return {.ek_hash = hash_of(machine),
+            .macs = {mac_of(machine), mac_of(machine, 1)},
+            .serial = "SN-" + std::to_string(machine)};
+}
+
+/// A registry and a clock, applying commands one log entry at a time.
+struct harness {
+    sm_type sm;
+    std::uint64_t index = 0;
+    std::int64_t now = 1'000'000;
+
+    auto run(m::registry_operation op, std::string token = {}, std::string actor = "operator")
+        -> m::registry_result {
+        now += 1000;
+        return m::decode_result(sm.apply(m::encode_command({.now_ms = now,
+                                                            .client_token = std::move(token),
+                                                            .actor = std::move(actor),
+                                                            .op = std::move(op)}),
+                                         ++index));
+    }
+
+    auto register_machine(std::uint64_t machine, m::host_role role = m::host_role::khold)
+        -> m::registry_result {
+        m::register_host_command c;
+        c.cls = m::host_class::storage;
+        c.role = role;
+        c.kind =
+            role == m::host_role::vm_host ? m::host_kind::antikythera : m::host_kind::linux_host;
+        c.identity = identity_of(machine);
+        c.power = {.driver = m::power_driver::simulated};
+        return run(c);
+    }
+
+    /// One transition with whatever it needs: a reason for `failed`, a
+    /// certificate for `enrolling → checking`.
+    auto move(std::uint64_t id, m::host_state from, m::host_state to) -> m::registry_result {
+        m::transition_command c{.host_id = id, .from = from, .to = to};
+        if (to == failed) {
+            c.reason = "step deadline passed";
+        }
+        if (from == enrolling && to == checking) {
+            c.certificate_serial = "0a1b";
+            c.pinned_pcrs = {{0, hash_of(100)}, {2, hash_of(102)}, {7, hash_of(107)}};
+        }
+        return run(c);
+    }
+
+    auto walk(std::uint64_t id, std::initializer_list<m::host_state> path) -> void {
+        auto from = sm.host(id)->state;
+        for (auto to : path) {
+            const auto r = move(id, from, to);
+            BOOST_TEST_REQUIRE(r.ok(), "move to " << m::to_string(to) << ": " << r.detail);
+            from = to;
+        }
+    }
+
+    /// A new host in `target` (not `failed`; see `failed_from`).
+    auto reach(m::host_state target, std::uint64_t machine) -> std::uint64_t {
+        const auto r = register_machine(machine);
+        BOOST_TEST_REQUIRE(r.ok(), r.detail);
+        const auto id = r.id;
+        static const std::vector<m::host_state> path = {discovered, booting, enrolling,
+                                                        checking,   ready,   in_service};
+        if (target == registered) {
+            return id;
+        }
+        for (auto s : path) {
+            walk(id, {s});
+            if (s == target) {
+                return id;
+            }
+        }
+        switch (target) {
+            case cordoned:
+                walk(id, {cordoned});
+                break;
+            case draining:
+                walk(id, {cordoned, draining});
+                break;
+            case drained:
+                walk(id, {cordoned, draining, drained});
+                break;
+            case wiping:
+                walk(id, {cordoned, draining, drained, wiping});
+                break;
+            case retired:
+                walk(id, {cordoned, draining, drained, wiping, retired});
+                break;
+            case lost:
+                walk(id, {lost});
+                break;
+            default:
+                BOOST_FAIL("cannot reach " << m::to_string(target));
+        }
+        return id;
+    }
+
+    /// A new host that failed from `from`.
+    auto failed_from(m::host_state from, std::uint64_t machine) -> std::uint64_t {
+        const auto id = reach(from, machine);
+        walk(id, {failed});
+        return id;
+    }
+};
+
+/// Requirement 1.3 written out edge by edge, apart from the code's switch.
+auto spec_allows(m::host_state from, m::host_state to, m::host_state failed_from) -> bool {
+    static const std::set<std::pair<m::host_state, m::host_state>> edges = {
+        {registered, discovered}, {discovered, booting},  {booting, enrolling},
+        {enrolling, checking},    {checking, ready},      {ready, in_service},
+        {in_service, cordoned},   {cordoned, in_service}, {cordoned, draining},
+        {draining, drained},      {drained, booting},     {drained, wiping},
+        {wiping, retired},        {lost, retired},
+    };
+    static const std::set<m::host_state> after_enrolling = {checking, ready,   in_service, cordoned,
+                                                            draining, drained, wiping};
+    if (to == failed) {
+        return from != retired && from != failed;
+    }
+    if (from == failed) {
+        return to == failed_from || (to == lost && after_enrolling.contains(failed_from));
+    }
+    if (to == lost) {
+        return after_enrolling.contains(from);
+    }
+    return edges.contains({from, to});
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_table_is_requirement_1_3) {
+    std::size_t allowed = 0;
+    for (auto from : m::all_host_states()) {
+        for (auto to : m::all_host_states()) {
+            if (from == failed) {
+                for (auto ff : m::all_host_states()) {
+                    if (ff == failed || ff == retired) {
+                        continue;
+                    }
+                    BOOST_TEST(m::allowed_transition(from, to, ff) == spec_allows(from, to, ff),
+                               "failed (from " << m::to_string(ff) << ") -> " << m::to_string(to));
+                }
+                continue;
+            }
+            const bool a = m::allowed_transition(from, to);
+            BOOST_TEST(a == spec_allows(from, to, failed), m::to_string(from)
+                                                               << " -> " << m::to_string(to));
+            allowed += a ? 1 : 0;
+        }
+    }
+    // 14 edges, 12 states into failed, 7 into lost.
+    BOOST_TEST(allowed == 14U + 12U + 7U);
+}
+
+BOOST_AUTO_TEST_CASE(every_transition_applies_from_every_state_iff_allowed) {
+    std::uint64_t machine = 1;
+    auto check_from = [&](harness& base, std::uint64_t id) {
+        const auto from = base.sm.host(id)->state;
+        const auto ff = base.sm.host(id)->failed_from;
+        for (auto to : m::all_host_states()) {
+            BOOST_TEST_CONTEXT(m::to_string(from) << " (failed from " << m::to_string(ff) << ") -> "
+                                                  << m::to_string(to)) {
+                harness h = base;
+                const auto events = h.sm.host(id)->events.size();
+                const auto r = h.move(id, from, to);
+                const bool want = m::allowed_transition(from, to, ff);
+                BOOST_TEST(r.ok() == want, r.detail);
+                const auto* rec = h.sm.host(id);
+                if (want) {
+                    BOOST_TEST(rec->state == to);
+                    BOOST_TEST_REQUIRE(rec->events.size() == events + 1);
+                    BOOST_TEST(rec->events.back().from == from);
+                    BOOST_TEST(rec->events.back().to == to);
+                    BOOST_TEST(rec->version == rec->events.size());
+                    // The same command again finds the host moved: a step
+                    // resumed after a leader change does not move it twice.
+                    const auto again = h.move(id, from, to);
+                    BOOST_TEST(!again.ok());
+                    BOOST_TEST(h.sm.host(id)->events.size() == events + 1);
+                } else {
+                    BOOST_TEST(r.status == m::registry_status::transition_not_allowed);
+                    BOOST_TEST(rec->state == from);
+                    // A refusal changes nothing but the clock.
+                    harness unchanged = base;
+                    unchanged.now = h.now;
+                    unchanged.run(m::discard_unclaimed_command{.mac = mac_of(999999)});
+                    BOOST_TEST((h.sm.hosts() == unchanged.sm.hosts()));
+                }
+            }
+        }
+    };
+    for (auto s : m::all_host_states()) {
+        if (s == failed) {
+            continue;
+        }
+        harness h;
+        const auto id = h.reach(s, machine++);
+        check_from(h, id);
+    }
+    for (auto s : m::all_host_states()) {
+        if (s == failed || s == retired) {
+            continue;
+        }
+        harness h;
+        const auto id = h.failed_from(s, machine++);
+        check_from(h, id);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_stale_from_state_is_refused_with_where_the_host_is) {
+    harness h;
+    const auto id = h.reach(booting, 1);
+    const auto r = h.move(id, registered, discovered);
+    BOOST_TEST((r.status == m::registry_status::wrong_state));
+    BOOST_TEST((r.state == booting));
+    BOOST_TEST(h.move(77, registered, discovered).status == m::registry_status::not_found);
+    // A named version that moved on is refused too.
+    m::transition_command c{.host_id = id, .from = booting, .to = enrolling, .expected_version = 1};
+    BOOST_TEST((h.run(c).status == m::registry_status::version_mismatch));
+}
+
+BOOST_AUTO_TEST_CASE(registration_checks_the_record) {
+    harness h;
+    auto base = [] {
+        m::register_host_command c;
+        c.identity = identity_of(1);
+        c.power = {.driver = m::power_driver::simulated};
+        return c;
+    };
+    auto refused = [&](m::register_host_command c) {
+        const auto r = h.run(c);
+        BOOST_TEST((r.status == m::registry_status::invalid_parameter));
+        return r.detail;
+    };
+    auto c = base();
+    c.cls = m::host_class::diskless;
+    BOOST_TEST(refused(c).find("diskless") != std::string::npos);
+    c = base();
+    c.role = m::host_role::vm_host;
+    BOOST_TEST(refused(c).find("antikythera") != std::string::npos);
+    c = base();
+    c.power.driver = m::power_driver::helm;
+    BOOST_TEST(refused(c).find("helm") != std::string::npos);
+    c = base();
+    c.power = {.driver = m::power_driver::redfish, .address = "https://10.0.0.5"};
+    BOOST_TEST(refused(c).find("redfish") != std::string::npos);
+    c = base();
+    c.power = {.driver = m::power_driver::ipmi, .address = "10.0.0.5"};
+    BOOST_TEST(refused(c).find("ipmi") != std::string::npos);
+    c = base();
+    c.identity.macs.clear();
+    BOOST_TEST(refused(c).find("MAC") != std::string::npos);
+    c = base();
+    c.identity.macs = {"02:00:00:00:00:0A"};
+    BOOST_TEST(refused(c).find("canonical") != std::string::npos);
+    c = base();
+    c.identity.macs = {mac_of(1), mac_of(1)};
+    BOOST_TEST(refused(c).find("twice") != std::string::npos);
+    c = base();
+    c.identity.ek_hash = {1, 2, 3};
+    BOOST_TEST(refused(c).find("SHA-256") != std::string::npos);
+    c = base();
+    c.image_id = 5;
+    BOOST_TEST(refused(c).find("no image") != std::string::npos);
+    c = base();
+    c.boot_node = "bn-1";
+    BOOST_TEST(refused(c).find("no boot node") != std::string::npos);
+    // None of those used an id.
+    BOOST_TEST(h.sm.next_host_id() == 1U);
+
+    // A vm_host on helm, and a storage host on redfish, are fine.
+    c = base();
+    c.role = m::host_role::vm_host;
+    c.kind = m::host_kind::antikythera;
+    c.power.driver = m::power_driver::helm;
+    auto r = h.run(c);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(r.id == 1U);
+    BOOST_TEST((h.sm.host(1)->events.front().kind == m::event_kind::registered));
+    c = base();
+    c.identity = identity_of(2);
+    c.power = {.driver = m::power_driver::redfish,
+               .address = "https://10.0.0.6",
+               .credentials = {9, 9, 9},
+               .certificate_pin = hash_of(6)};
+    r = h.run(c);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(r.id == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(live_hosts_never_share_an_identity_and_ids_are_never_reused) {
+    harness h;
+    const auto first = h.register_machine(1);
+    BOOST_TEST_REQUIRE(first.ok());
+
+    // Any shared part is refused, naming the holder.
+    for (int part = 0; part < 3; ++part) {
+        auto id = identity_of(2);
+        if (part == 0) {
+            id.ek_hash = identity_of(1).ek_hash;
+        } else if (part == 1) {
+            id.macs.push_back(mac_of(1, 1));
+        } else {
+            id.serial = "SN-1";
+        }
+        m::register_host_command c;
+        c.identity = id;
+        c.power = {.driver = m::power_driver::simulated};
+        const auto r = h.run(c);
+        BOOST_TEST((r.status == m::registry_status::identity_in_use));
+        BOOST_TEST(r.id == first.id);
+    }
+    BOOST_TEST((h.sm.host_by_mac(mac_of(1, 1)) == first.id));
+    BOOST_TEST((h.sm.host_by_ek(identity_of(1).ek_hash) == first.id));
+    BOOST_TEST((h.sm.host_by_serial("SN-1") == first.id));
+
+    // A lost host still holds its identity; retired, it is a tombstone and
+    // the same machine registered again gets a new id (Requirement 1.6).
+    h.walk(first.id, {discovered, booting, enrolling, checking, lost});
+    BOOST_TEST(!h.register_machine(1).ok());
+    h.walk(first.id, {retired});
+    BOOST_TEST(!h.sm.host_by_mac(mac_of(1)).has_value());
+    const auto again = h.register_machine(1);
+    BOOST_TEST_REQUIRE(again.ok(), again.detail);
+    BOOST_TEST(again.id == 2U);
+    const auto* tomb = h.sm.host(first.id);
+    BOOST_TEST_REQUIRE(tomb != nullptr);
+    BOOST_TEST((tomb->state == retired));
+    BOOST_TEST(tomb->events.size() == 7U);
+    BOOST_TEST((h.sm.host_by_mac(mac_of(1)) == again.id));
+
+    // Ids keep growing across a snapshot.
+    sm_type copy;
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST(copy.next_host_id() == 3U);
+    BOOST_TEST((copy.host_by_mac(mac_of(1)) == again.id));
+    BOOST_TEST((copy.get_state() == h.sm.get_state()));
+}
+
+BOOST_AUTO_TEST_CASE(updates_follow_the_state_and_keep_credentials_out_of_history) {
+    harness h;
+    const auto id = h.register_machine(1).id;
+    const m::bytes secret = {'k', 'm', 's', '-', 'c', 'i', 'p', 'h', 'e', 'r'};
+
+    m::update_host_command u{.host_id = id};
+    u.power = m::power_settings{
+        .driver = m::power_driver::ipmi, .address = "10.9.8.7", .credentials = secret};
+    auto r = h.run(u);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(h.sm.host(id)->power.credentials == secret);
+    for (const auto& e : h.sm.host(id)->events) {
+        BOOST_TEST(e.detail.find("10.9.8.7") == std::string::npos);
+        BOOST_TEST(e.detail.find("kms-cipher") == std::string::npos);
+    }
+    BOOST_TEST(h.sm.host(id)->events.back().detail == "ipmi driver settings");
+
+    // The same values again change nothing and add no event.
+    const auto events = h.sm.host(id)->events.size();
+    r = h.run(u);
+    BOOST_TEST(r.existing);
+    BOOST_TEST(h.sm.host(id)->events.size() == events);
+
+    // A stale version is refused.
+    m::update_host_command stale{.host_id = id, .expected_version = 1};
+    stale.boot_node = "";
+    BOOST_TEST((h.run(stale).status == m::registry_status::version_mismatch));
+
+    // Identity before enrollment: fine. After: refused.
+    m::update_host_command ident{.host_id = id};
+    ident.identity = identity_of(5);
+    BOOST_TEST_REQUIRE(h.run(ident).ok());
+    BOOST_TEST((h.sm.host_by_mac(mac_of(5)) == id));
+    BOOST_TEST(!h.sm.host_by_mac(mac_of(1)).has_value());
+    h.walk(id, {discovered, booting, enrolling});
+    ident.identity = identity_of(6);
+    BOOST_TEST((h.run(ident).status == m::registry_status::wrong_state));
+
+    // A role change waits for drained.
+    m::update_host_command role{.host_id = id};
+    role.placement = m::host_placement{.cls = m::host_class::storage,
+                                       .role = m::host_role::s3_storage,
+                                       .kind = m::host_kind::linux_host};
+    BOOST_TEST((h.run(role).status == m::registry_status::wrong_state));
+    h.walk(id, {checking, ready, in_service, cordoned, draining, drained});
+    r = h.run(role);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST((h.sm.host(id)->role == m::host_role::s3_storage));
+
+    // Retired hosts do not change.
+    h.walk(id, {wiping, retired});
+    m::update_host_command late{.host_id = id};
+    late.boot_node = "";
+    BOOST_TEST((h.run(late).status == m::registry_status::wrong_state));
+}
+
+BOOST_AUTO_TEST_CASE(failure_records_why_and_retry_returns_where_it_was) {
+    harness h;
+    const auto id = h.reach(booting, 1);
+    m::transition_command fail{.host_id = id, .from = booting, .to = failed};
+    BOOST_TEST((h.run(fail).status == m::registry_status::invalid_parameter));
+    fail.reason = "BMC unreachable";
+    BOOST_TEST_REQUIRE(h.run(fail).ok());
+    const auto* rec = h.sm.host(id);
+    BOOST_TEST((rec->failed_from == booting));
+    BOOST_TEST(rec->failure_reason == "BMC unreachable");
+    BOOST_TEST(rec->events.back().detail == "BMC unreachable");
+    // Only back to booting; not lost (booting is before enrollment).
+    BOOST_TEST(!h.move(id, failed, enrolling).ok());
+    BOOST_TEST(!h.move(id, failed, lost).ok());
+    BOOST_TEST_REQUIRE(h.move(id, failed, booting).ok());
+    BOOST_TEST(h.sm.host(id)->failure_reason.empty());
+    BOOST_TEST((h.sm.host(id)->failed_from == failed));
+
+    // Failed after enrollment: lost is open.
+    const auto other = h.failed_from(in_service, 2);
+    BOOST_TEST(h.move(other, failed, lost).ok());
+}
+
+BOOST_AUTO_TEST_CASE(enrollment_records_the_certificate_and_pins_firmware_once) {
+    harness h;
+    const auto id = h.reach(enrolling, 1);
+    // Checking needs the certificate; other transitions may not carry one.
+    m::transition_command c{.host_id = id, .from = enrolling, .to = checking};
+    BOOST_TEST((h.run(c).status == m::registry_status::invalid_parameter));
+    c.certificate_serial = "01";
+    c.pinned_pcrs = {{0, hash_of(1)}, {7, hash_of(7)}};
+    BOOST_TEST_REQUIRE(h.run(c).ok());
+    BOOST_TEST(h.sm.host(id)->certificate_serial == "01");
+    BOOST_TEST(h.sm.host(id)->pinned_pcrs.size() == 2U);
+    m::transition_command bad{.host_id = id, .from = checking, .to = ready};
+    bad.certificate_serial = "02";
+    BOOST_TEST((h.run(bad).status == m::registry_status::invalid_parameter));
+    h.walk(id, {ready, in_service});
+
+    // Renewal.
+    BOOST_TEST(h.run(m::set_certificate_command{.host_id = id, .certificate_serial = "02"}).ok());
+    BOOST_TEST(h.sm.host(id)->certificate_serial == "02");
+    BOOST_TEST((h.sm.host(id)->events.back().kind == m::event_kind::certificate));
+    BOOST_TEST(
+        h.run(m::set_certificate_command{.host_id = id, .certificate_serial = "02"}).existing);
+
+    // Reprovision: the same pins pass, different ones are refused.
+    h.walk(id, {cordoned, draining, drained, booting, enrolling});
+    BOOST_TEST(
+        (h.run(m::set_certificate_command{.host_id = id, .certificate_serial = "03"}).status ==
+         m::registry_status::wrong_state));
+    c.certificate_serial = "04";
+    c.pinned_pcrs = {{0, hash_of(1)}, {7, hash_of(8)}};
+    BOOST_TEST((h.run(c).status == m::registry_status::invalid_parameter));
+    c.pinned_pcrs = {{0, hash_of(1)}, {7, hash_of(7)}};
+    BOOST_TEST(h.run(c).ok());
+    BOOST_TEST(h.sm.host(id)->certificate_serial == "04");
+}
+
+BOOST_AUTO_TEST_CASE(images_and_boot_nodes) {
+    harness h;
+    m::put_image_command img{.name = "khold-2026.11",
+                             .role = m::host_role::khold,
+                             .kind = m::host_kind::linux_host,
+                             .s3_bucket = "images",
+                             .s3_key = "khold/2026.11.efi",
+                             .digest = hash_of(1),
+                             .pcr11 = hash_of(2)};
+    auto r = h.run(img);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    const auto image_id = r.id;
+    r = h.run(img);
+    BOOST_TEST((r.ok() && r.existing && r.id == image_id));
+    auto other = img;
+    other.digest = hash_of(3);
+    BOOST_TEST((h.run(other).status == m::registry_status::image_exists));
+    auto vm = img;
+    vm.name = "vm";
+    vm.role = m::host_role::vm_host;
+    BOOST_TEST((h.run(vm).status == m::registry_status::invalid_parameter));
+
+    BOOST_TEST((
+        h.run(m::put_boot_node_command{.id = "BN", .certificate_fingerprint = hash_of(9)}).status ==
+        m::registry_status::invalid_parameter));
+    r = h.run(m::put_boot_node_command{
+        .id = "bn-1.az1", .certificate_fingerprint = hash_of(9), .address = "10.0.0.2"});
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(h.run(m::boot_node_seen_command{.id = "bn-1.az1"}).ok());
+    BOOST_TEST(h.sm.boot_node("bn-1.az1")->last_seen_ms == h.now);
+
+    // A host boots the image through the boot node; neither can go while
+    // it is not retired. An s3_storage host cannot boot a khold image.
+    const auto id = h.register_machine(1).id;
+    m::update_host_command u{.host_id = id};
+    u.image_id = image_id;
+    u.boot_node = "bn-1.az1";
+    BOOST_TEST_REQUIRE(h.run(u).ok());
+    const auto s3 = h.register_machine(2, m::host_role::s3_storage).id;
+    m::update_host_command wrong{.host_id = s3};
+    wrong.image_id = image_id;
+    BOOST_TEST((h.run(wrong).status == m::registry_status::invalid_parameter));
+    BOOST_TEST((h.run(m::delete_image_command{.image_id = image_id}).status ==
+                m::registry_status::in_use));
+    BOOST_TEST((h.run(m::remove_boot_node_command{.id = "bn-1.az1"}).status ==
+                m::registry_status::in_use));
+    h.walk(id, {discovered, booting, enrolling, checking, lost, retired});
+    BOOST_TEST(h.run(m::delete_image_command{.image_id = image_id}).ok());
+    BOOST_TEST(h.run(m::remove_boot_node_command{.id = "bn-1.az1"}).ok());
+    // Image ids are not reused either.
+    img.name = "khold-2026.12";
+    BOOST_TEST(h.run(img).id == image_id + 1);
+}
+
+BOOST_AUTO_TEST_CASE(unclaimed_reports_expire_and_are_bounded) {
+    harness h;
+    const auto host = h.register_machine(1).id;
+    // A MAC a host claims is not stored.
+    auto r = h.run(m::report_unclaimed_command{.mac = mac_of(1)});
+    BOOST_TEST((r.ok() && r.existing && r.id == host));
+    BOOST_TEST(h.sm.unclaimed().empty());
+
+    r = h.run(m::report_unclaimed_command{
+        .mac = mac_of(50), .macs = {mac_of(50)}, .serial = "SN-50", .ek_hash = hash_of(50)});
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    r = h.run(m::report_unclaimed_command{.mac = mac_of(50), .serial = "SN-50"});
+    BOOST_TEST(h.sm.unclaimed().at(mac_of(50)).reports == 2U);
+    BOOST_TEST((h.run(m::report_unclaimed_command{.mac = "02-00-00-00-00-32"}).status ==
+                m::registry_status::invalid_parameter));
+
+    // Seven days after the last report it is gone.
+    h.now += m::unclaimed_lifetime_ms;
+    h.run(m::discard_unclaimed_command{.mac = mac_of(999)});
+    BOOST_TEST(h.sm.unclaimed().empty());
+
+    // A flood of invented MACs stops at the cap.
+    std::size_t refused = 0;
+    for (std::size_t i = 0; i < m::max_unclaimed_reports + 10; ++i) {
+        refused += h.run(m::report_unclaimed_command{.mac = mac_of(100000 + i)}).status ==
+                           m::registry_status::full
+                       ? 1
+                       : 0;
+    }
+    BOOST_TEST(h.sm.unclaimed().size() == m::max_unclaimed_reports);
+    BOOST_TEST(refused == 10U);
+    BOOST_TEST(h.run(m::discard_unclaimed_command{.mac = mac_of(100000)}).ok());
+}
+
+BOOST_AUTO_TEST_CASE(client_tokens_answer_retries_with_the_first_result) {
+    harness h;
+    m::register_host_command c;
+    c.identity = identity_of(1);
+    c.power = {.driver = m::power_driver::simulated};
+    const auto first = h.sm.apply(
+        m::encode_command({.now_ms = 10, .client_token = "t-1", .actor = "alice", .op = c}), 1);
+    // The retry comes through another leader with another clock.
+    const auto retry = h.sm.apply(
+        m::encode_command({.now_ms = 99, .client_token = "t-1", .actor = "alice", .op = c}), 2);
+    BOOST_TEST((first == retry));
+    BOOST_TEST(h.sm.hosts().size() == 1U);
+    // The same token on anything else is refused.
+    auto c2 = c;
+    c2.identity = identity_of(2);
+    auto r = m::decode_result(h.sm.apply(
+        m::encode_command({.now_ms = 100, .client_token = "t-1", .actor = "alice", .op = c2}), 3));
+    BOOST_TEST((r.status == m::registry_status::token_mismatch));
+    r = m::decode_result(h.sm.apply(
+        m::encode_command({.now_ms = 100, .client_token = "t-1", .actor = "bob", .op = c}), 4));
+    BOOST_TEST((r.status == m::registry_status::token_mismatch));
+    BOOST_TEST(h.sm.client_token_count() == 1U);
+
+    // A day later the token has expired: the command applies again (and
+    // finds the machine registered).
+    r = m::decode_result(
+        h.sm.apply(m::encode_command({.now_ms = 100 + m::client_token_lifetime_ms + 1,
+                                      .client_token = "t-1",
+                                      .actor = "alice",
+                                      .op = c}),
+                   5));
+    BOOST_TEST((r.status == m::registry_status::identity_in_use));
+}
+
+BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
+    std::vector<m::registry_operation> ops;
+    m::register_host_command reg;
+    reg.identity = identity_of(1);
+    reg.power = {.driver = m::power_driver::redfish,
+                 .address = "https://bmc",
+                 .credentials = {1, 2},
+                 .certificate_pin = hash_of(3)};
+    reg.image_id = 4;
+    reg.boot_node = "bn";
+    ops.emplace_back(reg);
+    m::update_host_command upd{.host_id = 3, .expected_version = 9};
+    upd.placement = m::host_placement{};
+    upd.identity = identity_of(2);
+    upd.power = reg.power;
+    upd.image_id = 0;
+    upd.boot_node = "";
+    ops.emplace_back(upd);
+    ops.emplace_back(m::update_host_command{.host_id = 1});
+    ops.emplace_back(m::transition_command{.host_id = 3,
+                                           .from = enrolling,
+                                           .to = checking,
+                                           .expected_version = 2,
+                                           .reason = "r",
+                                           .certificate_serial = "ab",
+                                           .pinned_pcrs = {{0, hash_of(0)}, {7, hash_of(7)}}});
+    ops.emplace_back(m::set_certificate_command{.host_id = 3, .certificate_serial = "cd"});
+    ops.emplace_back(m::put_image_command{.name = "i",
+                                          .role = m::host_role::vm_host,
+                                          .kind = m::host_kind::antikythera,
+                                          .s3_bucket = "b",
+                                          .s3_key = "k",
+                                          .digest = hash_of(1),
+                                          .pcr11 = hash_of(2)});
+    ops.emplace_back(m::delete_image_command{.image_id = 8});
+    ops.emplace_back(m::put_boot_node_command{
+        .id = "bn", .certificate_fingerprint = hash_of(5), .address = "a"});
+    ops.emplace_back(m::boot_node_seen_command{.id = "bn"});
+    ops.emplace_back(m::remove_boot_node_command{.id = "bn"});
+    ops.emplace_back(m::report_unclaimed_command{.mac = mac_of(1),
+                                                 .macs = {mac_of(1), mac_of(2)},
+                                                 .serial = "s",
+                                                 .ek_hash = hash_of(1),
+                                                 .boot_node = "bn"});
+    ops.emplace_back(m::discard_unclaimed_command{.mac = mac_of(1)});
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 1);
+
+    std::mt19937_64 rng(42);
+    sm_type a;
+    sm_type b;
+    std::uint64_t index = 0;
+    std::size_t invalid = 0;
+    for (const auto& op : ops) {
+        const m::registry_command c{.now_ms = 5, .client_token = "tok", .actor = "me", .op = op};
+        const auto bytes = m::encode_command(c);
+        BOOST_TEST((m::decode_command(bytes) == c));
+        // Every truncation, and seeded mutations, decode to `invalid` or
+        // apply; nothing throws, and two replicas agree.
+        for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
+            std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));
+            const auto r = m::decode_result(a.apply(t, ++index));
+            BOOST_TEST((r.status == m::registry_status::invalid));
+            b.apply(t, index);
+            ++invalid;
+        }
+        for (int i = 0; i < 300; ++i) {
+            auto mutated = bytes;
+            const auto flips = 1 + rng() % 4;
+            for (std::size_t f = 0; f < flips; ++f) {
+                mutated[rng() % mutated.size()] = static_cast<std::byte>(rng() & 0xFFU);
+            }
+            std::vector<std::byte> ra;
+            BOOST_CHECK_NO_THROW(ra = a.apply(mutated, ++index));
+            BOOST_TEST((ra == b.apply(mutated, index)));
+        }
+    }
+    BOOST_TEST(invalid > 100U);
+    BOOST_TEST((a.get_state() == b.get_state()));
+    sm_type c;
+    c.restore_from_snapshot(a.get_state(), index);
+    BOOST_TEST((c.get_state() == a.get_state()));
+    BOOST_CHECK_THROW(c.restore_from_snapshot({std::byte{9}}, 1), m::registry_codec_error);
+}
+
+// ---- the property test ------------------------------------------------------
+
+namespace {
+
+/// Random operations a leader might propose, chosen against the leader's
+/// view so most are plausible and some are stale or wrong.
+class operation_generator {
+public:
+    explicit operation_generator(std::uint64_t seed) : _rng(seed) {}
+
+    auto next(const sm_type& view) -> m::registry_operation {
+        const auto roll = pick(100);
+        std::vector<std::uint64_t> live;
+        for (const auto& [id, h] : view.hosts()) {
+            if (h.state != retired) {
+                live.push_back(id);
+            }
+        }
+        if (roll < 12 || live.empty()) {
+            m::register_host_command c;
+            const auto machine = 1 + pick(machines);
+            const auto role = static_cast<m::host_role>(1 + pick(3));
+            c.role = role;
+            c.kind = role == m::host_role::vm_host || pick(4) == 0 ? m::host_kind::antikythera
+                                                                   : m::host_kind::linux_host;
+            c.cls = role == m::host_role::vm_host && pick(2) == 0 ? m::host_class::diskless
+                                                                  : m::host_class::storage;
+            c.identity = identity_of(machine);
+            c.power = {.driver = c.kind == m::host_kind::antikythera && pick(2) == 0
+                                     ? m::power_driver::helm
+                                     : m::power_driver::simulated};
+            return c;
+        }
+        const auto id = live[pick(live.size())];
+        const auto& h = *view.host(id);
+        if (roll < 80) {
+            return transition(h);
+        }
+        if (roll < 84) {
+            m::update_host_command u{.host_id = id};
+            if (pick(2) == 0) {
+                u.power = m::power_settings{.driver = m::power_driver::ipmi,
+                                            .address = "10.0.0." + std::to_string(pick(9)),
+                                            .credentials = hash_of(pick(5))};
+            } else {
+                u.boot_node = pick(3) == 0 ? "" : "bn-" + std::to_string(pick(2));
+            }
+            if (pick(5) == 0) {
+                u.identity = identity_of(1 + pick(machines));
+            }
+            return u;
+        }
+        if (roll < 87) {
+            return m::set_certificate_command{.host_id = id,
+                                              .certificate_serial = std::to_string(pick(1000))};
+        }
+        if (roll < 90) {
+            return m::put_boot_node_command{.id = "bn-" + std::to_string(pick(2)),
+                                            .certificate_fingerprint = hash_of(pick(2))};
+        }
+        if (roll < 95) {
+            return m::report_unclaimed_command{.mac = mac_of(1 + pick(machines * 2))};
+        }
+        return m::boot_node_seen_command{.id = "bn-" + std::to_string(pick(3))};
+    }
+
+    auto pick(std::size_t n) -> std::size_t { return static_cast<std::size_t>(_rng() % n); }
+
+private:
+    static constexpr std::size_t machines = 24;
+
+    auto transition(const m::host_record& h) -> m::transition_command {
+        std::vector<m::host_state> targets;
+        for (auto to : m::all_host_states()) {
+            if (to != failed && m::allowed_transition(h.state, to, h.failed_from)) {
+                targets.push_back(to);
+            }
+        }
+        m::host_state to = failed;
+        const auto r = pick(100);
+        // Lost and retired end a host's walk; keep them rarer than the
+        // moves that go on, so the late states are reached often.
+        if (targets.size() > 1 && pick(4) != 0) {
+            std::erase(targets, lost);
+        }
+        if (r < 5 || targets.empty()) {
+            to = static_cast<m::host_state>(1 + pick(m::last_host_state));  // anything
+        } else if (r < 13 && h.state != failed) {
+            to = failed;
+        } else if (h.state == drained && pick(2) == 0) {
+            // Toward retirement as often as back to booting, so the wipe
+            // path is walked as much as reprovisioning.
+            to = wiping;
+        } else {
+            to = targets[pick(targets.size())];
+        }
+        m::transition_command c{.host_id = h.host_id, .from = h.state, .to = to};
+        // Mostly what a workflow step sends: the version it read, so a
+        // re-proposal after a leader change cannot apply twice even if the
+        // host came back to the same state in between.
+        if (pick(5) != 0) {
+            c.expected_version = h.version;
+        }
+        if (to == failed) {
+            c.reason = "injected driver failure";
+        }
+        if (h.state == enrolling && to == checking) {
+            c.certificate_serial = std::to_string(1000 + pick(1000));
+            c.pinned_pcrs = {{0, hash_of(h.host_id)}, {7, hash_of(h.host_id + 7)}};
+        }
+        if (pick(10) == 0) {
+            c.from = static_cast<m::host_state>(1 + pick(m::last_host_state));  // stale
+        }
+        return c;
+    }
+
+    std::mt19937_64 _rng;
+};
+
+/// A client request and every log position it was committed at.
+struct request {
+    m::registry_command command;
+    std::vector<std::size_t> committed;
+};
+
+/// Replays a host's history through the table, as an independent check
+/// that the registry never took a move the table forbids.
+auto replay_fault(const m::host_record& h) -> std::optional<std::string> {
+    if (h.events.empty() || h.events.front().kind != m::event_kind::registered) {
+        return "history does not start with registration";
+    }
+    m::host_state state = registered;
+    m::host_state failed_from = failed;
+    std::int64_t last = 0;
+    for (std::size_t i = 0; i < h.events.size(); ++i) {
+        const auto& e = h.events[i];
+        if (e.seq != i + 1) {
+            return "event sequence has a gap";
+        }
+        if (e.time_ms < last) {
+            return "event time went backwards";
+        }
+        last = e.time_ms;
+        if (e.from != state) {
+            return "event " + std::to_string(e.seq) + " starts from the wrong state";
+        }
+        if (e.kind == m::event_kind::transition) {
+            if (!m::allowed_transition(state, e.to, failed_from)) {
+                return "event " + std::to_string(e.seq) + " is not in the table";
+            }
+            failed_from = e.to == failed ? state : failed;
+            state = e.to;
+        } else if (e.to != state || (i > 0 && e.kind == m::event_kind::registered)) {
+            return "event " + std::to_string(e.seq) + " changes state outside a transition";
+        }
+    }
+    if (state != h.state || (h.state == failed && failed_from != h.failed_from)) {
+        return "history does not end in the host's state";
+    }
+    if (h.version != h.events.size()) {
+        return "version is not the number of changes";
+    }
+    return std::nullopt;
+}
+
+auto identity_fault(const sm_type& sm) -> std::optional<std::string> {
+    std::map<std::string, std::uint64_t> macs;
+    std::map<m::bytes, std::uint64_t> eks;
+    std::map<std::string, std::uint64_t> serials;
+    for (const auto& [id, h] : sm.hosts()) {
+        if (h.state == retired) {
+            if (sm.host_by_mac(h.identity.macs.front()) == id) {
+                return "a tombstone is still indexed";
+            }
+            continue;
+        }
+        for (const auto& mac : h.identity.macs) {
+            if (!macs.emplace(mac, id).second) {
+                return "two live hosts share " + mac;
+            }
+            if (sm.host_by_mac(mac) != id) {
+                return "the MAC index is wrong";
+            }
+        }
+        if (!eks.emplace(h.identity.ek_hash, id).second) {
+            return "two live hosts share an EK";
+        }
+        if (!serials.emplace(h.identity.serial, id).second) {
+            return "two live hosts share a serial";
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
+    std::set<std::pair<m::host_state, m::host_state>> taken;
+    std::size_t leader_changes = 0;
+    std::size_t retried_twice_committed = 0;
+    std::size_t restores = 0;
+    std::size_t retired_hosts = 0;
+    for (std::uint64_t seed = 1; seed <= 16; ++seed) {
+        BOOST_TEST_CONTEXT("seed " << seed) {
+            operation_generator gen(seed);
+            std::vector<std::vector<std::byte>> log;
+            std::vector<request> requests;
+            std::vector<std::size_t> in_flight;  // request ids the leader holds
+            // The view applies each entry as it commits; it is what the
+            // leader proposes against and what answers the clients.
+            sm_type view;
+            std::vector<m::registry_result> results;
+            // Followers apply at their own pace and restart from snapshots.
+            std::vector<std::unique_ptr<sm_type>> followers;
+            std::vector<std::size_t> applied(3, 0);
+            for (int i = 0; i < 3; ++i) {
+                followers.push_back(std::make_unique<sm_type>());
+            }
+            std::int64_t now = 1'000'000;
+            std::int64_t skew = 0;
+            std::map<std::uint64_t, std::vector<m::host_event>> seen_history;
+
+            auto commit = [&](std::size_t req) {
+                requests[req].committed.push_back(log.size());
+                log.push_back(m::encode_command(requests[req].command));
+                results.push_back(m::decode_result(view.apply(log.back(), log.size())));
+                const auto& r = results.back();
+                if (const auto* t = std::get_if<m::transition_command>(&requests[req].command.op);
+                    t != nullptr && r.ok()) {
+                    taken.emplace(t->from, t->to);
+                }
+            };
+
+            for (int step = 0; step < 1500; ++step) {
+                const auto what = gen.pick(100);
+                if (what < 45) {
+                    now += static_cast<std::int64_t>(1 + gen.pick(120'000));
+                    m::registry_command c{
+                        .now_ms = now + skew,
+                        .client_token =
+                            gen.pick(10) < 7 ? "tok-" + std::to_string(requests.size()) : "",
+                        .actor = gen.pick(2) == 0 ? "workflow" : "operator",
+                        .op = gen.next(view)};
+                    requests.push_back({.command = std::move(c), .committed = {}});
+                    in_flight.push_back(requests.size() - 1);
+                } else if (what < 80) {
+                    if (!in_flight.empty()) {
+                        commit(in_flight.front());
+                        in_flight.erase(in_flight.begin());
+                    }
+                } else if (what < 85) {
+                    // Leader change: each held entry either made it into
+                    // the log or was lost; its client never heard back and
+                    // retries through the new leader, whose clock may be
+                    // behind.
+                    ++leader_changes;
+                    skew = -static_cast<std::int64_t>(gen.pick(5000));
+                    auto held = std::move(in_flight);
+                    in_flight.clear();
+                    for (auto req : held) {
+                        if (gen.pick(2) == 0) {
+                            commit(req);
+                        }
+                    }
+                    for (auto req : held) {
+                        now += 1;
+                        requests[req].command.now_ms = now + skew;
+                        in_flight.push_back(req);
+                    }
+                } else if (what < 97) {
+                    const auto f = gen.pick(followers.size());
+                    const auto upto = std::min(log.size(), applied[f] + 1 + gen.pick(20));
+                    for (; applied[f] < upto; ++applied[f]) {
+                        followers[f]->apply(log[applied[f]], applied[f] + 1);
+                    }
+                } else {
+                    // A follower restarts from another's snapshot.
+                    ++restores;
+                    const auto from = gen.pick(followers.size());
+                    const auto to = gen.pick(followers.size());
+                    auto fresh = std::make_unique<sm_type>();
+                    fresh->restore_from_snapshot(followers[from]->get_state(), applied[from]);
+                    applied[to] = applied[from];
+                    followers[to] = std::move(fresh);
+                }
+
+                // History only ever grows.
+                if (step % 50 == 0) {
+                    for (const auto& [id, h] : view.hosts()) {
+                        auto& old = seen_history[id];
+                        BOOST_TEST_REQUIRE(old.size() <= h.events.size());
+                        BOOST_TEST_REQUIRE(std::equal(old.begin(), old.end(), h.events.begin()),
+                                           "host " << id << " history was rewritten");
+                        old = h.events;
+                    }
+                }
+            }
+
+            // Drain: commit what is held, catch every follower up.
+            for (auto req : in_flight) {
+                commit(req);
+            }
+            for (std::size_t f = 0; f < followers.size(); ++f) {
+                for (; applied[f] < log.size(); ++applied[f]) {
+                    followers[f]->apply(log[applied[f]], applied[f] + 1);
+                }
+                BOOST_TEST((followers[f]->get_state() == view.get_state()));
+            }
+
+            // A request committed more than once answered the same each
+            // time when it had a token; without one, a transition that
+            // named the version it read applied at most once.
+            for (const auto& req : requests) {
+                if (req.committed.size() < 2) {
+                    continue;
+                }
+                ++retried_twice_committed;
+                const auto& first = results[req.committed.front()];
+                for (auto pos : req.committed) {
+                    if (!req.command.client_token.empty()) {
+                        BOOST_TEST((results[pos] == first));
+                    } else if (const auto* t = std::get_if<m::transition_command>(&req.command.op);
+                               t != nullptr && t->expected_version != 0 &&
+                               pos != req.committed.front()) {
+                        BOOST_TEST(!(first.ok() && results[pos].ok()),
+                                   "a transition applied twice");
+                    }
+                }
+            }
+
+            // Ids: every id below the allocator was used exactly once.
+            BOOST_TEST(view.hosts().size() == view.next_host_id() - 1);
+            std::uint64_t expect = 1;
+            for (const auto& [id, h] : view.hosts()) {
+                BOOST_TEST(id == expect++);
+                BOOST_TEST(h.host_id == id);
+                const auto fault = replay_fault(h);
+                BOOST_TEST(!fault.has_value(), "host " << id << ": " << fault.value_or(""));
+                retired_hosts += h.state == retired ? 1 : 0;
+            }
+            const auto ident = identity_fault(view);
+            BOOST_TEST(!ident.has_value(), ident.value_or(""));
+        }
+    }
+
+    // Every allowed transition was taken somewhere.
+    std::size_t missing = 0;
+    for (auto from : m::all_host_states()) {
+        for (auto to : m::all_host_states()) {
+            bool allowed = false;
+            for (auto ff : m::all_host_states()) {
+                // A host fails from any state but these two.
+                if (ff != failed && ff != retired) {
+                    allowed = allowed || m::allowed_transition(from, to, ff);
+                }
+            }
+            if (allowed && !taken.contains({from, to})) {
+                ++missing;
+                BOOST_TEST_MESSAGE("never taken: " << m::to_string(from) << " -> "
+                                                   << m::to_string(to));
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE("transitions " << taken.size() << ", leader changes " << leader_changes
+                                      << ", committed twice " << retried_twice_committed
+                                      << ", restores " << restores << ", retired "
+                                      << retired_hosts);
+    BOOST_TEST(missing == 0U);
+    BOOST_TEST(leader_changes > 100U);
+    BOOST_TEST(retried_twice_committed > 50U);
+    BOOST_TEST(restores > 50U);
+    BOOST_TEST(retired_hosts > 5U);
+}

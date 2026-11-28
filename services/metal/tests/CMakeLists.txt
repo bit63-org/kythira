@@ -34,6 +34,13 @@ set_tests_properties(
     metal_node_self_test
     PROPERTIES LABELS "unit;metal;metal-module" TIMEOUT 60)
 
+# Task 2, Requirements 1.1-1.6: the host registry. The transition table,
+# the record rules, client tokens, the codec, and random operations through
+# a simulated log with leader changes and snapshot restores.
+kythira_metal_test(metal_registry_test metal_registry_test.cpp)
+set_tests_properties(metal_registry_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 8, Requirements 6.1-6.6, 9.1-9.2 and 16.2: TPM enrollment. The TPM
 # structures, MakeCredential and signatures against swtpm-recorded vectors
 # (metal_tpm_vectors.hpp, from tools/gen_swtpm_vectors.py) and a credential

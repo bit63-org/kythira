@@ -29,6 +29,8 @@ holds the start-time check.
 | Path | What | Task |
 |---|---|---|
 | `include/kythira/metal/metal_roles.hpp` | `KYTHIRA_METAL_ROLES`, the per-layer plan and the start-time check | 1 |
+| `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens | 2 |
+| `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
 | `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
 | `include/kythira/metal/enrollment.hpp` | begin/finish enrollment and renewal, the PCR policy (image PCR 11, provisioning PCR 15, firmware PCRs pinned at first boot), CSR and key-binding checks, enrollment windows | 8 |

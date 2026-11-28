@@ -19,12 +19,37 @@ is one PR unless noted.
     serves requests, as the other modules' did.
   - _Requirements: 15.1_
 
-- [ ] 2. Host registry state machine
-  - Host, rack, image, boot-node and unclaimed records; allowed
-    transitions; `host_id` allocator that never reuses; event history;
-    tombstones
+- [x] 2. Host registry state machine
+  - Host, image, boot-node and unclaimed records; allowed transitions;
+    `host_id` allocator that never reuses; event history; tombstones
   - Property tests over every transition with leader changes
-  - _Requirements: 1.1-1.7_
+  - Done: `registry.hpp` (`registry_state_machine`, a
+    `kythira::state_machine`) and `registry_codec.hpp`. All four record
+    kinds live in one registry group for now (design "State and
+    layout"). Transitions name the state they expect and may name the
+    version they read, so a step re-proposed after a leader change
+    applies at most once; client tokens (Requirement 2.3) answer a retry
+    with the first result. The clock is the leader's stamp in each
+    command. No two live hosts share an EK, MAC or serial; a retired
+    host is a tombstone. Firmware PCRs are pinned at the first
+    `enrolling → checking`, and a later enrollment with different values
+    is refused. The property test runs random operations through a
+    simulated log with leader changes (entries lost or kept, clients
+    retrying), followers restored from snapshots, and requires every
+    allowed transition taken, replicas byte-identical, ids never reused,
+    and every history append-only and replaying through the table.
+  - Rack records (Requirement 1.7) arrived in the spec after this was
+    built and are task 2b.
+  - _Requirements: 1.1-1.6_
+
+- [ ] 2b. Rack records
+  - `r/<rack_id>` records naming the network spine, in the catalog
+    group; a host names its rack (optional, operator-set, never
+    inferred); `RegisterRack`, `UpdateRack`, `DescribeRacks` with
+    `metal:` actions and CLI verbs; the EC2 server record carries the
+    host's rack and spine and follows an operator's change
+  - Property tests extended with rack operations
+  - _Requirements: 1.1, 1.7, 2.2, 8.1_
 
 - [ ] 3. Admin API, action table and CLI
   - JSON over HTTPS, SigV4, `metal:` actions, client tokens, every call
