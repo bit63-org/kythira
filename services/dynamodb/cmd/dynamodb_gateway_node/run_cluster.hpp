@@ -51,6 +51,7 @@
 #include <raft/persistence.hpp>
 #include <raft/record_segment_store.hpp>
 #include <raft/remote_segment_store.hpp>
+#include <raft/segment_store_move.hpp>
 #include <raft/segment_volume_keeper.hpp>
 #include <raft/segment_volume_placement.hpp>
 #include <raft/service_module.hpp>
@@ -837,6 +838,10 @@ public:
         if (_keeper.joinable()) {
             _keeper.join();
         }
+        // A store move finishes (or is refused) before the store goes.
+        if (_move_thread.joinable()) {
+            _move_thread.join();
+        }
         if (_migration) {
             _migration->stop();
         }
@@ -1065,6 +1070,9 @@ private:
                 _log(false, "migration: an evacuation targets this node; release withdrawn");
             }
         };
+        h._store_move = [this](const kythira::https::request& req, bool status) {
+            return store_move_route(req, status);
+        };
         h._log = [this](const std::string& m) { _log(false, m); };
         _migration = std::make_unique<migration_admin<typename runtime::host_type>>(
             _local->host(), _spec.self, _spec.voters.size(), _forward, std::move(h));
@@ -1131,27 +1139,43 @@ private:
         return a;
     }
 
-    /// The change log store when this node has no `segments` role: its
-    /// volume on a segment node, opened at the epoch its record names.
-    /// Null with the role (the runtime opens the local store).
+    /// The change log store, always behind a `movable_segment_store` so
+    /// an in-place store move (task 7) can swap what is underneath. A saved
+    /// record decides where it is: `@local` the node's own directory, a
+    /// volume that volume. Without one, the `segments` role keeps it local
+    /// (the co-located default) and a node without the role opens its first
+    /// placement.
     auto open_change_store() -> std::unique_ptr<kythira::segment_store> {
-        if (_cfg.roles.has(kythira::layers::role::segments)) {
-            return nullptr;
-        }
         auto a = saved_assignment();
-        if (!a) {
-            a = first_assignment();
+        const bool local = a ? a->_segment_node == kythira::k_local_volume
+                             : _cfg.roles.has(kythira::layers::role::segments);
+        std::unique_ptr<kythira::segment_store> inner;
+        if (local) {
+            inner = open_change_log(_cfg, _change_scratch);
+            const std::scoped_lock lock(_volume_mu);
+            _opened = a;
+        } else {
+            if (!a) {
+                a = first_assignment();
+            }
+            inner = open_volume_store(*a, std::chrono::seconds{60});
         }
-        if (a->_segment_node == kythira::k_local_volume) {
-            return nullptr;
-        }
-        return open_volume_store(*a, std::chrono::seconds{60});
+        auto movable = std::make_unique<kythira::movable_segment_store>(std::move(inner));
+        _movable = movable.get();
+        return movable;
     }
 
     /// Opens `a`'s volume, waiting up to `wait` for its segment node (one
-    /// that is not up yet), and makes it the volume this node watches.
-    auto open_volume_store(const kythira::volume_assignment& a, std::chrono::milliseconds wait)
+    /// that is not up yet). Without `watched` it is the volume this node
+    /// watches from the start; a store move passes a flag it raises when
+    /// it switches to the volume, so its target is watched from then on.
+    auto open_volume_store(const kythira::volume_assignment& a, std::chrono::milliseconds wait,
+                           std::shared_ptr<std::atomic<bool>> watched = nullptr)
         -> std::unique_ptr<kythira::remote_segment_store> {
+        const bool watch = watched == nullptr;
+        if (watch) {
+            watched = std::make_shared<std::atomic<bool>>(true);
+        }
         const auto node = kythira::segment_node_of(_cfg.cluster.segment_nodes, a._segment_node);
         const auto endpoint =
             node ? ddb::gateway_detail::parse_host_port(node->_endpoint) : std::nullopt;
@@ -1160,10 +1184,16 @@ private:
                                         " is not in KYTHIRA_DYNAMODB_SEGMENT_NODES");
         }
         kythira::segment_volume_transport transport =
-            [this, inner = ddb::make_volume_transport(_volume_client, *endpoint)](
+            [this, watched, inner = ddb::make_volume_transport(_volume_client, *endpoint)](
                 std::vector<std::byte> request) {
                 auto r = inner(std::move(request));
-                _volume_reachable.store(r.has_value(), std::memory_order_release);
+                // Only the watched volume speaks for the change log: a
+                // move's target before it switches, or the volume a move
+                // left, says nothing about the one in use. A silence of the
+                // watched one is what makes this node shed its leadership.
+                if (watched->load(std::memory_order_acquire)) {
+                    _volume_reachable.store(r.has_value(), std::memory_order_release);
+                }
                 return r;
             };
         const auto deadline = std::chrono::steady_clock::now() + wait;
@@ -1186,14 +1216,178 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds{500});
             }
         }
+        if (!watch) {
+            return remote;
+        }
         {
             const std::scoped_lock lock(_volume_mu);
             _remote = remote.get();
             _opened = a;
+            _watched = std::move(watched);
         }
         _log(false, "change log on volume " + a._volume + " epoch " + std::to_string(a._epoch) +
                         " at segment node " + node->_id + " (" + node->_endpoint + ")");
         return remote;
+    }
+
+    // -- the in-place store move (task 7) ---------------------------------------
+
+    /// `store-move` starts a move of the change log (`{"to":"local"}` or
+    /// `{"to":"volume","segment_node":"<id>"}`) and answers 202;
+    /// `store-move/status` answers the last one's report.
+    auto store_move_route(const kythira::https::request& req, bool status)
+        -> kythira::https::response {
+        const auto json = [&req](unsigned code, std::string body) {
+            kythira::https::response res{static_cast<boost::beast::http::status>(code),
+                                         req.version()};
+            res.set(boost::beast::http::field::content_type, "application/json");
+            res.body() = std::move(body);
+            res.prepare_payload();
+            return res;
+        };
+        const auto refuse = [&json](unsigned code, std::string_view why) {
+            return json(code, boost::json::serialize(boost::json::object{{"message", why}}));
+        };
+        if (status) {
+            const std::scoped_lock lock(_move_mu);
+            return json(200,
+                        _move_status.empty() ? std::string(R"({"state":"none"})") : _move_status);
+        }
+        std::string why;
+        const auto r = migration_wire::parse_store_move_request(req.body(), why);
+        if (!r) {
+            return refuse(400, why);
+        }
+        if (_cfg.cluster.segment_nodes.empty()) {
+            return refuse(409, "no segment layer: set KYTHIRA_DYNAMODB_SEGMENT_NODES");
+        }
+        if (_movable == nullptr) {
+            return refuse(409, "this node keeps no change log");
+        }
+        using dest = migration_wire::store_move_request::destination;
+        if (r->_to == dest::volume && !r->_segment_node.empty() &&
+            !kythira::segment_node_of(_cfg.cluster.segment_nodes, r->_segment_node)) {
+            return refuse(400, "segment node " + r->_segment_node +
+                                   " is not in KYTHIRA_DYNAMODB_SEGMENT_NODES");
+        }
+        {
+            const std::scoped_lock lock(_volume_mu);
+            if (!_volume_moved.empty()) {
+                return refuse(409, _volume_moved);
+            }
+            const bool local = _remote == nullptr;
+            if (local && r->_to == dest::local) {
+                return refuse(409, "the change log is already local");
+            }
+            if (!local && r->_to == dest::volume &&
+                (r->_segment_node.empty() ||
+                 (_opened && r->_segment_node == _opened->_segment_node))) {
+                return refuse(409, "the change log is already on that volume");
+            }
+        }
+        if (_moving.exchange(true, std::memory_order_acq_rel)) {
+            return refuse(409, "a store move is running");
+        }
+        if (_move_thread.joinable()) {
+            _move_thread.join();
+        }
+        {
+            const std::scoped_lock lock(_move_mu);
+            _move_status = R"({"state":"running"})";
+        }
+        _move_thread = std::thread([this, request = *r] {
+            run_store_move(request);
+            _moving.store(false, std::memory_order_release);
+        });
+        return json(202, R"({"started":true})");
+    }
+
+    /// The in-place store move (Requirement 11.1, Kinesis's 11.5): copy,
+    /// fence, switch, then the record through the catalog. The record is
+    /// saved under the fence, so a crash after the switch reopens the new
+    /// store, and the keeper publishes a saved record the catalog lacks.
+    /// The replica stays a voter throughout; only its apply pauses for the
+    /// fence.
+    auto run_store_move(const migration_wire::store_move_request& r) -> void {
+        using dest = migration_wire::store_move_request::destination;
+        const auto self = self_replica();
+        boost::json::object status;
+        try {
+            const auto recorded = kythira::assignment_of(_backend->volume_assignments(), self);
+            const auto opened = opened_volume();
+            const std::uint64_t expected = recorded ? recorded->_epoch : 0;
+            const std::uint64_t epoch = std::max(expected, opened ? opened->_epoch : 0);
+            kythira::volume_assignment next{._replica = self, ._epoch = epoch + 1};
+            std::unique_ptr<kythira::segment_store> target;
+            kythira::remote_segment_store* target_remote = nullptr;
+            // Raised at the switch: from then on the target's silences mark
+            // the change log unreachable.
+            auto target_watched = std::make_shared<std::atomic<bool>>(false);
+            if (r._to == dest::local) {
+                next._segment_node = std::string(kythira::k_local_volume);
+                next._volume = std::string(kythira::k_local_volume);
+                target = open_change_log(_cfg, _change_scratch);
+            } else {
+                next._segment_node =
+                    r._segment_node.empty() ? first_assignment()._segment_node : r._segment_node;
+                next._volume = kythira::volume_id_for(ddb::k_volume_service, self);
+                auto remote = open_volume_store(next, std::chrono::seconds{10}, target_watched);
+                target_remote = remote.get();
+                target = std::move(remote);
+            }
+            kythira::segment_store_move_options options;
+            if (r._max_fence_bytes != 0) {
+                options._max_fence_bytes = r._max_fence_bytes;
+            }
+            auto [report, old] = _movable->move_to(
+                std::move(target), options, [&](kythira::segment_store&, kythira::segment_store&) {
+                    if (!_cfg.data_dir.empty() &&
+                        !write_durably(ddb::migration::volume_assignment_path(_cfg.data_dir),
+                                       kythira::encode_volume_assignment(next) + "\n")) {
+                        throw std::runtime_error("cannot save the new change log record");
+                    }
+                    // Under the fence: nothing reads `_opened` as stale.
+                    const std::scoped_lock lock(_volume_mu);
+                    _remote = target_remote;
+                    _opened = next;
+                    if (_watched) {
+                        _watched->store(false, std::memory_order_release);
+                    }
+                    _watched = target_remote != nullptr ? target_watched : nullptr;
+                    if (_watched) {
+                        _watched->store(true, std::memory_order_release);
+                    }
+                    _volume_reachable.store(true, std::memory_order_release);
+                });
+            const bool published = commit_volume(next, expected);
+            // The old copy is no longer read by anything.
+            for (const auto& stream : old->streams()) {
+                old->drop_stream(stream);
+            }
+            status["state"] = "done";
+            status["to"] = next._segment_node;
+            status["epoch"] = next._epoch;
+            status["published"] = published;
+            status["rounds"] = report._rounds;
+            status["fence_retries"] = report._fence_retries;
+            status["sealed_segments"] = report._sealed_segments;
+            status["sealed_bytes"] = report._sealed_bytes;
+            status["prefix_bytes"] = report._prefix_bytes;
+            status["fence_records"] = report._fence_records;
+            status["fence_bytes"] = report._fence_bytes;
+            status["fence_installs"] = report._fence_installs;
+            status["pause_us"] = report._pause.count();
+            _log(false, "migration: change log moved to " + next._segment_node + " at epoch " +
+                            std::to_string(next._epoch) + ", pause " +
+                            std::to_string(report._pause.count()) + " us, fence " +
+                            std::to_string(report._fence_bytes) + " bytes");
+        } catch (const std::exception& e) {
+            status["state"] = "refused";
+            status["message"] = e.what();
+            _log(true, std::string("migration: change log store move refused: ") + e.what());
+        }
+        const std::scoped_lock lock(_move_mu);
+        _move_status = boost::json::serialize(status);
     }
 
     /// Records `a` in the catalog in place of the record at `expected`.
@@ -1266,7 +1460,9 @@ private:
             return;
         }
         const std::scoped_lock lock(_volume_mu);
-        if (!_volume_moved.empty()) {
+        // A store move switches `_opened` while this pass runs; the record
+        // it published is this node's own, not a move away from it.
+        if (!_volume_moved.empty() || (_opened && mine->_epoch <= _opened->_epoch)) {
             return;
         }
         if (!_cfg.data_dir.empty() &&
@@ -1441,6 +1637,14 @@ private:
     kythira::remote_segment_store* _remote = nullptr;
     std::string _volume_moved;
     std::atomic<bool> _volume_reachable{true};
+    /// Whether the volume in use is watched (under `_volume_mu`); lowered
+    /// when a store move leaves it.
+    std::shared_ptr<std::atomic<bool>> _watched;
+    /// The change log's local directory when the memory engine (or no data
+    /// directory) puts it in scratch, and the movable store every group
+    /// appends through (task 7). Before `_local`, which opens them.
+    std::optional<scratch_dir> _change_scratch;
+    kythira::movable_segment_store* _movable = nullptr;
     std::unique_ptr<runtime> _local;
     std::optional<host_spec> _sspec;
     std::optional<ddb::forward_client> _strong_forward;
@@ -1460,6 +1664,11 @@ private:
     std::map<std::uint64_t, typename runtime::host_type::future_type> _shedding;
     std::atomic<bool> _keeping{false};
     std::thread _keeper;
+    /// The in-place store move: one at a time, its last report.
+    std::atomic<bool> _moving{false};
+    std::thread _move_thread;
+    std::mutex _move_mu;
+    std::string _move_status;
     std::atomic<bool> _started{false};
     std::atomic<bool> _stopped{false};
 };

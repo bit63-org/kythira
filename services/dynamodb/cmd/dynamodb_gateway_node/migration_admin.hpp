@@ -6,7 +6,9 @@
 // (.kiro/specs/dynamodb-independent-layers/ task 7, Requirements 11.1 and
 // 11.2): the `evacuate` job over core's `replica_evacuator`, its status
 // merged across the data nodes, the evacuee's release, and the descriptor
-// lookup a joining node's lazy replica creation asks its peers.
+// lookup a joining node's lazy replica creation asks its peers. The
+// change log's in-place store move (`store-move`, `store-move/status`) is
+// this node's own, so the route hands it to the node.
 //
 // The contract is Kinesis's (independent-layers task 13), and the bodies
 // are core's (raft/replica_migration_wire.hpp); what is DynamoDB's is the
@@ -108,6 +110,9 @@ public:
         /// a restart without the data role refuses rather than deleting
         /// replicas it now holds.
         std::function<void()> _unrelease;
+        /// `store-move` (start one) and `store-move/status`: the change
+        /// log's in-place store move. 404 when unset.
+        std::function<response(const request&, bool status)> _store_move;
         std::function<void(const std::string&)> _log;
     };
 
@@ -169,6 +174,9 @@ public:
         }
         if (op == "descriptor") {
             return descriptor(req);
+        }
+        if ((op == "store-move" || op == "store-move/status") && _hooks._store_move) {
+            return _hooks._store_move(req, op == "store-move/status");
         }
         return kythira::dynamodb::gateway_detail::text_reply(boost::beast::http::status::not_found,
                                                              req.version(), "not found\n");

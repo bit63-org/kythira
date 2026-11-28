@@ -173,14 +173,25 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
       `dynamodb_gateway_test` (the settings, and health with a reason);
       `kinesis_volume_keeper_test` unchanged over the shared replacer.
 
-- [ ] 7. Migration operations
+- [x] 7. Migration operations
   - `evacuate` for the data role with per-voter range handling; in-place
     store move for the change log; refuse to start without `data` while
     holding replicas
   - _Requirements: 11.1, 11.2_
-  - Status: everything but the store move is built; the store move,
-    which task 6 made possible (the change log is on a `segment_store`
-    with a volume record in the catalog), is next.
+  - Status: built.
+    - The in-place store move: a data node's change log sits behind
+      core's `movable_segment_store` (Kinesis task 13), so `store-move`
+      (`{"to":"local"}` or `{"to":"volume","segment_node":"<id>"}`, an
+      optional `"max_fence_bytes"`) copies it outside a fence, pauses
+      the replica's apply for the tail, and switches it without
+      replacing the replica. The new record (`@local`, or the volume at
+      the next epoch) is saved in `dynamodb-volume.json` under the fence
+      and committed through the catalog's `assign_volume`; a saved record
+      decides where the change log opens on a restart, ahead of the
+      `segments` role. `store-move/status` answers the last move's
+      report (rounds, fence bytes, pause). The request body moved from
+      `kinesis_migration.hpp` to core (`raft/replica_migration_wire.hpp`).
+      The strong host's change log stays local.
     - Evacuation runs core's `replica_evacuator` (Kinesis task 13) on each
       data node over the groups it leads (`migration_admin.hpp` in the
       daemon). The calls are `POST /_kythira/dynamodb/v1/admin/<op>`,
@@ -221,7 +232,11 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
       founding voter to a joining node under writes, the voter leaving and
       coming back as a joining node, and the replicas moving back, no
       acknowledged write lost); `dynamodb_catalog_test` (range claims);
-      `dynamodb_gateway_test` (the admin route's signature, the settings).
+      `dynamodb_gateway_test` (the admin route's signature, the settings);
+      `dynamodb_segment_layer_test` (a data node's change log moved off
+      its volume to its own directory and onto the spare segment node,
+      under writes, each move a new epoch, every acknowledged write still
+      in the stream, the node healthy throughout).
 
 - [ ] 8. Migration path tests
   - One in-process test per path, each in both directions, under a

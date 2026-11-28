@@ -16,6 +16,13 @@
 //   belongs to reports itself unhealthy until it restarts into it. Every
 //   acknowledged write is still in the stream.
 //
+// - Moving the change log in place (task 7): `store-move` takes a data
+//   node's change log from its volume to its own directory and back onto a
+//   volume on another segment node, under writes, without replacing the
+//   replica; each move is a new epoch in the catalog and nothing a client
+//   was told is lost. The volume a move switched to is the one watched:
+//   losing its segment node makes the node shed its leadership as above.
+//
 // Restarting into the new volume (the open stream fetched from a peer) is
 // dynamodb_change_log_test's `a_replaced_volume_gets_the_open_stream_back_
 // from_a_peer`, since the memory engine these nodes run keeps nothing
@@ -27,6 +34,7 @@
 #include "run_cluster.hpp"
 #include "test_ports.hpp"
 
+#include <kythira/dynamodb/migration.hpp>
 #include <kythira/dynamodb/segment_node.hpp>
 
 #include <boost/beast/core.hpp>
@@ -150,37 +158,94 @@ auto stream_keys(cluster& c, int i, const std::string& table) -> std::multiset<s
     return out;
 }
 
+/// Four segment nodes, 11 to 14, on free ports.
+struct segment_layer {
+    temp_dir root{"kythira-ddb-segments"};
+    std::array<std::uint16_t, k_segment_nodes> ports{};
+    std::string list;
+    std::array<std::unique_ptr<ddb::segment_node>, k_segment_nodes> segments{};
+
+    segment_layer() {
+        for (int s = 0; s < k_segment_nodes; ++s) {
+            ports.at(s) = kythira::testing::free_port();
+            list += (s == 0 ? "" : ",") + std::to_string(11 + s) +
+                    "=127.0.0.1:" + std::to_string(ports.at(s));
+        }
+        for (int s = 0; s < k_segment_nodes; ++s) {
+            const auto id = std::to_string(11 + s);
+            segments.at(s) = std::make_unique<ddb::segment_node>(cluster::parse({
+                {"KYTHIRA_DYNAMODB_INSECURE_PLAINTEXT", "1"},
+                {"KYTHIRA_DYNAMODB_BIND", "127.0.0.1"},
+                {"KYTHIRA_DYNAMODB_PORT", std::to_string(ports.at(s))},
+                {"KYTHIRA_DYNAMODB_STATIC_KEYS",
+                 "AKIDADMIN:" + std::string(dynamodb_cluster_test::k_secret) +
+                     ":111122223333:admin:admin"},
+                {"KYTHIRA_DYNAMODB_ROLES", "segments"},
+                {"KYTHIRA_DYNAMODB_NODE_ID", id},
+                {"KYTHIRA_DYNAMODB_SEGMENT_NODES", list},
+                {"KYTHIRA_DYNAMODB_FORWARD_SECRET", std::string(k_forward_secret)},
+                {"KYTHIRA_DYNAMODB_DATA_DIR", (root.path / ("seg-" + id)).string()},
+            }));
+            segments.at(s)->start();
+        }
+    }
+};
+
+/// Creates `orders` with a stream through node 0 and waits for ACTIVE.
+void create_orders(cluster& c) {
+    auto created = c.call_until_served(
+        0, "CreateTable",
+        R"({"TableName":"orders","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],)"
+        R"("KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST",)"
+        R"("StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"}})");
+    BOOST_REQUIRE_MESSAGE(created.status == 200U, created.type() + ": " + created.message());
+    for (int tries = 0; tries < 300; ++tries) {
+        const auto d = c.call_until_served(0, "DescribeTable", R"({"TableName":"orders"})");
+        if (d.status == 200U && d.body.at("Table").at("TableStatus").as_string() == "ACTIVE") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+/// A migration admin call to the data node on `port`: status and body.
+auto admin(std::uint16_t port, std::string_view op, const std::string& body)
+    -> std::pair<unsigned, std::string> {
+    const ddb::forward_client client(
+        ddb::forward_client_config{.secret = std::string(k_forward_secret),
+                                   .tls = false,
+                                   .ca_path = {},
+                                   .timeout = std::chrono::milliseconds{20000}},
+        {});
+    const auto r = client.post(ddb::forward_peer{"127.0.0.1", port},
+                               std::string(ddb::migration::k_admin_prefix) + std::string(op), body);
+    return {r.answered ? r.status : 0U, r.body};
+}
+
+/// Polls `store-move/status` on `port` until the move is no longer running.
+auto wait_moved(std::uint16_t port) -> json::object {
+    for (int tries = 0; tries < 600; ++tries) {
+        const auto [status, body] = admin(port, "store-move/status", "{}");
+        if (status == 200U) {
+            auto v = json::parse(body).as_object();
+            if (v.at("state").as_string() != "running") {
+                return v;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    BOOST_FAIL("the store move did not finish");
+    return {};
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(change_logs_live_on_segment_nodes_and_a_lost_one_is_replaced) {
-    const temp_dir root("kythira-ddb-segments");
-    std::array<std::uint16_t, k_segment_nodes> ports{};
-    std::string list;
-    for (int s = 0; s < k_segment_nodes; ++s) {
-        ports.at(s) = kythira::testing::free_port();
-        list += (s == 0 ? "" : ",") + std::to_string(11 + s) +
-                "=127.0.0.1:" + std::to_string(ports.at(s));
-    }
-    std::array<std::unique_ptr<ddb::segment_node>, k_segment_nodes> segments{};
-    for (int s = 0; s < k_segment_nodes; ++s) {
-        const auto id = std::to_string(11 + s);
-        segments.at(s) = std::make_unique<ddb::segment_node>(cluster::parse({
-            {"KYTHIRA_DYNAMODB_INSECURE_PLAINTEXT", "1"},
-            {"KYTHIRA_DYNAMODB_BIND", "127.0.0.1"},
-            {"KYTHIRA_DYNAMODB_PORT", std::to_string(ports.at(s))},
-            {"KYTHIRA_DYNAMODB_STATIC_KEYS",
-             "AKIDADMIN:" + std::string(dynamodb_cluster_test::k_secret) +
-                 ":111122223333:admin:admin"},
-            {"KYTHIRA_DYNAMODB_ROLES", "segments"},
-            {"KYTHIRA_DYNAMODB_NODE_ID", id},
-            {"KYTHIRA_DYNAMODB_SEGMENT_NODES", list},
-            {"KYTHIRA_DYNAMODB_FORWARD_SECRET", std::string(k_forward_secret)},
-            {"KYTHIRA_DYNAMODB_DATA_DIR", (root.path / ("seg-" + id)).string()},
-        }));
-        segments.at(s)->start();
-    }
+    segment_layer layer;
+    auto& segments = layer.segments;
+    const auto& list = layer.list;
     // A segment node answers health and nothing else.
-    const auto h = health(ports.at(0));
+    const auto h = health(layer.ports.at(0));
     BOOST_TEST(h.first == 200U);
     BOOST_TEST(h.second.find("segment node 11") != std::string::npos);
 
@@ -207,19 +272,7 @@ BOOST_AUTO_TEST_CASE(change_logs_live_on_segment_nodes_and_a_lost_one_is_replace
                                   std::chrono::seconds(60)));
     }
 
-    auto created = c.call_until_served(
-        0, "CreateTable",
-        R"({"TableName":"orders","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],)"
-        R"("KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST",)"
-        R"("StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"}})");
-    BOOST_REQUIRE_MESSAGE(created.status == 200U, created.type() + ": " + created.message());
-    for (int tries = 0; tries < 300; ++tries) {
-        const auto d = c.call_until_served(0, "DescribeTable", R"({"TableName":"orders"})");
-        if (d.status == 200U && d.body.at("Table").at("TableStatus").as_string() == "ACTIVE") {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+    create_orders(c);
     std::multiset<std::string> acked;
     const auto put = [&c, &acked](int via, const std::string& pk) {
         const auto r = c.call_until_served(
@@ -254,4 +307,108 @@ BOOST_AUTO_TEST_CASE(change_logs_live_on_segment_nodes_and_a_lost_one_is_replace
     BOOST_TEST(health(c.gateway_ports.at(1)).first == 200U);
     BOOST_TEST((stream_keys(c, 0, "orders") == acked));
     BOOST_TEST(acked.size() == 20U);
+}
+
+BOOST_AUTO_TEST_CASE(the_change_log_moves_to_local_and_back_in_place) {
+    segment_layer layer;
+    cluster c(false, {{"KYTHIRA_DYNAMODB_ROLES", "gateway,front_end,data"},
+                      {"KYTHIRA_DYNAMODB_SEGMENT_NODES", layer.list}});
+    for (int i = 0; i < dynamodb_cluster_test::k_nodes; ++i) {
+        const auto id = std::to_string(i + 1);
+        BOOST_TEST_INFO("data node " << id);
+        BOOST_TEST(c.wait_for_log(i, "change log on volume dynamodb-" + id + " epoch 1",
+                                  std::chrono::seconds(60)));
+        BOOST_TEST(c.wait_for_log(i, "published this node's change log volume record at epoch 1",
+                                  std::chrono::seconds(60)));
+    }
+    create_orders(c);
+    std::multiset<std::string> acked;
+    const auto put = [&c, &acked](int via, const std::string& pk) {
+        const auto r = c.call_until_served(
+            via, "PutItem",
+            R"({"TableName":"orders","Item":{"pk":{"S":")" + pk + R"("},"v":{"N":"1"}}})");
+        BOOST_TEST_INFO("put " << pk << ": " << r.type() << " " << r.message());
+        BOOST_TEST(r.status == 200U);
+        if (r.status == 200U) {
+            acked.insert(pk);
+        }
+    };
+    for (int n = 0; n < 10; ++n) {
+        put(n % 3, "before-" + std::to_string(n));
+    }
+    const auto port = c.gateway_ports.at(0);
+
+    // Requests the route refuses.
+    BOOST_TEST(admin(port, "store-move", R"({"to":"elsewhere"})").first == 400U);
+    BOOST_TEST(admin(port, "store-move", R"({"to":"volume","segment_node":"99"})").first == 400U);
+    BOOST_TEST(admin(port, "store-move", R"({"to":"volume","segment_node":"11"})").first == 409U);
+    BOOST_TEST(admin(port, "store-move/status", "{}").second == R"({"state":"none"})");
+
+    // Off the volume onto the node's own directory, under writes.
+    BOOST_TEST(admin(port, "store-move", R"({"to":"local"})").first == 202U);
+    for (int n = 0; n < 10; ++n) {
+        put(n % 3, "during-local-" + std::to_string(n));
+    }
+    const auto to_local = wait_moved(port);
+    BOOST_TEST_INFO(json::serialize(to_local));
+    BOOST_TEST(to_local.at("state").as_string() == "done");
+    BOOST_TEST(to_local.at("to").as_string() == "@local");
+    BOOST_TEST(to_local.at("epoch").to_number<std::uint64_t>() == 2U);
+    BOOST_TEST(to_local.at("published").as_bool());
+    BOOST_TEST(
+        c.wait_for_log(0, "change log moved to @local at epoch 2", std::chrono::seconds(10)));
+    BOOST_TEST(admin(port, "store-move", R"({"to":"local"})").first == 409U);
+    for (int n = 0; n < 10; ++n) {
+        put(n % 3, "local-" + std::to_string(n));
+    }
+    BOOST_TEST((stream_keys(c, 0, "orders") == acked));
+
+    // Back onto a volume, on the spare segment node this time.
+    BOOST_TEST(admin(port, "store-move", R"({"to":"volume","segment_node":"14"})").first == 202U);
+    for (int n = 0; n < 10; ++n) {
+        put(n % 3, "during-volume-" + std::to_string(n));
+    }
+    const auto to_volume = wait_moved(port);
+    BOOST_TEST_INFO(json::serialize(to_volume));
+    BOOST_TEST(to_volume.at("state").as_string() == "done");
+    BOOST_TEST(to_volume.at("to").as_string() == "14");
+    BOOST_TEST(to_volume.at("epoch").to_number<std::uint64_t>() == 3U);
+    BOOST_TEST(to_volume.at("published").as_bool());
+    const auto held = layer.segments.at(3)->volumes();
+    BOOST_REQUIRE_EQUAL(held.size(), 1U);
+    BOOST_TEST(held.front().first == "dynamodb-1");
+    BOOST_TEST(held.front().second == 3U);
+    for (int n = 0; n < 10; ++n) {
+        put(n % 3, "after-" + std::to_string(n));
+    }
+    BOOST_TEST((stream_keys(c, 0, "orders") == acked));
+    BOOST_TEST(acked.size() == 50U);
+    // The keeper sees its own move, not a move away: the node stays healthy.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    const auto h = health(port);
+    BOOST_TEST_INFO(h.second);
+    BOOST_TEST(h.first == 200U);
+
+    // The volume the move switched to is the one watched: losing its
+    // segment node marks node 1 unhealthy, and it hands over any group it
+    // leads, so writes go on through the other two replicas.
+    layer.segments.at(3)->stop();
+    layer.segments.at(3).reset();
+    for (int n = 0; n < 10; ++n) {
+        put(1 + (n % 2), "lost-" + std::to_string(n));
+    }
+    bool unhealthy = false;
+    std::string why;
+    for (int tries = 0; tries < 100 && !unhealthy; ++tries) {
+        const auto sick = health(port);
+        why = sick.second;
+        unhealthy =
+            sick.first == 503U && why.find("dynamodb-1 is unreachable") != std::string::npos;
+        if (!unhealthy) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    BOOST_TEST_INFO(why);
+    BOOST_TEST(unhealthy);
+    BOOST_TEST(acked.size() == 60U);
 }
