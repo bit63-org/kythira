@@ -75,6 +75,29 @@ is one PR unless noted.
   - Each step replayed twice in tests
   - _Requirements: 1.5, 5.1, 5.6, 5.7, 16.1, 16.3_
 
+- [x] 4a. Engine, boot-node step agent and simulated driver
+  - Done: steps are committed to the host record (`begin_step`,
+    `step_power`, `report_step` in the registry) before any side effect.
+    `workflow.hpp` holds `plan` (one pure decision per host: begin the
+    state's step, move on when it is done, fail on a deadline or a
+    failed step, retry after a goal is set again on a failed host), the
+    `workflow_engine` that proposes it, the `host_power` driver interface
+    and the `boot_agent` that does power steps. The agent records
+    "started" before acting and "done" after; a step found started but
+    not done is resumed by reading the power state and powering on only
+    a host that is off, so a crash never repeats a power action.
+    `simulated_hosts.hpp` holds the `simulated` driver, a fleet with
+    injectable faults, and an environment that plays the boot layer,
+    enrollment, checks, owning services and wipe image. Tests replay every
+    step twice (byte-identical state), crash mid-step, lose and duplicate
+    commands at random, and check deadlines and the manual driver.
+
+- [ ] 4b. Serve it
+  - `metal_node` serves the admin API on the gateway's HTTPS listener
+    over a Raft-backed registry and runs the engine on the leader and the
+    agent on boot nodes; a container job runs it under Docker and
+    rootless Podman
+
 - [ ] 5. Boot layer: HTTPS surface and dnsmasq supervision
   - Boot scripts by host state, image cache from S3, discovery and
     report endpoints, provisioning files; dnsmasq in proxy mode with

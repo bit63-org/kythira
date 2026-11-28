@@ -1,0 +1,357 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file workflow.hpp
+/// @brief The workflow engine, the power driver interface and the boot
+///        node's step agent (.kiro/specs/metal-host-lifecycle/ task 4,
+///        Requirements 1.5, 5.1, 5.6, 5.7 and 16.1).
+///
+/// The engine runs beside the data layer's leader. Each pass it reads the
+/// registry and, for each host, `plan` names at most one command that moves
+/// the host towards its goal (`host_goal`, set by the admin API):
+///
+/// - a transition the engine owns (`discovered → booting`, the cordon and
+///   drain on the way to `drained`, `drained → booting` or `→ wiping`,
+///   `checking → ready` once checks pass, and so on), always naming the
+///   state and the version it read;
+/// - a step for the host's current state entry (`begin_step_command`):
+///   what it waits on there, with a deadline (default 30 minutes, per
+///   role; none for a manual driver unless configured, Requirement 5.5);
+/// - `→ failed` when the step failed or its deadline passed, with the
+///   reason; and `failed → <where it was>` when the operator asks again
+///   (`retry_pending`).
+///
+/// Everything is committed before any side effect starts (Requirement
+/// 1.5), and every command is safe to apply twice: a replayed transition
+/// finds the host moved, a replayed step answers `existing`. So a leader
+/// change, a duplicated proposal or a lost reply never repeats an effect,
+/// and the engine itself keeps no state between passes.
+///
+/// The boot node's `boot_agent` performs the steps that need power
+/// (`netboot`, `wipe`) for the hosts assigned to it, through the host's
+/// power driver (`host_power`, Requirement 5.1):
+///
+/// 1. set the next boot to the network, once, and read the power state;
+/// 2. commit `started`;
+/// 3. power on (or power cycle a host that is on);
+/// 4. commit `done`, or `failed` with the driver's error.
+///
+/// A boot node that resumes a `running` step it did not see through
+/// (a crash, a new boot node) reads the power state and only powers on a
+/// host that is off: it never repeats a power action without reading the
+/// state first (Requirement 5.7). A driver error fails the step; there is
+/// no blind retry.
+///
+/// The other steps are finished by the component they wait on, through
+/// `report_step_command`: checks (task 9), the owning service (task 11),
+/// the wipe image (task 12). The boot layer (task 5) moves a host from
+/// `registered` to `discovered` on its discovery report, and enrollment
+/// (task 8) from `booting` to `enrolling` to `checking`.
+
+#include <kythira/metal/metal_api.hpp>
+#include <kythira/metal/registry.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace kythira::metal {
+
+// ---- power drivers -------------------------------------------------------------
+
+enum class power_state : std::uint8_t {
+    off = 0,
+    on = 1,
+};
+
+enum class boot_source : std::uint8_t {
+    network_once = 1,
+    local,
+};
+
+/// What every power driver offers (Requirement 5.1). Each call returns
+/// nothing on success, else the driver's error (a timeout included).
+class host_power {
+public:
+    host_power() = default;
+    host_power(const host_power&) = delete;
+    auto operator=(const host_power&) -> host_power& = delete;
+    host_power(host_power&&) = delete;
+    auto operator=(host_power&&) -> host_power& = delete;
+    virtual ~host_power() = default;
+
+    [[nodiscard]] virtual auto read_state() -> tpm2::decoded<power_state> = 0;
+    [[nodiscard]] virtual auto power_on() -> std::optional<std::string> = 0;
+    [[nodiscard]] virtual auto power_off() -> std::optional<std::string> = 0;
+    [[nodiscard]] virtual auto power_cycle() -> std::optional<std::string> = 0;
+    [[nodiscard]] virtual auto set_next_boot(boot_source source) -> std::optional<std::string> = 0;
+};
+
+// ---- the engine ----------------------------------------------------------------
+
+struct workflow_config {
+    /// How long a host may stay in a state the engine waits on (design
+    /// "Failure handling": per role, default 30 minutes).
+    std::int64_t step_deadline_ms = 30LL * 60 * 1000;
+    std::map<host_role, std::int64_t> role_deadline_ms;
+    /// A manual driver's netboot and wipe steps wait for the operator with
+    /// no deadline unless one is set here (Requirement 5.5).
+    std::optional<std::int64_t> manual_deadline_ms;
+    /// The actor the engine's commands name in host history.
+    std::string actor = "workflow";
+};
+
+/// The deadline a step begun at `now_ms` gets; 0 for none.
+[[nodiscard]] inline auto step_deadline(const host_record& h, step_kind kind, std::int64_t now_ms,
+                                        const workflow_config& cfg) -> std::int64_t {
+    if (needs_power(kind) && h.power.driver == power_driver::manual) {
+        return cfg.manual_deadline_ms ? now_ms + *cfg.manual_deadline_ms : 0;
+    }
+    auto it = cfg.role_deadline_ms.find(h.role);
+    return now_ms + (it == cfg.role_deadline_ms.end() ? cfg.step_deadline_ms : it->second);
+}
+
+/// The one command that moves `h` towards its goal now, or nothing (it is
+/// waiting, or has nowhere to go).
+[[nodiscard]] inline auto plan(const host_record& h, std::int64_t now_ms,
+                               const workflow_config& cfg) -> std::optional<registry_operation> {
+    using enum host_state;
+    auto move = [&](host_state to, std::string reason = {}) -> registry_operation {
+        return transition_command{.host_id = h.host_id,
+                                  .from = h.state,
+                                  .to = to,
+                                  .expected_version = h.version,
+                                  .reason = std::move(reason)};
+    };
+    if (h.state == retired || h.state == lost) {
+        return std::nullopt;
+    }
+    if (h.state == failed) {
+        if (h.retry_pending) {
+            return move(h.failed_from, "retry");
+        }
+        return std::nullopt;
+    }
+    const bool current = h.step.seq != 0 && h.step.state_entered == h.state_entered;
+    if (current) {
+        if (h.step.status == step_status::failed) {
+            return move(failed, std::string(to_string(h.step.kind)) + " failed: " + h.step.detail);
+        }
+        if (h.step.status != step_status::done && h.step.deadline_ms != 0 &&
+            now_ms > h.step.deadline_ms) {
+            return move(failed, std::string(to_string(h.step.kind)) + " step missed its deadline");
+        }
+        // A done netboot still waits for the host to leave the state (the
+        // discovery report, enrollment): the deadline holds until then.
+        if (h.step.status == step_status::done && h.step.kind == step_kind::netboot &&
+            h.step.deadline_ms != 0 && now_ms > h.step.deadline_ms) {
+            return move(failed,
+                        "no " +
+                            std::string(h.state == registered ? "discovery report" : "enrollment") +
+                            " before the deadline");
+        }
+    }
+    if (h.goal == host_goal::none) {
+        return std::nullopt;
+    }
+    const bool done = current && h.step.status == step_status::done;
+    auto step = [&](step_kind kind) -> std::optional<registry_operation> {
+        if (current) {
+            return std::nullopt;  // under way: wait
+        }
+        return begin_step_command{.host_id = h.host_id,
+                                  .state = h.state,
+                                  .state_entered = h.state_entered,
+                                  .kind = kind,
+                                  .deadline_ms = step_deadline(h, kind, now_ms, cfg)};
+    };
+    const bool leaving = h.goal == host_goal::reprovision || h.goal == host_goal::drained ||
+                         h.goal == host_goal::retired;
+    switch (h.state) {
+        case registered:
+        case booting:
+            return step(step_kind::netboot);
+        case discovered:
+            return move(booting);
+        case enrolling:
+            return step(step_kind::enroll);
+        case checking:
+            return done ? std::optional(move(ready)) : step(step_kind::checks);
+        case ready:
+            return done ? std::optional(move(in_service)) : step(step_kind::join);
+        case in_service:
+            return leaving ? std::optional(move(cordoned)) : std::nullopt;
+        case cordoned:
+            return leaving ? std::optional(move(draining)) : std::nullopt;
+        case draining:
+            return done ? std::optional(move(drained)) : step(step_kind::drain);
+        case drained:
+            if (h.goal == host_goal::reprovision) {
+                return move(booting);
+            }
+            if (h.goal == host_goal::retired) {
+                return move(wiping);
+            }
+            return std::nullopt;
+        case wiping:
+            return done ? std::optional(move(retired)) : step(step_kind::wipe);
+        default:
+            return std::nullopt;
+    }
+}
+
+/// Plans every host and proposes what `plan` names. Stateless between
+/// passes, so a new leader's engine simply starts.
+class workflow_engine {
+public:
+    workflow_engine(registry_access& registry, workflow_config cfg = {})
+        : _registry(registry), _cfg(std::move(cfg)) {}
+
+    /// One pass at `now_ms`; the number of commands that applied.
+    auto tick(std::int64_t now_ms) -> std::size_t {
+        std::vector<registry_operation> ops;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (auto op = plan(h, now_ms, _cfg)) {
+                        ops.push_back(std::move(*op));
+                    }
+                }
+            })) {
+            return 0;
+        }
+        std::size_t applied = 0;
+        for (auto& op : ops) {
+            const auto r =
+                _registry.propose({.now_ms = now_ms, .actor = _cfg.actor, .op = std::move(op)});
+            applied += r && r->ok() && !r->existing ? 1 : 0;
+        }
+        return applied;
+    }
+
+    [[nodiscard]] auto config() const -> const workflow_config& { return _cfg; }
+
+private:
+    registry_access& _registry;
+    workflow_config _cfg;
+};
+
+// ---- the boot node's agent -----------------------------------------------------
+
+/// Performs the power steps of the hosts assigned to one boot node.
+class boot_agent {
+public:
+    /// The driver for a host, or null when the boot node has none for it.
+    using driver_lookup = std::function<host_power*(const host_record&)>;
+
+    boot_agent(std::string boot_node_id, registry_access& registry, driver_lookup drivers)
+        : _id(std::move(boot_node_id)), _registry(registry), _drivers(std::move(drivers)) {}
+
+    /// One pass at `now_ms`; the number of steps it acted on.
+    auto tick(std::int64_t now_ms) -> std::size_t {
+        std::vector<host_record> mine;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.boot_node == _id && wants_power(h)) {
+                        mine.push_back(h);
+                    }
+                }
+            })) {
+            return 0;
+        }
+        for (const auto& h : mine) {
+            act(h, now_ms);
+        }
+        return mine.size();
+    }
+
+    [[nodiscard]] auto id() const -> const std::string& { return _id; }
+
+private:
+    [[nodiscard]] static auto wants_power(const host_record& h) -> bool {
+        return h.step.seq != 0 && h.step.state_entered == h.state_entered &&
+               h.state == h.step.state && needs_power(h.step.kind) && !h.step.powered &&
+               (h.step.status == step_status::pending || h.step.status == step_status::running);
+    }
+
+    auto report(const host_record& h, std::int64_t now_ms, power_phase phase,
+                std::string detail = {}) -> std::optional<registry_result> {
+        return _registry.propose({.now_ms = now_ms,
+                                  .actor = _id,
+                                  .op = step_power_command{.host_id = h.host_id,
+                                                           .seq = h.step.seq,
+                                                           .phase = phase,
+                                                           .detail = std::move(detail)}});
+    }
+
+    auto act(const host_record& h, std::int64_t now_ms) -> void {
+        auto* d = _drivers(h);
+        const auto key = std::make_pair(h.host_id, h.step.seq);
+        if (d == nullptr) {
+            report(h, now_ms, power_phase::failed,
+                   "boot node " + _id + " has no " + std::string(to_string(h.power.driver)) +
+                       " driver for this host");
+            return;
+        }
+        auto fail = [&](const std::string& e) {
+            _unacted.erase(key);
+            report(h, now_ms, power_phase::failed, e);
+        };
+        // A step this agent marked started but never acted on (the reply
+        // to `started` was lost) is still fresh; any other running step
+        // may have been acted on by a predecessor.
+        const bool fresh = h.step.status == step_status::pending || _unacted.contains(key);
+        if (fresh) {
+            if (auto e = d->set_next_boot(boot_source::network_once)) {
+                return fail(*e);
+            }
+            const auto state = d->read_state();
+            if (!state) {
+                return fail(state.error());
+            }
+            if (h.step.status == step_status::pending) {
+                _unacted.insert(key);
+                const auto r = report(h, now_ms, power_phase::started);
+                if (!r || !r->ok()) {
+                    // Not known to be committed: act on a later pass, once
+                    // `running` is visible (or the step is gone).
+                    return;
+                }
+            }
+            _unacted.erase(key);
+            const auto e = state.value() == power_state::on ? d->power_cycle() : d->power_on();
+            if (e) {
+                return fail(*e);
+            }
+        } else {
+            // Resumed: read first, and only power on a host that is off.
+            const auto state = d->read_state();
+            if (!state) {
+                return fail(state.error());
+            }
+            if (state.value() == power_state::off) {
+                if (auto e = d->set_next_boot(boot_source::network_once)) {
+                    return fail(*e);
+                }
+                if (auto e = d->power_on()) {
+                    return fail(*e);
+                }
+            }
+        }
+        report(h, now_ms, power_phase::done);
+    }
+
+    std::string _id;
+    registry_access& _registry;
+    driver_lookup _drivers;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> _unacted;
+};
+
+}  // namespace kythira::metal
