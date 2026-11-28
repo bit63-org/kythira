@@ -10,14 +10,15 @@
  T0  helm boots → hull from LKG ─► standing set ─► pinned VMs start
      time sources                       │  instance secrets (HSM shares,
      (GNSS/PTP/RTC NTP)                 │  bootstrap identity keys)
+     khold replicas of pinned volumes   │  volumes reattach via standing
+     (khold_storage_bootstrap) ────────►│  attachments (no controller)
                                         ▼
                          bootstrap tier forms quorums:
                          HSM unseals itself → KMS → CA → IAM →
                          EC2 data + fleet (khold controller) → metal data
-   │                                    ▲
- T1  khold / S3 storage hosts boot LKG  │ volumes of pinned VMs reattach
-     Raft groups elect from what is     │ via standing attachments
-     durable; serve data they hold ─────┘ (no controller needed)
+   │
+ T1  other khold / S3 storage hosts boot LKG; Raft groups elect from what
+     is durable and serve data they hold
    │
  T2  rest of the control plane: hosts boot LKG, links come up,
      controller in RECOVERY MODE restarts non-pinned control-plane VMs
