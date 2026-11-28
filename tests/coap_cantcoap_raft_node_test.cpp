@@ -15,24 +15,16 @@
 // cannot share a translation unit (see coap_transport_libnyoci_impl.hpp).
 #include <raft/coap_transport_cantcoap_impl.hpp>
 
-#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
-#include <folly/init/Init.h>
-
-#include <memory>
+#include <raft/process_init.hpp>
 
 namespace {
-struct folly_init_fixture {
-    folly_init_fixture() {
-        int argc = 1;
-        char* argv_data[] = {const_cast<char*>("coap_cantcoap_raft_node_test"), nullptr};
-        char** argv = argv_data;
-        _init = std::make_unique<folly::Init>(&argc, &argv);
-    }
-    std::unique_ptr<folly::Init> _init;
+// folly::Init where Folly is linked (the Timekeeper behind Folly-backed
+// future timeouts), nothing otherwise; see raft/process_init.hpp.
+struct process_init_fixture {
+    kythira::process_init init{const_cast<char*>("coap_cantcoap_raft_node_test")};
 };
 }  // namespace
-BOOST_GLOBAL_FIXTURE(folly_init_fixture);
-#endif
+BOOST_GLOBAL_FIXTURE(process_init_fixture);
 
 #ifdef CANTCOAP_AVAILABLE
 

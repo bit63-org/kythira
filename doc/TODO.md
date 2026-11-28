@@ -3808,7 +3808,12 @@ unverified completion claim.
   did the docker-chaos image targets that stage them), and `kythira_node`,
   `iam_node`, `kms_node`, `hsm_node`, `ledger_node` and
   `dynamodb_gateway_node` traded their own `folly::Init` guards for the
-  shim. No daemon `main()` calls `folly::Init` directly any more.
+  shim. No daemon `main()` calls `folly::Init` directly any more, and the
+  Redis gateway's image targets dropped the `folly_FOUND` they had kept
+  after the daemon lost its own. Five suites whose only Folly use was a
+  `folly::Init` fixture (`minimal_network_test`, the libcoap, libnyoci and
+  cantcoap `node<Types>` suites and `multi_raft_coap_test`) now construct
+  the shim instead and left the gate too.
   What remains are the examples and the suites that use Folly by name. Un-gating one means building and running it on the
   Boost backend, then deleting its allowlist line in the same change (the
   checker rejects stale lines).

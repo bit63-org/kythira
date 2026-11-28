@@ -21,13 +21,10 @@ beast_transport_example_test examples/ is added only when folly_FOUND (root CMak
 boost_backend_migration_guide_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 cbor_serializer_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 coap_block_transfer_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
-coap_cantcoap_raft_node_test uses Folly directly (`folly::Init`)
 coap_dtls_security_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 coap_final_integration_validation_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
-coap_libnyoci_raft_node_test uses Folly directly (`folly::Init`)
 coap_multicast_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 coap_performance_validation_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
-coap_raft_node_integration_test uses Folly directly (`folly::Init`)
 coap_transport_basic_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 collector_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 commit_waiting_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
@@ -86,9 +83,7 @@ kythira_promise_concept_compliance_property_test uses Folly directly (`folly::ex
 kythira_semi_promise_concept_compliance_property_test uses Folly directly (`folly::exception_wrapper`)
 membership_changes_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 migration_guide_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
-minimal_network_test uses Folly directly (`folly::Init`)
 missing_wrapper_functionality_unit_test uses Folly directly (`folly::init`, `folly::exception_wrapper`, `folly::Unit`)
-multi_raft_coap_test uses Folly directly (`folly::Init`)
 network_topology_example_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 performance_benchmark_report_test examples/ is added only when folly_FOUND (root CMakeLists.txt): the examples' main() functions initialize Folly
 promise_concept_inheritance_property_test uses Folly directly (`folly::exception_wrapper`, `folly::Unit`)
