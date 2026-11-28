@@ -121,7 +121,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-iam-conformance-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-iam-conformance-image' requires ${_IAM_CONF_BINS} with CONFIG_REDIS_GATEWAY_IAM (Folly, a future backend, the certificate_authority target, and not a coverage build)"
+                    "'docker-iam-conformance-image' requires ${_IAM_CONF_BINS} with CONFIG_REDIS_GATEWAY_IAM (a future backend, the certificate_authority target, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()
