@@ -224,6 +224,19 @@ elseif(TARGET Boost::json)
     target_link_libraries(s3_layers_test PRIVATE Boost::json)
 endif()
 
+# Task 17: the gateway apart from the front end. The authenticated call on
+# the wire, gateways verifying signatures and bodies before any front end
+# sees them, prefix affinity holding a prefix's rate bucket on one front
+# end, fail-over only while a call cannot have run, and the route rule
+# that admits only gateways.
+add_raft_completion_test(s3_gateway_test s3_gateway_test.cpp)
+target_link_libraries(s3_gateway_test PRIVATE kythira_s3)
+if(TARGET boost_json)
+    target_link_libraries(s3_gateway_test PRIVATE boost_json)
+elseif(TARGET Boost::json)
+    target_link_libraries(s3_gateway_test PRIVATE Boost::json)
+endif()
+
 # Task 16a: the object index on Raft. Three metadata nodes on the
 # in-process message fabric (tests/multi_raft_test_fabric.hpp) vote in one
 # index group: followers forward entries and read barriers to the leader,
@@ -265,9 +278,10 @@ set_tests_properties(
     s3_website_rules_test
     s3_service_test
     s3_layers_test
+    s3_gateway_test
     PROPERTIES LABELS "unit;s3;s3-module" TIMEOUT 60)
 if(TARGET s3_gateway_node)
-    # Two daemons, certificates and a metadata node stopped mid-test.
+    # Up to four daemons, certificates, and nodes stopped mid-test.
     set_tests_properties(s3_gateway_node_test PROPERTIES TIMEOUT 300)
 endif()
 
