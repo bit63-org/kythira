@@ -205,6 +205,14 @@ element and its storage roles (`server-provisioning`).
 | `b/<boot_node_id>` | boot node identity, assigned hosts, last seen | catalog |
 | `u/<mac>` | unclaimed discovery reports, expiring after 7 days | catalog |
 
+As built (task 2), the four prefixes are the sections of one registry
+group's state (`registry.hpp`), which moves as one byte buffer: a few KB
+per host and a few thousand hosts per AZ fit one group easily, and one
+group keeps registration (the `host_id` allocator and the identity
+uniqueness check) a single command. The hash split above is the layout
+to move to if one group ever stops sufficing; nothing outside the
+registry depends on which group holds a host.
+
 A boot node holds a stream of its assigned hosts' scripts and settings
 and keeps the last committed copy on its own disk, encrypted, for
 Requirement 14.5.
