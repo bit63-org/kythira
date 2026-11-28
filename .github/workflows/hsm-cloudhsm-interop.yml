@@ -1,0 +1,167 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# CloudHSM interoperability (.kiro/specs/hsm-independent-layers/ task 8,
+# Requirement 10.5): the same consumer code against a split virtual HSM and
+# an AWS CloudHSM token, and keys made on either side verified on the
+# other (services/hsm/tests/hsm_cloudhsm_interop_test.cpp).
+#
+# DISPATCH ONLY, and only where the repository variable
+# HSM_CLOUDHSM_INTEROP_ENABLED is "true". CloudHSM bills per started
+# HSM-hour, so every run needs Clark's go-ahead in his own words; no
+# schedule or pull request ever starts it. The role needs the
+# cloudhsm-interop bundle (scripts/ci-cloud-credentials/aws/README.md).
+#
+# One run: build hsm_node, libkythira_pkcs11.so and the test; provision a
+# VPC, a cluster with one HSM and an instance (scripts/hsm-cloudhsm/
+# provision.sh); run the test on the instance (run-tests.sh); then, always,
+# delete the HSM, the cluster, its backups, the instance and the network
+# and write the HSM-hours billed to the job summary (teardown.sh). The
+# credentials are fetched again for teardown, so a long provision cannot
+# leave it with an expired session.
+
+name: HSM CloudHSM interop
+
+on:
+  workflow_dispatch:
+    inputs:
+      hsm_type:
+        description: "CloudHSM hsm-type"
+        type: choice
+        options: [hsm2m.medium, hsm1.medium]
+        default: hsm2m.medium
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hsm-cloudhsm-interop
+  cancel-in-progress: false
+
+jobs:
+  interop:
+    name: CloudHSM interop (one HSM)
+    if: ${{ vars.HSM_CLOUDHSM_INTEROP_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    # The CI role trusts only repo:...:environment:real-cloud-tests, so a
+    # job that does not declare this environment cannot assume it.
+    environment: real-cloud-tests
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REAL_CLOUD_TESTS_REGION || 'us-east-1' }}
+      KYTHIRA_CLOUDHSM_HSM_TYPE: ${{ inputs.hsm_type }}
+    steps:
+      - name: Fail closed if AWS_CI_ROLE_ARN is unset
+        if: ${{ vars.AWS_CI_ROLE_ARN == '' }}
+        run: |
+          echo "::error::AWS_CI_ROLE_ARN is unset. See scripts/ci-cloud-credentials/aws/README.md." >&2
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 clang-18 cmake ninja-build libfiu-dev \
+                 autoconf autoconf-archive automake libtool mold; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Install kconfiglib
+        run: pip3 install --user -r scripts/kconfig/requirements.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # composite-node.yml's and dynamodb-module.yml's key: one tree with
+      # RocksDB.
+      - name: Cache vcpkg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-rocksdb-clang++-18-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          export CC=clang-18 CXX=clang++-18
+          export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state"
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc --x-feature=rocksdb
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+
+      - name: Start sccache
+        id: sccache
+        if: steps.buildcache.outputs.enabled == 'true'
+        run: scripts/oci-build-cache/start-sccache.sh
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DKYTHIRA_KCONFIG=configs/ci_dynamodb_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/x64-linux
+
+      # Built before any AWS call, so a broken build costs nothing.
+      - name: Build hsm_node, libkythira_pkcs11.so and the interop test
+        run: |
+          cmake --build build -j"$(nproc)" --target hsm_node kythira_pkcs11 hsm_cloudhsm_interop_test
+          ctest --test-dir build -R '^hsm_cloudhsm_interop_test$' --output-on-failure --no-tests=error
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-ci-hsm-cloudhsm-interop
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Provision the cluster, its HSM and an instance
+        run: scripts/hsm-cloudhsm/provision.sh
+
+      - name: Run the interop test on the instance
+        run: scripts/hsm-cloudhsm/run-tests.sh build
+
+      - name: Configure AWS credentials again for teardown
+        if: ${{ always() }}
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-ci-hsm-cloudhsm-teardown
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Tear down and report HSM-hours
+        if: ${{ always() }}
+        run: scripts/hsm-cloudhsm/teardown.sh
