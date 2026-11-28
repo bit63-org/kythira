@@ -77,6 +77,8 @@ namespace sigv4 = kythira::sigv4;
 constexpr const char* k_account = "111122223333";
 /// The HSM client identified by an IAM role (task 14b of the virtual HSM).
 constexpr const char* k_hsm_role_arn = "arn:aws:iam::111122223333:role/hsm-signer";
+constexpr std::string_view k_metal_key = "AKIAMETALCLUSTER";
+constexpr std::string_view k_metal_secret = "metal-cluster-test-secret";
 
 /// The services `kythira_node --help` lists as compiled in.
 auto compiled_in() -> std::set<std::string> {
@@ -111,6 +113,7 @@ struct node_proc {
     std::uint16_t hsm = 0;
     std::uint16_t hsm_clients = 0;
     std::uint16_t kms = 0;
+    std::uint16_t metal = 0;
     pid_t pid = -1;
 };
 
@@ -118,11 +121,11 @@ class node_cluster {
 public:
     explicit node_cluster(std::set<std::string> services) : services(std::move(services)) {
         _dir = raft::make_private_temp_directory(fs::temp_directory_path(), "kythira-node-all-");
-        const auto base = kythira::testing::free_port_block(30);
+        const auto base = kythira::testing::free_port_block(33);
         for (int i = 0; i < 3; ++i) {
             node_proc p;
             p.n = i + 1;
-            const auto b = static_cast<std::uint16_t>(base + 10 * i);
+            const auto b = static_cast<std::uint16_t>(base + 11 * i);
             p.raft = b;
             p.metrics = b + 1;
             p.iam = b + 2;
@@ -133,6 +136,7 @@ public:
             p.hsm = b + 7;
             p.hsm_clients = b + 8;
             p.kms = b + 9;
+            p.metal = b + 10;
             nodes.push_back(p);
         }
         kythira::iam::testing::test_pki_options o;
@@ -147,6 +151,10 @@ public:
                                  std::string(kythira::iam::testing::k_admin_uri) + " * admin\n");
         _kms_pin = _dir / "kms-pin";
         raft::write_private_file(_kms_pin.string(), "kms-user-pin\n");
+        _metal_keys = _dir / "metal-keys";
+        raft::write_private_file(_metal_keys.string(), std::string(k_metal_key) + " " +
+                                                           std::string(k_metal_secret) +
+                                                           " 111122223333 admin admin\n");
     }
 
     node_cluster(const node_cluster&) = delete;
@@ -259,6 +267,13 @@ public:
             "KYTHIRA_KMS_API_URLS=" +
                 map("https://localhost:", [](const auto& q) { return q.kms; }),
             "KYTHIRA_KMS_PIN_FILE=" + _kms_pin.string(),
+            // metal: the admin API on its own port with static keys; the
+            // redirect needs each member's URL since all share one host.
+            "KYTHIRA_METAL_API_BIND=127.0.0.1",
+            "KYTHIRA_METAL_API_PORT=" + std::to_string(p.metal),
+            "KYTHIRA_METAL_STATIC_KEYS_FILE=" + _metal_keys.string(),
+            "KYTHIRA_METAL_PEER_URLS=" +
+                map("https://localhost:", [](const auto& q) { return q.metal; }),
             // No cloud here: without this the AWS SDK looks up its region from
             // EC2 instance metadata, which off EC2 can hold up module start until
             // connections to 169.254.169.254 time out.
@@ -358,6 +373,7 @@ private:
     fs::path _dir;
     fs::path _roles;
     fs::path _kms_pin;
+    fs::path _metal_keys;
 };
 
 /// A SigV4-signed AWS JSON call (`<target_prefix>.<action>`) to `service`.
@@ -758,6 +774,30 @@ BOOST_AUTO_TEST_CASE(every_compiled_in_service_on_one_cluster, *boost::unit_test
         BOOST_TEST(got->status == 200U, got->body);
         BOOST_TEST(got->body.find("hello") != std::string::npos, got->body);
         BOOST_TEST_MESSAGE("ledger: a document inserted and read back");
+    }
+
+    if (c.has("metal")) {
+        BOOST_TEST_CHECKPOINT("metal");
+        const auto call = [&](const node_proc& p) {
+            return aws_json_call(p.metal, c.pki, std::string(k_metal_key),
+                                 std::string(k_metal_secret), "metal", "application/x-amz-json-1.1",
+                                 "KythiraMetal_20261127.DescribeHosts", "{}");
+        };
+        // The registry leader answers; the others redirect to it.
+        std::optional<http_result> led;
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        while (!led && std::chrono::steady_clock::now() < deadline) {
+            for (const auto& p : c.nodes) {
+                if (auto r = call(p); r && r->status == 200U) {
+                    led = r;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(250ms);
+        }
+        BOOST_REQUIRE_MESSAGE(led.has_value(), "no metal member answered DescribeHosts");
+        BOOST_TEST(json_of(led->body).contains("Hosts"), led->body);
+        BOOST_TEST_MESSAGE("metal: the registry leader answered DescribeHosts");
     }
 
     if (c.has("hsm")) {
