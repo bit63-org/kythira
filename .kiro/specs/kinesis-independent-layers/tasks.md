@@ -222,7 +222,7 @@ every role (7, 8, 10).
     transport, which task 10 puts on the internal listener
   - _Requirements: 9.1-9.3, 9.6, 9.7_
 
-- [ ] 10. Segment-store role and volume assignment
+- [x] 10. Segment-store role and volume assignment
   - The `segments` role; volume assignment in the catalog
     (`\0meta/kinesis/volumes/`), placement on distinct segment nodes and
     placement groups; a data node without `segments` opens its volume from
@@ -251,8 +251,19 @@ every role (7, 8, 10).
     op lets a data node create its volume at the catalog's epoch on a
     segment node that never held it. A data node whose record moved saves
     it to `volume-assignment.json`, reports unhealthy and opens the new
-    volume on restart, restoring from its snapshot and peers. Left: a
-    container test of a replacement end to end (with task 7's scale test)
+    volume on restart, restoring from its snapshot and peers. A data node
+    whose volume stops answering also hands leadership of every group it
+    leads to another voter (a leader that cannot apply fails every write
+    it commits), so groups keep serving on their remaining quorum
+    (Requirement 13.4). `KINESIS_VOLUME_REPLACE_AFTER_MS` sets the
+    silence before a move (a minute by default); `--admin GET volume`
+    shows a data node's volume and the catalog's records. The container
+    test is `kinesis_node_scenario_test`'s
+    `a_lost_segment_node_s_volume_moves_and_no_acknowledged_write_is_lost`:
+    four segment nodes, the volume of the node leading the most groups
+    lost for good under writes, the move to the spare segment node, the
+    restart into it, and every record read back with another data node
+    stopped
   - _Requirements: 9.4, 9.5, 9.8, 9.9, 10.6, 13.4_
 
 - [ ] 11. Layer membership group

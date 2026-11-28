@@ -106,6 +106,19 @@
 // segments moved in place to a segment node's volume (that segment node
 // killed), then each step undone. Every KPL record is processed, and no
 // shard by two workers at once past the failover time.
+//
+// The replacement case (kinesis-independent-layers task 10, Requirements
+// 9.4, 9.5 and 13.4) runs kin-1..kin-3 without `segments` over four segment
+// nodes, so each keeps its record segments on a volume. The segment node
+// holding the volume of the data node that leads the most groups is killed
+// for good while a producer writes through the other two: the writes keep
+// committing (the node whose volume is gone hands its leadership over),
+// the catalog moves the volume to the spare segment node at the next
+// epoch, and the node, restarted as an operator would once it reports the
+// move, opens the new volume and restores into it. With another data node
+// then stopped, the restored node and the third serve every record
+// written, before, during and after, in order under each key, and take
+// new writes.
 
 #define BOOST_TEST_MODULE kinesis_node_scenario_test
 #include <boost/test/results_collector.hpp>
@@ -318,9 +331,9 @@ void dump_logs() {
               << without_repeats(r.out) << "\n----------------------\n";
     // Services in profiles are left out above; the migration case's nodes
     // and workers are what its failures need.
-    auto m = os::real_exec(
-        compose_cmd({"--profile", "migration", "logs", "--no-color", "--tail", "1500", "kin-4",
-                     "kin-seg-1", "kin-seg-2", "kin-seg-3", "kcl-mig-1", "kcl-mig-2"}));
+    auto m = os::real_exec(compose_cmd({"--profile", "migration", "logs", "--no-color", "--tail",
+                                        "1500", "kin-4", "kin-seg-1", "kin-seg-2", "kin-seg-3",
+                                        "kin-seg-4", "kcl-mig-1", "kcl-mig-2"}));
     if (m.code == 0 && !m.out.empty()) {
         std::cerr << "---- migration logs ----\n"
                   << without_repeats(m.out) << "\n------------------------\n";
@@ -1486,8 +1499,39 @@ std::string evacuation_views() {
 }
 
 std::string segment_node_service(const std::string& id) {
-    // 21..23 are kin-seg-1..kin-seg-3 (compose.yml).
+    // 21..24 are kin-seg-1..kin-seg-4 (compose.yml).
     return "kin-seg-" + std::to_string(std::stoi(id) - 20);
+}
+
+/// A data node's `GET volume`: the volume it opened, whether it answers,
+/// whether the catalog moved it, and the catalog's records (task 10).
+std::optional<boost::json::object> volume_view(int n) {
+    return admin(service(n), "GET", "volume");
+}
+
+/// The catalog record for `replica` in a `GET volume` answer.
+std::optional<boost::json::object> catalog_record(const boost::json::object& view,
+                                                  const std::string& replica) {
+    const auto* c = view.if_contains("catalog");
+    if (c == nullptr || !c->is_array()) {
+        return std::nullopt;
+    }
+    for (const auto& r : c->as_array()) {
+        if (r.is_object() && text_at(r.as_object(), {"replica"}) == replica) {
+            return r.as_object();
+        }
+    }
+    return std::nullopt;
+}
+
+std::int64_t number_at(const boost::json::object& o, const char* key) {
+    const auto* v = o.if_contains(key);
+    if (v == nullptr) {
+        return -1;
+    }
+    boost::system::error_code ec;
+    const auto n = v->to_number<std::int64_t>(ec);
+    return ec ? -1 : n;
 }
 
 }  // namespace
@@ -1761,4 +1805,196 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
     BOOST_TEST_MESSAGE("migration case: " << expected.size() << " KPL records, " << seen.size()
                                           << " distinct records processed");
     os::real_exec(compose_cmd({"--profile", "migration", "stop", "kcl-mig-1", "kcl-mig-2"}));
+}
+
+// Task 10: a lost segment node's volume moves to another segment node and
+// its data node restores into it, with no acknowledged write lost.
+BOOST_AUTO_TEST_CASE(a_lost_segment_node_s_volume_moves_and_no_acknowledged_write_is_lost) {
+    const logs_on_failure logs;
+    const std::string stream = "vol";
+
+    // A clean slate: the earlier cases leave nodes recreated with their
+    // own settings (and the migration case leaves kin-1 a front end).
+    os::try_exec(os::real_exec,
+                 compose_cmd({"--profile", "clients", "--profile", "kcl", "--profile", "kcl-efo",
+                              "--profile", "s3", "--profile", "tables", "--profile", "leases",
+                              "--profile", "migration", "down", "-v", "--remove-orphans"}));
+    ::setenv("KINESIS_SCENARIO_SEGMENT_NODES",
+             "21=kin-seg-1:4567,22=kin-seg-2:4567,23=kin-seg-3:4567,24=kin-seg-4:4567", 1);
+    ::setenv("KINESIS_SCENARIO_KIN1_ROLES", "gateway,front_end,data", 1);
+    ::setenv("KINESIS_SCENARIO_KIN1_DATA_NODES", "", 1);
+    ::setenv("KINESIS_SCENARIO_DATA_ROLES", "gateway,front_end,data", 1);
+    ::setenv("KINESIS_SCENARIO_VOLUME_REPLACE_AFTER_MS", "15000", 1);
+    // Put back for whatever runs after this case, whichever way it ends.
+    struct restore_env {
+        ~restore_env() {
+            for (const auto* v : {"KINESIS_SCENARIO_SEGMENT_NODES", "KINESIS_SCENARIO_KIN1_ROLES",
+                                  "KINESIS_SCENARIO_KIN1_DATA_NODES", "KINESIS_SCENARIO_DATA_ROLES",
+                                  "KINESIS_SCENARIO_VOLUME_REPLACE_AFTER_MS"}) {
+                ::unsetenv(v);
+            }
+        }
+    } restore;
+    os::checked_exec(os::real_exec, compose_cmd({"--profile", "migration", "up", "-d", "kin-seg-1",
+                                                 "kin-seg-2", "kin-seg-3", "kin-seg-4"}));
+    os::checked_exec(os::real_exec,
+                     compose_cmd({"up", "-d", "--no-deps", "kin-1", "kin-2", "kin-3"}));
+    for (int n : {1, 2, 3}) {
+        BOOST_REQUIRE_MESSAGE(
+            eventually([&] { return aws_cli(n, {"list-streams"}).code == 0; }, 180s),
+            service(n) << " never answered ListStreams on its volume");
+    }
+    {
+        auto r = boto3({"create", "--endpoint", endpoint(1), "--stream", stream, "--shards", "4"},
+                       k_admin_id, k_admin_secret);
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "boto3 create failed:\n" << r.out);
+    }
+    const auto all = endpoint(1) + "," + endpoint(2) + "," + endpoint(3);
+    const auto produce = [&](const std::string& endpoints, const std::string& tag, int count,
+                             int timeout_s) {
+        auto r = boto3({"ordered-produce", "--endpoints", endpoints, "--stream", stream, "--count",
+                        std::to_string(count), "--keys", "8", "--tag", tag, "--timeout",
+                        std::to_string(timeout_s)});
+        BOOST_TEST_MESSAGE("ordered-produce " << tag << ": " << r.out);
+        return r;
+    };
+    const auto consume = [&](const std::string& endpoints, const std::string& tag, int count) {
+        auto r = boto3({"lineage-consume", "--endpoints", endpoints, "--stream", stream, "--count",
+                        std::to_string(count), "--keys", "8", "--tag", tag, "--timeout", "180"});
+        BOOST_TEST(r.code == 0, "lineage-consume " << tag << " failed:\n" << r.out);
+    };
+    const auto views = [] {
+        std::string out;
+        for (int n : {1, 2, 3}) {
+            const auto v = volume_view(n);
+            out += "\n  " + service(n) + ": " + (v ? boost::json::serialize(*v) : "no answer");
+        }
+        return out;
+    };
+
+    // Every replica's volume is in the catalog, on kin-seg-1..kin-seg-3.
+    BOOST_REQUIRE_MESSAGE(eventually(
+                              [&] {
+                                  const auto v = volume_view(1);
+                                  return v && catalog_record(*v, "1") && catalog_record(*v, "2") &&
+                                         catalog_record(*v, "3");
+                              },
+                              120s),
+                          "the catalog never held every replica's volume:" << views());
+    {
+        auto r = produce(all, "before", 300, 300);
+        BOOST_REQUIRE_MESSAGE(r.code == 0, "ordered-produce before failed:\n" << r.out);
+    }
+
+    // The victim: the data node leading the most groups, so the case also
+    // shows a leader on a lost volume handing its groups over.
+    int victim = 1;
+    std::int64_t most = -1;
+    for (int n : {1, 2, 3}) {
+        if (const auto v = volume_view(n); v && number_at(*v, "groups_led") > most) {
+            most = number_at(*v, "groups_led");
+            victim = n;
+        }
+    }
+    const auto before = volume_view(victim);
+    BOOST_REQUIRE(before.has_value());
+    const auto* opened = before->if_contains("opened");
+    BOOST_REQUIRE_MESSAGE(opened != nullptr && opened->is_object(),
+                          service(victim)
+                              << " opened no volume: " << boost::json::serialize(*before));
+    const auto lost = text_at(opened->as_object(), {"segment_node"});
+    const auto lost_epoch = number_at(opened->as_object(), "epoch");
+    BOOST_TEST_MESSAGE(service(victim) << " leads " << most << " groups on segment node " << lost
+                                       << "; killing " << segment_node_service(lost));
+    os::checked_exec(os::real_exec,
+                     compose_cmd({"--profile", "migration", "kill", segment_node_service(lost)}));
+
+    // The two other data nodes keep taking writes: a leader on the lost
+    // volume would fail every write until restarted, so a minute is plenty.
+    std::string others;
+    int survivor = 0;
+    for (int n : {1, 2, 3}) {
+        if (n != victim) {
+            others += (others.empty() ? "" : ",") + endpoint(n);
+            survivor = n;
+        }
+    }
+    {
+        auto r = produce(others, "during", 300, 60);
+        if (r.code != 0) {
+            BOOST_FAIL("writes stopped with segment node " << lost << " gone:\n"
+                                                           << r.out << views());
+        }
+    }
+
+    // The catalog moves the volume to a segment node that answers, at the
+    // next epoch, and the victim reports the move.
+    std::string moved_to;
+    BOOST_REQUIRE_MESSAGE(eventually(
+                              [&] {
+                                  const auto v = volume_view(victim);
+                                  if (!v || text_at(*v, {"moved"}).empty()) {
+                                      return false;
+                                  }
+                                  const auto rec = catalog_record(*v, std::to_string(victim));
+                                  if (!rec || number_at(*rec, "epoch") <= lost_epoch) {
+                                      return false;
+                                  }
+                                  moved_to = text_at(*rec, {"segment_node"});
+                                  return true;
+                              },
+                              120s),
+                          "the volume never moved off segment node " << lost << ":" << views());
+    BOOST_TEST(moved_to != lost);
+    {
+        const auto v = volume_view(survivor);
+        BOOST_REQUIRE(v.has_value());
+        const auto rec = catalog_record(*v, std::to_string(victim));
+        BOOST_TEST((rec && text_at(*rec, {"segment_node"}) == moved_to),
+                   service(survivor) << "'s catalog disagrees: " << boost::json::serialize(*v));
+    }
+
+    // The operator's restart: the victim opens the new volume and
+    // restores into it from a snapshot and its peers.
+    os::checked_exec(os::real_exec, compose_cmd({"restart", service(victim)}));
+    BOOST_REQUIRE_MESSAGE(eventually(
+                              [&] {
+                                  const auto v = volume_view(victim);
+                                  const auto* o = v ? v->if_contains("opened") : nullptr;
+                                  return o != nullptr && o->is_object() &&
+                                         text_at(o->as_object(), {"segment_node"}) == moved_to &&
+                                         number_at(o->as_object(), "epoch") > lost_epoch &&
+                                         text_at(*v, {"moved"}).empty() &&
+                                         v->at("reachable").as_bool();
+                              },
+                              180s),
+                          service(victim) << " never opened its new volume on segment node "
+                                          << moved_to << ":" << views());
+    BOOST_REQUIRE_MESSAGE(
+        eventually([&] { return aws_cli(victim, {"list-streams"}).code == 0; }, 180s),
+        service(victim) << " never answered ListStreams on its new volume");
+
+    // Another data node stops: the restored replica is now half the
+    // quorum, so nothing commits unless it appends, and every record read
+    // comes from the two replicas left.
+    int stopped = 0;
+    for (int n : {1, 2, 3}) {
+        if (n != victim && n != survivor) {
+            stopped = n;
+        }
+    }
+    os::checked_exec(os::real_exec, compose_cmd({"stop", service(stopped)}));
+    const auto pair = endpoint(victim) + "," + endpoint(survivor);
+    {
+        auto r = produce(pair, "after", 200, 300);
+        if (r.code != 0) {
+            BOOST_FAIL("ordered-produce after failed with " << service(stopped) << " stopped:\n"
+                                                            << r.out << views());
+        }
+    }
+    consume(pair, "before", 300);
+    consume(pair, "during", 300);
+    consume(pair, "after", 200);
+
+    os::checked_exec(os::real_exec, compose_cmd({"start", service(stopped)}));
 }
