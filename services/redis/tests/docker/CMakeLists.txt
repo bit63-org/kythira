@@ -80,7 +80,7 @@ if(_RUNTIME_EXE)
     # needs nothing from this build. The module is entered only with the
     # feature on, so a CONFIG_REDIS_GATEWAY=n configure defines none of these
     # targets.
-    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND folly_FOUND)
+    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
         add_custom_target(docker-redis-gateway-image
             DEPENDS redis_gateway_node
             COMMAND ${CMAKE_COMMAND} -E make_directory
@@ -98,7 +98,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-redis-gateway-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-redis-gateway-image' requires redis_gateway_node to be buildable (folly + a future backend, and not a coverage build)"
+                    "'docker-redis-gateway-image' requires redis_gateway_node to be buildable (a future backend, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()
@@ -126,7 +126,7 @@ if(_RUNTIME_EXE)
     # The disk-backed build cache (.kiro/specs/disk-backed-build-cache/
     # task 8): the same daemon in its default file mode, as uid 10001
     # with a /data volume. Staged and guarded like the gateway image.
-    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND folly_FOUND)
+    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
         add_custom_target(docker-cache-cluster-image
             DEPENDS redis_gateway_node
             COMMAND ${CMAKE_COMMAND} -E make_directory
@@ -144,7 +144,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-cache-cluster-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-cache-cluster-image' requires redis_gateway_node to be buildable (folly + a future backend, and not a coverage build)"
+                    "'docker-cache-cluster-image' requires redis_gateway_node to be buildable (a future backend, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()
@@ -219,7 +219,7 @@ if(_RUNTIME_EXE)
     # Transactions under faults (.kiro/specs/multi-raft-transactions/
     # task 15): the daemon's snapshot-isolation variant, built whatever
     # the Kconfig selects for redis_gateway_node itself.
-    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND folly_FOUND)
+    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
         add_custom_target(docker-txn-chaos-image
             DEPENDS redis_gateway_node_snapshot
             COMMAND ${CMAKE_COMMAND} -E make_directory
@@ -237,7 +237,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-txn-chaos-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-txn-chaos-image' requires redis_gateway_node_snapshot to be buildable (folly + a future backend, and not a coverage build)"
+                    "'docker-txn-chaos-image' requires redis_gateway_node_snapshot to be buildable (a future backend, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()
@@ -274,7 +274,7 @@ if(_RUNTIME_EXE)
     # file-install-snapshot task 8): redis_gateway_node itself, which only a
     # CONFIG_REDIS_GATEWAY_ENGINE=y configure (RocksDB from the vcpkg feature
     # rocksdb) builds with KYTHIRA_CACHE_PERSISTENCE=engine.
-    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND folly_FOUND
+    if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE
        AND KCONFIG_REDIS_GATEWAY_ENGINE)
         add_custom_target(docker-engine-chaos-image
             DEPENDS redis_gateway_node
@@ -293,7 +293,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-engine-chaos-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-engine-chaos-image' requires redis_gateway_node built with CONFIG_REDIS_GATEWAY_ENGINE=y (folly + a future backend + RocksDB, and not a coverage build)"
+                    "'docker-engine-chaos-image' requires redis_gateway_node built with CONFIG_REDIS_GATEWAY_ENGINE=y (a future backend + RocksDB, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()

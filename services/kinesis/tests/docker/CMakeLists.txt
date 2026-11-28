@@ -102,7 +102,7 @@ if(_RUNTIME_EXE)
     else()
         add_custom_target(docker-kinesis-node-image
             COMMAND ${CMAKE_COMMAND} -E echo
-                    "'docker-kinesis-node-image' requires kinesis_gateway_node (a future backend, Folly, Boost and OpenSSL, and not a coverage build)"
+                    "'docker-kinesis-node-image' requires kinesis_gateway_node (a future backend, Boost and OpenSSL, and not a coverage build)"
             COMMAND ${CMAKE_COMMAND} -E false
         )
     endif()

@@ -31,7 +31,7 @@ endif()
 add_executable(kythira_node main.cpp)
 target_link_libraries(kythira_node PRIVATE
     kythira_core_headers
-    network_simulator      # Folly, boost_context, Boost::system/thread
+    network_simulator      # the future backend (and Folly where found), Boost::system/thread
     boost_json
     OpenSSL::SSL
     OpenSSL::Crypto
