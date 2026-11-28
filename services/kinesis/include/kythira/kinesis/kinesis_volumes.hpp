@@ -21,6 +21,7 @@
 /// replacement cannot both win, and an epoch never goes back.
 
 #include <kythira/kinesis/kinesis_catalog.hpp>
+#include <raft/segment_volume_keeper.hpp>
 
 #include <cstdint>
 #include <string>
@@ -43,7 +44,7 @@ struct volume_record {
 /// segments in its own directory: an in-place store move off a volume
 /// writes it (kinesis-independent-layers task 13), and the volume keeper
 /// never replaces it. `@` cannot start a KINESIS_SEGMENT_NODES id.
-inline constexpr std::string_view k_local_store = "@local";
+inline constexpr std::string_view k_local_store = kythira::k_local_volume;
 
 [[nodiscard]] inline auto volumes_prefix() -> std::string {
     return catalog_prefix() + "volumes/";
