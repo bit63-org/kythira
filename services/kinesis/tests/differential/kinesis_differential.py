@@ -365,6 +365,10 @@ class Mix:
                                                "AdjacentShardToMerge": by_start[i + 1]["ShardId"]})
         else:
             target = max(1, min(4, len(open_) + self.rng.choice([-1, 1])))
+            if target == len(open_):
+                # One open shard and a step down: a same-count update
+                # changes nothing, and the wait below would never end.
+                target += 1
             out, _ = self.call("UpdateShardCount", {"StreamName": self.stream, "TargetShardCount": target,
                                                     "ScalingType": "UNIFORM_SCALING"})
         if out is not None:
