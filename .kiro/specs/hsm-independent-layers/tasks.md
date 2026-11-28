@@ -54,7 +54,7 @@ builds it to that spec's design. Each task is one PR unless noted.
     store API (done)
   - _Requirements: 8.1, 8.2, 10.1_
 
-- [ ] 6. Migration path tests
+- [x] 6. Migration path tests
   - One test per path in both directions under a sign/decrypt and
     key-administration workload: store split off and back, crypto split
     off and back (with rekey), endpoint added and removed, and the whole
@@ -63,6 +63,8 @@ builds it to that spec's design. Each task is one PR unless noted.
     (`hsm_layer_migration_test`, done)
   - docker-chaos scenario of the full path both ways with kills of each
     layer and a seal mid-path, Docker and rootless Podman
+    (`tests/docker/hsm_layers_chaos_test.cpp` over
+    `docker/hsm-layers-compose.yml`, done)
   - Store moves first, since the paths need them: `store_move.hpp` (learner,
     promote, leadership handover, removal, one step per call on the
     group's leader), `basic_hsm_host::move_store` over the catalog then
