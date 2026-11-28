@@ -12,12 +12,13 @@
 
 # The module's headers, as <kythira/metal/...>. Header-only, like the other
 # modules. OpenSSL for SigV4, TPM attestation and certificates
-# (KYTHIRA_BUILD_METAL requires it).
+# (KYTHIRA_BUILD_METAL requires it); Boost.JSON for the enrollment messages
+# (enrollment_json.hpp).
 set(KYTHIRA_METAL_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(KYTHIRA_METAL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_library(kythira_metal INTERFACE)
 target_include_directories(kythira_metal INTERFACE "${KYTHIRA_METAL_INCLUDE_DIR}")
-target_link_libraries(kythira_metal INTERFACE kythira_core_headers OpenSSL::Crypto)
+target_link_libraries(kythira_metal INTERFACE kythira_core_headers boost_json OpenSSL::Crypto)
 target_compile_features(kythira_metal INTERFACE cxx_std_23)
 
 # metal_node (task 1 placeholder; the daemon grows from tasks 2-5), before

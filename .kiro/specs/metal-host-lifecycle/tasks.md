@@ -56,11 +56,20 @@ is one PR unless noted.
     measures the provisioning file before reading it
   - _Requirements: 4.4, 4.6_
 
-- [ ] 8. TPM enrollment and renewal
+- [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11
     and pinned PCRs 0, 2, 7; CSR issuance with the CA; 7-day renewal
     with a fresh quote; enrollment windows for hosts without a TPM
   - Fuzz targets for quote and CSR decoding
+  - Done as the library the registry (task 2), the admin API (task 3, for
+    `OpenEnrollmentWindow`) and the boot layer (task 5, which serves the
+    JSON) call: `tpm2_wire.hpp`, `tpm2_crypto.hpp`, `enrollment.hpp`,
+    `enrollment_issuer.hpp`, `enrollment_json.hpp`, and `simulated_tpm.hpp`
+    for task 4's simulated hosts. Formats in design "Enrollment wire
+    format". Checked against swtpm: recorded vectors in the unit tests and
+    a live enrollment (`metal_swtpm_enrollment`) where swtpm is installed.
+    Kythira has no libFuzzer harness, so the fuzz targets are seeded
+    mutation tests like the other modules'.
   - _Requirements: 6.1-6.6, 9.1-9.2, 16.2_
 
 - [ ] 9. Checks before service

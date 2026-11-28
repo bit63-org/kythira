@@ -9,6 +9,7 @@
 # module-off build.
 
 include(kythira_test_helpers)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # add_raft_completion_test plus the module's headers. Binaries and working
 # directories go to build/tests/, which the coverage job collects test
@@ -32,5 +33,51 @@ set_tests_properties(
     metal_roles_test
     metal_node_self_test
     PROPERTIES LABELS "unit;metal;metal-module" TIMEOUT 60)
+
+# Task 8, Requirements 6.1-6.6, 9.1-9.2 and 16.2: TPM enrollment. The TPM
+# structures, MakeCredential and signatures against swtpm-recorded vectors
+# (metal_tpm_vectors.hpp, from tools/gen_swtpm_vectors.py) and a credential
+# tpm2-tools made; enrollment, renewal, windows and the issuer; the JSON
+# messages; and seeded mutations through every decoder (the sanitizer legs
+# run it too).
+kythira_metal_test(metal_tpm2_test metal_tpm2_test.cpp)
+kythira_metal_test(metal_enrollment_json_test metal_enrollment_json_test.cpp)
+kythira_metal_test(metal_enrollment_fuzz_test metal_enrollment_fuzz_test.cpp)
+set_tests_properties(metal_tpm2_test metal_enrollment_json_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+set_tests_properties(metal_enrollment_fuzz_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 300)
+# The issuer signs with core's in-process CA.
+if(TARGET certificate_authority)
+    kythira_metal_test(metal_enrollment_test metal_enrollment_test.cpp)
+    target_link_libraries(metal_enrollment_test PRIVATE certificate_authority)
+    set_tests_properties(metal_enrollment_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 120)
+else()
+    message(STATUS "metal_enrollment_test: skipped (needs certificate_authority)")
+endif()
+
+# Task 8: an enrollment against a real TPM: metal_tpm_tool is the data
+# layer, swtpm with tpm2-tools the host (ActivateCredential, quote, a TLS
+# key, certify and a CSR made in the TPM). Registered only where swtpm and
+# tpm2-tools are found at configure time (metal-module.yml installs both),
+# as hsm_tpm2_sealer_test does: the Build & Test legs allow no skips, so a
+# test that skipped there would fail the run. The script still exits 77
+# if a tool disappears between configure and test.
+add_executable(metal_tpm_tool metal_tpm_tool.cpp)
+target_link_libraries(metal_tpm_tool PRIVATE kythira_metal)
+target_compile_features(metal_tpm_tool PRIVATE cxx_std_23)
+find_program(KYTHIRA_METAL_SWTPM swtpm)
+find_program(KYTHIRA_METAL_TPM2_QUOTE tpm2_quote)
+find_program(KYTHIRA_METAL_TPM2_ACTIVATE tpm2_activatecredential)
+if(KYTHIRA_METAL_SWTPM AND KYTHIRA_METAL_TPM2_QUOTE AND KYTHIRA_METAL_TPM2_ACTIVATE)
+    add_test(NAME metal_swtpm_enrollment
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/swtpm_enrollment_check.py"
+                $<TARGET_FILE:metal_tpm_tool>)
+    set_tests_properties(metal_swtpm_enrollment PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 300 SKIP_RETURN_CODE 77)
+else()
+    message(STATUS "metal_swtpm_enrollment off (swtpm or tpm2-tools not found)")
+endif()
 
 kythira_scale_test_timeouts()
