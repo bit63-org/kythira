@@ -1,0 +1,566 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Task 4: the workflow engine, the boot node's step agent and the simulated
+// driver (.kiro/specs/metal-host-lifecycle/ Requirements 1.5, 5.1, 5.6,
+// 5.7 and 16.1). What `plan` decides from each state; whole workflows
+// (provision, reprovision, drain, deprovision) run with simulated hosts;
+// every command applied twice leaves the registry byte-identical; a boot
+// node that crashes mid-step resumes without repeating the power action;
+// deadlines, driver failures, retries and the manual driver's open wait;
+// and a property test that injects lost and duplicated proposals, lost
+// replies, driver failures at every operation, and engine and boot-node
+// restarts, then requires every host to reach service once the faults
+// stop, with no power action repeated within a step.
+
+#define BOOST_TEST_MODULE metal_workflow_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/simulated_hosts.hpp>
+#include <kythira/metal/workflow.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace m = kythira::metal;
+
+namespace kythira::metal {
+auto operator<<(std::ostream& os, host_state s) -> std::ostream& {
+    return os << to_string(s);
+}
+auto operator<<(std::ostream& os, host_goal g) -> std::ostream& {
+    return os << to_string(g);
+}
+}  // namespace kythira::metal
+
+namespace {
+
+using enum m::host_state;
+
+/// A registry that can apply each proposal twice, lose it before it
+/// applies, or lose the reply after it applied.
+class faulty_registry final : public m::registry_access {
+public:
+    explicit faulty_registry(m::registry_access& inner) : _inner(inner) {}
+
+    int duplicate_percent = 0;
+    int lose_before_percent = 0;
+    int lose_reply_percent = 0;
+    std::mt19937_64 rng{1};
+
+    auto propose(const m::registry_command& c) -> std::optional<m::registry_result> override {
+        if (roll(lose_before_percent)) {
+            return std::nullopt;
+        }
+        auto r = _inner.propose(c);
+        if (roll(duplicate_percent)) {
+            r = _inner.propose(c);
+        }
+        if (roll(lose_reply_percent)) {
+            return std::nullopt;
+        }
+        return r;
+    }
+    auto read(const std::function<void(const m::registry_state_machine<>&)>& f) -> bool override {
+        return _inner.read(f);
+    }
+
+private:
+    auto roll(int percent) -> bool {
+        return percent > 0 && static_cast<int>(rng() % 100) < percent;
+    }
+    m::registry_access& _inner;
+};
+
+/// A registry, simulated hosts, a boot node and the engine.
+struct world {
+    m::local_registry registry;
+    faulty_registry faulty{registry};
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers{fleet};
+    m::workflow_config cfg;
+    std::unique_ptr<m::workflow_engine> engine = std::make_unique<m::workflow_engine>(faulty, cfg);
+    std::unique_ptr<m::boot_agent> agent =
+        std::make_unique<m::boot_agent>("bn-1", faulty, drivers.lookup());
+    m::simulated_environment env{fleet, faulty};
+    std::int64_t now = 1'000'000;
+    bool environment_on = true;
+
+    world() {
+        const auto r =
+            registry.propose({.now_ms = now,
+                              .actor = "operator",
+                              .op = m::put_boot_node_command{
+                                  .id = "bn-1", .certificate_fingerprint = m::bytes(32, 1)}});
+        BOOST_TEST_REQUIRE(r->ok());
+    }
+
+    auto add_host(std::uint64_t machine, m::power_driver driver = m::power_driver::simulated,
+                  m::host_role role = m::host_role::khold) -> std::uint64_t {
+        m::register_host_command c;
+        c.role = role;
+        c.kind =
+            role == m::host_role::vm_host ? m::host_kind::antikythera : m::host_kind::linux_host;
+        c.identity.macs = {"02:00:00:00:00:" + std::string(machine < 16 ? "0" : "") + [&] {
+            char b[3];
+            std::snprintf(b, sizeof(b), "%x", static_cast<unsigned>(machine));
+            return std::string(b);
+        }()};
+        c.power.driver = driver;
+        c.boot_node = "bn-1";
+        const auto r = registry.propose({.now_ms = now, .actor = "operator", .op = c});
+        BOOST_TEST_REQUIRE(r->ok(), r->detail);
+        fleet.add(r->id);
+        return r->id;
+    }
+
+    auto goal(std::uint64_t id, m::host_goal g) -> m::registry_result {
+        return *registry.propose({.now_ms = now,
+                                  .actor = "operator",
+                                  .op = m::set_goal_command{.host_id = id, .goal = g}});
+    }
+
+    auto host(std::uint64_t id) -> m::host_record {
+        m::host_record out;
+        BOOST_TEST_REQUIRE(
+            registry.read([&](const m::registry_state_machine<>& sm) { out = *sm.host(id); }));
+        return out;
+    }
+
+    auto state_blob() -> std::vector<std::byte> {
+        std::vector<std::byte> out;
+        BOOST_TEST_REQUIRE(
+            registry.read([&](const m::registry_state_machine<>& sm) { out = sm.get_state(); }));
+        return out;
+    }
+
+    /// One round: engine, boot node, the rest of the world.
+    auto round(std::int64_t step_ms = 1000) -> void {
+        now += step_ms;
+        engine->tick(now);
+        agent->tick(now);
+        if (environment_on) {
+            env.tick(now);
+        }
+    }
+
+    /// Rounds until `done` or `limit` rounds pass.
+    template<typename F> auto until(F&& done, int limit = 200) -> bool {
+        for (int i = 0; i < limit; ++i) {
+            if (done()) {
+                return true;
+            }
+            round();
+        }
+        return done();
+    }
+
+    auto in(std::uint64_t id, m::host_state s) {
+        return [this, id, s] { return host(id).state == s; };
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(plan_from_each_state) {
+    m::workflow_config cfg;
+    m::host_record h;
+    h.host_id = 7;
+    h.version = 3;
+    h.power.driver = m::power_driver::simulated;
+    h.state_entered = 1;
+    auto planned = [&]() { return m::plan(h, 5000, cfg); };
+
+    // No goal: nothing, whatever the state.
+    BOOST_TEST(!planned().has_value());
+
+    h.goal = m::host_goal::in_service;
+    auto op = planned();
+    BOOST_TEST_REQUIRE(op.has_value());
+    const auto* begin = std::get_if<m::begin_step_command>(&*op);
+    BOOST_TEST_REQUIRE(begin != nullptr);
+    BOOST_TEST((begin->kind == m::step_kind::netboot));
+    BOOST_TEST(begin->deadline_ms == 5000 + cfg.step_deadline_ms);
+
+    // A step under way: wait.
+    h.step = {.seq = 1, .kind = m::step_kind::netboot, .state = registered, .state_entered = 1};
+    BOOST_TEST(!planned().has_value());
+    // Its deadline passed: failed, with why.
+    h.step.deadline_ms = 4000;
+    op = planned();
+    const auto* t = std::get_if<m::transition_command>(&*op);
+    BOOST_TEST_REQUIRE(t != nullptr);
+    BOOST_TEST((t->to == failed));
+    BOOST_TEST(t->expected_version == 3U);
+    BOOST_TEST(t->reason.find("deadline") != std::string::npos);
+    // A failed step: failed with the driver's error.
+    h.step.deadline_ms = 0;
+    h.step.status = m::step_status::failed;
+    h.step.detail = "BMC timeout";
+    op = planned();
+    BOOST_TEST(std::get<m::transition_command>(*op).reason == "netboot failed: BMC timeout");
+
+    auto next = [&](m::host_state s, m::host_goal g,
+                    bool step_done) -> std::optional<m::host_state> {
+        h.state = s;
+        h.goal = g;
+        h.state_entered = 9;
+        h.step = {};
+        if (step_done) {
+            h.step = {.seq = 4, .state = s, .state_entered = 9, .status = m::step_status::done};
+        }
+        auto o = planned();
+        if (!o) {
+            return std::nullopt;
+        }
+        if (const auto* tr = std::get_if<m::transition_command>(&*o)) {
+            return tr->to;
+        }
+        return s;  // a step begun in place
+    };
+    using G = m::host_goal;
+    BOOST_TEST((next(discovered, G::in_service, false) == booting));
+    BOOST_TEST((next(booting, G::in_service, false) == booting));
+    BOOST_TEST((next(enrolling, G::in_service, false) == enrolling));
+    BOOST_TEST((next(checking, G::in_service, true) == ready));
+    BOOST_TEST((next(ready, G::in_service, true) == in_service));
+    BOOST_TEST(!next(in_service, G::none, false).has_value());
+    BOOST_TEST((next(in_service, G::reprovision, false) == cordoned));
+    BOOST_TEST((next(cordoned, G::drained, false) == draining));
+    BOOST_TEST((next(draining, G::drained, true) == drained));
+    BOOST_TEST((next(drained, G::reprovision, false) == booting));
+    BOOST_TEST((next(drained, G::retired, false) == wiping));
+    BOOST_TEST((next(wiping, G::retired, true) == retired));
+    BOOST_TEST(!next(drained, G::drained, false).has_value());
+    BOOST_TEST(!next(lost, G::retired, false).has_value());
+
+    // Failed: only a retry moves it, back where it was.
+    h.state = failed;
+    h.failed_from = booting;
+    BOOST_TEST(!planned().has_value());
+    h.retry_pending = true;
+    BOOST_TEST((std::get<m::transition_command>(*planned()).to == booting));
+
+    // A manual driver's power step waits without a deadline unless set.
+    h = {};
+    h.host_id = 1;
+    h.state_entered = 1;
+    h.goal = G::in_service;
+    h.power.driver = m::power_driver::manual;
+    BOOST_TEST(std::get<m::begin_step_command>(*planned()).deadline_ms == 0);
+    cfg.manual_deadline_ms = 3'600'000;
+    BOOST_TEST(std::get<m::begin_step_command>(*planned()).deadline_ms == 5000 + 3'600'000);
+    // Per-role deadlines.
+    h.power.driver = m::power_driver::simulated;
+    cfg.role_deadline_ms[m::host_role::khold] = 60'000;
+    BOOST_TEST(std::get<m::begin_step_command>(*planned()).deadline_ms == 65'000);
+}
+
+BOOST_AUTO_TEST_CASE(a_host_goes_from_registered_to_service_and_back_out) {
+    world w;
+    const auto id = w.add_host(1);
+    BOOST_TEST(w.goal(id, m::host_goal::in_service).ok());
+    BOOST_TEST_REQUIRE(w.until(w.in(id, in_service)), "stuck in " << w.host(id).state);
+    auto h = w.host(id);
+    BOOST_TEST((h.goal == m::host_goal::none));
+    BOOST_TEST(h.certificate_serial == "sim-1-2");
+    BOOST_TEST(h.pinned_pcrs.size() == 3U);
+    // Two netboots (discovery image, role image), one power action each:
+    // power on, then a cycle of the running host.
+    BOOST_TEST(w.fleet.machine(id)->network_boots == 2U);
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 2U);
+
+    // Reprovision: drained and booted again, new certificate.
+    BOOST_TEST(w.goal(id, m::host_goal::reprovision).ok());
+    BOOST_TEST_REQUIRE(w.until([&] {
+        const auto x = w.host(id);
+        return x.state == in_service && x.goal == m::host_goal::none;
+    }));
+    BOOST_TEST(w.host(id).certificate_serial == "sim-1-3");
+
+    // Drain, then deprovision.
+    BOOST_TEST(w.goal(id, m::host_goal::drained).ok());
+    BOOST_TEST_REQUIRE(w.until(w.in(id, drained)));
+    BOOST_TEST(w.goal(id, m::host_goal::retired).ok());
+    BOOST_TEST_REQUIRE(w.until(w.in(id, retired)));
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 4U);
+
+    // The history reads as the workflow.
+    std::vector<m::host_state> path;
+    for (const auto& e : w.host(id).events) {
+        if (e.kind == m::event_kind::transition) {
+            path.push_back(e.to);
+        }
+    }
+    const std::vector<m::host_state> want = {discovered, booting,  enrolling, checking,   ready,
+                                             in_service, cordoned, draining,  drained,    booting,
+                                             enrolling,  checking, ready,     in_service, cordoned,
+                                             draining,   drained,  wiping,    retired};
+    BOOST_TEST(path == want, boost::test_tools::per_element());
+}
+
+BOOST_AUTO_TEST_CASE(every_command_applied_twice_changes_nothing) {
+    // The same rounds, once plainly and once with every proposal applied
+    // twice: the registries end byte-identical.
+    auto run = [](int duplicate) {
+        world w;
+        w.faulty.duplicate_percent = duplicate;
+        const auto a = w.add_host(1);
+        const auto b = w.add_host(2);
+        w.goal(a, m::host_goal::in_service);
+        w.goal(b, m::host_goal::in_service);
+        w.until(w.in(a, in_service));
+        w.goal(a, m::host_goal::retired);
+        w.until(w.in(a, retired));
+        for (int i = 0; i < 20; ++i) {
+            w.round();
+        }
+        return std::make_pair(
+            w.state_blob(), w.fleet.machine(a)->power_actions + w.fleet.machine(b)->power_actions);
+    };
+    const auto once = run(0);
+    const auto twice = run(100);
+    BOOST_TEST((once.first == twice.first));
+    BOOST_TEST(once.second == twice.second);
+}
+
+BOOST_AUTO_TEST_CASE(a_boot_node_that_crashes_mid_step_does_not_act_twice) {
+    world w;
+    const auto id = w.add_host(1);
+    w.goal(id, m::host_goal::in_service);
+    w.engine->tick(++w.now);  // begins the netboot step
+    BOOST_TEST_REQUIRE(w.host(id).step.seq == 1U);
+
+    // The boot node acts, but its `done` report is lost, and then it
+    // crashes. Its successor reads the power state, sees the host on, and
+    // reports done without powering it again.
+    w.faulty.lose_before_percent = 0;
+    {
+        // Lose only the second proposal (done): started applies.
+        int n = 0;
+        class lose_second final : public m::registry_access {
+        public:
+            lose_second(m::registry_access& in, int& n) : _in(in), _n(n) {}
+            auto propose(const m::registry_command& c)
+                -> std::optional<m::registry_result> override {
+                if (++_n == 2) {
+                    return std::nullopt;
+                }
+                return _in.propose(c);
+            }
+            auto read(const std::function<void(const m::registry_state_machine<>&)>& f)
+                -> bool override {
+                return _in.read(f);
+            }
+
+        private:
+            m::registry_access& _in;
+            int& _n;
+        } lossy(w.registry, n);
+        m::boot_agent crashing("bn-1", lossy, w.drivers.lookup());
+        crashing.tick(++w.now);
+    }
+    BOOST_TEST((w.host(id).step.status == m::step_status::running));
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 1U);
+    m::boot_agent successor("bn-1", w.registry, w.drivers.lookup());
+    successor.tick(++w.now);
+    BOOST_TEST((w.host(id).step.status == m::step_status::done));
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 1U);
+
+    // A `started` whose reply was lost: the same agent acts once it sees
+    // `running`, exactly once.
+    world v;
+    const auto vid = v.add_host(1);
+    v.goal(vid, m::host_goal::in_service);
+    v.engine->tick(++v.now);
+    v.faulty.lose_reply_percent = 100;
+    v.agent->tick(++v.now);  // started applied, reply lost: no action
+    BOOST_TEST((v.host(vid).step.status == m::step_status::running));
+    BOOST_TEST(v.fleet.machine(vid)->power_actions == 0U);
+    v.faulty.lose_reply_percent = 0;
+    v.agent->tick(++v.now);
+    BOOST_TEST(v.fleet.machine(vid)->power_actions == 1U);
+    BOOST_TEST((v.host(vid).step.status == m::step_status::done));
+}
+
+BOOST_AUTO_TEST_CASE(deadlines_driver_failures_and_retries) {
+    world w;
+    const auto id = w.add_host(1);
+    // No discovery report ever comes: the step's deadline fails the host.
+    w.environment_on = false;
+    w.goal(id, m::host_goal::in_service);
+    for (int i = 0; i < 5; ++i) {
+        w.round();
+    }
+    BOOST_TEST((w.host(id).state == registered));
+    w.round(w.cfg.step_deadline_ms + 1);
+    BOOST_TEST_REQUIRE(w.until(w.in(id, failed), 3));
+    BOOST_TEST(w.host(id).failure_reason.find("discovery report") != std::string::npos);
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 1U);
+
+    // Asking again retries from where it failed, with a new step.
+    w.environment_on = true;
+    BOOST_TEST(w.goal(id, m::host_goal::in_service).ok());
+    BOOST_TEST_REQUIRE(w.until(w.in(id, in_service)));
+    BOOST_TEST(w.host(id).step.seq > 1U);
+
+    // A driver error fails the step with that error, and nothing retries
+    // the power action.
+    world d;
+    const auto did = d.add_host(1);
+    d.fleet.set_fault([](std::uint64_t, std::string_view op) -> std::optional<std::string> {
+        if (op == "power_on") {
+            return "BMC did not answer within 10 s";
+        }
+        return std::nullopt;
+    });
+    d.goal(did, m::host_goal::in_service);
+    BOOST_TEST_REQUIRE(d.until(d.in(did, failed), 10));
+    BOOST_TEST(d.host(did).failure_reason == "netboot failed: BMC did not answer within 10 s");
+    for (int i = 0; i < 10; ++i) {
+        d.round();
+    }
+    BOOST_TEST((d.host(did).state == failed));
+    BOOST_TEST(d.fleet.machine(did)->power_actions == 0U);
+
+    // Checks that fail stop the host before service.
+    world c;
+    const auto cid = c.add_host(1);
+    c.env.checks_pass = [](std::uint64_t) { return false; };
+    c.goal(cid, m::host_goal::in_service);
+    BOOST_TEST_REQUIRE(c.until(c.in(cid, failed)));
+    BOOST_TEST((c.host(cid).failed_from == checking));
+    BOOST_TEST(c.host(cid).failure_reason == "checks failed: drive SMART failure");
+}
+
+BOOST_AUTO_TEST_CASE(a_manual_driver_waits_without_a_deadline) {
+    world w;
+    m::register_host_command c;
+    c.identity.macs = {"02:00:00:00:00:31"};
+    c.power.driver = m::power_driver::manual;
+    c.boot_node = "bn-1";
+    const auto id = w.registry.propose({.now_ms = w.now, .actor = "operator", .op = c})->id;
+    w.goal(id, m::host_goal::in_service);
+    w.round();
+    BOOST_TEST(w.host(id).step.deadline_ms == 0);
+    // The simulated boot node has no manual driver: the step fails with
+    // that, rather than hanging.
+    w.round();
+    BOOST_TEST_REQUIRE(w.until(w.in(id, failed), 5));
+    BOOST_TEST(w.host(id).failure_reason.find("no manual driver") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(random_faults_then_every_host_reaches_service) {
+    std::size_t failures = 0;
+    std::size_t retries = 0;
+    for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+        BOOST_TEST_CONTEXT("seed " << seed) {
+            world w;
+            std::mt19937_64 rng(seed);
+            w.faulty.rng.seed(seed * 7919);
+            w.faulty.duplicate_percent = 15;
+            w.faulty.lose_before_percent = 10;
+            w.faulty.lose_reply_percent = 10;
+            bool driver_faults = true;
+            w.fleet.set_fault([&](std::uint64_t, std::string_view) -> std::optional<std::string> {
+                if (driver_faults && rng() % 100 < 4) {
+                    return "injected driver timeout";
+                }
+                return std::nullopt;
+            });
+            w.cfg.step_deadline_ms = 20'000;
+            w.engine = std::make_unique<m::workflow_engine>(w.faulty, w.cfg);
+            std::vector<std::uint64_t> ids;
+            for (std::uint64_t i = 1; i <= 6; ++i) {
+                ids.push_back(w.add_host(i));
+                w.goal(ids.back(), m::host_goal::in_service);
+            }
+            auto chaos_round = [&] {
+                w.now += 1000;
+                const auto r = rng() % 100;
+                if (r < 5) {
+                    // A new leader: a fresh engine.
+                    w.engine = std::make_unique<m::workflow_engine>(w.faulty, w.cfg);
+                } else if (r < 10) {
+                    // The boot node crashes and restarts.
+                    w.agent = std::make_unique<m::boot_agent>("bn-1", w.faulty, w.drivers.lookup());
+                }
+                if (rng() % 4 != 0) {
+                    w.engine->tick(w.now);
+                }
+                if (rng() % 4 != 0) {
+                    w.agent->tick(w.now);
+                }
+                if (rng() % 4 != 0) {
+                    w.env.tick(w.now);  // reports lost or late
+                }
+                for (auto id : ids) {
+                    if (w.host(id).state == failed && rng() % 10 == 0) {
+                        ++retries;
+                        w.goal(id, m::host_goal::in_service);
+                    }
+                }
+            };
+            for (int i = 0; i < 400; ++i) {
+                chaos_round();
+            }
+            for (auto id : ids) {
+                const auto h = w.host(id);
+                failures += std::ranges::any_of(h.events,
+                                                [](const m::host_event& e) {
+                                                    return e.kind == m::event_kind::transition &&
+                                                           e.to == failed;
+                                                })
+                                ? 1
+                                : 0;
+            }
+            // The faults stop; the operator retries what failed.
+            w.faulty.duplicate_percent = 0;
+            w.faulty.lose_before_percent = 0;
+            w.faulty.lose_reply_percent = 0;
+            driver_faults = false;
+            const bool all = w.until(
+                [&] {
+                    bool every = true;
+                    for (auto id : ids) {
+                        const auto h = w.host(id);
+                        if (h.state == failed && !h.retry_pending) {
+                            w.goal(id, m::host_goal::in_service);
+                        }
+                        every = every && h.state == in_service;
+                    }
+                    return every;
+                },
+                400);
+            BOOST_TEST(all);
+            for (auto id : ids) {
+                const auto h = w.host(id);
+                BOOST_TEST((h.state == in_service), "host " << id << " is " << h.state);
+                // No power action repeated within a step: at most one per
+                // power step begun.
+                std::uint64_t power_steps = 0;
+                for (const auto& e : h.events) {
+                    power_steps +=
+                        e.kind == m::event_kind::step && (e.detail.ends_with("netboot begun") ||
+                                                          e.detail.ends_with("wipe begun"))
+                            ? 1
+                            : 0;
+                }
+                BOOST_TEST(w.fleet.machine(id)->power_actions <= power_steps,
+                           "host " << id << ": " << w.fleet.machine(id)->power_actions
+                                   << " power actions for " << power_steps << " power steps");
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE("hosts that failed under faults " << failures << ", retries " << retries);
+    BOOST_TEST(failures > 5U);
+    BOOST_TEST(retries > 5U);
+}
