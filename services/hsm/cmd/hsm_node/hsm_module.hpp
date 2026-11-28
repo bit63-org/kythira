@@ -453,7 +453,7 @@ public:
     }
 
     void publish(service_node::module_registry& registry) override {
-        if (!_layer) {
+        if (!_plan.publishes_in_process_client() || !_layer) {
             return;  // no crypto layer: co-located consumers find no HSM here
         }
         registry.publish<kythira::hsm::session_layer>(std::string(session_layer_interface), _layer);

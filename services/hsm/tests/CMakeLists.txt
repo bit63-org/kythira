@@ -291,6 +291,22 @@ if(KYTHIRA_HSM_NODE_DAEMON)
     add_dependencies(hsm_node_cluster_test hsm_node)
     set_tests_properties(hsm_node_cluster_test PROPERTIES
         LABELS "integration;hsm;hsm-module" TIMEOUT 600)
+
+    # hsm-independent-layers task 5 (Requirements 8.1, 8.2, 10.1): the
+    # consumer scenario every Kythira consumer runs through core's wrapper,
+    # against a split layout (three store-only hsm_node members, a
+    # crypto-only one, an endpoint): libkythira_pkcs11.so through the
+    # endpoint and on the crypto node, and a crypto layer in the test
+    # process over the members' store API.
+    kythira_hsm_test(hsm_split_consumers_test hsm_split_consumers_test.cpp)
+    target_link_libraries(hsm_split_consumers_test PRIVATE
+        boost_json kythira_test_support certificate_authority ${CMAKE_DL_LIBS})
+    target_compile_definitions(hsm_split_consumers_test PRIVATE
+        HSM_NODE_PATH="$<TARGET_FILE:hsm_node>"
+        KYTHIRA_PKCS11_LIBRARY="$<TARGET_FILE:kythira_pkcs11>")
+    add_dependencies(hsm_split_consumers_test hsm_node kythira_pkcs11)
+    set_tests_properties(hsm_split_consumers_test PROPERTIES
+        LABELS "integration;hsm;hsm-module" TIMEOUT 600)
 endif()
 
 # Task 11b (Requirement 13.6): the container scenario, where the daemon is

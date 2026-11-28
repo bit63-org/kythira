@@ -48,347 +48,31 @@
 // hsm_node_unseal_test's.)
 
 #define BOOST_TEST_MODULE hsm_node_cluster_test
-#include "hsm_test_cluster.hpp"
-#include "hsm_test_pki.hpp"
-#include "test_ports.hpp"
+#include "hsm_process_cluster.hpp"
 
-#include <boost/test/results_collector.hpp>
 #include <boost/test/unit_test.hpp>
-
-#include <fcntl.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
 #include <set>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
 
-#ifndef HSM_NODE_PATH
-#define HSM_NODE_PATH "hsm_node"
-#endif
-
 namespace hsm = kythira::hsm;
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+using kythira::hsm::test::process_cluster;
+using kythira::hsm::test::slurp;
 
 namespace {
-
-/// The crypto-only node's identity, which every member lets use its store
-/// API.
-const std::string k_crypto_identity = "spiffe://test/crypto";
-
-auto slurp(const fs::path& p) -> std::string {
-    std::ifstream in(p);
-    std::stringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
-/// Starts hsm_node with `env`, its output appended to `log`.
-auto spawn(const std::vector<std::string>& env, const std::string& log) -> pid_t {
-    const pid_t pid = ::fork();
-    BOOST_REQUIRE(pid >= 0);
-    if (pid == 0) {
-        const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-        ::dup2(fd, 1);
-        ::dup2(fd, 2);
-        std::vector<char*> envp;
-        envp.reserve(env.size() + 1);
-        for (const auto& e : env) {
-            envp.push_back(
-                const_cast<char*>(e.c_str()));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
-        }
-        envp.push_back(nullptr);
-        std::array<char*, 2> argv{
-            const_cast<char*>(HSM_NODE_PATH),  // NOLINT(cppcoreguidelines-pro-type-const-cast)
-            nullptr};
-        ::execve(argv[0], argv.data(), envp.data());
-        ::_exit(127);
-    }
-    return pid;
-}
-
-struct member {
-    std::uint16_t raft = 0;
-    std::uint16_t api = 0;
-    std::uint16_t clients = 0;
-    std::uint16_t metrics = 0;
-    pid_t pid = -1;
-    hsm::test::test_pki::files tls;
-    /// KYTHIRA_HSM_ROLES; empty leaves it unset (all three).
-    std::string roles;
-};
-
-/// The PKI, as a base so it exists before cluster_driver issues from it.
-struct pki_holder {
-    hsm::test::test_pki pki;
-};
-
-/// Three hsm_node processes on loopback; `roles[i]`, when given, is member
-/// i's KYTHIRA_HSM_ROLES.
-class process_cluster : private pki_holder, public hsm::test::cluster_driver {
-public:
-    explicit process_cluster(std::vector<std::string> roles = {}) : cluster_driver(pki) {
-        std::random_device rd;
-        _dir = fs::temp_directory_path() / ("kythira-hsm-cluster-" + std::to_string(rd()));
-        fs::create_directories(_dir);
-        const auto base = kythira::testing::free_port_block(12);
-        for (std::size_t i = 0; i < 3; ++i) {
-            member m;
-            const auto b = static_cast<std::uint16_t>(base + 4 * i);
-            m.raft = b;
-            m.api = b + 1;
-            m.clients = b + 2;
-            m.metrics = b + 3;
-            m.tls = pki.issue("node-" + std::to_string(i + 1),
-                              "DNS:localhost,IP:127.0.0.1,URI:" + hsm::test::member_identity(i));
-            m.roles = i < roles.size() ? roles[i] : std::string();
-            _members.push_back(m);
-        }
-        for (std::size_t i = 0; i < _members.size(); ++i) {
-            start(i);
-        }
-        initialize();
-    }
-
-    process_cluster(const process_cluster&) = delete;
-    auto operator=(const process_cluster&) -> process_cluster& = delete;
-    process_cluster(process_cluster&&) = delete;
-    auto operator=(process_cluster&&) -> process_cluster& = delete;
-
-    ~process_cluster() override {
-        const auto id = boost::unit_test::framework::current_test_case().p_id;
-        if (!boost::unit_test::results_collector.results(id).passed()) {
-            dump_logs();
-        }
-        for (auto& m : _members) {
-            stop(m);
-        }
-        stop(_extra);
-        if (std::getenv("KYTHIRA_HSM_CLUSTER_TEST_KEEP") == nullptr) {
-            std::error_code ec;
-            fs::remove_all(_dir, ec);
-        }
-    }
-
-    [[nodiscard]] auto size() const -> std::size_t override { return _members.size(); }
-
-    /// Member i's operator API; one past the members, the crypto node's
-    /// once start_crypto() ran.
-    [[nodiscard]] auto api_url(std::size_t i) const -> std::string override {
-        return "https://localhost:" +
-               std::to_string(i < _members.size() ? _members[i].api : _extra.api);
-    }
-
-    /// Member i's client listener; one past the members, the endpoint's
-    /// relay or the crypto node's listener once started.
-    [[nodiscard]] auto client_at(std::size_t i) const -> endpoint override {
-        return {"127.0.0.1", i < _members.size() ? _members[i].clients : _extra.clients};
-    }
-
-    [[nodiscard]] auto crypto(std::size_t i) const -> bool override {
-        return _members[i].roles.empty() || _members[i].roles.find("crypto") != std::string::npos;
-    }
-
-    [[nodiscard]] auto running(std::size_t i) const -> bool override { return _members[i].pid > 0; }
-
-    void start(std::size_t i) override {
-        auto& m = _members[i];
-        const auto list = [&](const std::string& prefix, auto port_of) {
-            std::string out;
-            for (std::size_t q = 0; q < _members.size(); ++q) {
-                out += (out.empty() ? "" : ",") + std::to_string(q + 1) + "=" + prefix +
-                       std::to_string(port_of(_members[q]));
-            }
-            return out;
-        };
-        std::string peers;
-        for (std::size_t q = 0; q < _members.size(); ++q) {
-            peers += (peers.empty() ? "" : ",") + hsm::test::member_identity(q);
-        }
-        const auto dir = _dir / ("node-" + std::to_string(i + 1));
-        fs::create_directories(dir);
-        const std::vector<std::string> env{
-            "KYTHIRA_NODE_ID=" + std::to_string(i + 1),
-            "KYTHIRA_NODE_DATA_DIR=" + (dir / "data").string(),
-            "KYTHIRA_NODE_PEERS=" + list("127.0.0.1:", [](const auto& q) { return q.raft; }),
-            "KYTHIRA_NODE_RAFT_BIND=127.0.0.1",
-            "KYTHIRA_NODE_RAFT_PORT=" + std::to_string(m.raft),
-            "KYTHIRA_NODE_TLS_CERT=" + m.tls.cert,
-            "KYTHIRA_NODE_TLS_KEY=" + m.tls.key,
-            "KYTHIRA_NODE_TLS_CA=" + pki.ca_path(),
-            "KYTHIRA_NODE_METRICS_BIND=127.0.0.1",
-            "KYTHIRA_NODE_METRICS_PORT=" + std::to_string(m.metrics),
-            "KYTHIRA_HSM_API_LISTEN=127.0.0.1:" + std::to_string(m.api),
-            "KYTHIRA_HSM_API_URLS=" +
-                list("https://localhost:", [](const auto& q) { return q.api; }),
-            "KYTHIRA_HSM_PEER_IDENTITIES=" + peers,
-            std::string("KYTHIRA_HSM_OPERATORS=") + hsm::test::k_cluster_operator,
-            std::string("KYTHIRA_HSM_STORE_CLIENTS=") + k_crypto_identity,
-            "KYTHIRA_HSM_CLIENT_LISTEN=127.0.0.1:" + std::to_string(m.clients),
-            // CI runners cap RLIMIT_MEMLOCK; cheap PIN verifiers keep the
-            // logins of many short sessions fast.
-            "KYTHIRA_HSM_ALLOW_UNLOCKED_MEMORY=true",
-            "KYTHIRA_HSM_PIN_COST_LOG2=10",
-            "PATH=/usr/bin:/bin",
-        };
-        auto all = env;
-        if (!m.roles.empty()) {
-            all.push_back("KYTHIRA_HSM_ROLES=" + m.roles);
-        }
-        m.pid = spawn(all, (dir / "node.log").string());
-    }
-
-    /// A fourth process with KYTHIRA_HSM_ROLES=endpoint relaying to the
-    /// client listeners of `backends`, each checked for being unsealed at
-    /// its HSM listener. It joins no group: its node core lists only
-    /// itself.
-    void start_endpoint(const std::vector<std::size_t>& backends) {
-        std::string relay;
-        for (const auto b : backends) {
-            relay += (relay.empty() ? "" : ",") + std::string("127.0.0.1:") +
-                     std::to_string(_members[b].clients) + "=" + api_url(b);
-        }
-        start_extra("endpoint", "spiffe://test/endpoint",
-                    {"KYTHIRA_HSM_ROLES=endpoint", "KYTHIRA_HSM_RELAY_BACKENDS=" + relay});
-    }
-
-    /// A fourth process with KYTHIRA_HSM_ROLES=crypto: no group member,
-    /// its store is the members' store API.
-    void start_crypto() {
-        start_extra("crypto", k_crypto_identity,
-                    {"KYTHIRA_HSM_ROLES=crypto",
-                     // CI runners cap RLIMIT_MEMLOCK, as for the members.
-                     "KYTHIRA_HSM_ALLOW_UNLOCKED_MEMORY=true", "KYTHIRA_HSM_PIN_COST_LOG2=10"});
-    }
-
-    /// The fourth process's log so far.
-    [[nodiscard]] auto extra_log() const -> std::string {
-        return slurp(_dir / _extra_role / "node.log");
-    }
-
-    [[nodiscard]] auto endpoint_log() const -> std::string { return extra_log(); }
-
-    void kill(std::size_t i) override {
-        auto& m = _members[i];
-        if (m.pid <= 0) {
-            return;
-        }
-        ::kill(m.pid, SIGKILL);
-        int status = 0;
-        ::waitpid(m.pid, &status, 0);
-        m.pid = -1;
-    }
-
-    /// Stops every member with SIGTERM, so what they wrote is flushed.
-    void stop_all() {
-        for (auto& m : _members) {
-            stop(m);
-        }
-    }
-
-    /// Member i's data directory (KYTHIRA_NODE_DATA_DIR).
-    [[nodiscard]] auto data_dir(std::size_t i) const -> fs::path {
-        return _dir / ("node-" + std::to_string(i + 1)) / "data";
-    }
-
-private:
-    /// The fourth process (node id 4) under `identity`, with `role_env`
-    /// added to what every non-member gets.
-    void start_extra(const std::string& role, const std::string& identity,
-                     const std::vector<std::string>& role_env) {
-        const auto base = kythira::testing::free_port_block(4);
-        _extra.raft = base;
-        _extra.clients = static_cast<std::uint16_t>(base + 1);
-        _extra.metrics = static_cast<std::uint16_t>(base + 2);
-        _extra.api = static_cast<std::uint16_t>(base + 3);
-        _extra.tls = pki.issue(role, "DNS:localhost,IP:127.0.0.1,URI:" + identity);
-        _extra_role = role;
-        std::string api_urls;
-        std::string peers;
-        for (std::size_t q = 0; q < _members.size(); ++q) {
-            api_urls += (api_urls.empty() ? "" : ",") + std::to_string(q + 1) +
-                        "=https://localhost:" + std::to_string(_members[q].api);
-            peers += (peers.empty() ? "" : ",") + hsm::test::member_identity(q);
-        }
-        const auto dir = _dir / role;
-        fs::create_directories(dir);
-        std::vector<std::string> env{
-            "KYTHIRA_NODE_ID=4",
-            "KYTHIRA_NODE_DATA_DIR=" + (dir / "data").string(),
-            "KYTHIRA_NODE_PEERS=4=127.0.0.1:" + std::to_string(_extra.raft),
-            "KYTHIRA_NODE_RAFT_BIND=127.0.0.1",
-            "KYTHIRA_NODE_RAFT_PORT=" + std::to_string(_extra.raft),
-            "KYTHIRA_NODE_TLS_CERT=" + _extra.tls.cert,
-            "KYTHIRA_NODE_TLS_KEY=" + _extra.tls.key,
-            "KYTHIRA_NODE_TLS_CA=" + pki.ca_path(),
-            "KYTHIRA_NODE_METRICS_BIND=127.0.0.1",
-            "KYTHIRA_NODE_METRICS_PORT=" + std::to_string(_extra.metrics),
-            "KYTHIRA_HSM_API_LISTEN=127.0.0.1:" + std::to_string(_extra.api),
-            "KYTHIRA_HSM_API_URLS=" + api_urls,
-            "KYTHIRA_HSM_PEER_IDENTITIES=" + peers,
-            std::string("KYTHIRA_HSM_OPERATORS=") + hsm::test::k_cluster_operator,
-            "KYTHIRA_HSM_CLIENT_LISTEN=127.0.0.1:" + std::to_string(_extra.clients),
-            "PATH=/usr/bin:/bin",
-        };
-        env.insert(env.end(), role_env.begin(), role_env.end());
-        _extra.pid = spawn(env, (dir / "node.log").string());
-    }
-
-    void stop(member& m) {
-        if (m.pid <= 0) {
-            return;
-        }
-        ::kill(m.pid, SIGTERM);
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
-        int status = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (::waitpid(m.pid, &status, WNOHANG) == m.pid) {
-                m.pid = -1;
-                return;
-            }
-            std::this_thread::sleep_for(20ms);
-        }
-        BOOST_ERROR("an hsm_node ignored SIGTERM; killing it");
-        ::kill(m.pid, SIGKILL);
-        ::waitpid(m.pid, &status, 0);
-        m.pid = -1;
-    }
-
-    void dump_logs() const {
-        for (std::size_t i = 0; i < _members.size(); ++i) {
-            const auto log = slurp(_dir / ("node-" + std::to_string(i + 1)) / "node.log");
-            const auto tail = log.size() > 6000 ? log.substr(log.size() - 6000) : log;
-            BOOST_TEST_MESSAGE("---- hsm_node " << i + 1 << " log tail ----\n" << tail);
-        }
-        if (_extra.pid > 0) {
-            const auto log = extra_log();
-            BOOST_TEST_MESSAGE("---- "
-                               << _extra_role << " log tail ----\n"
-                               << (log.size() > 4000 ? log.substr(log.size() - 4000) : log));
-        }
-    }
-
-    fs::path _dir;
-    std::vector<member> _members;
-    /// The endpoint or crypto node started after the members, if any.
-    member _extra;
-    std::string _extra_role;
-};
 
 /// Members 1 and 2 run every layer, member 3 only the store.
 struct store_member_cluster : process_cluster {
@@ -586,14 +270,14 @@ BOOST_FIXTURE_TEST_CASE(a_store_only_member_and_an_endpoint, store_member_cluste
 
     // The endpoint relays to members 1 and 2; member 1 refuses, so the
     // application's session lands on member 2 through it.
-    start_endpoint({0, 1});
+    const auto relay = start_endpoint({0, 1});
     BOOST_REQUIRE(
         t::eventually([&] { return endpoint_log().find(" ready: ") != std::string::npos; },
                       std::chrono::seconds{60}));
     BOOST_TEST(endpoint_log().find("roles=endpoint") != std::string::npos);
     BOOST_REQUIRE(t::eventually(
         [&] {
-            auto u = t::user_session::open(*this, size());  // the relay
+            auto u = t::user_session::open(*this, relay);
             if (!u || u->generate(t::cluster_key_id(7, 2)) != CKR_OK) {
                 return false;
             }
@@ -617,7 +301,7 @@ BOOST_FIXTURE_TEST_CASE(a_store_only_member_and_an_endpoint, store_member_cluste
         std::chrono::seconds{60}));
     std::this_thread::sleep_for(3s);  // past the relay's next checks (every second)
     for (int i = 0; i < 6; ++i) {
-        BOOST_TEST(t::user_session::open(*this, size()).has_value(),
+        BOOST_TEST(t::user_session::open(*this, relay).has_value(),
                    "session " << i << " through the relay reached an unsealed node");
     }
     BOOST_REQUIRE(unseal(0, current, std::chrono::seconds{90}));
@@ -626,8 +310,7 @@ BOOST_FIXTURE_TEST_CASE(a_store_only_member_and_an_endpoint, store_member_cluste
 
 BOOST_FIXTURE_TEST_CASE(a_crypto_node_without_store, store_member_cluster) {
     namespace t = hsm::test;
-    const auto crypto = size();  // the fourth process, by the driver's index
-    start_crypto();
+    const auto crypto = start_crypto();  // the fourth process
     BOOST_REQUIRE(t::eventually([&] { return extra_log().find(" ready: ") != std::string::npos; },
                                 std::chrono::seconds{60}));
     BOOST_TEST(extra_log().find("roles=crypto") != std::string::npos);

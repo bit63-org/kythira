@@ -14,6 +14,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace hsm = kythira::hsm;
 using kythira::layers::role;
@@ -103,6 +104,21 @@ BOOST_AUTO_TEST_CASE(each_set_runs_only_its_layers) {
     const hsm::hsm_role_plan front{hsm::parse_hsm_roles("endpoint,crypto")};
     BOOST_TEST(!front.relays_clients());
     BOOST_TEST(front.uses_remote_store());
+}
+
+// hsm-independent-layers task 5, Requirement 8.1: the in-process client
+// (hsm.session_layer, hsm.pkcs11) comes only from a node with the crypto
+// role, in every combination.
+BOOST_AUTO_TEST_CASE(only_crypto_nodes_publish_the_in_process_client) {
+    for (const auto* text : {"endpoint", "crypto", "store", "endpoint,crypto", "endpoint,store",
+                             "crypto,store", "endpoint,crypto,store"}) {
+        const hsm::hsm_role_plan plan{hsm::parse_hsm_roles(text)};
+        BOOST_TEST(plan.publishes_in_process_client() == plan.runs_crypto(), text);
+        BOOST_TEST(plan.publishes_in_process_client() ==
+                       (std::string_view(text).find("crypto") != std::string_view::npos),
+                   text);
+    }
+    BOOST_TEST(hsm::hsm_role_plan{}.publishes_in_process_client());
 }
 
 BOOST_AUTO_TEST_CASE(the_default_needs_nothing_new) {
