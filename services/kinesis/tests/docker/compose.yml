@@ -85,8 +85,13 @@ x-env: &env
   KINESIS_CHANNEL_ICEBERG_SIGV4: "${KINESIS_SCENARIO_ICEBERG_SIGV4:-true}"
   # The segment layer (kinesis-independent-layers task 10), empty unless
   # the migration case sets it and recreates the nodes: the three segment
-  # nodes below, which the case moves kin-3's segments onto and back.
+  # nodes below, which the case moves kin-3's segments onto and back. The
+  # replacement case lists all four and runs kin-1..kin-3 without
+  # `segments`, so each keeps its segments on a volume from the start.
   KINESIS_SEGMENT_NODES: "${KINESIS_SCENARIO_SEGMENT_NODES:-}"
+  # The replacement case (task 10) moves a lost segment node's volumes
+  # after seconds, not the default minute.
+  KINESIS_VOLUME_REPLACE_AFTER_MS: "${KINESIS_SCENARIO_VOLUME_REPLACE_AFTER_MS:-60000}"
   AWS_ACCESS_KEY_ID: scenario-s3-key
   AWS_SECRET_ACCESS_KEY: scenario-s3-secret
   AWS_EC2_METADATA_DISABLED: "true"
@@ -111,6 +116,7 @@ services:
     environment:
       <<: *env
       KYTHIRA_NODE_ID: "2"
+      KINESIS_ROLES: "${KINESIS_SCENARIO_DATA_ROLES:-gateway,front_end,data,segments}"
     volumes:
       - ./keys.txt:/etc/kinesis/keys:ro
       - kin-2-data:/var/lib/kinesis
@@ -120,6 +126,7 @@ services:
     environment:
       <<: *env
       KYTHIRA_NODE_ID: "3"
+      KINESIS_ROLES: "${KINESIS_SCENARIO_DATA_ROLES:-gateway,front_end,data,segments}"
     volumes:
       - ./keys.txt:/etc/kinesis/keys:ro
       - kin-3-data:/var/lib/kinesis
@@ -213,6 +220,20 @@ services:
     volumes:
       - ./keys.txt:/etc/kinesis/keys:ro
       - kin-seg-3-data:/var/lib/kinesis
+
+  # A fourth segment node (task 10's replacement case): placement puts the
+  # three data nodes' volumes on kin-seg-1..kin-seg-3, so this one holds
+  # none until a lost segment node's volume moves here.
+  kin-seg-4:
+    <<: *segment_node
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "24"
+      KINESIS_ROLES: segments
+      KINESIS_SEGMENT_NODES: "21=kin-seg-1:4567,22=kin-seg-2:4567,23=kin-seg-3:4567,24=kin-seg-4:4567"
+    volumes:
+      - ./keys.txt:/etc/kinesis/keys:ro
+      - kin-seg-4-data:/var/lib/kinesis
 
   # The in-memory S3 mock (cmd/chaos_s3_mock, staged into the node image)
   # that the tiering case tiers to, in the `s3` profile: S3 on :9000 and
@@ -472,3 +493,4 @@ volumes:
   kin-seg-1-data:
   kin-seg-2-data:
   kin-seg-3-data:
+  kin-seg-4-data:
