@@ -24,11 +24,13 @@
 
 #include "group_ids.hpp"
 #include "group_layout.hpp"
+#include "migration_admin.hpp"
 
 #include <kythira/dynamodb/forward_link.hpp>
 #include <kythira/dynamodb/gateway.hpp>
 #include <kythira/dynamodb/gateway_relay.hpp>
 #include <kythira/dynamodb/group_state_machine.hpp>
+#include <kythira/dynamodb/migration.hpp>
 #include <kythira/dynamodb/raft_backend.hpp>
 #include <kythira/dynamodb/remote_backend.hpp>
 #include <kythira/dynamodb/routed_backend.hpp>
@@ -58,12 +60,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -261,8 +265,15 @@ struct host_spec {
     std::vector<node_id> voters;
     std::string bind;
     std::uint16_t port = 0;
-    /// This voter's place among the sorted voters, for its group id range.
-    std::size_t ordinal = 0;
+    /// This voter's place among the sorted founding voters, for its group
+    /// id range; none for a joining node, which claims one (task 7 of
+    /// .kiro/specs/dynamodb-independent-layers/).
+    std::optional<std::size_t> ordinal = 0;
+    /// A data node outside the founding voters, or one that left the groups
+    /// it founded: it creates no group, and takes replicas only as an
+    /// evacuation adds it (lazy replica creation, descriptors from its
+    /// peers).
+    bool joining = false;
     /// Where this host keeps its snapshots, layout and id reservation
     /// (under the data directory), on a node that keeps its data.
     std::filesystem::path sub;
@@ -389,6 +400,14 @@ public:
             spec.ordinal, cfg.engine == "rocksdb"
                               ? std::optional<std::filesystem::path>(_dir / "group-ids")
                               : std::nullopt);
+        // A joining node that claimed a range before a restart has it back.
+        if (!spec.ordinal && _keeps_data) {
+            std::ifstream in(ddb::migration::id_range_path(_dir));
+            std::size_t ordinal = 0;
+            if (in >> ordinal) {
+                _group_ids->assign(ordinal);
+            }
+        }
         hc.allocate_group_ids = [ids = _group_ids, space](std::size_t n) {
             auto out = ids->allocate(n);
             for (auto& id : out) {
@@ -410,12 +429,26 @@ public:
                 }
             };
         }
+        // A replica an evacuation places here (task 7) is created when its
+        // leader first reaches this node: the descriptor, membership
+        // included, comes from a peer that holds the group.
+        hc.lookup_descriptor =
+            [this](const std::uint64_t& group) -> std::optional<descriptor_type> {
+            const std::scoped_lock lock(_lookup_mu);
+            return _lookup ? _lookup(group) : std::nullopt;
+        };
         _host = std::make_unique<host_type>(std::move(hc));
         const auto saved = _layout ? _layout->load() : std::nullopt;
         auto first = spec.strong ? backend_type::strong_bootstrap_descriptors(spec.voters)
                                  : backend_type::bootstrap_descriptors(spec.voters);
         for (auto& d : first) {
             d._group_id = space.to_host(d._group_id);
+        }
+        // A joining node founds nothing: its replicas come from evacuations.
+        // One that held replicas before a restart has them back from its
+        // saved layout.
+        if (spec.joining) {
+            first.clear();
         }
         for (const auto& d : saved ? *saved : first) {
             _host->create_group(d);
@@ -430,6 +463,18 @@ public:
 
     [[nodiscard]] auto host() -> host_type& { return *_host; }
     [[nodiscard]] auto change_log() -> kythira::record_segment_store* { return _change_log.get(); }
+    /// The split id range this host allocates from (task 7: unassigned on
+    /// a joining node until it claims one).
+    [[nodiscard]] auto group_ids() -> reserved_group_ids& { return *_group_ids; }
+    /// Where this host keeps its files; empty on a node that keeps nothing.
+    [[nodiscard]] auto dir() const -> const std::filesystem::path& { return _dir; }
+
+    /// Where a group this node has no replica of is described (task 7);
+    /// unset, a message for an unknown group is dropped.
+    auto set_lookup(std::function<std::optional<descriptor_type>(std::uint64_t)> f) -> void {
+        const std::scoped_lock lock(_lookup_mu);
+        _lookup = std::move(f);
+    }
 
     /// The backend a group installing a snapshot fetches the change log
     /// segment it names through; null when there is none.
@@ -470,6 +515,8 @@ private:
     std::atomic<backend_type*> _fetch_via{nullptr};
     std::optional<scratch_dir> _snapshot_scratch;
     std::shared_ptr<reserved_group_ids> _group_ids;
+    std::mutex _lookup_mu;
+    std::function<std::optional<descriptor_type>(std::uint64_t)> _lookup;
     std::optional<group_layout_file<descriptor_type, node_id>> _layout;
     std::unique_ptr<host_type> _host;
     std::atomic<bool> _driving{false};
@@ -500,7 +547,9 @@ inline auto strong_spec(const ddb::strong_config& k) -> host_spec {
     return spec;
 }
 
-/// The cluster host's place, from `KYTHIRA_DYNAMODB_NODE_ID` and `_PEERS`.
+/// The cluster host's place, from `KYTHIRA_DYNAMODB_NODE_ID`, `_PEERS` and
+/// `_VOTERS`. A node outside the founding voters has no ordinal: it claims
+/// a split id range once it serves (task 7).
 inline auto cluster_spec(const ddb::cluster_config& c) -> host_spec {
     auto self = kythira::parse_host_node_id(c.node_id);
     if (!self) {
@@ -512,12 +561,26 @@ inline auto cluster_spec(const ddb::cluster_config& c) -> host_spec {
     for (const auto& [text, url] : c.peers) {
         const auto id = text == c.node_id ? *self : peer_id(text);
         spec.urls.emplace(id, url);
-        spec.voters.push_back(id);
+    }
+    const auto voters = c.founding_voters();
+    for (const auto& text : voters) {
+        spec.voters.push_back(text == c.node_id ? *self : peer_id(text));
     }
     spec.bind = c.raft_bind;
     spec.port = c.raft_port;
-    spec.ordinal =
-        static_cast<std::size_t>(std::distance(c.peers.begin(), c.peers.find(c.node_id)));
+    const auto at = std::find(voters.begin(), voters.end(), c.node_id);
+    spec.ordinal = at == voters.end() ? std::nullopt
+                                      : std::optional<std::size_t>(static_cast<std::size_t>(
+                                            std::distance(voters.begin(), at)));
+    spec.joining = at == voters.end();
+    return spec;
+}
+
+/// The same, for a node whose data directory says it left the groups it
+/// founded (migration.hpp): it joins, but keeps its founding range.
+inline auto cluster_spec(const ddb::gateway_config& cfg) -> host_spec {
+    auto spec = cluster_spec(cfg.cluster);
+    spec.joining = ddb::migration::joining(cfg);
     return spec;
 }
 
@@ -576,10 +639,19 @@ public:
                  std::optional<host_storage<Storage>> strong = std::nullopt)
         : _cfg(std::move(cfg)),
           _log(std::move(log)),
-          _spec(cluster_spec(_cfg.cluster)),
+          _spec(cluster_spec(_cfg)),
+          _node(node),
           _forward(forward_config(_cfg, _cfg.cluster.forward_secret, {}),
                    gateways_of(_cfg.cluster.peer_gateways)),
           _local(std::make_unique<runtime>(_cfg, _spec, std::move(local), _log, node, space)) {
+        // Live migration (task 7 of .kiro/specs/dynamodb-independent-layers/):
+        // nodes earlier evacuations named, a joining node's lazy replica
+        // creation, and its ops sent to a peer while it holds no replica.
+        load_learned_peers();
+        _local->set_lookup([this](std::uint64_t group) {
+            return lookup_descriptor_from_peers<typename runtime::descriptor_type>(
+                _forward, peer_gateways(), group);
+        });
         // The strong host (task 27), when this node is one of its voters.
         if (_cfg.strong.enabled()) {
             _sspec = strong_spec(_cfg.strong);
@@ -623,6 +695,10 @@ public:
             options);
         _backend->set_change_log(_local->change_log());
         _local->set_fetch(_backend.get());
+        if (_spec.joining) {
+            _backend->set_fallback_peers(
+                [this](std::size_t turn) -> std::optional<node_id> { return fallback_peer(turn); });
+        }
         // What the routes this node answers a front end without the data
         // role name each voter by: its gateway, where the forward listener
         // is (task 4).
@@ -678,10 +754,16 @@ public:
             _gateway->set_strong_ops(
                 [this](std::string_view op) { return _strong_backend->serve(op); });
         }
+        build_migration_admin();
         _gateway->start();
         _backend->start();
         if (_strong_backend) {
             _strong_backend->start();
+        }
+        // A joining node claims its split id range once a catalog answers.
+        if (!_local->group_ids().assigned()) {
+            _claiming.store(true, std::memory_order_release);
+            _claim = std::thread([this] { claim_id_range(); });
         }
         const auto& c = _cfg.cluster;
         _log(false, "serving " + std::string(_cfg.http.insecure_plaintext ? "http" : "https") +
@@ -705,6 +787,13 @@ public:
         _probing.store(false, std::memory_order_release);
         if (_probe.joinable()) {
             _probe.join();
+        }
+        _claiming.store(false, std::memory_order_release);
+        if (_claim.joinable()) {
+            _claim.join();
+        }
+        if (_migration) {
+            _migration->stop();
         }
         if (_gateway) {
             // Requests in flight finish first (task 5), up to the drain
@@ -742,6 +831,7 @@ public:
         // gateway and the router hold references into the backends, so they
         // go first.
         _gateway.reset();
+        _migration.reset();
         _routed.reset();
         _strong_backend.reset();
         _backend.reset();
@@ -767,8 +857,186 @@ public:
         return sum;
     }
     [[nodiscard]] auto config() const -> const ddb::gateway_config& { return _cfg; }
+    /// The cluster's host, for tests.
+    [[nodiscard]] auto raft_host() -> typename runtime::host_type& { return _local->host(); }
 
 private:
+    // -- live migration (task 7) ----------------------------------------------
+
+    using target_type = migration_wire::migration_target;
+
+    /// Every other data node's gateway: the settings' and the learned.
+    [[nodiscard]] auto peer_gateways() const -> std::vector<ddb::forward_peer> {
+        std::map<std::string, ddb::forward_peer> by_id;
+        const auto self = traits::to_text(_spec.self);
+        for (const auto& [text, peer] : _cfg.cluster.peer_gateways) {
+            by_id.insert_or_assign(traits::to_text(peer_id(text)), peer);
+        }
+        {
+            const std::scoped_lock lock(_learned_mu);
+            for (const auto& [text, t] : _learned) {
+                if (auto peer = ddb::gateway_detail::parse_host_port(t._gateway)) {
+                    by_id.insert_or_assign(text, *peer);
+                }
+            }
+        }
+        by_id.erase(self);
+        std::vector<ddb::forward_peer> out;
+        out.reserve(by_id.size());
+        for (auto& [text, peer] : by_id) {
+            out.push_back(std::move(peer));
+        }
+        return out;
+    }
+
+    /// The `turn`th peer a joining node sends an op to that no node named a
+    /// leader for: the founding voters and the learned nodes, in turn.
+    [[nodiscard]] auto fallback_peer(std::size_t turn) const -> std::optional<node_id> {
+        std::vector<node_id> peers;
+        for (const auto& v : _spec.voters) {
+            if (v != _spec.self) {
+                peers.push_back(v);
+            }
+        }
+        {
+            const std::scoped_lock lock(_learned_mu);
+            for (const auto& [text, t] : _learned) {
+                if (t._id != _spec.self &&
+                    std::find(peers.begin(), peers.end(), t._id) == peers.end()) {
+                    peers.push_back(t._id);
+                }
+            }
+        }
+        if (peers.empty()) {
+            return std::nullopt;
+        }
+        return peers.at(turn % peers.size());
+    }
+
+    /// Dials `t` for Raft and addresses its gateway.
+    auto apply_target(const target_type& t) -> void {
+        if (t._id == _spec.self) {
+            return;
+        }
+        if (!t._raft.empty()) {
+            _node.client().add_peer(t._id, t._raft);
+        }
+        if (auto peer = ddb::gateway_detail::parse_host_port(t._gateway)) {
+            _forward.add_peer(traits::to_text(t._id), *peer);
+        }
+    }
+
+    /// Makes `t` reachable, and remembers it across restarts.
+    auto learn_target(const target_type& t) -> void {
+        apply_target(t);
+        const std::scoped_lock lock(_learned_mu);
+        auto& known = _learned[traits::to_text(t._id)];
+        known._id = t._id;
+        if (!t._raft.empty()) {
+            known._raft = t._raft;
+        }
+        if (!t._gateway.empty()) {
+            known._gateway = t._gateway;
+        }
+        if (_cfg.data_dir.empty()) {
+            return;
+        }
+        boost::json::array out;
+        for (const auto& [text, target] : _learned) {
+            out.push_back(boost::json::object{
+                {"id", text}, {"raft", target._raft}, {"gateway", target._gateway}});
+        }
+        const auto path = ddb::migration::learned_peers_path(_cfg.data_dir);
+        if (!write_durably(path, boost::json::serialize(out) + "\n")) {
+            _log(true, "cannot save " + path.string() +
+                           "; after a restart this node may not reach the nodes an evacuation "
+                           "named");
+        }
+    }
+
+    auto load_learned_peers() -> void {
+        if (_cfg.data_dir.empty()) {
+            return;
+        }
+        const auto path = ddb::migration::learned_peers_path(_cfg.data_dir);
+        std::ifstream in(path);
+        if (!in) {
+            return;
+        }
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        std::string why;
+        // The saved list is an evacuation's targets; read it as one.
+        auto r = migration_wire::parse_evacuation_request(
+            "{\"node\":\"0\",\"targets\":" + text + "}", why);
+        if (!r) {
+            _log(true, "ignoring " + path.string() + ": " + why);
+            return;
+        }
+        for (const auto& t : r->_targets) {
+            apply_target(t);
+            const std::scoped_lock lock(_learned_mu);
+            _learned.insert_or_assign(traits::to_text(t._id), t);
+        }
+    }
+
+    auto build_migration_admin() -> void {
+        typename migration_admin<typename runtime::host_type>::hooks h;
+        h._learn_target = [this](const target_type& t) { learn_target(t); };
+        h._peer_gateways = [this] { return peer_gateways(); };
+        h._release = [this] {
+            if (!_cfg.data_dir.empty()) {
+                std::filesystem::create_directories(_cfg.data_dir);
+                (void)write_durably(ddb::migration::released_marker(_cfg.data_dir),
+                                    "released by an evacuation\n");
+            }
+            _log(false, "migration: released; this node may restart without the data role");
+        };
+        h._unrelease = [this] {
+            std::error_code ec;
+            if (!_cfg.data_dir.empty() &&
+                std::filesystem::remove(ddb::migration::released_marker(_cfg.data_dir), ec)) {
+                _log(false, "migration: an evacuation targets this node; release withdrawn");
+            }
+        };
+        h._log = [this](const std::string& m) { _log(false, m); };
+        _migration = std::make_unique<migration_admin<typename runtime::host_type>>(
+            _local->host(), _spec.self, _spec.voters.size(), _forward, std::move(h));
+        _gateway->set_admin_handler(
+            [this](const kythira::https::request& req, std::string_view op) {
+                return _migration->handle(req, op);
+            });
+    }
+
+    /// Claims this joining node's split id range through the catalog,
+    /// retrying until one answers, then keeps it for restarts.
+    auto claim_id_range() -> void {
+        while (_claiming.load(std::memory_order_acquire)) {
+            try {
+                ddb::catalog_command claim;
+                claim.op = ddb::catalog_command::kind::claim_id_range;
+                claim.table.name = traits::to_text(_spec.self);
+                claim.table.table_id = _spec.voters.size();
+                const auto r = _backend->catalog(claim);
+                if (!r.ok() || !r.table) {
+                    throw std::runtime_error(r.error_message);
+                }
+                const auto ordinal = static_cast<std::size_t>(r.table->table_id);
+                _local->group_ids().assign(ordinal);
+                if (!_local->dir().empty() &&
+                    !write_durably(ddb::migration::id_range_path(_local->dir()),
+                                   std::to_string(ordinal) + "\n")) {
+                    _log(true, "cannot save the claimed split id range; a restart claims it again");
+                }
+                _log(false, "claimed split id range " + std::to_string(ordinal) +
+                                " (group ids from " + std::to_string(_local->group_ids().first()) +
+                                ")");
+                return;
+            } catch (const std::exception&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{500});
+            }
+        }
+    }
+
     /// Node `n`'s gateway as `host:port`: its `PEER_GATEWAYS` entry, or for
     /// this node, when it lists none for itself, its advertised endpoint or
     /// its listener when that is a reachable address.
@@ -777,6 +1045,14 @@ private:
         for (const auto& [id, peer] : _cfg.cluster.peer_gateways) {
             if (traits::to_text(peer_id(id)) == text) {
                 return peer.host + ":" + std::to_string(peer.port);
+            }
+        }
+        {
+            // A node an evacuation named (task 7).
+            const std::scoped_lock lock(_learned_mu);
+            if (const auto it = _learned.find(text);
+                it != _learned.end() && !it->second._gateway.empty()) {
+                return it->second._gateway;
             }
         }
         if (text != traits::to_text(peer_id(_cfg.cluster.node_id))) {
@@ -842,7 +1118,11 @@ private:
     ddb::gateway_config _cfg;
     std::function<void(bool, std::string_view)> _log;
     host_spec _spec;
+    Host& _node;
     ddb::forward_client _forward;
+    mutable std::mutex _learned_mu;
+    /// Nodes evacuations named, by id text.
+    std::map<std::string, target_type> _learned;
     std::unique_ptr<runtime> _local;
     std::optional<host_spec> _sspec;
     std::optional<ddb::forward_client> _strong_forward;
@@ -854,6 +1134,9 @@ private:
     std::unique_ptr<gateway_type> _gateway;
     std::atomic<bool> _probing{false};
     std::thread _probe;
+    std::unique_ptr<migration_admin<typename runtime::host_type>> _migration;
+    std::atomic<bool> _claiming{false};
+    std::thread _claim;
     std::atomic<bool> _started{false};
     std::atomic<bool> _stopped{false};
 };

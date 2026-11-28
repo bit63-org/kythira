@@ -526,3 +526,59 @@ BOOST_AUTO_TEST_CASE(the_disk_guard_refuses_writes_below_the_floor) {
     const ddb::disk_guard missing("/no/such/kythira/dir", 0);
     BOOST_TEST(missing.check_write().has_value());
 }
+
+// Independent layers task 7 (Requirement 11.2): a data node outside the
+// founding voters claims a split id range through the catalog. Claims are
+// first come, at or above the founding voters' count, never reused, and a
+// node that claims again (a restart, a node coming back after it left) gets
+// the range it had.
+BOOST_AUTO_TEST_CASE(id_range_claims_are_unique_stable_and_never_reused) {
+    fixture f;
+    const auto claim = [&f](const std::string& node, std::uint64_t floor) {
+        ddb::catalog_command c;
+        c.op = ddb::catalog_command::kind::claim_id_range;
+        c.table.name = node;
+        c.table.table_id = floor;
+        const auto r = f.run(c);
+        BOOST_REQUIRE(r.ok());
+        BOOST_REQUIRE(r.table.has_value());
+        BOOST_TEST(r.table->name == node);
+        return r.table->table_id;
+    };
+    // Three founding voters own ranges 0-2 by position.
+    BOOST_TEST(claim("4", 3) == 3U);
+    BOOST_TEST(claim("5", 3) == 4U);
+    BOOST_TEST(claim("4", 3) == 3U);
+    // A larger cluster's floor moves the next claim up, never down.
+    BOOST_TEST(claim("9", 7) == 7U);
+    BOOST_TEST(claim("6", 3) == 8U);
+    BOOST_TEST(f.catalog.id_range_of("5").value_or(0) == 4U);
+    BOOST_TEST(!f.catalog.id_range_of("7").has_value());
+
+    // The claims survive a reopen of the catalog on the same engine.
+    ddb::dynamo_catalog_state_machine<> again;
+    again.open(f.engine, ddb::catalog_range());
+    BOOST_TEST(again.id_range_of("9").value_or(0) == 7U);
+
+    // A claim naming no node is refused, and changes nothing.
+    ddb::catalog_command nameless;
+    nameless.op = ddb::catalog_command::kind::claim_id_range;
+    BOOST_TEST(!f.run(nameless).ok());
+    BOOST_TEST(claim("10", 0) == 9U);
+
+    // The command is format 16; a node that reads only 15 is told it is
+    // newer, not handed a malformed entry.
+    ddb::catalog_command c;
+    c.op = ddb::catalog_command::kind::claim_id_range;
+    c.table.name = "4";
+    const auto encoded = ddb::encode_catalog_command(c);
+    BOOST_TEST(static_cast<int>(static_cast<std::uint8_t>(encoded[0])) == 16);
+    bool newer = false;
+    const auto back = ddb::decode_catalog_command(encoded, newer);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->op == ddb::catalog_command::kind::claim_id_range));
+    BOOST_TEST(back->table.name == "4");
+    auto old = encoded;
+    old[0] = static_cast<char>(15);
+    BOOST_TEST(!ddb::decode_catalog_command(old, newer).has_value());
+}

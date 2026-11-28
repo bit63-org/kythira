@@ -40,6 +40,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -155,11 +156,29 @@ public:
     /// The peer's answer, or nothing when it cannot be reached or refuses.
     [[nodiscard]] auto send(const std::string& node, const std::string& op) const
         -> std::optional<std::string> {
+        const auto peer = peer_of(node);
+        if (!peer) {
+            return std::nullopt;
+        }
+        return send_to(*peer, op);
+    }
+
+    /// Node `node`'s gateway, if known.
+    [[nodiscard]] auto peer_of(const std::string& node) const -> std::optional<forward_peer> {
+        const std::shared_lock lock(_peers_mu);
         const auto it = _peers.find(node);
         if (it == _peers.end()) {
             return std::nullopt;
         }
-        return send_to(it->second, op);
+        return it->second;
+    }
+
+    /// Adds (or moves) node `node`'s gateway: a data node an evacuation
+    /// named that the settings do not list
+    /// (.kiro/specs/dynamodb-independent-layers/ task 7).
+    void add_peer(const std::string& node, forward_peer peer) {
+        const std::unique_lock lock(_peers_mu);
+        _peers.insert_or_assign(node, std::move(peer));
     }
 
     /// The same, to a gateway named by address rather than by node id (a
@@ -325,6 +344,7 @@ private:
     static constexpr std::uint64_t k_max_answer_bytes = std::uint64_t{32} << 20U;
 
     forward_client_config _config;
+    mutable std::shared_mutex _peers_mu;
     std::map<std::string, forward_peer> _peers;
 };
 

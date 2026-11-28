@@ -728,6 +728,16 @@ struct catalog_command {
         /// stored table is under the same wrapped key: a watcher's verdict
         /// on a key the table has since left changes nothing.
         set_sse = 26,
+        /// A data node claims the split id range it allocates group ids
+        /// from (.kiro/specs/dynamodb-independent-layers/ task 7): `table.name`
+        /// is the node id's text and `table.table_id` the lowest range it may
+        /// take (the founding voters', `[0, voters)`, are theirs by
+        /// position). A node that already holds a range gets it back;
+        /// otherwise it gets the lowest range at or above that floor that
+        /// no node has claimed. Ranges are never released, so ids stay
+        /// unique across any sequence of migrations. The result's table
+        /// carries the node and its range in `table_id`.
+        claim_id_range = 27,
     };
 
     /// Which settings an `update_table` changes.
@@ -887,9 +897,11 @@ namespace catalog_detail {
 /// maximums.
 /// 15 added each replica's `overrides` after `on_demand`, and the replica
 /// status `updating`, only for a table with a replica that has either.
+/// Commands only: 16 added `claim_id_range` (independent layers task 7);
+/// the descriptor is read as in 15.
 inline constexpr std::uint8_t k_descriptor_format_version = 15;
 inline constexpr std::uint8_t k_job_format_version = 1;
-inline constexpr std::uint8_t k_command_format_version = 15;
+inline constexpr std::uint8_t k_command_format_version = 16;
 inline constexpr std::uint8_t k_result_format_version = 15;
 
 /// The version a form carrying `d` is written as.
@@ -950,6 +962,15 @@ inline constexpr std::uint8_t k_result_format_version = 15;
 }
 [[nodiscard]] inline auto next_id_key() -> std::string {
     return std::string(k_catalog_prefix) + "next-table-id";
+}
+/// The split id range a data node claimed (independent layers task 7), by
+/// the node id's text.
+[[nodiscard]] inline auto id_range_key(std::string_view node) -> std::string {
+    return std::string(k_catalog_prefix) + "id-range/" + std::string(node);
+}
+/// One past the highest range any node claimed.
+[[nodiscard]] inline auto next_id_range_key() -> std::string {
+    return std::string(k_catalog_prefix) + "next-id-range";
 }
 /// The account that owns every table, once table names carry accounts
 /// (task 28); absent before.
@@ -1529,6 +1550,9 @@ inline void put_descriptor_body(std::string& out, const table_descriptor& d, std
     // At least the version that brought the command's kind.
     auto version = catalog_detail::version_for(c.table);
     switch (c.op) {
+        case catalog_command::kind::claim_id_range:
+            version = std::max<std::uint8_t>(version, 16);
+            break;
         case catalog_command::kind::set_sse:
             version = std::max<std::uint8_t>(version, 13);
             break;
@@ -1608,8 +1632,10 @@ inline void put_descriptor_body(std::string& out, const table_descriptor& d, std
     // set_ttl came in version 3, the destination commands in 5,
     // restore_done in 6, the point-in-time recovery commands in 7, the
     // resource policy and Contributor Insights commands in 8,
-    // qualify_tables in 12, set_sse in 13 (14 added no command).
-    const std::uint8_t last_op = version >= 13   ? 26
+    // qualify_tables in 12, set_sse in 13 (14 and 15 added no command),
+    // claim_id_range in 16.
+    const std::uint8_t last_op = version >= 16   ? 27
+                                 : version >= 13 ? 26
                                  : version >= 12 ? 25
                                  : version >= 11 ? 24
                                  : version >= 10 ? 17
@@ -1835,6 +1861,9 @@ public:
             case catalog_command::kind::set_sse:
                 result = set_sse(*c, batch);
                 break;
+            case catalog_command::kind::claim_id_range:
+                result = claim_id_range(*c, batch);
+                break;
         }
         const auto out = encode_catalog_result(result);
         std::vector<std::byte> bytes(out.size());
@@ -1980,6 +2009,12 @@ public:
     }
 
     /// The id the next table will get.
+    /// The split id range `node` claimed (independent layers task 7), if
+    /// any.
+    [[nodiscard]] auto id_range_of(std::string_view node) const -> std::optional<std::uint64_t> {
+        return stored_u64(catalog_detail::id_range_key(node));
+    }
+
     [[nodiscard]] auto next_table_id() const -> std::uint64_t {
         const auto v = engine().get(kythira::column_family::data, catalog_detail::next_id_key());
         if (!v) {
@@ -2659,6 +2694,45 @@ private:
     }
 
     /// `set_sse` (KMS task 16): see the command.
+    /// `claim_id_range` (independent layers task 7): see the command.
+    auto claim_id_range(const catalog_command& c, kythira::write_batch& batch) const
+        -> catalog_result {
+        catalog_result r;
+        if (c.table.name.empty()) {
+            r.error_type =
+                dynamodb_error_style().service_prefix + std::string("ValidationException");
+            r.error_message = "claim_id_range names no node";
+            return r;
+        }
+        table_descriptor out;
+        out.name = c.table.name;
+        if (const auto held = id_range_of(c.table.name)) {
+            out.table_id = *held;
+        } else {
+            const auto next = stored_u64(catalog_detail::next_id_range_key()).value_or(0);
+            out.table_id = std::max(next, c.table.table_id);
+            batch.put(kythira::column_family::data, catalog_detail::id_range_key(c.table.name),
+                      catalog_detail::u64_string(out.table_id));
+            batch.put(kythira::column_family::data, catalog_detail::next_id_range_key(),
+                      catalog_detail::u64_string(out.table_id + 1));
+        }
+        r.table = std::move(out);
+        return r;
+    }
+
+    [[nodiscard]] auto stored_u64(const std::string& key) const -> std::optional<std::uint64_t> {
+        const auto v = engine().get(kythira::column_family::data, key);
+        if (!v) {
+            return std::nullopt;
+        }
+        std::string_view in(*v);
+        const auto n = item_sm_detail::get_u64(in);
+        if (!n || !in.empty()) {
+            throw kythira::persistent_storage_error("dynamo_catalog_state_machine: corrupt " + key);
+        }
+        return n;
+    }
+
     auto set_sse(const catalog_command& c, kythira::write_batch& batch) const -> catalog_result {
         auto d = describe(c.table.name);
         if (!d || d->table_id != c.table.table_id) {
