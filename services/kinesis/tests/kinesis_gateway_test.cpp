@@ -15,6 +15,7 @@
 #include <kythira/kinesis/kinesis_gateway.hpp>
 #include <kythira/kinesis/kinesis_data_api.hpp>
 #include <kythira/kinesis/kinesis_peer_client.hpp>
+#include <kythira/kinesis/kinesis_request_id.hpp>
 #include <kythira/kinesis/kinesis_service.hpp>
 #include <kythira/kinesis/kinesis_static_keys.hpp>
 
@@ -28,10 +29,12 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace kin = kythira::kinesis;
@@ -295,14 +298,39 @@ BOOST_AUTO_TEST_CASE(a_front_end_reaches_the_data_layer_api_over_the_listener) {
         return reply;
     };
     n._gateway->set_data_api(std::move(deps));
+    // Task 17: each call served is observed with the client request id
+    // the front end sent, current on the serving thread too.
+    std::mutex seen_mu;
+    std::vector<std::tuple<std::string, unsigned, std::string, std::string>> seen;
+    n._gateway->set_data_api_observer([&](std::string_view path, unsigned status,
+                                          std::string_view id) {
+        const std::scoped_lock lock(seen_mu);
+        seen.emplace_back(std::string(path), status, std::string(id), kin::current_request_id());
+    });
 
     const auto c = plain_client();
     kin::remote_data_access remote({address},
                                    kin::make_http_data_transport(c, std::string(k_secret)));
     const kin::stream_command cmd = kin::create_stream_command{
         ._account = std::string(k_account), ._name = "s", ._shard_count = 1, ._created_ms = 1};
-    const auto r =
-        remote.propose(kin::command_key(cmd), kin::encode_command(cmd), kin::admission::none);
+    const auto r = [&] {
+        const kin::scoped_request_id scope("req-1234 \nforged");
+        return remote.propose(kin::command_key(cmd), kin::encode_command(cmd),
+                              kin::admission::none);
+    }();
+    BOOST_TEST(kin::current_request_id().empty());
+    {
+        const std::scoped_lock lock(seen_mu);
+        BOOST_TEST_REQUIRE(!seen.empty());
+        for (const auto& [path, status, id, current] : seen) {
+            // The peer's header is kept to printable ASCII without spaces.
+            BOOST_TEST(id == "req-1234forged");
+            BOOST_TEST(current == id);
+        }
+        BOOST_TEST(std::get<0>(seen.back()) == kin::data_api::k_propose_path);
+        BOOST_TEST(std::get<1>(seen.back()) == kin::data_api::k_ok);
+        seen.clear();
+    }
     BOOST_TEST_REQUIRE(r.has_value());
     BOOST_TEST((r->_status == kin::apply_status::ok));
     const auto found = remote.find_stream(k_account, "s");
@@ -310,6 +338,12 @@ BOOST_AUTO_TEST_CASE(a_front_end_reaches_the_data_layer_api_over_the_listener) {
     BOOST_TEST_REQUIRE(found->has_value());
     BOOST_TEST((*found)->_name == "s");
     BOOST_TEST(n._gateway->stats()._data_api_served.load() >= 2U);
+    {
+        // No request current: no id sent.
+        const std::scoped_lock lock(seen_mu);
+        BOOST_TEST_REQUIRE(!seen.empty());
+        BOOST_TEST(std::get<2>(seen.back()).empty());
+    }
 
     // Unsigned, or signed with another secret: 403, and the remote access
     // reports the group unreachable rather than an empty answer.

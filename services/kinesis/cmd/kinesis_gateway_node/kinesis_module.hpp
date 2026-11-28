@@ -69,6 +69,7 @@
 #include <kythira/kinesis/kinesis_static_keys.hpp>
 #include <kythira/kinesis/kinesis_stream_state_machine.hpp>
 #include <kythira/kinesis/kinesis_tiering.hpp>
+#include <kythira/kinesis/kinesis_request_id.hpp>
 #include <kythira/kinesis/kinesis_volume_keeper.hpp>
 
 #include <raft/raft_log_kms.hpp>
@@ -696,6 +697,16 @@ public:
         if (_volumes) {
             out.push_back({"segment_volumes", static_cast<double>(_volumes->volumes().size()), {}});
         }
+        // A data node: the data-layer API calls it served, by kind and
+        // status (Requirement 14.1).
+        {
+            const std::scoped_lock lock(_data_api_mu);
+            for (const auto& [k, n] : _data_api_calls) {
+                out.push_back({"data_api_served",
+                               static_cast<double>(n),
+                               {{"kind", k.first}, {"status", std::to_string(k.second)}}});
+            }
+        }
         // A front end without data: how its data-layer calls fare.
         if (_remote_data) {
             const auto st = _remote_data->stats();
@@ -1114,19 +1125,24 @@ private:
         _gateway->set_lease_handler(
             [this](const kinesis::front_end_request& r) { return _leases->handle(r); });
         if (_opt._metrics) {
-            _gateway->set_metrics_handler([this] { return _service->metrics_text(); });
+            _gateway->set_metrics_handler(
+                [this] { return _service->metrics_text() + data_api_metrics_text(); });
         }
         // The data-layer API (independent layers task 6): front ends without
         // a replica read and propose through this node's replicas.
         _local_data = std::make_unique<kinesis::local_data_access<cluster_type>>(*_cluster);
         _gateway->set_data_api(kinesis::data_api_deps_over(*_raft, *_cluster, *_local_data,
                                                            std::function(address_of)));
+        _gateway->set_data_api_observer(
+            [this](std::string_view path, unsigned status, std::string_view request_id) {
+                note_data_api_call(path, status, request_id);
+            });
         _gateway->set_txn_handler(
             [this](const std::vector<std::string>& keys, const std::vector<std::byte>& envelope) {
                 return _cluster->txn_submit_local(keys, envelope);
             });
         wire_layers([this](const kinesis::authenticated_call& c) { return _leases->execute(c); },
-                    [this] { return _service->metrics_text(); });
+                    [this] { return _service->metrics_text() + data_api_metrics_text(); });
         build_migration_admin();
     }
 
@@ -1255,7 +1271,9 @@ private:
                 return;
             }
             _logger->log(kythira::log_level::warning,
-                         "kinesis front end: data-layer call failed: " + std::string(trail), {});
+                         kinesis::with_request_id("kinesis front end: data-layer call failed: " +
+                                                  std::string(trail)),
+                         {});
         };
         _remote_data = std::make_unique<kinesis::remote_data_access>(
             _opt._data_nodes, kinesis::make_http_data_transport(*_peers, _opt._forward_secret),
@@ -1569,6 +1587,14 @@ private:
         };
         h._store_move = [this](const https::request& req) { return store_move_route(req); };
         h._volume = [this](const https::request& req) { return volume_route(req); };
+        h._node = [this](const https::request& req) {
+            return kinesis::gateway_detail::reply(req, 200, boost::json::serialize(node_view()),
+                                                  "application/json");
+        };
+        h._cluster = [this](const https::request& req) {
+            return kinesis::gateway_detail::reply(req, 200, boost::json::serialize(cluster_view()),
+                                                  "application/json");
+        };
         h._log = [this](const std::string& m) { log_info(m); };
         _migration = std::make_unique<migration_admin<raft_host>>(
             *_raft, _opt._node_id, _voters.size(), *_admin_peers, _opt._forward_secret,
@@ -1590,6 +1616,41 @@ private:
         const auto r = _cluster->propose(kinesis::volume_key(a._replica),
                                          kinesis::encode_command(c), kinesis::admission::none);
         return r && r->_status == kinesis::apply_status::ok;
+    }
+
+    /// Counts a data-layer API call this node served, by kind (the path's
+    /// last segment) and status, and logs one that failed on this side
+    /// (an unavailable answer, not a routing correction the front end
+    /// follows) with the client request it served (task 17).
+    void note_data_api_call(std::string_view path, unsigned status, std::string_view request_id) {
+        auto kind = path.substr(path.rfind('/') + 1);
+        {
+            const std::scoped_lock lock(_data_api_mu);
+            ++_data_api_calls[{std::string(kind), status}];
+        }
+        if (status >= kinesis::data_api::k_unavailable) {
+            _logger->log(kythira::log_level::warning,
+                         "kinesis data node: data-layer " + std::string(kind) + " answered " +
+                             std::to_string(status) +
+                             (request_id.empty() ? std::string()
+                                                 : " [request " + std::string(request_id) + "]"),
+                         {});
+        }
+    }
+
+    /// The data-layer API counters in the Prometheus text format.
+    [[nodiscard]] auto data_api_metrics_text() const -> std::string {
+        const std::scoped_lock lock(_data_api_mu);
+        if (_data_api_calls.empty()) {
+            return {};
+        }
+        std::ostringstream out;
+        out << "# TYPE kythira_kinesis_data_api_served_total counter\n";
+        for (const auto& [k, n] : _data_api_calls) {
+            out << "kythira_kinesis_data_api_served_total{kind=\"" << k.first << "\",status=\""
+                << k.second << "\"} " << n << '\n';
+        }
+        return out.str();
     }
 
     /// Whether this replica cannot apply on its volume: the segment node
@@ -1645,6 +1706,90 @@ private:
                     "kinesis: cannot hand over group " + std::to_string(g) + ": " + e.what(), {});
             }
         }
+    }
+
+    /// `GET admin/node`: this data node, its roles and Raft address, the
+    /// groups it holds and leads, and where its record segments are
+    /// (task 17, Requirement 14.3).
+    [[nodiscard]] auto node_view() const -> boost::json::object {
+        boost::json::object o;
+        o["node"] = kythira::host_node_id_text(_opt._node_id);
+        o["roles"] = _opt._roles.to_string();
+        boost::json::array groups;
+        std::size_t led = 0;
+        for (const auto& g : _raft->group_ids()) {
+            groups.emplace_back(g);
+            if (auto* n = _raft->group_node(g); n != nullptr && n->is_leader()) {
+                ++led;
+            }
+        }
+        o["groups"] = std::move(groups);
+        o["groups_led"] = led;
+        {
+            const std::scoped_lock lock(_store_mu);
+            o["segments"] = _remote != nullptr
+                                ? "volume " + _remote->volume() + " on segment node " + _volume_node
+                                : std::string("local");
+            o["volume_reachable"] =
+                _remote == nullptr || _volume_reachable.load(std::memory_order_acquire);
+        }
+        const auto h = health();
+        o["healthy"] = h.healthy;
+        if (!h.healthy) {
+            o["detail"] = h.detail;
+        }
+        return o;
+    }
+
+    /// `GET admin/cluster`: every data node's `node_view` (this one and
+    /// each peer that answers), the segment layer with each segment node's
+    /// room, and the catalog's volume assignments (Requirement 14.3).
+    /// Gateways and front ends without data are not listed: data nodes do
+    /// not know them until the layer membership group runs in the nodes
+    /// (task 11).
+    [[nodiscard]] auto cluster_view() const -> boost::json::object {
+        boost::json::array nodes;
+        nodes.emplace_back(node_view());
+        for (const auto& gw : other_data_gateways()) {
+            const auto res = kinesis::admin_request(*_admin_peers, _opt._forward_secret, gw,
+                                                    boost::beast::http::verb::get, "node");
+            boost::system::error_code ec;
+            auto v = res && res->_status == 200 ? boost::json::parse(res->_body, ec)
+                                                : boost::json::value{};
+            if (!res || res->_status != 200 || ec || !v.is_object()) {
+                nodes.emplace_back(boost::json::object{{"gateway", gw}, {"unreachable", true}});
+                continue;
+            }
+            v.as_object()["gateway"] = gw;
+            nodes.push_back(std::move(v));
+        }
+        boost::json::array segments;
+        for (const auto& n : _opt._segment_nodes) {
+            boost::json::object e{{"node", n._id}, {"endpoint", n._endpoint}};
+            if (!n._placement_group.empty()) {
+                e["placement_group"] = n._placement_group;
+            }
+            const auto space = kythira::remote_segment_store::probe_space(
+                kinesis::make_volume_transport(*_peers, _opt._forward_secret, n._endpoint));
+            e["reachable"] = space.has_value();
+            if (space) {
+                e["capacity_bytes"] = space->first;
+                e["available_bytes"] = space->second;
+            }
+            segments.push_back(std::move(e));
+        }
+        boost::json::array volumes;
+        if (_keeper) {
+            for (const auto& a : _keeper->assignments()) {
+                volumes.emplace_back(boost::json::object{{"replica", a._replica},
+                                                         {"segment_node", a._segment_node},
+                                                         {"volume", a._volume},
+                                                         {"epoch", a._epoch}});
+            }
+        }
+        return boost::json::object{{"nodes", std::move(nodes)},
+                                   {"segment_nodes", std::move(segments)},
+                                   {"volumes", std::move(volumes)}};
     }
 
     /// `GET admin/volume`: where this node's record segments are, what its
@@ -1910,6 +2055,9 @@ private:
     mutable std::mutex _moved_mu;
     /// Set once the catalog moved this node's volume.
     std::string _volume_moved;
+    /// Data-layer API calls served, by kind and status (task 17).
+    mutable std::mutex _data_api_mu;
+    std::map<std::pair<std::string, unsigned>, std::uint64_t> _data_api_calls;
     /// Leadership transfers `shed_leadership` started, by group (driver
     /// thread only).
     std::map<std::uint64_t, typename raft_host::future_type> _shedding;

@@ -419,4 +419,22 @@ every role (7, 8, 10).
   - `services/kinesis/doc/independent-layers.md`: layers, settings,
     identities, sizing, trade-offs, migration runbook both ways; pointer
     from the Kinesis design
+  - Status: the request id and the admin listing are built. The front end
+    makes the call's request id (the `x-amzn-RequestId` the client sees,
+    minted by the gateway) current on its thread while it executes it and
+    while the transport pulls a `SubscribeToShard` stream's events
+    (`kinesis_request_id.hpp`); data-layer calls send it in
+    `x-kythira-request-id`, and the data node makes it current while it
+    serves the call. A front end's failed data-layer call and a data
+    node's unavailable answer are logged with `[request <id>]`. A data
+    node counts the data-layer calls it served by kind and status
+    (`kythira_kinesis_data_api_served_total`, and `data_api_served` in
+    `kythira_node`). `--admin GET node` shows a data node (roles, groups
+    held and led, where its segments are, health); `GET cluster` adds
+    every other data node, each segment node with its room, and the
+    catalog's volume assignments. Still open: OTLP traces (the project
+    exports OTLP logs and metrics, no spans yet), gateways and front ends
+    in the listing (they come with task 11's membership group), the
+    gateway's calls-per-front-end and the segment store's barrier latency
+    metrics, and the document
   - _Requirements: 11.8, 14.1-14.3, 16.1-16.3_

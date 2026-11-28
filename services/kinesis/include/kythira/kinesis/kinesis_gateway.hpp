@@ -451,6 +451,16 @@ public:
     /// before the listener starts.
     void set_data_api(data_api_deps deps) { _data_api = std::move(deps); }
 
+    /// Called after each data-layer API call this node served, with its
+    /// path, status and the client request id the front end sent (empty
+    /// when none), on the serving thread with that id current (task 17).
+    /// Set before the listener starts.
+    void set_data_api_observer(
+        std::function<void(std::string_view path, unsigned status, std::string_view request_id)>
+            o) {
+        _data_api_observer = std::move(o);
+    }
+
     /// Admit data-layer API callers presenting a layer identity this guard
     /// allows (its rules name the routes and roles), beside those signing
     /// with the forward secret. Set before the listener starts.
@@ -559,6 +569,7 @@ private:
     txn_handler _txn;
     segment_volume_service* _volumes = nullptr;
     std::optional<data_api_deps> _data_api;
+    std::function<void(std::string_view, unsigned, std::string_view)> _data_api_observer;
     std::shared_ptr<const layers::route_guard> _guard;
     local_proposer _propose;
     const segment_store* _store;
@@ -778,6 +789,11 @@ private:
             !_secret.empty() && signed_by_peer(req, data_api::signed_text(path, req.body()));
         const bool identity_ok =
             !signed_ok && _guard && _guard->check(req, ctx).kind == layers::verdict_kind::allowed;
+        // The front end's client request, current while this call is
+        // served so the data node's own log lines can name it.
+        const auto id_it = req.find(k_request_id_header);
+        const scoped_request_id request_scope(
+            id_it == req.end() ? std::string() : sanitized_request_id(id_it->value()));
         const auto a = serve_data_api(*_data_api, signed_ok || identity_ok,
                                       std::string_view(req.method_string()), path, req.body());
         if (!a) {
@@ -787,6 +803,9 @@ private:
             ++_stats._forward_refused;
         } else {
             ++_stats._data_api_served;
+        }
+        if (_data_api_observer) {
+            _data_api_observer(path, a->_status, current_request_id());
         }
         return gateway_detail::reply(req, a->_status, a->_body, "application/octet-stream");
     }

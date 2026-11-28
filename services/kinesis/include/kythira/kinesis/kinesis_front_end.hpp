@@ -58,6 +58,7 @@
 
 #include <kythira/kinesis/kinesis_actions.hpp>
 #include <kythira/kinesis/kinesis_errors.hpp>
+#include <kythira/kinesis/kinesis_request_id.hpp>
 #include <kythira/kinesis/model/kinesis_model.hpp>
 
 #include <raft/aws_eventstream.hpp>
@@ -165,6 +166,26 @@ public:
     virtual auto next(std::chrono::milliseconds wait) -> pull = 0;
     /// The client went away: stop early. Idempotent.
     virtual void cancel() = 0;
+};
+
+/// An event source pulled with its request current (task 17): the
+/// transport pulls events on its own threads, long after `execute`
+/// returned, and the data-layer calls a pull makes carry the request id
+/// like the call's own.
+class request_scoped_events final : public event_source {
+public:
+    request_scoped_events(std::shared_ptr<event_source> inner, std::string request_id)
+        : _inner(std::move(inner)), _request_id(std::move(request_id)) {}
+
+    auto next(std::chrono::milliseconds wait) -> pull override {
+        const scoped_request_id scope(_request_id);
+        return _inner->next(wait);
+    }
+    void cancel() override { _inner->cancel(); }
+
+private:
+    std::shared_ptr<event_source> _inner;
+    std::string _request_id;
 };
 
 /// What authorization needs to know about an existing resource: its tags
@@ -450,6 +471,8 @@ public:
     [[nodiscard]] auto execute(authenticated_call& call) -> reply {
         const auto encoding = call._encoding;
         const auto& id = call._request_id;
+        // Every data-layer call this one makes carries its id (task 17).
+        const scoped_request_id request_scope(id);
         const auto* op = _codec.model().find_operation(call._operation);
         const auto h = _handlers.find(call._operation);
         if (op == nullptr || h == _handlers.end()) {
@@ -503,7 +526,8 @@ public:
                 head.status = 200;
                 head.headers = {{"Content-Type", std::string(aws_eventstream::k_content_type)},
                                 {"x-amzn-RequestId", id}};
-                return reply(std::move(head), std::move(ctx._events));
+                return reply(std::move(head),
+                             std::make_shared<request_scoped_events>(std::move(ctx._events), id));
             }
             return _codec.respond(*out, id, encoding, op);
         } catch (const std::exception&) {
