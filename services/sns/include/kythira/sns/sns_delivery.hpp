@@ -1,0 +1,806 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file sns_delivery.hpp
+/// @brief Leased delivery workers (`.kiro/specs/sns-compatible-notifications/`
+///        task 6, design "Delivery partitions and leases" and "FIFO",
+///        Requirements 6.1 and 6.3-6.7).
+///
+/// A `delivery_worker` is one node's delivery role. Each `run_once()`:
+///
+/// 1. walks every delivery partition (topic, log partition, subscription
+///    bucket) the worker `_owns`, renews the leases it holds once half
+///    their time has passed, and tries to acquire the rest (one held by a
+///    live worker elsewhere is skipped);
+/// 2. on each partition it holds, first tries the retries that are due,
+///    then reads new records from the publish log, from the lowest cursor
+///    of the partition's subscriptions, at most `_batch_records` of them;
+/// 3. commits the cursors, the new retry state and the retries it finished
+///    in one `commit_delivery` under its lease token.
+///
+/// ### At least once
+///
+/// A cursor moves past a message only when every matching subscription
+/// either took it or has it in retry state, and both are committed together
+/// (Requirement 6.1). A worker that crashes, or whose commit does not land,
+/// leaves the cursor where it was, so the next owner delivers those
+/// messages again. A worker whose lease was taken over stops at its next
+/// commit, which the state machine refuses (`lease_lost`).
+///
+/// ### Retries and dead-letter queues
+///
+/// A failed delivery is kept as retry state (attempts made, next time) by
+/// the subscription's effective delivery policy (`sns_delivery_policy.hpp`),
+/// so a new owner resumes the same schedule. When the retries are spent, or
+/// a target refuses outright (an SQS queue that does not exist, email with
+/// no relay), the message goes to the subscription's dead-letter queue (the
+/// `deadLetterTargetArn` of its `RedrivePolicy`), or is dropped when there
+/// is none (Requirement 6.6). The dead-letter message carries the body that
+/// failed and `ErrorCode` and `ErrorMessage` attributes; task 12's
+/// recordings check that layout against real SNS. A dead-letter send that
+/// fails is kept and tried again every `_dead_letter_retry_ms`.
+///
+/// ### FIFO
+///
+/// One message per (group, subscription) is in flight (Requirement 6.7). A
+/// message whose group already has an earlier message waiting in a
+/// subscription's retry state is parked behind it as retry state with no
+/// attempts made, and the retry pass delivers a subscription's retries in
+/// sequence order, skipping a group once one of its messages is still
+/// waiting. A slow subscriber therefore holds back only its own groups, and
+/// the cursor keeps moving for the rest.
+///
+/// ### Subscriptions
+///
+/// A pending subscription gets no notifications: its cursor is moved to the
+/// end of the log, so it starts with what is published after it is
+/// confirmed. `throttlePolicy.maxReceivesPerSecond` is a token bucket per
+/// subscription in the worker; a throttled subscription's cursor waits.
+///
+/// ### Not here yet
+///
+/// Signatures are task 7's (`_sign`; without it the signature members are
+/// left out) and opening messages sealed under SSE is task 8's (`_open`).
+/// Workers on their own nodes, with the state reached over the network, are
+/// task 9's: they implement `delivery_state` remotely.
+
+#include <kythira/sns/sns_delivery_format.hpp>
+#include <kythira/sns/sns_delivery_policy.hpp>
+#include <kythira/sns/sns_filter_policy.hpp>
+#include <kythira/sns/sns_message.hpp>
+#include <kythira/sns/sns_service.hpp>
+#include <kythira/sns/sns_targets.hpp>
+#include <kythira/sns/sns_topic_state_machine.hpp>
+
+#include <raft/record_segment_store.hpp>
+
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace kythira::sns {
+
+// ---- the state a worker reads and commits ---------------------------------
+
+/// What a delivery worker needs of the topic state and the publish log.
+/// Local today (`local_delivery_state`); a delivery node apart from the
+/// data nodes reaches the same calls over the network (task 9).
+class delivery_state {
+public:
+    delivery_state() = default;
+    delivery_state(const delivery_state&) = delete;
+    delivery_state(delivery_state&&) = delete;
+    auto operator=(const delivery_state&) -> delivery_state& = delete;
+    auto operator=(delivery_state&&) -> delivery_state& = delete;
+    virtual ~delivery_state() = default;
+
+    /// Commits a lease or delivery command; nullopt when it could not be
+    /// committed.
+    virtual auto submit(const topic_command& c) -> std::optional<apply_result> = 0;
+
+    [[nodiscard]] virtual auto topic_ids() const -> std::vector<std::uint64_t> = 0;
+    [[nodiscard]] virtual auto topic_by_id(std::uint64_t id) const
+        -> std::optional<topic_record> = 0;
+    [[nodiscard]] virtual auto subscriptions_in(const delivery_partition& p) const
+        -> std::vector<subscription_record> = 0;
+    [[nodiscard]] virtual auto cursor(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> std::uint64_t = 0;
+    [[nodiscard]] virtual auto retries_of(std::uint64_t subscription_id,
+                                          std::uint32_t partition) const
+        -> std::vector<std::pair<std::uint64_t, retry_record>> = 0;
+    /// The last sequence appended to a log partition; 0 when empty.
+    [[nodiscard]] virtual auto last_seq(std::uint64_t topic_id, std::uint32_t partition) const
+        -> std::uint64_t = 0;
+    /// Up to `max_records` records of a log partition from `from_seq` on,
+    /// in order. Records trimmed by retention are simply absent.
+    [[nodiscard]] virtual auto read(std::uint64_t topic_id, std::uint32_t partition,
+                                    std::uint64_t from_seq, std::size_t max_records) const
+        -> std::vector<segment_record> = 0;
+};
+
+/// A worker on the node that holds the state machine and its publish log
+/// (the co-located layout, design "Delivery partitions and leases").
+template<typename LogIndex = std::uint64_t>
+class local_delivery_state final : public delivery_state {
+public:
+    explicit local_delivery_state(local_topic_store<LogIndex>& store) : _store(store) {}
+
+    auto submit(const topic_command& c) -> std::optional<apply_result> override {
+        return _store.submit(c);
+    }
+    [[nodiscard]] auto topic_ids() const -> std::vector<std::uint64_t> override {
+        return sm().topic_ids();
+    }
+    [[nodiscard]] auto topic_by_id(std::uint64_t id) const -> std::optional<topic_record> override {
+        const auto* t = sm().topic_by_id(id);
+        return t == nullptr ? std::nullopt : std::optional<topic_record>(*t);
+    }
+    [[nodiscard]] auto subscriptions_in(const delivery_partition& p) const
+        -> std::vector<subscription_record> override {
+        std::vector<subscription_record> out;
+        for (const auto* s : sm().subscriptions_in(p)) {
+            out.push_back(*s);
+        }
+        return out;
+    }
+    [[nodiscard]] auto cursor(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> std::uint64_t override {
+        return sm().cursor(subscription_id, partition);
+    }
+    [[nodiscard]] auto retries_of(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> std::vector<std::pair<std::uint64_t, retry_record>> override {
+        return sm().retries_of(subscription_id, partition);
+    }
+    [[nodiscard]] auto last_seq(std::uint64_t topic_id, std::uint32_t partition) const
+        -> std::uint64_t override {
+        const auto* p = sm().partition(topic_id, partition);
+        return p == nullptr ? 0 : p->_last_seq;
+    }
+    [[nodiscard]] auto read(std::uint64_t topic_id, std::uint32_t partition, std::uint64_t from_seq,
+                            std::size_t max_records) const -> std::vector<segment_record> override {
+        auto* store = sm().store();
+        if (store == nullptr) {
+            return {};
+        }
+        segment_read_limits limits;
+        limits._max_records = max_records;
+        return store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
+    }
+
+private:
+    [[nodiscard]] auto sm() const -> const topic_state_machine<LogIndex>& {
+        return _store.machine();
+    }
+    local_topic_store<LogIndex>& _store;
+};
+
+// ---- configuration --------------------------------------------------------
+
+struct delivery_config {
+    /// This worker's lease owner name; unique per node.
+    std::string _owner = "delivery";
+    std::string _region = "us-east-1";
+    std::string _partition = "aws";
+    /// The service's public URL with its trailing `/`, which confirmation
+    /// and unsubscribe links point at. Empty: `sns_endpoint(_region)`.
+    std::string _public_endpoint{};
+    std::int64_t _lease_ms = 30'000;
+    /// The most log records one partition reads per pass.
+    std::size_t _batch_records = 100;
+    /// How long a failed dead-letter send waits before it is tried again.
+    std::int64_t _dead_letter_retry_ms = 20'000;
+    /// Which delivery partitions this worker serves. Unset: every one (the
+    /// co-located layout, where each node delivers what it holds).
+    std::function<bool(const delivery_partition&)> _owns{};
+    /// Task 7: the signature members of a document. Unset: none.
+    std::function<std::optional<envelope_signature>(const notification_fields&)> _sign{};
+    std::function<std::optional<envelope_signature>(const confirmation_fields&)>
+        _sign_confirmation{};
+    /// Task 8: the published message bytes from a record's payload (opens
+    /// it under SSE). Unset: the payload is the message.
+    std::function<std::vector<std::byte>(const topic_record&, std::span<const std::byte>)> _open{};
+    std::function<std::int64_t()> _now_ms = service_detail::system_now_ms;
+
+    [[nodiscard]] auto endpoint() const -> std::string {
+        return _public_endpoint.empty() ? sns_endpoint(_region) : _public_endpoint;
+    }
+    [[nodiscard]] auto topic_arn(const topic_record& t) const -> std::string {
+        return "arn:" + _partition + ":sns:" + _region + ":" + t._account + ":" + t._name;
+    }
+    [[nodiscard]] auto subscription_arn(const topic_record& t, const subscription_record& s) const
+        -> std::string {
+        return topic_arn(t) + ":" + service_detail::subscription_suffix(t._id, s._id);
+    }
+};
+
+// ---- building requests ----------------------------------------------------
+
+namespace delivery_detail {
+
+[[nodiscard]] inline auto attribute(const string_map& m, std::string_view key) -> std::string_view {
+    const auto it = m.find(key);
+    return it == m.end() ? std::string_view{} : std::string_view(it->second);
+}
+
+/// The text SNS appends to an `email` notification.
+[[nodiscard]] inline auto email_footer(std::string_view unsubscribe) -> std::string {
+    return "\n\n--\nIf you wish to stop receiving notifications from this topic, please click or "
+           "visit the link below to unsubscribe:\n" +
+           std::string(unsubscribe) + "\n";
+}
+
+inline constexpr std::string_view k_default_email_subject = "AWS Notification Message";
+
+}  // namespace delivery_detail
+
+/// The request one message makes to one subscription.
+[[nodiscard]] inline auto build_delivery(const delivery_config& cfg, const topic_record& t,
+                                         const subscription_record& s, const stored_message& sm,
+                                         const published_message& m, std::uint64_t seq,
+                                         const delivery_policy& policy) -> delivery_request {
+    const auto& protocol = s._protocol;
+    const bool raw = delivery_detail::attribute(s._attributes, "RawMessageDelivery") == "true";
+    const auto topic_arn = cfg.topic_arn(t);
+    const auto sub_arn = cfg.subscription_arn(t, s);
+
+    notification_fields f;
+    f._message_id = sm._message_id;
+    if (t._fifo) {
+        f._sequence_number = sns_sequence_number(seq);
+    }
+    f._topic_arn = topic_arn;
+    f._subject = m._subject;
+    f._message = message_for_protocol(m, protocol);
+    f._timestamp_ms = m._timestamp_ms;
+    f._unsubscribe_url = unsubscribe_url(cfg.endpoint(), sub_arn);
+    f._attributes = m._attributes;
+    if (cfg._sign) {
+        f._signature = cfg._sign(f);
+    }
+
+    if (protocol == "sqs") {
+        sqs_delivery d;
+        d._queue_arn = s._endpoint;
+        if (raw) {
+            d._body = f._message;
+            d._attributes = m._attributes;
+        } else {
+            d._body = notification_body(f);
+        }
+        if (t._fifo) {
+            d._group_id = sm._group_id;
+            d._dedup_id = sm._dedup_id;
+        }
+        return d;
+    }
+    if (protocol == "email" || protocol == "email-json") {
+        email_delivery e;
+        e._to = s._endpoint;
+        e._subject = m._subject.value_or(std::string(delivery_detail::k_default_email_subject));
+        e._json = protocol == "email-json";
+        e._body = e._json ? notification_body(f)
+                          : f._message + delivery_detail::email_footer(f._unsubscribe_url);
+        return e;
+    }
+    // http and https. Lambda and Firehose subscriptions build this shape
+    // too, but the worker refuses them before sending (no target yet).
+    http_delivery h;
+    h._url = s._endpoint;
+    h._body = raw ? f._message : notification_body(f);
+    h._headers = delivery_headers("Notification", f._message_id, topic_arn, sub_arn, raw);
+    if (!policy._content_type.empty()) {
+        for (auto& [name, value] : h._headers) {
+            if (name == "content-type") {
+                value = policy._content_type;
+            }
+        }
+    }
+    return h;
+}
+
+/// The `SubscriptionConfirmation` a pending subscription is sent: to an
+/// HTTP or HTTPS endpoint, an SQS queue in another account, or an email
+/// address.
+[[nodiscard]] inline auto build_confirmation(const delivery_config& cfg, const topic_record& t,
+                                             const subscription_record& s, std::string message_id)
+    -> delivery_request {
+    const auto topic_arn = cfg.topic_arn(t);
+    confirmation_fields f;
+    f._message_id = std::move(message_id);
+    f._token = s._token;
+    f._topic_arn = topic_arn;
+    f._message = subscription_confirmation_message(topic_arn);
+    f._subscribe_url = subscribe_url(cfg.endpoint(), topic_arn, s._token);
+    f._timestamp_ms = cfg._now_ms();
+    if (cfg._sign_confirmation) {
+        f._signature = cfg._sign_confirmation(f);
+    }
+    if (s._protocol == "sqs") {
+        return sqs_delivery{._queue_arn = s._endpoint, ._body = confirmation_body(f)};
+    }
+    if (s._protocol == "email" || s._protocol == "email-json") {
+        email_delivery e;
+        e._to = s._endpoint;
+        e._subject = "AWS Notification - Subscription Confirmation";
+        e._json = s._protocol == "email-json";
+        e._body = e._json ? confirmation_body(f)
+                          : f._message + "\n\nConfirm subscription:\n" + f._subscribe_url + "\n";
+        return e;
+    }
+    http_delivery h;
+    h._url = s._endpoint;
+    h._body = confirmation_body(f);
+    h._headers = delivery_headers("SubscriptionConfirmation", f._message_id, topic_arn, "", false);
+    return h;
+}
+
+/// Sends one subscription its confirmation, once. A confirmation that does
+/// not arrive is sent again by subscribing again, as on SNS.
+inline auto send_confirmation(const delivery_targets& targets, const delivery_config& cfg,
+                              const topic_record& t, const subscription_record& s)
+    -> delivery_result {
+    if (s._confirmed || s._token.empty()) {
+        return delivery_result::ok();
+    }
+    return targets.deliver(build_confirmation(cfg, t, s, service_detail::random_uuid()));
+}
+
+// ---- the worker -----------------------------------------------------------
+
+struct delivery_stats {
+    std::uint64_t _delivered = 0;
+    /// Failed attempts handed to retry state.
+    std::uint64_t _retried = 0;
+    /// FIFO messages parked behind an earlier message of their group.
+    std::uint64_t _parked = 0;
+    std::uint64_t _filtered = 0;
+    std::uint64_t _dead_lettered = 0;
+    /// Gave up with no dead-letter queue, or the queue refused.
+    std::uint64_t _dropped = 0;
+    std::uint64_t _throttled = 0;
+    std::uint64_t _commits = 0;
+    std::uint64_t _leases_acquired = 0;
+    std::uint64_t _leases_lost = 0;
+
+    auto operator+=(const delivery_stats& o) -> delivery_stats& {
+        _delivered += o._delivered;
+        _retried += o._retried;
+        _parked += o._parked;
+        _filtered += o._filtered;
+        _dead_lettered += o._dead_lettered;
+        _dropped += o._dropped;
+        _throttled += o._throttled;
+        _commits += o._commits;
+        _leases_acquired += o._leases_acquired;
+        _leases_lost += o._leases_lost;
+        return *this;
+    }
+};
+
+class delivery_worker {
+public:
+    delivery_worker(delivery_state& state, delivery_targets targets, delivery_config config)
+        : _state(state), _targets(std::move(targets)), _config(std::move(config)) {}
+
+    /// One pass over every partition this worker owns (see the file
+    /// comment). Synchronous: the daemon calls it from its delivery thread.
+    auto run_once() -> delivery_stats {
+        delivery_stats stats;
+        const auto now = _config._now_ms();
+        std::set<delivery_partition> live;
+        for (const auto id : _state.topic_ids()) {
+            const auto t = _state.topic_by_id(id);
+            if (!t) {
+                continue;
+            }
+            for (std::uint32_t p = 0; p < t->_partitions; ++p) {
+                for (std::uint32_t b = 0; b < t->_delivery_buckets; ++b) {
+                    const delivery_partition dp{id, p, b};
+                    if (_config._owns && !_config._owns(dp)) {
+                        continue;
+                    }
+                    live.insert(dp);
+                    if (!hold(dp, now, stats)) {
+                        continue;
+                    }
+                    process(*t, dp, now, stats);
+                }
+            }
+        }
+        // Topics that went away take their leases with them.
+        std::erase_if(_held, [&](const auto& e) { return !live.contains(e.first); });
+        return stats;
+    }
+
+    /// Gives every lease back, as a drain does (task 10): another worker
+    /// takes the partitions without waiting for them to expire. Everything
+    /// delivered was committed by the pass that delivered it.
+    auto release_all() -> void {
+        for (const auto& [dp, l] : _held) {
+            static_cast<void>(_state.submit(
+                release_lease_command{._partition = dp, ._owner = _config._owner, ._token = l}));
+        }
+        _held.clear();
+    }
+
+    [[nodiscard]] auto held() const -> std::vector<delivery_partition> {
+        std::vector<delivery_partition> out;
+        for (const auto& [dp, l] : _held) {
+            out.push_back(dp);
+        }
+        return out;
+    }
+
+private:
+    struct bucket {
+        double _tokens = 0;
+        std::int64_t _at_ms = 0;
+    };
+
+    /// Per subscription, what this pass knows about it.
+    struct sub_view {
+        subscription_record _sub;
+        delivery_policy _policy;
+        std::optional<filter_policy> _filter;
+        std::uint64_t _cursor = 0;
+        std::uint64_t _new_cursor = 0;
+        /// FIFO groups with a message still waiting in retry state.
+        std::set<std::string> _blocked;
+        bool _throttled = false;
+    };
+
+    // ---- leases -------------------------------------------------------------
+
+    auto hold(const delivery_partition& dp, std::int64_t now, delivery_stats& stats) -> bool {
+        if (const auto it = _held.find(dp); it != _held.end()) {
+            if (now < _renew_at[dp]) {
+                return true;
+            }
+            const auto r = _state.submit(renew_lease_command{._partition = dp,
+                                                             ._owner = _config._owner,
+                                                             ._token = it->second,
+                                                             ._now_ms = now,
+                                                             ._duration_ms = _config._lease_ms});
+            if (r && r->_status == apply_status::ok) {
+                _renew_at[dp] = now + _config._lease_ms / 2;
+                return true;
+            }
+            if (r && r->_status == apply_status::lease_lost) {
+                ++stats._leases_lost;
+                _held.erase(it);
+                return false;
+            }
+            // Not committed: keep delivering under the token we have; the
+            // commit is the fence.
+            return true;
+        }
+        const auto r = _state.submit(acquire_lease_command{._partition = dp,
+                                                           ._owner = _config._owner,
+                                                           ._now_ms = now,
+                                                           ._duration_ms = _config._lease_ms});
+        if (!r || r->_status != apply_status::ok) {
+            return false;
+        }
+        _held[dp] = r->_id;
+        _renew_at[dp] = now + _config._lease_ms / 2;
+        ++stats._leases_acquired;
+        return true;
+    }
+
+    // ---- one partition ------------------------------------------------------
+
+    auto process(const topic_record& t, const delivery_partition& dp, std::int64_t now,
+                 delivery_stats& stats) -> void {
+        commit_delivery_command c{
+            ._partition = dp, ._owner = _config._owner, ._token = _held.at(dp)};
+        const auto last = _state.last_seq(t._id, dp._partition);
+        std::vector<sub_view> subs;
+        for (auto& s : _state.subscriptions_in(dp)) {
+            const auto cursor = _state.cursor(s._id, dp._partition);
+            if (!s._confirmed) {
+                if (cursor < last) {
+                    c._cursors.push_back({s._id, last});
+                }
+                continue;
+            }
+            sub_view v;
+            v._policy = effective_delivery_policy(
+                s._protocol, delivery_detail::attribute(t._attributes, "DeliveryPolicy"),
+                delivery_detail::attribute(s._attributes, "DeliveryPolicy"));
+            if (const auto fp = delivery_detail::attribute(s._attributes, "FilterPolicy");
+                !fp.empty()) {
+                auto parsed =
+                    filter_policy::parse(fp, parse_filter_scope(delivery_detail::attribute(
+                                                 s._attributes, "FilterPolicyScope")));
+                if (parsed.has_value()) {
+                    v._filter = std::move(*parsed);
+                }
+            }
+            v._cursor = cursor;
+            v._new_cursor = cursor;
+            v._sub = std::move(s);
+            subs.push_back(std::move(v));
+        }
+
+        for (auto& v : subs) {
+            retry_pass(t, dp, v, now, c, stats);
+        }
+        new_pass(t, dp, subs, now, c, stats);
+
+        for (const auto& v : subs) {
+            if (v._new_cursor > v._cursor) {
+                c._cursors.push_back({v._sub._id, v._new_cursor});
+            }
+        }
+        if (c._cursors.empty() && c._retries.empty() && c._cleared.empty()) {
+            return;
+        }
+        const auto r = _state.submit(c);
+        if (r && r->_status == apply_status::ok) {
+            ++stats._commits;
+        } else if (r && r->_status == apply_status::lease_lost) {
+            ++stats._leases_lost;
+            _held.erase(dp);
+        }
+        // Not committed: the cursors stay, and the next pass delivers
+        // these messages again (at least once).
+    }
+
+    [[nodiscard]] auto open(const topic_record& t, const segment_record& rec,
+                            stored_message& sm) const -> std::optional<published_message> {
+        try {
+            sm = decode_stored_message(rec._data);
+            if (_config._open) {
+                return decode_published_message(_config._open(t, sm._payload));
+            }
+            return decode_published_message(sm._payload);
+        } catch (const sns_codec_error&) {
+            return std::nullopt;
+        }
+    }
+
+    auto retry_pass(const topic_record& t, const delivery_partition& dp, sub_view& v,
+                    std::int64_t now, commit_delivery_command& c, delivery_stats& stats) -> void {
+        for (const auto& [seq, rr] : _state.retries_of(v._sub._id, dp._partition)) {
+            const auto recs = _state.read(t._id, dp._partition, seq, 1);
+            if (recs.empty() || recs.front()._seq != seq) {
+                // Trimmed by retention while it waited.
+                c._cleared.push_back({v._sub._id, seq});
+                ++stats._dropped;
+                continue;
+            }
+            stored_message sm;
+            const auto m = open(t, recs.front(), sm);
+            if (!m) {
+                c._cleared.push_back({v._sub._id, seq});
+                ++stats._dropped;
+                continue;
+            }
+            if (t._fifo && v._blocked.contains(sm._group_id)) {
+                continue;
+            }
+            const auto keep_waiting = [&] {
+                if (t._fifo) {
+                    v._blocked.insert(sm._group_id);
+                }
+            };
+            if (rr._next_ms > now) {
+                keep_waiting();
+                continue;
+            }
+            if (rr._attempt > v._policy._retry._num_retries) {
+                // Retries spent; only the dead-letter send is left.
+                const auto req = build_delivery(_config, t, v._sub, sm, *m, seq, v._policy);
+                if (!dead_letter(v, req, {}, stats)) {
+                    c._retries.push_back(
+                        {v._sub._id, seq, rr._attempt, now + _config._dead_letter_retry_ms});
+                    keep_waiting();
+                } else {
+                    c._cleared.push_back({v._sub._id, seq});
+                }
+                continue;
+            }
+            if (!take_token(v, now)) {
+                ++stats._throttled;
+                keep_waiting();
+                continue;
+            }
+            const auto req = build_delivery(_config, t, v._sub, sm, *m, seq, v._policy);
+            const auto res = send(v._sub, req);
+            if (const auto next = settle(v, req, res, rr._attempt + 1, now, stats)) {
+                c._retries.push_back({v._sub._id, seq, next->first, next->second});
+                keep_waiting();
+            } else {
+                c._cleared.push_back({v._sub._id, seq});
+            }
+        }
+    }
+
+    auto new_pass(const topic_record& t, const delivery_partition& dp, std::vector<sub_view>& subs,
+                  std::int64_t now, commit_delivery_command& c, delivery_stats& stats) -> void {
+        if (subs.empty()) {
+            return;
+        }
+        std::uint64_t from = UINT64_MAX;
+        for (const auto& v : subs) {
+            from = std::min(from, v._cursor);
+        }
+        const auto recs = _state.read(t._id, dp._partition, from + 1, _config._batch_records);
+        for (const auto& rec : recs) {
+            stored_message sm;
+            const auto m = open(t, rec, sm);
+            for (auto& v : subs) {
+                if (v._throttled || rec._seq <= v._new_cursor) {
+                    continue;
+                }
+                if (!m) {
+                    ++stats._dropped;
+                    v._new_cursor = rec._seq;
+                    continue;
+                }
+                if (v._filter && !v._filter->matches(*m)) {
+                    ++stats._filtered;
+                    v._new_cursor = rec._seq;
+                    continue;
+                }
+                if (t._fifo && v._blocked.contains(sm._group_id)) {
+                    c._retries.push_back({v._sub._id, rec._seq, 0, 0});
+                    ++stats._parked;
+                    v._new_cursor = rec._seq;
+                    continue;
+                }
+                if (!take_token(v, now)) {
+                    ++stats._throttled;
+                    v._throttled = true;
+                    continue;
+                }
+                const auto req = build_delivery(_config, t, v._sub, sm, *m, rec._seq, v._policy);
+                const auto res = send(v._sub, req);
+                if (const auto next = settle(v, req, res, 1, now, stats)) {
+                    c._retries.push_back({v._sub._id, rec._seq, next->first, next->second});
+                    if (t._fifo) {
+                        v._blocked.insert(sm._group_id);
+                    }
+                }
+                v._new_cursor = rec._seq;
+            }
+        }
+    }
+
+    /// After attempt `attempts` (1-based) answered `res`: nullopt when the
+    /// message is finished with (delivered, dead-lettered or dropped), else
+    /// the retry state to keep (attempts made, next time).
+    auto settle(const sub_view& v, const delivery_request& req, const delivery_result& res,
+                std::uint32_t attempts, std::int64_t now, delivery_stats& stats)
+        -> std::optional<std::pair<std::uint32_t, std::int64_t>> {
+        if (res._outcome == delivery_outcome::delivered) {
+            ++stats._delivered;
+            return std::nullopt;
+        }
+        if (res._outcome == delivery_outcome::retry) {
+            if (const auto delay = v._policy._retry.delay_before_retry(attempts)) {
+                ++stats._retried;
+                return std::pair{attempts, now + *delay};
+            }
+        }
+        if (dead_letter(v, req, res, stats)) {
+            return std::nullopt;
+        }
+        // The dead-letter queue did not take it: keep it past the retries
+        // so only the dead-letter send is tried again.
+        return std::pair{std::max(attempts, v._policy._retry._num_retries + 1),
+                         now + _config._dead_letter_retry_ms};
+    }
+
+    /// Sends a message that will not be delivered to the subscription's
+    /// dead-letter queue. True when finished with (sent, or dropped because
+    /// there is no queue or the queue refused); false to try again later.
+    auto dead_letter(const sub_view& v, const delivery_request& req, const delivery_result& why,
+                     delivery_stats& stats) -> bool {
+        const auto dlq = dead_letter_arn(v._sub);
+        if (dlq.empty()) {
+            ++stats._dropped;
+            return true;
+        }
+        sqs_delivery d;
+        d._queue_arn = dlq;
+        if (const auto* q = std::get_if<sqs_delivery>(&req)) {
+            d._body = q->_body;
+            d._attributes = q->_attributes;
+            d._group_id = q->_group_id;
+            d._dedup_id = q->_dedup_id;
+        } else if (const auto* h = std::get_if<http_delivery>(&req)) {
+            d._body = h->_body;
+        } else {
+            d._body = std::get<email_delivery>(req)._body;
+        }
+        const auto text = [](std::string s) {
+            message_attribute a;
+            a._data_type = "String";
+            a._string_value = std::move(s);
+            return a;
+        };
+        d._attributes.insert_or_assign(
+            "ErrorCode", text(why._error_code.empty() ? "DeliveryFailed" : why._error_code));
+        d._attributes.insert_or_assign(
+            "ErrorMessage",
+            text(why._error_message.empty() ? "Delivery retries exhausted" : why._error_message));
+        const auto r = _targets.deliver(d);
+        if (r._outcome == delivery_outcome::delivered) {
+            ++stats._dead_lettered;
+            return true;
+        }
+        if (r._outcome == delivery_outcome::refused) {
+            ++stats._dropped;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static auto dead_letter_arn(const subscription_record& s) -> std::string {
+        const auto text = delivery_detail::attribute(s._attributes, "RedrivePolicy");
+        if (text.empty()) {
+            return {};
+        }
+        boost::system::error_code ec;
+        const auto v = boost::json::parse(text, ec);
+        const auto* o = ec ? nullptr : v.if_object();
+        const auto* arn = o == nullptr ? nullptr : o->if_contains("deadLetterTargetArn");
+        return arn != nullptr && arn->is_string() ? std::string(arn->get_string()) : std::string{};
+    }
+
+    [[nodiscard]] auto send(const subscription_record& s, const delivery_request& req) const
+        -> delivery_result {
+        if (s._protocol == "lambda" || s._protocol == "firehose") {
+            return delivery_result::refused("UnsupportedProtocol",
+                                            "Kythira has no " + s._protocol + " target");
+        }
+        return _targets.deliver(req);
+    }
+
+    /// One delivery's worth of the subscription's throttle; always true
+    /// without one.
+    auto take_token(const sub_view& v, std::int64_t now) -> bool {
+        const auto rate = v._policy._max_receives_per_second;
+        if (rate == 0) {
+            return true;
+        }
+        auto [it, fresh] = _buckets.try_emplace(v._sub._id);
+        auto& b = it->second;
+        if (fresh) {
+            b._tokens = rate;
+            b._at_ms = now;
+        }
+        const auto elapsed = static_cast<double>(std::max<std::int64_t>(0, now - b._at_ms));
+        b._tokens = std::min<double>(rate, b._tokens + elapsed * rate / 1000.0);
+        b._at_ms = now;
+        if (b._tokens < 1.0) {
+            return false;
+        }
+        b._tokens -= 1.0;
+        return true;
+    }
+
+    delivery_state& _state;
+    delivery_targets _targets;
+    delivery_config _config;
+    /// Partition -> lease token.
+    std::map<delivery_partition, std::uint64_t> _held;
+    std::map<delivery_partition, std::int64_t> _renew_at;
+    std::map<std::uint64_t, bucket> _buckets;
+};
+
+}  // namespace kythira::sns

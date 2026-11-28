@@ -848,6 +848,16 @@ public:
         return it == _topics.end() ? nullptr : &it->second;
     }
 
+    /// Every topic's id, in order (delivery workers walk them, task 6).
+    [[nodiscard]] auto topic_ids() const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        out.reserve(_topics.size());
+        for (const auto& [id, t] : _topics) {
+            out.push_back(id);
+        }
+        return out;
+    }
+
     /// An account's topics by name, after `start_after`, at most `limit`.
     [[nodiscard]] auto list_topics(std::string_view account, std::string_view start_after = {},
                                    std::size_t limit = SIZE_MAX) const

@@ -136,8 +136,31 @@ first builds it to that design). Each task is one PR unless noted.
     four retry phases, the four backoff curves (approximated: SNS does
     not publish formulas), the fixed policies for SQS/Lambda/Firehose
     (100,015 retries, about 23 days) and SMTP (50), and the topic and
-    subscription DeliveryPolicy grammar with override rules. Still to do:
-    the leased worker loop, the targets and dead-letter queues.
+    subscription DeliveryPolicy grammar with override rules.
+  - Part done (November 28, 2026): `sns_delivery.hpp` is the leased
+    worker loop. A `delivery_worker` acquires and renews delivery
+    partition leases, tries due retries, reads new records from the
+    lowest cursor, filters, delivers, and commits cursors and retry state
+    together under its lease token, so delivery is at least once and a
+    stale worker stops at its next commit. Failures follow the effective
+    delivery policy; exhausted or refused messages go to the
+    `RedrivePolicy` dead-letter queue with `ErrorCode` and `ErrorMessage`
+    attributes (layout to confirm against task 12's recordings), or are
+    dropped without one. FIFO parks a message behind an earlier one of its
+    group in the subscription's retry state, so one group waits without
+    holding back the rest. Pending subscriptions skip to the end of the
+    log; `maxReceivesPerSecond` is a token bucket per subscription;
+    `release_all` is the drain. `sns_targets.hpp` holds the requests (SQS,
+    HTTP, email) and `delivery_targets`, which routes SQS by account to
+    Kythira SQS or real SQS and answers refused when a target is not
+    configured (email off without a relay); `http_status_result` treats
+    429 and 5xx as retryable and other non-2xx as refused (to confirm in
+    task 12). Subscribe calls `service_config::_on_confirmation_needed`,
+    and `send_confirmation` sends the `SubscriptionConfirmation`.
+    `sns_delivery_test` covers it end to end. Still to do: the transports
+    behind the targets (an HTTP/HTTPS client, a SigV4 client for real SQS,
+    an SMTP client) and the daemon binding Kythira SQS in-process or over
+    its API.
 
 - [ ] 7. Message signatures
   - v1 and v2, certificate serving, configurable host, rotation
