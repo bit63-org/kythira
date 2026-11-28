@@ -175,6 +175,20 @@ auto refused_naming(std::map<std::string, std::string> vars, std::string_view te
     return false;
 }
 
+/// The same, for a composed environment (kythira_node's).
+auto refused_naming(const sn::env_lookup& env, std::string_view text) -> bool {
+    try {
+        (void)kn::from_env(env);
+    } catch (const std::invalid_argument& e) {
+        if (std::string_view(e.what()).find(text) != std::string_view::npos) {
+            return true;
+        }
+        BOOST_TEST_MESSAGE("refused, but with: " << e.what());
+        return false;
+    }
+    return false;
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(tiering_needs_a_bucket_and_names_the_provider_neutral_variable) {
@@ -502,6 +516,7 @@ BOOST_AUTO_TEST_CASE(kythira_node_never_fills_in_the_roles) {
     BOOST_TEST(kn::from_env(kn::composite_env(lookup(vars)))._roles.to_string() ==
                "gateway,front_end,data,segments");
     vars["KINESIS_ROLES"] = "data,segments";
+    vars["KINESIS_LAYER_CLUSTER"] = "prod";
     BOOST_TEST(kn::from_env(kn::composite_env(lookup(vars)))._roles.to_string() == "data,segments");
 }
 
@@ -574,6 +589,7 @@ BOOST_AUTO_TEST_CASE(kythira_node_runs_a_front_end_only_kinesis_module) {
     vars["KINESIS_ROLES"] = "gateway,front_end";
     vars["KINESIS_DATA_NODES"] = "data-1:4600";
     vars["KINESIS_FORWARD_SECRET"] = "0123456789abcdef0123";
+    vars["KINESIS_LAYER_CLUSTER"] = "prod";
     const auto o = kn::from_env(kn::composite_env(lookup(vars)));
     BOOST_TEST(kn::is_front_end_node(o._roles));
     BOOST_TEST(o._data_nodes == std::vector<std::string>{"data-1:4600"});
@@ -679,6 +695,7 @@ BOOST_AUTO_TEST_CASE(kythira_node_runs_a_gateway_only_kinesis_module) {
     auto vars = node_vars();
     vars["KINESIS_ROLES"] = "gateway";
     vars["KINESIS_FRONT_ENDS"] = "fe-1:4567";
+    vars["KINESIS_LAYER_CLUSTER"] = "prod";
     const auto o = kn::from_env(kn::composite_env(lookup(vars)));
     BOOST_TEST(kn::is_gateway_node(o._roles));
     BOOST_TEST(o._front_ends == std::vector<std::string>{"fe-1:4567"});
@@ -914,4 +931,40 @@ BOOST_AUTO_TEST_CASE(held_replicas_are_the_numbered_raft_directories) {
     BOOST_TEST(k::released_marker(dir).parent_path() == dir / "raft");
     BOOST_TEST(k::left_marker(dir).parent_path() == dir);
     std::filesystem::remove_all(dir);
+}
+
+// Layer identity (kinesis-independent-layers task 3, Requirements 7.1 and
+// 7.3): a node running fewer than all four layers over TLS names the
+// cluster in its layer identity, and that needs the peers' CA; plaintext
+// is the explicit opt-out.
+BOOST_AUTO_TEST_CASE(a_split_node_over_tls_names_its_layer_cluster) {
+    auto vars = node_vars();
+    // Every layer in one node: no identity needed.
+    BOOST_TEST(kn::from_env(kn::composite_env(lookup(vars)))._layer_cluster.empty());
+    // A front end over TLS without one is refused, naming the way out.
+    vars["KINESIS_ROLES"] = "gateway,front_end";
+    vars["KINESIS_DATA_NODES"] = "data-1:4600";
+    BOOST_TEST(refused_naming(kn::composite_env(lookup(vars)), "set KINESIS_LAYER_CLUSTER"));
+    // With one it starts, and says who it is.
+    vars["KINESIS_LAYER_CLUSTER"] = "prod-east";
+    const auto o = kn::from_env(kn::composite_env(lookup(vars)));
+    BOOST_TEST(o._layer_cluster == "prod-east");
+    BOOST_TEST(kn::describe(o).find("layer_identity=kythira://kinesis/prod-east/2?roles=gateway,"
+                                    "front_end") != std::string::npos);
+    // A cluster name must fit in the SAN URI.
+    vars["KINESIS_LAYER_CLUSTER"] = "prod/east";
+    BOOST_TEST(
+        refused_naming(kn::composite_env(lookup(vars)), "KINESIS_LAYER_CLUSTER: 'prod/east'"));
+    // The identities chain to the peers' CA, which must be named.
+    vars["KINESIS_LAYER_CLUSTER"] = "prod-east";
+    vars.erase("KYTHIRA_NODE_TLS_CA");
+    BOOST_TEST(refused_naming(kn::composite_env(lookup(vars)), "needs KINESIS_PEER_CA"));
+    // Plaintext needs no identity, and cannot carry one.
+    vars = node_vars();
+    vars["KINESIS_ROLES"] = "gateway,front_end";
+    vars["KINESIS_DATA_NODES"] = "data-1:4600";
+    vars["KYTHIRA_NODE_INSECURE_PLAINTEXT"] = "1";
+    BOOST_TEST(kn::from_env(kn::composite_env(lookup(vars)))._layer_cluster.empty());
+    vars["KINESIS_LAYER_CLUSTER"] = "prod-east";
+    BOOST_TEST(refused_naming(kn::composite_env(lookup(vars)), "KINESIS_LAYER_CLUSTER needs TLS"));
 }

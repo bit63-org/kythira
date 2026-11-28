@@ -463,9 +463,15 @@ public:
 
     /// Admit data-layer API callers presenting a layer identity this guard
     /// allows (its rules name the routes and roles), beside those signing
-    /// with the forward secret. Set before the listener starts.
-    void set_layer_guard(std::shared_ptr<const layers::route_guard> guard) {
+    /// with the forward secret. With `required` (`KINESIS_LAYER_CLUSTER`,
+    /// task 3), every internal route the guard has a rule for takes only
+    /// callers whose identity holds a role the rule allows, before the
+    /// route's own checks (the forward secret's signature among them) run:
+    /// the secret alone no longer admits a caller. Set before the listener
+    /// starts.
+    void set_layer_guard(std::shared_ptr<const layers::route_guard> guard, bool required = false) {
         _guard = std::move(guard);
+        _identity_required = required && _guard != nullptr;
     }
 
     /// Hand every call to the front ends `remote` reaches instead of the
@@ -571,6 +577,8 @@ private:
     std::optional<data_api_deps> _data_api;
     std::function<void(std::string_view, unsigned, std::string_view)> _data_api_observer;
     std::shared_ptr<const layers::route_guard> _guard;
+    /// Whether the guard is the gate on every internal route (task 3).
+    bool _identity_required = false;
     local_proposer _propose;
     const segment_store* _store;
     std::string _secret;
@@ -749,6 +757,11 @@ private:
                                   : gateway_detail::reply(req, 200, "ok\n", "text/plain");
             res.set(k_roles_header, _roles_text);
             return res;
+        }
+        if (_identity_required) {
+            if (const auto v = _guard->check(req, ctx); !v.permitted()) {
+                return refuse(req, 403, v.reason);
+            }
         }
         if (front_end_api::is_front_end_api_path(path)) {
             return front_end_route(req, ctx, path);

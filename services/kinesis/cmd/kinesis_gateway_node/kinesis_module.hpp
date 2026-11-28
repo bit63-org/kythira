@@ -58,6 +58,7 @@
 #include <kythira/kinesis/kinesis_kms_aws.hpp>
 #include <kythira/kinesis/kinesis_kms_kythira.hpp>
 #include <kythira/kinesis/kinesis_kms_pkcs11.hpp>
+#include <kythira/kinesis/kinesis_layer_rules.hpp>
 #include <kythira/kinesis/kinesis_lease_api.hpp>
 #include <kythira/kinesis/kinesis_channel_delivery.hpp>
 #include <kythira/kinesis/kinesis_maintenance.hpp>
@@ -294,6 +295,9 @@ public:
             if (auto refused = check_held_replicas()) {
                 return refused;
             }
+            if (auto refused = load_layer_identity()) {
+                return refused;
+            }
         } catch (const std::exception& e) {
             return std::string(e.what());
         }
@@ -304,6 +308,8 @@ public:
         _peers = std::make_unique<kinesis::peer_client>(kinesis::peer_client_config{
             ._tls = !_opt._allow_plaintext,
             ._ca_path = _opt._peer_ca_path,
+            ._cert_path = layer_cert_path(),
+            ._key_path = layer_key_path(),
             ._timeout = _opt._command_timeout,
             ._user_agent = std::string(kinesis::k_peer_user_agent),
         });
@@ -451,6 +457,7 @@ public:
         hc.tls_cert_path = _opt._tls_cert_path;
         hc.tls_key_path = _opt._tls_key_path;
         hc.insecure_plaintext = _opt._allow_plaintext;
+        hc.client_ca_path = layer_client_ca_path();
         hc.max_body_bytes = _opt._max_body_bytes;
         hc.max_connections = _opt._max_connections;
         // AWS SDKs subscribe to shards over HTTP/2 (task 13).
@@ -868,11 +875,12 @@ private:
         hc.tls_cert_path = _opt._tls_cert_path;
         hc.tls_key_path = _opt._tls_key_path;
         hc.insecure_plaintext = _opt._allow_plaintext;
+        hc.client_ca_path = layer_client_ca_path();
         hc.max_body_bytes = _opt._max_body_bytes;
         hc.max_connections = _opt._max_connections;
         _server = std::make_unique<https::server>(
             hc,
-            [this](const https::request& req, const https::request_context&) {
+            [this](const https::request& req, const https::request_context& ctx) {
                 const std::string_view target = req.target();
                 const auto path = target.substr(0, target.find('?'));
                 if (path == kinesis::k_health_path &&
@@ -880,6 +888,13 @@ private:
                     auto res = kinesis::gateway_detail::reply(req, 200, "ok\n", "text/plain");
                     res.set(kinesis::k_roles_header, _opt._roles.to_string());
                     return res;
+                }
+                // Only data nodes reach the volume API (task 3).
+                if (_layer_guard) {
+                    if (const auto v = _layer_guard->check(req, ctx); !v.permitted()) {
+                        return kinesis::gateway_detail::reply(req, 403, v.reason + "\n",
+                                                              "text/plain");
+                    }
                 }
                 if (path == kinesis::k_volume_path) {
                     return kinesis::serve_volume(req, _opt._forward_secret, *_volumes,
@@ -1114,6 +1129,7 @@ private:
                    kinesis::admission mode) { return _cluster->propose_local(key, command, mode); },
             _store.get(), _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
+        _gateway->set_layer_guard(_layer_guard, _layer_guard != nullptr);
         _gateway->set_volume_service(_volumes.get());
         _leases = std::make_unique<kinesis::lease_api<cluster_type, authorizer_type>>(
             *_cluster, *_authorizer, fc);
@@ -1185,6 +1201,8 @@ private:
         _fe_peers = std::make_unique<kinesis::peer_client>(kinesis::peer_client_config{
             ._tls = !_opt._allow_plaintext,
             ._ca_path = _opt._peer_ca_path,
+            ._cert_path = layer_cert_path(),
+            ._key_path = layer_key_path(),
             ._timeout = _opt._command_timeout * 2 + std::chrono::seconds{5},
             ._user_agent = std::string(kinesis::k_peer_user_agent),
         });
@@ -1214,6 +1232,7 @@ private:
             },
             nullptr, _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
+        _gateway->set_layer_guard(_layer_guard, _layer_guard != nullptr);
         wire_layers({}, {});
         if (_opt._metrics) {
             _gateway->set_metrics_handler(
@@ -1289,6 +1308,7 @@ private:
             },
             nullptr, _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
+        _gateway->set_layer_guard(_layer_guard, _layer_guard != nullptr);
         _remote_leases =
             std::make_unique<kinesis::lease_api<kinesis::data_access, authorizer_type>>(
                 *_remote_data, *_authorizer, fc);
@@ -1584,10 +1604,51 @@ private:
         return out;
     }
 
+    // ── layer identity (kinesis-independent-layers task 3) ──────────────────
+    // With KINESIS_LAYER_CLUSTER, the node's API certificate is also its
+    // layer identity: presented to every peer it calls, and the peers'
+    // checked against KINESIS_PEER_CA. Without it, nothing changes: no
+    // client certificate, and the forward secret alone admits a peer.
+
+    [[nodiscard]] auto layer_cert_path() const -> std::string {
+        return _opt._layer_cluster.empty() ? std::string() : _opt._tls_cert_path;
+    }
+    [[nodiscard]] auto layer_key_path() const -> std::string {
+        return _opt._layer_cluster.empty() ? std::string() : _opt._tls_key_path;
+    }
+    [[nodiscard]] auto layer_client_ca_path() const -> std::string {
+        return _opt._layer_cluster.empty() ? std::string() : _opt._peer_ca_path;
+    }
+
+    /// Checks this node's certificate names its identity, and builds the
+    /// guard every listener checks callers with.
+    [[nodiscard]] auto load_layer_identity() -> std::optional<std::string> {
+        if (_opt._layer_cluster.empty()) {
+            return std::nullopt;
+        }
+        if (auto fault = kinesis::own_identity_fault(
+                read_file(_opt._tls_cert_path, "KINESIS_TLS_CERT"), _opt._layer_cluster,
+                kythira::host_node_id_text(_opt._node_id), _opt._roles)) {
+            return fault;
+        }
+        _layer_guard = std::make_shared<const kythira::layers::route_guard>(
+            kythira::layers::route_guard_options{
+                .service = std::string(kinesis::k_layer_service),
+                .cluster = _opt._layer_cluster,
+                .rules =
+                    kinesis::layer_route_rules(kinesis::k_segment_path, kinesis::k_volume_path),
+                .forward_secret = {},
+                .revoked = {},
+            });
+        return std::nullopt;
+    }
+
     void build_migration_admin() {
         _admin_peers = std::make_unique<kinesis::peer_client>(kinesis::peer_client_config{
             ._tls = !_opt._allow_plaintext,
             ._ca_path = _opt._peer_ca_path,
+            ._cert_path = layer_cert_path(),
+            ._key_path = layer_key_path(),
             ._timeout = std::chrono::milliseconds{2000},
             ._user_agent = std::string(kinesis::k_peer_user_agent),
         });
@@ -2109,6 +2170,8 @@ private:
     std::chrono::steady_clock::time_point _space_at{};
     /// The volumes this node holds for data nodes without `segments`.
     std::unique_ptr<kythira::segment_volume_service> _volumes;
+    /// Set with KINESIS_LAYER_CLUSTER: who may call each internal route.
+    std::shared_ptr<const kythira::layers::route_guard> _layer_guard;
     std::unique_ptr<kinesis::peer_client> _peers;
     std::vector<std::string> _other_gateways;
     kythira::segment_store::fetch_transport _transport;

@@ -226,6 +226,13 @@ target_link_libraries(kinesis_layouts_test PRIVATE kythira_kinesis_layouts kythi
 # drain); kinesis_layouts_test covers the gateway role's migration paths.
 kythira_kinesis_test(kinesis_gateway_apart_test kinesis_gateway_apart_test.cpp)
 target_link_libraries(kinesis_gateway_apart_test PRIVATE kythira_test_support)
+# Independent layers task 3: which layer may call each internal route,
+# and a node's check of its own layer identity at start (certificates from
+# the test CA).
+if(TARGET certificate_authority)
+    kythira_kinesis_test(kinesis_layer_rules_test kinesis_layer_rules_test.cpp)
+    target_link_libraries(kinesis_layer_rules_test PRIVATE certificate_authority)
+endif()
 # Both gateway tests instantiate the HTTPS listener, the peer client and
 # the gateway (kinesis_gateway_layouts.hpp): about 4 GB per TU with g++-13
 # -O3, so they compile in the `heavy_tu` pool.
