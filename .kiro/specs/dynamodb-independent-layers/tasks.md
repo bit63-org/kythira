@@ -130,6 +130,50 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     store move for the change log; refuse to start without `data` while
     holding replicas
   - _Requirements: 11.1, 11.2_
+  - Status: everything but the store move is built; the store move waits
+    on task 6, since until the change log is on a `segment_store` with a
+    volume to move to there is nowhere to move it.
+    - Evacuation runs core's `replica_evacuator` (Kinesis task 13) on each
+      data node over the groups it leads (`migration_admin.hpp` in the
+      daemon). The calls are `POST /_kythira/dynamodb/v1/admin/<op>`,
+      signed with the forward secret over path and body like the drain
+      route: `evacuate` (fanned out to every data node), `evacuate/status`
+      (merged across them, or `{"scope":"node"}`), `evacuate/cancel`,
+      `release` and `descriptor`. Every call is a POST because the forward
+      channel's MAC covers a body. The bodies and the view merge moved from
+      `kinesis_migration.hpp` to core (`raft/replica_migration_wire.hpp`),
+      which Kinesis now uses through using-declarations, unchanged.
+    - `KYTHIRA_DYNAMODB_VOTERS` names the founding voters (unset, every
+      peer, so a co-located cluster is unchanged). A data node left out
+      joins: it creates no group, learns each descriptor from its peers'
+      `descriptor` call when a leader first reaches it (lazy replica
+      creation), and while it holds no replica sends an op no node named a
+      leader for to a peer (`raft_backend::set_fallback_peers`). An
+      evacuation's targets carry their Raft URL and gateway, which every
+      data node adds to its transport and forward channel and keeps in
+      `dynamodb-peers.json`.
+    - Per-voter ranges (11.2): a founding voter's range is its position
+      among the sorted founding voters, as before. A joining node claims
+      one through the catalog (`claim_id_range`, catalog command format
+      16): the lowest unclaimed range at or above the founders' count,
+      the same range again for a node that claims twice, never released.
+      Until the claim is answered it hands out no ids, so its splits wait.
+      It keeps the range in `id-range` for restarts. An evacuated node's
+      range therefore stays reserved for good, which covers "release only
+      after its replicas have moved" with nothing to release.
+    - A node without `data` refuses to start while its data directory
+      holds replicas (`raft/<group>` or `layout.json`), naming the calls
+      to make, unless `release` (which needs a finished evacuation of this
+      node on every data node) or `KYTHIRA_DYNAMODB_DISCARD_REPLICAS=1`
+      let it; it then deletes them, keeps `group-ids` and `id-range`, and
+      records that it left its groups, so it joins when it is a data node
+      again instead of founding them empty.
+    - Tests: `dynamodb_migration_test` (the refusal, a joining node's
+      range, the merged views, and four nodes in process evacuating a
+      founding voter to a joining node under writes, the voter leaving and
+      coming back as a joining node, and the replicas moving back, no
+      acknowledged write lost); `dynamodb_catalog_test` (range claims);
+      `dynamodb_gateway_test` (the admin route's signature, the settings).
 
 - [ ] 8. Migration path tests
   - One in-process test per path, each in both directions, under a
