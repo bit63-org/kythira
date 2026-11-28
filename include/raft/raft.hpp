@@ -9580,6 +9580,32 @@ auto node<Types>::send_format1_chunk(node_id_type target,
                             resume_from = have;
                         } else if (reason.has_value()) {
                             _format1_sends.erase(target);
+                            if (*reason == install_snapshot_reject_reason::stale_snapshot &&
+                                _next_index.contains(target)) {
+                                // The follower has committed at or past this
+                                // snapshot, so its log holds every entry the
+                                // snapshot covers, as committed entries are
+                                // the same on every node. Left where it was,
+                                // `_next_index` would find the follower
+                                // behind the compacted log on the next
+                                // heartbeat and send the same snapshot again,
+                                // forever: each send builds and ships the
+                                // whole checkpoint, which kept a DynamoDB
+                                // leader whose change log is on a remote
+                                // volume too busy to answer its clients.
+                                // Replication goes on from the snapshot, as
+                                // after a format-0 transfer, whose follower
+                                // drops a stale snapshot without refusing it
+                                // and whose leader then moves `_next_index`
+                                // past it.
+                                const auto index = transfer->lease.index();
+                                if (_match_index[target] < index) {
+                                    _match_index[target] = index;
+                                }
+                                if (_next_index[target] < index + 1) {
+                                    _next_index[target] = index + 1;
+                                }
+                            }
                             _logger.warning(
                                 "Follower refused a format-1 snapshot chunk",
                                 {{"node_id", node_id_to_string(_node_id)},
