@@ -144,8 +144,12 @@ template<typename NodeId = std::uint64_t> struct basic_tls_rpc_trust_policy {
     // SSL_VERIFY_FAIL_IF_NO_PEER_CERT already rejects this case at the TLS
     // layer, but the client-side connect path has no equivalent flag, so
     // this function is the single place both sides ultimately agree an
-    // absent certificate is never acceptable).
-    [[nodiscard]] auto accepts(X509* presented) const -> bool {
+    // absent certificate is never acceptable). `untrusted` is the chain the
+    // peer sent (SSL_get_peer_cert_chain): a peer certificate issued by an
+    // intermediate CA verifies only through it (az-cold-start Requirement
+    // 3.4, peer identities from the bootstrap intermediate).
+    [[nodiscard]] auto accepts(X509* presented, STACK_OF(X509) * untrusted = nullptr) const
+        -> bool {
         if (presented == nullptr) {
             return false;
         }
@@ -162,7 +166,7 @@ template<typename NodeId = std::uint64_t> struct basic_tls_rpc_trust_policy {
             }
         }
         if (ca_root_pem.has_value() &&
-            raft::testing::cert_chains_to_root(presented, *ca_root_pem)) {
+            raft::testing::cert_chains_to_root(presented, *ca_root_pem, untrusted)) {
             if (is_revoked(presented)) {
                 return false;
             }
@@ -188,9 +192,12 @@ template<typename NodeId = std::uint64_t> struct basic_tls_rpc_trust_policy {
     /// std::nullopt when unbound (bootstrap credential, no map, or an
     /// ambiguous certificate naming several nodes — which is then refused
     /// by `binds()`).
-    [[nodiscard]] auto authenticated_node_id(X509* presented) const -> std::optional<NodeId> {
+    [[nodiscard]] auto authenticated_node_id(X509* presented,
+                                             STACK_OF(X509) * untrusted = nullptr) const
+        -> std::optional<NodeId> {
         if (presented == nullptr || !peer_node_ids.has_value() || !ca_root_pem.has_value() ||
-            !raft::testing::cert_chains_to_root(presented, *ca_root_pem) || is_revoked(presented)) {
+            !raft::testing::cert_chains_to_root(presented, *ca_root_pem, untrusted) ||
+            is_revoked(presented)) {
             return std::nullopt;
         }
         std::optional<NodeId> found;
@@ -209,11 +216,12 @@ template<typename NodeId = std::uint64_t> struct basic_tls_rpc_trust_policy {
     /// `claimed`: always true when this policy binds no identities or the
     /// certificate was accepted through the bootstrap fingerprint; otherwise
     /// the certificate must authenticate exactly as `claimed`.
-    [[nodiscard]] auto binds(X509* presented, const NodeId& claimed) const -> bool {
+    [[nodiscard]] auto binds(X509* presented, const NodeId& claimed,
+                             STACK_OF(X509) * untrusted = nullptr) const -> bool {
         if (!peer_node_ids.has_value()) {
             return true;
         }
-        if (auto id = authenticated_node_id(presented)) {
+        if (auto id = authenticated_node_id(presented, untrusted)) {
             return *id == claimed;
         }
         // Not bound through the CA path: acceptable only if the certificate
@@ -600,11 +608,12 @@ public:
                     }
 
                     X509* presented = SSL_get1_peer_certificate(raw_ssl);
+                    STACK_OF(X509)* chain = SSL_get_peer_cert_chain(raw_ssl);
                     // The server must also BE the node we dialled, not merely
                     // some cluster member (an on-path node answering for
                     // another).
-                    bool trusted = policy_snapshot.accepts(presented) &&
-                                   policy_snapshot.binds(presented, target);
+                    bool trusted = policy_snapshot.accepts(presented, chain) &&
+                                   policy_snapshot.binds(presented, target, chain);
                     if (presented != nullptr) {
                         X509_free(presented);
                     }
@@ -835,11 +844,13 @@ private:
         // SSL_VERIFY_FAIL_IF_NO_PEER_CERT already handled the "no
         // certificate at all" case during the handshake above.
         X509* presented = SSL_get1_peer_certificate(raw_ssl);
-        bool trusted = policy_snapshot.accepts(presented);
+        // Owned by the connection, which outlives this handler.
+        STACK_OF(X509)* chain = SSL_get_peer_cert_chain(raw_ssl);
+        bool trusted = policy_snapshot.accepts(presented, chain);
         // Captured now, while the certificate is in hand: the node this
         // connection may speak for (see tls_rpc_trust_policy::binds).
-        auto sender_ok = [&policy_snapshot, presented](const NodeId& claimed) {
-            return policy_snapshot.binds(presented, claimed);
+        auto sender_ok = [&policy_snapshot, presented, chain](const NodeId& claimed) {
+            return policy_snapshot.binds(presented, claimed, chain);
         };
         x509_guard presented_guard{presented};
         if (!trusted) {

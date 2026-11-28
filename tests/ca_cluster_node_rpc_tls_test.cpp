@@ -25,6 +25,7 @@
 #include "test_ports.hpp"
 #include <boost/test/unit_test.hpp>
 
+#include <raft/bootstrap_identity.hpp>
 #include <raft/ca_bootstrap_client.hpp>
 #include <raft/certificate_authority.hpp>
 #include <raft/certificate_provider.hpp>
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <netinet/in.h>
 #include <optional>
@@ -533,6 +535,111 @@ BOOST_AUTO_TEST_CASE(peers_enroll_and_cut_over_over_verified_https,
     BOOST_TEST(all_have("rpc_peer_cert.pem"), "not every node enrolled a peer identity");
     BOOST_TEST(all_have("rpc_cutover_finalized"),
                "not every node finalized the RPC TLS cutover over verified HTTPS");
+
+    for (auto& n : nodes) {
+        n->stop();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+}
+
+// With --ca-hierarchy, Raft peer identities come from the bootstrap
+// intermediate (az-cold-start Requirement 3.4): 400-day bootstrap identity
+// certificates, presented with that intermediate since peers trust only the
+// root. Every node must enroll one, cut over to it, and keep committing once
+// the shared bootstrap credential is gone and the whole cluster restarts,
+// which only works if peers verify each other through the intermediate.
+BOOST_AUTO_TEST_CASE(peers_enroll_as_bootstrap_identities_with_ca_hierarchy,
+                     *boost::unit_test::timeout(550)) {
+    auto tmp_root = (std::filesystem::temp_directory_path() /
+                     ("ca_cluster_node_rpc_tls_hierarchy_test_" + std::to_string(::getpid())))
+                        .string();
+    std::filesystem::create_directories(tmp_root);
+    std::string unseal_key_file = tmp_root + "/unseal.key";
+    std::ofstream(unseal_key_file) << "rpc-tls-hierarchy-test-unseal-passphrase\n";
+
+    certificate_authority bootstrap_cred;
+    std::string bootstrap_cert_path = tmp_root + "/bootstrap.crt";
+    std::string bootstrap_key_path = tmp_root + "/bootstrap.key";
+    std::ofstream(bootstrap_cert_path) << bootstrap_cred.root_certificate_pem();
+    std::ofstream(bootstrap_key_path)
+        << detail_testing::unsafe_extract_ca_private_key_pem(bootstrap_cred);
+
+    struct info {
+        std::uint64_t id;
+        int rpc_port;
+        int http_port;
+    };
+    std::vector<info> infos = {{1, find_free_port(), find_free_port()},
+                               {2, find_free_port(), find_free_port()},
+                               {3, find_free_port(), find_free_port()}};
+    std::ostringstream peers;
+    for (std::size_t i = 0; i < infos.size(); ++i) {
+        if (i > 0) {
+            peers << ",";
+        }
+        peers << infos[i].id << ":127.0.0.1:" << infos[i].rpc_port
+              << "@http://127.0.0.1:" << infos[i].http_port;
+    }
+    const std::string peers_arg = peers.str();
+    auto data_dir_of = [&](std::uint64_t id) { return tmp_root + "/node" + std::to_string(id); };
+
+    std::vector<std::unique_ptr<rpc_tls_node_process>> nodes;
+    for (std::size_t i = 0; i < infos.size(); ++i) {
+        nodes.push_back(std::make_unique<rpc_tls_node_process>(
+            infos[i].id, infos[i].rpc_port, infos[i].http_port, data_dir_of(infos[i].id),
+            unseal_key_file, k_auth_token, peers_arg, bootstrap_cert_path, bootstrap_key_path,
+            /*bootstrap=*/i == 0, /*with_bootstrap_cred=*/true,
+            std::vector<std::string>{"--ca-hierarchy"}));
+    }
+
+    auto all_have = [&](const std::string& file) {
+        return std::ranges::all_of(infos, [&](const info& i) {
+            return std::filesystem::exists(data_dir_of(i.id) + "/" + file);
+        });
+    };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(240);
+    while (!all_have("rpc_cutover_finalized") && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    BOOST_REQUIRE_MESSAGE(all_have("rpc_cutover_finalized"),
+                          "not every node finalized the RPC TLS cutover");
+
+    for (const auto& i : infos) {
+        std::ifstream in(data_dir_of(i.id) + "/rpc_peer_cert.pem");
+        const std::string presented((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+        std::size_t count = 0;
+        for (auto pos = presented.find("BEGIN CERTIFICATE"); pos != std::string::npos;
+             pos = presented.find("BEGIN CERTIFICATE", pos + 1)) {
+            ++count;
+        }
+        BOOST_TEST_INFO("node " << i.id);
+        BOOST_TEST(count == 2U);  // the leaf and the bootstrap intermediate
+        BOOST_TEST_INFO("node " << i.id);
+        BOOST_TEST(bootstrap::is_bootstrap_identity(presented));
+        const auto v = read_certificate_validity(presented);
+        BOOST_TEST(
+            std::chrono::duration_cast<std::chrono::days>(v.not_after - v.not_before).count() ==
+            bootstrap::identity_validity.count());
+    }
+
+    // Drop the shared bootstrap credential and restart every node: the
+    // cluster can only elect and commit through the intermediate chains.
+    for (auto& n : nodes) {
+        n->stop();
+    }
+    std::filesystem::remove(bootstrap_cert_path);
+    std::filesystem::remove(bootstrap_key_path);
+    nodes.clear();
+    for (const auto& i : infos) {
+        nodes.push_back(std::make_unique<rpc_tls_node_process>(
+            i.id, i.rpc_port, i.http_port, data_dir_of(i.id), unseal_key_file, k_auth_token,
+            peers_arg, bootstrap_cert_path, bootstrap_key_path, /*bootstrap=*/false,
+            /*with_bootstrap_cred=*/false, std::vector<std::string>{"--ca-hierarchy"}));
+    }
+    BOOST_REQUIRE_MESSAGE(try_issue_certificate(nodes, k_auth_token, std::chrono::seconds(120)),
+                          "no issuance after a restart on bootstrap identity peers alone");
 
     for (auto& n : nodes) {
         n->stop();

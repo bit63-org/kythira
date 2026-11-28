@@ -72,7 +72,8 @@ struct ca_cluster_node_config {
     // left) for ordinary certificates and a bootstrap intermediate (five
     // years) for bootstrap identity certificates ("profile": "bootstrap"),
     // both signed by the root. A cluster bootstrapped with it gets a
-    // 20-year root. Raft peer enrollment stays on the root.
+    // 20-year root. Raft peers enroll as bootstrap identities too, so the
+    // root key can stay offline (docker/ca_cluster_node/README.md).
     bool ca_hierarchy{false};
     // --ca-key-uri: the CA's root key on a PKCS#11 token (virtual-hsm task
     // 13b), instead of a key sealed under the unseal key into the Raft log.
