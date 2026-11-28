@@ -45,6 +45,8 @@
 
 #include <raft/memory_kv_engine.hpp>
 #include <raft/persistent_state_machine.hpp>
+#include <raft/segment_volume_keeper.hpp>
+#include <raft/segment_volume_placement.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -738,6 +740,17 @@ struct catalog_command {
         /// unique across any sequence of migrations. The result's table
         /// carries the node and its range in `table_id`.
         claim_id_range = 27,
+        /// Where a data replica's change log volume is
+        /// (.kiro/specs/dynamodb-independent-layers/ task 6): `table.name`
+        /// is the replica's node id text, `table.region` the segment node
+        /// holding its volume (`kythira::k_local_volume` when the replica
+        /// keeps its change log on its own disk), `table.table_id` the new
+        /// writer epoch and `deleted` the epoch it replaces (0: none yet).
+        /// Refused unless the stored epoch is `deleted` and the new one is
+        /// above it, so keepers racing a replacement move a volume once and
+        /// an epoch never goes back. The result's table carries the record
+        /// as it now stands.
+        assign_volume = 28,
     };
 
     /// Which settings an `update_table` changes.
@@ -855,6 +868,10 @@ inline void apply_replica_overrides(table_descriptor& d, const replica_overrides
     }
 }
 
+/// The service name in DynamoDB's volume ids (`dynamodb-<node id>`), so a
+/// segment node shared with Kinesis keeps the two apart.
+inline constexpr std::string_view k_volume_service = "dynamodb";
+
 namespace catalog_detail {
 
 /// 2 added `gsis` (task 11) to the descriptor and to the commands and
@@ -897,11 +914,11 @@ namespace catalog_detail {
 /// maximums.
 /// 15 added each replica's `overrides` after `on_demand`, and the replica
 /// status `updating`, only for a table with a replica that has either.
-/// Commands only: 16 added `claim_id_range` (independent layers task 7);
-/// the descriptor is read as in 15.
+/// Commands only: 16 added `claim_id_range` (independent layers task 7),
+/// 17 `assign_volume` (task 6); the descriptor is read as in 15.
 inline constexpr std::uint8_t k_descriptor_format_version = 15;
 inline constexpr std::uint8_t k_job_format_version = 1;
-inline constexpr std::uint8_t k_command_format_version = 16;
+inline constexpr std::uint8_t k_command_format_version = 17;
 inline constexpr std::uint8_t k_result_format_version = 15;
 
 /// The version a form carrying `d` is written as.
@@ -967,6 +984,14 @@ inline constexpr std::uint8_t k_result_format_version = 15;
 /// the node id's text.
 [[nodiscard]] inline auto id_range_key(std::string_view node) -> std::string {
     return std::string(k_catalog_prefix) + "id-range/" + std::string(node);
+}
+/// A data replica's change log volume (independent layers task 6), by the
+/// replica's node id text: `kythira::encode_volume_assignment`'s JSON.
+[[nodiscard]] inline auto volume_key(std::string_view replica) -> std::string {
+    return std::string(k_catalog_prefix) + "volume/" + std::string(replica);
+}
+[[nodiscard]] inline auto volumes_range() -> kythira::key_range {
+    return prefix_range(std::string(k_catalog_prefix) + "volume/");
 }
 /// One past the highest range any node claimed.
 [[nodiscard]] inline auto next_id_range_key() -> std::string {
@@ -1550,6 +1575,9 @@ inline void put_descriptor_body(std::string& out, const table_descriptor& d, std
     // At least the version that brought the command's kind.
     auto version = catalog_detail::version_for(c.table);
     switch (c.op) {
+        case catalog_command::kind::assign_volume:
+            version = std::max<std::uint8_t>(version, 17);
+            break;
         case catalog_command::kind::claim_id_range:
             version = std::max<std::uint8_t>(version, 16);
             break;
@@ -1633,8 +1661,9 @@ inline void put_descriptor_body(std::string& out, const table_descriptor& d, std
     // restore_done in 6, the point-in-time recovery commands in 7, the
     // resource policy and Contributor Insights commands in 8,
     // qualify_tables in 12, set_sse in 13 (14 and 15 added no command),
-    // claim_id_range in 16.
-    const std::uint8_t last_op = version >= 16   ? 27
+    // claim_id_range in 16, assign_volume in 17.
+    const std::uint8_t last_op = version >= 17   ? 28
+                                 : version >= 16 ? 27
                                  : version >= 13 ? 26
                                  : version >= 12 ? 25
                                  : version >= 11 ? 24
@@ -1864,6 +1893,9 @@ public:
             case catalog_command::kind::claim_id_range:
                 result = claim_id_range(*c, batch);
                 break;
+            case catalog_command::kind::assign_volume:
+                result = assign_volume(*c, batch);
+                break;
         }
         const auto out = encode_catalog_result(result);
         std::vector<std::byte> bytes(out.size());
@@ -2013,6 +2045,39 @@ public:
     /// any.
     [[nodiscard]] auto id_range_of(std::string_view node) const -> std::optional<std::uint64_t> {
         return stored_u64(catalog_detail::id_range_key(node));
+    }
+
+    /// Every replica's change log volume (independent layers task 6), by
+    /// replica.
+    [[nodiscard]] auto volume_assignments() const -> std::vector<kythira::volume_assignment> {
+        std::vector<kythira::volume_assignment> out;
+        engine().scan(kythira::column_family::data, catalog_detail::volumes_range(),
+                      kythira::scan_direction::forward, [&](std::string_view, std::string_view v) {
+                          auto a = kythira::decode_volume_assignment(v);
+                          if (!a) {
+                              throw kythira::persistent_storage_error(
+                                  "dynamo_catalog_state_machine: corrupt volume record");
+                          }
+                          out.push_back(std::move(*a));
+                          return true;
+                      });
+        return out;
+    }
+
+    /// One replica's change log volume, if it has a record.
+    [[nodiscard]] auto volume_of(std::string_view replica) const
+        -> std::optional<kythira::volume_assignment> {
+        const auto v =
+            engine().get(kythira::column_family::data, catalog_detail::volume_key(replica));
+        if (!v) {
+            return std::nullopt;
+        }
+        auto a = kythira::decode_volume_assignment(*v);
+        if (!a) {
+            throw kythira::persistent_storage_error(
+                "dynamo_catalog_state_machine: corrupt volume record");
+        }
+        return a;
     }
 
     [[nodiscard]] auto next_table_id() const -> std::uint64_t {
@@ -2718,6 +2783,59 @@ private:
         }
         r.table = std::move(out);
         return r;
+    }
+
+    /// `assign_volume` (independent layers task 6): see the command.
+    auto assign_volume(const catalog_command& c, kythira::write_batch& batch) const
+        -> catalog_result {
+        const auto& replica = c.table.name;
+        const auto& node = c.table.region;
+        const auto epoch = c.table.table_id;
+        const bool valid_replica =
+            !replica.empty() && replica.size() <= 128 && std::ranges::none_of(replica, [](char ch) {
+                return ch == '/' || static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f;
+            });
+        if (!valid_replica || node.empty() || epoch <= c.deleted) {
+            return failure("ValidationException",
+                           "assign_volume needs a replica, a segment node and an epoch above the "
+                           "one it replaces");
+        }
+        const auto held = volume_of(replica);
+        const auto held_epoch = held ? held->_epoch : 0;
+        if (held_epoch != c.deleted) {
+            auto r = failure("ConditionalCheckFailedException",
+                             "the volume record of " + replica + " is at epoch " +
+                                 std::to_string(held_epoch) + ", not " + std::to_string(c.deleted));
+            if (held) {
+                r.table = volume_table(*held);
+            }
+            return r;
+        }
+        kythira::volume_assignment a{._replica = replica, ._segment_node = node, ._epoch = epoch};
+        if (node == kythira::k_local_volume) {
+            a._volume = std::string(kythira::k_local_volume);
+        } else {
+            try {
+                a._volume = kythira::volume_id_for(k_volume_service, replica);
+            } catch (const std::invalid_argument& e) {
+                return failure("ValidationException", e.what());
+            }
+        }
+        batch.put(kythira::column_family::data, catalog_detail::volume_key(replica),
+                  kythira::encode_volume_assignment(a));
+        catalog_result r;
+        r.table = volume_table(a);
+        return r;
+    }
+
+    /// A volume record as `assign_volume`'s result carries it.
+    [[nodiscard]] static auto volume_table(const kythira::volume_assignment& a)
+        -> table_descriptor {
+        table_descriptor t;
+        t.name = a._replica;
+        t.region = a._segment_node;
+        t.table_id = a._epoch;
+        return t;
     }
 
     [[nodiscard]] auto stored_u64(const std::string& key) const -> std::optional<std::uint64_t> {

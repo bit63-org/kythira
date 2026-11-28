@@ -1249,18 +1249,20 @@ BOOST_AUTO_TEST_CASE(a_role_set_the_node_cannot_serve_stops_it_naming_what_is_mi
     BOOST_TEST(has(error_for(cluster_env(), "data,segment"), "KYTHIRA_DYNAMODB_ROLES:"));
     BOOST_TEST(has(error_for(cluster_env(), "data,data,segments"), "KYTHIRA_DYNAMODB_ROLES:"));
     BOOST_TEST(has(error_for(cluster_env(), ""), "KYTHIRA_DYNAMODB_ROLES"));
-    // No data role: no voter (tasks 4 and 5), never with segments.
-    for (const auto* roles : {"gateway,front_end", "front_end", "gateway"}) {
+    // No data role: no voter (tasks 4 to 6). Segments without data runs
+    // alone (a segment node, task 6).
+    for (const auto* roles : {"gateway,front_end", "front_end", "gateway", "segments"}) {
         BOOST_TEST(has(error_for(cluster_env(), roles), "unset KYTHIRA_DYNAMODB_PEERS"));
     }
-    for (const auto* roles : {"gateway,front_end,segments", "segments"}) {
-        BOOST_TEST(has(error_for(cluster_env(), roles), "drop segments or add data"));
-    }
+    BOOST_TEST(has(error_for(cluster_env(), "gateway,front_end,segments"),
+                   "KYTHIRA_DYNAMODB_ROLES=segments, or add data"));
     // A gateway alone hands calls to front ends, so it must name them.
     BOOST_TEST(has(error_for(minimal_env(), "gateway"), "set KYTHIRA_DYNAMODB_FRONT_END_NODES"));
-    // Data without segments: no remote volumes yet.
-    BOOST_TEST(has(error_for(cluster_env(), "gateway,front_end,data"), "add segments"));
-    BOOST_TEST(has(error_for(cluster_env(), "data"), "add segments"));
+    // Data without segments keeps its change log on a segment node, so it
+    // must name them (task 6).
+    BOOST_TEST(has(error_for(cluster_env(), "gateway,front_end,data"),
+                   "set KYTHIRA_DYNAMODB_SEGMENT_NODES"));
+    BOOST_TEST(has(error_for(cluster_env(), "data"), "set KYTHIRA_DYNAMODB_SEGMENT_NODES"));
     // A voter whose gateway is apart from its front end (task 5) names the
     // front ends; one whose front end serves only gateways needs nothing.
     BOOST_TEST(has(error_for(cluster_env(), "gateway,data,segments"),
@@ -1271,6 +1273,76 @@ BOOST_AUTO_TEST_CASE(a_role_set_the_node_cannot_serve_stops_it_naming_what_is_mi
     // Every message starts with the set as the node read it.
     BOOST_TEST(error_for(cluster_env(), "segments,data,gateway")
                    .starts_with("KYTHIRA_DYNAMODB_ROLES=gateway,data,segments: "));
+}
+
+BOOST_AUTO_TEST_CASE(segment_nodes_and_data_nodes_on_volumes_are_configured) {
+    // .kiro/specs/dynamodb-independent-layers/ task 6.
+    using kythira::layers::role;
+    const auto has = [](const std::string& text, std::string_view part) {
+        BOOST_TEST_INFO("error: " << text);
+        return text.find(part) != std::string::npos;
+    };
+    const std::string segments = "11=seg-a:8443@a, 12=seg-b:8443@b,13=seg-c:8443@c";
+
+    // A data node without segments, on three segment nodes.
+    auto data = cluster_env();
+    data["KYTHIRA_DYNAMODB_ROLES"] = "gateway,front_end,data";
+    data["KYTHIRA_DYNAMODB_SEGMENT_NODES"] = segments;
+    BOOST_REQUIRE_EQUAL(config_error(data), "ok");
+    auto c = std::get<ddb::gateway_config>(ddb::gateway_config_from_env(env_of(data)));
+    BOOST_TEST(!c.roles.has(role::segments));
+    BOOST_REQUIRE_EQUAL(c.cluster.segment_nodes.size(), 3U);
+    BOOST_TEST(c.cluster.segment_nodes[1]._id == "12");
+    BOOST_TEST(c.cluster.segment_nodes[1]._endpoint == "seg-b:8443");
+    BOOST_TEST(c.cluster.segment_nodes[1]._placement_group == "b");
+    BOOST_TEST(c.cluster.volume_replace_after.count() == 60000);
+    data["KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS"] = "2500";
+    c = std::get<ddb::gateway_config>(ddb::gateway_config_from_env(env_of(data)));
+    BOOST_TEST(c.cluster.volume_replace_after.count() == 2500);
+    // Below a second, or not a count: refused.
+    data["KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS"] = "999";
+    BOOST_TEST(has(config_error(data), "KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS"));
+    data.erase("KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS");
+    // Three voters need three segment nodes, so no two volumes share one.
+    data["KYTHIRA_DYNAMODB_SEGMENT_NODES"] = "11=seg-a:8443,12=seg-b:8443";
+    BOOST_TEST(has(config_error(data), "need 3 segment nodes"));
+    // A malformed list, and one without the forward secret.
+    data["KYTHIRA_DYNAMODB_SEGMENT_NODES"] = "11=seg-a";
+    BOOST_TEST(has(config_error(data), "KYTHIRA_DYNAMODB_SEGMENT_NODES:"));
+    data["KYTHIRA_DYNAMODB_SEGMENT_NODES"] = segments;
+    data.erase("KYTHIRA_DYNAMODB_FORWARD_SECRET");
+    BOOST_TEST(has(config_error(data),
+                   "KYTHIRA_DYNAMODB_FORWARD_SECRET is required with "
+                   "KYTHIRA_DYNAMODB_SEGMENT_NODES"));
+
+    // A segment node: alone, no peers, found in the list, with a directory.
+    auto seg = minimal_env();
+    seg["KYTHIRA_DYNAMODB_ROLES"] = "segments";
+    seg["KYTHIRA_DYNAMODB_SEGMENT_NODES"] = segments;
+    seg["KYTHIRA_DYNAMODB_FORWARD_SECRET"] = std::string(k_forward_secret);
+    seg["KYTHIRA_DYNAMODB_NODE_ID"] = "12";
+    seg["KYTHIRA_DYNAMODB_DATA_DIR"] = "/var/lib/kythira/seg-b";
+    BOOST_REQUIRE_EQUAL(config_error(seg), "ok");
+    c = std::get<ddb::gateway_config>(ddb::gateway_config_from_env(env_of(seg)));
+    BOOST_TEST(c.roles.to_string() == "segments");
+    BOOST_TEST(c.cluster.node_id == "12");
+    BOOST_TEST(!c.cluster.enabled());
+    seg["KYTHIRA_DYNAMODB_NODE_ID"] = "14";
+    BOOST_TEST(has(config_error(seg), "set KYTHIRA_DYNAMODB_NODE_ID to its id there"));
+    seg["KYTHIRA_DYNAMODB_NODE_ID"] = "12";
+    seg.erase("KYTHIRA_DYNAMODB_DATA_DIR");
+    BOOST_TEST(has(config_error(seg), "keeps its volumes in KYTHIRA_DYNAMODB_DATA_DIR"));
+}
+
+BOOST_AUTO_TEST_CASE(an_unhealthy_data_node_answers_health_checks_with_why) {
+    forwarding f(k_forward_secret);
+    std::optional<std::string> why;
+    f.gw->set_health_check([&why] { return why; });
+    BOOST_TEST(f.post("", std::nullopt, "", "/").result_int() == 200U);
+    why = "change log volume dynamodb-1 is unreachable on segment node 11";
+    const auto res = f.post("", std::nullopt, "", "/");
+    BOOST_TEST(res.result_int() == 503U);
+    BOOST_TEST(res.body() == "unhealthy: " + *why + "\n");
 }
 
 BOOST_AUTO_TEST_CASE(health_reports_the_role_set) {

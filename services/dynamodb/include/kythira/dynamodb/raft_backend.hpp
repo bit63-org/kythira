@@ -84,6 +84,7 @@
 #include <raft/txn_state_machine.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -97,6 +98,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -242,39 +244,71 @@ public:
         if (_change_log == nullptr) {
             throw kythira::record_segment_error("raft_backend: no change log store");
         }
-        std::vector<std::string> peers;
-        std::map<std::string, node_id_type> ids;
-        if (const auto desc = _host.shard_map_snapshot().find(group)) {
-            for (const auto& v : desc->_voters) {
-                if (v == _host.node_id()) {
-                    continue;
-                }
-                const auto text = kythira::node_id_traits<node_id_type>::to_text(v);
-                peers.push_back(text);
-                ids.emplace(text, v);
-            }
-        }
-        const auto transport = [&](const std::string& peer, const std::string& stream,
-                                   std::uint64_t first,
-                                   std::uint64_t length) -> std::optional<std::vector<std::byte>> {
-            std::string op(1, static_cast<char>(raft_backend_detail::op_tag::segment));
-            detail::put_bytes(op, stream);
-            detail::put_varint(op, first);
-            detail::put_varint(op, length);
-            const auto out = _forward(ids.at(peer), op);
-            if (!out || out->empty() ||
-                (*out)[0] != static_cast<char>(raft_backend_detail::answer_tag::ok)) {
-                return std::nullopt;
-            }
-            std::vector<std::byte> bytes(out->size() - 1);
-            std::memcpy(bytes.data(), out->data() + 1, bytes.size());
-            return bytes;
-        };
-        if (!_change_log->fetch_segment(d, peers, transport)) {
+        const auto voters = peer_voters(group);
+        const auto transport = segment_transport(voters);
+        if (!_change_log->fetch_segment(d, voters.texts, transport)) {
             throw kythira::record_segment_error("raft_backend: no voter of the group has " +
                                                 d._stream + " from " +
                                                 std::to_string(d._first_seq));
         }
+    }
+
+    /// Fetches and installs a peer's copy of `stream`'s segment starting at
+    /// `first_seq` that holds every record up to `last_seq`
+    /// (.kiro/specs/dynamodb-independent-layers/ task 6): the item state
+    /// machine's tail fetcher, for a replica whose change log volume was
+    /// replaced. Each of the group's other voters is asked for its
+    /// descriptor of that segment; the first that reaches `last_seq` is
+    /// fetched by its digest. Throws when none does.
+    auto fetch_change_tail(group_id_type group, const std::string& stream, std::uint64_t first_seq,
+                           std::uint64_t last_seq) -> void {
+        if (_change_log == nullptr) {
+            throw kythira::record_segment_error("raft_backend: no change log store");
+        }
+        const auto voters = peer_voters(group);
+        const auto transport = segment_transport(voters);
+        std::string op(1, static_cast<char>(raft_backend_detail::op_tag::segment_info));
+        detail::put_bytes(op, stream);
+        detail::put_varint(op, first_seq);
+        for (const auto& peer : voters.texts) {
+            const auto out = _forward(voters.ids.at(peer), op);
+            if (!out || out->empty() ||
+                (*out)[0] != static_cast<char>(raft_backend_detail::answer_tag::ok)) {
+                continue;
+            }
+            std::vector<std::byte> bytes(out->size() - 1);
+            std::memcpy(bytes.data(), out->data() + 1, bytes.size());
+            std::span<const std::byte> in(bytes);
+            const auto d = kythira::decode_segment_descriptor(in);
+            if (!d || !in.empty() || d->_stream != stream || d->_first_seq != first_seq ||
+                d->_last_seq < last_seq) {
+                continue;
+            }
+            const std::array<std::string, 1> one{peer};
+            if (_change_log->fetch_segment(*d, one, transport)) {
+                return;
+            }
+        }
+        throw kythira::record_segment_error("raft_backend: no voter of the group has " + stream +
+                                            " from " + std::to_string(first_seq) + " through " +
+                                            std::to_string(last_seq));
+    }
+
+    /// Every replica's change log volume as this node's catalog replica has
+    /// it (independent layers task 6); empty when it holds no replica of the
+    /// catalog.
+    [[nodiscard]] auto volume_assignments() -> std::vector<kythira::volume_assignment> {
+        const auto desc = _host.resolve(std::string(k_catalog_prefix));
+        if (!desc) {
+            return {};
+        }
+        auto out =
+            _host.with_group_state_machine(desc->_group_id, [](auto& sm, const descriptor_type&) {
+                const auto* cat = sm.inner().catalog();
+                return cat != nullptr ? cat->volume_assignments()
+                                      : std::vector<kythira::volume_assignment>{};
+            });
+        return out ? std::move(*out) : std::vector<kythira::volume_assignment>{};
     }
 
     /// Whether merging the groups over `a` and `b` would join a stream
@@ -423,6 +457,8 @@ public:
                     return serve_pending(body);
                 case op_tag::segment:
                     return serve_segment(body);
+                case op_tag::segment_info:
+                    return serve_segment_info(body);
                 case op_tag::shards:
                     return serve_shards(body);
                 case op_tag::changes:
@@ -1062,6 +1098,69 @@ private:
         return ok_answer({reinterpret_cast<const char*>(bytes->data()), bytes->size()});  // NOLINT
     }
 
+    auto serve_segment_info(std::string_view body) -> std::string {
+        detail::reader in(body);
+        auto stream = in.bytes();
+        const auto first = in.varint();
+        if (!stream || !first || !in.done()) {
+            return error_answer("unreadable segment info op");
+        }
+        if (_change_log == nullptr) {
+            return error_answer("no change log here");
+        }
+        const auto d = _change_log->describe(*stream, *first);
+        if (!d) {
+            return error_answer("no such segment here");
+        }
+        const auto bytes = kythira::encode_segment_descriptor(*d);
+        return ok_answer({reinterpret_cast<const char*>(bytes.data()), bytes.size()});  // NOLINT
+    }
+
+    /// The other voters of `group` this node knows, by id text.
+    struct voter_set {
+        std::vector<std::string> texts;
+        std::map<std::string, node_id_type> ids;
+    };
+    [[nodiscard]] auto peer_voters(group_id_type group) -> voter_set {
+        voter_set out;
+        if (const auto desc = _host.shard_map_snapshot().find(group)) {
+            for (const auto& v : desc->_voters) {
+                if (v == _host.node_id()) {
+                    continue;
+                }
+                const auto text = kythira::node_id_traits<node_id_type>::to_text(v);
+                out.texts.push_back(text);
+                out.ids.emplace(text, v);
+            }
+        }
+        return out;
+    }
+
+    /// Reads a peer's segment bytes over the forward channel (`segment`).
+    [[nodiscard]] auto segment_transport(const voter_set& voters)
+        -> kythira::segment_store::fetch_transport {
+        return [this, ids = voters.ids](
+                   const std::string& peer, const std::string& stream, std::uint64_t first,
+                   std::uint64_t length) -> std::optional<std::vector<std::byte>> {
+            const auto it = ids.find(peer);
+            if (it == ids.end()) {
+                return std::nullopt;
+            }
+            std::string op(1, static_cast<char>(raft_backend_detail::op_tag::segment));
+            detail::put_bytes(op, stream);
+            detail::put_varint(op, first);
+            detail::put_varint(op, length);
+            const auto out = _forward(it->second, op);
+            if (!out || out->empty() ||
+                (*out)[0] != static_cast<char>(raft_backend_detail::answer_tag::ok)) {
+                return std::nullopt;
+            }
+            std::vector<std::byte> bytes(out->size() - 1);
+            std::memcpy(bytes.data(), out->data() + 1, bytes.size());
+            return bytes;
+        };
+    }
+
     /// An item group's change log streams, at its leader after a read
     /// barrier.
     auto serve_shards(std::string_view body) -> std::string {
@@ -1116,10 +1215,13 @@ private:
             desc->_group_id,
             [&](auto& sm, const descriptor_type&)
                 -> std::optional<std::vector<kythira::record_segment_descriptor>> {
-                const auto* items = sm.inner().item_group();
+                auto* items = sm.inner().item_group();
                 if (items == nullptr) {
                     return std::nullopt;
                 }
+                // A replaced volume's open stream comes back from a peer
+                // before it is read (task 6).
+                items->repair_change_tail();
                 return items->missing_change_segments(*key, *from, since);
             });
         if (!missing || !*missing) {
