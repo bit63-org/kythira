@@ -29,13 +29,22 @@ holds the start-time check.
 | Path | What | Task |
 |---|---|---|
 | `include/kythira/metal/metal_roles.hpp` | `KYTHIRA_METAL_ROLES`, the per-layer plan and the start-time check | 1 |
+| `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
+| `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
+| `include/kythira/metal/enrollment.hpp` | begin/finish enrollment and renewal, the PCR policy (image PCR 11, provisioning PCR 15, firmware PCRs pinned at first boot), CSR and key-binding checks, enrollment windows | 8 |
+| `include/kythira/metal/enrollment_issuer.hpp` | signs the host's CSR with core's CA, naming the host (and the antikythera server) | 8 |
+| `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
+| `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
+| `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `cmd/metal_node/` | the daemon; a placeholder whose `--self-test` checks the role set and whose `--roles` prints the layers it would run, until the registry and boot layer serve | 1 |
 
 ## Core pieces used
 
 | From core | Used for |
 |---|---|
-| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`; later SigV4, the authorizer, the CA and the multi-raft host |
+| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`; later SigV4, the authorizer and the multi-raft host |
+| `certificate_authority` | issuing host certificates (`enrollment_issuer.hpp`; linked by the tests that use it) |
+| `boost_json` | the enrollment messages |
 | `OpenSSL::Crypto` | SigV4, TPM attestation, certificates |
 | `cmake/kythira_test_helpers.cmake` | `add_raft_completion_test`, `kythira_scale_test_timeouts()` |
 

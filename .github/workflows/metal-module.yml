@@ -10,7 +10,9 @@
 #   - the boundary check (also in ci.yml's kconfig-check job);
 #   - a module-on build of just the module's targets, with its tests (every
 #     test labelled metal), so a module change gets an answer in minutes
-#     instead of after the full build-and-test legs;
+#     instead of after the full build-and-test legs. swtpm and tpm2-tools are
+#     installed here, so metal_swtpm_enrollment enrolls a real (software) TPM;
+#     elsewhere it reports skipped;
 #   - a module-off configure (configs/ci_no_metal_defconfig) that asserts
 #     no metal target or metal-module test exists with the switch off.
 #
@@ -112,7 +114,7 @@ jobs:
           for attempt in 1 2 3; do
             if timeout 300 sudo apt-get update -q \
                  && timeout 600 sudo apt-get install -y --no-install-recommends \
-                 clang-18 cmake ninja-build libfiu-dev \
+                 clang-18 cmake ninja-build libfiu-dev swtpm swtpm-tools tpm2-tools \
                  autoconf autoconf-archive automake libtool mold; then
               exit 0
             fi
@@ -199,11 +201,11 @@ jobs:
             exit 1
           fi
           echo "Metal tests: ${tests[*]}"
-          # Some tests are scripts (the coverage and generated-header
-          # checks) with no target of their own; build the tests that are
-          # targets, plus the daemon the self-test runs.
+          # Some tests are scripts (the swtpm enrollment check) with no
+          # target of their own; build the tests that are targets, plus the
+          # daemon the self-test runs and the tool the swtpm check drives.
           mapfile -t known < <(ninja -C build -t targets all | sed -n 's/^\([^:]*\):.*/\1/p')
-          targets=(metal_node)
+          targets=(metal_node metal_tpm_tool)
           for t in "${tests[@]}"; do
             if printf '%s\n' "${known[@]}" | grep -qxF "$t"; then
               targets+=("$t")
