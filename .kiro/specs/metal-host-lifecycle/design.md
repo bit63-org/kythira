@@ -86,6 +86,19 @@ before reading it, which is what hull's `server-id file` mode already
 requires, so the quote at enrollment covers the settings as well as the
 image.
 
+As built (task 5a), the file is plain `key value` text (`host_id`,
+`role`, `kind`, `image`, `boot`, `boot_node`, `boot_url`) rendered from
+registry records alone, so the data layer recomputes the PCR 15 it
+expects (`boot_layer.hpp` `provisioning_pcr_for`) without asking the boot
+node what it served. `boot` is the event that moved the host into
+`booting` (or `wiping`): a host keeps the same file through enrollment and
+into service, a reboot in service measures the same, and each reprovision
+measures something new. The iPXE script fetches it as an initrd named
+`provisioning` before chaining the UKI. The boot node serves from a
+snapshot of its own hosts (with the MACs other boot nodes answer, which it
+ignores), keeps the last one while its uplink is down, and relays a
+discovery report only while connected.
+
 ### Enrollment
 
 ```

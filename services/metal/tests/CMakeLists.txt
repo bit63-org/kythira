@@ -48,6 +48,18 @@ kythira_metal_test(metal_workflow_test metal_workflow_test.cpp)
 set_tests_properties(metal_workflow_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 5, Requirements 3.1-3.4, 4.1-4.6, 14.5, 15.4 and 16.2: the boot
+# layer's core (discovery reports, boot scripts by state, provisioning
+# files and their PCR 15, snapshots, the dnsmasq configuration and the boot
+# surface with its uplink cut), and seeded mutations through its parsers
+# (the sanitizer legs run it too).
+kythira_metal_test(metal_boot_layer_test metal_boot_layer_test.cpp)
+kythira_metal_test(metal_boot_fuzz_test metal_boot_fuzz_test.cpp)
+set_tests_properties(metal_boot_layer_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+set_tests_properties(metal_boot_fuzz_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 300)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)
