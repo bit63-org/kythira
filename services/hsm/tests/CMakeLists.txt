@@ -306,6 +306,19 @@ if(KYTHIRA_HSM_NODE_DAEMON)
     add_dependencies(hsm_split_consumers_test hsm_node kythira_pkcs11)
     set_tests_properties(hsm_split_consumers_test PROPERTIES
         LABELS "integration;hsm;hsm-module" TIMEOUT 600)
+
+    # hsm-independent-layers task 6 (Requirements 9.1-9.4): every
+    # migration step under a running workload, both ways: the store split
+    # off onto store-only nodes and folded back, crypto moved onto
+    # crypto-only nodes with a rekey at each removal, an endpoint added
+    # and removed, and the whole path reversed from midway.
+    kythira_hsm_test(hsm_layer_migration_test hsm_layer_migration_test.cpp)
+    target_link_libraries(hsm_layer_migration_test PRIVATE boost_json kythira_test_support)
+    target_compile_definitions(hsm_layer_migration_test PRIVATE
+        HSM_NODE_PATH="$<TARGET_FILE:hsm_node>")
+    add_dependencies(hsm_layer_migration_test hsm_node)
+    set_tests_properties(hsm_layer_migration_test PROPERTIES
+        LABELS "integration;hsm;hsm-module" TIMEOUT 1200)
 endif()
 
 # Task 11b (Requirement 13.6): the container scenario, where the daemon is

@@ -119,6 +119,9 @@ public:
         std::string roles;
         /// Added to the environment at every start (relay backends).
         std::vector<std::string> env;
+        /// Where the current run's lines start in node.log (each start
+        /// appends, so a restart is not ready on the last run's line).
+        std::size_t log_mark = 0;
     };
 
     /// One founding slot per entry of `roles` (three when empty), all
@@ -142,6 +145,16 @@ public:
         }
         for (std::size_t p = 0; p < planned; ++p) {
             _book.push_back(add_slot("store", member_identity(_slots.size())));
+        }
+        if (planned > 0) {
+            // A migration cluster: the crypto member list is seeded from
+            // the founding crypto members, never from the address book,
+            // which names store-only nodes too.
+            for (std::size_t i = 0; i < roles.size(); ++i) {
+                if (crypto(i)) {
+                    _crypto_book.push_back(i);
+                }
+            }
         }
         for (std::size_t i = 0; i < roles.size(); ++i) {
             start(i);
@@ -289,7 +302,16 @@ public:
         if (runs_store) {
             env.push_back("KYTHIRA_HSM_VOTERS=" + voters);
         }
+        if (!_crypto_book.empty()) {
+            std::string crypto_urls;
+            for (const auto q : _crypto_book) {
+                crypto_urls += (crypto_urls.empty() ? "" : ",") + _slots[q].identity +
+                               "=https://localhost:" + std::to_string(_slots[q].api);
+            }
+            env.push_back("KYTHIRA_HSM_CRYPTO_URLS=" + crypto_urls);
+        }
         env.insert(env.end(), s.env.begin(), s.env.end());
+        s.log_mark = log(i).size();
         s.pid = spawn_hsm_node(env, (dir / "node.log").string());
     }
 
@@ -297,6 +319,14 @@ public:
     /// listeners of `backends`, each checked for being unsealed at its
     /// operator API, started; its index.
     auto start_endpoint(const std::vector<std::size_t>& backends) -> std::size_t {
+        const auto i = prepare_endpoint(backends);
+        start(i);
+        return i;
+    }
+
+    /// start_endpoint's slot, not started (so a workload thread can run
+    /// while it starts: no slot is added under it).
+    auto prepare_endpoint(const std::vector<std::size_t>& backends) -> std::size_t {
         std::string relay;
         for (const auto b : backends) {
             relay += (relay.empty() ? "" : ",") + std::string("127.0.0.1:") +
@@ -305,7 +335,6 @@ public:
         const auto i =
             add_slot("endpoint", "spiffe://test/endpoint-" + std::to_string(_slots.size() + 1));
         _slots[i].env = {"KYTHIRA_HSM_RELAY_BACKENDS=" + relay};
-        start(i);
         _last_added = i;
         return i;
     }
@@ -314,11 +343,17 @@ public:
     /// the members' store API), started; its index. The first one's
     /// identity is k_crypto_identity.
     auto start_crypto() -> std::size_t {
+        const auto i = prepare_crypto();
+        start(i);
+        return i;
+    }
+
+    /// start_crypto's slot, not started.
+    auto prepare_crypto() -> std::size_t {
         const auto n = ++_crypto_slots;
         BOOST_REQUIRE(n <= 3U);
         const auto i = add_slot(
             "crypto", n == 1 ? k_crypto_identity : k_crypto_identity + "-" + std::to_string(n));
-        start(i);
         _last_added = i;
         return i;
     }
@@ -332,9 +367,9 @@ public:
     [[nodiscard]] auto extra_log() const -> std::string { return log(_last_added); }
     [[nodiscard]] auto endpoint_log() const -> std::string { return extra_log(); }
 
-    /// Whether slot i has logged that it is ready.
+    /// Whether slot i's current run has logged that it is ready.
     [[nodiscard]] auto ready(std::size_t i) const -> bool {
-        return log(i).find(" ready: ") != std::string::npos;
+        return log(i).find(" ready: ", _slots.at(i).log_mark) != std::string::npos;
     }
 
     void kill(std::size_t i) override {
@@ -432,6 +467,8 @@ private:
     /// Slots in KYTHIRA_HSM_API_URLS and the Raft address book.
     std::vector<std::size_t> _book;
     std::vector<std::size_t> _voters;
+    /// Slots in KYTHIRA_HSM_CRYPTO_URLS (migration clusters only).
+    std::vector<std::size_t> _crypto_book;
     std::size_t _last_added = 0;
     unsigned _crypto_slots = 0;
 };

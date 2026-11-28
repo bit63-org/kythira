@@ -304,8 +304,9 @@ jobs:
 
   # Task 11, Requirement 13.5: three hsm_node processes with the token
   # group's leader killed during key generation and the catalog's leader
-  # killed during rekeys (hsm_node_cluster_test), and the consumers in a
-  # split layout (hsm_split_consumers_test). hsm_node is the daemon
+  # killed during rekeys (hsm_node_cluster_test), the consumers in a
+  # split layout (hsm_split_consumers_test), and every layer migration
+  # both ways under a workload (hsm_layer_migration_test). hsm_node is the daemon
   # only where its groups have RocksDB, so this job configures
   # ci_dynamodb_defconfig (ci_full_defconfig with the RocksDB engine) on
   # the tree composite-node.yml and dynamodb-module.yml share.
@@ -401,10 +402,10 @@ jobs:
             exit 1
           fi
           cmake --build build -j"$(nproc)" --target hsm_node hsm_node_cluster_test \
-            hsm_split_consumers_test
+            hsm_split_consumers_test hsm_layer_migration_test
 
       - name: Run the hsm_node tests
-        run: ctest --test-dir build -R '^hsm_(node_(self_test|help|refuses_other_services|cluster_test)|split_consumers_test)$' --output-on-failure --no-tests=error
+        run: ctest --test-dir build -R '^hsm_(node_(self_test|help|refuses_other_services|cluster_test)|split_consumers_test|layer_migration_test)$' --output-on-failure --no-tests=error
 
   # Task 11b, Requirement 13.6: the docker-chaos scenario
   # (services/hsm/tests/docker/hsm_chaos_test.cpp) in its layouts,
