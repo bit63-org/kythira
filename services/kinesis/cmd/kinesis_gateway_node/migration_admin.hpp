@@ -111,6 +111,9 @@ public:
         std::function<void()> _unrelease;
         /// `POST`/`GET store-move`.
         std::function<https::response(const https::request&)> _store_move;
+        /// `GET volume`: this node's segment volume and the catalog's
+        /// records (task 10).
+        std::function<https::response(const https::request&)> _volume;
         std::function<void(const std::string&)> _log;
     };
 
@@ -181,6 +184,9 @@ public:
         }
         if (op == "store-move" && (post || get)) {
             return _hooks._store_move(req);
+        }
+        if (op == "volume" && get && _hooks._volume) {
+            return _hooks._volume(req);
         }
         return gateway_detail_reply(req, 404, "not found\n");
     }

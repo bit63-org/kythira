@@ -119,6 +119,11 @@ struct node_options {
     /// one of them and serves those volumes. Empty: every data node keeps
     /// its own segments.
     std::vector<kythira::segment_node_info> _segment_nodes;
+    /// `KINESIS_VOLUME_REPLACE_AFTER_MS`: how long a segment node may stay
+    /// silent before the catalog leader moves its volumes to another one
+    /// (task 10). A minute by default: long enough that a segment node's
+    /// restart never costs its data nodes a full restore.
+    std::chrono::milliseconds _volume_replace_after{60000};
     /// `KINESIS_DATA_NODES`: comma-separated `host:port` of data nodes'
     /// internal listeners (kinesis-independent-layers task 7). A front end
     /// without the `data` role asks them for routes and reaches the data
