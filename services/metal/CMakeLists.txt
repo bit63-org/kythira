@@ -21,7 +21,7 @@ target_include_directories(kythira_metal INTERFACE "${KYTHIRA_METAL_INCLUDE_DIR}
 target_link_libraries(kythira_metal INTERFACE kythira_core_headers boost_json OpenSSL::Crypto)
 target_compile_features(kythira_metal INTERFACE cxx_std_23)
 
-# metal_node (task 1 placeholder; the daemon grows from tasks 2-5), before
+# metal_node, the daemon, and kythira-metal, the CLI (cmd/), before
 # the tests, which run it.
 add_subdirectory(cmd)
 
