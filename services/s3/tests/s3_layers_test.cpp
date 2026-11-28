@@ -102,7 +102,8 @@ BOOST_AUTO_TEST_CASE(layouts_that_cannot_serve_name_what_is_missing) {
     BOOST_TEST(why({role::data, role::segments}, false).empty());
     BOOST_TEST(why({role::front_end, role::data, role::segments}, false).empty());
     BOOST_TEST(why({}, false).find("at least one") != std::string::npos);
-    BOOST_TEST(why({role::gateway}, true).find("task 17") != std::string::npos);
+    BOOST_TEST(why({role::gateway}, true).find("KYTHIRA_S3_FRONT_END_ENDPOINTS") !=
+               std::string::npos);
     BOOST_TEST(why({role::front_end}, false).find("KYTHIRA_S3_METADATA_ENDPOINTS") !=
                std::string::npos);
     BOOST_TEST(why({role::data}, false).find("task 18") != std::string::npos);
@@ -710,10 +711,56 @@ BOOST_AUTO_TEST_CASE(split_layouts_need_layer_identities) {
     auto alone = meta;
     alone["KYTHIRA_S3_METADATA_ENDPOINTS"] = "m2=https://b:1";
     BOOST_TEST(config_error(alone).find("KYTHIRA_S3_RAFT_PEERS") != std::string::npos);
-    BOOST_TEST(config_error({{"KYTHIRA_S3_ROLES", "gateway"}}).find("task 17") !=
-               std::string::npos);
+    BOOST_TEST(
+        config_error({{"KYTHIRA_S3_ROLES", "gateway"}}).find("KYTHIRA_S3_FRONT_END_ENDPOINTS") !=
+        std::string::npos);
     BOOST_TEST(config_error({{"KYTHIRA_S3_ROLES", "blobs"}}).find("task 18") != std::string::npos);
     BOOST_TEST(config_error({{"KYTHIRA_S3_NODE_ID", "a/b"}}).find("NODE_ID") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_gateway_apart_names_its_front_ends) {
+    keys_file keys;
+    const std::map<std::string, std::string, std::less<>> gateway{
+        {"KYTHIRA_S3_ROLES", "gateway"},
+        {"KYTHIRA_S3_INSECURE_PLAINTEXT", "1"},
+        {"KYTHIRA_S3_STATIC_KEYS_FILE", keys.path},
+        {"KYTHIRA_S3_INTERNAL_TLS_CERT", "c.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_KEY", "k.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CA", "ca.pem"},
+        {"KYTHIRA_S3_FRONT_END_ENDPOINTS", "f1=https://a:9443, f2=https://b:9443"}};
+    auto r = s3::node_config_from_env(env_of(gateway));
+    BOOST_REQUIRE(std::holds_alternative<s3::node_config>(r));
+    const auto& c = std::get<s3::node_config>(r);
+    BOOST_TEST(c.front_end_endpoints.size() == 2U);
+    BOOST_TEST(c.front_end_endpoints[1].second == "https://b:9443");
+
+    auto no_tls = gateway;
+    no_tls.erase("KYTHIRA_S3_INTERNAL_TLS_KEY");
+    BOOST_TEST(config_error(no_tls).find("layer identity") != std::string::npos);
+    auto twice = gateway;
+    twice["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=https://a:1,f1=https://b:1";
+    BOOST_TEST(config_error(twice).find("named twice") != std::string::npos);
+    auto bad = gateway;
+    bad["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=a:1";
+    BOOST_TEST(config_error(bad).find("id=https://host:port") != std::string::npos);
+
+    // A front end without the gateway serves gateways on the internal
+    // listener, and only a gateway names front ends.
+    auto front = gateway;
+    front.erase("KYTHIRA_S3_FRONT_END_ENDPOINTS");
+    front["KYTHIRA_S3_ROLES"] = "front_end";
+    front["KYTHIRA_S3_METADATA_ENDPOINTS"] = "m=https://m:9443";
+    BOOST_TEST(config_error(front).find("INTERNAL_LISTEN") != std::string::npos);
+    front["KYTHIRA_S3_INTERNAL_LISTEN"] = "0.0.0.0:9443";
+    front.erase("KYTHIRA_S3_INSECURE_PLAINTEXT");  // no API listener to secure
+    BOOST_TEST(config_error(front).empty());
+    auto named = front;
+    named["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=https://a:1";
+    BOOST_TEST(config_error(named).find("only a gateway") != std::string::npos);
+    auto site = front;
+    site["KYTHIRA_S3_WEBSITE_LISTEN"] = "0.0.0.0:80";
+    site["KYTHIRA_S3_WEBSITE_DOMAINS"] = "web.test";
+    BOOST_TEST(config_error(site).find("served by the gateway") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(raft_members_name_every_member_twice) {
