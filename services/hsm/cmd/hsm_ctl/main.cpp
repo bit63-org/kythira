@@ -18,6 +18,8 @@
 //   hsm_ctl [options] crypto-members seed
 //   hsm_ctl [options] crypto-members admit IDENTITY
 //   hsm_ctl [options] crypto-members remove IDENTITY [--rekey [--k K] [--n N]]
+//   hsm_ctl [options] store-members
+//   hsm_ctl [options] store-members move FROM TO [--wait S]
 //   hsm_ctl migrate --from URI --to URI [--transport-key URI] [--dry-run]
 //                   [--keep-extractable]
 //   hsm_ctl seal-secret --key-uri URI --out FILE [--in FILE] [--oaep sha1|sha256]
@@ -60,6 +62,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -89,6 +92,14 @@ commands:
                                       until a rekey, which --rekey runs in
                                       the same step (n follows the list in
                                       node mode)
+  store-members                       each HSM group's voters and learners
+  store-members move FROM TO [--wait S]
+                                      move node FROM's store replicas to
+                                      node TO (ids), catalog first, asking
+                                      again while the move carries on, for
+                                      up to S seconds (600); run it again,
+                                      or with FROM and TO swapped to
+                                      reverse, from wherever it stopped
   migrate --from URI --to URI [--transport-key URI] [--dry-run]
           [--keep-extractable]
                                       copy a token's extractable keys, their
@@ -171,7 +182,7 @@ auto parse(int argc, char** argv) -> invocation {
             inv.tls.plaintext = true;
         } else if (w == "--k" || w == "--n" || w == "--mode" || w == "--from" || w == "--to" ||
                    w == "--transport-key" || w == "--key-uri" || w == "--in" || w == "--out" ||
-                   w == "--oaep") {
+                   w == "--oaep" || w == "--wait") {
             inv.flags[w.substr(2)] = value();
         } else if (w == "--reset" || w == "--dry-run" || w == "--keep-extractable" ||
                    w == "--rekey") {
@@ -273,6 +284,18 @@ auto crypto_members_call(const invocation& inv) -> call {
     throw usage_error("crypto-members [seed | admit IDENTITY | remove IDENTITY [--rekey]]");
 }
 
+auto store_members_call(const invocation& inv) -> call {
+    if (inv.args.empty()) {
+        return {"GET", "/v1/store-members", {}};
+    }
+    if (inv.args[0] == "move" && inv.args.size() == 3) {
+        return {"POST", "/v1/store-members/move",
+                boost::json::serialize(
+                    boost::json::object{{"from", inv.args[1]}, {"to", inv.args[2]}})};
+    }
+    throw usage_error("store-members [move FROM TO [--wait S]]");
+}
+
 auto call_of(const invocation& inv) -> call {
     const auto& c = inv.command;
     if (c == "status") {
@@ -299,6 +322,9 @@ auto call_of(const invocation& inv) -> call {
     }
     if (c == "crypto-members") {
         return crypto_members_call(inv);
+    }
+    if (c == "store-members") {
+        return store_members_call(inv);
     }
     throw usage_error("unknown command " + c);
 }
@@ -450,8 +476,29 @@ auto main(int argc, char** argv) -> int {
         }
         const auto c = call_of(inv);
         const kythira::hsm::mtls_client client(inv.tls);
-        const auto res =
-            client.request(c.method, inv.url, c.path, c.body, "application/json", "hsm_ctl");
+        auto res = client.request(c.method, inv.url, c.path, c.body, "application/json", "hsm_ctl");
+        if (c.path == "/v1/store-members/move") {
+            // 503 means the move took a step or waits on one: ask again,
+            // each answer on stderr, until it is done, refused or the wait
+            // runs out. The node keeps no state between the calls.
+            std::chrono::seconds wait{600};
+            if (const auto it = inv.flags.find("wait"); it != inv.flags.end()) {
+                try {
+                    wait = std::chrono::seconds{std::stoul(it->second)};
+                } catch (const std::exception&) {
+                    throw usage_error("--wait is a number of seconds");
+                }
+            }
+            const auto deadline = std::chrono::steady_clock::now() + wait;
+            while ((!res || res->first == 503) && std::chrono::steady_clock::now() < deadline) {
+                if (res) {
+                    std::cerr << res->second << "\n";
+                }
+                std::this_thread::sleep_for(std::chrono::seconds{1});
+                res = client.request(c.method, inv.url, c.path, c.body, "application/json",
+                                     "hsm_ctl");
+            }
+        }
         if (!res) {
             std::cerr << "hsm_ctl: no answer from " << inv.url
                       << " (connection, TLS handshake or timeout)\n";
