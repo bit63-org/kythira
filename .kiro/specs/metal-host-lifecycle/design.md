@@ -172,6 +172,14 @@ the encryption context `kythira:metal:purpose=bmc-credentials`, as the
 calling operator through the service `metal`, before the registration is
 proposed.
 
+As built (task 4b), the registry's leader serves the API. A member that
+does not lead answers `307` with `{"__type": "NotLeaderException",
+"Leader", "LeaderEndpoint"}` and the leader's URL in `Location`; the
+`kythira-metal` CLI follows it, signing the request again for the
+leader's host, since the signature covers `Host`. Reads run on a leader
+that has applied an entry of its own term, so no answer misses a write a
+previous leader acknowledged.
+
 ### Power drivers run on the boot node
 
 BMCs sit on the LAN, so the drivers run where the boot layer runs. The

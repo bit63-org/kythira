@@ -44,23 +44,26 @@ holds the start-time check.
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
-| `cmd/metal_node/` | the daemon; a placeholder whose `--self-test` checks the role set and whose `--roles` prints the layers it would run, until the registry and boot layer serve | 1 |
+| `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
+| `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b |
 
 ## Core pieces used
 
 | From core | Used for |
 |---|---|
-| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`, `raft/sigv4_verifier.hpp`, `raft/aws_request_authorizer.hpp`, `raft/static_key_authorizer.hpp`, `raft/module_interfaces.hpp` (`kms_endpoint`), `raft/mtls_https_client.hpp` (the CLI); later the multi-raft host |
+| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`, `raft/sigv4_verifier.hpp`, `raft/aws_request_authorizer.hpp`, `raft/static_key_authorizer.hpp`, `raft/module_interfaces.hpp` (`kms_endpoint`), `raft/mtls_https_client.hpp` (the CLI), `raft/multi_raft.hpp`, `raft/kythira_node_host.hpp`, `raft/beast_https_server.hpp` (the daemon) |
 | `certificate_authority` | issuing host certificates (`enrollment_issuer.hpp`; linked by the tests that use it) |
 | `boost_json` | the enrollment messages and the admin API |
-| `OpenSSL::SSL`, `Threads::Threads` | the CLI's HTTPS client |
+| `OpenSSL::SSL`, `Threads::Threads` | the CLI's HTTPS client and the daemon's listener |
+| `network_simulator`, `kythira_host_node_id`, the Beast transport | the daemon's future backend, node ids and Raft transport (`kythira_metal_node_common`) |
 | `OpenSSL::Crypto` | SigV4, TPM attestation, certificates |
 | `cmake/kythira_test_helpers.cmake` | `add_raft_completion_test`, `kythira_scale_test_timeouts()` |
 
 ## What a split into its own repository would still need
 
 Nothing beyond the other modules' list (services/README.md): the module
-includes only core public headers, and the boundary list is empty.
+includes only core public headers, and the boundary list names only the
+daemon's `multi_raft_impl.hpp`.
 
 ## Tests
 
