@@ -34,6 +34,7 @@
 #include "sns_bridge_setup.hpp"
 
 #include <raft/beast_https_server.hpp>
+#include <raft/process_init.hpp>
 #include <raft/static_key_authorizer.hpp>
 #include <raft/static_keys_file.hpp>
 
@@ -189,7 +190,7 @@ auto wait_for_signal() -> void {
     (void)sigwait(&set, &sig);
 }
 
-auto serve() -> int {
+auto serve(char* program_name) -> int {
     namespace s = kythira::sqs;
     namespace az = kythira::aws_auth;
     // Block the stop signals before any thread starts, so only sigwait
@@ -199,6 +200,12 @@ auto serve() -> int {
     sigaddset(&set, SIGINT);
     sigaddset(&set, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    // folly::Init (where Folly is linked) with only the program name, after
+    // the mask so Folly's threads inherit it. It registers the Timekeeper
+    // that Folly-backed future timeouts use; without it the first one
+    // aborts with "Singleton folly::Timekeeper requested before
+    // registrationComplete()".
+    const kythira::process_init process_init(program_name);
 
     auto parsed =
         s::sqs_node_options_from_env([](std::string_view name) -> std::optional<std::string> {
@@ -339,7 +346,7 @@ auto process_env(std::string_view name) -> std::optional<std::string> {
 
 /// The SQS module alone on a node: kythira_node's transport and host, the
 /// module in a stand-alone group space (no id offset or key prefix).
-auto serve_durable() -> int {
+auto serve_durable(char* program_name) -> int {
     namespace sn = kythira::service_node;
     using host_type = sn::kythira_node_host;
     sigset_t set;
@@ -347,6 +354,12 @@ auto serve_durable() -> int {
     sigaddset(&set, SIGINT);
     sigaddset(&set, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    // folly::Init (where Folly is linked) with only the program name, after
+    // the mask so Folly's threads inherit it. It registers the Timekeeper
+    // that Folly-backed future timeouts use; without it the first one
+    // aborts with "Singleton folly::Timekeeper requested before
+    // registrationComplete()".
+    const kythira::process_init process_init(program_name);
 
     auto parsed = sn::node_config_from_env(process_env);
     if (const auto* refused = std::get_if<std::string>(&parsed)) {
@@ -402,12 +415,12 @@ auto main(int argc, char** argv) -> int {
     }
 #ifdef KYTHIRA_SQS_NODE_DURABLE
     if (argc == 1 && process_env("KYTHIRA_NODE_DATA_DIR")) {
-        return serve_durable();
+        return serve_durable(argv[0]);
     }
 #endif
 #ifdef KYTHIRA_SQS_NODE_SERVE
     if (argc == 1) {
-        return serve();
+        return serve(argv[0]);
     }
 #endif
     std::fputs(usage.data(), argc == 2 && arg == "--help" ? stdout : stderr);
