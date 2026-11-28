@@ -122,7 +122,7 @@ first builds it to that design). Each task is one PR unless noted.
     body a `MessageStructure=json` message is filtered on, wait on task
     12's recordings. Delivery (task 6) calls `filter_policy::matches`.
 
-- [ ] 6. Delivery workers and targets
+- [x] 6. Delivery workers and targets
   - Leased workers; Kythira SQS, real SQS, HTTP/HTTPS with retry policies,
     SMTP; raw delivery; dead-letter queues; FIFO ordering per group and
     subscription
@@ -157,10 +157,17 @@ first builds it to that design). Each task is one PR unless noted.
     429 and 5xx as retryable and other non-2xx as refused (to confirm in
     task 12). Subscribe calls `service_config::_on_confirmation_needed`,
     and `send_confirmation` sends the `SubscriptionConfirmation`.
-    `sns_delivery_test` covers it end to end. Still to do: the transports
-    behind the targets (an HTTP/HTTPS client, a SigV4 client for real SQS,
-    an SMTP client) and the daemon binding Kythira SQS in-process or over
-    its API.
+    `sns_delivery_test` covers it end to end.
+  - Done (November 28, 2026): `sns_transports.hpp` has the clients behind
+    the targets: `http_transport` (one POST, SNS's 15 second timeout,
+    HTTPS checked against the system store), `sqs_api_transport`
+    (SigV4-signed `SendMessage` over SQS's JSON protocol, to real Amazon
+    SQS or to a Kythira SQS endpoint, errors mapped by type) and
+    `smtp_transport` (plain, STARTTLS or implicit TLS, `AUTH PLAIN`,
+    dot-stuffing; 5xx refused, 4xx retried). `network_targets` binds them
+    from configuration. `sns_transports_test` runs each against a loopback
+    server. The daemon binds these, and Kythira SQS in-process, when it
+    gains its roles (task 9).
 
 - [ ] 7. Message signatures
   - v1 and v2, certificate serving, configurable host, rotation
