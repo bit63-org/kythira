@@ -118,6 +118,43 @@ is the TPM on the control slot, backplane Requirement 3.2) and hull
 takes its server ID from the provisioning file; the antikythera
 `server-provisioning` spec covers that side.
 
+### Enrollment wire format
+
+Task 8 fixed the formats so that a Kythira host image, a real TPM driven by
+tpm2-tools and antikythera's helm (whose secure element emulates them) all
+speak the same thing. Every binary field is a TPM 2.0 structure as the TPM
+emits it, base64-encoded in JSON (`services/metal/include/kythira/metal/
+enrollment_json.hpp` has the field list):
+
+| Step | Host sends | Data layer answers |
+|---|---|---|
+| `POST /v1/enroll/begin` | `host_id`, EK and AK as `TPM2B_PUBLIC` | `TPM2B_ID_OBJECT` and `TPM2B_ENCRYPTED_SECRET` (MakeCredential for the AK's name), a 32-byte nonce, the SHA-256 PCR selection, `expires_in` (600 s) |
+| `POST /v1/enroll/finish` | the 32-byte credential from ActivateCredential, the quote (`TPMS_ATTEST` + `TPMT_SIGNATURE`) with the nonce, the selected PCR values, the TLS key (`TPM2B_PUBLIC`), the AK's certify of it, a PEM CSR signed by it | certificate and chain (PEM), `not_after`; or `{"error", "message"}` |
+| `POST /v1/enroll/renew/begin`, `/renew/finish` (mTLS) | as above without the EK, AK and credential; the AK recorded at enrollment signs | as above |
+
+Decisions taken while building it:
+
+- The EK hash the operator registers is SHA-256 of the EK's `TPMT_PUBLIC`
+  (its name digest under the default SHA-256 templates). EK certificate
+  chains are not checked: the operator's registration is the trust anchor.
+- The committed session holds SHA-256 of the credential, never the
+  credential, so the Raft log holds nothing that answers the challenge.
+- The AK must be a restricted signing key fixed to its TPM; the TLS key an
+  unrestricted signing key fixed to its TPM. Binding the CSR to the TPM is
+  the AK's `TPM2_Certify` of the TLS key, whose name must match and whose
+  public key must be the CSR's. The certify carries no nonce: the quote
+  gives freshness, and only the AK proven in this session may certify, so a
+  renewal can keep its TLS key.
+- The CSR subject must be exactly `CN=kythira-metal-host-<host_id>`; the
+  certificate adds URI SANs `urn:kythira:metal:host:<host_id>` and, for an
+  antikythera host, `urn:antikythera:server:<host_id>`, with server and
+  client auth, valid 7 days. Hosts renew once a third of the lifetime is
+  left, as antikythera's roles do.
+- Only the SHA-256 PCR bank is accepted. PCR 15 is expected to be one extend
+  of a reset PCR with the SHA-256 of the provisioning file served.
+- A genuine quote with unexpected values fails with every mismatched PCR
+  listed (Requirement 6.6); at renewal the caller cordons (Requirement 9.2).
+
 ### Power drivers run on the boot node
 
 BMCs sit on the LAN, so the drivers run where the boot layer runs. The
