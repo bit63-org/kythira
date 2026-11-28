@@ -85,21 +85,59 @@ TLS, keys, `KINESIS_FORWARD_SECRET`, and so on). Splitting adds these:
 
 ## Identity between layers
 
-Today the layers trust each other through the forwarding secret.
-`KINESIS_FORWARD_SECRET` signs every internal call with an HMAC over its
-path and body, including gateway to front end, front end to data node, and
-data node to segment node. The signature carries a timestamp, so a captured
-call cannot be replayed later. Put TLS on the listeners (`KINESIS_TLS_CERT`,
-`KINESIS_TLS_KEY`, with peers checked against `KINESIS_PEER_CA`) whenever
-the internal network is not private. The spec's layer identities
-(`include/raft/layer_identity.hpp`: certificates whose SAN URI names the
-node's roles, checked route by route) are in core, but the Kinesis node
-does not load them yet (task 3), so the secret is still required.
+Every internal call is signed with `KINESIS_FORWARD_SECRET`, an HMAC over
+its path and body. This covers gateway to front end, front end to data
+node, and data node to segment node. The signature carries a timestamp, so
+a captured call cannot be replayed later.
+
+The secret alone cannot tell the layers apart: any node that holds it may
+make any call. A split cluster therefore gives each node a **layer
+identity**:
+
+- **Turning it on.** Set `KINESIS_LAYER_CLUSTER=<name>` on every node.
+  Each node's `KINESIS_TLS_CERT` must also carry a SAN URI
+  `kythira://kinesis/<name>/<node id>?roles=<role>,...`, with
+  `extendedKeyUsage` covering both serverAuth and clientAuth.
+  `KINESIS_PEER_CA` names the CA those certificates chain to. Kythira's
+  certificate authority issues them with `add_layer_identity`, or you can
+  supply your own.
+- **What the node does with it:**
+  - It refuses to start unless its certificate names this cluster, its own
+    node id and every role in `KINESIS_ROLES`.
+  - It presents the certificate to every peer it calls, including
+    `--admin` calls.
+  - It asks its own callers for theirs.
+- **Who may call what:**
+  - The front-end API takes `gateway`.
+  - The data-layer API takes `front_end` or `data`.
+  - Segment fetches take `data` or `front_end`.
+  - Forwarded writes, transactions, admin calls and the volume API take
+    `data`.
+
+  A caller without an identity of this cluster is refused, and so is one
+  whose roles the route does not allow (403). This holds even if the caller
+  signs with the secret. The routes between data nodes check the signature
+  as well. `/healthz`, `/metrics` and the public API need no identity.
+- **Over TLS, a split node needs it.** A node whose `KINESIS_ROLES` is
+  anything but all four layers refuses to start without
+  `KINESIS_LAYER_CLUSTER`. The opt-out is `KINESIS_ALLOW_PLAINTEXT=true`,
+  or `KYTHIRA_NODE_INSECURE_PLAINTEXT=1` in `kythira_node`, on a network
+  you trust. Without TLS, the secret alone admits a peer, as before.
+- **Migrating.** Give the co-located nodes their identities first, before
+  any split node joins. That means a rolling restart with
+  `KINESIS_LAYER_CLUSTER` and identity certificates. A node with an
+  identity refuses calls from a node that has none.
+- **Not covered yet:**
+  - Raft RPC between data nodes still runs on its own settings
+    (`KYTHIRA_ALLOW_PLAINTEXT_RAFT`).
+  - A listener reads its certificate only at start, though a client reads
+    it again at every connection.
+  - There is no revocation list.
 
 A gateway passes the caller's verified identity to the front end inside the
-signed call. The front end does not verify SigV4 again: it trusts any
-gateway that holds the secret. Treat the secret as you would the cluster's
-root key.
+call. The front end does not verify SigV4 again: it trusts the gateway.
+Treat the secret, and the CA key that issues `gateway` identities, as you
+would the cluster's root key.
 
 ## Sizing
 
@@ -179,7 +217,8 @@ co-located. Co-located stays the default, and no layout requires a split.
 - The client's request id (`x-amzn-RequestId`) travels with every
   data-layer call in `x-kythira-request-id`. A failed call is logged on the
   front end and on the data node with `[request <id>]`.
-- Admin calls are signed with the forwarding secret. `kinesis_gateway_node
+- Admin calls are signed with the forwarding secret (and, with
+  `KINESIS_LAYER_CLUSTER`, carry the node's identity). `kinesis_gateway_node
   --admin METHOD OP` makes one call to the local node, or to
   `KINESIS_ADMIN_TARGET`.
   - `GET node` shows this data node's roles, groups held and led, segments

@@ -51,6 +51,13 @@ struct peer_client_config {
     /// CA bundle the peers' certificates chain to; empty uses the system
     /// store.
     std::string _ca_path;
+    /// A client certificate chain and key (PEM files) to present, for
+    /// peers that verify callers by certificate (a layer identity,
+    /// .kiro/specs/kinesis-independent-layers/ task 3). Both or neither.
+    /// Read at each connection, so a certificate rotated on disk is the
+    /// one the next call presents.
+    std::string _cert_path;
+    std::string _key_path;
     /// For the whole exchange: dial, write, read.
     std::chrono::milliseconds _timeout{5000};
     /// The largest response body read.
@@ -239,6 +246,19 @@ private:
             ctx.load_verify_file(_config._ca_path);
         }
         ctx.set_verify_mode(ssl::verify_peer);
+        if (!_config._cert_path.empty()) {
+            boost::system::error_code ec;
+            (void)ctx.use_certificate_chain_file(_config._cert_path, ec);
+            if (!ec) {
+                (void)ctx.use_private_key_file(_config._key_path, ssl::context::pem, ec);
+            }
+            if (ec) {
+                // Mid-rotation (the chain written, the key not yet) or a
+                // bad file: this call fails as a refused connection would,
+                // before anything was sent.
+                return std::nullopt;
+            }
+        }
         boost::asio::io_context ioc;
         boost::beast::ssl_stream<boost::beast::tcp_stream> stream(ioc, ctx);
         // SNI and the name the certificate must carry (an IP literal is

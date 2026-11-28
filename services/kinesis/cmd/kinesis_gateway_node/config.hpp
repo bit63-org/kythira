@@ -89,6 +89,15 @@ struct node_options {
     /// CA bundle the peers' gateway certificates chain to; the system store
     /// when empty.
     std::string _peer_ca_path;
+    /// `KINESIS_LAYER_CLUSTER`: the cluster named in this node's layer
+    /// identity (`kythira://kinesis/<cluster>/<node id>?roles=...`,
+    /// kinesis-independent-layers task 3). When set, the node presents
+    /// `KINESIS_TLS_CERT` to its peers, checks theirs against
+    /// `KINESIS_PEER_CA`, and lets onto each internal route only callers
+    /// whose identity holds a role the route allows
+    /// (kinesis_layer_rules.hpp). Required over TLS for any role set but
+    /// all four.
+    std::string _layer_cluster;
     /// Raft state under `raft/<group>`, record segments under `segments/`.
     std::filesystem::path _data_dir;
     /// `KINESIS_COMPAT`: cluster compatibility settings, `k=v,k=v`
