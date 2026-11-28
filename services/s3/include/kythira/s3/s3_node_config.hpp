@@ -13,8 +13,15 @@
 /// naming the variable (Kinesis Requirement 2.4):
 ///
 ///  - the role set must be one `check_layout` (`s3_roles.hpp`) accepts;
-///  - a node with the front end needs an API listener's TLS material, or
-///    `KYTHIRA_S3_INSECURE_PLAINTEXT=1` (tests only);
+///  - a node with the gateway serves the S3 API and needs its listener's
+///    TLS material, or `KYTHIRA_S3_INSECURE_PLAINTEXT=1` (tests only);
+///  - a front end without the gateway takes calls only from gateways, on
+///    the internal listener (task 17); a gateway with
+///    `KYTHIRA_S3_FRONT_END_ENDPOINTS` hands its calls to those front ends,
+///    and to its own front end in process when it has one and its node id
+///    is among them. A front end routes each call again from its `Host`
+///    and target, so front ends take the same `KYTHIRA_S3_DOMAINS` and
+///    `KYTHIRA_S3_WEBSITE_DOMAINS` as their gateways;
 ///  - a node with the metadata role that other nodes reach, and every node
 ///    that reaches one, needs the internal listener's mutual-TLS material:
 ///    internal calls are authenticated by layer identity
@@ -82,7 +89,7 @@ struct node_config {
     std::string region = "us-east-1";
     std::string partition = "aws";
 
-    /// The S3 API (front end): HTTPS, or plaintext for tests.
+    /// The S3 API (gateway): HTTPS, or plaintext for tests.
     listen_address api{"0.0.0.0", 9000};
     tls_files api_tls;
     bool insecure_plaintext = false;
@@ -99,6 +106,11 @@ struct node_config {
     /// The internal listener (metadata and chunk routes), mutual TLS.
     std::optional<listen_address> internal;
     tls_files internal_tls;
+
+    /// The front ends' internal listeners, (node id, "https://host:port"),
+    /// that a gateway hands authenticated calls to (task 17). Empty: the
+    /// gateway serves through its own front end.
+    std::vector<std::pair<std::string, std::string>> front_end_endpoints;
 
     /// The metadata nodes' internal listeners, (node id,
     /// "https://host:port"): the ones a front end without the metadata
@@ -149,16 +161,21 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_TLS_CERT            API certificate chain, leaf first (PEM)\n"
     "  KYTHIRA_S3_TLS_KEY             API private key (PEM)\n"
     "  KYTHIRA_S3_INSECURE_PLAINTEXT  1 serves the API over plain HTTP (tests only)\n"
-    "  KYTHIRA_S3_DOMAINS             virtual-hosted domains, ','-separated\n"
+    "  KYTHIRA_S3_DOMAINS             virtual-hosted domains, ','-separated (front\n"
+    "                                 ends take the same as their gateways)\n"
     "  KYTHIRA_S3_MAX_REQUEST_BYTES   largest request body read (268435456)\n"
     "  KYTHIRA_S3_WEBSITE_LISTEN      website endpoint, host:port (none)\n"
     "  KYTHIRA_S3_WEBSITE_DOMAINS     website domains, ','-separated: a Host of\n"
     "                                 <bucket>.<domain> is served as a website\n"
+    "                                 (front ends take the same as their gateways)\n"
     "  KYTHIRA_S3_INTERNAL_LISTEN     internal listener, host:port (none)\n"
     "  KYTHIRA_S3_INTERNAL_TLS_CERT   this node's certificate, with its layer\n"
     "                                 identity kythira://s3/<cluster>/<id>?roles=..\n"
     "  KYTHIRA_S3_INTERNAL_TLS_KEY    its private key\n"
     "  KYTHIRA_S3_INTERNAL_TLS_CA     the cluster CA bundle\n"
+    "  KYTHIRA_S3_FRONT_END_ENDPOINTS id=https://host:port,... of the front ends'\n"
+    "                                 internal listeners a gateway hands calls to,\n"
+    "                                 by prefix (none: its own front end)\n"
     "  KYTHIRA_S3_METADATA_ENDPOINTS  id=https://host:port,... of the metadata\n"
     "                                 nodes' internal listeners (on a Raft member:\n"
     "                                 every member, this node included)\n"
@@ -323,6 +340,22 @@ namespace node_config_detail {
     c.internal_tls.key = get("KYTHIRA_S3_INTERNAL_TLS_KEY").value_or("");
     c.internal_tls.ca = get("KYTHIRA_S3_INTERNAL_TLS_CA").value_or("");
 
+    if (auto v = get("KYTHIRA_S3_FRONT_END_ENDPOINTS")) {
+        for (const auto& item : d::split(*v, ',')) {
+            const auto eq = item.find('=');
+            if (eq == std::string::npos || eq == 0 || !d::is_url(item.substr(eq + 1))) {
+                return "KYTHIRA_S3_FRONT_END_ENDPOINTS: expected id=https://host:port, got '" +
+                       item + "'";
+            }
+            const auto id = item.substr(0, eq);
+            for (const auto& [seen, url] : c.front_end_endpoints) {
+                if (seen == id) {
+                    return "KYTHIRA_S3_FRONT_END_ENDPOINTS: front end " + id + " is named twice";
+                }
+            }
+            c.front_end_endpoints.emplace_back(id, item.substr(eq + 1));
+        }
+    }
     if (auto v = get("KYTHIRA_S3_METADATA_ENDPOINTS")) {
         for (const auto& item : d::split(*v, ',')) {
             const auto eq = item.find('=');
@@ -425,9 +458,11 @@ namespace node_config_detail {
     }
 
     // What the settings add up to.
+    const bool gateway = c.roles.has(role::gateway);
     const bool front = c.roles.has(role::front_end);
     const bool meta = c.roles.has(role::data);
-    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty()})) {
+    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty(), placement_rule::co_located,
+                                 !c.front_end_endpoints.empty()})) {
         return "KYTHIRA_S3_ROLES=" + s3_roles_string(c.roles) + ": " + *why;
     }
     if (c.raft()) {
@@ -468,28 +503,34 @@ namespace node_config_detail {
                "holds its own index group alone; set KYTHIRA_S3_RAFT_PEERS to run it with other "
                "metadata nodes";
     }
-    if (front && !c.insecure_plaintext && (c.api_tls.cert.empty() || c.api_tls.key.empty())) {
+    if (!c.front_end_endpoints.empty() && !gateway) {
+        return std::string(
+            "KYTHIRA_S3_FRONT_END_ENDPOINTS: only a gateway hands calls to front ends");
+    }
+    if (gateway && !c.insecure_plaintext && (c.api_tls.cert.empty() || c.api_tls.key.empty())) {
         return "KYTHIRA_S3_TLS_CERT and KYTHIRA_S3_TLS_KEY are required (or "
                "KYTHIRA_S3_INSECURE_PLAINTEXT=1, for tests only)";
     }
-    if (front && c.keys.empty()) {
-        return "KYTHIRA_S3_STATIC_KEYS_FILE: the front end needs at least one access key";
+    if ((gateway || front) && c.keys.empty()) {
+        return "KYTHIRA_S3_STATIC_KEYS_FILE: the gateway and the front end need at least one "
+               "access key";
     }
-    if (c.website && !front) {
-        return "KYTHIRA_S3_WEBSITE_LISTEN: the website endpoint is served by the front end";
+    if (c.website && !gateway) {
+        return "KYTHIRA_S3_WEBSITE_LISTEN: the website endpoint is served by the gateway";
     }
     if (c.website && c.website_domains.empty()) {
         return "KYTHIRA_S3_WEBSITE_DOMAINS: the website listener needs at least one domain";
     }
-    const bool needs_internal_tls = c.internal.has_value() || !c.metadata_endpoints.empty();
+    const bool needs_internal_tls =
+        c.internal.has_value() || !c.metadata_endpoints.empty() || !c.front_end_endpoints.empty();
     if (needs_internal_tls &&
         (c.internal_tls.cert.empty() || c.internal_tls.key.empty() || c.internal_tls.ca.empty())) {
         return "KYTHIRA_S3_INTERNAL_TLS_CERT, KYTHIRA_S3_INTERNAL_TLS_KEY and "
                "KYTHIRA_S3_INTERNAL_TLS_CA are required for internal calls, which are "
                "authenticated by layer identity";
     }
-    if (!front && !c.internal) {
-        return "KYTHIRA_S3_INTERNAL_LISTEN: a node without the front end serves only internal "
+    if (!gateway && !c.internal) {
+        return "KYTHIRA_S3_INTERNAL_LISTEN: a node without the gateway serves only internal "
                "calls, so it needs the internal listener";
     }
     return c;

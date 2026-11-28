@@ -62,6 +62,11 @@ public:
         _out.push_back(static_cast<char>(v));
         return *this;
     }
+    auto u16(std::uint16_t v) -> writer& {
+        _out.push_back(static_cast<char>((v >> 8U) & 0xFFU));
+        _out.push_back(static_cast<char>(v & 0xFFU));
+        return *this;
+    }
     auto u32(std::uint32_t v) -> writer& {
         for (int s = 24; s >= 0; s -= 8) {
             _out.push_back(static_cast<char>((v >> static_cast<unsigned>(s)) & 0xFFU));
@@ -112,6 +117,12 @@ public:
     auto u8() -> std::uint8_t {
         need(1);
         return static_cast<std::uint8_t>(_in[_p++]);
+    }
+    auto u16() -> std::uint16_t {
+        need(2);
+        const auto hi = static_cast<std::uint8_t>(_in[_p++]);
+        const auto lo = static_cast<std::uint8_t>(_in[_p++]);
+        return static_cast<std::uint16_t>((hi << 8U) | lo);
     }
     auto u32() -> std::uint32_t {
         need(4);
@@ -165,6 +176,8 @@ public:
             throw index_format_error("s3 index: unknown " + std::string(what) + " format");
         }
     }
+    /// How many bytes have been read.
+    [[nodiscard]] auto position() const noexcept -> std::size_t { return _p; }
     void done(std::string_view what) const {
         if (_p != _in.size()) {
             throw index_format_error("s3 index: trailing bytes in " + std::string(what));

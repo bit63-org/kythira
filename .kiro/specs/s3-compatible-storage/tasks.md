@@ -508,10 +508,69 @@ builds it to that design). Each task is one PR unless noted.
     `configs/ci_dynamodb_defconfig` (RocksDB) so the node test runs the
     Raft layout.
 
-- [ ] 17. Gateway and front end apart
+- [x] 17. Gateway and front end apart
   - Authenticated call with body streaming; prefix-affinity routing; role
     checks on internal routes
   - _Requirements: 13.2, 14.3-14.5_
+  - Done: `s3_authenticated_call.hpp` and `s3_gateway.hpp`. A gateway
+    routes the request, verifies SigV4 (header or presigned) and the body
+    through `payload_reader` (chunk signatures as it reads, the payload
+    hash at the end), and hands the front end an `authenticated_call`: the
+    request as sent, the principal, the verified body and its trailers. A
+    body that fails is answered at the gateway, so no front end sees any of
+    it and nothing can be committed from it. The front end
+    (`s3_service::execute`) runs the pipeline from the bucket on (rate
+    bucket, access check, handler); `serve` stays the co-located path with
+    no hop (Requirement 14.7). Preflights, website requests and browser
+    POST uploads travel as `unauthenticated` calls the front end serves as
+    a co-located node does (a POST's signature is a form field in the
+    body). The call is one route, `POST /_kythira/s3/fe/v1/call`, which the
+    route guard opens to the `gateway` role only; its body is the call then
+    the body as data frames and an end frame carrying the trailers, so a
+    cut body is `IncompleteBody`, never a short object. Prefix affinity:
+    rendezvous hashing of the bucket and rate prefix with a hash that is
+    the same on every node, so every gateway sends a prefix to the same
+    front end and its rate bucket is whole (Requirement 13.2); adding a
+    front end moves only the prefixes it takes. `front_end_link` moves a
+    call on only while it cannot have run (not reached, or a 503 `not
+    executed`), answers `500 InternalError` for a call sent and unanswered
+    (it may have run), and `503 ServiceUnavailable` when no front end takes
+    it. Daemon: a node with the gateway and no front end needs
+    `KYTHIRA_S3_FRONT_END_ENDPOINTS`; a gateway with a front end and the
+    setting hands its own prefixes to its front end in process; a front end
+    without the gateway serves only gateways' calls, on the internal
+    listener; front ends take the gateways' `KYTHIRA_S3_DOMAINS` and
+    `KYTHIRA_S3_WEBSITE_DOMAINS`, since they route each call again. Not
+    here: streaming. Both listeners and the internal hop still carry whole
+    bodies (up to `KYTHIRA_S3_MAX_REQUEST_BYTES`, objects read through a
+    gateway apart included), so the gateway collects the verified body
+    before it sends the call; the wire's frames are built for task 17b to
+    stream. A browser POST upload goes to the front end its bucket maps
+    to (its key is inside the form), so its write counts there rather than
+    on its key prefix's front end. An error the gateway answers (a bad signature) carries no CORS
+    headers, since the gateway does not read the bucket. Tests:
+    `s3_gateway_test` (the call's round trip and refusals, the route rule,
+    round trips through a gateway, bad payload hashes and chunk signatures
+    stopped at the gateway, trailers checked at the front end,
+    unauthenticated calls, a rate bucket shared by two gateways, affinity
+    stability, fail-over rules, the in-process local front end, the body
+    limit), `s3_layers_test` (the settings) and `s3_gateway_node_test` (a
+    gateway before two front ends over a metadata node: objects and a
+    website through the gateway, the route refused to a non-gateway
+    identity, a front end stopped with every prefix moving to the other,
+    503 with none left).
+
+- [ ] 17b. Streaming bodies
+  - The API listener hands the pipeline a request body as it arrives and
+    sends object reads as they are produced, instead of whole bodies
+  - The gateway forwards verified data frames to the front end as they are
+    released and the front end streams the answer back, so object bodies
+    are never buffered whole on any layer (Requirement 14.4); a call is
+    given to another front end only before any of its body was sent
+  - Tests: a body larger than the listeners' memory bound through a
+    co-located node and through a gateway apart, a bad chunk signature
+    midway committing nothing, and a front end lost mid-body
+  - _Requirements: 14.4_
 
 - [ ] 18. Blob nodes and placement changes
   - `blobs` role; placement map with epoch; rendezvous placement with copy

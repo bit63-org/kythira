@@ -36,17 +36,19 @@
 ///    (`KYTHIRA_S3_METADATA_ENDPOINTS`): it reaches the index through
 ///    `remote_metadata`, and writes chunks to the metadata nodes' blob
 ///    stores, which co-located placement puts them on (Requirement 15.1).
-///  - `gateway` without `front_end` hands each authenticated call to a front
-///    end over the internal transport, which is task 17's; until then the
-///    gateway runs with the front end.
+///  - `gateway` without `front_end` needs front-end endpoints
+///    (`KYTHIRA_S3_FRONT_END_ENDPOINTS`): it hands each authenticated call
+///    to the front end its prefix maps to over the internal transport
+///    (task 17, `s3_authenticated_call.hpp`).
 ///  - `metadata` without `blobs`, and `blobs` without `metadata`, need a
 ///    blob pool (the rendezvous placement of task 18): under co-located
 ///    placement a metadata node holds its groups' chunks itself.
 ///
-/// So task 16 serves the co-located node, a stateless front end (with or
-/// without the gateway) over metadata nodes, and a metadata node (with
-/// blobs) behind front ends; a node with `front_end` and `metadata` that is
-/// also given metadata endpoints runs `hybrid_metadata`.
+/// So the co-located node serves, as do a stand-alone gateway over front
+/// ends, a stateless front end (with or without the gateway) over metadata
+/// nodes, and a metadata node (with blobs) behind front ends; a node with
+/// `front_end` and `metadata` that is also given metadata endpoints runs
+/// `hybrid_metadata`.
 
 #include <kythira/s3/s3_placement.hpp>
 
@@ -147,6 +149,8 @@ struct layout {
     bool metadata_endpoints = false;
     /// The placement rule chunks are written under.
     placement_rule placement = placement_rule::co_located;
+    /// `KYTHIRA_S3_FRONT_END_ENDPOINTS` names at least one front end.
+    bool front_end_endpoints = false;
 };
 
 /// Why `l` cannot serve, or `nullopt` when it can (Kinesis Requirement 2.4,
@@ -156,10 +160,9 @@ struct layout {
     if (r.empty()) {
         return "a node needs at least one S3 role";
     }
-    if (r.has(role::gateway) && !r.has(role::front_end)) {
-        return "the gateway role without front_end would hand calls to front ends over the "
-               "internal transport, which is not built yet (s3-compatible-storage task 17); run "
-               "gateway together with front_end";
+    if (r.has(role::gateway) && !r.has(role::front_end) && !l.front_end_endpoints) {
+        return "the gateway role without front_end needs KYTHIRA_S3_FRONT_END_ENDPOINTS, the "
+               "front ends to hand authenticated calls to";
     }
     if (r.has(role::front_end) && !r.has(role::data) && !l.metadata_endpoints) {
         return "the front_end role without metadata needs KYTHIRA_S3_METADATA_ENDPOINTS, the "
@@ -183,6 +186,9 @@ struct layout {
 /// Path prefix of the metadata-layer routes (`s3_remote_metadata.hpp`).
 inline constexpr std::string_view metadata_route_prefix = "/_kythira/s3/metadata/v1/";
 
+/// Path prefix of the front-end routes (`s3_authenticated_call.hpp`).
+inline constexpr std::string_view front_end_route_prefix = "/_kythira/s3/fe/v1/";
+
 /// Path prefix of the routes between the members of an index group
 /// (`s3_raft_metadata.hpp`): a proposal or a read-index round sent to the
 /// leader, and a change log segment fetched from a peer.
@@ -199,9 +205,14 @@ inline constexpr std::string_view group_route_prefix = "/_kythira/s3/group/v1/";
 ///    worker read, write, list and delete chunks) and blob nodes (moves
 ///    between placements, task 18).
 ///
-/// The gateway calls neither: it reaches the front end only.
+///  - the front-end routes: gateways only. The front end believes the
+///    principal an authenticated call names, so nothing else may hand one
+///    over.
+///
+/// The gateway calls only the front-end routes.
 [[nodiscard]] inline auto internal_route_rules() -> std::vector<layers::route_rule> {
     return {
+        {std::string(front_end_route_prefix), role_set{role::gateway}},
         {std::string(metadata_route_prefix), role_set{role::front_end, role::data}},
         {std::string(group_route_prefix), role_set{role::data}},
         {std::string(chunk_service_prefix), role_set{role::front_end, role::data, role::segments}},

@@ -382,6 +382,96 @@ def split(binary, work):
                 p.wait(timeout=30)
 
 
+def gateway_apart(binary, work):
+    print("apart: a gateway in front of two front ends over a metadata node")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    ca, certs = make_certs(work, (("meta", "data,segments"), ("fe1", "front_end"),
+                                  ("fe2", "front_end"), ("gw", "gateway")), cluster="apart")
+    keys = keys_file(work)
+    internal = {name: free_port() for name in ("meta", "fe1", "fe2")}
+
+    def tls(name):
+        return {
+            "KYTHIRA_S3_NODE_ID": name,
+            "KYTHIRA_S3_CLUSTER": "apart",
+            "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[name][0],
+            "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[name][1],
+            "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+            "KYTHIRA_S3_DATA_DIR": os.path.join(work, "apart-" + name),
+        }
+
+    meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "metadata,blobs",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal['meta']}"}
+
+    def front_env(name):
+        # A front end routes the request again, so it takes the gateway's
+        # domains.
+        return {**tls(name), "KYTHIRA_S3_ROLES": "front_end",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[name]}",
+                "KYTHIRA_S3_DOMAINS": DOMAIN,
+                "KYTHIRA_S3_WEBSITE_DOMAINS": WEBSITE_DOMAIN,
+                "KYTHIRA_S3_STATIC_KEYS_FILE": keys,
+                "KYTHIRA_S3_METADATA_ENDPOINTS": f"meta=https://127.0.0.1:{internal['meta']}"}
+
+    port, website_port = free_port(), free_port()
+    gw_env = {**tls("gw"), "KYTHIRA_S3_ROLES": "gateway",
+              "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+              "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+              "KYTHIRA_S3_DOMAINS": DOMAIN,
+              "KYTHIRA_S3_WEBSITE_LISTEN": f"127.0.0.1:{website_port}",
+              "KYTHIRA_S3_WEBSITE_DOMAINS": WEBSITE_DOMAIN,
+              "KYTHIRA_S3_STATIC_KEYS_FILE": keys,
+              "KYTHIRA_S3_FRONT_END_ENDPOINTS":
+                  f"fe1=https://127.0.0.1:{internal['fe1']},fe2=https://127.0.0.1:{internal['fe2']}"}
+    procs = {}
+    try:
+        procs["meta"] = start(binary, meta_env, os.path.join(work, "apart-meta.log"))
+        wait_for(internal["meta"], procs["meta"], "the metadata node")
+        for name in ("fe1", "fe2"):
+            procs[name] = start(binary, front_env(name), os.path.join(work, f"apart-{name}.log"))
+            wait_for(internal[name], procs[name], f"front end {name}")
+        procs["gw"] = start(binary, gw_env, os.path.join(work, "apart-gw.log"))
+        wait_for(port, procs["gw"], "the gateway")
+        object_round_trip(port, "apart")
+        website(port, website_port, "apartsite")
+
+        call = "/_kythira/s3/fe/v1/call"
+        status, _ = internal_call(internal["fe1"], ca, certs["meta"], call)
+        check(status == 403, "only a gateway identity may hand a front end a call")
+        status, _ = internal_call(internal["fe1"], ca, certs["gw"], call)
+        check(status == 400, "a gateway's malformed call is refused as malformed")
+
+        keys_by_prefix = [f"p{i}/k" for i in range(12)]
+        for key in keys_by_prefix:
+            status, _, _ = request(port, "PUT", f"/apart/{key}", key.encode())
+            check(status == 200, f"PutObject {key} through the gateway")
+        procs["fe1"].terminate()
+        procs["fe1"].wait(timeout=30)
+        for key in keys_by_prefix:
+            status, _, data = request(port, "GET", f"/apart/{key}")
+            check(status == 200 and data == key.encode(),
+                  f"GetObject {key} with front end fe1 gone moves to fe2")
+        procs["fe2"].terminate()
+        procs["fe2"].wait(timeout=30)
+        status, _, data = request(port, "GET", f"/apart/{keys_by_prefix[0]}")
+        check(status == 503 and b"<Code>ServiceUnavailable</Code>" in data,
+              "with no front end left the gateway answers 503 ServiceUnavailable")
+        forged = {"Authorization": "AWS4-HMAC-SHA256 Credential=AKIDNOBODY/20261128/"
+                                   f"{REGION}/s3/aws4_request, SignedHeaders=host, "
+                                   "Signature=" + "0" * 64}
+        status, _, data = request(port, "GET", f"/apart/{keys_by_prefix[0]}", headers=forged,
+                                  signed=False)
+        check(status in (400, 403) and b"ServiceUnavailable" not in data,
+              "a request whose signature fails is answered by the gateway alone")
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=30)
+
+
 def until(what, fn, budget=30):
     """Retries `fn` until it returns true (a node answering 503 while its
     group elects a leader), then checks it."""
@@ -516,7 +606,7 @@ def raft_cluster(binary, work):
 def refused_layouts(binary, work):
     print("layouts refused at start")
     for env, needle in (
-        ({"KYTHIRA_S3_ROLES": "gateway"}, b"task 17"),
+        ({"KYTHIRA_S3_ROLES": "gateway"}, b"KYTHIRA_S3_FRONT_END_ENDPOINTS"),
         ({"KYTHIRA_S3_ROLES": "front_end", "KYTHIRA_S3_INSECURE_PLAINTEXT": "1"},
          b"KYTHIRA_S3_METADATA_ENDPOINTS"),
         ({"KYTHIRA_S3_ROLES": "metadata"}, b"task 18"),
@@ -539,6 +629,7 @@ def main():
         refused_layouts(binary, work)
         colocated(binary, work)
         split(binary, work)
+        gateway_apart(binary, work)
         help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
         if b"runs the index on Raft" in help_text:
             raft_cluster(binary, work)
