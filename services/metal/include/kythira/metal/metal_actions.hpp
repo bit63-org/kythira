@@ -1,0 +1,144 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file metal_actions.hpp
+/// @brief The admin API's operations, its `metal:` IAM action table and
+///        its static-key roles (.kiro/specs/metal-host-lifecycle/ task 3,
+///        Requirements 2.1-2.2).
+///
+/// The API is Kythira's own: no AWS API manages a provider's hosts, so
+/// none is emulated. It is spoken the way the AWS JSON services are, so
+/// every SigV4 client works: `POST /` with `Content-Type:
+/// application/x-amz-json-1.1`, `X-Amz-Target: KythiraMetal_20261127.<Op>`
+/// and a JSON body, signed for the service `metal`.
+///
+/// Host operations act on `arn:<partition>:metal:<region>:<account>:host/<id>`
+/// (the caller's account: hosts belong to the provider, so the account is
+/// whose policy decides, not an owner). `RegisterHost`, `DescribeHosts`
+/// and the catalog operations act on `*`.
+
+#include <raft/aws_request_authorizer.hpp>
+#include <raft/static_key_authorizer.hpp>
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace kythira::metal {
+
+inline constexpr std::string_view api_target_prefix = "KythiraMetal_20261127.";
+inline constexpr std::string_view api_content_type = "application/x-amz-json-1.1";
+/// The SigV4 credential-scope service and the IAM action prefix.
+inline constexpr std::string_view api_service = "metal";
+
+enum class api_operation : std::uint8_t {
+    // Requirement 2.2.
+    register_host,
+    update_host,
+    describe_hosts,
+    describe_host_events,
+    open_enrollment_window,
+    provision_host,
+    reprovision_host,
+    cordon_host,
+    uncordon_host,
+    drain_host,
+    deprovision_host,
+    declare_host_lost,
+    retire_host,
+    // The registry's catalog: images, boot nodes, unclaimed reports.
+    put_image,
+    delete_image,
+    describe_images,
+    put_boot_node,
+    remove_boot_node,
+    describe_boot_nodes,
+    describe_unclaimed_hosts,
+    discard_unclaimed_host,
+};
+
+struct api_operation_info {
+    api_operation op;
+    std::string_view name;
+    /// Changes the registry, so it takes a client token (Requirement 2.3).
+    bool mutating;
+    /// Acts on one host's ARN rather than `*`.
+    bool on_host;
+};
+
+inline constexpr std::array<api_operation_info, 21> api_operations = {{
+    {api_operation::register_host, "RegisterHost", true, false},
+    {api_operation::update_host, "UpdateHost", true, true},
+    {api_operation::describe_hosts, "DescribeHosts", false, false},
+    {api_operation::describe_host_events, "DescribeHostEvents", false, true},
+    {api_operation::open_enrollment_window, "OpenEnrollmentWindow", true, true},
+    {api_operation::provision_host, "ProvisionHost", true, true},
+    {api_operation::reprovision_host, "ReprovisionHost", true, true},
+    {api_operation::cordon_host, "CordonHost", true, true},
+    {api_operation::uncordon_host, "UncordonHost", true, true},
+    {api_operation::drain_host, "DrainHost", true, true},
+    {api_operation::deprovision_host, "DeprovisionHost", true, true},
+    {api_operation::declare_host_lost, "DeclareHostLost", true, true},
+    {api_operation::retire_host, "RetireHost", true, true},
+    {api_operation::put_image, "PutImage", true, false},
+    {api_operation::delete_image, "DeleteImage", true, false},
+    {api_operation::describe_images, "DescribeImages", false, false},
+    {api_operation::put_boot_node, "PutBootNode", true, false},
+    {api_operation::remove_boot_node, "RemoveBootNode", true, false},
+    {api_operation::describe_boot_nodes, "DescribeBootNodes", false, false},
+    {api_operation::describe_unclaimed_hosts, "DescribeUnclaimedHosts", false, false},
+    {api_operation::discard_unclaimed_host, "DiscardUnclaimedHost", true, false},
+}};
+
+[[nodiscard]] constexpr auto find_operation(std::string_view name) noexcept
+    -> std::optional<api_operation_info> {
+    for (const auto& o : api_operations) {
+        if (o.name == name) {
+            return o;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr auto info(api_operation op) noexcept -> const api_operation_info& {
+    return api_operations[static_cast<std::size_t>(op)];
+}
+
+inline constexpr std::string_view host_arn_template =
+    "arn:${Partition}:metal:${Region}:${Account}:host/${HostId}";
+
+[[nodiscard]] inline auto host_arn(std::string_view partition, std::string_view region,
+                                   std::string_view account, std::uint64_t host_id) -> std::string {
+    return "arn:" + std::string(partition) + ":metal:" + std::string(region) + ":" +
+           std::string(account) + ":host/" + std::to_string(host_id);
+}
+
+/// The `metal` actions, for `iam_evaluator::add_actions`.
+[[nodiscard]] inline auto metal_actions() -> aws_auth::aws_action_table {
+    aws_auth::aws_action_table t;
+    t.service_prefix = std::string(api_service);
+    for (const auto& o : api_operations) {
+        t.actions.push_back(
+            {std::string(o.name), {o.on_host ? std::string(host_arn_template) : "*"}, {}});
+    }
+    return t;
+}
+
+/// Static-key roles: `read_only` describes; `read_write` also runs the
+/// host lifecycle; the catalog (images, boot nodes) needs `admin`.
+[[nodiscard]] inline auto metal_static_roles() -> aws_auth::static_role_table {
+    aws_auth::static_role_table t;
+    t.service_prefix = std::string(api_service);
+    t.read_only = {"Describe*"};
+    t.read_write = {"RegisterHost",    "UpdateHost",      "OpenEnrollmentWindow",
+                    "ProvisionHost",   "ReprovisionHost", "CordonHost",
+                    "UncordonHost",    "DrainHost",       "DeprovisionHost",
+                    "DeclareHostLost", "RetireHost",      "DiscardUnclaimedHost"};
+    return t;
+}
+
+}  // namespace kythira::metal

@@ -519,6 +519,64 @@ BOOST_AUTO_TEST_CASE(enrollment_records_the_certificate_and_pins_firmware_once) 
     BOOST_TEST(h.sm.host(id)->certificate_serial == "04");
 }
 
+BOOST_AUTO_TEST_CASE(goals_end_when_the_host_arrives) {
+    harness h;
+    const auto id = h.reach(registered, 1);
+    auto goal = [&](m::host_goal g) {
+        return h.run(m::set_goal_command{.host_id = id, .goal = g});
+    };
+    BOOST_TEST((goal(m::host_goal::drained).status == m::registry_status::wrong_state));
+    BOOST_TEST_REQUIRE(goal(m::host_goal::in_service).ok());
+    BOOST_TEST(goal(m::host_goal::in_service).existing);
+    BOOST_TEST((h.sm.host(id)->events.back().kind == m::event_kind::goal));
+    h.walk(id, {discovered, booting, enrolling, checking, ready});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::in_service));
+    h.walk(id, {in_service});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+
+    // Reprovision survives a cordon and uncordon, and ends at in_service
+    // only after booting again.
+    BOOST_TEST_REQUIRE(goal(m::host_goal::reprovision).ok());
+    h.walk(id, {cordoned, in_service});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::reprovision));
+    h.walk(id, {cordoned, draining, drained, booting, enrolling, checking, ready, in_service});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+
+    BOOST_TEST_REQUIRE(goal(m::host_goal::drained).ok());
+    h.walk(id, {cordoned, draining, drained});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+    BOOST_TEST_REQUIRE(goal(m::host_goal::retired).ok());
+    h.walk(id, {wiping, retired});
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+    BOOST_TEST((goal(m::host_goal::none).status == m::registry_status::wrong_state));
+
+    // A lost host retires by a transition, not a goal.
+    const auto lost_id = h.reach(lost, 2);
+    BOOST_TEST(
+        (h.run(m::set_goal_command{.host_id = lost_id, .goal = m::host_goal::retired}).status ==
+         m::registry_status::wrong_state));
+}
+
+BOOST_AUTO_TEST_CASE(enrollment_windows_close_at_enrollment) {
+    harness h;
+    const auto id = h.reach(discovered, 1);
+    BOOST_TEST((h.run(m::open_window_command{.host_id = id, .duration_ms = 0}).status ==
+                m::registry_status::invalid_parameter));
+    BOOST_TEST((
+        h.run(m::open_window_command{.host_id = id, .duration_ms = m::max_enrollment_window_ms + 1})
+            .status == m::registry_status::invalid_parameter));
+    BOOST_TEST_REQUIRE(h.run(m::open_window_command{.host_id = id, .duration_ms = 600'000}).ok());
+    BOOST_TEST(h.sm.host(id)->window_expires_ms == h.now + 600'000);
+    h.walk(id, {booting, enrolling, checking});
+    BOOST_TEST(h.sm.host(id)->window_expires_ms == 0);
+    BOOST_TEST((h.run(m::open_window_command{.host_id = id, .duration_ms = 600'000}).status ==
+                m::registry_status::wrong_state));
+    // Antikythera hosts enroll only with a TPM.
+    const auto vm = h.register_machine(2, m::host_role::vm_host).id;
+    BOOST_TEST((h.run(m::open_window_command{.host_id = vm, .duration_ms = 600'000}).status ==
+                m::registry_status::invalid_parameter));
+}
+
 BOOST_AUTO_TEST_CASE(images_and_boot_nodes) {
     harness h;
     m::put_image_command img{.name = "khold-2026.11",
@@ -686,6 +744,9 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                  .ek_hash = hash_of(1),
                                                  .boot_node = "bn"});
     ops.emplace_back(m::discard_unclaimed_command{.mac = mac_of(1)});
+    ops.emplace_back(
+        m::set_goal_command{.host_id = 3, .goal = m::host_goal::retired, .expected_version = 4});
+    ops.emplace_back(m::open_window_command{.host_id = 3, .duration_ms = 60'000});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 1);
 
     std::mt19937_64 rng(42);

@@ -1,0 +1,1151 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file metal_api.hpp
+/// @brief The admin API: every call of Requirement 2.2 against the host
+///        registry, authenticated with SigV4 and authorized with `metal:`
+///        actions (.kiro/specs/metal-host-lifecycle/ task 3, Requirements
+///        2.1-2.5).
+///
+/// Transport-free, like the HSM's admin API: the gateway's HTTPS listener
+/// hands each request to `metal_api::handle` and writes back the status
+/// and body. The registry is reached through `registry_access`, which the
+/// node backs with its Raft group and the tests with a local state machine.
+///
+/// - **Authentication and authorization.** The request's SigV4 signature
+///   names the caller (`aws_request_authorizer`: static keys, Kythira IAM
+///   or both); the caller needs `metal:<Operation>` on the host's ARN, or
+///   on `*` for the operations that name no host (`metal_actions.hpp`).
+/// - **Client tokens** (Requirement 2.3). A mutating call may carry
+///   `ClientToken` (at most 64 characters); a retry with it answers the
+///   first result. The registry keeps the token (registry.hpp), scoped to
+///   the caller: what it stores is the SHA-256 of the caller's ARN and the
+///   token, so two callers' tokens never meet.
+/// - **BMC credentials** (Requirement 2.5). `Power.Credentials` is sealed
+///   with KMS (`credential_sealer`) before anything is proposed, so the
+///   Raft log and the registry hold ciphertext only. No answer carries
+///   them (a host shows `HasCredentials`), and nothing here logs a request
+///   body. Without a sealer, a request carrying credentials is refused.
+/// - **Lifecycle calls.** `CordonHost`, `UncordonHost`, `DeclareHostLost`
+///   and `RetireHost` are transitions the operator makes directly.
+///   `ProvisionHost`, `ReprovisionHost`, `DrainHost` and `DeprovisionHost`
+///   set the host's goal, which the workflow engine (task 4) drives the
+///   host towards; the call answers once the goal is committed.
+///
+/// Answers are AWS-JSON style: 200 with a JSON object, or
+/// `{"__type": <code>, "message": ...}` with 400 (malformed, a rule
+/// broken), 403 (signature or policy), 404 (no such host, image, boot node
+/// or operation), 409 (wrong state, stale version, identity or name in
+/// use), 429 (the unclaimed table is full), or 503 (the registry could not
+/// commit: the change may still have happened; retry with the same token).
+
+#include <kythira/metal/enrollment_json.hpp>
+#include <kythira/metal/metal_actions.hpp>
+#include <kythira/metal/registry.hpp>
+
+#include <raft/aws_request_authorizer.hpp>
+#include <raft/module_interfaces.hpp>
+#include <raft/sigv4_verifier.hpp>
+
+#include <boost/json.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace kythira::metal {
+
+// ---- what the API runs on ----------------------------------------------------
+
+/// The registry as the API reaches it.
+class registry_access {
+public:
+    registry_access() = default;
+    registry_access(const registry_access&) = delete;
+    auto operator=(const registry_access&) -> registry_access& = delete;
+    registry_access(registry_access&&) = delete;
+    auto operator=(registry_access&&) -> registry_access& = delete;
+    virtual ~registry_access() = default;
+
+    /// Proposes `command` and waits for it to commit. Nothing when it did
+    /// not commit in time (it may still commit later).
+    [[nodiscard]] virtual auto propose(const registry_command& command)
+        -> std::optional<registry_result> = 0;
+    /// Calls `f` with a registry that has applied every committed entry
+    /// this caller has seen; false when none is reachable.
+    [[nodiscard]] virtual auto read(const std::function<void(const registry_state_machine<>&)>& f)
+        -> bool = 0;
+};
+
+/// A registry in this process: the tests', and a single node's.
+class local_registry final : public registry_access {
+public:
+    [[nodiscard]] auto propose(const registry_command& command)
+        -> std::optional<registry_result> override {
+        const std::scoped_lock lock(_mutex);
+        return decode_result(_sm.apply(encode_command(command), ++_index));
+    }
+    [[nodiscard]] auto read(const std::function<void(const registry_state_machine<>&)>& f)
+        -> bool override {
+        const std::scoped_lock lock(_mutex);
+        f(_sm);
+        return true;
+    }
+
+private:
+    std::mutex _mutex;
+    registry_state_machine<> _sm;
+    std::uint64_t _index = 0;
+};
+
+/// Seals BMC credentials before they are committed (Requirement 2.5).
+class credential_sealer {
+public:
+    credential_sealer() = default;
+    credential_sealer(const credential_sealer&) = delete;
+    auto operator=(const credential_sealer&) -> credential_sealer& = delete;
+    credential_sealer(credential_sealer&&) = delete;
+    auto operator=(credential_sealer&&) -> credential_sealer& = delete;
+    virtual ~credential_sealer() = default;
+
+    /// The ciphertext of `plaintext`, sealed for `who`; or why not.
+    [[nodiscard]] virtual auto seal(const aws_auth::principal_context& who,
+                                    std::string_view plaintext) -> tpm2::decoded<bytes> = 0;
+};
+
+/// The encryption context every BMC credential is sealed under, so a key
+/// policy can allow the metal module and nothing else to unseal it.
+inline constexpr std::string_view bmc_encryption_context_key = "kythira:metal:purpose";
+inline constexpr std::string_view bmc_encryption_context_value = "bmc-credentials";
+
+/// `credential_sealer` over KMS `Encrypt` with one key (the co-located
+/// KMS's in-process client or `kms_https_endpoint`), as the operator who
+/// registered the host, through the service `metal`.
+class kms_credential_sealer final : public credential_sealer {
+public:
+    kms_credential_sealer(service_node::kms_endpoint& kms, std::string key_id)
+        : _kms(kms), _key_id(std::move(key_id)) {}
+
+    [[nodiscard]] auto seal(const aws_auth::principal_context& who, std::string_view plaintext)
+        -> tpm2::decoded<bytes> override {
+        using result = tpm2::decoded<bytes>;
+        const tpm2::byte_view raw(reinterpret_cast<const std::uint8_t*>(plaintext.data()),
+                                  plaintext.size());
+        boost::json::object body{
+            {"KeyId", _key_id},
+            {"Plaintext", base64_encode(raw)},
+            {"EncryptionContext",
+             boost::json::object{{bmc_encryption_context_key, bmc_encryption_context_value}}}};
+        service_node::kms_request req{.operation = "Encrypt",
+                                      .body = boost::json::serialize(body),
+                                      .principal = who,
+                                      .via_service = std::string(api_service),
+                                      .source_ip = {}};
+        const auto res = _kms.call(service_node::caller{.module = std::string(api_service),
+                                                        .principal = who.arn,
+                                                        .account = who.account,
+                                                        .source_request_id = {}},
+                                   req);
+        if (res.status != 200) {
+            return result::fail("KMS refused to seal the BMC credentials (HTTP " +
+                                std::to_string(res.status) + ")");
+        }
+        boost::system::error_code ec;
+        auto v = boost::json::parse(res.body, ec);
+        if (ec || !v.is_object() || !v.as_object().contains("CiphertextBlob") ||
+            !v.as_object().at("CiphertextBlob").is_string()) {
+            return result::fail("KMS answered Encrypt without a ciphertext");
+        }
+        return base64_decode(v.as_object().at("CiphertextBlob").as_string());
+    }
+
+private:
+    service_node::kms_endpoint& _kms;
+    std::string _key_id;
+};
+
+// ---- the API -------------------------------------------------------------------
+
+struct api_request {
+    std::string method;
+    std::string path;
+    std::string query;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+};
+
+struct api_response {
+    int status = 200;
+    std::string body;
+};
+
+struct metal_api_config {
+    std::string partition = "aws";
+    std::string region = "us-east-1";
+    /// The longest client token taken.
+    std::size_t max_client_token = 64;
+};
+
+namespace api_detail {
+
+namespace json = boost::json;
+
+[[nodiscard]] inline auto hex(const bytes& b) -> std::string {
+    static constexpr std::string_view digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(b.size() * 2);
+    for (const auto c : b) {
+        out.push_back(digits[c >> 4U]);
+        out.push_back(digits[c & 0xFU]);
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto unhex(std::string_view s) -> std::optional<bytes> {
+    if (s.size() % 2 != 0) {
+        return std::nullopt;
+    }
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    };
+    bytes out;
+    out.reserve(s.size() / 2);
+    for (std::size_t i = 0; i < s.size(); i += 2) {
+        const int hi = nibble(s[i]);
+        const int lo = nibble(s[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return std::nullopt;
+        }
+        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+    }
+    return out;
+}
+
+template<typename E, std::size_t N>
+[[nodiscard]] auto parse_enum(std::string_view s, const std::array<E, N>& values)
+    -> std::optional<E> {
+    for (const auto v : values) {
+        if (to_string(v) == s) {
+            return v;
+        }
+    }
+    return std::nullopt;
+}
+
+inline constexpr std::array<host_class, 2> classes = {host_class::storage, host_class::diskless};
+inline constexpr std::array<host_role, 3> roles = {host_role::khold, host_role::s3_storage,
+                                                   host_role::vm_host};
+inline constexpr std::array<host_kind, 2> kinds = {host_kind::linux_host, host_kind::antikythera};
+inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, power_driver::redfish,
+                                                        power_driver::ipmi, power_driver::manual,
+                                                        power_driver::simulated};
+
+[[nodiscard]] inline auto event_kind_name(event_kind k) -> std::string_view {
+    switch (k) {
+        case event_kind::registered:
+            return "registered";
+        case event_kind::updated:
+            return "updated";
+        case event_kind::transition:
+            return "transition";
+        case event_kind::certificate:
+            return "certificate";
+        case event_kind::goal:
+            return "goal";
+        case event_kind::enrollment_window:
+            return "enrollment_window";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline auto seconds(std::int64_t ms) -> double {
+    return static_cast<double>(ms) / 1000.0;
+}
+
+/// A host as the API shows it: never its BMC credentials.
+[[nodiscard]] inline auto host_json(const host_record& h, std::string_view arn) -> json::object {
+    json::array macs;
+    for (const auto& m : h.identity.macs) {
+        macs.emplace_back(m);
+    }
+    json::object identity{{"Macs", std::move(macs)}};
+    if (!h.identity.ek_hash.empty()) {
+        identity["EkHash"] = hex(h.identity.ek_hash);
+    }
+    if (!h.identity.serial.empty()) {
+        identity["Serial"] = h.identity.serial;
+    }
+    json::object power{{"Driver", to_string(h.power.driver)},
+                       {"HasCredentials", !h.power.credentials.empty()}};
+    if (!h.power.address.empty()) {
+        power["Address"] = h.power.address;
+    }
+    if (!h.power.certificate_pin.empty()) {
+        power["CertificatePin"] = hex(h.power.certificate_pin);
+    }
+    json::object o{{"HostId", h.host_id},
+                   {"Arn", arn},
+                   {"Version", h.version},
+                   {"Class", to_string(h.cls)},
+                   {"Role", to_string(h.role)},
+                   {"Kind", to_string(h.kind)},
+                   {"State", to_string(h.state)},
+                   {"Goal", to_string(h.goal)},
+                   {"Identity", std::move(identity)},
+                   {"Power", std::move(power)},
+                   {"CreatedAt", seconds(h.created_ms)}};
+    if (h.state == host_state::failed) {
+        o["FailedFrom"] = to_string(h.failed_from);
+        o["FailureReason"] = h.failure_reason;
+    }
+    if (h.image_id != 0) {
+        o["ImageId"] = h.image_id;
+    }
+    if (!h.boot_node.empty()) {
+        o["BootNode"] = h.boot_node;
+    }
+    if (!h.certificate_serial.empty()) {
+        o["CertificateSerial"] = h.certificate_serial;
+    }
+    if (!h.pinned_pcrs.empty()) {
+        json::object pcrs;
+        for (const auto& [i, v] : h.pinned_pcrs) {
+            pcrs[std::to_string(i)] = hex(v);
+        }
+        o["PinnedPcrs"] = std::move(pcrs);
+    }
+    if (h.window_expires_ms != 0) {
+        o["EnrollmentWindowExpiresAt"] = seconds(h.window_expires_ms);
+    }
+    return o;
+}
+
+[[nodiscard]] inline auto error_body(std::string_view code, std::string_view message)
+    -> std::string {
+    return json::serialize(json::object{{"__type", code}, {"message", message}});
+}
+
+}  // namespace api_detail
+
+template<aws_auth::aws_request_authorizer Authorizer> class metal_api {
+public:
+    /// `sealer` may be null: the API then refuses BMC credentials.
+    metal_api(Authorizer& auth, registry_access& registry, credential_sealer* sealer,
+              metal_api_config config = {})
+        : _auth(auth), _registry(registry), _sealer(sealer), _config(std::move(config)) {}
+
+    [[nodiscard]] auto handle(const api_request& req) -> api_response {
+        if (req.path != "/") {
+            return error(404, "UnknownOperationException", "no such path");
+        }
+        if (req.method != "POST") {
+            return error(405, "MethodNotAllowedException", "the API takes POST");
+        }
+        const auto target = header(req, "x-amz-target");
+        if (!target.starts_with(api_target_prefix)) {
+            return error(400, "UnknownOperationException",
+                         "X-Amz-Target must name a KythiraMetal_20261127 operation");
+        }
+        const auto info = find_operation(target.substr(api_target_prefix.size()));
+        if (!info) {
+            return error(400, "UnknownOperationException",
+                         "no operation " + std::string(target.substr(api_target_prefix.size())));
+        }
+        sigv4::service_rules rules;
+        rules.service = std::string(api_service);
+        rules.protocol = sigv4::error_protocol::json;
+        rules.regions = {_config.region};
+        const auto who = _auth.authenticate(sigv4::request{req.method, req.path, req.query,
+                                                           req.headers, std::string_view(req.body)},
+                                            rules);
+        if (!who) {
+            return error(who.error().http_status, who.error().code, who.error().message);
+        }
+        auto body = req.body.empty() ? std::string("{}") : req.body;
+        auto parsed = detail::parse_object(body);
+        if (!parsed) {
+            return error(400, "SerializationException", parsed.error());
+        }
+        call c{.who = *who, .info = *info, .in = detail::fields(parsed.value(), "")};
+        return dispatch(c);
+    }
+
+private:
+    struct call {
+        aws_auth::principal_context who;
+        api_operation_info info;
+        detail::fields in;
+        std::string token;
+    };
+
+    [[nodiscard]] static auto header(const api_request& req, std::string_view name)
+        -> std::string_view {
+        for (const auto& [k, v] : req.headers) {
+            if (k.size() == name.size() &&
+                std::equal(k.begin(), k.end(), name.begin(), [](char a, char b) {
+                    return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == b;
+                })) {
+                return v;
+            }
+        }
+        return {};
+    }
+
+    [[nodiscard]] static auto error(int status, std::string_view code, std::string_view message)
+        -> api_response {
+        return {status, api_detail::error_body(code, message)};
+    }
+    [[nodiscard]] static auto ok(const boost::json::object& o) -> api_response {
+        return {200, boost::json::serialize(o)};
+    }
+    [[nodiscard]] static auto invalid(std::string_view message) -> api_response {
+        return error(400, "ValidationException", message);
+    }
+
+    [[nodiscard]] auto arn(const call& c, std::uint64_t host_id) const -> std::string {
+        return host_arn(_config.partition, _config.region, c.who.account, host_id);
+    }
+
+    /// Authorizes `c` on `resource`; nothing when allowed.
+    [[nodiscard]] auto deny(const call& c, const std::string& resource)
+        -> std::optional<api_response> {
+        aws_auth::authz_request r;
+        r.action = std::string(api_service) + ":" + std::string(c.info.name);
+        r.resource = resource;
+        r.region = _config.region;
+        const auto d = _auth.authorize(c.who, r);
+        if (!d.allowed) {
+            return error(403, "AccessDeniedException",
+                         "User: " + c.who.arn + " is not authorized to perform: " + r.action +
+                             " on resource: " + resource);
+        }
+        return std::nullopt;
+    }
+
+    /// Reads `ClientToken` and scopes it to the caller; nothing when it is
+    /// well formed.
+    [[nodiscard]] auto take_token(call& c) -> std::optional<api_response> {
+        const auto token = c.in.string("ClientToken", false);
+        if (token.empty()) {
+            return std::nullopt;
+        }
+        if (token.size() > _config.max_client_token) {
+            return invalid("ClientToken is longer than " +
+                           std::to_string(_config.max_client_token) + " characters");
+        }
+        const std::string scoped = c.who.arn + "\n" + token;
+        c.token = api_detail::hex(tpm2::digest(
+            tpm2::alg::sha256,
+            tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(scoped.data()), scoped.size())));
+        return std::nullopt;
+    }
+
+    /// Proposes `op` and maps the registry's answer; `on_ok` builds the
+    /// body.
+    template<typename OnOk>
+    [[nodiscard]] auto commit(const call& c, registry_operation op, std::string_view token_suffix,
+                              OnOk&& on_ok) -> api_response {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+        registry_command cmd{
+            .now_ms = now,
+            .client_token =
+                c.token.empty() ? std::string() : c.token.substr(0, 60) + std::string(token_suffix),
+            .actor = c.who.arn,
+            .op = std::move(op)};
+        const auto r = _registry.propose(cmd);
+        if (!r) {
+            return error(503, "ServiceUnavailableException",
+                         "the registry did not commit in time; the change may still take "
+                         "effect, retry with the same ClientToken");
+        }
+        return answer(*r, std::forward<OnOk>(on_ok));
+    }
+
+    template<typename OnOk>
+    [[nodiscard]] static auto answer(const registry_result& r, OnOk&& on_ok) -> api_response {
+        switch (r.status) {
+            case registry_status::ok:
+                return ok(on_ok(r));
+            case registry_status::invalid_parameter:
+                return invalid(r.detail);
+            case registry_status::not_found:
+                return error(404, "ResourceNotFoundException", r.detail);
+            case registry_status::wrong_state:
+            case registry_status::transition_not_allowed:
+                return error(409, "IncorrectStateException", r.detail);
+            case registry_status::version_mismatch:
+                return error(409, "ConflictException", r.detail);
+            case registry_status::identity_in_use:
+                return error(409, "IdentityInUseException", r.detail);
+            case registry_status::image_exists:
+                return error(409, "ImageExistsException", r.detail);
+            case registry_status::in_use:
+                return error(409, "ResourceInUseException", r.detail);
+            case registry_status::token_mismatch:
+                return error(400, "IdempotentParameterMismatchException", r.detail);
+            case registry_status::full:
+                return error(429, "LimitExceededException", r.detail);
+            case registry_status::invalid:
+                break;
+        }
+        return error(500, "InternalFailure", r.detail);
+    }
+
+    [[nodiscard]] static auto host_answer(const registry_result& r) -> boost::json::object {
+        return {{"HostId", r.id}, {"Version", r.version}, {"State", to_string(r.state)}};
+    }
+
+    /// The host as the registry has it now; nothing when unknown or the
+    /// registry is unreachable (`failure` says which).
+    [[nodiscard]] auto current(std::uint64_t id, api_response& failure)
+        -> std::optional<host_record> {
+        std::optional<host_record> out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                if (const auto* h = sm.host(id)) {
+                    out = *h;
+                }
+            })) {
+            failure = error(503, "ServiceUnavailableException", "the registry is unreachable");
+            return std::nullopt;
+        }
+        if (!out) {
+            failure = error(404, "ResourceNotFoundException", "no host " + std::to_string(id));
+        }
+        return out;
+    }
+
+    // ---- request pieces ---------------------------------------------------
+
+    [[nodiscard]] static auto parse_identity(detail::fields& in, host_identity& out)
+        -> std::string {
+        const auto* o = in.object("Identity");
+        if (o == nullptr) {
+            return "Identity must be an object with Macs";
+        }
+        detail::fields f(*o, "Identity.");
+        const auto ek = f.string("EkHash", false);
+        if (!ek.empty()) {
+            auto b = api_detail::unhex(ek);
+            if (!b || b->size() != 32) {
+                return "Identity.EkHash is not a SHA-256 in hex";
+            }
+            out.ek_hash = std::move(*b);
+        }
+        if (const auto* macs = f.array("Macs")) {
+            for (const auto& m : *macs) {
+                if (!m.is_string()) {
+                    return "Identity.Macs holds a non-string";
+                }
+                auto c = canonical_mac(m.as_string());
+                if (!c) {
+                    return "Identity.Macs: " + std::string(m.as_string()) + " is not a MAC address";
+                }
+                out.macs.push_back(std::move(*c));
+            }
+        }
+        out.serial = f.string("Serial", false);
+        return f.finish();
+    }
+
+    /// `Power`, sealing any credentials; `keep` is the current credential
+    /// ciphertext, kept when the request names none.
+    [[nodiscard]] auto parse_power(const call& c, const boost::json::object& o, power_settings& out,
+                                   const bytes& keep) -> std::string {
+        detail::fields f(o, "Power.");
+        const auto driver = api_detail::parse_enum(f.string("Driver"), api_detail::drivers);
+        if (!driver) {
+            return f.finish().empty() ? "Power.Driver is not helm, redfish, ipmi, manual or "
+                                        "simulated"
+                                      : f.finish();
+        }
+        out.driver = *driver;
+        out.address = f.string("Address", false);
+        const auto pin = f.string("CertificatePin", false);
+        if (!pin.empty()) {
+            auto b = api_detail::unhex(pin);
+            if (!b || b->size() != 32) {
+                return "Power.CertificatePin is not a SHA-256 in hex";
+            }
+            out.certificate_pin = std::move(*b);
+        }
+        out.credentials = keep;
+        if (f.has("Credentials")) {
+            const auto* cred = f.object("Credentials");
+            if (cred == nullptr) {
+                return f.finish();
+            }
+            detail::fields cf(*cred, "Power.Credentials.");
+            const auto user = cf.string("Username");
+            const auto pass = cf.string("Password");
+            if (auto e = cf.finish(); !e.empty()) {
+                return e;
+            }
+            if (_sealer == nullptr) {
+                return "BMC credentials need a KMS key for sealing, and none is configured";
+            }
+            const auto plaintext =
+                boost::json::serialize(boost::json::object{{"Username", user}, {"Password", pass}});
+            auto sealed = _sealer->seal(c.who, plaintext);
+            if (!sealed) {
+                return sealed.error();
+            }
+            out.credentials = std::move(sealed).value();
+        }
+        return f.finish();
+    }
+
+    [[nodiscard]] static auto parse_placement(detail::fields& in, host_class& cls, host_role& role,
+                                              host_kind& kind, bool required) -> std::string {
+        const auto c = in.string("Class", required);
+        const auto r = in.string("Role", required);
+        const auto k = in.string("Kind", false);
+        if (!c.empty()) {
+            auto v = api_detail::parse_enum(c, api_detail::classes);
+            if (!v) {
+                return "Class is not storage or diskless";
+            }
+            cls = *v;
+        }
+        if (!r.empty()) {
+            auto v = api_detail::parse_enum(r, api_detail::roles);
+            if (!v) {
+                return "Role is not khold, s3_storage or vm_host";
+            }
+            role = *v;
+            if (k.empty()) {
+                // The kind follows from the role unless named.
+                kind = role == host_role::vm_host ? host_kind::antikythera : host_kind::linux_host;
+            }
+        }
+        if (!k.empty()) {
+            auto v = api_detail::parse_enum(k, api_detail::kinds);
+            if (!v) {
+                return "Kind is not linux or antikythera";
+            }
+            kind = *v;
+        }
+        return {};
+    }
+
+    // ---- operations -------------------------------------------------------
+
+    [[nodiscard]] auto dispatch(call& c) -> api_response {
+        if (c.info.mutating) {
+            if (auto e = take_token(c)) {
+                return *e;
+            }
+        }
+        if (!c.info.on_host) {
+            if (auto d = deny(c, "*")) {
+                return *d;
+            }
+        }
+        switch (c.info.op) {
+            case api_operation::register_host:
+                return register_host(c);
+            case api_operation::update_host:
+                return update_host(c);
+            case api_operation::describe_hosts:
+                return describe_hosts(c);
+            case api_operation::describe_host_events:
+                return describe_host_events(c);
+            case api_operation::open_enrollment_window:
+                return open_window(c);
+            case api_operation::provision_host:
+                return set_goal(c, host_goal::in_service);
+            case api_operation::reprovision_host:
+                return reprovision(c);
+            case api_operation::cordon_host:
+                return transition(c, host_state::in_service, host_state::cordoned);
+            case api_operation::uncordon_host:
+                return transition(c, host_state::cordoned, host_state::in_service);
+            case api_operation::drain_host:
+                return set_goal(c, host_goal::drained);
+            case api_operation::deprovision_host:
+                return set_goal(c, host_goal::retired);
+            case api_operation::declare_host_lost:
+                return declare_lost(c);
+            case api_operation::retire_host:
+                return transition(c, host_state::lost, host_state::retired);
+            case api_operation::put_image:
+                return put_image(c);
+            case api_operation::delete_image:
+                return simple(
+                    c, [&] { return delete_image_command{.image_id = c.in.u64("ImageId")}; },
+                    [](const registry_result& r) {
+                        return boost::json::object{{"ImageId", r.id}};
+                    });
+            case api_operation::describe_images:
+                return describe_images(c);
+            case api_operation::put_boot_node:
+                return put_boot_node(c);
+            case api_operation::remove_boot_node:
+                return simple(
+                    c, [&] { return remove_boot_node_command{.id = c.in.string("BootNodeId")}; },
+                    [](const registry_result&) { return boost::json::object{}; });
+            case api_operation::describe_boot_nodes:
+                return describe_boot_nodes(c);
+            case api_operation::describe_unclaimed_hosts:
+                return describe_unclaimed(c);
+            case api_operation::discard_unclaimed_host:
+                return discard_unclaimed(c);
+        }
+        return error(400, "UnknownOperationException", "unknown operation");
+    }
+
+    /// Reads the fields with `make`, checks them, and commits.
+    template<typename Make, typename OnOk>
+    [[nodiscard]] auto simple(call& c, Make&& make, OnOk&& on_ok) -> api_response {
+        auto op = make();
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c, std::move(op), "", std::forward<OnOk>(on_ok));
+    }
+
+    /// The host a host operation names, after authorizing it.
+    [[nodiscard]] auto host_id(call& c, std::optional<api_response>& failure) -> std::uint64_t {
+        const auto id = c.in.u64("HostId");
+        if (id == 0) {
+            failure = invalid(c.in.finish().empty() ? "HostId must be positive" : c.in.finish());
+            return 0;
+        }
+        failure = deny(c, arn(c, id));
+        return id;
+    }
+
+    [[nodiscard]] auto register_host(call& c) -> api_response {
+        register_host_command op;
+        if (auto e = parse_placement(c.in, op.cls, op.role, op.kind, true); !e.empty()) {
+            return invalid(e);
+        }
+        if (auto e = parse_identity(c.in, op.identity); !e.empty()) {
+            return invalid(e);
+        }
+        if (c.in.has("Power")) {
+            const auto* p = c.in.object("Power");
+            if (p == nullptr) {
+                return invalid("Power must be an object");
+            }
+            if (auto e = parse_power(c, *p, op.power, {}); !e.empty()) {
+                return invalid(e);
+            }
+        }
+        op.image_id = c.in.has("ImageId") ? c.in.u64("ImageId") : 0;
+        op.boot_node = c.in.string("BootNode", false);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c, std::move(op), "", [&](const registry_result& r) {
+            auto o = host_answer(r);
+            o["Arn"] = arn(c, r.id);
+            return o;
+        });
+    }
+
+    [[nodiscard]] auto update_host(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        api_response missing;
+        const auto cur = current(id, missing);
+        if (!cur) {
+            return missing;
+        }
+        update_host_command op{.host_id = id};
+        op.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (c.in.has("Class") || c.in.has("Role") || c.in.has("Kind")) {
+            host_placement p{.cls = cur->cls, .role = cur->role, .kind = cur->kind};
+            if (auto e = parse_placement(c.in, p.cls, p.role, p.kind, false); !e.empty()) {
+                return invalid(e);
+            }
+            op.placement = p;
+        }
+        if (c.in.has("Identity")) {
+            host_identity ident;
+            if (auto e = parse_identity(c.in, ident); !e.empty()) {
+                return invalid(e);
+            }
+            op.identity = std::move(ident);
+        }
+        if (c.in.has("Power")) {
+            const auto* p = c.in.object("Power");
+            if (p == nullptr) {
+                return invalid("Power must be an object");
+            }
+            power_settings ps;
+            if (auto e = parse_power(c, *p, ps, cur->power.credentials); !e.empty()) {
+                return invalid(e);
+            }
+            op.power = std::move(ps);
+        }
+        if (c.in.has("ImageId")) {
+            op.image_id = c.in.u64("ImageId");
+        }
+        if (c.in.has("BootNode")) {
+            op.boot_node = c.in.string("BootNode");
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c, std::move(op), "", host_answer);
+    }
+
+    [[nodiscard]] auto describe_hosts(call& c) -> api_response {
+        std::set<std::uint64_t> ids;
+        if (c.in.has("HostIds")) {
+            if (const auto* a = c.in.array("HostIds")) {
+                for (const auto& v : *a) {
+                    if (!v.is_uint64() && !(v.is_int64() && v.as_int64() > 0)) {
+                        return invalid("HostIds holds something other than a host id");
+                    }
+                    ids.insert(v.is_uint64() ? v.as_uint64()
+                                             : static_cast<std::uint64_t>(v.as_int64()));
+                }
+            }
+        }
+        std::set<host_state> states;
+        if (c.in.has("States")) {
+            if (const auto* a = c.in.array("States")) {
+                for (const auto& v : *a) {
+                    std::optional<host_state> s;
+                    if (v.is_string()) {
+                        s = api_detail::parse_enum(v.as_string(), all_host_states());
+                    }
+                    if (!s) {
+                        return invalid("States holds something other than a host state");
+                    }
+                    states.insert(*s);
+                }
+            }
+        }
+        const bool include_retired = c.in.boolean("IncludeRetired", false);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array hosts;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (!ids.empty() && !ids.contains(id)) {
+                        continue;
+                    }
+                    if (!states.empty() && !states.contains(h.state)) {
+                        continue;
+                    }
+                    if (!include_retired && states.empty() && ids.empty() &&
+                        h.state == host_state::retired) {
+                        continue;  // tombstones only when asked for
+                    }
+                    hosts.emplace_back(api_detail::host_json(h, arn(c, id)));
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"Hosts", std::move(hosts)}});
+    }
+
+    [[nodiscard]] auto describe_host_events(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        api_response missing;
+        const auto cur = current(id, missing);
+        if (!cur) {
+            return missing;
+        }
+        boost::json::array events;
+        for (const auto& e : cur->events) {
+            events.push_back(boost::json::object{{"Seq", e.seq},
+                                                 {"Time", api_detail::seconds(e.time_ms)},
+                                                 {"Kind", api_detail::event_kind_name(e.kind)},
+                                                 {"From", to_string(e.from)},
+                                                 {"To", to_string(e.to)},
+                                                 {"Actor", e.actor},
+                                                 {"Detail", e.detail}});
+        }
+        return ok({{"HostId", id}, {"Events", std::move(events)}});
+    }
+
+    [[nodiscard]] auto open_window(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        const auto minutes = c.in.u64("Minutes");
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (minutes == 0 || minutes > 60) {
+            return invalid("Minutes must be 1 to 60");
+        }
+        return commit(
+            c,
+            open_window_command{.host_id = id,
+                                .duration_ms = static_cast<std::int64_t>(minutes) * 60'000},
+            "", host_answer);
+    }
+
+    [[nodiscard]] auto set_goal(call& c, host_goal goal) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        const auto expected = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c,
+                      set_goal_command{.host_id = id, .goal = goal, .expected_version = expected},
+                      "", host_answer);
+    }
+
+    /// An optional new image first, then the goal: two entries, each under
+    /// its own derivative of the token, so a retry repeats neither.
+    [[nodiscard]] auto reprovision(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        std::optional<std::uint64_t> image;
+        if (c.in.has("ImageId")) {
+            image = c.in.u64("ImageId");
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (image) {
+            update_host_command u{.host_id = id};
+            u.image_id = image;
+            auto r = commit(c, std::move(u), ":i", host_answer);
+            if (r.status != 200) {
+                return r;
+            }
+        }
+        return commit(c, set_goal_command{.host_id = id, .goal = host_goal::reprovision}, ":g",
+                      host_answer);
+    }
+
+    [[nodiscard]] auto transition(call& c, host_state from, host_state to) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        const auto reason = c.in.string("Reason", false);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c,
+                      transition_command{.host_id = id, .from = from, .to = to, .reason = reason},
+                      "", host_answer);
+    }
+
+    /// From wherever the host is now, named with the version read, so a
+    /// host that moved meanwhile answers 409 rather than being declared lost
+    /// from a state the operator did not see.
+    [[nodiscard]] auto declare_lost(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        const auto reason = c.in.string("Reason");
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (reason.empty()) {
+            return invalid("Reason must say why the host is lost");
+        }
+        api_response missing;
+        const auto cur = current(id, missing);
+        if (!cur) {
+            return missing;
+        }
+        return commit(c,
+                      transition_command{.host_id = id,
+                                         .from = cur->state,
+                                         .to = host_state::lost,
+                                         .expected_version = cur->version,
+                                         .reason = reason},
+                      "", host_answer);
+    }
+
+    [[nodiscard]] auto put_image(call& c) -> api_response {
+        put_image_command op;
+        op.name = c.in.string("Name");
+        const auto role = api_detail::parse_enum(c.in.string("Role"), api_detail::roles);
+        const auto kind_name = c.in.string("Kind", false);
+        op.s3_bucket = c.in.string("S3Bucket");
+        op.s3_key = c.in.string("S3Key");
+        auto digest = api_detail::unhex(c.in.string("Digest"));
+        auto pcr11 = api_detail::unhex(c.in.string("Pcr11"));
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (!role) {
+            return invalid("Role is not khold, s3_storage or vm_host");
+        }
+        op.role = *role;
+        op.kind = op.role == host_role::vm_host ? host_kind::antikythera : host_kind::linux_host;
+        if (!kind_name.empty()) {
+            auto k = api_detail::parse_enum(kind_name, api_detail::kinds);
+            if (!k) {
+                return invalid("Kind is not linux or antikythera");
+            }
+            op.kind = *k;
+        }
+        if (!digest || !pcr11) {
+            return invalid("Digest and Pcr11 are SHA-256 values in hex");
+        }
+        op.digest = std::move(*digest);
+        op.pcr11 = std::move(*pcr11);
+        return commit(c, std::move(op), "", [](const registry_result& r) {
+            return boost::json::object{{"ImageId", r.id}, {"Existing", r.existing}};
+        });
+    }
+
+    [[nodiscard]] auto describe_images(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, i] : sm.images()) {
+                    out.push_back(
+                        boost::json::object{{"ImageId", id},
+                                            {"Name", i.name},
+                                            {"Role", to_string(i.role)},
+                                            {"Kind", to_string(i.kind)},
+                                            {"S3Bucket", i.s3_bucket},
+                                            {"S3Key", i.s3_key},
+                                            {"Digest", api_detail::hex(i.digest)},
+                                            {"Pcr11", api_detail::hex(i.pcr11)},
+                                            {"CreatedAt", api_detail::seconds(i.created_ms)}});
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"Images", std::move(out)}});
+    }
+
+    [[nodiscard]] auto put_boot_node(call& c) -> api_response {
+        put_boot_node_command op;
+        op.id = c.in.string("BootNodeId");
+        auto fp = api_detail::unhex(c.in.string("CertificateFingerprint"));
+        op.address = c.in.string("Address", false);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (!fp) {
+            return invalid("CertificateFingerprint is a SHA-256 in hex");
+        }
+        op.certificate_fingerprint = std::move(*fp);
+        return commit(c, std::move(op), "", [](const registry_result& r) {
+            return boost::json::object{{"Version", r.version}, {"Existing", r.existing}};
+        });
+    }
+
+    [[nodiscard]] auto describe_boot_nodes(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, b] : sm.boot_nodes()) {
+                    std::size_t assigned = 0;
+                    for (const auto& [hid, h] : sm.hosts()) {
+                        assigned += h.state != host_state::retired && h.boot_node == id ? 1 : 0;
+                    }
+                    out.push_back(boost::json::object{
+                        {"BootNodeId", id},
+                        {"CertificateFingerprint", api_detail::hex(b.certificate_fingerprint)},
+                        {"Address", b.address},
+                        {"Version", b.version},
+                        {"AssignedHosts", assigned},
+                        {"RegisteredAt", api_detail::seconds(b.registered_ms)},
+                        {"LastSeenAt", api_detail::seconds(b.last_seen_ms)}});
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"BootNodes", std::move(out)}});
+    }
+
+    [[nodiscard]] auto describe_unclaimed(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [mac, u] : sm.unclaimed()) {
+                    boost::json::array macs;
+                    for (const auto& m : u.macs) {
+                        macs.emplace_back(m);
+                    }
+                    boost::json::object o{{"Mac", mac},
+                                          {"Macs", std::move(macs)},
+                                          {"Serial", u.serial},
+                                          {"BootNode", u.boot_node},
+                                          {"Reports", u.reports},
+                                          {"FirstSeenAt", api_detail::seconds(u.first_ms)},
+                                          {"LastSeenAt", api_detail::seconds(u.last_ms)}};
+                    if (!u.ek_hash.empty()) {
+                        o["EkHash"] = api_detail::hex(u.ek_hash);
+                    }
+                    out.emplace_back(std::move(o));
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"Reports", std::move(out)}});
+    }
+
+    [[nodiscard]] auto discard_unclaimed(call& c) -> api_response {
+        const auto mac = canonical_mac(c.in.string("Mac"));
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (!mac) {
+            return invalid("Mac is not a MAC address");
+        }
+        return commit(c, discard_unclaimed_command{.mac = *mac}, "",
+                      [](const registry_result&) { return boost::json::object{}; });
+    }
+
+    Authorizer& _auth;
+    registry_access& _registry;
+    credential_sealer* _sealer;
+    metal_api_config _config;
+};
+
+}  // namespace kythira::metal
