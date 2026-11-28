@@ -582,3 +582,76 @@ BOOST_AUTO_TEST_CASE(id_range_claims_are_unique_stable_and_never_reused) {
     old[0] = static_cast<char>(15);
     BOOST_TEST(!ddb::decode_catalog_command(old, newer).has_value());
 }
+
+BOOST_AUTO_TEST_CASE(volume_records_change_only_by_an_epoch_compare_and_set) {
+    // .kiro/specs/dynamodb-independent-layers/ task 6.
+    fixture f;
+    const auto assign = [&f](const std::string& replica, const std::string& node,
+                             std::uint64_t epoch, std::uint64_t expected) {
+        ddb::catalog_command c;
+        c.op = ddb::catalog_command::kind::assign_volume;
+        c.table.name = replica;
+        c.table.region = node;
+        c.table.table_id = epoch;
+        c.deleted = expected;
+        return f.run(c);
+    };
+    // A replica's first record, then a move to another segment node.
+    auto r = assign("1", "11", 1, 0);
+    BOOST_REQUIRE(r.ok());
+    BOOST_TEST(r.table->region == "11");
+    BOOST_TEST(assign("2", "12", 1, 0).ok());
+    BOOST_REQUIRE(assign("1", "13", 2, 1).ok());
+    const auto one = f.catalog.volume_of("1");
+    BOOST_REQUIRE(one.has_value());
+    BOOST_TEST(one->_segment_node == "13");
+    BOOST_TEST(one->_volume == "dynamodb-1");
+    BOOST_TEST(one->_epoch == 2U);
+
+    // A rival that read the old record loses, and is told where it is now.
+    r = assign("1", "14", 2, 1);
+    BOOST_TEST(!r.ok());
+    BOOST_TEST(r.error_type.find("ConditionalCheckFailedException") != std::string::npos);
+    BOOST_REQUIRE(r.table.has_value());
+    BOOST_TEST(r.table->region == "13");
+    BOOST_TEST(r.table->table_id == 2U);
+    // A first record for a replica that has one, an epoch that does not
+    // rise, a name a volume id cannot hold: refused.
+    BOOST_TEST(!assign("2", "14", 1, 0).ok());
+    BOOST_TEST(!assign("2", "14", 1, 1).ok());
+    BOOST_TEST(!assign("a/b", "11", 1, 0).ok());
+    BOOST_TEST(!assign("a b", "11", 1, 0).ok());
+    BOOST_TEST(!assign("3", "", 1, 0).ok());
+    // A store move back to the replica's own disk is a record too.
+    BOOST_REQUIRE(assign("2", std::string(kythira::k_local_volume), 2, 1).ok());
+    BOOST_TEST(f.catalog.volume_of("2")->_volume == kythira::k_local_volume);
+
+    // Every record, by replica, and they outlive a reopen.
+    ddb::dynamo_catalog_state_machine<> again;
+    again.open(f.engine, ddb::catalog_range());
+    const auto all = again.volume_assignments();
+    BOOST_REQUIRE_EQUAL(all.size(), 2U);
+    BOOST_TEST(all[0]._replica == "1");
+    BOOST_TEST(all[1]._replica == "2");
+    BOOST_TEST(!again.volume_of("3").has_value());
+
+    // The command is format 17; a node that reads only 16 is told it is
+    // newer.
+    ddb::catalog_command c;
+    c.op = ddb::catalog_command::kind::assign_volume;
+    c.table.name = "1";
+    c.table.region = "11";
+    c.table.table_id = 3;
+    c.deleted = 2;
+    const auto encoded = ddb::encode_catalog_command(c);
+    BOOST_TEST(static_cast<int>(static_cast<std::uint8_t>(encoded[0])) == 17);
+    bool newer = false;
+    const auto back = ddb::decode_catalog_command(encoded, newer);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((back->op == ddb::catalog_command::kind::assign_volume));
+    BOOST_TEST(back->table.region == "11");
+    BOOST_TEST(back->deleted == 2U);
+    auto old = encoded;
+    old[0] = static_cast<char>(16);
+    BOOST_TEST(!ddb::decode_catalog_command(old, newer).has_value());
+}

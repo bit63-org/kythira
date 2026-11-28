@@ -20,6 +20,8 @@
 
 #include <raft/memory_kv_engine.hpp>
 #include <raft/record_segment_store.hpp>
+#include <raft/remote_segment_store.hpp>
+#include <raft/segment_volume_service.hpp>
 
 #include <boost/json.hpp>
 
@@ -450,4 +452,84 @@ BOOST_AUTO_TEST_CASE(an_install_fetches_the_active_segment_and_appends_the_same_
     replica stranger("stranger");
     BOOST_CHECK_THROW(stranger.sm.ingest(snap, manifest, leader.index),
                       kythira::record_segment_error);
+}
+
+BOOST_AUTO_TEST_CASE(a_replaced_volume_gets_the_open_stream_back_from_a_peer) {
+    // .kiro/specs/dynamodb-independent-layers/ task 6: a data node's change
+    // log on a volume on a segment node. The volume is lost and the node
+    // reopens under the same engine on a new, empty one: before it appends
+    // again it fetches the open stream's segment from a peer, so the stream
+    // has no hole and the replicas' bytes stay identical.
+    replica peer("peer");
+    replica node("node");
+    for (auto* r : {&peer, &node}) {
+        (void)r->put(k_a1);
+        (void)r->put(R"({"pk":{"S":"b"},"sk":{"N":"1"}})");
+    }
+    const auto key = node.sm.change_log()->current.key;
+
+    // The new volume: a segment node's service, reached in process.
+    const auto seg_dir = node.dir / "segment-node";
+    kythira::segment_volume_service volumes(
+        kythira::segment_volume_service_options{.data_dir = seg_dir, .store = {}});
+    const kythira::segment_volume_transport transport =
+        [&volumes](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+        return volumes.handle(request);
+    };
+    kythira::remote_segment_store::assign(transport, "dynamodb-2", 2);
+    kythira::remote_segment_store volume(transport, "dynamodb-2", 2);
+
+    int asked = 0;
+    item_sm reopened;
+    const auto fetch_tail = [&](const std::string& stream, std::uint64_t first,
+                                std::uint64_t last) {
+        ++asked;
+        const auto d = peer.store->describe(stream, first);
+        BOOST_REQUIRE(d.has_value());
+        BOOST_REQUIRE(d->_last_seq >= last);
+        const std::vector<std::string> peers{"peer"};
+        BOOST_REQUIRE(volume.fetch_segment(
+            *d, peers,
+            [&](const std::string&, const std::string& s, std::uint64_t f, std::uint64_t length) {
+                return peer.store->read_segment_bytes(s, f, length);
+            }));
+    };
+    reopened.set_change_log(&volume, {}, fetch_tail);
+    reopened.open(node.engine, ddb::table_range(k_table));
+    BOOST_TEST(reopened.change_tail_missing());
+    BOOST_TEST(asked == 0);
+
+    // The next write fetches first, then appends after what came back.
+    ddb::item_command c = replica::command(ddb::item_command::kind::put,
+                                           R"({"pk":{"S":"c"},"sk":{"N":"1"}})", "{}", k_now);
+    (void)reopened.apply(bytes_of(ddb::encode_item_command(c)), ++node.index);
+    (void)peer.run(c);
+    BOOST_TEST(asked == 1);
+    BOOST_TEST(!reopened.change_tail_missing());
+    BOOST_TEST(reopened.read_changes(1).size() == 3U);
+    BOOST_TEST((volume.describe(key, 1) == peer.store->describe(key, 1)));
+    BOOST_TEST((reopened.change_log() == peer.sm.change_log()));
+
+    // With nobody to fetch from, the write is refused rather than leaving a
+    // hole: nothing reaches the engine, and the halted group retries it.
+    const auto empty_dir = node.dir / "segment-node-2";
+    kythira::segment_volume_service other(
+        kythira::segment_volume_service_options{.data_dir = empty_dir, .store = {}});
+    const kythira::segment_volume_transport to_other =
+        [&other](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+        return other.handle(request);
+    };
+    kythira::remote_segment_store::assign(to_other, "dynamodb-2", 3);
+    kythira::remote_segment_store lonely(to_other, "dynamodb-2", 3);
+    item_sm stranded;
+    stranded.set_change_log(&lonely);
+    stranded.open(node.engine, ddb::table_range(k_table));
+    BOOST_TEST(stranded.change_tail_missing());
+    const auto before = stranded.applied_index();
+    c = replica::command(ddb::item_command::kind::put, R"({"pk":{"S":"d"},"sk":{"N":"1"}})", "{}",
+                         k_now);
+    BOOST_CHECK_THROW((void)stranded.apply(bytes_of(ddb::encode_item_command(c)), node.index + 1),
+                      kythira::record_segment_error);
+    BOOST_TEST(stranded.applied_index() == before);
+    BOOST_TEST(!lonely.last_seq(key).has_value());
 }

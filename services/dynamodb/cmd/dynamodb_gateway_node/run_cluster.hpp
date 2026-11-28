@@ -34,6 +34,7 @@
 #include <kythira/dynamodb/raft_backend.hpp>
 #include <kythira/dynamodb/remote_backend.hpp>
 #include <kythira/dynamodb/routed_backend.hpp>
+#include <kythira/dynamodb/segment_node.hpp>
 
 #include <raft/beast_http_transport_impl.hpp>
 #include <raft/binary_file_persistence.hpp>
@@ -49,6 +50,9 @@
 #include <raft/node_host.hpp>
 #include <raft/persistence.hpp>
 #include <raft/record_segment_store.hpp>
+#include <raft/remote_segment_store.hpp>
+#include <raft/segment_volume_keeper.hpp>
+#include <raft/segment_volume_placement.hpp>
 #include <raft/service_module.hpp>
 #include <raft/split_merge_policy.hpp>
 
@@ -312,10 +316,14 @@ public:
     using descriptor_type = typename config_type::descriptor_type;
     using traits = kythira::node_id_traits<node_id>;
 
+    /// `change_log`, when given, is the store the groups keep their change
+    /// log in (a volume on a segment node, independent layers task 6);
+    /// otherwise it is opened here.
     host_runtime(const ddb::gateway_config& cfg, const host_spec& spec,
                  host_storage<Storage> storage,
                  const std::function<void(bool, std::string_view)>& log, Host& node,
-                 const kythira::service_node::group_space& space)
+                 const kythira::service_node::group_space& space,
+                 std::unique_ptr<kythira::segment_store> change_log = nullptr)
         : _keeps_data(cfg.engine != "memory" && !cfg.data_dir.empty()),
           _dir(_keeps_data ? std::filesystem::path(cfg.data_dir) / spec.sub
                            : std::filesystem::path{}),
@@ -323,7 +331,9 @@ public:
           // memory engine's in a scratch directory, gone with the process as
           // its items are. The store outlives the host, whose groups append
           // to it.
-          _change_log(open_change_log(cfg, _scratch, spec.sub)) {
+          _change_log(change_log ? std::move(change_log)
+                                 : std::unique_ptr<kythira::segment_store>(
+                                       open_change_log(cfg, _scratch, spec.sub))) {
         config_type hc{
             .node_id = spec.self,
             .network_client = typename types::network_client_type{node.client()},
@@ -361,14 +371,14 @@ public:
             ddb::dynamo_group_state_machine<typename Storage::engine_type> inner;
             inner.set_sealer(ddb::item_sealer(ring));
             inner.set_change_log(
-                _change_log.get(), [this, group](const kythira::record_segment_descriptor& d) {
-                    auto* b = _fetch_via.load(std::memory_order_acquire);
-                    if (b == nullptr) {
-                        throw kythira::record_segment_error(
-                            "dynamodb_gateway_node: cannot fetch a change log segment before "
-                            "serving");
-                    }
-                    b->fetch_change_segment(group, d);
+                _change_log.get(),
+                [this, group](const kythira::record_segment_descriptor& d) {
+                    fetcher().fetch_change_segment(group, d);
+                },
+                // A replaced volume's open stream (independent layers
+                // task 6), from a peer.
+                [this, group](const std::string& stream, std::uint64_t first, std::uint64_t last) {
+                    fetcher().fetch_change_tail(group, stream, first, last);
                 });
             return typename types::state_machine_type(std::move(inner));
         };
@@ -462,7 +472,7 @@ public:
     auto operator=(host_runtime&&) -> host_runtime& = delete;
 
     [[nodiscard]] auto host() -> host_type& { return *_host; }
-    [[nodiscard]] auto change_log() -> kythira::record_segment_store* { return _change_log.get(); }
+    [[nodiscard]] auto change_log() -> kythira::segment_store* { return _change_log.get(); }
     /// The split id range this host allocates from (task 7: unassigned on
     /// a joining node until it claims one).
     [[nodiscard]] auto group_ids() -> reserved_group_ids& { return *_group_ids; }
@@ -508,10 +518,20 @@ public:
     }
 
 private:
+    /// The backend segment fetches go through; throws before there is one.
+    [[nodiscard]] auto fetcher() const -> backend_type& {
+        auto* b = _fetch_via.load(std::memory_order_acquire);
+        if (b == nullptr) {
+            throw kythira::record_segment_error(
+                "dynamodb_gateway_node: cannot fetch a change log segment before serving");
+        }
+        return *b;
+    }
+
     bool _keeps_data;
     std::filesystem::path _dir;
     std::optional<scratch_dir> _scratch;
-    std::unique_ptr<kythira::record_segment_store> _change_log;
+    std::unique_ptr<kythira::segment_store> _change_log;
     std::atomic<backend_type*> _fetch_via{nullptr};
     std::optional<scratch_dir> _snapshot_scratch;
     std::shared_ptr<reserved_group_ids> _group_ids;
@@ -643,7 +663,9 @@ public:
           _node(node),
           _forward(forward_config(_cfg, _cfg.cluster.forward_secret, {}),
                    gateways_of(_cfg.cluster.peer_gateways)),
-          _local(std::make_unique<runtime>(_cfg, _spec, std::move(local), _log, node, space)) {
+          _volume_client(volume_client_config(_cfg), {}),
+          _local(std::make_unique<runtime>(_cfg, _spec, std::move(local), _log, node, space,
+                                           open_change_store())) {
         // Live migration (task 7 of .kiro/specs/dynamodb-independent-layers/):
         // nodes earlier evacuations named, a joining node's lazy replica
         // creation, and its ops sent to a peer while it holds no replica.
@@ -755,10 +777,29 @@ public:
                 [this](std::string_view op) { return _strong_backend->serve(op); });
         }
         build_migration_admin();
+        // A replica whose volume does not answer has stopped applying, and
+        // one whose volume moved must restart into it (task 6).
+        _gateway->set_health_check([this] { return volume_problem(); });
         _gateway->start();
         _backend->start();
         if (_strong_backend) {
             _strong_backend->start();
+        }
+        // The segment layer's keeper (task 6): this node's own volume record,
+        // and on the catalog leader, volumes moved off lost segment nodes.
+        if (!_cfg.cluster.segment_nodes.empty()) {
+            _replacer.emplace(
+                _cfg.cluster.segment_nodes, _cfg.cluster.volume_replace_after.count(),
+                [this](const kythira::segment_node_info& n) {
+                    const auto endpoint = ddb::gateway_detail::parse_host_port(n._endpoint);
+                    if (!endpoint) {
+                        return std::optional<std::pair<std::uint64_t, std::uint64_t>>{};
+                    }
+                    return kythira::remote_segment_store::probe_space(
+                        ddb::make_volume_transport(_volume_client, *endpoint));
+                });
+            _keeping.store(true, std::memory_order_release);
+            _keeper = std::thread([this] { keep_volumes(); });
         }
         // A joining node claims its split id range once a catalog answers.
         if (!_local->group_ids().assigned()) {
@@ -791,6 +832,10 @@ public:
         _claiming.store(false, std::memory_order_release);
         if (_claim.joinable()) {
             _claim.join();
+        }
+        _keeping.store(false, std::memory_order_release);
+        if (_keeper.joinable()) {
+            _keeper.join();
         }
         if (_migration) {
             _migration->stop();
@@ -859,6 +904,28 @@ public:
     [[nodiscard]] auto config() const -> const ddb::gateway_config& { return _cfg; }
     /// The cluster's host, for tests.
     [[nodiscard]] auto raft_host() -> typename runtime::host_type& { return _local->host(); }
+    /// The cluster's backend, for tests.
+    [[nodiscard]] auto backend() -> backend_type& { return *_backend; }
+    /// The volume this node's change log opened (task 6); none with the
+    /// `segments` role.
+    [[nodiscard]] auto opened_volume() const -> std::optional<kythira::volume_assignment> {
+        const std::scoped_lock lock(_volume_mu);
+        return _opened;
+    }
+
+    /// Why this node is unhealthy for the segment layer (task 6): its
+    /// volume does not answer, or the catalog moved it; none otherwise.
+    [[nodiscard]] auto volume_problem() const -> std::optional<std::string> {
+        const std::scoped_lock lock(_volume_mu);
+        if (!_volume_moved.empty()) {
+            return _volume_moved;
+        }
+        if (_remote != nullptr && _opened && !_volume_reachable.load(std::memory_order_acquire)) {
+            return "change log volume " + _opened->_volume + " is unreachable on segment node " +
+                   _opened->_segment_node;
+        }
+        return std::nullopt;
+    }
 
 private:
     // -- live migration (task 7) ----------------------------------------------
@@ -1007,6 +1074,248 @@ private:
             });
     }
 
+    // -- the segment layer (task 6) --------------------------------------------
+
+    static auto volume_client_config(const ddb::gateway_config& cfg) -> ddb::forward_client_config {
+        auto f = forward_config(cfg, cfg.cluster.forward_secret, {});
+        // A volume call is one segment append or read; a node that takes
+        // longer is as good as lost to the apply waiting on it.
+        f.timeout = std::chrono::milliseconds{5000};
+        return f;
+    }
+
+    /// This node's replica id, as volume records name replicas.
+    [[nodiscard]] auto self_replica() const -> std::string { return traits::to_text(_spec.self); }
+
+    /// Where this node's change log goes when it has no `segments` role:
+    /// the record a moved volume saved, else the first placement, the same
+    /// on every node from the settings (a founding voter's distinct from its
+    /// peers'; a joining node's on the segment node they use least).
+    [[nodiscard]] auto first_assignment() const -> kythira::volume_assignment {
+        std::vector<std::string> founders;
+        for (const auto& v : _cfg.cluster.founding_voters()) {
+            founders.push_back(traits::to_text(peer_id(v)));
+        }
+        const auto& nodes = _cfg.cluster.segment_nodes;
+        auto initial = kythira::initial_volume_assignments(ddb::k_volume_service, founders, nodes);
+        const auto self = self_replica();
+        if (auto a = kythira::assignment_of(initial, self)) {
+            return *a;
+        }
+        auto node = kythira::choose_segment_node(initial, nodes);
+        if (!node) {
+            node = kythira::choose_segment_node({}, nodes);
+        }
+        if (!node) {
+            throw std::invalid_argument("KYTHIRA_DYNAMODB_SEGMENT_NODES lists no segment node");
+        }
+        return {._replica = self,
+                ._segment_node = node->_id,
+                ._volume = kythira::volume_id_for(ddb::k_volume_service, self),
+                ._epoch = 1};
+    }
+
+    [[nodiscard]] auto saved_assignment() const -> std::optional<kythira::volume_assignment> {
+        if (_cfg.data_dir.empty()) {
+            return std::nullopt;
+        }
+        std::ifstream in(ddb::migration::volume_assignment_path(_cfg.data_dir));
+        if (!in) {
+            return std::nullopt;
+        }
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        auto a = kythira::decode_volume_assignment(text);
+        if (a && a->_replica != self_replica()) {
+            return std::nullopt;
+        }
+        return a;
+    }
+
+    /// The change log store when this node has no `segments` role: its
+    /// volume on a segment node, opened at the epoch its record names.
+    /// Null with the role (the runtime opens the local store).
+    auto open_change_store() -> std::unique_ptr<kythira::segment_store> {
+        if (_cfg.roles.has(kythira::layers::role::segments)) {
+            return nullptr;
+        }
+        auto a = saved_assignment();
+        if (!a) {
+            a = first_assignment();
+        }
+        if (a->_segment_node == kythira::k_local_volume) {
+            return nullptr;
+        }
+        return open_volume_store(*a, std::chrono::seconds{60});
+    }
+
+    /// Opens `a`'s volume, waiting up to `wait` for its segment node (one
+    /// that is not up yet), and makes it the volume this node watches.
+    auto open_volume_store(const kythira::volume_assignment& a, std::chrono::milliseconds wait)
+        -> std::unique_ptr<kythira::remote_segment_store> {
+        const auto node = kythira::segment_node_of(_cfg.cluster.segment_nodes, a._segment_node);
+        const auto endpoint =
+            node ? ddb::gateway_detail::parse_host_port(node->_endpoint) : std::nullopt;
+        if (!endpoint) {
+            throw std::invalid_argument("dynamodb_gateway_node: segment node " + a._segment_node +
+                                        " is not in KYTHIRA_DYNAMODB_SEGMENT_NODES");
+        }
+        kythira::segment_volume_transport transport =
+            [this, inner = ddb::make_volume_transport(_volume_client, *endpoint)](
+                std::vector<std::byte> request) {
+                auto r = inner(std::move(request));
+                _volume_reachable.store(r.has_value(), std::memory_order_release);
+                return r;
+            };
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        std::unique_ptr<kythira::remote_segment_store> remote;
+        for (;;) {
+            try {
+                // A segment node that never held this volume (the first
+                // start, or a replacement put it there) creates it at the
+                // record's epoch; one that holds it keeps its files.
+                kythira::remote_segment_store::assign(transport, a._volume, a._epoch);
+                remote =
+                    std::make_unique<kythira::remote_segment_store>(transport, a._volume, a._epoch);
+                break;
+            } catch (const kythira::record_segment_error& e) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw kythira::record_segment_error(
+                        "dynamodb_gateway_node: segment node " + node->_id + " (" +
+                        node->_endpoint + ") did not open volume " + a._volume + ": " + e.what());
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{500});
+            }
+        }
+        {
+            const std::scoped_lock lock(_volume_mu);
+            _remote = remote.get();
+            _opened = a;
+        }
+        _log(false, "change log on volume " + a._volume + " epoch " + std::to_string(a._epoch) +
+                        " at segment node " + node->_id + " (" + node->_endpoint + ")");
+        return remote;
+    }
+
+    /// Records `a` in the catalog in place of the record at `expected`.
+    auto commit_volume(const kythira::volume_assignment& a, std::uint64_t expected) -> bool {
+        ddb::catalog_command c;
+        c.op = ddb::catalog_command::kind::assign_volume;
+        c.table.name = a._replica;
+        c.table.region = a._segment_node;
+        c.table.table_id = a._epoch;
+        c.deleted = expected;
+        try {
+            return _backend->catalog(c).ok();
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    /// The keeper, once a second until drained.
+    auto keep_volumes() -> void {
+        while (_keeping.load(std::memory_order_acquire)) {
+            try {
+                keep_volumes_once();
+            } catch (const std::exception& e) {
+                _log(true, std::string("segment volumes: pass failed: ") + e.what());
+            }
+            for (int i = 0; i < 10 && _keeping.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
+        }
+    }
+
+    /// One keeper pass. Every node publishes the volume it opened when the
+    /// catalog has no newer record of it; the catalog leader moves volumes
+    /// off segment nodes that stopped answering; a node whose record moved
+    /// saves it and reports itself unhealthy, so a restart opens the new
+    /// volume and fetches what it lacks from its peers.
+    auto keep_volumes_once() -> void {
+        shed_leadership();
+        auto current = _backend->volume_assignments();
+        const auto opened = opened_volume();
+        const auto self = self_replica();
+        auto mine = kythira::assignment_of(current, self);
+        if (opened && (!mine || mine->_epoch < opened->_epoch)) {
+            if (commit_volume(*opened, mine ? mine->_epoch : 0)) {
+                _log(false, "published this node's change log volume record at epoch " +
+                                std::to_string(opened->_epoch));
+            }
+            current = _backend->volume_assignments();
+        }
+        if (_backend->leads_catalog()) {
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+            const auto r = _replacer->pass(
+                now, current, [this](const kythira::volume_assignment& next, std::uint64_t e) {
+                    return commit_volume(next, e);
+                });
+            if (r._replaced + r._unplaceable + r._failures > 0) {
+                _log(r._unplaceable + r._failures > 0,
+                     "segment volumes: replaced=" + std::to_string(r._replaced) +
+                         " unplaceable=" + std::to_string(r._unplaceable) +
+                         " failures=" + std::to_string(r._failures));
+                current = _backend->volume_assignments();
+            }
+        } else {
+            _replacer->forget();
+        }
+        mine = kythira::assignment_of(current, self);
+        if (!opened || !mine || mine->_epoch <= opened->_epoch) {
+            return;
+        }
+        const std::scoped_lock lock(_volume_mu);
+        if (!_volume_moved.empty()) {
+            return;
+        }
+        if (!_cfg.data_dir.empty() &&
+            !write_durably(ddb::migration::volume_assignment_path(_cfg.data_dir),
+                           kythira::encode_volume_assignment(*mine) + "\n")) {
+            _log(true, "cannot save the moved volume record; a restart opens the old volume");
+        }
+        _volume_moved = "change log volume " + mine->_volume + " moved to segment node " +
+                        mine->_segment_node + " at epoch " + std::to_string(mine->_epoch) +
+                        "; restart this node to open it";
+        _log(true, _volume_moved);
+    }
+
+    /// A replica whose volume is lost has stopped applying (the store
+    /// throws, and the halted group retries the entry), but Raft still lets
+    /// it lead, and a leader that cannot apply answers no write it commits.
+    /// So each group this node leads hands leadership to another voter
+    /// (`scatter`): the followers' logs are complete, only this node's
+    /// apply is stuck, so the groups keep serving on their remaining quorum
+    /// (Kinesis independent layers Requirement 13.4, which DynamoDB's
+    /// Requirement 7.1 takes).
+    auto shed_leadership() -> void {
+        if (!volume_problem()) {
+            _shedding.clear();
+            return;
+        }
+        auto& host = _local->host();
+        for (const auto& g : host.group_ids()) {
+            auto* n = host.group_node(g);
+            if (n == nullptr || !n->is_leader()) {
+                _shedding.erase(g);
+                continue;
+            }
+            if (auto it = _shedding.find(g); it != _shedding.end()) {
+                if (!it->second.wait(std::chrono::milliseconds{0})) {
+                    continue;  // a transfer still in flight
+                }
+                _shedding.erase(it);
+            }
+            try {
+                _shedding.emplace(g, host.scatter(g, std::chrono::milliseconds{5000}));
+                _log(true, "change log volume lost; handing leadership of group " +
+                               std::to_string(g) + " to another voter");
+            } catch (const std::exception& e) {
+                _log(true, "cannot hand over group " + std::to_string(g) + ": " + e.what());
+            }
+        }
+    }
+
     /// Claims this joining node's split id range through the catalog,
     /// retrying until one answers, then keeps it for restarts.
     auto claim_id_range() -> void {
@@ -1123,6 +1432,15 @@ private:
     mutable std::mutex _learned_mu;
     /// Nodes evacuations named, by id text.
     std::map<std::string, target_type> _learned;
+    /// The segment layer (task 6): the client volume calls and probes go
+    /// over, and the volume this node's change log opened, when it has no
+    /// `segments` role. Before `_local`, which opens the volume.
+    ddb::forward_client _volume_client;
+    mutable std::mutex _volume_mu;
+    std::optional<kythira::volume_assignment> _opened;
+    kythira::remote_segment_store* _remote = nullptr;
+    std::string _volume_moved;
+    std::atomic<bool> _volume_reachable{true};
     std::unique_ptr<runtime> _local;
     std::optional<host_spec> _sspec;
     std::optional<ddb::forward_client> _strong_forward;
@@ -1137,6 +1455,11 @@ private:
     std::unique_ptr<migration_admin<typename runtime::host_type>> _migration;
     std::atomic<bool> _claiming{false};
     std::thread _claim;
+    std::optional<kythira::volume_replacer> _replacer;
+    /// Leadership transfers in flight, by group (keeper thread only).
+    std::map<std::uint64_t, typename runtime::host_type::future_type> _shedding;
+    std::atomic<bool> _keeping{false};
+    std::thread _keeper;
     std::atomic<bool> _started{false};
     std::atomic<bool> _stopped{false};
 };

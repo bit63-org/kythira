@@ -595,14 +595,56 @@ public:
     /// (from the group's peers), or throws. `ingest` calls it for the open
     /// stream's active segment, without which appends cannot continue.
     using change_log_fetcher = std::function<void(const kythira::record_segment_descriptor&)>;
+    /// Fetches and installs a peer's copy of the open stream's segment
+    /// that starts at `first_seq`, holding at least every record up to
+    /// `last_seq`, or throws (.kiro/specs/dynamodb-independent-layers/
+    /// task 6): a replica whose change log volume was replaced opens an
+    /// empty store under a state that names records it no longer has.
+    using change_log_tail_fetcher = std::function<void(
+        const std::string& stream, std::uint64_t first_seq, std::uint64_t last_seq)>;
 
     /// The node's store for change records (task 15), shared by every group
     /// on the node, and how to fetch a segment from a peer. Without a store
     /// the group still keeps its change log state, so replicas agree, but
     /// keeps no records (unit tests that need none).
-    auto set_change_log(kythira::segment_store* store, change_log_fetcher fetch = {}) -> void {
+    auto set_change_log(kythira::segment_store* store, change_log_fetcher fetch = {},
+                        change_log_tail_fetcher fetch_tail = {}) -> void {
         _log = store;
         _fetch = std::move(fetch);
+        _fetch_tail = std::move(fetch_tail);
+    }
+
+    /// Whether the store lacks records of the open stream that the group's
+    /// state names (independent layers task 6): its volume was replaced.
+    [[nodiscard]] auto change_tail_missing() const -> bool { return _tail_missing; }
+
+    /// Fetches the open stream's records this node's store lacks from a
+    /// peer, when it lacks any; throws when no peer has them. An append or
+    /// a split calls it first, so a replaced volume never gets a stream
+    /// with a hole in it or seals a short segment, and so does a Streams
+    /// read at the leader. (A merge adopts the other group's state as
+    /// stored; its open stream is sealed as this node's store has it.)
+    auto repair_change_tail() -> void {
+        if (!_tail_missing || _log == nullptr || !_log_state) {
+            return;
+        }
+        const auto& cur = _log_state->current;
+        const auto first = active_first_seq(cur);
+        if (!_fetch_tail) {
+            throw kythira::record_segment_error(
+                "dynamo_item_state_machine: the change log store lacks records " +
+                std::to_string(first) + ".." + std::to_string(cur.last_seq) + " of " + cur.key +
+                ", and no fetcher is set");
+        }
+        _fetch_tail(cur.key, first, cur.last_seq);
+        // A peer ahead of this replica has records it has not applied yet.
+        _log->truncate_after(cur.key, cur.last_seq);
+        _tail_missing = store_lacks_tail(cur);
+        if (_tail_missing) {
+            throw kythira::record_segment_error(
+                "dynamo_item_state_machine: the fetched segment of " + cur.key +
+                " still lacks records up to " + std::to_string(cur.last_seq));
+        }
     }
 
     /// How this group seals and opens item values (KMS task 16): the
@@ -678,6 +720,11 @@ public:
 
     /// Writes `batch` with the applied index `index`.
     auto commit_staged(kythira::write_batch& batch, LogIndex index) -> void {
+        // Records the store lost with a replaced volume come back first:
+        // appending past them would leave a hole no reader could see.
+        if (!_staged_changes.empty() && _tail_missing) {
+            repair_change_tail();
+        }
         if (!_staged_changes.empty()) {
             append_changes(batch);
         }
@@ -863,6 +910,8 @@ public:
             put_applied_at(batch, cuts[i], _applied);
         }
         if (_log_state) {
+            // Sealing the open stream needs its records here.
+            repair_change_tail();
             // Every resulting group, this one included, continues the
             // closed stream in a new one (the lineage Streams shows).
             auto next = successor_state({close_current()}, _log_state->epoch + 1,
@@ -1964,6 +2013,7 @@ private:
         -> void {
         _log_state.reset();
         _staged_changes.clear();
+        _tail_missing = false;
         if (const auto v =
                 engine().get(kythira::column_family::meta, change_log_state_key(_range.start))) {
             _log_state = decode_change_log_state(*v);
@@ -1988,6 +2038,23 @@ private:
             }
             _fetch(*active);
         }
+        _tail_missing = store_lacks_tail(cur);
+    }
+
+    /// The first record of the open stream's active segment: the one after
+    /// its last sealed segment. Every replica rolls segments at the same
+    /// records, so a peer's copy starts there too.
+    [[nodiscard]] static auto active_first_seq(const log_stream& s) -> std::uint64_t {
+        return s.sealed.empty() ? s.first_seq : s.sealed.back()._last_seq + 1;
+    }
+
+    /// Whether the store lacks a record of `s`'s active segment.
+    [[nodiscard]] auto store_lacks_tail(const log_stream& s) const -> bool {
+        if (_log == nullptr || active_first_seq(s) > s.last_seq) {
+            return false;
+        }
+        const auto have = _log->last_seq(s.key);
+        return !have || *have < s.last_seq;
     }
 
     [[nodiscard]] static auto read_active_file(const std::filesystem::path& path,
@@ -2171,6 +2238,9 @@ private:
     kythira::segment_store* _log = nullptr;
     item_sealer _sealer;
     change_log_fetcher _fetch;
+    change_log_tail_fetcher _fetch_tail;
+    /// The store lacks records of the open stream (`repair_change_tail`).
+    bool _tail_missing = false;
     std::optional<change_log_state> _log_state;
     /// The change records of the open batch, appended at commit.
     std::vector<change_record> _staged_changes;

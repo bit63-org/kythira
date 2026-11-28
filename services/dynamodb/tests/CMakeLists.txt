@@ -138,6 +138,17 @@ if(TARGET dynamodb_gateway_node)
     set_target_properties(dynamodb_migration_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_migration_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 900)
+    # Independent layers task 6: data nodes without the segments role keep
+    # their change logs in volumes on segment nodes, in process; losing a
+    # segment node moves its volume to a spare while writes go on.
+    kythira_dynamodb_test(dynamodb_segment_layer_test dynamodb_segment_layer_test.cpp)
+    target_include_directories(dynamodb_segment_layer_test PRIVATE
+        "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
+    target_link_libraries(dynamodb_segment_layer_test PRIVATE
+        kythira_test_support kythira_host_node_id)
+    set_target_properties(dynamodb_segment_layer_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    set_tests_properties(dynamodb_segment_layer_test PROPERTIES
+        LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 600)
     # Service colocation task 6: the module's settings in kythira_node, the
     # node's KYTHIRA_NODE_* filling in what the module's variables leave
     # unset.

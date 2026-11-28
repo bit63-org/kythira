@@ -18,6 +18,8 @@
 // no Raft, its ops sent to the data nodes' gateways. With the gateway role
 // alone (task 5) it is a gateway_relay_node: no backend at all, each call
 // verified and handed to a front end in KYTHIRA_DYNAMODB_FRONT_END_NODES.
+// With the segments role alone (task 6) it is a segment node: the change
+// log volumes of data nodes without that role, nothing else.
 //
 // Kinesis streaming destinations (Requirement 7.4) publish through a
 // co-located Kinesis module's `kinesis.put_records` when there is one and
@@ -29,6 +31,10 @@
 // Data directory (KYTHIRA_DYNAMODB_DATA_DIR stand-alone, the node's data
 // directory's dynamodb/ in kythira_node), on the RocksDB engine:
 //   engine/, raft/<group>/   the cluster host's database and Raft logs
+//   change-log/              the change log, with the segments role; without
+//                            it the change log is a volume on a segment node
+//                            (dynamodb-volume.json: where the catalog moved it)
+//   volumes/                 a segment node's volumes
 //   strong/                  the same for the strong host
 
 #include "backup_s3.hpp"
@@ -43,6 +49,7 @@
 #include <kythira/dynamodb/gateway.hpp>
 #include <kythira/dynamodb/kinesis_destination.hpp>
 #include <kythira/dynamodb/migration.hpp>
+#include <kythira/dynamodb/segment_node.hpp>
 #include <kythira/dynamodb/table_key_providers.hpp>
 
 #include <raft/memory_kv_engine.hpp>
@@ -97,6 +104,11 @@ public:
     /// `service_node::raft_term_sum` over the groups held here; 0 with
     /// no Raft (local mode).
     [[nodiscard]] virtual auto raft_term_sum() const -> double { return 0.0; }
+    /// Why the node is unhealthy (a change log volume that does not answer
+    /// or moved, independent layers task 6), or none.
+    [[nodiscard]] virtual auto problem() const -> std::optional<std::string> {
+        return std::nullopt;
+    }
 };
 
 template<typename Storage, typename Host> class cluster_serving final : public serving {
@@ -110,9 +122,40 @@ public:
     void stop() override { _node.stop(); }
     [[nodiscard]] auto port() const -> std::uint16_t override { return _node.port(); }
     [[nodiscard]] auto raft_term_sum() const -> double override { return _node.raft_term_sum(); }
+    [[nodiscard]] auto problem() const -> std::optional<std::string> override {
+        return _node.volume_problem();
+    }
 
 private:
     cluster_node<Storage, Host> _node;
+};
+
+/// A segment node (task 6 of .kiro/specs/dynamodb-independent-layers/,
+/// `KYTHIRA_DYNAMODB_ROLES=segments`): the data nodes' change log volumes,
+/// nothing else.
+class segment_serving final : public serving {
+public:
+    segment_serving(ddb::gateway_config cfg, std::function<void(bool, std::string_view)> log)
+        : _cfg(cfg), _log(log), _node(std::move(cfg), std::move(log)) {}
+    void start(ddb::kinesis_sink /*kinesis*/, std::optional<ddb::iam_hooks> /*iam*/) override {
+        _node.start();
+        _log(false, "serving " + std::string(_cfg.http.insecure_plaintext ? "http" : "https") +
+                        " on " + _cfg.http.bind_address + ":" + std::to_string(_node.port()) +
+                        ", segment node " + _cfg.cluster.node_id + " with " +
+                        std::to_string(_node.volumes().size()) + " volume(s) in " + _cfg.data_dir +
+                        ", roles " + _cfg.roles.to_string());
+    }
+    void drain() override {
+        (void)_node.drain();
+        _node.stop();
+    }
+    void stop() override { drain(); }
+    [[nodiscard]] auto port() const -> std::uint16_t override { return _node.port(); }
+
+private:
+    ddb::gateway_config _cfg;
+    std::function<void(bool, std::string_view)> _log;
+    ddb::segment_node _node;
 };
 
 /// A front end without the data role (task 4 of
@@ -335,6 +378,10 @@ public:
                       << "\n";
         };
         if (!_cfg.roles.has(kythira::layers::role::data)) {
+            if (_cfg.roles.has(kythira::layers::role::segments)) {
+                _serving = std::make_unique<segment_serving>(_cfg, log);
+                return;
+            }
             if (!_cfg.roles.has(kythira::layers::role::front_end)) {
                 _serving = std::make_unique<gateway_relay_serving>(_cfg, log);
                 return;
@@ -439,6 +486,9 @@ public:
     [[nodiscard]] auto health() const -> kythira::service_node::module_health override {
         if (!_started) {
             return {false, "not started", _cfg.roles.to_string()};
+        }
+        if (auto why = _serving ? _serving->problem() : std::nullopt) {
+            return {false, *why, _cfg.roles.to_string()};
         }
         return {true, {}, _cfg.roles.to_string()};
     }
