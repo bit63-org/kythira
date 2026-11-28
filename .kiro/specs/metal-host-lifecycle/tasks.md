@@ -9,10 +9,14 @@ module (placement exclusion, scheduled events), khold (`evacuate`) and S3
 `.kiro/specs/server-provisioning/` in `bit63-org/antikythera`. Each task
 is one PR unless noted.
 
-- [ ] 1. Module skeleton
+- [x] 1. Module skeleton
   - `METAL` Kconfig option, `services/metal/`, module number 13 in
     `module_numbers`, boundary list, `configs/ci_no_metal_defconfig`,
     `metal-module.yml` (Docker and rootless Podman)
+  - Done: `KYTHIRA_METAL_ROLES` (`metal_roles.hpp`; `boot` rides on the
+    shared fourth role bit) and the `metal_node` placeholder. The
+    workflow's container job joins with task 4, the first daemon that
+    serves requests, as the other modules' did.
   - _Requirements: 15.1_
 
 - [ ] 2. Host registry state machine

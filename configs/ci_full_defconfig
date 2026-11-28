@@ -146,3 +146,8 @@ CONFIG_S3=y
 # and clang-tidy cover it. Needs only OpenSSL and Boost, which every leg has.
 # configs/ci_no_ec2_defconfig is this file without it.
 CONFIG_EC2=y
+# The metal module (services/metal/, .kiro/specs/metal-host-lifecycle/). Off
+# by default like every new module; on here so the build-and-test legs,
+# coverage and clang-tidy cover it. Needs only OpenSSL and Boost, which every
+# leg has. configs/ci_no_metal_defconfig is this file without it.
+CONFIG_METAL=y

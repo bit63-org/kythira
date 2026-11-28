@@ -1,0 +1,32 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The bare-metal host lifecycle module: metal_node, and later the host
+# registry, admin API, workflow engine, enrollment and the LAN-side boot
+# layer (.kiro/specs/metal-host-lifecycle/, services/README.md).
+#
+# Entered from the top level only when KYTHIRA_BUILD_METAL is on
+# (CONFIG_METAL, services/metal/Kconfig), after the core targets and tests/,
+# so every core target and helper used here already exists. The core targets
+# and variables this file and its subdirectories use are listed in README.md.
+
+# The module's headers, as <kythira/metal/...>. Header-only, like the other
+# modules. OpenSSL for SigV4, TPM attestation and certificates
+# (KYTHIRA_BUILD_METAL requires it).
+set(KYTHIRA_METAL_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(KYTHIRA_METAL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_library(kythira_metal INTERFACE)
+target_include_directories(kythira_metal INTERFACE "${KYTHIRA_METAL_INCLUDE_DIR}")
+target_link_libraries(kythira_metal INTERFACE kythira_core_headers OpenSSL::Crypto)
+target_compile_features(kythira_metal INTERFACE cxx_std_23)
+
+# metal_node (task 1 placeholder; the daemon grows from tasks 2-5), before
+# the tests, which run it.
+add_subdirectory(cmd)
+
+# The tests, under the guard the top level enters tests/ with. tests/
+# defines kythira_test_pch, which add_raft_completion_test links, so its
+# presence is the check.
+if(TARGET kythira_test_pch)
+    add_subdirectory(tests)
+endif()

@@ -958,6 +958,21 @@ else()
 endif()
 kythira_kconfig_require(EC2 KYTHIRA_BUILD_EC2 "OpenSSL and Boost")
 
+# metal-host-lifecycle spec: the services/metal/ module (the bare-metal host
+# registry, enrollment and the LAN-side boot layer). Off unless
+# CONFIG_METAL=y, like every new module; needs OpenSSL (SigV4, TPM
+# attestation, the CA) and Boost (the Beast front end, Boost.JSON). Entered
+# with add_subdirectory(services/metal) below, after tests/.
+kythira_kconfig_gate(METAL)
+set(KYTHIRA_BUILD_METAL FALSE)
+if(_KYTHIRA_GATE_METAL AND DEFINED KCONFIG_METAL AND OpenSSL_FOUND AND Boost_FOUND)
+    set(KYTHIRA_BUILD_METAL TRUE)
+    message(STATUS "Metal module enabled (services/metal/, .kiro/specs/metal-host-lifecycle/)")
+else()
+    message(STATUS "Metal module disabled (CONFIG_METAL=n, or OpenSSL/Boost not found)")
+endif()
+kythira_kconfig_require(METAL KYTHIRA_BUILD_METAL "OpenSSL and Boost")
+
 # sqs-compatible-queues spec: the services/sqs/ module (an Amazon
 # SQS-compatible message queue service). Off unless CONFIG_SQS=y, like every
 # new module; needs OpenSSL (SigV4, MD5 digests, receipt-handle HMACs) and
@@ -2436,6 +2451,12 @@ endif()
 # entered likewise.
 if(KYTHIRA_BUILD_EC2)
     add_subdirectory(services/ec2)
+endif()
+
+# The metal module (services/README.md, .kiro/specs/metal-host-lifecycle/),
+# entered likewise.
+if(KYTHIRA_BUILD_METAL)
+    add_subdirectory(services/metal)
 endif()
 
 # The S3 module (services/README.md, .kiro/specs/s3-compatible-storage/),
