@@ -119,6 +119,13 @@ kythira_sns_test(sns_transports_test sns_transports_test.cpp)
 # kythira_test_support: tests/test_ports.hpp.
 target_link_libraries(sns_transports_test PRIVATE kythira_test_support)
 
+# Task 7, Requirements 7.1-7.3: the recorded real SNS signatures verify
+# over the strings to sign built here; generated keys, PEM round trips, and
+# the keyring's rotation overlap and certificate route.
+kythira_sns_test(sns_signing_test sns_signing_test.cpp)
+target_compile_definitions(sns_signing_test PRIVATE
+    SNS_DELIVERIES_JSON="${CMAKE_CURRENT_SOURCE_DIR}/evidence/deliveries/deliveries.json")
+
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.
 add_test(NAME sns_actions_up_to_date

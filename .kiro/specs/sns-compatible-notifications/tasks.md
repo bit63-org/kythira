@@ -169,9 +169,23 @@ first builds it to that design). Each task is one PR unless noted.
     server. The daemon binds these, and Kythira SQS in-process, when it
     gains its roles (task 9).
 
-- [ ] 7. Message signatures
+- [x] 7. Message signatures
   - v1 and v2, certificate serving, configurable host, rotation
   - _Requirements: 7.1-7.3_
+  - Done (November 28, 2026): `sns_signing.hpp` builds SNS's strings to
+    sign (every signed delivery recorded from real SNS verifies over them
+    in `sns_signing_test`), signs SHA1withRSA or SHA256withRSA by the
+    topic's `SignatureVersion`, and generates RSA 2048 keys with
+    self-signed certificates. `signing_keyring` signs with its newest key
+    and serves a replaced key's certificate for an overlap (24 days by
+    default, past the 23-day managed retry schedule), at a configurable
+    base URL. `certificate_route` serves the certificates through the
+    front end's new public route for unsigned GETs, and `use_keyring`
+    makes delivery workers sign. `doc/signatures.md` documents the rule and
+    how to point validators at a Kythira host. Sealing the key at
+    bootstrap and sharing it between nodes come with the daemon's roles
+    (task 9). So does the unsigned `ConfirmSubscription` GET a
+    `SubscribeURL` makes, which the front end still sends to SigV4.
 
 - [ ] 8. Archive, replay and encryption
   - FIFO archive retention and tiering, replay policies; SSE sealing in
