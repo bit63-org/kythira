@@ -223,9 +223,10 @@ jobs:
           fi
           # Some tests are scripts (the swtpm enrollment check) with no
           # target of their own; build the tests that are targets, plus the
-          # daemon the self-test runs and the tool the swtpm check drives.
+          # daemon the self-test runs, the tool the swtpm check drives and
+          # the CLI the kythira_metal_cli tests run.
           mapfile -t known < <(ninja -C build -t targets all | sed -n 's/^\([^:]*\):.*/\1/p')
-          targets=(metal_node metal_tpm_tool)
+          targets=(metal_node metal_tpm_tool kythira-metal)
           for t in "${tests[@]}"; do
             if printf '%s\n' "${known[@]}" | grep -qxF "$t"; then
               targets+=("$t")
@@ -266,7 +267,7 @@ jobs:
           # Every output Ninja knows; a module target or object would sit
           # under build-off/services/metal/ or be named after the module.
           if ninja -C build-off -t targets all \
-               | grep -E '(^|/)services/metal/|kythira_metal|metal_node'; then
+               | grep -E '(^|/)services/metal/|kythira_metal|kythira-metal|metal_node'; then
             echo "::error::a services/metal target exists with CONFIG_METAL off"
             rc=1
           fi

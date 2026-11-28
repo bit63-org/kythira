@@ -162,6 +162,19 @@ public:
         }
         return std::move(d).value();
     }
+    auto boolean(std::string_view key, bool required = true) -> bool {
+        const auto* v = required ? need(key) : find(key);
+        if (v == nullptr) {
+            return false;
+        }
+        if (!v->is_bool()) {
+            fault(key, "is not a boolean");
+            return false;
+        }
+        return v->as_bool();
+    }
+    /// Whether `key` is present (and read, so `finish` accepts it).
+    auto has(std::string_view key) -> bool { return find(key) != nullptr; }
     auto object(std::string_view key) -> const json::object* {
         const auto* v = need(key);
         if (v == nullptr) {

@@ -41,6 +41,21 @@ kythira_metal_test(metal_registry_test metal_registry_test.cpp)
 set_tests_properties(metal_registry_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
+# requests signed as the CLI signs them; and the CLI itself.
+kythira_metal_test(metal_api_test metal_api_test.cpp)
+add_test(NAME kythira_metal_cli_help COMMAND kythira-metal --help)
+set_tests_properties(kythira_metal_cli_help PROPERTIES
+    PASS_REGULAR_EXPRESSION "declare-host-lost +DeclareHostLost")
+add_test(NAME kythira_metal_cli_dry_run
+    COMMAND kythira-metal --endpoint https://metal.test:8443 --dry-run
+            cordon-host "{\"HostId\":1}")
+set_tests_properties(kythira_metal_cli_dry_run PROPERTIES
+    ENVIRONMENT "AWS_ACCESS_KEY_ID=AKIATEST;AWS_SECRET_ACCESS_KEY=test-secret"
+    PASS_REGULAR_EXPRESSION "X-Amz-Target: KythiraMetal_20261127.CordonHost.*ClientToken")
+set_tests_properties(metal_api_test kythira_metal_cli_help kythira_metal_cli_dry_run PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+
 # Task 8, Requirements 6.1-6.6, 9.1-9.2 and 16.2: TPM enrollment. The TPM
 # structures, MakeCredential and signatures against swtpm-recorded vectors
 # (metal_tpm_vectors.hpp, from tools/gen_swtpm_vectors.py) and a credential
