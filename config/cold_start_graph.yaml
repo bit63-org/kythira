@@ -129,7 +129,6 @@ components:
     tier: 0
     restart: local
     module: metal
-    planned: true
     description: >-
       Metal registry data layer; tiers, power domains and slots; commits the
       time floor every 10 minutes (Requirement 10.2)
@@ -168,7 +167,6 @@ components:
     tier: 2
     restart: controller
     module: metal
-    planned: true
     description: >-
       Metal boot layer; netboot for hosts whose image changed or whose LKG
       is missing (tier-0 and tier-1 hosts boot LKG and do not need it)
@@ -178,7 +176,6 @@ components:
     tier: 2
     restart: controller
     module: metal
-    planned: true
     description: Metal API front, including DescribeRecovery
     needs: [hull, ec2_fleet, iam, metal_data]
 

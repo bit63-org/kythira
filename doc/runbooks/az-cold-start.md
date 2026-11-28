@@ -53,7 +53,7 @@ direct needs only.
 | 7 | `ca` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `time_sources` | core | Certificate authority Raft group (cmd/ca_cluster_node); members use bootstrap identity certificates among themselves (Requirement 9.4) |
 | 8 | `iam` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca` | `services/iam` | Identity and access management |
 | 9 | `ec2_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam` | `services/ec2` | EC2 data layer; servers, instances, standing sets and the recovery-mode state |
-| 10 | `metal_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam`, `time_sources` | `services/metal` | **planned.** Metal registry data layer; tiers, power domains and slots; commits the time floor every 10 minutes (Requirement 10.2) |
+| 10 | `metal_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam`, `time_sources` | `services/metal` | Metal registry data layer; tiers, power domains and slots; commits the time floor every 10 minutes (Requirement 10.2) |
 | 11 | `ec2_fleet` | locally | `hull`, `khold_storage_bootstrap`, `ca`, `ec2_data` | `services/ec2` | EC2 fleet layer (the controller, with khold's controller library); starts in recovery mode |
 
 ### Tier 1: storage
@@ -68,7 +68,7 @@ direct needs only.
 | # | Component | Restarts | Needs | Owner | Notes |
 |---|-----------|----------|-------|-------|-------|
 | 1 | `ec2_front` | by the controller | `hull`, `ec2_fleet`, `iam`, `ec2_data` | `services/ec2` | EC2 API front |
-| 2 | `metal_front` | by the controller | `hull`, `ec2_fleet`, `iam`, `metal_data` | `services/metal` | **planned.** Metal API front, including DescribeRecovery |
+| 2 | `metal_front` | by the controller | `hull`, `ec2_fleet`, `iam`, `metal_data` | `services/metal` | Metal API front, including DescribeRecovery |
 | 3 | `dynamodb` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms` | `services/dynamodb` | DynamoDB-compatible tables |
 | 4 | `kinesis` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms` | `services/kinesis` | Kinesis-compatible streams |
 | 5 | `ledger` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms` | `services/ledger` | Verifiable ledger |
@@ -76,7 +76,7 @@ direct needs only.
 | 7 | `s3` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms`, `s3_storage` | `services/s3` | S3 front and metadata layers |
 | 8 | `sns` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms` | `services/sns` | SNS-compatible notifications |
 | 9 | `sqs` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `iam`, `kms` | `services/sqs` | SQS-compatible queues |
-| 10 | `boot_layer` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `metal_data`, `s3` | `services/metal` | **planned.** Metal boot layer; netboot for hosts whose image changed or whose LKG is missing (tier-0 and tier-1 hosts boot LKG and do not need it) |
+| 10 | `boot_layer` | by the controller | `hull`, `khold_storage`, `ec2_fleet`, `metal_data`, `s3` | `services/metal` | Metal boot layer; netboot for hosts whose image changed or whose LKG is missing (tier-0 and tier-1 hosts boot LKG and do not need it) |
 
 ### Tier 3: customer workload
 
@@ -96,7 +96,7 @@ flowchart BT
     ca["ca"]
     iam["iam"]
     ec2_data["ec2_data"]
-    metal_data["metal_data (planned)"]
+    metal_data["metal_data"]
     ec2_fleet["ec2_fleet"]
   end
   subgraph t1["Tier 1: storage"]
@@ -105,7 +105,7 @@ flowchart BT
   end
   subgraph t2["Tier 2: rest of the control plane"]
     ec2_front["ec2_front"]
-    metal_front["metal_front (planned)"]
+    metal_front["metal_front"]
     dynamodb["dynamodb"]
     kinesis["kinesis"]
     ledger["ledger"]
@@ -113,7 +113,7 @@ flowchart BT
     s3["s3"]
     sns["sns"]
     sqs["sqs"]
-    boot_layer["boot_layer (planned)"]
+    boot_layer["boot_layer"]
   end
   subgraph t3["Tier 3: customer workload"]
     customer_instances["customer_instances"]

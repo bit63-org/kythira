@@ -652,6 +652,7 @@ source "services/sqs/Kconfig"
 source "services/sns/Kconfig"
 source "services/ec2/Kconfig"
 source "services/s3/Kconfig"
+source "services/metal/Kconfig"
 
 endmenu # Service Modules
 
