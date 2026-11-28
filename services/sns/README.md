@@ -38,6 +38,7 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_delivery_policy.hpp` | retry phases and backoff curves, SNS's fixed policies for managed endpoints and SMTP, and the DeliveryPolicy grammar | 6 |
 | `include/kythira/sns/sns_targets.hpp` | the requests a delivery makes (SQS, HTTP, email) and the targets that carry them out: Kythira SQS, real SQS by account, HTTP, SMTP | 6 |
 | `include/kythira/sns/sns_delivery.hpp` | leased delivery workers: leases and fencing, cursors, retries by delivery policy, dead-letter queues, FIFO order per group, throttling, confirmations | 6 |
+| `include/kythira/sns/sns_transports.hpp` | the clients behind the targets: HTTP/HTTPS POST, SigV4 `SendMessage` to real or Kythira SQS, SMTP with STARTTLS and AUTH PLAIN | 6 |
 | `cmd/sns_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the daemon serves the handlers | 1 |
 
 ## Upgrading the model

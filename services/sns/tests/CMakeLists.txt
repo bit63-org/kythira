@@ -113,6 +113,12 @@ target_compile_definitions(sns_delivery_format_test PRIVATE
 # drains, email with and without a relay, and confirmation messages.
 kythira_sns_test(sns_delivery_test sns_delivery_test.cpp)
 
+# Task 6, Requirements 6.3-6.5: the HTTP, SigV4 SQS and SMTP clients behind
+# the delivery targets, each against a loopback server on a free port.
+kythira_sns_test(sns_transports_test sns_transports_test.cpp)
+# kythira_test_support: tests/test_ports.hpp.
+target_link_libraries(sns_transports_test PRIVATE kythira_test_support)
+
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.
 add_test(NAME sns_actions_up_to_date
