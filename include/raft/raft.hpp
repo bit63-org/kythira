@@ -9580,6 +9580,36 @@ auto node<Types>::send_format1_chunk(node_id_type target,
                             resume_from = have;
                         } else if (reason.has_value()) {
                             _format1_sends.erase(target);
+                            if (*reason == install_snapshot_reject_reason::stale_snapshot &&
+                                _next_index.contains(target)) {
+                                // Left where it was, `_next_index` would find
+                                // the follower behind the compacted log on
+                                // the next heartbeat and send the same
+                                // snapshot again, forever: each send builds
+                                // and ships the whole checkpoint, which kept
+                                // a DynamoDB leader whose change log is on a
+                                // remote volume too busy to answer its
+                                // clients. So replication goes on from after
+                                // the snapshot, as after a format-0 transfer.
+                                //
+                                // Only `_next_index` moves. `stale_snapshot`
+                                // also answers a delayed chunk of an older
+                                // transfer while the follower stages a newer
+                                // one, and that follower may hold nothing
+                                // past its own commit index; raising
+                                // `_match_index` would count it toward the
+                                // quorum for entries it lacks, and a leader
+                                // could then commit (and acknowledge) an
+                                // entry only a minority holds. The next
+                                // AppendEntries settles it: a follower that
+                                // has the snapshot's index accepts and its
+                                // match index rises then; one that lacks it
+                                // refuses and is walked back as usual.
+                                const auto index = transfer->lease.index();
+                                if (_next_index[target] < index + 1) {
+                                    _next_index[target] = index + 1;
+                                }
+                            }
                             _logger.warning(
                                 "Follower refused a format-1 snapshot chunk",
                                 {{"node_id", node_id_to_string(_node_id)},
