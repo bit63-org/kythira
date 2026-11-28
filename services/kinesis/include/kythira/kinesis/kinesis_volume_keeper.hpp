@@ -33,14 +33,13 @@
 #include <kythira/kinesis/kinesis_cluster.hpp>
 #include <kythira/kinesis/kinesis_stream_state_machine.hpp>
 #include <kythira/kinesis/kinesis_volumes.hpp>
+#include <raft/segment_volume_keeper.hpp>
 #include <raft/segment_volume_placement.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -50,8 +49,7 @@ namespace kythira::kinesis {
 
 /// A segment node's `{capacity, available}` bytes, or nullopt when it does
 /// not answer.
-using segment_probe = std::function<std::optional<std::pair<std::uint64_t, std::uint64_t>>(
-    const kythira::segment_node_info&)>;
+using segment_probe = kythira::segment_space_probe;
 
 struct volume_keeper_config {
     /// The volume id prefix (`volume_id_for`).
@@ -88,7 +86,9 @@ requires stream_cluster<Cluster> && leads_keys<Cluster>
 class volume_keeper {
 public:
     volume_keeper(Cluster& cluster, volume_keeper_config config)
-        : _cluster(cluster), _config(std::move(config)) {
+        : _cluster(cluster),
+          _config(std::move(config)),
+          _replacer(_config._nodes, _config._replace_after_ms, _config._probe) {
         if (!_config._probe) {
             throw std::invalid_argument("volume_keeper: no segment probe");
         }
@@ -124,33 +124,15 @@ public:
         } else {
             // Whoever leads next starts its own clocks: a silence seen
             // here proves nothing to it.
-            _silent_since.clear();
+            _replacer.forget();
         }
         out._self = kythira::assignment_of(current, _config._self);
         return out;
     }
 
 private:
-    void lead(std::int64_t now_ms, std::vector<kythira::volume_assignment> current,
+    void lead(std::int64_t now_ms, const std::vector<kythira::volume_assignment>& current,
               volume_keeper_pass& out) {
-        // Who answers now, with their room for ranking.
-        std::vector<kythira::segment_node_info> answering;
-        std::set<std::string> lost;
-        for (const auto& n : _config._nodes) {
-            if (auto space = _config._probe(n)) {
-                _silent_since.erase(n._id);
-                auto ranked = n;
-                ranked._capacity_bytes = space->first;
-                ranked._available_bytes = space->second;
-                answering.push_back(std::move(ranked));
-                continue;
-            }
-            const auto [it, first] = _silent_since.try_emplace(n._id, now_ms);
-            if (now_ms - it->second >= _config._replace_after_ms) {
-                lost.insert(n._id);
-            }
-        }
-
         // Seeding: the settings' placement, the one every replica opened.
         std::vector<kythira::volume_assignment> initial;
         try {
@@ -170,39 +152,17 @@ private:
             }
         }
 
-        // Replacement: a volume on a lost segment node, or on one the
-        // settings no longer list, moves to one that answers.
-        // `current` follows each move, so two volumes leaving one lost node
-        // in the same pass never land on the same segment node.
-        for (auto& a : current) {
-            // A replica a store move took back to its own disk has no
-            // volume to lose.
-            if (a._segment_node == k_local_store) {
-                continue;
-            }
-            const bool listed =
-                kythira::segment_node_of(_config._nodes, a._segment_node).has_value();
-            if (listed && !lost.contains(a._segment_node)) {
-                continue;
-            }
-            std::vector<kythira::volume_assignment> peers;
-            for (const auto& p : current) {
-                if (p._replica != a._replica) {
-                    peers.push_back(p);
-                }
-            }
-            auto next = kythira::replace_volume(a, peers, answering);
-            if (!next) {
-                ++out._unplaceable;
-                continue;
-            }
-            if (propose(*next, a._epoch)) {
-                a = *next;
-                ++out._replaced;
-            } else {
-                ++out._failures;
-            }
-        }
+        // Replacement (core's `volume_replacer`): a volume on a lost
+        // segment node, or on one the settings no longer list, moves to one
+        // that answers.
+        const auto r =
+            _replacer.pass(now_ms, current,
+                           [this](const kythira::volume_assignment& next, std::uint64_t expected) {
+                               return propose(next, expected);
+                           });
+        out._replaced += r._replaced;
+        out._unplaceable += r._unplaceable;
+        out._failures += r._failures;
     }
 
     auto propose(const kythira::volume_assignment& a, std::uint64_t expected) -> bool {
@@ -217,8 +177,7 @@ private:
 
     Cluster& _cluster;
     volume_keeper_config _config;
-    /// When each silent segment node was first seen silent, by this leader.
-    std::map<std::string, std::int64_t> _silent_since;
+    kythira::volume_replacer _replacer;
 };
 
 }  // namespace kythira::kinesis
