@@ -326,6 +326,22 @@ auto from_env(const env_fn& env) -> hsm_options {
             "no member of the HSM's groups (KYTHIRA_HSM_ROLES=" +
             kythira::hsm::hsm_role_names(o.roles) + ")");
     }
+    for (const auto& text : list_of(get_opt(env, "KYTHIRA_HSM_VOTERS"))) {
+        auto id = kythira::parse_host_peer_node_id(text);
+        if (!id) {
+            throw fail("KYTHIRA_HSM_VOTERS: " + id.error());
+        }
+        if (!o.api_urls.contains(*id)) {
+            throw fail("KYTHIRA_HSM_VOTERS: " + text +
+                       " is not in KYTHIRA_HSM_API_URLS (every voter needs its URL)");
+        }
+        o.voters.push_back(*id);
+    }
+    if (o.voters.empty()) {
+        for (const auto& [id, url] : o.api_urls) {
+            o.voters.push_back(id);
+        }
+    }
     const std::string scheme = o.insecure_plaintext ? "http://" : "https://";
     for (const auto& [id, url] : o.api_urls) {
         if (!url.starts_with(scheme)) {
@@ -545,6 +561,12 @@ auto usage_text() -> std::string_view {
                                      (required): the voters of every HSM group
                                      and where followers and crypto nodes
                                      without store send proposals and reads
+  KYTHIRA_HSM_VOTERS                 id,... : the voters a group starts with
+                                     when this node creates it (default:
+                                     every id in KYTHIRA_HSM_API_URLS). A
+                                     store node not listed joins the
+                                     running groups as a learner, for
+                                     POST /v1/store-members/move
   KYTHIRA_HSM_RELAY_BACKENDS         host:port[=https://host:port],... : the
                                      crypto nodes' client listeners an
                                      endpoint without crypto relays

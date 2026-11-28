@@ -149,12 +149,14 @@ public:
 
     /// One operator request to member i; nothing when the exchange failed.
     [[nodiscard]] auto admin(std::size_t i, std::string_view method, const std::string& target,
-                             std::string body = {}) const -> std::optional<answer> {
+                             std::string body = {},
+                             std::chrono::seconds timeout = std::chrono::seconds{15}) const
+        -> std::optional<answer> {
         peer_client_config cfg;
         cfg.cert_path = _operator.cert;
         cfg.key_path = _operator.key;
         cfg.ca_path = _pki->ca_path();
-        cfg.timeout = std::chrono::seconds{15};
+        cfg.timeout = timeout;
         const mtls_client client(cfg);
         auto r = client.request(method, api_url(i), target, std::move(body), "application/json",
                                 "hsm_test_cluster");
@@ -269,6 +271,9 @@ public:
     /// its PINs. The shares are kept in `current`.
     void initialize(std::chrono::seconds timeout = std::chrono::seconds{120}, std::size_t via = 0) {
         for (std::size_t i = 0; i < size(); ++i) {
+            if (!running(i)) {
+                continue;  // planned, not started yet
+            }
             BOOST_REQUIRE_MESSAGE(eventually([&] { return status(i).has_value(); }, timeout),
                                   "member " << i + 1 << " never answered");
         }

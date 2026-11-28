@@ -44,6 +44,12 @@
 //     every member then holds, a seal committed on a member seals it while
 //     idle, and with the store-only member killed it still serves.
 //
+//   * a store move (task 6): member 3's replica of every group moves to a
+//     store-only node that joins as a learner (POST
+//     /v1/store-members/move), member 3 carries on as a crypto-only node,
+//     and the move is reversed onto a fresh replica of member 3, while
+//     keys made before, between and after keep working everywhere.
+//
 // (Node unseal staying sealed with only k - 1 reachable members is
 // hsm_node_unseal_test's.)
 
@@ -78,6 +84,50 @@ namespace {
 struct store_member_cluster : process_cluster {
     store_member_cluster() : process_cluster({"", "", "store"}) {}
 };
+
+/// Three co-located members and a fourth, store-only node planned in the
+/// address book but not started.
+struct planned_store_cluster : process_cluster {
+    planned_store_cluster() : process_cluster({"", "", ""}, 0, true, 1) {}
+};
+
+/// Local group `group`'s voters as member `at` has them.
+auto voters_of(const process_cluster& cl, std::size_t at, std::uint64_t group)
+    -> std::set<std::string> {
+    std::set<std::string> out;
+    const auto r = cl.admin(at, "GET", "/v1/store-members");
+    if (!r || r->status != 200 || !r->body.is_object()) {
+        return out;
+    }
+    for (const auto& g : r->obj().at("groups").as_array()) {
+        const auto& o = g.as_object();
+        if (o.at("group").to_number<std::uint64_t>() != group) {
+            continue;
+        }
+        for (const auto& v : o.at("voters").as_array()) {
+            out.emplace(v.as_string());
+        }
+    }
+    return out;
+}
+
+/// POST /v1/store-members/move through member `at`, retried while it
+/// answers 503 (it carries on from where it stopped).
+auto move_store(const process_cluster& cl, std::size_t at, const std::string& from,
+                const std::string& to) -> bool {
+    return hsm::test::eventually(
+        [&] {
+            const auto r = cl.admin(at, "POST", "/v1/store-members/move",
+                                    R"({"from":")" + from + R"(","to":")" + to + "\"}",
+                                    std::chrono::seconds{150});
+            if (r && r->status != 200) {
+                BOOST_TEST_MESSAGE("move " << from << " -> " << to << ": " << r->status << " "
+                                           << boost::json::serialize(r->body));
+            }
+            return r && r->status == 200 && r->flag("complete");
+        },
+        std::chrono::seconds{300});
+}
 
 }  // namespace
 
@@ -381,5 +431,103 @@ BOOST_FIXTURE_TEST_CASE(a_crypto_node_without_store, store_member_cluster) {
         BOOST_REQUIRE(unseal(i, current, std::chrono::seconds{90}));
     }
     BOOST_REQUIRE(unseal(crypto, current, std::chrono::seconds{90}));
+    t::check_keys(*this, confirmed);
+}
+
+// hsm-independent-layers task 6 (Requirements 9.1 and 9.3): member 3's
+// replica of every group moves to a store-only node that joins the running
+// HSM as a learner (POST /v1/store-members/move: learner, promote,
+// leadership handover, removal, each on the group's leader), member 3
+// carries on as a crypto-only node over the store API, and the move is
+// reversed onto a fresh replica of member 3. Keys made before, between and
+// after keep working everywhere; a token made after the move is placed on
+// the nodes that hold the store then; a restarted joiner keeps its vote.
+BOOST_FIXTURE_TEST_CASE(the_store_moves_to_a_new_node_and_back, planned_store_cluster) {
+    namespace t = hsm::test;
+    const std::size_t joiner = 3;  // node 4, store only
+    const std::set<std::string> founders{"1", "2", "3"};
+    const std::set<std::string> moved{"1", "2", "4"};
+    std::set<std::string> confirmed;
+    {
+        auto u = t::user_session::open(*this, 0);
+        BOOST_REQUIRE(u.has_value());
+        BOOST_REQUIRE(u->generate(t::cluster_key_id(10, 0)) == CKR_OK);
+        confirmed.insert(t::cluster_key_id(10, 0));
+    }
+    BOOST_TEST(voters_of(*this, 0, 0) == founders);
+
+    start(joiner);
+    BOOST_REQUIRE(t::eventually([&] { return ready(joiner); }, std::chrono::seconds{60}));
+    BOOST_TEST(log(joiner).find("roles=store") != std::string::npos);
+    BOOST_TEST(voters_of(*this, 0, 0) == founders, "joining makes no node a voter");
+
+    BOOST_REQUIRE(move_store(*this, 0, "3", "4"));
+    for (const std::uint64_t g : {0U, 1U}) {
+        BOOST_TEST(t::eventually([&] { return voters_of(*this, 1, g) == moved; },
+                                 std::chrono::seconds{30}),
+                   "group " << g << " is on nodes 1, 2 and 4");
+    }
+    BOOST_TEST(status(joiner)->flag("sealed"), "the store-only joiner is never unsealed");
+
+    // Member 3 holds no replica now: it carries on as a crypto node over
+    // the store API.
+    stop(2);
+    set_roles(2, "crypto");
+    start(2);
+    BOOST_REQUIRE(t::eventually([&] { return ready(2); }, std::chrono::seconds{60}));
+    BOOST_REQUIRE(unseal(2, current, std::chrono::seconds{90}));
+
+    // Nodes 2 and 4 are a quorum without node 1.
+    kill(0);
+    BOOST_REQUIRE(t::eventually(
+        [&] {
+            auto u = t::user_session::open(*this, 1);
+            return u && u->generate(t::cluster_key_id(10, 1)) == CKR_OK;
+        },
+        std::chrono::seconds{90}));
+    confirmed.insert(t::cluster_key_id(10, 1));
+    start(0);
+    BOOST_REQUIRE(unseal(0, current, std::chrono::seconds{90}));
+
+    // A token made now is placed on the nodes that hold the store now.
+    BOOST_REQUIRE(t::eventually(
+        [&] {
+            const auto r = admin(0, "POST", "/v1/tokens", R"({"id":2,"label":"after-move"})");
+            return r && (r->status == 200 || r->status == 201);
+        },
+        std::chrono::seconds{60}));
+    BOOST_TEST(
+        t::eventually([&] { return voters_of(*this, 0, 2) == moved; }, std::chrono::seconds{30}));
+
+    // The joiner, restarted, is a voter from its own log.
+    stop(joiner);
+    start(joiner);
+    BOOST_REQUIRE(t::eventually([&] { return ready(joiner); }, std::chrono::seconds{60}));
+    BOOST_TEST(t::eventually([&] { return voters_of(*this, joiner, 0) == moved; },
+                             std::chrono::seconds{60}));
+    {
+        auto u = t::user_session::open(*this, 2);  // the crypto-only node
+        BOOST_REQUIRE(u.has_value());
+        BOOST_REQUIRE(u->generate(t::cluster_key_id(10, 2)) == CKR_OK);
+        confirmed.insert(t::cluster_key_id(10, 2));
+    }
+    t::check_keys(*this, confirmed);
+
+    // And back: member 3 folds back to every layer on a fresh replica,
+    // joining as a learner, and node 4's replicas move to it.
+    stop(2);
+    wipe(2);
+    set_roles(2, "");
+    set_voters({0, 1, joiner});
+    start(2);
+    BOOST_REQUIRE(t::eventually([&] { return ready(2); }, std::chrono::seconds{60}));
+    BOOST_REQUIRE(move_store(*this, 1, "4", "3"));
+    for (const std::uint64_t g : {0U, 1U, 2U}) {
+        BOOST_TEST(t::eventually([&] { return voters_of(*this, 0, g) == founders; },
+                                 std::chrono::seconds{30}),
+                   "group " << g << " is back on nodes 1, 2 and 3");
+    }
+    BOOST_REQUIRE(unseal(2, current, std::chrono::seconds{90}));
+    stop(joiner);
     t::check_keys(*this, confirmed);
 }

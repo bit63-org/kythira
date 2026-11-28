@@ -90,6 +90,7 @@
 #include <kythira/hsm/key_store.hpp>
 #include <kythira/hsm/key_vault.hpp>
 #include <kythira/hsm/shamir.hpp>
+#include <kythira/hsm/store_move.hpp>
 #include <kythira/hsm/unseal.hpp>
 
 #include <boost/json.hpp>
@@ -278,6 +279,9 @@ private:
             }
             return del ? "remove_crypto_member" : "admit_crypto_member";
         }
+        if (p.starts_with("/v1/store-members")) {
+            return req.method == "GET" ? "list_store_members" : "move_store";
+        }
         if (p == "/v1/tokens") {
             return req.method == "GET" ? "list_tokens" : "create_token";
         }
@@ -339,6 +343,12 @@ private:
         }
         if (req.path == "/v1/crypto-members" || req.path.starts_with("/v1/crypto-members/")) {
             return crypto_members_route(req);
+        }
+        if (req.path == "/v1/store-members") {
+            return req.method == "GET" ? list_store_members() : not_allowed();
+        }
+        if (req.path == "/v1/store-members/move") {
+            return req.method == "POST" ? move_store(req.body) : not_allowed();
         }
         if (req.path == tokens) {
             if (req.method == "GET") {
@@ -680,6 +690,88 @@ private:
             return admit_crypto_member(*identity);
         }
         return req.method == "DELETE" ? remove_crypto_member(*identity, req.body) : not_allowed();
+    }
+
+    /// GET /v1/store-members (task 6): each group's voters and learners as
+    /// this node's replica has them.
+    auto list_store_members() -> admin_response {
+        if constexpr (requires(std::uint64_t g) { _host->members_of(g); }) {
+            boost::json::array groups;
+            const auto add = [&](std::uint64_t g) {
+                const auto [voters, learners] = _host->members_of(g);
+                boost::json::object o;
+                o["group"] = g;
+                boost::json::array v;
+                for (const auto& id : voters) {
+                    v.emplace_back(id);
+                }
+                boost::json::array l;
+                for (const auto& id : learners) {
+                    l.emplace_back(id);
+                }
+                o["voters"] = std::move(v);
+                o["learners"] = std::move(l);
+                groups.push_back(std::move(o));
+            };
+            add(0);
+            for (const auto& t : _host->tokens()) {
+                add(t.token_id);
+            }
+            boost::json::object out;
+            out["groups"] = std::move(groups);
+            return ok(200, out);
+        } else {
+            return error(409, "no_store_role", "this node holds no replica of the HSM's groups");
+        }
+    }
+
+    /// POST /v1/store-members/move {"from": "<node id>", "to": "<node id>"}
+    /// (task 6, Requirement 9.1): moves `from`'s replica of the catalog and
+    /// of every token group to `to` by learner, promote, leadership handover
+    /// and removal, each on the group's leader. 200 once every group has
+    /// moved; 503 with how far it got otherwise (calling again carries on).
+    /// Only ciphertext moves: no key, share or master key is involved.
+    auto move_store(const std::string& text) -> admin_response {
+        if constexpr (requires(const std::string& id) { _host->move_store(id, id); }) {
+            const auto v = boost::json::parse(text.empty() ? std::string("{}") : text);
+            const auto* o = v.is_object() ? &v.as_object() : nullptr;
+            const auto* from = o != nullptr ? o->if_contains("from") : nullptr;
+            const auto* to = o != nullptr ? o->if_contains("to") : nullptr;
+            if (from == nullptr || to == nullptr || !from->is_string() || !to->is_string() ||
+                from->as_string().empty() || to->as_string().empty()) {
+                return error(400, "bad_request",
+                             R"(expected {"from": "<node id>", "to": "<node id>"})");
+            }
+            const auto moved =
+                _host->move_store(std::string(from->as_string()), std::string(to->as_string()));
+            boost::json::array groups;
+            bool all = !moved.empty();
+            for (const auto& g : moved) {
+                boost::json::object e;
+                e["group"] = g.group;
+                e["step"] = std::string(to_string(g.last.kind));
+                e["what"] = g.last.what;
+                groups.push_back(std::move(e));
+                all = all && g.last.kind == move_step::done;
+            }
+            boost::json::object out;
+            out["from"] = from->as_string();
+            out["to"] = to->as_string();
+            out["complete"] = all;
+            out["groups"] = std::move(groups);
+            if (all) {
+                return ok(200, out);
+            }
+            const bool refused = !moved.empty() && moved.back().last.kind == move_step::refused;
+            out["error"] = refused ? "refused" : "unavailable";
+            out["message"] = refused ? moved.back().last.what
+                                     : std::string(
+                                           "not every group moved in time; calling again "
+                                           "carries on from where this stopped");
+            return {refused ? 409U : 503U, boost::json::serialize(out)};
+        } else {
+            return error(409, "no_store_role", "this node holds no replica of the HSM's groups");
+        }
     }
 
     auto list_crypto_members() -> admin_response {

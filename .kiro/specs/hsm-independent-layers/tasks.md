@@ -62,6 +62,13 @@ builds it to that spec's design. Each task is one PR unless noted.
     Requirement 9.4 and that no share reached a non-crypto node
   - docker-chaos scenario of the full path both ways with kills of each
     layer and a seal mid-path, Docker and rootless Podman
+  - Store moves first, since the paths need them: `store_move.hpp` (learner,
+    promote, leadership handover, removal, one step per call on the
+    group's leader), `basic_hsm_host::move_store` over the catalog then
+    every token group, the members-only `/v1/peer/move-step/<group>`
+    route, `POST /v1/store-members/move` and `GET /v1/store-members`,
+    `KYTHIRA_HSM_VOTERS` so a store node joins as a learner, and token
+    groups placed on the catalog's current members (done)
   - _Requirements: 9.1-9.4, 10.2, 10.3_
 
 - [ ] 7. Per-role plaintext scan

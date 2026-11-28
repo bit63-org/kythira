@@ -89,6 +89,7 @@
 #include <raft/rocksdb_kv_engine.hpp>
 #include <raft/service_module.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -287,9 +288,23 @@ public:
             _raft = std::make_unique<raft_host>(make_raft_config(host, space));
 
             typename hsm_host::options hopts;
-            for (const auto& [id, url] : _opt.api_urls) {
-                hopts.members.push_back(id);
+            hopts.members = _opt.voters;
+            if (std::find(_opt.voters.begin(), _opt.voters.end(), _opt.node_id) ==
+                _opt.voters.end()) {
+                // Joining a running HSM for a store move (task 6): a
+                // learner until a leader promotes it, so it never campaigns.
+                hopts.learners.push_back(_opt.node_id);
             }
+            hopts.id_text = [](const kythira::host_node_id& id) {
+                return kythira::host_node_id_text(id);
+            };
+            hopts.parse_id = [](std::string_view text) -> std::optional<kythira::host_node_id> {
+                auto id = kythira::parse_host_peer_node_id(std::string(text));
+                if (!id) {
+                    return std::nullopt;
+                }
+                return *id;
+            };
             hopts.group_base = space.first();
             hopts.group_last = space.last();
             hopts.propose_timeout = _opt.propose_timeout;
@@ -301,6 +316,16 @@ public:
             hopts.forward.read_index = [this](const kythira::host_node_id& leader,
                                               std::uint64_t group) {
                 return from_peer(_peers->read_index(url_of(leader), group));
+            };
+            hopts.forward.move_step =
+                [this](const kythira::host_node_id& leader, std::uint64_t group,
+                       const std::string& from,
+                       const std::string& to) -> std::optional<kythira::hsm::move_result> {
+                const auto url = url_of(leader);
+                if (url.empty()) {
+                    return std::nullopt;
+                }
+                return _peers->move_step(url, group, from, to);
             };
             _host = std::make_unique<hsm_host>(*_raft, _ctx, hopts);
         } else {

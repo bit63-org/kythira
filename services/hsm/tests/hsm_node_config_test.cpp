@@ -170,3 +170,21 @@ BOOST_AUTO_TEST_CASE(crypto_urls_take_identities_that_hold_equals_signs) {
                             "spiffe://x=http://a:1,spiffe://x=http://b:1"))
                    .find("twice") != std::string::npos);
 }
+
+// hsm-independent-layers task 6: KYTHIRA_HSM_VOTERS names the voters a
+// group starts with; unset, every member in KYTHIRA_HSM_API_URLS. A store
+// node left out of it joins the groups as a learner (the module's part).
+BOOST_AUTO_TEST_CASE(voters_default_to_the_members_and_must_have_urls) {
+    const auto all = read(base());
+    BOOST_TEST(all.voters.size() == 2U);
+    auto v =
+        with(base(), "KYTHIRA_HSM_API_URLS", "1=http://a:9443,2=http://b:9443,3=http://c:9443");
+    v["KYTHIRA_NODE_ID"] = "3";
+    v["KYTHIRA_HSM_VOTERS"] = "1, 2";
+    const auto joining = read(v);
+    BOOST_REQUIRE(joining.voters.size() == 2U);
+    BOOST_TEST(kythira::host_node_id_text(joining.voters[0]) == "1");
+    BOOST_TEST(kythira::host_node_id_text(joining.voters[1]) == "2");
+    BOOST_TEST(refusal(with(v, "KYTHIRA_HSM_VOTERS", "1,5")).find("not in KYTHIRA_HSM_API_URLS") !=
+               std::string::npos);
+}
