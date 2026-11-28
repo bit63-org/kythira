@@ -87,6 +87,7 @@
 #include <kythira/kinesis/kinesis_data_access.hpp>
 #include <kythira/kinesis/kinesis_forward.hpp>
 #include <kythira/kinesis/kinesis_records.hpp>
+#include <kythira/kinesis/kinesis_request_id.hpp>
 #include <kythira/kinesis/kinesis_stream_state_machine.hpp>
 #include <kythira/kinesis/kinesis_throttle.hpp>
 
@@ -1273,10 +1274,16 @@ template<typename Client>
                const std::string& address, std::string_view target,
                std::string body) -> std::optional<std::pair<unsigned, std::string>> {
         const auto signature = forward::sign(secret, data_api::signed_text(target, body), clock());
+        std::vector<std::pair<std::string, std::string>> headers = {
+            {std::string(forward::k_header), signature},
+            {"Content-Type", "application/octet-stream"}};
+        // The client request this call serves, for the data node's logs
+        // (task 17). Not signed: it names, never authorizes.
+        if (auto id = sanitized_request_id(current_request_id()); !id.empty()) {
+            headers.emplace_back(std::string(k_request_id_header), std::move(id));
+        }
         const auto res = client.request(address, boost::beast::http::verb::post, target,
-                                        {{std::string(forward::k_header), signature},
-                                         {"Content-Type", "application/octet-stream"}},
-                                        std::move(body));
+                                        std::move(headers), std::move(body));
         if (!res) {
             return std::nullopt;
         }

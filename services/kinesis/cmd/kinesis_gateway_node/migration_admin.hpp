@@ -114,6 +114,11 @@ public:
         /// `GET volume`: this node's segment volume and the catalog's
         /// records (task 10).
         std::function<https::response(const https::request&)> _volume;
+        /// `GET node` and `GET cluster`: this data node, and every data
+        /// node with the segment layer and the volume assignments
+        /// (task 17).
+        std::function<https::response(const https::request&)> _node;
+        std::function<https::response(const https::request&)> _cluster;
         std::function<void(const std::string&)> _log;
     };
 
@@ -187,6 +192,12 @@ public:
         }
         if (op == "volume" && get && _hooks._volume) {
             return _hooks._volume(req);
+        }
+        if (op == "node" && get && _hooks._node) {
+            return _hooks._node(req);
+        }
+        if (op == "cluster" && get && _hooks._cluster) {
+            return _hooks._cluster(req);
         }
         return gateway_detail_reply(req, 404, "not found\n");
     }
