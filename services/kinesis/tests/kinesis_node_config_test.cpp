@@ -577,6 +577,19 @@ BOOST_AUTO_TEST_CASE(kythira_node_runs_a_front_end_only_kinesis_module) {
     const auto o = kn::from_env(kn::composite_env(lookup(vars)));
     BOOST_TEST(kn::is_front_end_node(o._roles));
     BOOST_TEST(o._data_nodes == std::vector<std::string>{"data-1:4600"});
+
+    // Nor in the node's peer list at all: a node that runs Kinesis as a
+    // front end only is no voter of any module's groups, so the voters'
+    // KYTHIRA_NODE_PEERS can leave it out (Requirement 2.5).
+    vars["KYTHIRA_NODE_ID"] = "9";
+    const auto outside = kn::from_env(kn::composite_env(lookup(vars)));
+    BOOST_TEST(kn::is_front_end_node(outside._roles));
+    BOOST_TEST(outside._peers.size() == 3U);
+    BOOST_TEST(kn::describe(outside).find("voters=0") != std::string::npos);
+    // A data node must be one of them.
+    vars.erase("KINESIS_DATA_NODES");
+    vars["KINESIS_ROLES"] = "gateway,front_end,data,segments";
+    BOOST_CHECK_THROW((void)kn::from_env(kn::composite_env(lookup(vars))), std::invalid_argument);
 }
 
 // The gateway apart from the front end (kinesis-independent-layers task 8,
