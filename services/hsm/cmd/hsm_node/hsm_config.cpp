@@ -310,6 +310,15 @@ auto from_env(const env_fn& env) -> hsm_options {
             "or tpm2");
     }
 
+    o.share_instance_secrets = get_opt(env, "KYTHIRA_HSM_SHARE_INSTANCE_SECRETS");
+    o.imds_endpoint = get_opt(env, "KYTHIRA_HSM_IMDS_ENDPOINT", "http://169.254.169.254:80");
+    if (!o.share_instance_secrets.empty() && o.share_instance_secrets != "imds") {
+        throw fail("KYTHIRA_HSM_SHARE_INSTANCE_SECRETS must be empty or imds");
+    }
+    if (!o.imds_endpoint.starts_with("http://")) {
+        throw fail("KYTHIRA_HSM_IMDS_ENDPOINT must be http://host:port");
+    }
+
     o.insecure_plaintext = bool_opt(env, "KYTHIRA_HSM_INSECURE_PLAINTEXT", false);
     if (const auto roles = env("KYTHIRA_HSM_ROLES")) {
         o.roles = kythira::hsm::parse_hsm_roles(*roles);

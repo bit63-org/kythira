@@ -417,6 +417,12 @@ public:
         // listed identity, so no setting has to say which entry it is.
         _sealer = make_share_sealer(_opt);
         _shares = std::make_unique<kythira::hsm::share_store>(_opt.data_dir / "shares", *_sealer);
+        if (_opt.share_instance_secrets == "imds") {
+            // az-cold-start task 9: a share with no file here may be an
+            // instance secret the host delivered from its standing record.
+            _shares->set_instance_secrets(kythira::hsm::imds_instance_secrets(
+                kythira::hsm::imds_config{.endpoint = _opt.imds_endpoint}));
+        }
         _node_unseal = std::make_unique<kythira::hsm::node_unseal>(_vault, *_shares);
         kythira::hsm::node_share_delivery delivery;
         if (_host) {

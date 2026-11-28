@@ -141,6 +141,13 @@ kythira_hsm_test(hsm_node_unseal_test hsm_node_unseal_test.cpp)
 set_tests_properties(hsm_node_unseal_test PROPERTIES
     LABELS "unit;hsm" TIMEOUT 60)
 
+# az-cold-start task 9: node unseal from instance secrets (a pinned replica
+# restarted from its host's standing record with an empty disk), and the
+# metadata client against a stand-in metadata service.
+kythira_hsm_test(hsm_instance_secret_shares_test hsm_instance_secret_shares_test.cpp)
+set_tests_properties(hsm_instance_secret_shares_test PROPERTIES
+    LABELS "unit;hsm" TIMEOUT 60)
+
 # Task 8b: share sealers over core's KMS key providers (AWS KMS, PKCS#11),
 # and the Azure Key Vault and GCP Cloud KMS providers against fake clouds.
 kythira_hsm_test(hsm_share_sealers_test hsm_share_sealers_test.cpp)

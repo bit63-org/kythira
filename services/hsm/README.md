@@ -60,6 +60,20 @@ The master key (MK) is never written anywhere. `hsm_ctl init` splits it into
   starting member asks the others for `k - 1` more
   over mutual TLS. Peers answer only a member's certificate. With fewer than
   `k` members reachable a member stays sealed.
+- **Node unseal from instance secrets** (az-cold-start Requirement 3.3): a
+  pinned replica in the bootstrap tier may restart from its host's standing
+  record with an empty data directory. With
+  `KYTHIRA_HSM_SHARE_INSTANCE_SECRETS=imds`, a member that holds no share
+  file for the catalog's key reads it from the instance metadata service
+  (`KYTHIRA_HSM_IMDS_ENDPOINT`, default `http://169.254.169.254:80`):
+  `GET /latest/instance-secrets/hsm-share-<check value in hex>` with an
+  IMDSv2 token. Its answers to peers' share requests use the same share.
+  The host's helm keeps the share sealed to its secure element and serves
+  it to that instance only. A share file, when present, comes first, and
+  one that fails to unseal is reported rather than passed over. The EC2
+  controller puts the shares in place as part of a pinned instance's
+  standing record (az-cold-start task 5). Operator unseal stays the
+  break-glass path.
 
 **In node unseal mode every unsealed node holds the whole MK in memory, and
 Shamir protects the data at rest, not a running node.** Stealing the data

@@ -25,6 +25,10 @@
 //                     never overwritten, and older files are pruned only
 //                     once this node unsealed with a newer one, so the
 //                     shares a rekey delivers before it commits survive.
+//                     With no file for a key it can ask the instance
+//                     secrets (instance_secret_shares.hpp, az-cold-start
+//                     task 9), so a pinned replica restarted from its
+//                     host's standing record unseals with an empty disk.
 //   node_unseal       the collection: this node's share for the catalog's
 //                     check value, then peers' until k, then combine and
 //                     unseal the vault.
@@ -40,6 +44,7 @@
 
 #include <kythira/hsm/catalog_state_machine.hpp>
 #include <kythira/hsm/hsm_peer.hpp>
+#include <kythira/hsm/instance_secret_shares.hpp>
 #include <kythira/hsm/key_vault.hpp>
 #include <kythira/hsm/sealing.hpp>
 #include <kythira/hsm/secret_bytes.hpp>
@@ -234,22 +239,38 @@ public:
         return true;
     }
 
-    /// The share of the key with check value `check`, if held and intact.
-    [[nodiscard]] auto find(std::span<const std::uint8_t, 8> check) -> std::optional<shamir_share> {
+    /// Where a share with no file here may be found: the instance
+    /// secrets (az-cold-start task 9). Set before the store is shared.
+    void set_instance_secrets(instance_secret_fetch fetch) {
         const std::scoped_lock lock(_mutex);
-        auto sealed = node_unseal_detail::read_file(path_of(check));
-        if (!sealed) {
-            return std::nullopt;
+        _instance_secrets = std::move(fetch);
+    }
+
+    /// The share of the key with check value `check`, if held and intact:
+    /// the sealed file, else the instance secret of that name. A file that
+    /// is there but does not unseal is not passed over for the instance
+    /// secret: it says this node was given a share, and something is wrong
+    /// with it.
+    [[nodiscard]] auto find(std::span<const std::uint8_t, 8> check) -> std::optional<shamir_share> {
+        instance_secret_fetch fallback;
+        {
+            const std::scoped_lock lock(_mutex);
+            auto sealed = node_unseal_detail::read_file(path_of(check));
+            if (sealed) {
+                auto bin = _sealer->unseal(*sealed, check);
+                if (!bin) {
+                    return std::nullopt;
+                }
+                auto share = shamir_decode_binary(bin->view());
+                if (!share || !constant_time_equal(share->check_value, check)) {
+                    return std::nullopt;
+                }
+                return std::move(*share);
+            }
+            fallback = _instance_secrets;
         }
-        auto bin = _sealer->unseal(*sealed, check);
-        if (!bin) {
-            return std::nullopt;
-        }
-        auto share = shamir_decode_binary(bin->view());
-        if (!share || !constant_time_equal(share->check_value, check)) {
-            return std::nullopt;
-        }
-        return std::move(*share);
+        // Outside the lock: a metadata read can take its timeout.
+        return find_instance_secret_share(fallback, check);
     }
 
     /// Removes the files older than the one for `current` (retired keys),
@@ -285,6 +306,7 @@ private:
 
     std::filesystem::path _dir;
     share_sealer* _sealer;
+    instance_secret_fetch _instance_secrets;
     std::mutex _mutex;
 };
 
