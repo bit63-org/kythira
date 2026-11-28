@@ -61,6 +61,15 @@ struct fake_host {
         last_group = group;
         return read_answer;
     }
+    // A store-move step (task 6).
+    auto serve_move_step(std::uint64_t group, const std::string& from, const std::string& to)
+        -> hsm::move_result {
+        const std::lock_guard lock(mutex);
+        ++move_steps;
+        last_group = group;
+        return {hsm::move_step::progressed, "moving " + from + " to " + to, {}};
+    }
+    int move_steps = 0;
 
     // The store API's reads (store_api.hpp): a catalog with one token.
     auto catalog_barrier() -> hsm::ck_result<void> {
@@ -290,6 +299,36 @@ BOOST_AUTO_TEST_CASE(a_store_client_reads_and_proposes_but_is_no_member) {
     const auto before = host.store_reads;
     BOOST_TEST(!client.store_read(closed.url(), 0, hsm::store_read_request{}.encode()));
     BOOST_TEST(host.store_reads == before);
+}
+
+// hsm-independent-layers task 6: a store-move step is a member's to ask,
+// over mutual TLS; a store client (a crypto node) is refused before the
+// host is asked, as is a malformed request.
+BOOST_AUTO_TEST_CASE(only_members_take_store_move_steps) {
+    hsm::test::test_pki pki;
+    const auto server_cert = pki.issue("node-2", k_server_sans);
+    const auto member_cert = pki.issue("node-1", "DNS:node-1,URI:" + k_member);
+    const std::string crypto = "spiffe://hsm/crypto-1";
+    const auto crypto_cert = pki.issue("crypto-1", "URI:" + crypto);
+    fake_host host;
+    auto p = policy();
+    p.store_clients.insert(crypto);
+    listener l(host, p, server_cert, pki.ca_path());
+
+    const hsm::peer_client member({member_cert.cert, member_cert.key, pki.ca_path()});
+    const auto r = member.move_step(l.url(), 3, "1", "4");
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST((r->kind == hsm::move_step::progressed));
+    BOOST_TEST(r->what == "moving 1 to 4");
+    BOOST_TEST(host.last_group == 3U);
+
+    const hsm::peer_client store_client({crypto_cert.cert, crypto_cert.key, pki.ca_path()});
+    BOOST_TEST(!store_client.move_step(l.url(), 3, "1", "4").has_value());
+    const hsm::peer_caller as_member{true, true, {k_member}, {}};
+    const auto junk =
+        hsm::serve_peer(host, p, as_member, "POST", "/v1/peer/move-step/3", "1", id_text);
+    BOOST_TEST(junk.value_or(hsm::peer_answer{}).status == 400U);
+    BOOST_TEST(host.move_steps == 1);
 }
 
 BOOST_AUTO_TEST_CASE(strangers_and_wrong_schemes_never_reach_the_host) {

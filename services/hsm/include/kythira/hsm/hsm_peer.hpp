@@ -35,6 +35,7 @@
 #include <kythira/hsm/hsm_host.hpp>
 #include <kythira/hsm/mtls_client.hpp>
 #include <kythira/hsm/store_api.hpp>
+#include <kythira/hsm/store_move.hpp>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -65,6 +66,10 @@ namespace kythira::hsm {
 
 inline constexpr std::string_view peer_propose_path = "/v1/peer/propose/";
 inline constexpr std::string_view peer_read_index_path = "/v1/peer/read-index/";
+/// One store-move step on a group's leader (hsm-independent-layers task 6):
+/// POST with "from\nto" (encode_move_request), answered with encode_move_result. Only
+/// members (store nodes) may ask; a store client may not.
+inline constexpr std::string_view peer_move_step_path = "/v1/peer/move-step/";
 
 /// A forward_reply on the wire, with the leader's id as text.
 [[nodiscard]] inline auto encode_forward_reply(const forward_reply<std::string>& r) -> std::string {
@@ -245,6 +250,27 @@ template<typename HsmHost, typename ToText>
                               std::string_view method, std::string_view target,
                               std::string_view body, ToText&& to_text)
     -> std::optional<peer_answer> {
+    if (target.starts_with(peer_move_step_path)) {
+        if constexpr (requires(std::uint64_t g, const std::string& id) {
+                          host.serve_move_step(g, id, id);
+                      }) {
+            if (!is_member(policy, caller)) {
+                return peer_answer{403, "not a member"};
+            }
+            const auto group = peer_group_of(target, peer_move_step_path);
+            if (method != "POST" || !group) {
+                return peer_answer{400, "malformed peer request"};
+            }
+            const auto request = decode_move_request(body);
+            if (!request) {
+                return peer_answer{400, "malformed move step"};
+            }
+            return peer_answer{200, encode_move_result(host.serve_move_step(*group, request->first,
+                                                                            request->second))};
+        } else {
+            return peer_answer{404, "no store moves here"};
+        }
+    }
     const bool propose = target.starts_with(peer_propose_path);
     const bool store_read = target.starts_with(peer_store_read_path);
     if (!propose && !store_read && !target.starts_with(peer_read_index_path)) {
@@ -315,6 +341,20 @@ public:
             return std::nullopt;
         }
         return std::move(res->second);
+    }
+
+    /// One store-move step for local group `group` on the member at
+    /// `base_url`: nothing when it is unreachable or refuses.
+    [[nodiscard]] auto move_step(std::string_view base_url, std::uint64_t group,
+                                 const std::string& from, const std::string& to) const
+        -> std::optional<move_result> {
+        const auto res = _client.request(
+            "POST", base_url, std::string(peer_move_step_path) + std::to_string(group),
+            encode_move_request(from, to), "text/plain", "kythira-hsm-peer");
+        if (!res || res->first != 200) {
+            return std::nullopt;
+        }
+        return decode_move_result(res->second);
     }
 
     /// Whether the crypto node at `base_url` is unsealed: nothing when it

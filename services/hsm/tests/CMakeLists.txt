@@ -99,6 +99,12 @@ if(TARGET kythira_hsm_node_common)
         LABELS "unit;hsm;hsm-module" TIMEOUT 60)
 endif()
 
+# hsm-independent-layers task 6 (Requirements 9.1, 9.3): the store-move
+# step logic and its peer wire forms.
+kythira_hsm_test(hsm_store_move_test hsm_store_move_test.cpp)
+set_tests_properties(hsm_store_move_test PROPERTIES
+    LABELS "unit;hsm;hsm-module" TIMEOUT 60)
+
 # Task 6d: forwarding between members over HTTPS with client certificates
 # (wire format, membership, refusals before the host is asked) and the
 # operator API.

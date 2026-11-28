@@ -43,6 +43,7 @@
 #include <kythira/hsm/catalog_state_machine.hpp>
 #include <kythira/hsm/hsm_group_state_machine.hpp>
 #include <kythira/hsm/hsm_store.hpp>
+#include <kythira/hsm/store_move.hpp>
 #include <kythira/hsm/token_state_machine.hpp>
 
 #include <raft/completion_exceptions.hpp>
@@ -50,6 +51,7 @@
 #include <raft/shard_exceptions.hpp>
 #include <raft/shard_types.hpp>
 
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <condition_variable>
@@ -88,6 +90,8 @@ struct hsm_host_stats {
     /// waited for it, and the time spent waiting in all.
     std::uint64_t replica_lag_entries = 0;
     std::uint64_t replica_wait_us = 0;
+    /// Store-move steps taken on this node as a group's leader (task 6).
+    std::uint64_t move_steps = 0;
 };
 
 /// A leader's answer to a forwarded proposal or read-index request.
@@ -130,11 +134,32 @@ public:
                                  const std::vector<std::byte>& command)>
             propose;
         std::function<reply_type(const node_id_type& leader, std::uint64_t local_group)> read_index;
+        /// One store-move step on the leader of `local_group`
+        /// (serve_move_step there); nothing when it did not answer.
+        std::function<std::optional<move_result>(const node_id_type& leader,
+                                                 std::uint64_t local_group, const std::string& from,
+                                                 const std::string& to)>
+            move_step;
     };
 
     struct options {
-        /// Every member, this node included: the voters of every group.
+        /// The voters every group starts with when this node creates it
+        /// (the catalog always; a token group only until the catalog's
+        /// replica here knows its own membership, which then wins).
         std::vector<node_id_type> members;
+        /// Learners a group starts with: this node, when it joins a running
+        /// HSM's groups through a store move rather than founding them
+        /// (task 6). It never campaigns until a leader promotes it.
+        std::vector<node_id_type> learners;
+        /// Node ids as text and back, for the store-move routes; integral
+        /// ids need neither.
+        std::function<std::string(const node_id_type&)> id_text;
+        std::function<std::optional<node_id_type>(std::string_view)> parse_id;
+        /// How close a learner's log must be to the leader's before a store
+        /// move promotes it.
+        std::uint64_t promote_lag = 16;
+        /// The whole budget of one move_store call.
+        std::chrono::milliseconds move_timeout{120000};
         /// Added to every local group id to give the host's: 0 stand-alone,
         /// the first id of the module's group space in a composite node.
         group_id_type group_base = 0;
@@ -392,6 +417,108 @@ public:
         return out;
     }
 
+    // -- Store moves (task 6) ------------------------------------------------
+
+    /// One step of moving `from`'s replica of local group `local_group` to
+    /// `to`, taken here (store_move.hpp); not_leader, with the leader this
+    /// node knows of, when this node does not lead the group.
+    auto serve_move_step(std::uint64_t local_group, const std::string& from, const std::string& to)
+        -> move_result {
+        if (local_group != 0 && !fits(local_group)) {
+            return {move_step::refused, "no such group", {}};
+        }
+        const auto f = parse(from);
+        const auto t = parse(to);
+        if (!f || !t) {
+            return {move_step::refused, "malformed node id", {}};
+        }
+        auto* node = _host->group_node(host_group(local_group));
+        if (node == nullptr) {
+            return {move_step::not_leader, "this node hosts no replica of the group", {}};
+        }
+        if (!node->is_leader()) {
+            const auto l = node->known_leader();
+            return {move_step::not_leader, "this node does not lead the group",
+                    l ? text(*l) : std::string()};
+        }
+        try {
+            auto r = store_move_step<node_id_type>(
+                membership_of(host_group(local_group)), *f, *t, _opts.promote_lag,
+                [this](const node_id_type& id) { return "node " + text(id); });
+            if (r.kind == move_step::progressed) {
+                count(&hsm_host_stats::move_steps);
+            }
+            return r;
+        } catch (const std::exception& e) {
+            // A change the Raft core refused now (another in progress).
+            return {move_step::waiting, e.what(), {}};
+        }
+    }
+
+    /// The outcome of moving one group.
+    struct group_move {
+        std::uint64_t group = 0;
+        move_result last;
+    };
+
+    /// Moves `from`'s replica of the catalog and of every token group to
+    /// `to`, each step on that group's leader (here, or through
+    /// forward.move_step), the catalog first. Stops at the first group that
+    /// is refused or does not finish within move_timeout; what moved stays
+    /// moved, and calling again carries on from there.
+    auto move_store(const std::string& from, const std::string& to) -> std::vector<group_move> {
+        std::vector<group_move> out;
+        const auto deadline = clock::now() + _opts.move_timeout;
+        std::vector<std::uint64_t> groups{0};
+        bool tokens_listed = false;
+        for (std::size_t k = 0; k < groups.size(); ++k) {
+            const auto local = groups[k];
+            group_move gm{local, {move_step::waiting, "not started", {}}};
+            while (clock::now() < deadline) {
+                gm.last = step_anywhere(local, from, to);
+                if (gm.last.kind == move_step::done || gm.last.kind == move_step::refused) {
+                    break;
+                }
+                std::this_thread::sleep_for(gm.last.kind == move_step::progressed
+                                                ? std::chrono::milliseconds{50}
+                                                : std::chrono::milliseconds{200});
+            }
+            out.push_back(gm);
+            if (gm.last.kind != move_step::done) {
+                break;
+            }
+            if (!tokens_listed) {
+                // The catalog has moved: the token groups it names now.
+                tokens_listed = true;
+                for (const auto& t : tokens()) {
+                    if (fits(t.token_id)) {
+                        groups.push_back(t.token_id);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Local group `local_group`'s voters and learners as this replica has
+    /// them, as text (empty when it hosts none).
+    [[nodiscard]] auto members_of(std::uint64_t local_group) const
+        -> std::pair<std::vector<std::string>, std::vector<std::string>> {
+        std::pair<std::vector<std::string>, std::vector<std::string>> out;
+        const auto* node = _host->group_node(host_group(local_group));
+        if (node == nullptr) {
+            return out;
+        }
+        const auto m = node->current_membership();
+        for (const auto& v : m.voters) {
+            out.first.push_back(text(v));
+        }
+        for (const auto& l : m.learners) {
+            out.second.push_back(text(l));
+        }
+        return out;
+    }
+
     // -- For the module ------------------------------------------------------
 
     [[nodiscard]] auto stats() const -> hsm_host_stats {
@@ -416,6 +543,10 @@ public:
 private:
     using clock = std::chrono::steady_clock;
 
+    /// A group's starting membership. The catalog starts from the
+    /// options. A token group starts from the catalog group's membership as
+    /// this replica has it, so a token created after a store move is placed
+    /// on the nodes that hold the store now, not on the founding members.
     [[nodiscard]] auto descriptor_for(group_id_type g, const kythira::key_range& range) const
         -> descriptor_type {
         descriptor_type d{};
@@ -423,7 +554,119 @@ private:
         d._range = kythira::shard_range<std::string>{range.start, range.end};
         d._epoch = kythira::shard_epoch{};
         d._voters = _opts.members;
+        d._learners = _opts.learners;
+        if (g != host_group(0)) {
+            if (const auto* cat = _host->group_node(host_group(0)); cat != nullptr) {
+                auto m = cat->current_membership();
+                if (!m.voters.empty()) {
+                    d._voters = std::move(m.voters);
+                    d._learners = std::move(m.learners);
+                }
+            }
+        }
         return d;
+    }
+
+    [[nodiscard]] auto text(const node_id_type& id) const -> std::string {
+        if (_opts.id_text) {
+            return _opts.id_text(id);
+        }
+        if constexpr (std::integral<node_id_type>) {
+            return std::to_string(id);
+        } else if constexpr (std::convertible_to<node_id_type, std::string>) {
+            return std::string(id);
+        } else {
+            return {};
+        }
+    }
+
+    [[nodiscard]] auto parse(std::string_view s) const -> std::optional<node_id_type> {
+        if (_opts.parse_id) {
+            return _opts.parse_id(s);
+        }
+        if constexpr (std::integral<node_id_type>) {
+            node_id_type v{};
+            const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec != std::errc{} || p != s.data() + s.size()) {
+                return std::nullopt;
+            }
+            return v;
+        } else if constexpr (std::constructible_from<node_id_type, std::string>) {
+            return node_id_type(std::string(s));
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    /// The membership operations of group `g`, which this node leads.
+    auto membership_of(group_id_type g) -> membership_ops<node_id_type> {
+        membership_ops<node_id_type> ops;
+        const auto node = [this, g] { return _host->group_node(g); };
+        ops.is_leader = [node] {
+            auto* n = node();
+            return n != nullptr && n->is_leader();
+        };
+        ops.self = [this] { return _host->node_id(); };
+        ops.changing = [node] {
+            auto* n = node();
+            return n != nullptr && n->current_membership().joint;
+        };
+        ops.members = [node] {
+            auto* n = node();
+            if (n == nullptr) {
+                return std::pair<std::vector<node_id_type>, std::vector<node_id_type>>{};
+            }
+            auto m = n->current_membership();
+            return std::pair{std::move(m.voters), std::move(m.learners)};
+        };
+        ops.match_index = [node](const node_id_type& id) -> std::optional<std::uint64_t> {
+            auto* n = node();
+            if (n == nullptr) {
+                return std::nullopt;
+            }
+            const auto m = n->match_index_of(id);
+            if (!m) {
+                return std::nullopt;
+            }
+            return static_cast<std::uint64_t>(*m);
+        };
+        ops.last_index = [node] {
+            auto* n = node();
+            return n == nullptr ? std::uint64_t{0}
+                                : static_cast<std::uint64_t>(n->last_log_index());
+        };
+        // Each change commits on its own; the next step sees where it
+        // landed, so the futures are not waited on.
+        ops.add_learner = [node](const node_id_type& id) { (void)node()->add_learner(id); };
+        ops.promote = [node](const node_id_type& id) { (void)node()->promote_to_voter(id); };
+        ops.remove_voter = [node](const node_id_type& id) { (void)node()->remove_server(id); };
+        ops.remove_learner = [node](const node_id_type& id) { (void)node()->remove_learner(id); };
+        ops.transfer_to = [this, node](const node_id_type& id) {
+            (void)node()->transfer_leadership(id, _opts.propose_timeout);
+        };
+        return ops;
+    }
+
+    /// One step on local group `local`'s leader: here, or forwarded to the
+    /// leader this replica knows of.
+    auto step_anywhere(std::uint64_t local, const std::string& from, const std::string& to)
+        -> move_result {
+        auto r = serve_move_step(local, from, to);
+        if (r.kind != move_step::not_leader) {
+            return r;
+        }
+        const auto* node = _host->group_node(host_group(local));
+        const auto leader = node == nullptr ? std::nullopt : node->known_leader();
+        if (!leader || *leader == _host->node_id() || !_opts.forward.move_step) {
+            return {move_step::waiting, "waiting for the group's leader", {}};
+        }
+        try {
+            if (auto f = _opts.forward.move_step(*leader, local, from, to)) {
+                return *f;
+            }
+        } catch (const std::exception&) {
+        }
+        return {move_step::waiting, "the leader " + text(*leader) + " did not answer", {}};
     }
 
     [[nodiscard]] auto catalog_if_open() const -> std::shared_ptr<catalog_sm> {

@@ -54,6 +54,12 @@ struct hsm_options {
     /// included when it has the store role: the voters of every HSM
     /// group, and where a follower forwards to.
     std::map<kythira::host_node_id, std::string> api_urls;
+    /// KYTHIRA_HSM_VOTERS: the voters a group starts with when this node
+    /// creates it (default: every id in api_urls). A store node not among
+    /// them joins the running HSM's groups as a learner, for a store move
+    /// (hsm-independent-layers task 6); KYTHIRA_HSM_API_URLS then also
+    /// lists nodes that are not voters (yet).
+    std::vector<kythira::host_node_id> voters;
     std::string api_bind{"0.0.0.0"};
     std::uint16_t api_port{9443};
     std::string tls_cert;
