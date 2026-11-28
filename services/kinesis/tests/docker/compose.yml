@@ -156,7 +156,9 @@ services:
       <<: *env
       KYTHIRA_NODE_ID: "12"
       KINESIS_ROLES: gateway
-      KINESIS_FRONT_ENDS: "kin-fe:4567,kin-1:4567"
+      # The four-way split case points it at kin-fe alone: kin-1 runs only
+      # `data` there.
+      KINESIS_FRONT_ENDS: "${KINESIS_SCENARIO_GW_FRONT_ENDS:-kin-fe:4567,kin-1:4567}"
       KINESIS_SEGMENT_NODES: ""
     volumes:
       - ./keys.txt:/etc/kinesis/keys:ro
@@ -438,6 +440,24 @@ services:
     <<: *kcl
     profiles: ["migration"]
     command: ["http://kin-gw:4567", "mig", "mig-app", "mig-worker-2"]
+
+  # The four-way split case (kinesis-independent-layers task 15), in the
+  # `split` profile: KCL 2.x and 3.x reading what KPL aggregated, both
+  # through kin-gw, the gateway in front of the split layers. The 2.x
+  # application keeps its leases on the cluster (the Lease API, answered by
+  # a front end behind the gateway); the 3.x one in Kythira's DynamoDB on
+  # ddb-leases (the `leases` profile), a destination with no Kinesis
+  # gateway beside it.
+  kcl2-split:
+    <<: *kcl
+    profiles: ["split"]
+    command: ["http://kin-gw:4567", "split-kpl", "split-kcl2", "split-kcl2-worker"]
+
+  kcl3-split:
+    <<: *kcl_ddb
+    profiles: ["split"]
+    entrypoint: ["/opt/kcl3-sample/bin/kythira-kcl3-sample"]
+    command: ["http://kin-gw:4567", "split-kpl", "split-kcl3", "split-kcl3-worker"]
 
   # Task 17's Flink case: a Flink 1.20 job on an in-process mini cluster,
   # the AWS connector's source reading flink-in and its sink writing every
