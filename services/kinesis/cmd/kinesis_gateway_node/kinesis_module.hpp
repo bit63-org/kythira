@@ -506,8 +506,16 @@ public:
 
         _driving = true;
         _driver = std::thread([this] {
+            auto next_shed = std::chrono::steady_clock::now();
             while (_driving.load(std::memory_order_acquire)) {
                 (void)_raft->tick();
+                // Once a second, not on the maintenance interval (a minute
+                // by default): a leader whose volume is gone fails every
+                // write until it hands leadership over.
+                if (const auto now = std::chrono::steady_clock::now(); now >= next_shed) {
+                    next_shed = now + k_shed_interval;
+                    shed_leadership();
+                }
                 std::this_thread::sleep_for(_opt._tick_interval);
             }
         });
@@ -523,7 +531,7 @@ public:
                                ._self = kythira::host_node_id_text(_opt._node_id),
                                ._replicas = volume_replicas(),
                                ._nodes = _opt._segment_nodes,
-                               ._replace_after_ms = k_volume_replace_after_ms,
+                               ._replace_after_ms = _opt._volume_replace_after.count(),
                                ._probe = [this](const kythira::segment_node_info& n) {
                                    return kythira::remote_segment_store::probe_space(
                                        kinesis::make_volume_transport(*_peers, _opt._forward_secret,
@@ -1560,6 +1568,7 @@ private:
             }
         };
         h._store_move = [this](const https::request& req) { return store_move_route(req); };
+        h._volume = [this](const https::request& req) { return volume_route(req); };
         h._log = [this](const std::string& m) { log_info(m); };
         _migration = std::make_unique<migration_admin<raft_host>>(
             *_raft, _opt._node_id, _voters.size(), *_admin_peers, _opt._forward_secret,
@@ -1581,6 +1590,108 @@ private:
         const auto r = _cluster->propose(kinesis::volume_key(a._replica),
                                          kinesis::encode_command(c), kinesis::admission::none);
         return r && r->_status == kinesis::apply_status::ok;
+    }
+
+    /// Whether this replica cannot apply on its volume: the segment node
+    /// stopped answering, or the catalog moved the volume elsewhere and the
+    /// node waits for its restart.
+    [[nodiscard]] auto volume_lost() const -> bool {
+        {
+            const std::scoped_lock lock(_store_mu);
+            if (_remote != nullptr && !_volume_reachable.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        const std::scoped_lock lock(_moved_mu);
+        return !_volume_moved.empty();
+    }
+
+    /// A replica whose volume is lost has stopped applying (the store
+    /// throws, and the halt policy keeps it from skipping the entry), but
+    /// Raft still lets it lead: a leader that cannot apply fails every
+    /// write it commits, so its groups would serve nothing until the
+    /// volume came back or the node restarted. Requirement 13.4 wants the
+    /// groups to keep serving on their remaining quorum, so each group
+    /// this node leads hands leadership to another voter (`scatter`, a
+    /// TimeoutNow transfer). The followers' logs are complete, only this
+    /// node's apply is stuck, so the transfer needs nothing from the
+    /// volume. Called from the driver thread only.
+    void shed_leadership() {
+        if (!volume_lost()) {
+            _shedding.clear();
+            return;
+        }
+        for (const auto& g : _raft->group_ids()) {
+            auto* n = _raft->group_node(g);
+            if (n == nullptr || !n->is_leader()) {
+                _shedding.erase(g);
+                continue;
+            }
+            if (auto it = _shedding.find(g); it != _shedding.end()) {
+                if (!it->second.wait(std::chrono::milliseconds{0})) {
+                    continue;  // a transfer still in flight
+                }
+                _shedding.erase(it);
+            }
+            try {
+                _shedding.emplace(g, _raft->scatter(g, std::chrono::milliseconds{5000}));
+                _logger->log(kythira::log_level::warning,
+                             "kinesis: segment volume lost; handing leadership of group " +
+                                 std::to_string(g) + " to another voter",
+                             {});
+            } catch (const std::exception& e) {
+                _logger->log(
+                    kythira::log_level::warning,
+                    "kinesis: cannot hand over group " + std::to_string(g) + ": " + e.what(), {});
+            }
+        }
+    }
+
+    /// `GET admin/volume`: where this node's record segments are, what its
+    /// catalog replica says about every replica's volume, and whether the
+    /// volume answers. The container test of a replacement (task 10) reads
+    /// it to find a volume's segment node and to see the move land.
+    auto volume_route(const https::request& req) -> https::response {
+        const auto json = [&req](unsigned status, std::string body) {
+            return kinesis::gateway_detail::reply(req, status, std::move(body), "application/json");
+        };
+        if (req.method() != boost::beast::http::verb::get) {
+            return json(405, R"({"message":"GET only"})");
+        }
+        const auto record = [](const kythira::volume_assignment& a) {
+            return boost::json::object{{"replica", a._replica},
+                                       {"segment_node", a._segment_node},
+                                       {"volume", a._volume},
+                                       {"epoch", a._epoch}};
+        };
+        boost::json::object o;
+        o["node"] = kythira::host_node_id_text(_opt._node_id);
+        {
+            const std::scoped_lock lock(_store_mu);
+            o["opened"] = _opened ? boost::json::value(record(*_opened)) : nullptr;
+            o["on_volume"] = _remote != nullptr;
+            o["reachable"] =
+                _remote == nullptr || _volume_reachable.load(std::memory_order_acquire);
+        }
+        {
+            const std::scoped_lock lock(_moved_mu);
+            o["moved"] = _volume_moved;
+        }
+        boost::json::array catalog;
+        if (_keeper) {
+            for (const auto& a : _keeper->assignments()) {
+                catalog.emplace_back(record(a));
+            }
+        }
+        o["catalog"] = std::move(catalog);
+        std::size_t led = 0;
+        for (const auto& g : _raft->group_ids()) {
+            if (auto* n = _raft->group_node(g); n != nullptr && n->is_leader()) {
+                ++led;
+            }
+        }
+        o["groups_led"] = led;
+        return json(200, boost::json::serialize(o));
     }
 
     auto store_move_route(const https::request& req) -> https::response {
@@ -1780,9 +1891,8 @@ private:
 
     /// How long a data node waits for its segment node at start.
     static constexpr auto k_volume_wait = std::chrono::seconds{60};
-    /// How long a segment node may stay silent before the catalog leader
-    /// moves its volumes elsewhere.
-    static constexpr std::int64_t k_volume_replace_after_ms = 60'000;
+    /// How often the driver checks for a lost volume to shed leadership.
+    static constexpr auto k_shed_interval = std::chrono::seconds{1};
 
     std::unique_ptr<kythira::segment_store> _store;
     /// `_store` itself: every store call goes through it (task 13).
@@ -1800,6 +1910,9 @@ private:
     mutable std::mutex _moved_mu;
     /// Set once the catalog moved this node's volume.
     std::string _volume_moved;
+    /// Leadership transfers `shed_leadership` started, by group (driver
+    /// thread only).
+    std::map<std::uint64_t, typename raft_host::future_type> _shedding;
     std::mutex _space_mu;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> _space;
     std::chrono::steady_clock::time_point _space_at{};

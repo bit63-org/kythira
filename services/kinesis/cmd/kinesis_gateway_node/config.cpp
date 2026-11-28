@@ -183,6 +183,12 @@ void read_segment_layer(const reader& r, node_options& o) {
     } catch (const std::invalid_argument& e) {
         fail("KINESIS_SEGMENT_NODES: " + std::string(e.what()));
     }
+    o._volume_replace_after = r.ms("KINESIS_VOLUME_REPLACE_AFTER_MS", "60000");
+    if (o._volume_replace_after.count() < 1000) {
+        fail(
+            "KINESIS_VOLUME_REPLACE_AFTER_MS: at least 1000, or a segment node's pause "
+            "would move its volumes");
+    }
     const auto text = r.opt("KINESIS_ROLES", "gateway,front_end,data,segments");
     // The data layer a front end without `data` reaches (task 7).
     o._data_nodes = split_list(r.opt("KINESIS_DATA_NODES", ""));
@@ -901,6 +907,9 @@ auto describe(const node_options& o) -> std::string {
         out << "volume " << a._volume << " on segment_node " << a._segment_node
             << " epoch=" << a._epoch << '\n';
     }
+    if (!o._segment_nodes.empty()) {
+        out << "volume_replace_after_ms=" << o._volume_replace_after.count() << '\n';
+    }
     out << "disk_floor_bytes=" << o._disk_floor_bytes << '\n'
         << "maintenance_interval_ms=" << o._maintenance_interval.count() << '\n'
         << "metrics=" << (o._metrics ? "on (GET /metrics)" : "off") << '\n'
@@ -964,7 +973,8 @@ auto usage() -> std::string {
            "                  with KINESIS_FORWARD_SECRET: POST evacuate '{\"node\":\"1\",\n"
            "                  \"targets\":[{\"id\":\"4\"}]}', GET evacuate, POST\n"
            "                  evacuate/cancel, POST release, GET|POST store-move\n"
-           "                  ('{\"to\":\"volume\"}' or '{\"to\":\"local\"}'); the gateway\n"
+           "                  ('{\"to\":\"volume\"}' or '{\"to\":\"local\"}'), GET volume\n"
+           "                  (this node's segment volume and the catalog's records); the gateway\n"
            "                  is on loopback unless KINESIS_ADMIN_TARGET=host:port\n"
            "\n"
            "Raft (as redis_gateway_node):\n"
@@ -1013,6 +1023,8 @@ auto usage() -> std::string {
            "                                   front_end hands calls on (needs\n"
            "                                   KINESIS_FRONT_ENDS)\n"
            "  KINESIS_SEGMENT_NODES            the segment layer: id=host:port[@group],...\n"
+           "  KINESIS_VOLUME_REPLACE_AFTER_MS  how long a segment node may stay silent\n"
+           "                                   before its volumes move (60000)\n"
            "  KINESIS_DATA_NODES               a front end's data layer: host:port,... of\n"
            "                                   data nodes' internal listeners\n"
            "  KINESIS_FRONT_ENDS               a gateway's front ends: host:port,... of\n"

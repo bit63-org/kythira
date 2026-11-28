@@ -736,6 +736,18 @@ BOOST_AUTO_TEST_CASE(a_segment_layer_too_small_or_unsigned_is_refused) {
     BOOST_TEST(refused_naming(vars, "KINESIS_FORWARD_SECRET"));
 }
 
+BOOST_AUTO_TEST_CASE(the_volume_replacement_delay_is_a_minute_unless_set) {
+    const auto o = kn::from_env(lookup(layer_vars("data")));
+    BOOST_TEST(o._volume_replace_after.count() == 60000);
+    BOOST_TEST(kn::describe(o).find("volume_replace_after_ms=60000") != std::string::npos);
+    auto vars = layer_vars("data");
+    vars["KINESIS_VOLUME_REPLACE_AFTER_MS"] = "15000";
+    BOOST_TEST(kn::from_env(lookup(vars))._volume_replace_after.count() == 15000);
+    // Shorter than a second, a segment node's pause would move its volumes.
+    vars["KINESIS_VOLUME_REPLACE_AFTER_MS"] = "500";
+    BOOST_TEST(refused_naming(vars, "KINESIS_VOLUME_REPLACE_AFTER_MS"));
+}
+
 BOOST_AUTO_TEST_CASE(the_internal_listener_is_its_own_port_when_set) {
     // Independent layers task 6: unset, the routes between nodes share the
     // API listener; set, they get their own and peers are addressed on it.
