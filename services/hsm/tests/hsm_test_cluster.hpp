@@ -227,11 +227,17 @@ public:
                 if (!s) {
                     return false;
                 }
-                if (!s->flag("sealed")) {
-                    return true;
-                }
                 const auto* gen = s->obj().if_contains("generation");
-                if (gen == nullptr || gen->to_number<std::uint64_t>() != set.generation) {
+                const bool current_generation =
+                    gen != nullptr && gen->to_number<std::uint64_t>() == set.generation;
+                if (!s->flag("sealed")) {
+                    // Unsealed under these shares' generation. A crypto-only
+                    // node learns of a rekey from its next store answer and
+                    // seals then; until it reports the generation, it may
+                    // still hold the old master key.
+                    return current_generation;
+                }
+                if (!current_generation) {
                     return false;  // not yet applied the entry these shares are for
                 }
                 (void)admin(i, "DELETE", "/v1/unseal");

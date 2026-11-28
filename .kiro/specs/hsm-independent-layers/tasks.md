@@ -60,6 +60,7 @@ builds it to that spec's design. Each task is one PR unless noted.
     off and back (with rekey), endpoint added and removed, and the whole
     path both ways with a stop and reversal midway; each checks
     Requirement 9.4 and that no share reached a non-crypto node
+    (`hsm_layer_migration_test`, done)
   - docker-chaos scenario of the full path both ways with kills of each
     layer and a seal mid-path, Docker and rootless Podman
   - Store moves first, since the paths need them: `store_move.hpp` (learner,
