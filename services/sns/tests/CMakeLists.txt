@@ -106,6 +106,13 @@ kythira_sns_test(sns_delivery_format_test sns_delivery_format_test.cpp)
 target_compile_definitions(sns_delivery_format_test PRIVATE
     SNS_DELIVERIES_JSON="${CMAKE_CURRENT_SOURCE_DIR}/evidence/deliveries/deliveries.json")
 
+# Task 6, Requirements 6.1 and 6.3-6.7: leased delivery workers end to end
+# through the service and a real publish log: the SQS envelope and raw
+# delivery, filters, HTTP headers, retries and dead-letter queues, FIFO
+# order per group, pending subscriptions, throttling, lease fencing and
+# drains, email with and without a relay, and confirmation messages.
+kythira_sns_test(sns_delivery_test sns_delivery_test.cpp)
+
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.
 add_test(NAME sns_actions_up_to_date

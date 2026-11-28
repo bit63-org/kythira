@@ -36,6 +36,8 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_filter_policy.hpp` | subscription filter policies: attribute and payload scopes, every SNS operator and `$or`, SNS's limits and errors | 5 |
 | `include/kythira/sns/sns_delivery_format.hpp` | delivery documents (Notification, SubscriptionConfirmation) byte for byte as SNS writes them, the HTTP headers, per-protocol bodies, confirm and unsubscribe links | 6 |
 | `include/kythira/sns/sns_delivery_policy.hpp` | retry phases and backoff curves, SNS's fixed policies for managed endpoints and SMTP, and the DeliveryPolicy grammar | 6 |
+| `include/kythira/sns/sns_targets.hpp` | the requests a delivery makes (SQS, HTTP, email) and the targets that carry them out: Kythira SQS, real SQS by account, HTTP, SMTP | 6 |
+| `include/kythira/sns/sns_delivery.hpp` | leased delivery workers: leases and fencing, cursors, retries by delivery policy, dead-letter queues, FIFO order per group, throttling, confirmations | 6 |
 | `cmd/sns_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the daemon serves the handlers | 1 |
 
 ## Upgrading the model

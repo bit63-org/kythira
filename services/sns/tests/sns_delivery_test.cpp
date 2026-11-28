@@ -1,0 +1,632 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// SNS delivery workers (`.kiro/specs/sns-compatible-notifications/` task 6,
+// Requirements 6.1 and 6.3-6.7), end to end: topics, subscriptions and
+// messages go in through the front end and the service onto a local topic
+// store with a real publish log, and a `delivery_worker` with recording
+// targets takes them out. Covered: the SQS envelope and raw delivery,
+// filter policies, HTTP headers and retries on SNS's default policy, the
+// dead-letter queue for exhausted and refused deliveries, FIFO order per
+// group with a slow group not holding back the rest, pending
+// subscriptions, throttling, lease fencing between two workers and a
+// drain, email with no relay, and confirmation messages.
+
+#define BOOST_TEST_MODULE sns_delivery_test
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/sns/sns_delivery.hpp>
+
+#include <raft/record_segment_store.hpp>
+
+#include <boost/json.hpp>
+
+#include <unistd.h>
+
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace sns = kythira::sns;
+namespace az = kythira::aws_auth;
+namespace sv4 = kythira::sigv4;
+namespace q = kythira::aws_query;
+
+namespace {
+
+constexpr std::string_view k_account = "111122223333";
+const std::string k_queue = "arn:aws:sqs:us-east-1:111122223333:inbox";
+const std::string k_fifo_queue = "arn:aws:sqs:us-east-1:111122223333:inbox.fifo";
+const std::string k_dlq = "arn:aws:sqs:us-east-1:111122223333:dead";
+
+struct allow_all {
+    az::principal_context who;
+    allow_all() {
+        who.account = std::string(k_account);
+        who.arn = "arn:aws:iam::" + std::string(k_account) + ":user/alice";
+        who.access_key_id = "AKIDALICE";
+    }
+    auto authenticate(const sv4::request&, const sv4::service_rules&) -> az::authn_result {
+        return who;
+    }
+    auto authorize(const az::principal_context&, const az::authz_request&) -> az::authz_decision {
+        az::authz_decision d;
+        d.allowed = true;
+        return d;
+    }
+};
+
+struct temp_dir {
+    std::filesystem::path _path;
+    temp_dir() {
+        static int n = 0;
+        _path = std::filesystem::temp_directory_path() /
+                ("sns_delivery_test_" + std::to_string(::getpid()) + "_" + std::to_string(++n));
+        std::filesystem::remove_all(_path);
+        std::filesystem::create_directories(_path);
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(_path, ec);
+    }
+    temp_dir(const temp_dir&) = delete;
+    auto operator=(const temp_dir&) -> temp_dir& = delete;
+    temp_dir(temp_dir&&) = delete;
+    auto operator=(temp_dir&&) -> temp_dir& = delete;
+};
+
+auto element(const std::string& xml, std::string_view tag) -> std::string {
+    const auto open = "<" + std::string(tag) + ">";
+    const auto close = "</" + std::string(tag) + ">";
+    const auto a = xml.find(open);
+    const auto b = xml.find(close, a);
+    if (a == std::string::npos || b == std::string::npos) {
+        return {};
+    }
+    return xml.substr(a + open.size(), b - a - open.size());
+}
+
+/// Records every request, and answers from a script (then delivered).
+struct recorder {
+    std::vector<sns::delivery_request> _seen;
+    std::deque<sns::delivery_result> _script;
+
+    auto answer(sns::delivery_request r) -> sns::delivery_result {
+        _seen.push_back(std::move(r));
+        if (_script.empty()) {
+            return sns::delivery_result::ok();
+        }
+        auto res = _script.front();
+        _script.pop_front();
+        return res;
+    }
+
+    [[nodiscard]] auto sqs(std::size_t i) const -> const sns::sqs_delivery& {
+        return std::get<sns::sqs_delivery>(_seen.at(i));
+    }
+    [[nodiscard]] auto http(std::size_t i) const -> const sns::http_delivery& {
+        return std::get<sns::http_delivery>(_seen.at(i));
+    }
+};
+
+struct fixture {
+    temp_dir dir;
+    std::unique_ptr<kythira::record_segment_store> segments = [this] {
+        kythira::record_segment_store_options o;
+        o._data_dir = dir._path;
+        o._barriers_enabled = false;
+        return std::make_unique<kythira::record_segment_store>(o);
+    }();
+    sns::local_topic_store<> store{segments.get()};
+    sns::local_delivery_state<> state{store};
+    std::int64_t now = 1'763'467'200'000;
+
+    allow_all auth;
+    sns::front_end<allow_all> fe{sns::front_end_config{}, auth};
+    std::vector<std::pair<sns::topic_record, sns::subscription_record>> confirmations;
+    sns::sns_service service{store, [this] {
+                                 sns::service_config c;
+                                 c._now_ms = [this] { return now; };
+                                 c._on_confirmation_needed = [this](const auto& t, const auto& s) {
+                                     confirmations.emplace_back(t, s);
+                                 };
+                                 return c;
+                             }()};
+
+    recorder rec;
+    sns::delivery_targets targets = [this] {
+        sns::delivery_targets t;
+        t._kythira_sqs = [this](const sns::sqs_delivery& d) { return rec.answer(d); };
+        t._http = [this](const sns::http_delivery& d) { return rec.answer(d); };
+        return t;
+    }();
+
+    fixture() { service.attach(fe); }
+
+    auto config(std::string owner = "node-1") -> sns::delivery_config {
+        sns::delivery_config c;
+        c._owner = std::move(owner);
+        c._now_ms = [this] { return now; };
+        return c;
+    }
+
+    auto call(std::string_view action,
+              const std::vector<std::pair<std::string, std::string>>& params = {})
+        -> sns::front_end_response {
+        std::string body = "Action=" + std::string(action) + "&Version=2010-03-31";
+        for (const auto& [k, v] : params) {
+            body += "&" + q::url_encode(k) + "=" + q::url_encode(v);
+        }
+        sns::front_end_request r;
+        r._method = "POST";
+        r._path = "/";
+        r._body = std::move(body);
+        r._headers = {{"Host", "sns.us-east-1.amazonaws.com"},
+                      {"Content-Type", "application/x-www-form-urlencoded"}};
+        return fe.handle(r);
+    }
+
+    auto create(std::string_view name, std::vector<std::pair<std::string, std::string>> extra = {})
+        -> std::string {
+        extra.insert(extra.begin(), {"Name", std::string(name)});
+        const auto r = call("CreateTopic", extra);
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+        return element(r._body, "TopicArn");
+    }
+
+    auto subscribe(const std::string& arn, std::string protocol, std::string endpoint,
+                   const std::vector<std::pair<std::string, std::string>>& attrs = {})
+        -> std::string {
+        std::vector<std::pair<std::string, std::string>> p{{"TopicArn", arn},
+                                                           {"Protocol", std::move(protocol)},
+                                                           {"Endpoint", std::move(endpoint)}};
+        int i = 0;
+        for (const auto& [k, v] : attrs) {
+            ++i;
+            p.emplace_back("Attributes.entry." + std::to_string(i) + ".key", k);
+            p.emplace_back("Attributes.entry." + std::to_string(i) + ".value", v);
+        }
+        const auto r = call("Subscribe", p);
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+        return element(r._body, "SubscriptionArn");
+    }
+
+    auto publish(const std::string& arn, std::string message,
+                 std::vector<std::pair<std::string, std::string>> extra = {}) -> std::string {
+        extra.insert(extra.begin(), {{"TopicArn", arn}, {"Message", std::move(message)}});
+        const auto r = call("Publish", extra);
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+        return element(r._body, "MessageId");
+    }
+
+    auto fifo_publish(const std::string& arn, std::string message, std::string group)
+        -> std::string {
+        const auto dedup = message;
+        return publish(arn, std::move(message),
+                       {{"MessageGroupId", std::move(group)}, {"MessageDeduplicationId", dedup}});
+    }
+
+    auto only_subscription(std::string_view topic) -> sns::subscription_record {
+        const auto subs = store.subscriptions_of(store.find_topic(k_account, topic)->_id);
+        BOOST_REQUIRE_EQUAL(subs.size(), 1U);
+        return subs.front();
+    }
+};
+
+auto json(const std::string& body) -> boost::json::object {
+    return boost::json::parse(body).as_object();
+}
+
+auto header(const sns::header_list& h, std::string_view name) -> std::string {
+    for (const auto& [k, v] : h) {
+        if (k == name) {
+            return v;
+        }
+    }
+    return "<absent>";
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(sqs_targets)
+
+BOOST_FIXTURE_TEST_CASE(wraps_each_message_in_the_sns_envelope_once, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "sqs", k_queue);
+    const auto id = publish(arn, "hello", {{"Subject", "greeting"}});
+    publish(arn, "again");
+
+    sns::delivery_worker w{state, targets, config()};
+    const auto stats = w.run_once();
+    BOOST_TEST(stats._delivered == 2U);
+    BOOST_TEST(stats._commits == 1U);
+    BOOST_REQUIRE_EQUAL(rec._seen.size(), 2U);
+    const auto& d = rec.sqs(0);
+    BOOST_TEST(d._queue_arn == k_queue);
+    BOOST_TEST(d._attributes.empty());
+    const auto doc = json(d._body);
+    BOOST_TEST(doc.at("Type").as_string() == "Notification");
+    BOOST_TEST(doc.at("MessageId").as_string() == id);
+    BOOST_TEST(doc.at("TopicArn").as_string() == arn);
+    BOOST_TEST(doc.at("Subject").as_string() == "greeting");
+    BOOST_TEST(doc.at("Message").as_string() == "hello");
+    BOOST_TEST(std::string(doc.at("UnsubscribeURL").as_string())
+                   .starts_with("https://sns.us-east-1.amazonaws.com/"
+                                "?Action=Unsubscribe&SubscriptionArn=" +
+                                arn + ":"));
+    BOOST_TEST(!doc.contains("SequenceNumber"));
+    BOOST_TEST(json(rec.sqs(1)._body).at("Message").as_string() == "again");
+
+    // Committed: a second pass, or a new worker, delivers nothing again.
+    BOOST_TEST(w.run_once()._delivered == 0U);
+    const auto sub = only_subscription("orders");
+    BOOST_TEST(store.machine().cursor(sub._id, 0) == 2U);
+    BOOST_TEST(rec._seen.size() == 2U);
+}
+
+BOOST_FIXTURE_TEST_CASE(raw_delivery_sends_the_message_and_its_attributes, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "sqs", k_queue, {{"RawMessageDelivery", "true"}});
+    publish(arn, "plain body",
+            {{"MessageAttributes.entry.1.Name", "color"},
+             {"MessageAttributes.entry.1.Value.DataType", "String"},
+             {"MessageAttributes.entry.1.Value.StringValue", "red"}});
+    sns::delivery_worker w{state, targets, config()};
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    const auto& d = rec.sqs(0);
+    BOOST_TEST(d._body == "plain body");
+    BOOST_REQUIRE(d._attributes.contains("color"));
+    BOOST_TEST(*d._attributes.at("color")._string_value == "red");
+}
+
+BOOST_FIXTURE_TEST_CASE(filter_policies_skip_messages_and_move_the_cursor, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "sqs", k_queue, {{"FilterPolicy", R"({"color":["red"]})"}});
+    const auto attr = [](std::string v) {
+        return std::vector<std::pair<std::string, std::string>>{
+            {"MessageAttributes.entry.1.Name", "color"},
+            {"MessageAttributes.entry.1.Value.DataType", "String"},
+            {"MessageAttributes.entry.1.Value.StringValue", std::move(v)}};
+    };
+    publish(arn, "blue one", attr("blue"));
+    publish(arn, "red one", attr("red"));
+    publish(arn, "no attributes");
+    sns::delivery_worker w{state, targets, config()};
+    const auto stats = w.run_once();
+    BOOST_TEST(stats._delivered == 1U);
+    BOOST_TEST(stats._filtered == 2U);
+    BOOST_TEST(json(rec.sqs(0)._body).at("Message").as_string() == "red one");
+    BOOST_TEST(store.machine().cursor(only_subscription("orders")._id, 0) == 3U);
+}
+
+BOOST_FIXTURE_TEST_CASE(real_sqs_accounts_go_to_the_aws_target, fixture) {
+    const auto arn = create("orders");
+    const std::string aws_queue = "arn:aws:sqs:us-east-1:999988887777:remote";
+    // Another account's queue waits for a token; confirm it through the
+    // message the confirmation hook was handed.
+    subscribe(arn, "sqs", aws_queue);
+    BOOST_REQUIRE_EQUAL(confirmations.size(), 1U);
+    std::vector<sns::sqs_delivery> aws;
+    targets._aws_sqs = [&aws](const sns::sqs_delivery& d) {
+        aws.push_back(d);
+        return sns::delivery_result::ok();
+    };
+    targets._aws_sqs_accounts = {"999988887777"};
+    const auto& [t, s] = confirmations.front();
+    BOOST_TEST((sns::send_confirmation(targets, config(), t, s)._outcome ==
+                sns::delivery_outcome::delivered));
+    BOOST_REQUIRE_EQUAL(aws.size(), 1U);
+    const auto doc = json(aws.front()._body);
+    BOOST_TEST(doc.at("Type").as_string() == "SubscriptionConfirmation");
+    BOOST_TEST(doc.at("Token").as_string() == s._token);
+    BOOST_TEST(call("ConfirmSubscription",
+                    {{"TopicArn", arn}, {"Token", std::string(doc.at("Token").as_string())}})
+                   ._status == 200U);
+
+    publish(arn, "to aws");
+    sns::delivery_worker w{state, targets, config()};
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    BOOST_TEST(aws.size() == 2U);
+    BOOST_TEST(rec._seen.empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(http_targets)
+
+BOOST_FIXTURE_TEST_CASE(confirmation_goes_out_with_sns_headers_and_links, fixture) {
+    const auto arn = create("orders");
+    BOOST_TEST(subscribe(arn, "https", "https://example.com/hook") == "pending confirmation");
+    BOOST_REQUIRE_EQUAL(confirmations.size(), 1U);
+    const auto& [t, s] = confirmations.front();
+    BOOST_TEST((sns::send_confirmation(targets, config(), t, s)._outcome ==
+                sns::delivery_outcome::delivered));
+    const auto& h = rec.http(0);
+    BOOST_TEST(h._url == "https://example.com/hook");
+    BOOST_TEST(header(h._headers, "x-amz-sns-message-type") == "SubscriptionConfirmation");
+    BOOST_TEST(header(h._headers, "x-amz-sns-subscription-arn") == "<absent>");
+    BOOST_TEST(header(h._headers, "x-amz-sns-topic-arn") == arn);
+    const auto doc = json(h._body);
+    BOOST_TEST(doc.at("SubscribeURL").as_string() ==
+               "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription&TopicArn=" + arn +
+                   "&Token=" + s._token);
+
+    // Subscribing again while pending hands out a new token and a new
+    // confirmation.
+    subscribe(arn, "https", "https://example.com/hook");
+    BOOST_TEST(confirmations.size() == 2U);
+    BOOST_TEST(confirmations.back().second._token != s._token);
+}
+
+BOOST_FIXTURE_TEST_CASE(pending_subscriptions_get_only_what_follows_confirmation, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "https", "https://example.com/hook");
+    publish(arn, "before");
+    sns::delivery_worker w{state, targets, config()};
+    BOOST_TEST(w.run_once()._delivered == 0U);
+    BOOST_TEST(rec._seen.empty());
+
+    const auto token = confirmations.back().second._token;
+    BOOST_REQUIRE(call("ConfirmSubscription", {{"TopicArn", arn}, {"Token", token}})._status ==
+                  200U);
+    publish(arn, "after");
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    const auto& h = rec.http(0);
+    BOOST_TEST(json(h._body).at("Message").as_string() == "after");
+    BOOST_TEST(header(h._headers, "x-amz-sns-message-type") == "Notification");
+    BOOST_TEST(header(h._headers, "user-agent") == "Amazon Simple Notification Service Agent");
+    BOOST_TEST(header(h._headers, "x-amz-sns-subscription-arn").starts_with(arn + ":"));
+}
+
+/// An https subscription, confirmed.
+auto confirmed_https(fixture& f, const std::string& arn,
+                     const std::vector<std::pair<std::string, std::string>>& attrs = {}) -> void {
+    f.subscribe(arn, "https", "https://example.com/hook", attrs);
+    const auto token = f.confirmations.back().second._token;
+    BOOST_REQUIRE(f.call("ConfirmSubscription", {{"TopicArn", arn}, {"Token", token}})._status ==
+                  200U);
+}
+
+BOOST_FIXTURE_TEST_CASE(failures_retry_on_the_default_policy_then_go_to_the_dlq, fixture) {
+    const auto arn = create("orders");
+    confirmed_https(*this, arn, {{"RedrivePolicy", R"({"deadLetterTargetArn":")" + k_dlq + "\"}"}});
+    publish(arn, "flaky");
+    // SNS's default: three retries 20 seconds apart, four attempts in all.
+    for (int i = 0; i < 4; ++i) {
+        rec._script.push_back(sns::http_status_result(503));
+    }
+    sns::delivery_worker w{state, targets, config()};
+    auto stats = w.run_once();
+    BOOST_TEST(stats._retried == 1U);
+    const auto sub = only_subscription("orders");
+    // The cursor moves past it; the retry state holds it.
+    BOOST_TEST(store.machine().cursor(sub._id, 0) == 1U);
+    auto retries = store.machine().retries_of(sub._id, 0);
+    BOOST_REQUIRE_EQUAL(retries.size(), 1U);
+    BOOST_TEST(retries[0].second._attempt == 1U);
+    BOOST_TEST(retries[0].second._next_ms == now + 20'000);
+
+    // Not due yet: nothing is tried.
+    now += 19'999;
+    BOOST_TEST(w.run_once()._retried == 0U);
+    BOOST_TEST(rec._seen.size() == 1U);
+
+    for (int i = 0; i < 3; ++i) {
+        now += 20'000;
+        stats = w.run_once();
+    }
+    BOOST_TEST(rec._seen.size() == 5U);  // four attempts, then the dead-letter send
+    BOOST_TEST(stats._dead_lettered == 1U);
+    BOOST_TEST(store.machine().retries_of(sub._id, 0).empty());
+    const auto& dead = rec.sqs(4);
+    BOOST_TEST(dead._queue_arn == k_dlq);
+    BOOST_TEST(json(dead._body).at("Message").as_string() == "flaky");
+    BOOST_TEST(*dead._attributes.at("ErrorCode")._string_value == "HttpStatus503");
+}
+
+BOOST_FIXTURE_TEST_CASE(refused_deliveries_skip_the_retries, fixture) {
+    const auto arn = create("orders");
+    confirmed_https(*this, arn, {{"RedrivePolicy", R"({"deadLetterTargetArn":")" + k_dlq + "\"}"}});
+    publish(arn, "gone");
+    rec._script.push_back(sns::http_status_result(404));
+    sns::delivery_worker w{state, targets, config()};
+    const auto stats = w.run_once();
+    BOOST_TEST(stats._retried == 0U);
+    BOOST_TEST(stats._dead_lettered == 1U);
+    BOOST_TEST(rec.sqs(1)._queue_arn == k_dlq);
+    BOOST_TEST(*rec.sqs(1)._attributes.at("ErrorCode")._string_value == "HttpStatus404");
+}
+
+BOOST_FIXTURE_TEST_CASE(a_failing_dlq_is_tried_again_and_no_dlq_drops, fixture) {
+    const auto arn = create("orders");
+    confirmed_https(*this, arn, {{"RedrivePolicy", R"({"deadLetterTargetArn":")" + k_dlq + "\"}"}});
+    publish(arn, "gone");
+    rec._script = {sns::http_status_result(404), sns::delivery_result::retry("QueueBusy")};
+    sns::delivery_worker w{state, targets, config()};
+    auto stats = w.run_once();
+    BOOST_TEST(stats._dead_lettered == 0U);
+    const auto sub = only_subscription("orders");
+    BOOST_REQUIRE_EQUAL(store.machine().retries_of(sub._id, 0).size(), 1U);
+    now += 20'000;
+    stats = w.run_once();
+    BOOST_TEST(stats._dead_lettered == 1U);
+    // Only the dead-letter send was tried again, not the endpoint.
+    BOOST_TEST(rec._seen.size() == 3U);
+    BOOST_TEST(rec.sqs(2)._queue_arn == k_dlq);
+    BOOST_TEST(store.machine().retries_of(sub._id, 0).empty());
+
+    // Without a RedrivePolicy the message is dropped.
+    const auto plain = create("plain");
+    confirmed_https(*this, plain);
+    publish(plain, "also gone");
+    rec._script = {sns::http_status_result(410)};
+    stats = w.run_once();
+    BOOST_TEST(stats._dropped == 1U);
+    BOOST_TEST(rec._seen.size() == 4U);
+}
+
+BOOST_FIXTURE_TEST_CASE(subscription_delivery_policy_and_throttle_apply, fixture) {
+    const auto arn = create("orders");
+    confirmed_https(
+        *this, arn,
+        {{"DeliveryPolicy",
+          R"({"healthyRetryPolicy":{"numRetries":1,"minDelayTarget":5,"maxDelayTarget":5},)"
+          R"("throttlePolicy":{"maxReceivesPerSecond":1},)"
+          R"("requestPolicy":{"headerContentType":"application/json"}})"}});
+    publish(arn, "one");
+    publish(arn, "two");
+    sns::delivery_worker w{state, targets, config()};
+    auto stats = w.run_once();
+    BOOST_TEST(stats._delivered == 1U);
+    BOOST_TEST(stats._throttled == 1U);
+    BOOST_TEST(header(rec.http(0)._headers, "content-type") == "application/json");
+    const auto sub = only_subscription("orders");
+    BOOST_TEST(store.machine().cursor(sub._id, 0) == 1U);
+
+    now += 1000;
+    rec._script = {sns::http_status_result(500)};
+    stats = w.run_once();
+    BOOST_TEST(stats._retried == 1U);
+    BOOST_TEST(store.machine().retries_of(sub._id, 0).at(0).second._next_ms == now + 5000);
+    now += 5000;
+    rec._script = {sns::http_status_result(500)};
+    stats = w.run_once();
+    // One retry only, and no dead-letter queue: dropped.
+    BOOST_TEST(stats._dropped == 1U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(fifo)
+
+BOOST_FIXTURE_TEST_CASE(a_failing_group_waits_without_holding_back_others, fixture) {
+    const auto arn = create("orders.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                                            {"Attributes.entry.1.value", "true"}});
+    subscribe(arn, "sqs", k_fifo_queue);
+    fifo_publish(arn, "a1", "A");
+    fifo_publish(arn, "b1", "B");
+    fifo_publish(arn, "a2", "A");
+    fifo_publish(arn, "b2", "B");
+    rec._script = {sns::delivery_result::retry("QueueBusy")};  // a1 fails once
+
+    sns::delivery_worker w{state, targets, config()};
+    auto stats = w.run_once();
+    BOOST_TEST(stats._retried == 1U);
+    BOOST_TEST(stats._parked == 1U);  // a2 waits behind a1
+    BOOST_TEST(stats._delivered == 2U);
+    std::vector<std::string> order;
+    for (std::size_t i = 0; i < rec._seen.size(); ++i) {
+        order.emplace_back(json(rec.sqs(i)._body).at("Message").as_string());
+    }
+    BOOST_TEST(order == (std::vector<std::string>{"a1", "b1", "b2"}),
+               boost::test_tools::per_element());
+    const auto& b1 = rec.sqs(1);
+    BOOST_TEST(b1._group_id == "B");
+    BOOST_TEST(b1._dedup_id == "b1");
+    BOOST_TEST(json(b1._body).at("SequenceNumber").as_string() == "00000000000000000002");
+
+    // a1 is retried (the managed policy retries at once) and a2 follows it
+    // in the same pass, in order.
+    stats = w.run_once();
+    BOOST_TEST(stats._delivered == 2U);
+    BOOST_TEST(json(rec.sqs(3)._body).at("Message").as_string() == "a1");
+    BOOST_TEST(json(rec.sqs(4)._body).at("Message").as_string() == "a2");
+    BOOST_TEST(store.machine().retries_of(only_subscription("orders.fifo")._id, 0).empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(leases)
+
+BOOST_FIXTURE_TEST_CASE(one_worker_per_partition_and_a_stale_one_is_fenced, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "sqs", k_queue);
+    sns::delivery_worker a{state, targets, config("node-a")};
+    sns::delivery_worker b{state, targets, config("node-b")};
+    BOOST_TEST(a.run_once()._leases_acquired == 1U);
+    BOOST_TEST(b.run_once()._leases_acquired == 0U);
+    BOOST_TEST(b.held().empty());
+
+    // a stalls past its lease; b takes over and delivers.
+    now += 31'000;
+    publish(arn, "m1");
+    BOOST_TEST(b.run_once()._delivered == 1U);
+    BOOST_TEST(b.held().size() == 1U);
+    // a wakes: its renewal is refused and it stops without delivering.
+    const auto stale = a.run_once();
+    BOOST_TEST(stale._leases_lost == 1U);
+    BOOST_TEST(stale._delivered == 0U);
+    BOOST_TEST(rec._seen.size() == 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_drain_hands_partitions_over_at_once, fixture) {
+    const auto arn = create("orders", {});
+    subscribe(arn, "sqs", k_queue);
+    sns::delivery_worker a{state, targets, config("node-a")};
+    sns::delivery_worker b{state, targets, config("node-b")};
+    publish(arn, "m1");
+    BOOST_TEST(a.run_once()._delivered == 1U);
+    a.release_all();
+    publish(arn, "m2");
+    const auto stats = b.run_once();
+    BOOST_TEST(stats._leases_acquired == 1U);
+    // Nothing a committed is delivered again.
+    BOOST_TEST(stats._delivered == 1U);
+    BOOST_TEST(json(rec.sqs(1)._body).at("Message").as_string() == "m2");
+}
+
+BOOST_FIXTURE_TEST_CASE(owns_limits_the_partitions_a_worker_tries, fixture) {
+    create("orders");
+    auto cfg = config();
+    cfg._owns = [](const sns::delivery_partition&) { return false; };
+    sns::delivery_worker w{state, targets, cfg};
+    BOOST_TEST(w.run_once()._leases_acquired == 0U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(email)
+
+BOOST_FIXTURE_TEST_CASE(email_is_off_without_a_relay_and_text_with_one, fixture) {
+    const auto arn = create("orders");
+    subscribe(arn, "email", "ops@example.com");
+    const auto token = confirmations.back().second._token;
+    BOOST_REQUIRE(call("ConfirmSubscription", {{"TopicArn", arn}, {"Token", token}})._status ==
+                  200U);
+    publish(arn, "disk full", {{"Subject", "alert"}});
+    sns::delivery_worker off{state, targets, config()};
+    BOOST_TEST(off.run_once()._dropped == 1U);
+    off.release_all();
+
+    std::vector<sns::email_delivery> sent;
+    targets._smtp = [&sent](const sns::email_delivery& e) {
+        sent.push_back(e);
+        return sns::delivery_result::ok();
+    };
+    publish(arn, "disk full again");
+    sns::delivery_worker on{state, targets, config()};
+    BOOST_TEST(on.run_once()._delivered == 1U);
+    BOOST_REQUIRE_EQUAL(sent.size(), 1U);
+    BOOST_TEST(sent[0]._to == "ops@example.com");
+    BOOST_TEST(sent[0]._subject == "AWS Notification Message");
+    BOOST_TEST(sent[0]._body.starts_with("disk full again\n\n--\n"));
+    BOOST_TEST(sent[0]._body.find("?Action=Unsubscribe&SubscriptionArn=" + arn + ":") !=
+               std::string::npos);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_CASE(http_status_classes) {
+    BOOST_TEST((sns::http_status_result(204)._outcome == sns::delivery_outcome::delivered));
+    BOOST_TEST((sns::http_status_result(0)._outcome == sns::delivery_outcome::retry));
+    BOOST_TEST((sns::http_status_result(429)._outcome == sns::delivery_outcome::retry));
+    BOOST_TEST((sns::http_status_result(502)._outcome == sns::delivery_outcome::retry));
+    BOOST_TEST((sns::http_status_result(403)._outcome == sns::delivery_outcome::refused));
+    BOOST_TEST((sns::http_status_result(301)._outcome == sns::delivery_outcome::refused));
+}

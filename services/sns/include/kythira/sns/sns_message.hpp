@@ -44,6 +44,14 @@ struct published_message {
     friend auto operator==(const published_message&, const published_message&) -> bool = default;
 };
 
+/// SNS's 20-digit sequence numbers: the log sequence, zero padded, so they
+/// sort as numbers and as strings within a message group. Publish answers
+/// them and FIFO deliveries carry them.
+[[nodiscard]] inline auto sns_sequence_number(std::uint64_t seq) -> std::string {
+    auto s = std::to_string(seq);
+    return std::string(s.size() < 20 ? 20 - s.size() : 0, '0') + s;
+}
+
 inline constexpr std::uint8_t k_published_message_version = 1;
 
 [[nodiscard]] inline auto encode_published_message(const published_message& m)

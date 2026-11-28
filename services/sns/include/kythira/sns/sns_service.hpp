@@ -528,6 +528,11 @@ struct service_config {
     std::vector<unsigned char> _marker_key{};
     /// The leader's clock, stamped into commands. Tests set it.
     std::function<std::int64_t()> _now_ms = service_detail::system_now_ms;
+    /// Called after a Subscribe leaves a subscription waiting for its
+    /// token (a new one, or a pending one given a new token), so delivery
+    /// sends the `SubscriptionConfirmation` (task 6,
+    /// `sns_delivery.hpp`'s `send_confirmation`). Unset: nothing is sent.
+    std::function<void(const topic_record&, const subscription_record&)> _on_confirmation_needed{};
 };
 
 // ---- the service ----------------------------------------------------------
@@ -959,6 +964,9 @@ public:
         const auto sub = _store.find_subscription(r->_id);
         if (!sub) {
             return internal_error();
+        }
+        if (!sub->_confirmed && c._needs_confirmation && _config._on_confirmation_needed) {
+            _config._on_confirmation_needed(*t, *sub);
         }
         aws_query::xml_writer w;
         if (sub->_confirmed ||
@@ -1653,11 +1661,8 @@ private:
         w.close();
     }
 
-    /// SNS's 20-digit sequence numbers: the log sequence, zero padded, so
-    /// they sort as numbers and as strings within a message group.
     [[nodiscard]] static auto sequence_number(std::uint64_t seq) -> std::string {
-        auto s = std::to_string(seq);
-        return std::string(s.size() < 20 ? 20 - s.size() : 0, '0') + s;
+        return sns_sequence_number(seq);
     }
 
     /// Validates one Publish or PublishBatch entry as SNS does and builds it
