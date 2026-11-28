@@ -67,6 +67,13 @@ struct ca_cluster_node_config {
     std::vector<ca_cluster_peer_info> peers;
     std::string unseal_key_file;
     bool bootstrap_ca{false};
+    // --ca-hierarchy (az-cold-start Requirements 3.4 and 9.4): the leader
+    // keeps an online intermediate (one year, renewed with three months
+    // left) for ordinary certificates and a bootstrap intermediate (five
+    // years) for bootstrap identity certificates ("profile": "bootstrap"),
+    // both signed by the root. A cluster bootstrapped with it gets a
+    // 20-year root. Raft peer enrollment stays on the root.
+    bool ca_hierarchy{false};
     // --ca-key-uri: the CA's root key on a PKCS#11 token (virtual-hsm task
     // 13b), instead of a key sealed under the unseal key into the Raft log.
     // One URI names the library (module-path), token, PIN and key. Every
@@ -346,7 +353,7 @@ namespace detail {
         << "                       --data-dir <path> --unseal-key-file <path>\n"
         << "                       --peers <id>:<rpc_host>:<rpc_port>@<http_address>[,...]\n"
         << "                       [--rpc-address <addr>] [--http-address <addr>]\n"
-        << "                       [--bootstrap-ca] [--ca-key-uri <pkcs11 URI>]\n"
+        << "                       [--bootstrap-ca] [--ca-hierarchy] [--ca-key-uri <pkcs11 URI>]\n"
         << "                       [--tls-cert <path> --tls-key <path>] [--peer-tls-ca <path>]\n"
         << "                       [--rpc-tls-cert <path> --rpc-tls-key <path>]\n"
         << "                       [--allow-plaintext-rpc] [--allow-plaintext-http]\n"
@@ -407,6 +414,8 @@ namespace detail {
             saw_unseal_key_file = true;
         } else if (arg == "--bootstrap-ca") {
             cfg.bootstrap_ca = true;
+        } else if (arg == "--ca-hierarchy") {
+            cfg.ca_hierarchy = true;
         } else if (arg == "--ca-key-uri") {
             cfg.ca_key_uri = next();
         } else if (arg == "--auth-token") {

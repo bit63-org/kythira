@@ -15,6 +15,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <raft/bootstrap_identity.hpp>
 #include <raft/certificate_authority.hpp>
 #include <raft/certificate_provider.hpp>
 #include <raft/jwt.hpp>
@@ -33,6 +34,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1123,4 +1125,193 @@ BOOST_AUTO_TEST_CASE(oidc_publish_url_checked_at_startup, *boost::unit_test::tim
         BOOST_REQUIRE(code.has_value());
         BOOST_TEST(*code == 1);
     }
+}
+
+// --ca-hierarchy (az-cold-start Requirements 3.4 and 9.4): the leader makes
+// an online and a bootstrap intermediate under a 20-year root, issues
+// ordinary certificates from the online one and "profile": "bootstrap"
+// ones (400 days, the bootstrap policy) from the bootstrap one, renews a
+// bootstrap identity into another, and serves each intermediate's CRL.
+BOOST_AUTO_TEST_CASE(ca_hierarchy_issues_from_intermediates, *boost::unit_test::timeout(180)) {
+    scoped_plaintext_env env(nullptr);
+    lone_node_env dir("ca_hierarchy");
+
+    certificate_authority listener_ca;
+    const std::string listener_root = dir.tmp_root + "/listener_root.pem";
+    std::ofstream(listener_root) << listener_ca.root_certificate_pem();
+    {
+        leaf_certificate_options o;
+        o.subject.common_name = "ca-node-1";
+        o.ip_addresses = {"127.0.0.1"};
+        auto leaf = listener_ca.issue(o);
+        std::ofstream(dir.tmp_root + "/cert.pem") << leaf.chain_pem;
+        std::ofstream(dir.tmp_root + "/key.pem") << leaf.private_key_pem;
+    }
+    const int rpc_port = find_free_port();
+    const int http_port = find_free_port();
+    const std::string peers = "1:127.0.0.1:" + std::to_string(rpc_port) +
+                              "@https://127.0.0.1:" + std::to_string(http_port);
+    cluster_node_process node(
+        1, rpc_port, http_port, dir.tmp_root + "/node1", dir.unseal_key_file, k_auth_token, peers,
+        /*bootstrap=*/true,
+        std::vector<std::string>{"--rpc-address", "127.0.0.1", "--http-address", "127.0.0.1",
+                                 "--tls-cert", dir.tmp_root + "/cert.pem", "--tls-key",
+                                 dir.tmp_root + "/key.pem", "--peer-tls-ca", listener_root,
+                                 "--ca-hierarchy"});
+    auto client = [&](const std::string& cert = {}, const std::string& key = {}) {
+        auto c = cert.empty()
+                     ? std::make_unique<httplib::SSLClient>("127.0.0.1", http_port)
+                     : std::make_unique<httplib::SSLClient>("127.0.0.1", http_port, cert, key);
+        c->set_ca_cert_path(listener_root);
+        c->enable_server_certificate_verification(true);
+        c->set_connection_timeout(5, 0);
+        c->set_read_timeout(30, 0);
+        return c;
+    };
+    const httplib::Headers bearer{{"Authorization", std::string("Bearer ") + k_auth_token}};
+
+    // Both intermediates, current.
+    boost::json::array intermediates;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto res = client()->Get("/v1/intermediates", bearer);
+        if (res && res->status == 200) {
+            intermediates = boost::json::parse(res->body).at("intermediates").as_array();
+            if (intermediates.size() >= 2U &&
+                std::ranges::all_of(intermediates, [](const boost::json::value& v) {
+                    return v.as_object().at("signing").as_bool();
+                })) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    BOOST_REQUIRE_MESSAGE(intermediates.size() == 2U, "the leader never made both intermediates");
+    auto root_res = client()->Get("/v1/root-ca", bearer);
+    BOOST_REQUIRE(root_res && root_res->status == 200);
+    const std::string root_pem = root_res->body;
+    {
+        const auto root_v = read_certificate_validity(root_pem);
+        BOOST_TEST(
+            std::chrono::duration_cast<std::chrono::days>(root_v.not_after - root_v.not_before)
+                .count() == bootstrap::root_validity.count());
+    }
+    std::string online_pem;
+    std::string bootstrap_pem;
+    for (const auto& v : intermediates) {
+        const auto& o = v.as_object();
+        BOOST_TEST(o.at("current").as_bool());
+        BOOST_TEST(o.at("chain_pem").as_string() == root_pem);
+        (o.at("kind").as_string() == "online" ? online_pem : bootstrap_pem) =
+            std::string(o.at("certificate_pem").as_string());
+    }
+    BOOST_REQUIRE(!online_pem.empty());
+    BOOST_REQUIRE(!bootstrap_pem.empty());
+    BOOST_TEST(bootstrap::is_bootstrap_identity(bootstrap_pem));
+    BOOST_TEST(!bootstrap::is_bootstrap_identity(online_pem));
+
+    auto issue = [&](const std::string& cn, std::optional<std::string> profile) {
+        leaf_certificate_options o;
+        o.subject.common_name = cn;
+        auto csr = generate_key_and_csr(o);
+        boost::json::object body{{"csr_pem", csr.csr_pem},
+                                 {"dns_names", boost::json::array{boost::json::string(cn)}},
+                                 {"client_auth", true}};
+        if (profile) {
+            body["profile"] = *profile;
+        }
+        auto res = client()->Post("/v1/certificates", bearer, boost::json::serialize(body),
+                                  "application/json");
+        BOOST_REQUIRE(res);
+        BOOST_REQUIRE_MESSAGE(res->status == 200, cn << ": " << res->status << " " << res->body);
+        auto obj = boost::json::parse(res->body).as_object();
+        // chain_pem is the leaf followed by its issuers.
+        return std::make_pair(std::string(obj.at("chain_pem").as_string()), csr.private_key_pem);
+    };
+    // The leaf's issuer: the certificate after the leaf in its chain.
+    auto issuer_of = [](const std::string& chain) {
+        const auto second = chain.find("-----BEGIN CERTIFICATE-----", 1);
+        const auto third = chain.find("-----BEGIN CERTIFICATE-----", second + 1);
+        return chain.substr(second, third - second);
+    };
+    auto trimmed = [](std::string s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+            s.pop_back();
+        }
+        return s;
+    };
+
+    auto [ordinary, ordinary_key] = issue("svc.example", std::nullopt);
+    BOOST_TEST(trimmed(issuer_of(ordinary)) == trimmed(online_pem));
+    BOOST_TEST(!bootstrap::is_bootstrap_identity(ordinary));
+
+    auto [identity, identity_key] = issue("hsm-1.bootstrap", std::string("bootstrap"));
+    BOOST_TEST(trimmed(issuer_of(identity)) == trimmed(bootstrap_pem));
+    BOOST_TEST(bootstrap::is_bootstrap_identity(identity));
+    {
+        const auto v = read_certificate_validity(identity);
+        BOOST_TEST(
+            std::chrono::duration_cast<std::chrono::days>(v.not_after - v.not_before).count() ==
+            400);
+    }
+
+    // An unknown profile is refused.
+    {
+        leaf_certificate_options o;
+        o.subject.common_name = "x";
+        auto csr = generate_key_and_csr(o);
+        boost::json::object body{
+            {"csr_pem", csr.csr_pem}, {"dns_names", boost::json::array{"x"}}, {"profile", "root"}};
+        auto res = client()->Post("/v1/certificates", bearer, boost::json::serialize(body),
+                                  "application/json");
+        BOOST_REQUIRE(res);
+        BOOST_TEST(res->status == 400);
+    }
+
+    // A bootstrap identity renews over mTLS into another bootstrap identity.
+    {
+        std::ofstream(dir.tmp_root + "/id_cert.pem") << identity;
+        std::ofstream(dir.tmp_root + "/id_key.pem") << identity_key;
+        leaf_certificate_options o;
+        o.subject.common_name = "hsm-1.bootstrap";
+        auto csr = generate_key_and_csr(o);
+        auto res = client(dir.tmp_root + "/id_cert.pem", dir.tmp_root + "/id_key.pem")
+                       ->Post("/v1/certificates/renew",
+                              boost::json::serialize(boost::json::object{{"csr_pem", csr.csr_pem}}),
+                              "application/json");
+        BOOST_REQUIRE(res);
+        BOOST_REQUIRE_MESSAGE(res->status == 200, "renew: " << res->status << " " << res->body);
+        const std::string renewed(boost::json::parse(res->body).at("certificate_pem").as_string());
+        BOOST_TEST(bootstrap::is_bootstrap_identity(renewed));
+    }
+
+    // Revoking the ordinary certificate lists it on the online CRL.
+    {
+        BIO* bio = BIO_new_mem_buf(ordinary.data(), static_cast<int>(ordinary.size()));
+        X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        BIO_free(bio);
+        BOOST_REQUIRE(cert != nullptr);
+        std::uint64_t serial = 0;
+        BOOST_REQUIRE(ASN1_INTEGER_get_uint64(&serial, X509_get0_serialNumber(cert)) == 1);
+        X509_free(cert);
+        auto res = client()->Post(
+            "/v1/certificates/revoke", bearer,
+            boost::json::serialize(boost::json::object{{"serial", std::to_string(serial)}}),
+            "application/json");
+        BOOST_REQUIRE(res);
+        BOOST_TEST(res->status == 200);
+        auto crl = client()->Get("/v1/crl/online", bearer);
+        BOOST_REQUIRE(crl);
+        BOOST_REQUIRE(crl->status == 200);
+        BIO* cbio = BIO_new_mem_buf(crl->body.data(), static_cast<int>(crl->body.size()));
+        X509_CRL* parsed = PEM_read_bio_X509_CRL(cbio, nullptr, nullptr, nullptr);
+        BIO_free(cbio);
+        BOOST_REQUIRE(parsed != nullptr);
+        BOOST_TEST(sk_X509_REVOKED_num(X509_CRL_get_REVOKED(parsed)) == 1);
+        X509_CRL_free(parsed);
+        auto bs_crl = client()->Get("/v1/crl/bootstrap", bearer);
+        BOOST_REQUIRE(bs_crl);
+        BOOST_TEST(bs_crl->status == 200);
+    }
+    node.stop();
 }

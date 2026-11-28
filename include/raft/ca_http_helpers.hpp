@@ -714,7 +714,11 @@ inline auto options_from_presented_cert(X509* cert) -> csr_signing_options {
 }
 
 // Chain-verifies `cert` against `root_pem`. Returns true iff it verifies.
-inline auto cert_chains_to_root(X509* cert, const std::string& root_pem) -> bool {
+/// `untrusted`, when given, holds intermediates the verifier may use to
+/// reach the root (a TLS peer's chain, `SSL_get_peer_cert_chain`); they
+/// are never trusted on their own.
+inline auto cert_chains_to_root(X509* cert, const std::string& root_pem,
+                                STACK_OF(X509) * untrusted = nullptr) -> bool {
     BIO* bio = BIO_new_mem_buf(root_pem.data(), static_cast<int>(root_pem.size()));
     X509* root = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
     BIO_free(bio);
@@ -725,7 +729,7 @@ inline auto cert_chains_to_root(X509* cert, const std::string& root_pem) -> bool
     X509_STORE* store = X509_STORE_new();
     X509_STORE_add_cert(store, root);
     X509_STORE_CTX* ctx = X509_STORE_CTX_new();
-    X509_STORE_CTX_init(ctx, store, cert, nullptr);
+    X509_STORE_CTX_init(ctx, store, cert, untrusted);
     int rc = X509_verify_cert(ctx);
     X509_STORE_CTX_free(ctx);
     X509_STORE_free(store);

@@ -335,3 +335,46 @@ certificate cannot renew (`401`), and `validity_days` — here and on
 in-process pattern, and `reload_tls_material()`/`enable_auto_reload()`
 (`include/raft/http_transport.hpp`, `coap_transport.hpp`) for hot-reloading
 the renewed material into a running server/client without a restart.
+
+## Intermediate CAs and bootstrap identities (`--ca-hierarchy`, AZ cold start)
+
+With `--ca-hierarchy` the cluster stops signing ordinary certificates with
+its root and keeps two intermediates instead
+(`.kiro/specs/az-cold-start/` Requirements 3.4 and 9.4, constants in
+`include/raft/bootstrap_identity.hpp`):
+
+| CA | Lifetime | Renewed | Signs |
+|---|---|---|---|
+| root | 20 years (when the cluster bootstraps with the flag) | never | the intermediates, and Raft peer certificates |
+| online intermediate | 1 year | with 3 months left | every ordinary certificate |
+| bootstrap intermediate | 5 years | with 1 year left | 400-day bootstrap identity certificates only |
+
+The leader checks every 10 seconds, issues a missing or due intermediate
+from the root (never past the root's own end), seals its key with the
+unseal passphrase like the root's, and commits it to the replicated state,
+so every node can sign with it after a leader change. `GET /v1/intermediates`
+lists them, with `current` (the one to sign with) and `signing` (this leader
+has it loaded).
+
+- `POST /v1/certificates` takes `"profile": "ordinary"` (the default,
+  online intermediate) or `"bootstrap"` (bootstrap intermediate, 400 days,
+  server and client authentication, the bootstrap policy OID). Until the
+  needed intermediate is loaded the request gets `503` with
+  `no_online_intermediate` or `no_bootstrap_intermediate` and
+  `Retry-After: 10`; it never falls back to the root. Peer enrollment stays
+  on the root, which is still all RPC TLS trusts.
+- `POST /v1/certificates/renew` keeps the issuer kind: a peer certificate
+  renews from the root, a bootstrap identity from the bootstrap
+  intermediate (never into an ordinary certificate), anything else from the
+  online intermediate.
+- Revocation applies to every signer. `GET /v1/crl/online` and
+  `GET /v1/crl/bootstrap` serve each intermediate's CRL beside the root's
+  `GET /v1/crl`.
+
+A verifier MUST check a bootstrap identity certificate's channel with
+`bootstrap::accepted_on()` after chain verification: the bootstrap policy
+is accepted only on the bootstrap tier's Raft, unseal and CA traffic.
+
+Moving the root offline, and RPC peer identities onto the bootstrap
+intermediate, is the next step of the spec; until then the root's key stays
+in the cluster as before.

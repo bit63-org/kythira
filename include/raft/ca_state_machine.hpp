@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -69,6 +70,27 @@ enum class ca_command_type : std::uint8_t {
     // raft::check_issuing_clock(). apply() keeps the highest seen, so a
     // new leader with a slower clock never moves it back.
     record_time_floor = 7,
+    // An intermediate CA the cluster signs with (az-cold-start
+    // Requirements 3.4 and 9.4): its certificate, chain and sealed key.
+    // Appended only, never removed or changed, like the ledger.
+    record_intermediate = 8,
+};
+
+/// The kinds of intermediate a CA cluster holds (raft/bootstrap_identity.hpp):
+/// "online" signs ordinary certificates, "bootstrap" the bootstrap tier's
+/// identity certificates.
+inline constexpr std::string_view k_online_intermediate = "online";
+inline constexpr std::string_view k_bootstrap_intermediate = "bootstrap";
+
+/// One intermediate CA as the replicated state keeps it. The key is sealed
+/// like the root's (`encrypt_ca_private_key`); the rest is public.
+struct ca_intermediate {
+    std::string kind;
+    std::string certificate_pem;
+    std::string chain_pem;  ///< its issuers up to the root, nearest first
+    std::string encrypted_key_pem;
+    std::int64_t not_after{0};  ///< Unix seconds, from the certificate
+    friend auto operator==(const ca_intermediate&, const ca_intermediate&) -> bool = default;
 };
 
 struct ca_ledger_entry {
@@ -564,6 +586,47 @@ requires kythira::node_id_traits<NodeId>::is_textual
     return ca_state_machine_detail::bytes_from_json(obj);
 }
 
+namespace ca_state_machine_detail {
+
+[[nodiscard]] inline auto intermediate_to_json(const ca_intermediate& i) -> boost::json::object {
+    boost::json::object obj;
+    obj["kind"] = i.kind;
+    obj["certificate_pem"] = i.certificate_pem;
+    obj["chain_pem"] = i.chain_pem;
+    obj["encrypted_key_pem"] = i.encrypted_key_pem;
+    obj["not_after"] = i.not_after;
+    return obj;
+}
+
+[[nodiscard]] inline auto json_to_intermediate(const boost::json::object& obj) -> ca_intermediate {
+    ca_intermediate i{
+        .kind = std::string(obj.at("kind").as_string()),
+        .certificate_pem = std::string(obj.at("certificate_pem").as_string()),
+        .chain_pem = std::string(obj.at("chain_pem").as_string()),
+        .encrypted_key_pem = std::string(obj.at("encrypted_key_pem").as_string()),
+        .not_after = obj.at("not_after").to_number<std::int64_t>(),
+    };
+    if (i.kind != k_online_intermediate && i.kind != k_bootstrap_intermediate) {
+        throw std::invalid_argument("ca_state_machine: unknown intermediate kind \"" + i.kind +
+                                    "\"");
+    }
+    if (i.certificate_pem.empty() || i.chain_pem.empty() || i.encrypted_key_pem.empty()) {
+        throw std::invalid_argument("ca_state_machine: incomplete intermediate");
+    }
+    return i;
+}
+
+}  // namespace ca_state_machine_detail
+
+/// Encodes a `record_intermediate` command. `intermediate.encrypted_key_pem`
+/// SHALL already be the output of `encrypt_ca_private_key()`.
+[[nodiscard]] inline auto encode_record_intermediate_command(const ca_intermediate& intermediate)
+    -> std::vector<std::byte> {
+    auto obj = ca_state_machine_detail::intermediate_to_json(intermediate);
+    obj["type"] = static_cast<int>(ca_command_type::record_intermediate);
+    return ca_state_machine_detail::bytes_from_json(obj);
+}
+
 /// Replicated CA state: root material (encrypted key + plaintext cert, the
 /// cert being public by nature) plus the full issuance/revocation ledger.
 /// Satisfies `kythira::state_machine<ca_state_machine, std::uint64_t>` so it
@@ -578,7 +641,8 @@ public:
     /// (as bytes) — without throwing — for the deterministic business-logic
     /// rejections: a duplicate `bootstrap_ca`, a `record_revocation` naming a
     /// serial not present in the ledger, a `record_oidc_key` reusing a kid,
-    /// and a `retire_oidc_key` naming an unknown or already-retiring kid.
+    /// a `retire_oidc_key` naming an unknown or already-retiring kid, and a
+    /// `record_intermediate` repeating a recorded certificate.
     /// None of these changes state, except that an OIDC command's "now"
     /// still advances the OIDC clock (and so prunes expired keys) — every
     /// replica does the same, so they stay identical.
@@ -681,6 +745,16 @@ public:
                 _time_floor = std::max(_time_floor, obj.at("floor").to_number<std::int64_t>());
                 return {};
             }
+            case ca_command_type::record_intermediate: {
+                auto intermediate = ca_state_machine_detail::json_to_intermediate(obj);
+                if (std::ranges::any_of(_intermediates, [&](const ca_intermediate& i) {
+                        return i.certificate_pem == intermediate.certificate_pem;
+                    })) {
+                    return error_result("duplicate_intermediate");
+                }
+                _intermediates.push_back(std::move(intermediate));
+                return {};
+            }
         }
         throw std::invalid_argument("ca_state_machine: unknown command type");
     }
@@ -722,6 +796,14 @@ public:
         if (_time_floor != 0) {
             obj["time_floor"] = _time_floor;
         }
+        // Likewise only once the cluster holds an intermediate.
+        if (!_intermediates.empty()) {
+            boost::json::array arr;
+            for (const auto& i : _intermediates) {
+                arr.emplace_back(ca_state_machine_detail::intermediate_to_json(i));
+            }
+            obj["intermediates"] = std::move(arr);
+        }
         return ca_state_machine_detail::bytes_from_json(obj);
     }
 
@@ -747,7 +829,8 @@ public:
     ///   - the OIDC key clock not moved backwards, and every current OIDC
     ///     signing key either still present unchanged (apart from gaining a
     ///     retire_after) or retiring with a retire_after the snapshot's clock
-    ///     has reached, which is the only way apply() drops one.
+    ///     has reached, which is the only way apply() drops one;
+    ///   - every current intermediate CA still there, unchanged and in order.
     /// Anything else throws std::invalid_argument WITHOUT modifying state
     /// (node<Types> restores before touching its log, so the rejection
     /// leaves the replica exactly as it was). A fresh, unbootstrapped replica
@@ -762,6 +845,7 @@ public:
         std::vector<kythira::oidc::oidc_key_record> oidc_keys;
         std::int64_t oidc_clock = 0;
         std::int64_t time_floor = 0;
+        std::vector<ca_intermediate> intermediates;
 
         if (!snapshot.empty()) {
             auto obj = ca_state_machine_detail::json_from_bytes(snapshot).as_object();
@@ -797,6 +881,13 @@ public:
             // Snapshots from before the time floor have none: 0, no floor.
             if (auto* v = obj.if_contains("time_floor")) {
                 time_floor = v->to_number<std::int64_t>();
+            }
+            // Snapshots from before intermediates have none.
+            if (auto* v = obj.if_contains("intermediates")) {
+                for (const auto& e : v->as_array()) {
+                    intermediates.push_back(
+                        ca_state_machine_detail::json_to_intermediate(e.as_object()));
+                }
             }
         }
 
@@ -863,6 +954,12 @@ public:
                     reject("it changes the retirement of OIDC key " + current.kid);
                 }
             }
+            // apply() only appends intermediates: the current list must be a
+            // prefix of the snapshot's.
+            if (intermediates.size() < _intermediates.size() ||
+                !std::equal(_intermediates.begin(), _intermediates.end(), intermediates.begin())) {
+                reject("it drops or alters an intermediate CA");
+            }
         }
 
         _last_applied_index = index;
@@ -875,6 +972,7 @@ public:
         _oidc_keys = std::move(oidc_keys);
         _oidc_clock = oidc_clock;
         _time_floor = time_floor;
+        _intermediates = std::move(intermediates);
     }
 
     // Not part of the state_machine concept; used by ca_cluster_node's HTTP layer.
@@ -923,6 +1021,22 @@ public:
     /// The highest committed time floor (Unix seconds), or 0 for none.
     [[nodiscard]] auto time_floor() const -> std::int64_t { return _time_floor; }
 
+    /// Every intermediate CA recorded, oldest first.
+    [[nodiscard]] auto intermediates() const -> const std::vector<ca_intermediate>& {
+        return _intermediates;
+    }
+    /// The intermediate of `kind` to sign with at `now` (Unix seconds): the
+    /// newest one not yet expired. Null when there is none.
+    [[nodiscard]] auto current_intermediate(std::string_view kind, std::int64_t now) const
+        -> const ca_intermediate* {
+        for (const auto& i : std::views::reverse(_intermediates)) {
+            if (i.kind == kind && i.not_after > now) {
+                return &i;
+            }
+        }
+        return nullptr;
+    }
+
 private:
     // Moves the OIDC clock forward to `now` (never back: a new leader's clock
     // may trail the old one's) and drops keys whose retirement has passed.
@@ -948,6 +1062,7 @@ private:
     std::vector<kythira::oidc::oidc_key_record> _oidc_keys;
     std::int64_t _oidc_clock{0};
     std::int64_t _time_floor{0};
+    std::vector<ca_intermediate> _intermediates;
     log_index_t _last_applied_index{0};
 };
 
