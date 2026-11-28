@@ -648,25 +648,40 @@ private:
     }
 
     /// One step on local group `local`'s leader: here, or forwarded to the
-    /// leader this replica knows of.
+    /// leader this replica knows of. A node that joins through the move
+    /// knows no leader until the leader adds it as a learner, which is the
+    /// move's own first step; it asks each voter it was started with
+    /// (options::members) instead, and the one that leads takes the step.
     auto step_anywhere(std::uint64_t local, const std::string& from, const std::string& to)
         -> move_result {
         auto r = serve_move_step(local, from, to);
-        if (r.kind != move_step::not_leader) {
+        if (r.kind != move_step::not_leader || !_opts.forward.move_step) {
             return r;
         }
+        const auto ask = [&](const node_id_type& at) -> std::optional<move_result> {
+            try {
+                return _opts.forward.move_step(at, local, from, to);
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+        };
         const auto* node = _host->group_node(host_group(local));
         const auto leader = node == nullptr ? std::nullopt : node->known_leader();
-        if (!leader || *leader == _host->node_id() || !_opts.forward.move_step) {
-            return {move_step::waiting, "waiting for the group's leader", {}};
-        }
-        try {
-            if (auto f = _opts.forward.move_step(*leader, local, from, to)) {
+        if (leader && *leader != _host->node_id()) {
+            if (auto f = ask(*leader)) {
                 return *f;
             }
-        } catch (const std::exception&) {
+            return {move_step::waiting, "the leader " + text(*leader) + " did not answer", {}};
         }
-        return {move_step::waiting, "the leader " + text(*leader) + " did not answer", {}};
+        for (const auto& m : _opts.members) {
+            if (m == _host->node_id()) {
+                continue;
+            }
+            if (auto f = ask(m); f && f->kind != move_step::not_leader) {
+                return *f;
+            }
+        }
+        return {move_step::waiting, "waiting for the group's leader", {}};
     }
 
     [[nodiscard]] auto catalog_if_open() const -> std::shared_ptr<catalog_sm> {

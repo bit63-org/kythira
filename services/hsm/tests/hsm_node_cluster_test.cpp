@@ -526,7 +526,9 @@ BOOST_FIXTURE_TEST_CASE(the_store_moves_to_a_new_node_and_back, planned_store_cl
     set_voters({0, 1, joiner});
     start(2);
     BOOST_REQUIRE(t::eventually([&] { return ready(2); }, std::chrono::seconds{60}));
-    BOOST_REQUIRE(move_store(*this, 1, "4", "3"));
+    // Asked of member 3 itself: it is in no group's configuration yet and
+    // knows no leader, so it finds one among the voters it started with.
+    BOOST_REQUIRE(move_store(*this, 2, "4", "3"));
     for (const std::uint64_t g : {0U, 1U, 2U}) {
         BOOST_TEST(t::eventually([&] { return voters_of(*this, 0, g) == founders; },
                                  std::chrono::seconds{30}),
