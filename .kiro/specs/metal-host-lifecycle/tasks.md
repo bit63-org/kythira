@@ -69,7 +69,7 @@ is one PR unless noted.
     handler on the gateway's HTTPS listener joins metal_node with task 4.
   - _Requirements: 2.1-2.5_
 
-- [ ] 4. Workflow engine and simulated driver
+- [x] 4. Workflow engine and simulated driver
   - Committed steps with idempotent side effects and step deadlines;
     the driver interface; the `simulated` driver and simulated hosts
   - Each step replayed twice in tests
@@ -110,11 +110,20 @@ is one PR unless noted.
     whole in-process nodes: a restart, a follower's redirect and a leader
     stopped mid-workflow.
 
-- [ ] 4c. Container job
+- [x] 4c. Container job
   - The module's compose scenario under rootful Docker and rootless
     Podman: three metal_node containers with simulated hosts, the CLI
     driving every workflow, a member killed on the way
   - _Requirements: 16.3_
+  - Done: `services/metal/docker/metal_node/Dockerfile` (metal_node and
+    kythira-metal), `tests/docker/compose.yml` (three members by service
+    name, no static IPs, no privileges) and
+    `metal_lifecycle_scenario_test`: three hosts provisioned with a member
+    SIGKILLed while they boot, then reprovision, drain and deprovision
+    with another member killed, every call made with kythira-metal inside
+    a member's container against a member that may not lead.
+    metal-module.yml's container job runs it under Docker and rootless
+    Podman; `docker-metal-node-tests` runs it locally.
 
 - [ ] 5. Boot layer: HTTPS surface and dnsmasq supervision
   - Boot scripts by host state, image cache from S3, discovery and
