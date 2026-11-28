@@ -76,9 +76,11 @@ In addition:
   one UPS, one circuit). The operator records each host's domain in the
   metal registry.
 - **Tier**: a host's place in the cold-start order. Tier 0 hosts carry
-  the bootstrap tier; tier 1 hosts are storage (`khold`, `s3_storage`);
-  tier 2 hosts carry the rest of the control plane; tier 3 hosts carry
-  only customer VMs.
+  the bootstrap tier, including the khold replicas that hold the pinned
+  instances' volumes (`khold_storage_bootstrap`); tier 1 hosts are the
+  rest of storage (`khold_storage`, `s3_storage`); tier 2 hosts carry the
+  rest of the control plane; tier 3 hosts carry only customer VMs. The
+  split keeps tier 0 from needing tier 1 (Requirement 1.3).
 - **Bootstrap tier**: the pinned instances of the control-plane services
   that the AZ needs to recover, with enough replicas to form every one of
   their Raft quorums.

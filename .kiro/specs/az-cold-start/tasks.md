@@ -7,7 +7,7 @@ enrollment), the EC2 module (servers, signing, placement), khold
 antikythera's `.kiro/specs/cold-start/`. Each task is one PR unless
 noted.
 
-- [ ] 1. Cold-start graph and CI check
+- [x] 1. Cold-start graph and CI check
   - `config/cold_start_graph.yaml` for the components that exist today
     and the planned ones marked `planned`; `tools/cold_start_graph/`
     checker (cycles, tier inversions, missing module declarations);
@@ -69,7 +69,7 @@ noted.
     hosts listed for the operator
   - _Requirements: 9.1-9.3_
 
-- [ ] 11. Time floor and time-source checks
+- [x] 11. Time floor and time-source checks
   - Commit every 10 minutes; refuse issuing below the floor or more than
     5 minutes ahead; time sources declared in the graph; skew metrics
   - _Requirements: 10.1-10.5_
