@@ -30,11 +30,14 @@
 // acknowledged. Transport errors and CKR_DEVICE_ERROR while a node restarts
 // or catches up are expected and only counted.
 //
-// The HSM runs in operator unseal mode, so shares reach only the operator;
-// the plaintext scan of every store and endpoint node is task 7's.
+// The HSM runs in operator unseal mode, so shares reach only the operator.
+// Each case ends with the per-role plaintext scan (hsm_role_scan.hpp, task
+// 7): no store or endpoint node may hold a PIN, any share handed out or the
+// fixed AES key's value, and an endpoint not even the token label.
 
 #define BOOST_TEST_MODULE hsm_layer_migration_test
 #include "hsm_process_cluster.hpp"
+#include "hsm_role_scan.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -105,6 +108,7 @@ public:
         BOOST_REQUIRE((seeded && seeded->status == 200));
         make_fixed_keys();
         retarget();
+        _share_sets.push_back(current);
         _worker = std::thread([this] { workload(); });
     }
 
@@ -158,8 +162,7 @@ public:
         BOOST_REQUIRE(t::eventually([&] { return ready(f); }, 60s));
         move(from, f);
         BOOST_REQUIRE(unseal(f, current, 90s));
-        stop(from);
-        wipe(from);
+        stop(from);  // its files stay for the plaintext scan; store_off wipes them
         retarget();
     }
 
@@ -197,6 +200,7 @@ public:
         BOOST_REQUIRE(fresh.has_value());
         BOOST_REQUIRE(fresh->generation == old.generation + 1);
         current = *fresh;
+        _share_sets.push_back(current);
         stop(slot);
         if (!after.empty()) {
             set_roles(slot, after);
@@ -238,6 +242,16 @@ public:
     void endpoint_off() {
         stop(relay);
         retarget();
+    }
+
+    /// Task 7, Requirement 10.4: with the workload stopped, every node is
+    /// scanned by its role for the PINs, every share of every generation
+    /// and the fixed AES key's value.
+    void scan() {
+        stop_workload();
+        auto needles = t::cluster_needles(_share_sets);
+        needles.push_back({"the fixed AES key's value", _aes_value});
+        t::scan_by_role(*this, needles);
     }
 
     // -- Requirement 9.4 -----------------------------------------------------
@@ -359,6 +373,7 @@ private:
             value[k] = static_cast<std::uint8_t>(k * 7 + 3);
         }
         aes.set_bytes(CKA_VALUE, value);
+        _aes_value = value;
         const auto h = u->c->create_object(u->s, aes);
         BOOST_REQUIRE(h.has_value());
         _plain = bytes("made before the migration");
@@ -644,6 +659,9 @@ private:
     std::vector<std::uint8_t> _point;
     std::vector<std::uint8_t> _plain;
     std::vector<std::uint8_t> _cipher;
+    std::vector<std::uint8_t> _aes_value;
+    /// Every share set handed out: the first, and one per rekey.
+    std::vector<t::share_set> _share_sets;
 
     std::mutex _mutex;
     std::vector<std::size_t> _targets;
@@ -657,11 +675,13 @@ private:
     std::thread _worker;
 };
 
-void report(const migration_cluster& c) {
+/// The workload's counts, then the plaintext scan.
+void finish(migration_cluster& c) {
     BOOST_TEST_MESSAGE("workload: " << c.counts.generated << " generated, " << c.counts.destroyed
                                     << " destroyed, " << c.counts.signed_ok << " signed, "
                                     << c.counts.decrypted_ok << " decrypted, "
                                     << c.counts.soft_errors << " soft errors");
+    c.scan();
 }
 
 /// One step of a path and its inverse.
@@ -684,7 +704,7 @@ BOOST_FIXTURE_TEST_CASE(the_store_splits_off_and_folds_back, migration_cluster) 
     }
     BOOST_TEST(counts.generated.load() > 0U);
     BOOST_TEST(counts.destroyed.load() > 0U);
-    report(*this);
+    finish(*this);
 }
 
 BOOST_FIXTURE_TEST_CASE(crypto_splits_off_and_folds_back_with_rekeys, migration_cluster) {
@@ -705,7 +725,7 @@ BOOST_FIXTURE_TEST_CASE(crypto_splits_off_and_folds_back_with_rekeys, migration_
     crypto_out(crypto_b, "");
     check("crypto node B removed");
     BOOST_TEST(counts.generated.load() > 0U);
-    report(*this);
+    finish(*this);
 }
 
 BOOST_FIXTURE_TEST_CASE(an_endpoint_is_added_and_removed, migration_cluster) {
@@ -718,7 +738,7 @@ BOOST_FIXTURE_TEST_CASE(an_endpoint_is_added_and_removed, migration_cluster) {
     endpoint_off();
     std::this_thread::sleep_for(1s);
     check("the endpoint removed");
-    report(*this);
+    finish(*this);
 }
 
 BOOST_FIXTURE_TEST_CASE(the_whole_path_both_ways_with_a_reversal_midway, migration_cluster) {
@@ -762,5 +782,5 @@ BOOST_FIXTURE_TEST_CASE(the_whole_path_both_ways_with_a_reversal_midway, migrati
     forward(0, path.size());
     back(path.size(), 0);
     BOOST_TEST(counts.generated.load() > 0U);
-    report(*this);
+    finish(*this);
 }

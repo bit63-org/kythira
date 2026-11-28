@@ -72,8 +72,11 @@ builds it to that spec's design. Each task is one PR unless noted.
     groups placed on the catalog's current members (done)
   - _Requirements: 9.1-9.4, 10.2, 10.3_
 
-- [ ] 7. Per-role plaintext scan
+- [x] 7. Per-role plaintext scan
   - Scan store and endpoint nodes after every split-layout test run
+    (`tests/hsm_role_scan.hpp`, at the end of `hsm_split_consumers_test`,
+    `hsm_layer_migration_test` and the split cases of
+    `hsm_node_cluster_test`)
   - _Requirements: 10.4_
 
 - [ ] 8. Interoperability with AWS CloudHSM

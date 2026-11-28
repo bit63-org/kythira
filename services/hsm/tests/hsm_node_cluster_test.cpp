@@ -55,6 +55,7 @@
 
 #define BOOST_TEST_MODULE hsm_node_cluster_test
 #include "hsm_process_cluster.hpp"
+#include "hsm_role_scan.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -356,6 +357,10 @@ BOOST_FIXTURE_TEST_CASE(a_store_only_member_and_an_endpoint, store_member_cluste
     }
     BOOST_REQUIRE(unseal(0, current, std::chrono::seconds{90}));
     t::check_keys(*this, confirmed);
+    // Task 7: the store-only member and the endpoint, scanned by role.
+    auto needles = t::cluster_needles({current});
+    needles.push_back(t::import_known_key(*this, 1));
+    t::scan_by_role(*this, needles);
 }
 
 BOOST_FIXTURE_TEST_CASE(a_crypto_node_without_store, store_member_cluster) {
@@ -530,4 +535,9 @@ BOOST_FIXTURE_TEST_CASE(the_store_moves_to_a_new_node_and_back, planned_store_cl
     BOOST_REQUIRE(unseal(2, current, std::chrono::seconds{90}));
     stop(joiner);
     t::check_keys(*this, confirmed);
+    // Task 7: node 4 held every replica for a while; nothing it kept, and
+    // nothing any member kept, opens a key.
+    auto needles = t::cluster_needles({current});
+    needles.push_back(t::import_known_key(*this, 0));
+    t::scan_by_role(*this, needles);
 }

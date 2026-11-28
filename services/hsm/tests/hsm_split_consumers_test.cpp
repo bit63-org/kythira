@@ -22,13 +22,15 @@
 //     uses `hsm.pkcs11`.
 //
 // Each run has its own token, so its keys are the only ones under their
-// labels. After each run every store member holds what the consumer made,
+// labels, and each ends with the per-role plaintext scan
+// (hsm_role_scan.hpp). After each run every store member holds what the consumer made,
 // and only a crypto node publishes the in-process client
 // (hsm_role_plan::publishes_in_process_client; hsm_roles_test checks it
 // for every role set).
 
 #define BOOST_TEST_MODULE hsm_split_consumers_test
 #include "hsm_process_cluster.hpp"
+#include "hsm_role_scan.hpp"
 #include "hsm_test_consumers.hpp"
 
 #include <kythira/hsm/hsm_admin.hpp>
@@ -172,6 +174,14 @@ struct split_layout : t::process_cluster {
     }
 };
 
+/// Task 7, Requirement 10.4: a key of known value imported through the
+/// crypto node, then every node stopped and scanned by its role.
+void scan_roles(split_layout& l) {
+    auto needles = t::cluster_needles({l.current});
+    needles.push_back(t::import_known_key(l, l.crypto_node));
+    t::scan_by_role(l, needles);
+}
+
 /// The consumer through libkythira_pkcs11.so with `conf`, on token
 /// `label`.
 void library_consumer(const std::string& conf, const std::string& label, std::string_view tag) {
@@ -189,12 +199,14 @@ BOOST_FIXTURE_TEST_CASE(remote_crypto_through_an_endpoint, split_layout) {
     // Token 1 (alpha) is initialize()'s.
     library_consumer(library_conf(relay), "alpha", "endpoint, then the crypto node");
     stored_on_every_member(1);
+    scan_roles(*this);
 }
 
 BOOST_FIXTURE_TEST_CASE(remote_crypto_on_its_own_listener, split_layout) {
     make_token(2, "beta");
     library_consumer(library_conf(crypto_node), "beta", "the crypto node's listener");
     stored_on_every_member(2);
+    scan_roles(*this);
 }
 
 BOOST_FIXTURE_TEST_CASE(co_located_crypto_over_the_split_store, split_layout) {
@@ -263,4 +275,5 @@ BOOST_FIXTURE_TEST_CASE(co_located_crypto_over_the_split_store, split_layout) {
         BOOST_REQUIRE(u->generate(t::cluster_key_id(5, 0)) == CKR_OK);
     }
     store.stop();
+    scan_roles(*this);
 }
