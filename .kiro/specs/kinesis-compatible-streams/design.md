@@ -129,6 +129,12 @@ Default `aws` everywhere, standalone and test clusters included, so
 throttling is on unless an operator turns the throughput switch off (Clark,
 2026-11-03). Throttling is an ordinary profile switch, not a special mode.
 
+The diagram shows the single-process layout, which stays the default.
+The gateway, front end, data and segment-store parts can also run on
+separate nodes and be scaled apart: see
+`.kiro/specs/kinesis-independent-layers/` and the operator's guide,
+`services/kinesis/doc/independent-layers.md`.
+
 ### Placement in the tree
 
 ```

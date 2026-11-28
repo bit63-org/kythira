@@ -1,0 +1,273 @@
+# Kinesis independent layers
+
+Task 17 of `.kiro/specs/kinesis-independent-layers/` (Requirements 11.8 and
+16). By default every `kinesis_gateway_node` runs every part of the service
+in one process. This page explains how to split those parts across nodes,
+when splitting is worth doing, how big each layer should be, and how to move
+from one layout to another and back without stopping the stream.
+
+## The four layers
+
+| Layer | Role | What it does | State |
+|---|---|---|---|
+| Gateway | `gateway` | Terminates client connections (HTTPS, HTTP/2 for `SubscribeToShard`), frames requests, verifies SigV4 and STS, mints the request id | None |
+| Front end | `front_end` | Runs the Kinesis API on a verified call: resolves the stream, hashes the partition key, authorizes, builds the answer | None (route and catalog caches only) |
+| Data | `data` | Holds Raft replicas of the catalog and shard groups, proposes writes, serves reads, runs retention, tiering, channels and on-demand scaling | Raft logs and snapshots |
+| Segment store | `segments` | Keeps each data replica's record segments | Record segments |
+
+`KINESIS_ROLES` names the layers a node runs. Leaving it unset means all
+four. These are the layouts this build serves:
+
+| `KINESIS_ROLES` | What the node is | Also needs |
+|---|---|---|
+| `gateway,front_end,data,segments` (default) | Co-located node, as before | nothing new |
+| `gateway,front_end,data` | Data node keeping its segments on a segment node's volume | `KINESIS_SEGMENT_NODES` |
+| `data,segments` | Data-only voter. It serves its peers, front ends and segment fetches, and answers clients with a 404 naming its roles | |
+| `data` | Data-only voter on a volume | `KINESIS_SEGMENT_NODES` |
+| `segments` | Segment node | `KINESIS_SEGMENT_NODES`, listing itself |
+| `gateway,front_end` | Front end without data. It holds no replica and keeps nothing on disk | `KINESIS_DATA_NODES` |
+| `front_end` | Front end that serves only gateways | `KINESIS_DATA_NODES` |
+| `gateway` | Gateway that hands every call to a front end | `KINESIS_FRONT_ENDS` |
+
+Any other set is refused at start, and the message names what is missing. A
+node that holds Raft replicas on disk refuses to start without `data` until
+an evacuation has released it (see the runbook), or until
+`KINESIS_DISCARD_REPLICAS=true` tells it to delete them.
+
+The two unusual layouts in that table, `data,segments` and `front_end`
+without `gateway`, are reached only by peers: neither answers clients.
+
+## Settings by layer
+
+Every node reads the same Kinesis settings it always did (`KINESIS_LISTEN`,
+TLS, keys, `KINESIS_FORWARD_SECRET`, and so on). Splitting adds these:
+
+**Gateway** (`gateway` without `front_end`)
+- `KINESIS_FRONT_ENDS`: `host:port,...` of the front ends' listeners. Each
+  call goes to a front end chosen by rendezvous hashing: by shard for
+  `GetRecords`, `GetShardIterator` and `SubscribeToShard`, and by account
+  for the control plane. Those rules give each throttling bucket a single
+  owner. Writes and the Lease API go to any front end in turn. The gateway
+  retries the next front end only when the call cannot have run there.
+- `KINESIS_DRAIN_TIMEOUT_MS` (default 10000): on SIGTERM, or on a signed
+  `POST /_kythira/kinesis/v1/drain`, the gateway stops accepting
+  connections, ends event streams with `InternalFailureException` (clients
+  reconnect elsewhere), and lets calls in flight finish for up to this long.
+
+**Front end without data** (`front_end` without `data`)
+- `KINESIS_DATA_NODES`: `host:port,...` of data nodes' internal listeners.
+  The front end needs any one of them to answer. It learns routes and
+  leaders from them and keeps them in its route cache.
+- `KINESIS_FORWARD_SECRET` is required. A data directory is not.
+  `KYTHIRA_PEERS` can leave this node out.
+
+**Data node**
+- `KINESIS_INTERNAL_LISTEN` (optional): a separate `host:port` for the
+  routes between nodes (data-layer API, forwarded writes, segment fetches,
+  admin calls), so they can sit on a network that clients cannot reach.
+  When it is unset they share `KINESIS_LISTEN`.
+- `KINESIS_VOTERS`: the ids that formed the groups. A data node not listed
+  there joins as an evacuation target instead of forming groups of its own.
+- `KINESIS_SEGMENT_NODES` (see below): set it without `segments` in the
+  roles to keep segments on a volume.
+
+**Segment layer**
+- `KINESIS_SEGMENT_NODES`: `id=host:port[@placement-group],...`, the same
+  on every data node and segment node. Each data replica's volume goes on
+  its own segment node, spread across placement groups first and then by
+  most free space. A cluster with three voters therefore needs at least
+  three segment nodes; list a fourth so a lost one can be replaced.
+- `KINESIS_VOLUME_REPLACE_AFTER_MS` (default 60000): how long a segment
+  node can stay silent before the catalog leader moves its volumes.
+
+`kythira_node` runs the same module with the same variables. Its
+`KYTHIRA_NODE_*` settings fill in `KYTHIRA_PEERS` and `KINESIS_DATA_DIR`.
+
+## Identity between layers
+
+Today the layers trust each other through the forwarding secret.
+`KINESIS_FORWARD_SECRET` signs every internal call with an HMAC over its
+path and body, including gateway to front end, front end to data node, and
+data node to segment node. The signature carries a timestamp, so a captured
+call cannot be replayed later. Put TLS on the listeners (`KINESIS_TLS_CERT`,
+`KINESIS_TLS_KEY`, with peers checked against `KINESIS_PEER_CA`) whenever
+the internal network is not private. The spec's layer identities
+(`include/raft/layer_identity.hpp`: certificates whose SAN URI names the
+node's roles, checked route by route) are in core, but the Kinesis node
+does not load them yet (task 3), so the secret is still required.
+
+A gateway passes the caller's verified identity to the front end inside the
+signed call. The front end does not verify SigV4 again: it trusts any
+gateway that holds the secret. Treat the secret as you would the cluster's
+root key.
+
+## Sizing
+
+- **Gateways** scale with connections and TLS work: the number of open
+  `SubscribeToShard` streams, plus request rate times request size. They
+  hold no state, so add gateways behind the load balancer until each one's
+  CPU stays well under half. Two is the minimum for availability.
+- **Front ends** scale with request rate. A shard's reads always go to the
+  same front end (affinity), where its read buckets live, so size for the
+  busiest shards' read rate as well as the total. They
+  hold no state; two is the minimum.
+- **Data nodes** scale with shards and write bytes, exactly as co-located
+  nodes do today. Three (or five) voters per group. They do the Raft work
+  and, without `segments`, also make a network round trip per barrier.
+- **Segment nodes** scale with retained bytes and with barrier rate. Give
+  each one the disk a co-located node would have needed for its segments.
+  Keep one more segment node than there are voters, so a lost one can be
+  replaced at once.
+
+Each data node reports its segment layer's free space to the same disk floor
+(`KINESIS_DISK_FLOOR_BYTES`) and capacity probe it uses for a local disk.
+
+## Trade-offs
+
+Splitting costs latency:
+
+- **One extra hop per call** for each boundary crossed: gateway to front
+  end, then front end to data node. A front end co-located with data serves
+  reads from a local replica without that second hop.
+- **A network round trip per barrier** when segments are on a volume: a
+  write is acknowledged only after the segment node has made it durable.
+  That adds the round trip to every write and to every replica's apply.
+- **More moving parts.** A lost segment node stops the data replicas whose
+  volumes it held until their volumes are replaced. A lost front end moves
+  its affinity share to the next one.
+
+It buys independent scaling (connection-heavy fan-out on gateways without
+adding Raft voters), placement (segment disks on storage hosts, Raft on
+fast-CPU hosts), and blast radius (a gateway crash drops connections, not
+replicas). A small cluster, or one whose load grows evenly, is better off
+co-located. Co-located stays the default, and no layout requires a split.
+
+## Failure behaviour
+
+- **Gateway lost:** its in-flight calls and event streams fail; clients
+  retry on another gateway.
+- **Front end lost:** gateways send its share to the next front end in
+  rendezvous order.
+- **Data node lost:** the same as today. Groups elect a new leader and
+  front ends refresh their routes.
+- **Segment node lost:**
+  1. Each data replica whose volume it held stops applying (a skipped
+     entry would diverge) and reports itself unhealthy on `/healthz`.
+  2. Within a second it hands the leadership of every group it leads to
+     another voter, so the groups keep serving on the rest of their quorum.
+  3. After `KINESIS_VOLUME_REPLACE_AFTER_MS`, the catalog leader moves each
+     of those volumes to a segment node that answers, at the next epoch.
+  4. The data node saves the new assignment and asks to be restarted (on
+     `/healthz` and in its log).
+  5. On restart it opens the new volume and restores into it from a
+     snapshot and its peers.
+
+  A segment node that comes back inside the window resumes as it was.
+- **A partition between layers** shows up as `InternalFailure` (which every
+  Kinesis client retries), never as an answer served from cache.
+
+## Observing a split cluster
+
+- Each node reports its roles in `/healthz`, in the `x-kythira-roles` header
+  and in `kythira_kinesis_role{role=...}`.
+- Gateways report how their handoff to front ends is going
+  (`kythira_kinesis_gateway_front_end_calls`, `_failovers`, `_unplaced`,
+  `_unanswered`). Front ends without data report their data-layer calls
+  (`data_api_calls`, `_not_leader`, `_stale_route`, `_unreachable`). Data
+  nodes count the data-layer calls they served by kind and status
+  (`kythira_kinesis_data_api_served_total`).
+- The client's request id (`x-amzn-RequestId`) travels with every
+  data-layer call in `x-kythira-request-id`. A failed call is logged on the
+  front end and on the data node with `[request <id>]`.
+- Admin calls are signed with the forwarding secret. `kinesis_gateway_node
+  --admin METHOD OP` makes one call to the local node, or to
+  `KINESIS_ADMIN_TARGET`.
+  - `GET node` shows this data node's roles, groups held and led, segments
+    and health.
+  - `GET cluster` shows every data node, each segment node with its free
+    space, and the volume assignments.
+  - `GET volume` shows this node's volume and the catalog's records.
+
+## Migration runbook
+
+Every intermediate state is a supported layout, so a migration is a
+sequence of ordinary operations, each of which can be undone. The
+`kinesis_migration_test` and container suites run each path both ways
+under load. Run each admin call on any data node (`kinesis_gateway_node
+--admin ...`), and wait for one step to finish before starting the next.
+
+### Co-located to the four-way split
+
+Start with nodes A, B and C, each running every role.
+
+1. **Gateways and front ends.** Start front ends with
+   `KINESIS_ROLES=gateway,front_end` and `KINESIS_DATA_NODES` pointing at
+   A, B and C. Then start gateways with `KINESIS_ROLES=gateway` and
+   `KINESIS_FRONT_ENDS` naming the front ends (A, B and C can be listed
+   too). Move client DNS or the load balancer to the gateways. Undo by
+   moving clients back and stopping them; nothing else changed.
+2. **Segment nodes.** Start segment nodes (`KINESIS_ROLES=segments`) and
+   set the same `KINESIS_SEGMENT_NODES` on every node. A data node that
+   keeps `segments` in its roles still uses its own disk, so this step
+   changes nothing yet.
+3. **Data-only nodes.** Start each new data node (D) with
+   `KINESIS_ROLES=data` (segments on a volume) or `data,segments` (own
+   disk), with `KINESIS_VOTERS` naming the founding ids so that it joins
+   instead of forming groups. Then move A's replicas to it:
+
+   ```
+   kinesis_gateway_node --admin POST evacuate \
+     '{"node":"<A>","targets":[{"id":"<D>","raft":"http://<D>:7100","gateway":"<D>:4567"}]}'
+   kinesis_gateway_node --admin GET evacuate     # until "done": true
+   ```
+
+   Each group's leader adds D as a learner, promotes it, hands off
+   leadership if A had it, and removes A. Then release A:
+
+   ```
+   KINESIS_ADMIN_TARGET=<A>:4567 kinesis_gateway_node --admin POST release
+   ```
+
+   Repeat for B and C. `POST evacuate/cancel` stops a job between changes.
+4. **Retire or repurpose A, B and C.** Restart them as
+   `gateway,front_end` with `KINESIS_DATA_NODES`, or stop them.
+
+### Moving segments without replacing a replica
+
+A data node can move its own segments between its disk and a volume in
+place, which is useful for a cluster that cannot add a node:
+
+```
+kinesis_gateway_node --admin POST store-move '{"to":"volume"}'   # or {"to":"local"}
+kinesis_gateway_node --admin GET store-move                      # until "state" is "done"
+```
+
+The node copies sealed segments, then the active prefix, then fences apply
+briefly (tens of milliseconds in the loopback runs) to copy the tail and
+switch. It saves the new assignment and writes it to the catalog. A move
+that cannot reach the target is refused and changes nothing. The runbook
+above prefers replacing replicas, because that path is the one a failed
+node already takes.
+
+### Back to co-located
+
+Run the same steps in reverse:
+
+1. Restart one of the original nodes with every role and no
+   `KINESIS_DATA_NODES`. A released node that starts with `data` joins as an
+   evacuation target.
+2. Evacuate each data-only node to it (`{"node":"<D>","targets":[{"id":"<A>"}]}`),
+   then release D and stop it.
+3. Move any volume back with `store-move {"to":"local"}`, or let the
+   evacuation target keep its own disk.
+4. Move clients back to the co-located nodes, then stop the gateways, front
+   ends and segment nodes.
+
+### Checks after each step
+
+- `GET evacuate` reports `done` on every data node, and `GET cluster` lists
+  every data node as healthy.
+- Producers and consumers see no errors beyond retried `InternalFailure`
+  during leader changes.
+- `kythira_kinesis_gateway_front_end_unanswered` and the front ends'
+  `data_api_unreachable` counters stop rising.
