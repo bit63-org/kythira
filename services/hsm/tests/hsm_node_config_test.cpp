@@ -170,3 +170,21 @@ BOOST_AUTO_TEST_CASE(crypto_urls_take_identities_that_hold_equals_signs) {
                             "spiffe://x=http://a:1,spiffe://x=http://b:1"))
                    .find("twice") != std::string::npos);
 }
+
+BOOST_AUTO_TEST_CASE(shares_from_instance_secrets_are_off_unless_asked_for) {
+    // az-cold-start task 9: a pinned replica reads its node-unseal share
+    // from the instance metadata service when it holds no share file.
+    const auto off = read(base());
+    BOOST_TEST(off.share_instance_secrets.empty());
+    BOOST_TEST(off.imds_endpoint == "http://169.254.169.254:80");
+
+    const auto on = read(with(with(base(), "KYTHIRA_HSM_SHARE_INSTANCE_SECRETS", "imds"),
+                              "KYTHIRA_HSM_IMDS_ENDPOINT", "http://127.0.0.1:8775"));
+    BOOST_TEST(on.share_instance_secrets == "imds");
+    BOOST_TEST(on.imds_endpoint == "http://127.0.0.1:8775");
+
+    BOOST_TEST(refusal(with(base(), "KYTHIRA_HSM_SHARE_INSTANCE_SECRETS", "helm"))
+                   .find("KYTHIRA_HSM_SHARE_INSTANCE_SECRETS") != std::string::npos);
+    BOOST_TEST(refusal(with(base(), "KYTHIRA_HSM_IMDS_ENDPOINT", "https://169.254.169.254"))
+                   .find("KYTHIRA_HSM_IMDS_ENDPOINT") != std::string::npos);
+}

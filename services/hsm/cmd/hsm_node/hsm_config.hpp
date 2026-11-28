@@ -141,6 +141,12 @@ struct hsm_options {
     /// to ("sha256:0,2,4,7"; empty binds none).
     std::string share_tpm2_tcti{"device:/dev/tpmrm0"};
     std::string share_tpm2_pcrs;
+    /// Node unseal from instance secrets (az-cold-start task 9): where a
+    /// share with no file here is looked for. "" for nowhere, "imds" for
+    /// the instance metadata service at `imds_endpoint`, as on a pinned
+    /// instance whose host delivers its share from the standing record.
+    std::string share_instance_secrets;
+    std::string imds_endpoint{"http://169.254.169.254:80"};
 
     // -- Raft, timing and logs -------------------------------------------------
     std::chrono::milliseconds tick_interval{5};
