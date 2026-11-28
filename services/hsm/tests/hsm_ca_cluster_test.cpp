@@ -17,6 +17,7 @@
 #include "ca_cluster_node_harness.hpp"
 #include "test_ports.hpp"
 
+#include <raft/bootstrap_identity.hpp>
 #include <raft/certificate_authority.hpp>
 #include <raft/certificate_provider.hpp>
 #include <raft/jwt.hpp>
@@ -41,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -441,5 +443,122 @@ BOOST_AUTO_TEST_CASE(oidc_tokens_are_signed_on_the_token, *boost::unit_test::tim
     const long len = BIO_get_mem_data(bio.get(), &data);
     BOOST_TEST(std::string(data, static_cast<std::size_t>(len)) ==
                p11::public_key_pem(s.public_key(s.find(key_uri))));
+    std::filesystem::remove_all(root_dir);
+}
+
+// az-cold-start task 8 (Requirement 9.4): an offline root. With
+// --ca-hierarchy and the root key on a token, the cluster issues both
+// intermediates while the token is attached, then keeps issuing ordinary
+// and bootstrap certificates from them with the token gone; only the
+// root's own CRL waits for it. Attaching it again brings the root back.
+BOOST_AUTO_TEST_CASE(an_offline_root_leaves_the_intermediates_signing,
+                     *boost::unit_test::timeout(400)) {
+    const auto root_dir = std::filesystem::temp_directory_path() /
+                          ("hsm_ca_offline_root_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(root_dir);
+    std::filesystem::create_directories(root_dir);
+    const softhsm_ca_token token(root_dir);
+    const auto unseal = (root_dir / "unseal.key").string();
+    std::ofstream(unseal) << "hsm-ca-offline-root-unseal-passphrase\n";
+    const int rpc_port = kythira::testing::free_port();
+    const int http_port = kythira::testing::free_port();
+    const std::string peers = "1:127.0.0.1:" + std::to_string(rpc_port) +
+                              "@http://127.0.0.1:" + std::to_string(http_port);
+    const auto data_dir = (root_dir / "node1").string();
+    auto start = [&] {
+        return std::make_unique<cluster_node_process>(
+            1, rpc_port, http_port, data_dir, unseal, k_auth_token, peers, /*bootstrap=*/true,
+            std::vector<std::string>{"--rpc-address", "127.0.0.1", "--http-address", "127.0.0.1",
+                                     "--ca-key-uri", token.key_uri, "--ca-hierarchy"});
+    };
+    const httplib::Headers bearer{{"Authorization", std::string("Bearer ") + k_auth_token}};
+    auto client = [&] {
+        httplib::Client c("127.0.0.1", http_port);
+        c.set_connection_timeout(2, 0);
+        c.set_read_timeout(30, 0);
+        return c;
+    };
+    // Both intermediates loaded for signing; returns their certificates by
+    // kind.
+    auto wait_signing = [&] {
+        std::map<std::string, std::string> out;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto res = client().Get("/v1/intermediates", bearer);
+            if (res && res->status == 200) {
+                out.clear();
+                const auto parsed = boost::json::parse(res->body);
+                for (const auto& v : parsed.at("intermediates").as_array()) {
+                    const auto& o = v.as_object();
+                    if (o.at("signing").as_bool()) {
+                        out[std::string(o.at("kind").as_string())] =
+                            std::string(o.at("certificate_pem").as_string());
+                    }
+                }
+                if (out.size() == 2U) {
+                    return out;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        BOOST_FAIL("the intermediates never became ready to sign");
+        return out;
+    };
+    auto issue_profile = [&](const std::string& name, const std::string& profile) {
+        rt::leaf_certificate_options lo;
+        lo.subject.common_name = name;
+        const auto csr = rt::generate_key_and_csr(lo);
+        boost::json::object body{{"csr_pem", csr.csr_pem},
+                                 {"dns_names", boost::json::array{boost::json::string(name)}},
+                                 {"profile", profile}};
+        auto res = client().Post("/v1/certificates", bearer, boost::json::serialize(body),
+                                 "application/json");
+        BOOST_REQUIRE(res);
+        BOOST_REQUIRE_MESSAGE(res->status == 200, name << ": " << res->status << " " << res->body);
+        return std::string(boost::json::parse(res->body).at("certificate_pem").as_string());
+    };
+    auto signed_by = [](const std::string& cert, const std::string& issuer) {
+        return X509_verify(x509_of(cert).get(), X509_get0_pubkey(x509_of(issuer).get())) == 1;
+    };
+
+    auto node = start();
+    const auto attached = wait_signing();
+
+    // Detach the token: the store is gone when the node starts again.
+    node->stop();
+    const auto tokens = token.dir / "tokens";
+    const auto away = token.dir / "tokens.offline";
+    std::filesystem::rename(tokens, away);
+    std::filesystem::create_directories(tokens);
+    node = start();
+    const auto detached = wait_signing();
+    BOOST_TEST(detached == attached);  // reloaded from the replicated state
+    BOOST_TEST(signed_by(issue_profile("svc.example", "ordinary"), detached.at("online")));
+    const auto identity = issue_profile("hsm-1.bootstrap", "bootstrap");
+    BOOST_TEST(signed_by(identity, detached.at("bootstrap")));
+    BOOST_TEST(rt::bootstrap::is_bootstrap_identity(identity));
+    {
+        auto crl = client().Get("/v1/crl", bearer);
+        BOOST_REQUIRE(crl);
+        BOOST_TEST(crl->status == 503);  // the root signs its CRL only when attached
+        auto online_crl = client().Get("/v1/crl/online", bearer);
+        BOOST_REQUIRE(online_crl);
+        BOOST_TEST(online_crl->status == 200);
+    }
+
+    // Attach it again: the root signs once more.
+    node->stop();
+    std::filesystem::remove_all(tokens);
+    std::filesystem::rename(away, tokens);
+    node = start();
+    bool root_back = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (!root_back && std::chrono::steady_clock::now() < deadline) {
+        auto crl = client().Get("/v1/crl", bearer);
+        root_back = crl && crl->status == 200;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    BOOST_TEST(root_back);
+    node->stop();
     std::filesystem::remove_all(root_dir);
 }

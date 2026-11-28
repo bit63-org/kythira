@@ -161,4 +161,39 @@ BOOST_AUTO_TEST_CASE(either_rejects_certificate_matching_neither, *boost::unit_t
     BOOST_TEST(!policy.accepts(unrelated_root.get()));
 }
 
+// A peer certificate from an intermediate CA (the bootstrap intermediate of
+// az-cold-start Requirement 3.4) verifies only through the chain the peer
+// sends: the policy trusts the root alone, and the intermediate is never
+// trusted on its own.
+BOOST_AUTO_TEST_CASE(ca_root_accepts_intermediate_issued_peer_with_its_chain,
+                     *boost::unit_test::timeout(30)) {
+    certificate_authority root;
+    auto inter = root.issue_intermediate({.subject = {.common_name = "Bootstrap Intermediate"}});
+    auto sub = certificate_authority::from_existing(inter.certificate_pem, inter.private_key_pem,
+                                                    root.root_certificate_pem());
+    const auto name = peer_identity_name<std::uint64_t>(1);
+    leaf_certificate_options opts;
+    opts.subject.common_name = name;
+    opts.dns_names = {name};
+    auto leaf = sub.issue(opts);
+    auto leaf_cert = load_cert_pem(leaf.certificate_pem);
+    auto inter_cert = load_cert_pem(inter.certificate_pem);
+    BOOST_REQUIRE(leaf_cert != nullptr);
+    BOOST_REQUIRE(inter_cert != nullptr);
+    STACK_OF(X509)* chain = sk_X509_new_null();
+    BOOST_REQUIRE(chain != nullptr);
+    BOOST_REQUIRE(sk_X509_push(chain, inter_cert.get()) == 1);
+
+    auto policy =
+        ca_root_only(root.root_certificate_pem()).binding_peer_node_ids({{name, std::uint64_t{1}}});
+    BOOST_TEST(!policy.accepts(leaf_cert.get()));
+    BOOST_TEST(policy.accepts(leaf_cert.get(), chain));
+    BOOST_TEST(policy.binds(leaf_cert.get(), 1, chain));
+    BOOST_TEST(!policy.binds(leaf_cert.get(), 2, chain));
+    BOOST_TEST(!policy.binds(leaf_cert.get(), 1));
+    // The intermediate itself is no peer: it carries no peer name.
+    BOOST_TEST(!policy.accepts(inter_cert.get(), chain));
+    sk_X509_free(chain);  // the certificates stay owned by their x509_ptr
+}
+
 BOOST_AUTO_TEST_SUITE_END()

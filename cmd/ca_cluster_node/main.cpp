@@ -114,6 +114,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
@@ -372,19 +373,63 @@ auto cluster_peer_node_ids(const ca_cluster_node::ca_cluster_node_config& cfg)
 // reject: it must chain to the (MAC-verified) cluster root and carry this
 // node's reserved peer name. The leader's response may arrive over plaintext
 // HTTP (loopback or --allow-plaintext-http), so it is not trusted on its own.
+// `cert_pem` is the leaf, optionally followed by the intermediates it is
+// presented with (see peer_presented_pem()).
 auto issued_peer_cert_ok(const std::string& cert_pem, const std::string& root_pem,
                          const node_id_type& node_id) -> bool {
     BIO* bio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
     X509* issued = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
-    BIO_free(bio);
-    if (issued == nullptr) {
-        return false;
+    STACK_OF(X509)* rest = sk_X509_new_null();
+    if (issued != nullptr && rest != nullptr) {
+        while (X509* next = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
+            if (sk_X509_push(rest, next) == 0) {
+                X509_free(next);
+                break;
+            }
+        }
     }
-    bool ok = raft::testing::cert_chains_to_root(issued, root_pem) &&
+    ERR_clear_error();  // the read past the last certificate
+    BIO_free(bio);
+    bool ok = issued != nullptr && rest != nullptr &&
+              raft::testing::cert_chains_to_root(issued, root_pem, rest) &&
               raft::testing::cert_has_peer_name_in<node_id_type>(
                   issued, {raft::testing::peer_identity_name(node_id)});
+    sk_X509_pop_free(rest, X509_free);
     X509_free(issued);
     return ok;
+}
+
+// What this node presents as its RPC identity: the leaf followed by every
+// intermediate up to, but not including, the root. A root-issued peer
+// certificate is just the leaf, as before; one from the bootstrap
+// intermediate (az-cold-start Requirement 3.4) carries that intermediate,
+// since peers trust only the root. `chain_pem` is the issuer's leaf-first
+// chain ending in the root, or empty.
+auto peer_presented_pem(const std::string& certificate_pem, const std::string& chain_pem)
+    -> std::string {
+    static constexpr std::string_view end_marker = "-----END CERTIFICATE-----";
+    std::vector<std::string> certs;
+    std::size_t pos = 0;
+    while (true) {
+        const auto begin = chain_pem.find("-----BEGIN CERTIFICATE-----", pos);
+        if (begin == std::string::npos) {
+            break;
+        }
+        const auto end = chain_pem.find(end_marker, begin);
+        if (end == std::string::npos) {
+            break;
+        }
+        pos = end + end_marker.size();
+        certs.push_back(chain_pem.substr(begin, pos - begin) + "\n");
+    }
+    if (certs.size() <= 2U) {
+        return certificate_pem;
+    }
+    std::string out;
+    for (std::size_t i = 0; i + 1 < certs.size(); ++i) {
+        out += certs[i];
+    }
+    return out;
 }
 
 // An HTTP client for a peer's client-facing API. An https:// peer is
@@ -566,14 +611,12 @@ auto ledger_entry_for(const raft::testing::pem_material& material,
 // best-effort in both branches: the follower retries the whole flow next
 // tick while have_valid_persisted_peer_cert() is false.
 template<typename Types>
-auto acquire_rpc_peer_certificate(kythira::node<Types>& raft_node,
-                                  const ca_cluster_node::ca_cluster_node_config& cfg,
-                                  std::mutex& signer_mu,
-                                  std::unique_ptr<raft::testing::certificate_authority>& signer,
-                                  const std::string& csr_pem,
-                                  const raft::testing::csr_signing_options& sign_opts,
-                                  const raft::time_floor& time_floor)
-    -> raft::testing::pem_material {
+auto acquire_rpc_peer_certificate(
+    kythira::node<Types>& raft_node, const ca_cluster_node::ca_cluster_node_config& cfg,
+    std::mutex& signer_mu,
+    const std::function<raft::testing::certificate_authority*()>& peer_signer,
+    const std::string& csr_pem, raft::testing::csr_signing_options sign_opts,
+    const raft::time_floor& time_floor) -> raft::testing::pem_material {
     if (raft_node.is_leader()) {
         // az-cold-start Requirement 10.3: never issue from a clock below the
         // time floor, not even to itself. The next tick retries.
@@ -586,11 +629,15 @@ auto acquire_rpc_peer_certificate(kythira::node<Types>& raft_node,
         raft::testing::pem_material material;
         {
             std::unique_lock signer_lock(signer_mu);
-            if (signer == nullptr) {
+            auto* issuer = peer_signer();
+            if (issuer == nullptr) {
                 throw std::runtime_error(
                     "acquire_rpc_peer_certificate: local signer not ready yet");
             }
-            material = signer->sign_csr(csr_pem, sign_opts);
+            if (cfg.ca_hierarchy) {
+                sign_opts = raft::testing::bootstrap::identity_csr_options(std::move(sign_opts));
+            }
+            material = issuer->sign_csr(csr_pem, sign_opts);
         }
         // Record the leader's own peer certificate in the ledger like every
         // other issuance. It used to be signed and used without a ledger
@@ -829,6 +876,20 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
         std::unique_ptr<raft::testing::certificate_authority> ca;
     };
     std::map<std::string, intermediate_signer, std::less<>> intermediate_signers;
+    // The CA that signs Raft peer identities; call with signer_mu held.
+    // With the hierarchy, the bootstrap intermediate: peer certificates are
+    // then 400-day bootstrap identities, so the CA's own Raft group still
+    // forms a quorum after an outage longer than ordinary certificates
+    // live, and the root's key is not needed to (re-)enroll a peer. Null
+    // until that intermediate is loaded, which enrollment retries.
+    const std::function<raft::testing::certificate_authority*()> peer_signer =
+        [&]() -> raft::testing::certificate_authority* {
+        if (!cfg.ca_hierarchy) {
+            return signer.get();
+        }
+        const auto it = intermediate_signers.find(raft::testing::k_bootstrap_intermediate);
+        return it == intermediate_signers.end() ? nullptr : it->second.ca.get();
+    };
     // The root's options: a cluster bootstrapped with --ca-hierarchy gets the
     // hierarchy's 20-year root, so its intermediates can have their full
     // lifetimes.
@@ -892,6 +953,18 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
         return raft::check_issuing_clock(std::chrono::system_clock::now(), known_floor.value(), {});
     };
 
+    // An offline root (its key on a detached PKCS#11 token) is a normal
+    // state with --ca-hierarchy, so its warnings are rate-limited rather
+    // than repeated every maintenance tick. Maintenance thread only.
+    std::chrono::steady_clock::time_point next_offline_root_warning{};
+    auto warn_root_offline = [&](const std::string& message) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_offline_root_warning) {
+            std::cerr << "[warn] ca_cluster_node: " << message << "\n";
+            next_offline_root_warning = now + std::chrono::minutes(10);
+        }
+    };
+
     auto ensure_signer = [&] {
         {
             std::lock_guard lock(signer_mu);
@@ -930,8 +1003,8 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
             } catch (const kythira::pkcs11::error& ex) {
                 // The token is unreachable or sealed for now: retry next
                 // tick rather than give up leadership's signing for good.
-                std::cerr << "[warn] ca_cluster_node: the CA key on " << ca_token_key->name()
-                          << " cannot sign yet, will retry: " << ex.what() << "\n";
+                warn_root_offline("the CA key on " + ca_token_key->name() +
+                                  " cannot sign yet, will retry: " + ex.what());
                 return;
             } catch (const std::invalid_argument& ex) {
                 std::cerr << "[fatal] ca_cluster_node: " << ca_token_key->name()
@@ -1058,9 +1131,11 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
     // signing it with the root here, outside apply(), and committing it with
     // its key sealed like the root's. A successor must end later than the
     // one it replaces; once the root's own end caps both, nothing is issued
-    // until the root is replaced. Then it builds each kind's signer from the
-    // replicated record. Checked every ten seconds, not every tick, since
-    // each check is a linearisable read.
+    // until the root is replaced. While the root's key is offline a due
+    // intermediate waits (with a rate-limited reminder) and the current one
+    // keeps signing. Then it builds each kind's signer from the replicated
+    // record. Checked every ten seconds, not every tick, since each check
+    // is a linearisable read.
     std::chrono::steady_clock::time_point next_intermediate_check{};
     auto maybe_maintain_intermediates = [&] {
         if (!cfg.ca_hierarchy || !raft_node.is_leader()) {
@@ -1097,6 +1172,24 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                               : v.not_after - now < std::chrono::days(365)) &&
                       root_end - std::chrono::minutes(1) > v.not_after;
             }
+            bool root_online = false;
+            {
+                std::lock_guard lock(signer_mu);
+                root_online = signer != nullptr;
+            }
+            if (due && !root_online) {
+                // The root's key is offline (a PKCS#11 token kept detached,
+                // docker/ca_cluster_node/README.md): keep signing with the
+                // current intermediate and remind the operator (rate-
+                // limited) that the root is needed. With no current one
+                // there is nothing to sign with until the root comes back.
+                warn_root_offline("the " + std::string(kind) +
+                                  " intermediate is due, but the root's key is offline; attach "
+                                  "it to renew");
+                due = false;
+            }
+            raft::testing::pem_material material;
+            std::string chain;
             if (due) {
                 auto opts = online ? bs::online_intermediate_options(
                                          {.common_name = "Kythira Online Intermediate CA",
@@ -1109,22 +1202,25 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 const auto limit = std::chrono::duration_cast<std::chrono::seconds>(
                     root_end - std::chrono::minutes(1) - opts.not_before);
                 opts.validity = std::min(opts.validity, limit);
-                raft::testing::pem_material material;
-                std::string chain;
                 {
                     std::lock_guard lock(signer_mu);
-                    if (signer == nullptr) {
-                        return;  // the root signer is not ready yet; next check
-                    }
                     try {
+                        if (signer == nullptr) {
+                            throw std::runtime_error("the root's key is offline");
+                        }
                         material = signer->issue_intermediate(opts);
+                        chain = signer->ca_chain_pem();
                     } catch (const std::exception& ex) {
-                        std::cerr << "[warn] ca_cluster_node: cannot issue the " << kind
-                                  << " intermediate: " << ex.what() << "\n";
-                        return;
+                        // A token detached since the signer was built fails
+                        // here. Keep signing with the current intermediate
+                        // below rather than stop loading it.
+                        warn_root_offline("cannot issue the " + std::string(kind) +
+                                          " intermediate: " + ex.what());
+                        due = false;
                     }
-                    chain = signer->ca_chain_pem();
                 }
+            }
+            if (due) {
                 raft::testing::ca_intermediate record{
                     .kind = std::string(kind),
                     .certificate_pem = material.certificate_pem,
@@ -1456,7 +1552,7 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
 
             raft::testing::pem_material material;
             try {
-                material = acquire_rpc_peer_certificate(raft_node, cfg, signer_mu, signer,
+                material = acquire_rpc_peer_certificate(raft_node, cfg, signer_mu, peer_signer,
                                                         csr.csr_pem, sign_opts, known_floor);
             } catch (const std::exception& ex) {
                 std::cerr << "[warn] ca_cluster_node: failed to acquire RPC peer identity, will "
@@ -1465,7 +1561,8 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 return;
             }
 
-            if (!issued_peer_cert_ok(material.certificate_pem, root_pem, cfg.node_id)) {
+            const auto presented = peer_presented_pem(material.certificate_pem, material.chain_pem);
+            if (!issued_peer_cert_ok(presented, root_pem, cfg.node_id)) {
                 std::cerr << "[warn] ca_cluster_node: issued RPC peer certificate does not chain "
                              "to the cluster root or lacks this node's peer name — discarding, "
                              "will retry\n";
@@ -1473,8 +1570,7 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
             }
 
             try {
-                persist_rpc_peer_identity(cfg.data_dir, material.certificate_pem,
-                                          csr.private_key_pem, root_pem);
+                persist_rpc_peer_identity(cfg.data_dir, presented, csr.private_key_pem, root_pem);
             } catch (const std::exception& ex) {
                 std::cerr << "[warn] ca_cluster_node: failed to persist RPC peer identity: "
                           << ex.what() << "\n";
@@ -1528,6 +1624,18 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 cfg.rpc_renewal_window.count());
             bool near_expiry = X509_cmp_time(X509_get0_notAfter(cert), &threshold) < 0;
             X509_free(cert);
+            // A bootstrap identity (400 days) renews with a third of its
+            // lifetime left (az-cold-start Requirement 3.4), so a member
+            // that was off for months still comes back with time to spare.
+            try {
+                if (!near_expiry && raft::testing::bootstrap::is_bootstrap_identity(*cert_pem)) {
+                    near_expiry = raft::testing::bootstrap::renewal_due(
+                        raft::testing::read_certificate_validity(*cert_pem),
+                        std::chrono::system_clock::now());
+                }
+            } catch (const std::exception&) {
+                // unreadable: the window check above stands
+            }
             if (!near_expiry) {
                 return;
             }
@@ -1549,9 +1657,9 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 sign_opts.server_auth = leaf_opts.server_auth;
                 sign_opts.client_auth = leaf_opts.client_auth;
                 try {
-                    new_cert_pem = acquire_rpc_peer_certificate(raft_node, cfg, signer_mu, signer,
-                                                                csr.csr_pem, sign_opts, known_floor)
-                                       .certificate_pem;
+                    auto m = acquire_rpc_peer_certificate(raft_node, cfg, signer_mu, peer_signer,
+                                                          csr.csr_pem, sign_opts, known_floor);
+                    new_cert_pem = peer_presented_pem(m.certificate_pem, m.chain_pem);
                 } catch (const std::exception& ex) {
                     std::cerr << "[warn] ca_cluster_node: RPC peer identity renewal failed, will "
                                  "retry: "
@@ -1602,10 +1710,13 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                     return;
                 }
                 try {
-                    new_cert_pem = std::string(boost::json::parse(res->body)
-                                                   .as_object()
-                                                   .at("certificate_pem")
-                                                   .as_string());
+                    const auto obj = boost::json::parse(res->body).as_object();
+                    std::string chain;
+                    if (const auto* c = obj.if_contains("chain_pem"); c != nullptr) {
+                        chain = std::string(c->as_string());
+                    }
+                    new_cert_pem = peer_presented_pem(
+                        std::string(obj.at("certificate_pem").as_string()), chain);
                 } catch (const std::exception& ex) {
                     std::cerr << "[warn] ca_cluster_node: malformed /renew response, will retry: "
                               << ex.what() << "\n";
@@ -2234,7 +2345,8 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 // certificate (az-cold-start Requirement 3.4) from the
                 // bootstrap intermediate; ordinary certificates come from the
                 // online intermediate when the cluster has one. Raft peer
-                // enrollment stays on the root, which is all RPC TLS trusts.
+                // enrollment comes from peer_signer(): the root, or with the
+                // hierarchy the bootstrap intermediate.
                 std::string profile = "ordinary";
                 if (auto* p = body.if_contains("profile")) {
                     if (!p->is_string()) {
@@ -2251,7 +2363,13 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
 
                 std::unique_lock signer_lock(signer_mu);
                 raft::testing::certificate_authority* issuer = signer.get();
-                if (!enrollment.node_id.has_value()) {
+                if (enrollment.node_id.has_value()) {
+                    issuer = peer_signer();
+                    if (cfg.ca_hierarchy) {
+                        options =
+                            raft::testing::bootstrap::identity_csr_options(std::move(options));
+                    }
+                } else {
                     const auto kind = profile == "bootstrap"
                                           ? raft::testing::k_bootstrap_intermediate
                                           : raft::testing::k_online_intermediate;
@@ -2494,8 +2612,9 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                 // Renewal keeps the presented certificate's issuer kind: a
                 // bootstrap identity renews from the bootstrap intermediate
                 // (with its policy and lifetime), a Raft peer identity from
-                // the root, and anything else from the online intermediate
-                // when there is one.
+                // peer_signer() (likewise a bootstrap identity with the
+                // hierarchy), and anything else from the online
+                // intermediate when there is one.
                 const auto ids = cfg.all_node_ids();
                 std::set<std::string> peer_names;
                 for (const auto& id : ids) {
@@ -2508,7 +2627,13 @@ auto run_ca_cluster_node(ca_cluster_node::ca_cluster_node_config cfg, std::strin
                     raft::testing::bootstrap::is_bootstrap_identity(pem_of(peer_cert));
                 std::unique_lock signer_lock(signer_mu);
                 raft::testing::certificate_authority* issuer = signer.get();
-                if (!peer_identity) {
+                if (peer_identity) {
+                    issuer = peer_signer();
+                    if (cfg.ca_hierarchy) {
+                        options =
+                            raft::testing::bootstrap::identity_csr_options(std::move(options));
+                    }
+                } else {
                     const auto it = intermediate_signers.find(
                         bootstrap_identity ? raft::testing::k_bootstrap_intermediate
                                            : raft::testing::k_online_intermediate);

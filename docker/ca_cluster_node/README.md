@@ -345,9 +345,9 @@ its root and keeps two intermediates instead
 
 | CA | Lifetime | Renewed | Signs |
 |---|---|---|---|
-| root | 20 years (when the cluster bootstraps with the flag) | never | the intermediates, and Raft peer certificates |
+| root | 20 years (when the cluster bootstraps with the flag) | never | the intermediates only |
 | online intermediate | 1 year | with 3 months left | every ordinary certificate |
-| bootstrap intermediate | 5 years | with 1 year left | 400-day bootstrap identity certificates only |
+| bootstrap intermediate | 5 years | with 1 year left | 400-day bootstrap identity certificates only, Raft peer certificates included |
 
 The leader checks every 10 seconds, issues a missing or due intermediate
 from the root (never past the root's own end), seals its key with the
@@ -361,12 +361,19 @@ has it loaded).
   server and client authentication, the bootstrap policy OID). Until the
   needed intermediate is loaded the request gets `503` with
   `no_online_intermediate` or `no_bootstrap_intermediate` and
-  `Retry-After: 10`; it never falls back to the root. Peer enrollment stays
-  on the root, which is still all RPC TLS trusts.
+  `Retry-After: 10`; it never falls back to the root.
+- Raft peer certificates are bootstrap identities from the bootstrap
+  intermediate, renewed with a third of their 400 days left (or within
+  `--rpc-renewal-window-secs`, whichever comes first). A node presents its
+  certificate with the intermediate (`rpc_peer_cert.pem` holds both), and
+  RPC TLS verifies it through that chain to the root, the only CA a peer
+  trusts. A member that was off for up to 400 days therefore rejoins with
+  no help from the root or from an operator. Peer certificates the root
+  issued before the flag was turned on keep working until they renew.
 - `POST /v1/certificates/renew` keeps the issuer kind: a peer certificate
-  renews from the root, a bootstrap identity from the bootstrap
-  intermediate (never into an ordinary certificate), anything else from the
-  online intermediate.
+  or any other bootstrap identity renews from the bootstrap intermediate
+  (never into an ordinary certificate), anything else from the online
+  intermediate.
 - Revocation applies to every signer. `GET /v1/crl/online` and
   `GET /v1/crl/bootstrap` serve each intermediate's CRL beside the root's
   `GET /v1/crl`.
@@ -375,6 +382,43 @@ A verifier MUST check a bootstrap identity certificate's channel with
 `bootstrap::accepted_on()` after chain verification: the bootstrap policy
 is accepted only on the bootstrap tier's Raft, unseal and CA traffic.
 
-Moving the root offline, and RPC peer identities onto the bootstrap
-intermediate, is the next step of the spec; until then the root's key stays
-in the cluster as before.
+### The offline root
+
+With the hierarchy, the root's key is needed only to issue an intermediate
+(the online one every nine months, the bootstrap one every four years) and
+to sign the root's own CRL. Keep it offline the rest of the time by putting
+it on a PKCS#11 token (`--ca-key-uri`, virtual-hsm task 13b) that stays
+detached, in a safe, between ceremonies:
+
+1. **Create the root.** Bootstrap the cluster with `--ca-hierarchy
+   --ca-key-uri <token key URI>` on every node and the token attached to
+   the bootstrapping node. Wait until `GET /v1/intermediates` lists both
+   intermediates with `"signing": true`, then record the root's SHA-256
+   fingerprint (`GET /v1/root-ca`) with the token.
+2. **Detach the token.** The leader keeps signing with the intermediates,
+   whose keys are sealed under the unseal passphrase in the replicated
+   state, so any node can take over. `GET /v1/crl` answers `503` while the
+   root is away; the intermediates' CRLs (`/v1/crl/online`,
+   `/v1/crl/bootstrap`) keep working. The leader logs, at most once every
+   ten minutes, that the root's key cannot sign.
+3. **Renewal ceremony.** Once an intermediate is due, the leader logs
+   `the online intermediate is due, but the root's key is offline` (or
+   `bootstrap`) every ten minutes. The online one is due three months
+   before it expires, so there is a quarter of its life to act. Attach the
+   token to the current leader (or restart a node holding it so it can
+   take over), wait for `committed a new online intermediate` in its log
+   and for `GET /v1/intermediates` to show the new one `"signing"`, fetch
+   `GET /v1/crl` if relying parties need a fresh root CRL, then detach the
+   token again. Nothing else changes: certificates the old intermediate
+   issued stay valid until they expire, since it keeps verifying.
+4. **Losing the root.** The token's key cannot be copied off it, so keep a
+   second token with the same key (a backup made by the token's own
+   mechanism) in a separate place. Without either, the intermediates keep
+   working until they expire, which leaves up to nine months to stand up a
+   new hierarchy.
+
+A cluster that keeps its root sealed in the Raft log (no `--ca-key-uri`)
+runs the same way but never goes offline: that suits tests and small
+deployments, not production. An outage longer than a bootstrap identity's
+400 days is recovered through operator unseal and the break-glass path
+(az-cold-start Requirement 12).
