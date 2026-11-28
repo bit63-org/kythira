@@ -319,6 +319,22 @@ if(KYTHIRA_HSM_NODE_DAEMON)
     add_dependencies(hsm_layer_migration_test hsm_node)
     set_tests_properties(hsm_layer_migration_test PROPERTIES
         LABELS "integration;hsm;hsm-module" TIMEOUT 1200)
+
+    # hsm-independent-layers task 8 (Requirement 10.5): the same consumer
+    # code against a split virtual HSM and an AWS CloudHSM token, and keys
+    # made on either side verified on the other. Without
+    # KYTHIRA_HSM_CLOUDHSM_MODULE only the virtual-HSM case runs and the
+    # CloudHSM cases are skipped; scripts/hsm-cloudhsm/ runs all of them on
+    # an instance beside a real cluster, from a dispatch-only workflow.
+    kythira_hsm_test(hsm_cloudhsm_interop_test hsm_cloudhsm_interop_test.cpp)
+    target_link_libraries(hsm_cloudhsm_interop_test PRIVATE
+        boost_json kythira_test_support certificate_authority ${CMAKE_DL_LIBS})
+    target_compile_definitions(hsm_cloudhsm_interop_test PRIVATE
+        HSM_NODE_PATH="$<TARGET_FILE:hsm_node>"
+        KYTHIRA_PKCS11_LIBRARY="$<TARGET_FILE:kythira_pkcs11>")
+    add_dependencies(hsm_cloudhsm_interop_test hsm_node kythira_pkcs11)
+    set_tests_properties(hsm_cloudhsm_interop_test PROPERTIES
+        LABELS "integration;hsm;hsm-module" TIMEOUT 600)
 endif()
 
 # Task 11b (Requirement 13.6): the container scenario, where the daemon is

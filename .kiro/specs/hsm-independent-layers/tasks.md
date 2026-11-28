@@ -81,7 +81,7 @@ builds it to that spec's design. Each task is one PR unless noted.
     `hsm_node_cluster_test`)
   - _Requirements: 10.4_
 
-- [ ] 8. Interoperability with AWS CloudHSM
+- [x] 8. Interoperability with AWS CloudHSM
   - Dispatch-only real-cloud bundle (repo-variable switch): a CloudHSM
     cluster with one HSM; the consumer suite through
     `kythira::pkcs11::module` against CloudHSM's PKCS#11 library and
@@ -89,6 +89,12 @@ builds it to that spec's design. Each task is one PR unless noted.
     cross-verification of signatures with exported public keys
   - Each run needs Clark's go, reports the HSM-hours billed, and deletes
     the cluster and its backups
+  - Done as a bundle: `tests/hsm_cloudhsm_interop_test.cpp`,
+    `scripts/hsm-cloudhsm/` (provision, run, teardown with the HSM-hours
+    in the job summary), `.github/workflows/hsm-cloudhsm-interop.yml` and
+    the `cloudhsm-interop` policy bundle. Checked locally with SoftHSM2
+    standing in for CloudHSM; not yet run against CloudHSM (needs Clark's
+    go and the bundle on the CI role)
   - _Requirements: 10.5_
 
 - [x] 9. Documentation
