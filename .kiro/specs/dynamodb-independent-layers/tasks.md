@@ -248,6 +248,9 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     guarantees, every stream record in order per shard, GSI convergence
   - docker-chaos scenario of the full path both ways, killing one node per
     layer, on Docker and rootless Podman
+  - Status: the six in-process paths are in
+    `services/dynamodb/tests/dynamodb_migration_paths_test.cpp`; the
+    docker-chaos scenario remains
   - _Requirements: 11.3, 11.4, 12.3, 12.5_
 
 - [ ] 9. Compose layout, Kinesis interaction and measurement
