@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <network_simulator/network_simulator.hpp>
+#include <raft/process_init.hpp>
 #include <iostream>
 #include <thread>
 #include <atomic>
-#include <folly/init/Init.h>
 
 namespace {
 constexpr const char* client_node_id = "client";
@@ -16,8 +16,8 @@ constexpr double network_reliability = 1.0;
 constexpr std::chrono::seconds test_timeout{5};
 }
 
-int main(int argc, char* argv[]) {
-    folly::Init init(&argc, &argv);
+int main([[maybe_unused]] int argc, char* argv[]) {
+    const kythira::process_init init(argv[0]);
 
     try {
         // Create simulator

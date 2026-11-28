@@ -47,10 +47,6 @@
 #include <raft/persistence.hpp>
 #include <raft/test_state_machine.hpp>
 
-#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
-#include <folly/init/Init.h>
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -66,20 +62,16 @@
 #include <unordered_map>
 #include <vector>
 
-#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <raft/process_init.hpp>
+
 namespace {
-struct folly_init_fixture {
-    folly_init_fixture() {
-        int argc = 1;
-        char* argv_data[] = {const_cast<char*>("multi_raft_coap_test"), nullptr};
-        char** argv = argv_data;
-        _init = std::make_unique<folly::Init>(&argc, &argv);
-    }
-    std::unique_ptr<folly::Init> _init;
+// folly::Init where Folly is linked (the Timekeeper behind Folly-backed
+// future timeouts), nothing otherwise; see raft/process_init.hpp.
+struct process_init_fixture {
+    kythira::process_init init{const_cast<char*>("multi_raft_coap_test")};
 };
 }  // namespace
-BOOST_GLOBAL_FIXTURE(folly_init_fixture);
-#endif
+BOOST_GLOBAL_FIXTURE(process_init_fixture);
 
 namespace {
 

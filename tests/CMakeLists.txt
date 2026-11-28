@@ -2519,40 +2519,36 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     # tree to run Raft over CoAP at all. Raft timings and waits are scaled with
     # KYTHIRA_TEST_TIMEOUT_SCALE (coap_node_cluster.hpp), ports are ephemeral.
     # TIMEOUT >= the sum of the per-case boost budgets (60+90+120+90).
+    add_executable(coap_raft_node_integration_test coap_raft_node_integration_test.cpp)
+    target_link_libraries(coap_raft_node_integration_test PRIVATE
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
     if(TARGET Folly::folly)
-        add_executable(coap_raft_node_integration_test coap_raft_node_integration_test.cpp)
-        target_link_libraries(coap_raft_node_integration_test PRIVATE
-            network_simulator
-            Boost::unit_test_framework
-            boost_json
-            Folly::folly
-        )
-        target_compile_features(coap_raft_node_integration_test PRIVATE cxx_std_23)
-        add_test(NAME coap_raft_node_integration_test COMMAND coap_raft_node_integration_test)
-        set_tests_properties(coap_raft_node_integration_test PROPERTIES TIMEOUT 380 LABELS "coap;integration;raft")
-    else()
-        message(STATUS "coap_raft_node_integration_test: skipped (requires Folly)")
+        target_link_libraries(coap_raft_node_integration_test PRIVATE Folly::folly)
     endif()
+    target_compile_features(coap_raft_node_integration_test PRIVATE cxx_std_23)
+    add_test(NAME coap_raft_node_integration_test COMMAND coap_raft_node_integration_test)
+    set_tests_properties(coap_raft_node_integration_test PROPERTIES TIMEOUT 380 LABELS "coap;integration;raft")
     # multi_raft over the libcoap backend: two groups sharing one CoAP client
     # and server per host, per-group isolation, a split, a merge and a
     # TimeoutNow-backed scatter -- coap-transport-multi-raft task 13. Raft
     # timings and waits scale with KYTHIRA_TEST_TIMEOUT_SCALE; ports are
     # ephemeral. TIMEOUT >= the sum of the per-case boost budgets.
+    add_executable(multi_raft_coap_test multi_raft_coap_test.cpp)
+    target_link_libraries(multi_raft_coap_test PRIVATE
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
     if(TARGET Folly::folly)
-        add_executable(multi_raft_coap_test multi_raft_coap_test.cpp)
-        target_link_libraries(multi_raft_coap_test PRIVATE
-            network_simulator
-            Boost::unit_test_framework
-            boost_json
-            Folly::folly
-        )
-        target_compile_features(multi_raft_coap_test PRIVATE cxx_std_23)
-        add_test(NAME multi_raft_coap_test COMMAND multi_raft_coap_test)
-        set_tests_properties(multi_raft_coap_test PROPERTIES TIMEOUT 860
-            LABELS "coap;integration;raft;multi-raft")
-    else()
-        message(STATUS "multi_raft_coap_test: skipped (requires Folly)")
+        target_link_libraries(multi_raft_coap_test PRIVATE Folly::folly)
     endif()
+    target_compile_features(multi_raft_coap_test PRIVATE cxx_std_23)
+    add_test(NAME multi_raft_coap_test COMMAND multi_raft_coap_test)
+    set_tests_properties(multi_raft_coap_test PROPERTIES TIMEOUT 860
+        LABELS "coap;integration;raft;multi-raft")
     # TimeoutNow on the libcoap backend's wire: a round trip through every
     # serializer this build has, CON regardless of use_confirmable_messages,
     # and 5.01 without a handler -- coap-transport-multi-raft task 6. TIMEOUT
@@ -3401,24 +3397,20 @@ endif()
 target_compile_features(network_retry_property_test PRIVATE cxx_std_23)
 add_test(NAME network_retry_property_test COMMAND network_retry_property_test)
 
+add_executable(minimal_network_test minimal_network_test.cpp)
+target_link_libraries(minimal_network_test PRIVATE
+    network_simulator
+)
 if(TARGET Folly::folly)
-    add_executable(minimal_network_test minimal_network_test.cpp)
-    target_link_libraries(minimal_network_test PRIVATE
-        network_simulator
-    )
-    if(TARGET Folly::folly)
-        target_link_libraries(minimal_network_test PRIVATE Folly::folly)
-    endif()
-    target_compile_features(minimal_network_test PRIVATE cxx_std_23)
-    add_test(NAME minimal_network_test COMMAND minimal_network_test)
-    set_tests_properties(minimal_network_test PROPERTIES
-        TIMEOUT 30
-        LABELS "integration;network"
-    )
-
-else()
-    message(STATUS "minimal_network_test: skipped (requires Folly)")
+    target_link_libraries(minimal_network_test PRIVATE Folly::folly)
 endif()
+target_compile_features(minimal_network_test PRIVATE cxx_std_23)
+add_test(NAME minimal_network_test COMMAND minimal_network_test)
+set_tests_properties(minimal_network_test PROPERTIES
+    TIMEOUT 30
+    LABELS "integration;network"
+)
+
 # Logger concept test
 add_executable(logger_concept_test logger_concept_test.cpp)
 target_link_libraries(logger_concept_test PRIVATE
@@ -7361,26 +7353,24 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     # transfer on three loopback nodes (coap-transport-multi-raft task 7). The
     # cases are coap_alternate_raft_node_cases.hpp, shared with the other
     # alternate backend; coap_raft_node_integration_test runs the libcoap ones.
-    # Folly-gated like that test: node<Types>' futures need it here.
-    if(TARGET Folly::folly)
-        add_executable(coap_libnyoci_raft_node_test coap_libnyoci_raft_node_test.cpp)
-        target_link_libraries(coap_libnyoci_raft_node_test PRIVATE
-            ${_kythira_libnyoci}
-            network_simulator
-            Boost::unit_test_framework
-            boost_json
-            Folly::folly
-        )
-        if(TARGET OpenSSL::SSL)
-            target_link_libraries(coap_libnyoci_raft_node_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-        endif()
-        target_compile_features(coap_libnyoci_raft_node_test PRIVATE cxx_std_23)
-        add_test(NAME coap_libnyoci_raft_node_test COMMAND coap_libnyoci_raft_node_test)
-        set_tests_properties(coap_libnyoci_raft_node_test PROPERTIES
-            TIMEOUT 300 LABELS "coap;libnyoci;integration;raft")
-    else()
-        message(STATUS "coap_libnyoci_raft_node_test: skipped (requires Folly)")
+    # Folly is linked where found; the process_init fixture initialises it.
+    add_executable(coap_libnyoci_raft_node_test coap_libnyoci_raft_node_test.cpp)
+    target_link_libraries(coap_libnyoci_raft_node_test PRIVATE
+        ${_kythira_libnyoci}
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
+    if(TARGET OpenSSL::SSL)
+        target_link_libraries(coap_libnyoci_raft_node_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
+    if(TARGET Folly::folly)
+        target_link_libraries(coap_libnyoci_raft_node_test PRIVATE Folly::folly)
+    endif()
+    target_compile_features(coap_libnyoci_raft_node_test PRIVATE cxx_std_23)
+    add_test(NAME coap_libnyoci_raft_node_test COMMAND coap_libnyoci_raft_node_test)
+    set_tests_properties(coap_libnyoci_raft_node_test PROPERTIES
+        TIMEOUT 300 LABELS "coap;libnyoci;integration;raft")
 
     # ── coap-transport-cantcoap spec: the codec-only CoAP backend ────────────────
     # Unconditional, like the libnyoci targets and for the same reason: the adapter
@@ -7477,25 +7467,23 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     # transfer on three loopback nodes (coap-transport-multi-raft task 7). The
     # cases are coap_alternate_raft_node_cases.hpp, shared with the other
     # alternate backend; coap_raft_node_integration_test runs the libcoap ones.
-    # Folly-gated like that test: node<Types>' futures need it here.
-    if(TARGET Folly::folly)
-        add_executable(coap_cantcoap_raft_node_test coap_cantcoap_raft_node_test.cpp)
-        target_link_libraries(coap_cantcoap_raft_node_test PRIVATE
-            network_simulator
-            Boost::unit_test_framework
-            boost_json
-            Folly::folly
-        )
-        if(TARGET OpenSSL::SSL)
-            target_link_libraries(coap_cantcoap_raft_node_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-        endif()
-        target_compile_features(coap_cantcoap_raft_node_test PRIVATE cxx_std_23)
-        add_test(NAME coap_cantcoap_raft_node_test COMMAND coap_cantcoap_raft_node_test)
-        set_tests_properties(coap_cantcoap_raft_node_test PROPERTIES
-            TIMEOUT 300 LABELS "coap;cantcoap;integration;raft")
-    else()
-        message(STATUS "coap_cantcoap_raft_node_test: skipped (requires Folly)")
+    # Folly is linked where found; the process_init fixture initialises it.
+    add_executable(coap_cantcoap_raft_node_test coap_cantcoap_raft_node_test.cpp)
+    target_link_libraries(coap_cantcoap_raft_node_test PRIVATE
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
+    if(TARGET OpenSSL::SSL)
+        target_link_libraries(coap_cantcoap_raft_node_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
+    if(TARGET Folly::folly)
+        target_link_libraries(coap_cantcoap_raft_node_test PRIVATE Folly::folly)
+    endif()
+    target_compile_features(coap_cantcoap_raft_node_test PRIVATE cxx_std_23)
+    add_test(NAME coap_cantcoap_raft_node_test COMMAND coap_cantcoap_raft_node_test)
+    set_tests_properties(coap_cantcoap_raft_node_test PROPERTIES
+        TIMEOUT 300 LABELS "coap;cantcoap;integration;raft")
 
     # Cross-backend interop: a client on each backend against a server on every
     # backend that was built, libcoap, cantcoap and libnyoci alike. No two
