@@ -396,6 +396,106 @@ inline void validate_san_entries(const std::vector<std::string>& dns_names,
     return x509_extension_ptr{raw};
 }
 
+/// Refuses anything but a dotted-decimal object identifier ("2.25.123"):
+/// a first arc of 0, 1 or 2, at least two arcs, digits only, no leading
+/// zeros. Policy OIDs are turned into ASN.1 objects with OBJ_txt2obj in
+/// numeric-only mode, but checking the text first keeps a short name such
+/// as "anyPolicy" or a malformed value from being read as something else.
+inline void validate_policy_oid(const std::string& oid) {
+    auto fail = [&](const char* why) {
+        throw std::invalid_argument("certificate_authority: invalid policy OID \"" + oid +
+                                    "\": " + why);
+    };
+    if (oid.empty() || oid.size() > 200) {
+        fail("length must be 1..200");
+    }
+    std::size_t arcs = 0;
+    std::size_t start = 0;
+    while (start <= oid.size()) {
+        const auto end = std::min(oid.find('.', start), oid.size());
+        const std::string_view arc{oid.data() + start, end - start};
+        if (arc.empty()) {
+            fail("empty arc");
+        }
+        if (!std::ranges::all_of(arc, [](char c) { return c >= '0' && c <= '9'; })) {
+            fail("arcs must be decimal digits");
+        }
+        if (arc.size() > 1 && arc.front() == '0') {
+            fail("leading zero in an arc");
+        }
+        if (arcs == 0 && (arc.size() != 1 || arc.front() > '2')) {
+            fail("first arc must be 0, 1 or 2");
+        }
+        ++arcs;
+        start = end + 1;
+    }
+    if (arcs < 2) {
+        fail("at least two arcs");
+    }
+}
+
+using certificate_policies_ptr =
+    std::unique_ptr<CERTIFICATEPOLICIES,
+                    openssl_deleter<CERTIFICATEPOLICIES, CERTIFICATEPOLICIES_free>>;
+
+/// Adds a non-critical certificatePolicies extension naming each OID in
+/// `oids` (no qualifiers). Nothing is added for an empty list. Built from
+/// POLICYINFO structures, not an OpenSSL config string, for the reason
+/// `build_san_extension` gives.
+inline void add_certificate_policies(X509* cert, const std::vector<std::string>& oids) {
+    if (oids.empty()) {
+        return;
+    }
+    certificate_policies_ptr policies{CERTIFICATEPOLICIES_new()};
+    if (!policies) {
+        throw_openssl_error("CERTIFICATEPOLICIES_new failed");
+    }
+    for (const auto& oid : oids) {
+        validate_policy_oid(oid);
+        POLICYINFO* info = POLICYINFO_new();
+        if (info == nullptr) {
+            throw_openssl_error("POLICYINFO_new failed");
+        }
+        ASN1_OBJECT_free(info->policyid);
+        info->policyid = OBJ_txt2obj(oid.c_str(), 1);
+        if (info->policyid == nullptr || sk_POLICYINFO_push(policies.get(), info) == 0) {
+            POLICYINFO_free(info);
+            throw_openssl_error("certificate_authority: cannot encode policy OID " + oid);
+        }
+    }
+    if (X509_add1_ext_i2d(cert, NID_certificate_policies, policies.get(), 0, X509V3_ADD_DEFAULT) !=
+        1) {
+        throw_openssl_error("X509_add1_ext_i2d(certificatePolicies) failed");
+    }
+}
+
+/// The policy OIDs `cert`'s certificatePolicies extension names, in order,
+/// as dotted decimal; empty when it has none. Throws `std::invalid_argument`
+/// when the extension is present but does not decode.
+[[nodiscard]] inline auto certificate_policies_of(X509* cert) -> std::vector<std::string> {
+    int crit = 0;
+    certificate_policies_ptr policies{static_cast<CERTIFICATEPOLICIES*>(
+        X509_get_ext_d2i(cert, NID_certificate_policies, &crit, nullptr))};
+    if (!policies) {
+        if (crit == -1) {
+            return {};  // no such extension
+        }
+        ERR_clear_error();
+        throw std::invalid_argument("certificate_authority: undecodable certificatePolicies");
+    }
+    std::vector<std::string> out;
+    for (int i = 0; i < sk_POLICYINFO_num(policies.get()); ++i) {
+        const POLICYINFO* info = sk_POLICYINFO_value(policies.get(), i);
+        std::array<char, 256> buf{};
+        const int len = OBJ_obj2txt(buf.data(), static_cast<int>(buf.size()), info->policyid, 1);
+        if (len <= 0 || static_cast<std::size_t>(len) >= buf.size()) {
+            throw std::invalid_argument("certificate_authority: policy OID too long");
+        }
+        out.emplace_back(buf.data(), static_cast<std::size_t>(len));
+    }
+    return out;
+}
+
 /// Builds an unsigned leaf X509 (subject, validity, basicConstraints=CA:FALSE,
 /// keyUsage/EKU per server_auth/client_auth, subjectAltName, public key) whose
 /// issuer is `issuer_cert`. Shared by `issue_with_window()` (fresh key, subject
@@ -412,7 +512,8 @@ inline void validate_san_entries(const std::vector<std::string>& dns_names,
     const std::vector<std::string>& dns_names, const std::vector<std::string>& ip_addresses,
     const std::vector<std::string>& uri_names, bool server_auth, bool client_auth,
     std::chrono::system_clock::time_point not_before,
-    std::chrono::system_clock::time_point not_after, const certificate_serial& serial) -> x509_ptr {
+    std::chrono::system_clock::time_point not_after, const certificate_serial& serial,
+    const std::vector<std::string>& policy_oids = {}) -> x509_ptr {
     if (dns_names.empty() && ip_addresses.empty() && uri_names.empty()) {
         throw std::invalid_argument(
             "certificate_authority: leaf certificate requires at least "
@@ -476,6 +577,7 @@ inline void validate_san_entries(const std::vector<std::string>& dns_names,
     if (X509_add_ext(cert.get(), san.get(), -1) != 1) {
         throw_openssl_error("X509_add_ext(subjectAltName) failed");
     }
+    add_certificate_policies(cert.get(), policy_oids);
     return cert;
 }
 
@@ -485,10 +587,11 @@ inline void validate_san_entries(const std::vector<std::string>& dns_names,
     const std::vector<std::string>& dns_names, const std::vector<std::string>& ip_addresses,
     const std::vector<std::string>& uri_names, bool server_auth, bool client_auth,
     std::chrono::system_clock::time_point not_before,
-    std::chrono::system_clock::time_point not_after, const certificate_serial& serial) -> x509_ptr {
+    std::chrono::system_clock::time_point not_after, const certificate_serial& serial,
+    const std::vector<std::string>& policy_oids = {}) -> x509_ptr {
     auto cert = build_unsigned_leaf_cert(issuer_cert, subject_name, pubkey, dns_names, ip_addresses,
                                          uri_names, server_auth, client_auth, not_before, not_after,
-                                         serial);
+                                         serial, policy_oids);
     if (X509_sign(cert.get(), issuer_key, EVP_sha256()) == 0) {
         throw_openssl_error("X509_sign(leaf) failed");
     }
@@ -644,6 +747,110 @@ inline void sign_crl_externally(X509_CRL* crl, EVP_PKEY* pub, EVP_PKEY* placehol
     return cert;
 }
 
+/// An unsigned subordinate CA certificate for `pubkey` named `subject`,
+/// issued by `issuer_cert`: basicConstraints CA:TRUE with
+/// `options.path_length`, keyCertSign and cRLSign, subject and authority key
+/// identifiers, and `options.policy_oids` as certificatePolicies.
+/// `options.subject` and `options.algorithm` are not used here.
+[[nodiscard]] inline auto build_unsigned_intermediate(
+    X509* issuer_cert, X509_NAME* subject, EVP_PKEY* pubkey, const intermediate_options& options,
+    std::chrono::system_clock::time_point not_before,
+    std::chrono::system_clock::time_point not_after, const certificate_serial& serial) -> x509_ptr {
+    if (options.path_length < 0) {
+        throw std::invalid_argument("certificate_authority: path_length must not be negative");
+    }
+    x509_ptr cert(X509_new());
+    if (!cert) {
+        throw_openssl_error("X509_new(intermediate) failed");
+    }
+    if (X509_set_version(cert.get(), 2) != 1) {
+        throw_openssl_error("X509_set_version(intermediate) failed");
+    }
+    set_certificate_serial(cert.get(), serial);
+    set_validity_window(cert.get(), not_before, not_after);
+    if (X509_set_subject_name(cert.get(), subject) != 1) {
+        throw_openssl_error("X509_set_subject_name(intermediate) failed");
+    }
+    if (X509_set_issuer_name(cert.get(), X509_get_subject_name(issuer_cert)) != 1) {
+        throw_openssl_error("X509_set_issuer_name(intermediate) failed");
+    }
+    if (X509_set_pubkey(cert.get(), pubkey) != 1) {
+        throw_openssl_error("X509_set_pubkey(intermediate) failed");
+    }
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer_cert, cert.get(), nullptr, nullptr, 0);
+    add_extension(cert.get(), &ctx, NID_basic_constraints,
+                  "critical,CA:TRUE,pathlen:" + std::to_string(options.path_length));
+    add_extension(cert.get(), &ctx, NID_key_usage, "critical,keyCertSign,cRLSign");
+    add_extension(cert.get(), &ctx, NID_subject_key_identifier, "hash");
+    add_extension(cert.get(), &ctx, NID_authority_key_identifier, "keyid:always");
+    add_certificate_policies(cert.get(), options.policy_oids);
+    return cert;
+}
+
+/// Parses a PEM CSR and checks its self-signature. Throws
+/// `std::invalid_argument` naming `who` when it does not parse, has no
+/// public key, or its signature does not verify.
+[[nodiscard]] inline auto parse_verified_csr(const std::string& csr_pem, const char* who)
+    -> x509_req_ptr {
+    auto bio = make_bio();
+    BIO_write(bio.get(), csr_pem.data(), static_cast<int>(csr_pem.size()));
+    x509_req_ptr req{PEM_read_bio_X509_REQ(bio.get(), nullptr, nullptr, nullptr)};
+    if (!req) {
+        ERR_clear_error();
+        throw std::invalid_argument(std::string("certificate_authority::") + who +
+                                    ": unparseable CSR PEM");
+    }
+    evp_pkey_ptr pubkey{X509_REQ_get_pubkey(req.get())};
+    if (!pubkey) {
+        ERR_clear_error();
+        throw std::invalid_argument(std::string("certificate_authority::") + who +
+                                    ": CSR has no public key");
+    }
+    if (X509_REQ_verify(req.get(), pubkey.get()) != 1) {
+        ERR_clear_error();
+        throw std::invalid_argument(std::string("certificate_authority::") + who +
+                                    ": CSR self-signature does not verify");
+    }
+    return req;
+}
+
+/// An ASN1_TIME as time_t (UTC).
+[[nodiscard]] inline auto asn1_time_to_time_t(const ASN1_TIME* time) -> std::time_t {
+    std::tm tm{};
+    if (ASN1_TIME_to_tm(time, &tm) != 1) {
+        throw_openssl_error("ASN1_TIME_to_tm failed");
+    }
+    return timegm(&tm);
+}
+
+/// Parses every certificate in a PEM bundle, in order. Throws
+/// `std::invalid_argument` naming `what` when a block does not parse.
+[[nodiscard]] inline auto parse_pem_bundle(const std::string& pem, const char* what)
+    -> std::vector<x509_ptr> {
+    std::vector<x509_ptr> out;
+    auto bio = make_bio();
+    BIO_write(bio.get(), pem.data(), static_cast<int>(pem.size()));
+    while (true) {
+        x509_ptr cert{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+        if (!cert) {
+            break;
+        }
+        out.push_back(std::move(cert));
+    }
+    // PEM_read_bio_X509 ends the bundle with "no start line"; anything else
+    // is a malformed block.
+    const auto err = ERR_peek_last_error();
+    if (ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE) {
+        ERR_clear_error();
+    } else if (err != 0) {
+        ERR_clear_error();
+        throw std::invalid_argument(std::string("certificate_authority: unparseable ") + what);
+    }
+    return out;
+}
+
 }  // namespace raft::testing::detail
 
 namespace raft::testing {
@@ -658,6 +865,9 @@ struct certificate_authority::impl {
     detail::evp_pkey_ptr placeholder;
     detail::x509_ptr ca_cert;
     std::string root_pem;
+    /// The issuers of `ca_cert` up to the root, nearest first; empty for a
+    /// root. Appended after `root_pem` in every chain this CA hands out.
+    std::string issuer_chain_pem;
 
     mutable std::mutex mutex;
 
@@ -726,6 +936,72 @@ struct certificate_authority::impl {
         root_pem = detail::serialize_cert(ca_cert.get());
     }
 
+    /// Makes this CA an intermediate under `chain_pem` (see
+    /// `certificate_authority::from_existing`'s three-argument form).
+    void set_issuer_chain(const std::string& chain_pem) {
+        auto chain = detail::parse_pem_bundle(chain_pem, "issuer chain PEM");
+        if (chain.empty()) {
+            throw std::invalid_argument("certificate_authority: empty issuer chain");
+        }
+        if (X509_check_issued(chain.front().get(), ca_cert.get()) != X509_V_OK) {
+            throw std::invalid_argument(
+                "certificate_authority: the issuer chain's first certificate did not issue the "
+                "CA certificate");
+        }
+        issuer_chain_pem.clear();
+        for (const auto& cert : chain) {
+            issuer_chain_pem += detail::serialize_cert(cert.get());
+        }
+    }
+
+    [[nodiscard]] auto chain_suffix() const -> std::string { return root_pem + issuer_chain_pem; }
+
+    /// Refuses a subordinate CA whose validity would end after this CA's.
+    void check_within_own_validity(const intermediate_options& options) const {
+        const auto not_after = options.not_before + options.validity;
+        const auto own_end = detail::asn1_time_to_time_t(X509_get0_notAfter(ca_cert.get()));
+        if (std::chrono::system_clock::to_time_t(not_after) > own_end) {
+            throw std::invalid_argument(
+                "certificate_authority: an intermediate's validity may not end after the issuing "
+                "CA's");
+        }
+    }
+
+    /// Signs and records a subordinate CA certificate for `pubkey`.
+    [[nodiscard]] auto sign_intermediate(X509_NAME* subject, EVP_PKEY* pubkey,
+                                         const intermediate_options& options) -> pem_material {
+        check_within_own_validity(options);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto serial = next_serial();
+        auto cert = detail::build_unsigned_intermediate(
+            ca_cert.get(), subject, pubkey, options, options.not_before,
+            options.not_before + options.validity, serial);
+        sign_cert(cert.get());
+
+        pem_material out;
+        out.certificate_pem = detail::serialize_cert(cert.get());
+        out.chain_pem = out.certificate_pem + chain_suffix();
+        out.serial = serial;
+        issued_serials.insert(serial);
+        return out;
+    }
+
+    [[nodiscard]] auto issue_intermediate(const intermediate_options& options) -> pem_material {
+        check_within_own_validity(options);
+        auto key = detail::generate_key(options.algorithm);
+        auto subject = detail::build_name(options.subject);
+        auto out = sign_intermediate(subject.get(), key.get(), options);
+        out.private_key_pem = detail::serialize_key(key.get());
+        return out;
+    }
+
+    [[nodiscard]] auto sign_intermediate_csr(const std::string& csr_pem,
+                                             const intermediate_options& options) -> pem_material {
+        auto req = detail::parse_verified_csr(csr_pem, "sign_intermediate_csr");
+        detail::evp_pkey_ptr pubkey{X509_REQ_get_pubkey(req.get())};
+        return sign_intermediate(X509_REQ_get_subject_name(req.get()), pubkey.get(), options);
+    }
+
     /// Signs a finished certificate with the CA key, wherever it is.
     void sign_cert(X509* cert) const {
         if (external) {
@@ -762,13 +1038,13 @@ struct certificate_authority::impl {
         auto cert = detail::build_unsigned_leaf_cert(
             ca_cert.get(), subject_name.get(), leaf_key.get(), options.dns_names,
             options.ip_addresses, options.uri_names, options.server_auth, options.client_auth,
-            not_before, not_after, serial);
+            not_before, not_after, serial, options.policy_oids);
         sign_cert(cert.get());
 
         pem_material out;
         out.certificate_pem = detail::serialize_cert(cert.get());
         out.private_key_pem = detail::serialize_key(leaf_key.get());
-        out.chain_pem = out.certificate_pem + root_pem;
+        out.chain_pem = out.certificate_pem + chain_suffix();
         out.serial = serial;
 
         issued_serials.insert(serial);
@@ -803,21 +1079,8 @@ struct certificate_authority::impl {
 
     [[nodiscard]] auto sign_csr(const std::string& csr_pem, const csr_signing_options& options)
         -> pem_material {
-        auto bio = detail::make_bio();
-        BIO_write(bio.get(), csr_pem.data(), static_cast<int>(csr_pem.size()));
-        detail::x509_req_ptr req{PEM_read_bio_X509_REQ(bio.get(), nullptr, nullptr, nullptr)};
-        if (!req) {
-            throw std::invalid_argument("certificate_authority::sign_csr: unparseable CSR PEM");
-        }
-
+        auto req = detail::parse_verified_csr(csr_pem, "sign_csr");
         detail::evp_pkey_ptr pubkey{X509_REQ_get_pubkey(req.get())};
-        if (!pubkey) {
-            throw std::invalid_argument("certificate_authority::sign_csr: CSR has no public key");
-        }
-        if (X509_REQ_verify(req.get(), pubkey.get()) != 1) {
-            throw std::invalid_argument(
-                "certificate_authority::sign_csr: CSR self-signature does not verify");
-        }
 
         std::lock_guard<std::mutex> lock(mutex);
 
@@ -826,12 +1089,12 @@ struct certificate_authority::impl {
         auto cert = detail::build_unsigned_leaf_cert(
             ca_cert.get(), X509_REQ_get_subject_name(req.get()), pubkey.get(), options.dns_names,
             options.ip_addresses, options.uri_names, options.server_auth, options.client_auth, now,
-            now + options.validity, serial);
+            now + options.validity, serial, options.policy_oids);
         sign_cert(cert.get());
 
         pem_material out;
         out.certificate_pem = detail::serialize_cert(cert.get());
-        out.chain_pem = out.certificate_pem + root_pem;
+        out.chain_pem = out.certificate_pem + chain_suffix();
         out.serial = serial;
 
         issued_serials.insert(serial);

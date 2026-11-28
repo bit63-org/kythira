@@ -57,6 +57,26 @@ struct ca_options {
     std::chrono::seconds validity{std::chrono::hours(24 * 365)};
 };
 
+/// Options for `certificate_authority::issue_intermediate`: a subordinate CA
+/// whose certificate this CA signs. An offline root issues an online
+/// intermediate for ordinary certificates and a bootstrap intermediate for
+/// bootstrap identity certificates (`raft/bootstrap_identity.hpp`,
+/// `.kiro/specs/az-cold-start/` Requirements 3.4 and 9.4).
+struct intermediate_options {
+    distinguished_name subject{.common_name = "Kythira Intermediate CA"};
+    key_algorithm algorithm{key_algorithm::ecdsa_p256};
+    /// A minute in the past by default; see `leaf_certificate_options`.
+    std::chrono::system_clock::time_point not_before{std::chrono::system_clock::now() -
+                                                     std::chrono::minutes(1)};
+    std::chrono::seconds validity{std::chrono::hours(24 * 365)};
+    /// basicConstraints pathLenConstraint: 0 lets it issue only leaves.
+    int path_length{0};
+    /// certificatePolicies, dotted decimal. A verifier that requires a
+    /// policy (X509_V_FLAG_EXPLICIT_POLICY) then accepts only chains whose
+    /// every CA certificate names it.
+    std::vector<std::string> policy_oids;
+};
+
 /// A CA key that signs somewhere else, such as on a PKCS#11 token
 /// (raft/pkcs11_ca_key.hpp): `certificate_authority::from_external` uses it
 /// for every certificate and CRL, and never holds the private key.
@@ -86,6 +106,10 @@ struct leaf_certificate_options {
     std::chrono::system_clock::time_point not_before{std::chrono::system_clock::now() -
                                                      std::chrono::minutes(1)};
     std::chrono::seconds validity{std::chrono::hours(24 * 30)};
+    /// certificatePolicies, dotted decimal ("2.25.<n>"); none by default.
+    /// Bootstrap identity certificates carry
+    /// `raft::testing::bootstrap::policy_oid`.
+    std::vector<std::string> policy_oids;
 };
 
 /// PEM-encoded output of a certificate issuance call.
@@ -111,6 +135,7 @@ struct csr_signing_options {
     bool server_auth{true};
     bool client_auth{false};
     std::chrono::seconds validity{std::chrono::hours(24 * 30)};
+    std::vector<std::string> policy_oids;  ///< See `leaf_certificate_options::policy_oids`.
 };
 
 /// Output of `generate_key_and_csr()`: a freshly generated private key plus a CSR
@@ -133,9 +158,32 @@ public:
     certificate_authority(certificate_authority&&) noexcept;
     certificate_authority& operator=(certificate_authority&&) noexcept;
 
-    /// Returns the root CA certificate as PEM text. No accessor exposes the CA's
-    /// private key in PEM form — it is consumed internally for signing only.
+    /// Returns this CA's own certificate as PEM text: the root for a root CA,
+    /// the intermediate's certificate for one built with an issuer chain. No
+    /// accessor exposes the CA's private key in PEM form — it is consumed
+    /// internally for signing only.
     [[nodiscard]] auto root_certificate_pem() const -> const std::string&;
+
+    /// This CA's certificate followed by its issuers up to the root, PEM-
+    /// concatenated: what every certificate it issues carries after itself
+    /// in `pem_material::chain_pem`. Just the root for a root CA.
+    [[nodiscard]] auto ca_chain_pem() const -> std::string;
+
+    /// Issues a subordinate CA certificate with a fresh key. Its
+    /// `chain_pem` is the intermediate followed by `ca_chain_pem()`, which
+    /// is what `from_existing(cert, key, issuer_chain)` takes back (minus the
+    /// intermediate itself). Throws `std::invalid_argument` when its validity
+    /// would end after this CA's own, or for a bad policy OID or a negative
+    /// path length. The serial is recorded, so `revoke()` accepts it.
+    [[nodiscard]] auto issue_intermediate(intermediate_options options) -> pem_material;
+
+    /// As `issue_intermediate`, for a key that already exists elsewhere (a
+    /// CA cluster's own, an HSM's): the subject and public key come from
+    /// the CSR, whose self-signature is checked; `options.subject` and
+    /// `options.algorithm` are unused, and `private_key_pem` is empty. How
+    /// an offline root signs an intermediate it never sees the key of.
+    [[nodiscard]] auto sign_intermediate_csr(std::string csr_pem, intermediate_options options)
+        -> pem_material;
 
     /// Issues a leaf certificate signed by this instance's root CA. Throws
     /// `std::invalid_argument` when `dns_names`, `ip_addresses` and `uri_names`
@@ -180,6 +228,13 @@ public:
     [[nodiscard]] static auto from_existing(std::string ca_cert_pem, std::string ca_key_pem)
         -> certificate_authority;
 
+    /// As above for an intermediate: `issuer_chain_pem` holds the issuers of
+    /// `ca_cert_pem`, nearest first, up to and including the root. Throws
+    /// `std::invalid_argument` when the chain does not parse, is empty, or
+    /// its first certificate did not issue `ca_cert_pem`.
+    [[nodiscard]] static auto from_existing(std::string ca_cert_pem, std::string ca_key_pem,
+                                            std::string issuer_chain_pem) -> certificate_authority;
+
     /// Constructs a `certificate_authority` whose root key signs elsewhere
     /// (`external_ca_key`); `ca_cert_pem` holds its public half. Every
     /// signature is checked against that certificate, and a first CRL is
@@ -187,6 +242,11 @@ public:
     /// `std::invalid_argument`. EC (P-256, P-384) and RSA keys.
     [[nodiscard]] static auto from_external(std::string ca_cert_pem, external_ca_key key)
         -> certificate_authority;
+
+    /// As above for an intermediate whose key signs elsewhere; the chain
+    /// is checked as `from_existing`'s is.
+    [[nodiscard]] static auto from_external(std::string ca_cert_pem, external_ca_key key,
+                                            std::string issuer_chain_pem) -> certificate_authority;
 
     /// A self-signed root certificate (PEM) for the key whose public half is
     /// `public_key_pem` (SubjectPublicKeyInfo), signed through `key`: how a
@@ -220,6 +280,19 @@ private:
 
     explicit certificate_authority(std::unique_ptr<impl> existing_impl);
 };
+
+/// The policy OIDs a PEM certificate's certificatePolicies extension names,
+/// dotted decimal, in order; empty when it has none. Throws
+/// `std::invalid_argument` on unparseable PEM or an undecodable extension.
+[[nodiscard]] auto certificate_policy_oids(const std::string& cert_pem) -> std::vector<std::string>;
+
+/// A PEM certificate's notBefore and notAfter. Throws
+/// `std::invalid_argument` on unparseable PEM.
+struct certificate_validity {
+    std::chrono::system_clock::time_point not_before;
+    std::chrono::system_clock::time_point not_after;
+};
+[[nodiscard]] auto read_certificate_validity(const std::string& cert_pem) -> certificate_validity;
 
 /// Fixture defined in `tests/ca_test_fixture.hpp`; forward-declared here only so
 /// `temp_cert_files` can grant it access to `replace_atomically()`.
