@@ -276,6 +276,46 @@ grants and roughly one more bundle.
 Applying this bundle to the live CI role, and the first real runs, need
 Clark's go-ahead (spec task 7).
 
+## The `cloudhsm-interop` bundle
+
+Grants what `.github/workflows/hsm-cloudhsm-interop.yml` and
+`scripts/hsm-cloudhsm/` need for one CloudHSM interoperability run
+(`.kiro/specs/hsm-independent-layers/` task 8, Requirement 10.5): a VPC
+with one public subnet, a CloudHSM cluster with one HSM, and one Ubuntu
+instance that runs `hsm_cloudhsm_interop_test` against both the split
+virtual HSM and the CloudHSM token. Teardown deletes all of it, including
+the cluster's backups, and reports the HSM-hours billed.
+
+```sh
+scripts/ci-cloud-credentials/aws/provision-oidc-role.sh \
+    --github-org <org> --github-repo <repo> \
+    --bundles <every bundle the role already has>,cloudhsm-interop
+gh variable set HSM_CLOUDHSM_INTEROP_ENABLED --body true
+```
+
+The workflow has only a `workflow_dispatch` trigger: no schedule, no pull
+request. **Each run needs Clark's go in his own words**, because CloudHSM
+bills per started HSM-hour (roughly $1.50 to $2 for `hsm2m.medium`;
+check the current price) and a run takes about an hour, most of it
+waiting for the HSM to become active.
+
+| `Sid` | Resource | Why |
+|---|---|---|
+| `CloudHsmInteropCreateTagged` | `*`, conditioned on `aws:RequestTag/kythira:suite` | `CreateCluster` passes the suite's tags in its own `TagList`; nothing else exists yet to scope to. |
+| `CloudHsmInteropOwnedOnly` | `*`, conditioned on `aws:ResourceTag/kythira:suite` | Create the HSM, initialize, and delete the HSM, cluster and backups only for clusters the suite created. |
+| `CloudHsmInteropRead` | `*` | Describe and list calls, read-only. |
+| `CloudHsmInteropUbuntuAmi` | Canonical's public SSM parameters | The current Ubuntu 24.04 AMI id. |
+| `CloudHsmInteropCreate` | `*` | Create the network, security groups, key pair and instance (each tagged on create by `Ec2TagOnCreate`), and the ENI and security group actions CloudHSM performs with the caller's credentials when it creates the cluster. |
+| `CloudHsmInteropDeleteOwnedOnly` | `*`, conditioned on `aws:ResourceTag/kythira:suite` | Terminate and delete only what carries the suite's tag, which every resource gets in its create request. |
+| `CloudHsmInteropServiceLinkedRole` | `*`, conditioned on `iam:AWSServiceName` | CloudHSM's service-linked role, created on the account's first cluster only. |
+
+Not verified until the first run: whether CloudHSM copies the cluster's
+tags onto its backups (if not, `DeleteBackup` is refused and teardown
+fails loudly, naming the backup), and whether `DeleteCluster` removes
+the security group CloudHSM made for the cluster (that group carries no
+suite tag, and the bundle cannot add one, so if it stays, teardown
+reports it and the VPC, neither of which is billed).
+
 ## Instance actions are tag-scoped
 
 No bundle lets CI stop, start, terminate or retag an EC2 instance it did not
@@ -291,6 +331,7 @@ leave a window in which the suite could not clean up its own instance):
 | `ami-build` | `CreateTags`, `StopInstances`, `TerminateInstances` | `kythira:built-by` is `packer`, from the template's `run_tags` |
 | `perf-cloud` | `CreateTags`, `TerminateInstances` | `kythira-perf-run` is present; its value is per-run, so the key is what is checked |
 | `asg-quorum-manager` | `CreateTags`, `StopInstances`, `TerminateInstances` | `kythira:suite` is `aws-asg-quorum-manager` (see the table above) |
+| `cloudhsm-interop` | `TerminateInstances` | `kythira:suite` is `hsm-cloudhsm-interop`, from the `RunInstances` request |
 
 The condition only means something if CI cannot put the tag on someone
 else's instance, so `ec2:CreateTags` is the one action that is scoped
@@ -377,6 +418,7 @@ prefers spot pricing where available):
 | `ec2-quorum-manager` (10 cases, 3-9 node clusters + bastion, ~157 min total) | ≈ $0.10 - $0.30 |
 | `asg-quorum-manager` (one to three `t3.micro`s per case, every ASG at desired capacity 0 between cases) | ≈ cents; not yet measured |
 | `acm-pca` (two short-lived CAs for ~10 min plus 4 certificates; runs on both matrix legs) | ≈ $0.25 per leg; not yet measured |
+| `cloudhsm-interop` (one HSM for about an hour, billed per started HSM-hour, plus a `t3.large` for the same time; dispatch only) | ≈ $2 - $4; teardown prints the HSM-hours |
 | `aws-ec2-launch-options` job, on `ec2-quorum-manager` (6 cases, a few instances each for minutes; `c5.large`/`c6g.medium` for the cluster placement group, else `t3.micro`/`t4g.micro`) | ≈ cents; not yet measured |
 
 IAM itself (roles, policies, instance profiles, the OIDC provider) carries

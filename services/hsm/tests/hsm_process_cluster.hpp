@@ -76,8 +76,16 @@ inline auto slurp(const std::filesystem::path& p) -> std::string {
     return ss.str();
 }
 
+/// The hsm_node binary: $KYTHIRA_HSM_NODE_PATH when set (a run on a host
+/// the test was not built on), else the path the build passed in.
+inline auto hsm_node_path() -> std::string {
+    const char* v = std::getenv("KYTHIRA_HSM_NODE_PATH");  // NOLINT(concurrency-mt-unsafe)
+    return v != nullptr && *v != 0 ? std::string(v) : std::string(HSM_NODE_PATH);
+}
+
 /// Starts hsm_node with `env`, its output appended to `log`.
 inline auto spawn_hsm_node(const std::vector<std::string>& env, const std::string& log) -> pid_t {
+    std::string path = hsm_node_path();
     const pid_t pid = ::fork();
     BOOST_REQUIRE(pid >= 0);
     if (pid == 0) {
@@ -91,9 +99,7 @@ inline auto spawn_hsm_node(const std::vector<std::string>& env, const std::strin
                 const_cast<char*>(e.c_str()));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
         }
         envp.push_back(nullptr);
-        std::array<char*, 2> argv{
-            const_cast<char*>(HSM_NODE_PATH),  // NOLINT(cppcoreguidelines-pro-type-const-cast)
-            nullptr};
+        std::array<char*, 2> argv{path.data(), nullptr};
         ::execve(argv[0], argv.data(), envp.data());
         ::_exit(127);
     }

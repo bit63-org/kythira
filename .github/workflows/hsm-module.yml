@@ -510,10 +510,10 @@ jobs:
             exit 1
           fi
           cmake --build build -j"$(nproc)" --target hsm_node hsm_node_cluster_test \
-            hsm_split_consumers_test hsm_layer_migration_test
+            hsm_split_consumers_test hsm_layer_migration_test hsm_cloudhsm_interop_test
 
       - name: Run the hsm_node tests
-        run: ctest --test-dir build -R '^hsm_(node_(self_test|help|refuses_other_services|cluster_test)|split_consumers_test|layer_migration_test)$' --output-on-failure --no-tests=error
+        run: ctest --test-dir build -R '^hsm_(node_(self_test|help|refuses_other_services|cluster_test)|split_consumers_test|layer_migration_test|cloudhsm_interop_test)$' --output-on-failure --no-tests=error
 
   # Task 11b, Requirement 13.6: the docker-chaos scenario
   # (services/hsm/tests/docker/hsm_chaos_test.cpp) in its layouts,
