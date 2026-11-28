@@ -264,10 +264,10 @@ public:
     }
 
     /// With every member running: initializes the HSM in operator mode
-    /// (k = 2, n = 3) through member 0, unseals every crypto member, creates
-    /// token 1 for the application and sets its PINs. The shares are kept
-    /// in `current`.
-    void initialize(std::chrono::seconds timeout = std::chrono::seconds{120}) {
+    /// (k = 2, n = 3) through member `via` (a crypto node), unseals every
+    /// running crypto member, creates token 1 for the application and sets
+    /// its PINs. The shares are kept in `current`.
+    void initialize(std::chrono::seconds timeout = std::chrono::seconds{120}, std::size_t via = 0) {
         for (std::size_t i = 0; i < size(); ++i) {
             BOOST_REQUIRE_MESSAGE(eventually([&] { return status(i).has_value(); }, timeout),
                                   "member " << i + 1 << " never answered");
@@ -276,7 +276,7 @@ public:
         std::optional<share_set> shares;
         BOOST_REQUIRE(eventually(
             [&] {
-                auto r = admin(0, "POST", "/v1/init", R"({"mode":"operator","k":2,"n":3})");
+                auto r = admin(via, "POST", "/v1/init", R"({"mode":"operator","k":2,"n":3})");
                 if (r && (r->status == 200 || r->status == 201)) {
                     shares = shares_of(*r);
                 }
@@ -285,20 +285,20 @@ public:
             timeout));
         current = *shares;
         for (std::size_t i = 0; i < size(); ++i) {
-            if (crypto(i)) {
+            if (crypto(i) && running(i)) {
                 BOOST_REQUIRE_MESSAGE(unseal(i, current), "member " << i + 1 << " stayed sealed");
             }
         }
         BOOST_REQUIRE(eventually(
             [&] {
-                auto r = admin(0, "POST", "/v1/tokens", R"({"id":1,"label":"alpha"})");
+                auto r = admin(via, "POST", "/v1/tokens", R"({"id":1,"label":"alpha"})");
                 return r && (r->status == 200 || r->status == 201);
             },
             timeout));
-        BOOST_REQUIRE(bind_app(0, timeout));
+        BOOST_REQUIRE(bind_app(via, timeout));
         BOOST_REQUIRE(eventually(
             [&] {
-                auto c = client(0);
+                auto c = client(via);
                 if (!c || cluster_rv(c->init_token(k_cluster_token, k_cluster_so_pin, "alpha")) !=
                               CKR_OK) {
                     return false;
@@ -321,6 +321,9 @@ public:
             },
             timeout);
     }
+
+    /// The application's certificate and key (spiffe://test/app).
+    [[nodiscard]] auto app_files() const -> const test_pki::files& { return _app; }
 
     share_set current;
 
@@ -441,7 +444,7 @@ inline auto ids_of(const std::map<std::string, CK_OBJECT_HANDLE>& m) -> std::set
     return out;
 }
 
-/// Checks that every crypto member lists the same whole pairs, that
+/// Checks that every running crypto member lists the same whole pairs, that
 /// `confirmed` are all among them, and that each pair signs on one crypto
 /// member and verifies on the next. Returns the number of pairs.
 inline auto check_keys(const cluster_driver& cl, const std::set<std::string>& confirmed)
@@ -452,7 +455,7 @@ inline auto check_keys(const cluster_driver& cl, const std::set<std::string>& co
     };
     std::vector<std::size_t> members;  // the ones that answer PKCS#11 calls
     for (std::size_t i = 0; i < cl.size(); ++i) {
-        if (cl.crypto(i)) {
+        if (cl.crypto(i) && cl.running(i)) {
             members.push_back(i);
         }
     }

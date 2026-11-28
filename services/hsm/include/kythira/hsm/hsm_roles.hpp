@@ -156,6 +156,14 @@ struct hsm_role_plan {
     [[nodiscard]] constexpr auto relays_clients() const noexcept -> bool {
         return roles.has(endpoint_role) && !runs_crypto();
     }
+    /// The in-process client for co-located consumers (`hsm.session_layer`
+    /// and `hsm.pkcs11`): only a node that holds the vault can answer a
+    /// PKCS#11 call, so nothing else publishes one, and a consumer beside a
+    /// store-only or endpoint-only node uses `libkythira_pkcs11` or the
+    /// wrapper's network backend instead (Requirement 8.1).
+    [[nodiscard]] constexpr auto publishes_in_process_client() const noexcept -> bool {
+        return runs_crypto();
+    }
     [[nodiscard]] constexpr auto co_located() const noexcept -> bool {
         return roles == all_hsm_roles();
     }

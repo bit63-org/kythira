@@ -41,9 +41,17 @@ builds it to that spec's design. Each task is one PR unless noted.
     of `hsm_node` lands with task 1's roles wiring
   - _Requirements: 6.1-6.5_
 
-- [ ] 5. Consumers in split layouts
+- [x] 5. Consumers in split layouts
   - `hsm.client` only from crypto nodes; KMS, CA, Kinesis and IAM tests
     against co-located and remote crypto nodes
+  - `hsm_role_plan::publishes_in_process_client` gates `hsm.session_layer`
+    and `hsm.pkcs11` (checked for every role set); `hsm_split_consumers_test`
+    runs the consumer scenario of core's wrapper (CA root on the token,
+    OIDC RS256/ES256 JWS, RSA-OAEP and envelope data keys as Kinesis and
+    the KMS seal them) against three store-only members, a crypto-only
+    node and an endpoint: through the endpoint, on the crypto node's
+    listener, and on a crypto layer in the consumer's process over the
+    store API (done)
   - _Requirements: 8.1, 8.2, 10.1_
 
 - [ ] 6. Migration path tests
