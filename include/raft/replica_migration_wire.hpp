@@ -462,4 +462,58 @@ struct peer_view {
     return true;
 }
 
+/// Where an in-place store move goes (Kinesis
+/// `POST .../admin/store-move`, DynamoDB `store-move`): `{"to":"local"}`
+/// or `{"to":"volume","segment_node":"<id>"}`, with an optional
+/// `"max_fence_bytes"`.
+struct store_move_request {
+    enum class destination : std::uint8_t {
+        local,
+        volume
+    };
+    destination _to = destination::local;
+    /// For `volume`: the segment node (its id in the service's segment
+    /// node list); empty lets placement choose.
+    std::string _segment_node;
+    /// The fence bound in bytes; 0 keeps the default.
+    std::uint64_t _max_fence_bytes = 0;
+};
+
+[[nodiscard]] inline auto parse_store_move_request(std::string_view body, std::string& why)
+    -> std::optional<store_move_request> {
+    namespace d = detail;
+    auto o = d::parse_object(body, why);
+    if (!o) {
+        return std::nullopt;
+    }
+    store_move_request r;
+    const auto to = d::string_at(*o, "to");
+    if (!to || (*to != "local" && *to != "volume")) {
+        why = "\"to\" must be \"local\" or \"volume\"";
+        return std::nullopt;
+    }
+    r._to = *to == "local" ? store_move_request::destination::local
+                           : store_move_request::destination::volume;
+    const auto node = d::string_at(*o, "segment_node");
+    if (!node) {
+        why = "\"segment_node\" must be a string";
+        return std::nullopt;
+    }
+    r._segment_node = *node;
+    if (!r._segment_node.empty() && r._to == store_move_request::destination::local) {
+        why = "\"segment_node\" goes with \"to\":\"volume\"";
+        return std::nullopt;
+    }
+    if (const auto* b = o->if_contains("max_fence_bytes")) {
+        const auto* u = b->if_uint64();
+        const auto* i = b->if_int64();
+        if (u == nullptr && (i == nullptr || *i <= 0)) {
+            why = "\"max_fence_bytes\" must be a positive number";
+            return std::nullopt;
+        }
+        r._max_fence_bytes = u != nullptr ? *u : static_cast<std::uint64_t>(*i);
+    }
+    return r;
+}
+
 }  // namespace kythira::replica_migration
