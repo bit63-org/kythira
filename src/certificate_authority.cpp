@@ -29,12 +29,26 @@ auto certificate_authority::from_existing(std::string ca_cert_pem, std::string c
         std::make_unique<impl>(std::move(ca_cert_pem), std::move(ca_key_pem)));
 }
 
+auto certificate_authority::from_existing(std::string ca_cert_pem, std::string ca_key_pem,
+                                          std::string issuer_chain_pem) -> certificate_authority {
+    auto state = std::make_unique<impl>(std::move(ca_cert_pem), std::move(ca_key_pem));
+    state->set_issuer_chain(issuer_chain_pem);
+    return certificate_authority(std::move(state));
+}
+
 auto certificate_authority::from_external(std::string ca_cert_pem, external_ca_key key)
     -> certificate_authority {
     certificate_authority ca(std::make_unique<impl>(ca_cert_pem, std::move(key)));
     // A first signature, checked against the certificate: a key that is not
     // the certificate's fails here rather than at the first issuance.
     (void)ca.crl_pem();
+    return ca;
+}
+
+auto certificate_authority::from_external(std::string ca_cert_pem, external_ca_key key,
+                                          std::string issuer_chain_pem) -> certificate_authority {
+    auto ca = from_external(std::move(ca_cert_pem), std::move(key));
+    ca._impl->set_issuer_chain(issuer_chain_pem);
     return ca;
 }
 
@@ -60,6 +74,19 @@ auto certificate_authority::make_external_root(const ca_options& options,
 
 auto certificate_authority::root_certificate_pem() const -> const std::string& {
     return _impl->root_pem;
+}
+
+auto certificate_authority::ca_chain_pem() const -> std::string {
+    return _impl->chain_suffix();
+}
+
+auto certificate_authority::issue_intermediate(intermediate_options options) -> pem_material {
+    return _impl->issue_intermediate(options);
+}
+
+auto certificate_authority::sign_intermediate_csr(std::string csr_pem, intermediate_options options)
+    -> pem_material {
+    return _impl->sign_intermediate_csr(csr_pem, options);
 }
 
 auto certificate_authority::issue(leaf_certificate_options options) -> pem_material {
@@ -110,6 +137,35 @@ auto certificate_authority::export_root_material() const -> pem_material {
 auto certificate_authority::sign_csr(std::string csr_pem, csr_signing_options options)
     -> pem_material {
     return _impl->sign_csr(csr_pem, options);
+}
+
+namespace {
+
+[[nodiscard]] auto parse_one_certificate(const std::string& cert_pem, const char* who)
+    -> detail::x509_ptr {
+    auto bio = detail::make_bio();
+    BIO_write(bio.get(), cert_pem.data(), static_cast<int>(cert_pem.size()));
+    detail::x509_ptr cert{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+    if (!cert) {
+        ERR_clear_error();
+        throw std::invalid_argument(std::string(who) + ": unparseable certificate PEM");
+    }
+    return cert;
+}
+
+}  // namespace
+
+auto certificate_policy_oids(const std::string& cert_pem) -> std::vector<std::string> {
+    auto cert = parse_one_certificate(cert_pem, "certificate_policy_oids");
+    return detail::certificate_policies_of(cert.get());
+}
+
+auto read_certificate_validity(const std::string& cert_pem) -> certificate_validity {
+    auto cert = parse_one_certificate(cert_pem, "read_certificate_validity");
+    return {.not_before = std::chrono::system_clock::from_time_t(
+                detail::asn1_time_to_time_t(X509_get0_notBefore(cert.get()))),
+            .not_after = std::chrono::system_clock::from_time_t(
+                detail::asn1_time_to_time_t(X509_get0_notAfter(cert.get())))};
 }
 
 namespace detail_testing {
