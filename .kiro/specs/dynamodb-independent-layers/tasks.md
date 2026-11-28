@@ -120,19 +120,67 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     failing over to the voter when the front end alone stops (the
     gateway role's migration paths, ahead of task 8).
 
-- [ ] 6. Change log on remote volumes
+- [x] 6. Change log on remote volumes
   - `change_log` on `segment_store*`; DynamoDB volume assignment in its
     catalog; records sealed before append for encrypted tables
   - _Requirements: 7.1, 7.2, 9.1-9.3_
+  - Status: built.
+    - Roles: `data` without `segments` keeps its change log in one volume
+      on a segment node in `KYTHIRA_DYNAMODB_SEGMENT_NODES`
+      (`id=host:port[@group],...`, the Kinesis format); `segments` alone
+      is a segment node, listed there under its `KYTHIRA_DYNAMODB_NODE_ID`,
+      holding the volumes placed on it under `KYTHIRA_DYNAMODB_DATA_DIR`
+      and serving them on `POST /_kythira/dynamodb/v1/volume`, signed with
+      the forward secret over path and body (`segment_node.hpp`, core's
+      `segment_volume_service` and `remote_segment_store`). Volume ids are
+      `dynamodb-<node id>`, so a segment node can be the same machine as
+      Kinesis's (7.2). The settings check refuses too few segment nodes for
+      the founding voters to have one each.
+    - Placement: a founding voter's first volume is the settings'
+      placement (`initial_volume_assignments`, the same on every node); a
+      joining node's goes on a segment node the founders do not use, if
+      there is one. The catalog keeps each replica's record (`assign_volume`,
+      catalog command format 17, `\0...volume/<node id>`), changed only by
+      an epoch compare-and-set. Each data node publishes the volume it
+      opened; the catalog leader runs core's `volume_replacer`
+      (`segment_volume_keeper.hpp`, lifted out of Kinesis's keeper, which
+      now uses it) and moves the volumes of a segment node silent for
+      `KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS` (60 s) to one that answers
+      at the next epoch, fencing the old writer.
+    - Loss: a replica whose volume does not answer stops applying (the
+      store throws; the halted group retries), hands each group it leads to
+      another voter, and answers `GET /` (and kythira_node's health) 503
+      with the reason. One whose record moved saves it in
+      `dynamodb-volume.json` and says so until it restarts into the new
+      volume. There the group's state names records of the open stream the
+      empty volume lacks, so before its next append, split or Streams read
+      it fetches that segment from a peer (`segment_info` op, then the
+      existing `segment` fetch by digest) and truncates what it has not
+      applied; sealed segments come back lazily as before.
+    - Sealing (9.2): records of an encrypted table are sealed in the state
+      machine before `segment_store::append`, whatever the store, so a
+      segment node holds only ciphertext
+      (`dynamodb_table_keys_test`'s `change_records_of_an_encrypted_table_
+      are_sealed`). Streams reads go through `read_changes` at the leader
+      (7.3), unchanged.
+    - Tests: `dynamodb_segment_layer_test` (three data nodes on four
+      segment nodes in process: placement, the catalog records, every
+      acknowledged write read back through Streams, and a lost segment node
+      replaced by the spare while writes go on); `dynamodb_change_log_test`
+      (a replaced volume fetches the open stream from a peer before it
+      appends, and refuses a write it cannot fill rather than leave a
+      hole); `dynamodb_catalog_test` (the compare-and-set);
+      `dynamodb_gateway_test` (the settings, and health with a reason);
+      `kinesis_volume_keeper_test` unchanged over the shared replacer.
 
 - [ ] 7. Migration operations
   - `evacuate` for the data role with per-voter range handling; in-place
     store move for the change log; refuse to start without `data` while
     holding replicas
   - _Requirements: 11.1, 11.2_
-  - Status: everything but the store move is built; the store move waits
-    on task 6, since until the change log is on a `segment_store` with a
-    volume to move to there is nowhere to move it.
+  - Status: everything but the store move is built; the store move,
+    which task 6 made possible (the change log is on a `segment_store`
+    with a volume record in the catalog), is next.
     - Evacuation runs core's `replica_evacuator` (Kinesis task 13) on each
       data node over the groups it leads (`migration_admin.hpp` in the
       daemon). The calls are `POST /_kythira/dynamodb/v1/admin/<op>`,

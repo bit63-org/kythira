@@ -93,6 +93,14 @@ inline constexpr std::string_view k_admin_prefix = k_migration_admin_prefix;
     return data_dir / "dynamodb-peers.json";
 }
 
+/// Where a data node without the `segments` role keeps the change log
+/// volume record the catalog moved it to (task 6), so a restart opens the
+/// new volume.
+[[nodiscard]] inline auto volume_assignment_path(const std::filesystem::path& data_dir)
+    -> std::filesystem::path {
+    return data_dir / "dynamodb-volume.json";
+}
+
 /// Where a joining node keeps the split id range it claimed.
 [[nodiscard]] inline auto id_range_path(const std::filesystem::path& data_dir)
     -> std::filesystem::path {
@@ -153,7 +161,8 @@ inline void forget_release(const gateway_config& cfg) {
     }
     // The replicas and everything that only means something with them. The
     // id range reservation stays: ranges are never reused.
-    for (const auto* sub : {"raft", "engine", "snapshots", "change-log", "layout.json"}) {
+    for (const auto* sub :
+         {"raft", "engine", "snapshots", "change-log", "layout.json", "dynamodb-volume.json"}) {
         std::filesystem::remove_all(dir / sub, ec);
         if (ec) {
             return "cannot delete " + (dir / sub).string() + ": " + ec.message();

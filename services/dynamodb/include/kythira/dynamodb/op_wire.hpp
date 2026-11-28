@@ -122,6 +122,11 @@ enum class op_tag : std::uint8_t {
     /// in the group's range. Served only when that route is current here
     /// (`check_route`); else answered `stale_epoch` or `unknown_group`.
     routed = 16,
+    /// The descriptor of a change log segment this node holds, digest
+    /// included, for a peer whose change log volume was replaced
+    /// (.kiro/specs/dynamodb-independent-layers/ task 6) and must fetch the
+    /// open stream's active segment without a snapshot naming it.
+    segment_info = 17,
 };
 
 /// The answer tags.

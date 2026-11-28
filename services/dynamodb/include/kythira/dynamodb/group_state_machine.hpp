@@ -60,11 +60,13 @@ public:
     /// The node's change record store and segment fetcher, handed to the
     /// item group this opens (task 15, `change_log.hpp`).
     auto set_change_log(kythira::segment_store* store,
-                        typename items_type::change_log_fetcher fetch = {}) -> void {
+                        typename items_type::change_log_fetcher fetch = {},
+                        typename items_type::change_log_tail_fetcher fetch_tail = {}) -> void {
         _log = store;
         _fetch = std::move(fetch);
+        _fetch_tail = std::move(fetch_tail);
         if (_items) {
-            _items->set_change_log(_log, _fetch);
+            _items->set_change_log(_log, _fetch, _fetch_tail);
         }
     }
 
@@ -84,7 +86,7 @@ public:
         } else {
             _items.emplace();
             _catalog.reset();
-            _items->set_change_log(_log, _fetch);
+            _items->set_change_log(_log, _fetch, _fetch_tail);
             _items->set_sealer(_sealer);
             _items->open(engine, range);
         }
@@ -239,6 +241,7 @@ private:
     std::optional<items_type> _items;
     kythira::segment_store* _log = nullptr;
     typename items_type::change_log_fetcher _fetch;
+    typename items_type::change_log_tail_fetcher _fetch_tail;
     item_sealer _sealer;
 };
 

@@ -87,12 +87,21 @@
 /// | `KYTHIRA_DYNAMODB_FRONT_END_NODES` | | `host:port,...`: the front ends a gateway without the
 /// front_end role hands its calls to |
 /// | `KYTHIRA_DYNAMODB_DRAIN_TIMEOUT_MS` | `10000` | how long a drain lets requests finish |
+/// | `KYTHIRA_DYNAMODB_SEGMENT_NODES` | | `id=host:port[@group],...`: the segment nodes that
+/// hold data nodes' change log volumes |
+/// | `KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS` | `60000` | how long a segment node may stay
+/// silent before its volumes move (at least 1000) |
 ///
 /// `KYTHIRA_DYNAMODB_ROLES` (.kiro/specs/dynamodb-independent-layers/
 /// task 1) is a `,`-separated subset of `gateway`, `front_end`, `data` and
 /// `segments`. Unset, a node runs all four, exactly as before. `data`
-/// needs `segments` (the change log stays on the data node until segment
-/// volumes exist). With `data`, the node is a Raft voter that runs the
+/// with `segments` keeps the change log in its own data directory; `data`
+/// without it keeps the change log in a volume on a segment node in
+/// `KYTHIRA_DYNAMODB_SEGMENT_NODES` (task 6), and `segments` alone is such
+/// a segment node: listed there under its `KYTHIRA_DYNAMODB_NODE_ID`, it
+/// holds the volumes placed on it in its data directory and serves them on
+/// `POST /_kythira/dynamodb/v1/volume`, signed with the forward secret, and
+/// nothing else. With `data`, the node is a Raft voter that runs the
 /// leader-side workers and takes ops forwarded from the other nodes. Without
 /// it, the node holds no replica: no `PEERS`, and a front end learns the
 /// routes from the data nodes in `KYTHIRA_DYNAMODB_DATA_NODES` and sends
@@ -186,6 +195,7 @@
 #include <raft/layer_identity.hpp>
 #include <raft/layer_roles.hpp>
 #include <raft/logger.hpp>
+#include <raft/segment_volume_placement.hpp>
 #include <raft/static_key_authorizer.hpp>
 #include <raft/static_or_iam_authorizer.hpp>
 
@@ -240,6 +250,14 @@ struct cluster_config {
     /// `KYTHIRA_DYNAMODB_DISCARD_REPLICAS`: start without the data role
     /// even though replicas are held here, deleting them.
     bool discard_replicas = false;
+    /// The segment layer (`KYTHIRA_DYNAMODB_SEGMENT_NODES`,
+    /// .kiro/specs/dynamodb-independent-layers/ task 6): where a data node
+    /// without the `segments` role keeps its change log, in one volume on
+    /// one of these, and which a segment node finds itself in.
+    std::vector<kythira::segment_node_info> segment_nodes;
+    /// How long a segment node may stay silent before the catalog leader
+    /// moves the volumes on it (`KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS`).
+    std::chrono::milliseconds volume_replace_after{60000};
     std::string raft_bind = "0.0.0.0";
     std::uint16_t raft_port = 7000;
     /// Every other voter's gateway listener, for forwarded ops (and this
@@ -629,11 +647,14 @@ inline constexpr std::string_view k_gateway_env_help =
     "                                        range (2500, 5000)\n"
     "  KYTHIRA_DYNAMODB_ROLES                layers this node runs: all four\n"
     "                                        (gateway,front_end,data,segments, the\n"
-    "                                        default), or data,segments with any\n"
+    "                                        default), or data (with segments, or\n"
+    "                                        without it on SEGMENT_NODES) with any\n"
     "                                        of gateway and front_end, or those two\n"
     "                                        without data (front_end needs\n"
     "                                        DATA_NODES, gateway alone\n"
-    "                                        FRONT_END_NODES)\n"
+    "                                        FRONT_END_NODES), or segments alone\n"
+    "                                        (a segment node: NODE_ID in\n"
+    "                                        SEGMENT_NODES, DATA_DIR)\n"
     "  KYTHIRA_DYNAMODB_DATA_NODES           host:port,... data nodes' gateways a\n"
     "                                        front end without the data role asks\n"
     "                                        for routes first\n"
@@ -643,11 +664,23 @@ inline constexpr std::string_view k_gateway_env_help =
     "                                        without the front_end role hands its\n"
     "                                        calls to\n"
     "  KYTHIRA_DYNAMODB_DRAIN_TIMEOUT_MS     how long a drain lets requests finish\n"
-    "                                        (10000)\n";
+    "                                        (10000)\n"
+    "  KYTHIRA_DYNAMODB_SEGMENT_NODES        id=host:port[@group],... the segment\n"
+    "                                        nodes holding the change log volumes\n"
+    "                                        of data nodes without segments\n"
+    "  KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS  how long a segment node may stay\n"
+    "                                        silent before its volumes move\n"
+    "                                        (60000, at least 1000)\n";
 
 /// The header `GET /` and a data node's refusals carry the node's role set
 /// in.
 inline constexpr std::string_view k_roles_header = "x-kythira-roles";
+
+/// Where a segment node serves the volumes of data nodes without the
+/// `segments` role (.kiro/specs/dynamodb-independent-layers/ task 6): `POST`,
+/// the body one `segment_volume_service` request, signed with the forward
+/// secret over the path and body (`path_signed_text`).
+inline constexpr std::string_view k_volume_path = "/_kythira/dynamodb/v1/volume";
 
 /// Where a data node serves the live migration calls
 /// (.kiro/specs/dynamodb-independent-layers/ task 7, migration.hpp), each
@@ -759,6 +792,34 @@ namespace gateway_detail {
         }
         k.drain_timeout = std::chrono::milliseconds{static_cast<std::int64_t>(*n)};
     }
+    if (auto v = env("KYTHIRA_DYNAMODB_SEGMENT_NODES"); v && !trim(*v).empty()) {
+        // Entries may be spaced, as in the other lists.
+        std::string list;
+        for (const char ch : *v) {
+            if (ch != ' ' && ch != '\t') {
+                list += ch;
+            }
+        }
+        try {
+            k.segment_nodes = kythira::parse_segment_nodes(list);
+        } catch (const std::invalid_argument& e) {
+            return std::string("KYTHIRA_DYNAMODB_SEGMENT_NODES: ") + e.what();
+        }
+        k.forward_secret = env("KYTHIRA_DYNAMODB_FORWARD_SECRET").value_or("");
+        if (k.forward_secret.size() < k_min_forward_secret) {
+            return "KYTHIRA_DYNAMODB_FORWARD_SECRET is required with "
+                   "KYTHIRA_DYNAMODB_SEGMENT_NODES, and needs " +
+                   std::to_string(k_min_forward_secret) + " or more characters";
+        }
+    }
+    if (auto v = env("KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS")) {
+        const auto n = number<std::uint64_t>(trim(*v));
+        if (!n || *n < 1000) {
+            return "KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS: not a count of 1000 or more: '" + *v +
+                   "'";
+        }
+        k.volume_replace_after = std::chrono::milliseconds{static_cast<std::int64_t>(*n)};
+    }
     if (auto v = env("KYTHIRA_DYNAMODB_DISCARD_REPLICAS")) {
         if (*v != "0" && *v != "1") {
             return "KYTHIRA_DYNAMODB_DISCARD_REPLICAS: expected 0 or 1, got '" + *v + "'";
@@ -865,6 +926,58 @@ namespace gateway_detail {
 /// `KYTHIRA_DYNAMODB_ROLES` into `c.roles`; the error text for a set this
 /// build cannot serve, naming what it lacks. Read after the cluster
 /// settings, since a node without the client roles must be a voter.
+/// A segment node (`KYTHIRA_DYNAMODB_ROLES=segments`, task 6): the
+/// refusal's text, or none. It runs alone, holds no replica, finds itself
+/// in `SEGMENT_NODES` under `NODE_ID`, and keeps its volumes on disk.
+[[nodiscard]] inline auto segment_node_problem(const env_lookup& env, gateway_config& c,
+                                               const std::string& named)
+    -> std::optional<std::string> {
+    using kythira::layers::role;
+    if (c.roles.has(role::gateway) || c.roles.has(role::front_end)) {
+        return named +
+               "the segments role without data is a segment node, which runs nothing else: "
+               "KYTHIRA_DYNAMODB_ROLES=segments, or add data";
+    }
+    if (c.cluster.enabled()) {
+        return named +
+               "a segment node holds no replica, so it is no voter: unset "
+               "KYTHIRA_DYNAMODB_PEERS";
+    }
+    c.cluster.node_id = env("KYTHIRA_DYNAMODB_NODE_ID").value_or("");
+    if (c.cluster.node_id.empty() ||
+        !kythira::segment_node_of(c.cluster.segment_nodes, c.cluster.node_id)) {
+        return named +
+               "a segment node finds itself in KYTHIRA_DYNAMODB_SEGMENT_NODES: set "
+               "KYTHIRA_DYNAMODB_NODE_ID to its id there";
+    }
+    if (c.data_dir.empty()) {
+        return named + "a segment node keeps its volumes in KYTHIRA_DYNAMODB_DATA_DIR: set it";
+    }
+    return std::nullopt;
+}
+
+/// A data node without the `segments` role (task 6): the refusal's text,
+/// or none. Its change log goes to a volume on a segment node, so there
+/// must be enough of them for every founding voter's volume to have its
+/// own.
+[[nodiscard]] inline auto volume_placement_problem(const gateway_config& c,
+                                                   const std::string& named)
+    -> std::optional<std::string> {
+    if (c.cluster.segment_nodes.empty()) {
+        return named +
+               "a data node without the segments role keeps its change log in a volume on a "
+               "segment node: set KYTHIRA_DYNAMODB_SEGMENT_NODES (and "
+               "KYTHIRA_DYNAMODB_FORWARD_SECRET), or add segments";
+    }
+    try {
+        (void)kythira::initial_volume_assignments(k_volume_service, c.cluster.founding_voters(),
+                                                  c.cluster.segment_nodes);
+    } catch (const std::invalid_argument& e) {
+        return named + e.what();
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] inline auto roles_from_env(const env_lookup& env, gateway_config& c)
     -> std::optional<std::string> {
     using kythira::layers::role;
@@ -893,12 +1006,10 @@ namespace gateway_detail {
     }
     const auto named = "KYTHIRA_DYNAMODB_ROLES=" + c.roles.to_string() + ": ";
     if (!c.roles.has(role::data)) {
-        // A front end with no replica (task 4).
         if (c.roles.has(role::segments)) {
-            return named +
-                   "the segments role without data needs segment volumes, which this build "
-                   "does not have yet; drop segments or add data";
+            return segment_node_problem(env, c, named);
         }
+        // A front end with no replica (task 4).
         if (c.cluster.enabled()) {
             return named +
                    "a node without the data role holds no replica, so it is no voter: unset "
@@ -933,9 +1044,9 @@ namespace gateway_detail {
         return std::nullopt;
     }
     if (!c.roles.has(role::segments)) {
-        return named +
-               "the data role without segments needs a segment node's volume for the change "
-               "log, which this build does not have yet; add segments";
+        if (auto e = volume_placement_problem(c, named)) {
+            return e;
+        }
     }
     if (c.roles.has(role::gateway) && !c.roles.has(role::front_end) &&
         c.cluster.front_end_nodes.empty()) {
@@ -1834,6 +1945,13 @@ public:
         _admin = std::move(h);
     }
 
+    /// Why this node should not take traffic, or none (task 6: a change log
+    /// volume that does not answer, or that the catalog moved): `GET /`
+    /// answers 503 with it. Set before `start`.
+    void set_health_check(std::function<std::optional<std::string>()> check) {
+        _health_check = std::move(check);
+    }
+
     /// Begins draining (task 5): `GET /` answers 503, every answer closes
     /// its connection, handoffs are answered as not executed and the
     /// listener stops accepting. Idempotent.
@@ -1909,6 +2027,15 @@ private:
                                                       req.version(), "draining\n");
                 res.set(k_roles_header, _config.roles.to_string());
                 return res;
+            }
+            if (_health_check) {
+                if (auto why = _health_check()) {
+                    auto res =
+                        gateway_detail::text_reply(http::status::service_unavailable, req.version(),
+                                                   "unhealthy: " + *why + "\n");
+                    res.set(k_roles_header, _config.roles.to_string());
+                    return res;
+                }
             }
             https::response res{http::status::ok, req.version()};
             res.set(http::field::content_type, "text/plain");
@@ -2267,6 +2394,7 @@ private:
     std::atomic<bool> _draining{false};
     std::mutex _admin_mu;
     admin_handler _admin;
+    std::function<std::optional<std::string>()> _health_check;
     std::atomic<std::uint64_t> _in_flight{0};
     std::unique_ptr<https::server> _server;
     std::atomic<bool> _ready{false};
