@@ -1,0 +1,82 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The metal module in containers (.kiro/specs/metal-host-lifecycle/
+# task 4c, Requirement 16.3), driven by metal_lifecycle_scenario_test:
+# three metal_node members of the host registry, each with every layer and
+# simulated hosts, the scenario calling the admin API with kythira-metal
+# from inside the containers.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** No `ipam`, no `ipv4_address`; rootless Podman drops
+#     them silently. Raft RPC and every API URL address nodes by
+#     **service name**.
+#   * **No runtime named anywhere.** The scenario test drives this file
+#     through `container_runtime()` / `compose_prefix()`
+#     (tests/docker_chaos/os_faults.hpp), honouring
+#     $KYTHIRA_CONTAINER_RUNTIME and $KYTHIRA_COMPOSE_COMMAND.
+#   * **No capabilities, no privileged or host networking.**
+#
+# Everything is plaintext inside this private network: the scenario checks
+# the workflows and failover, and the API's TLS has its own tests. Nothing
+# is published on the host. Each member keeps its Raft log in a named
+# volume, so a killed member starts again where it stopped and `down -v`
+# is a clean slate. Every member is boot node bn-1: whichever leads drives
+# the simulated hosts.
+
+name: kythira-metal-scenario
+
+x-env: &env
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7000"
+  KYTHIRA_NODE_DATA_DIR: /var/lib/metal
+  KYTHIRA_NODE_PEERS: "1=metal-1:7000,2=metal-2:7000,3=metal-3:7000"
+  KYTHIRA_METAL_PEER_URLS: "1=http://metal-1:8470,2=http://metal-2:8470,3=http://metal-3:8470"
+  KYTHIRA_METAL_STATIC_KEYS_FILE: /etc/metal/keys
+  KYTHIRA_METAL_SIMULATED_HOSTS: "1"
+  KYTHIRA_METAL_BOOT_NODE_ID: bn-1
+  KYTHIRA_METAL_WORKFLOW_INTERVAL_MS: "200"
+  KYTHIRA_LOG_LEVEL: warning
+  # For kythira-metal, run with `exec` in a member's container
+  # (services/metal/tests/docker/keys.txt).
+  AWS_ACCESS_KEY_ID: METALSCENARIOKEY
+  AWS_SECRET_ACCESS_KEY: metal-scenario-secret
+
+services:
+  metal-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "1"
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - metal-1-data:/var/lib/metal
+  metal-2:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "2"
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - metal-2-data:/var/lib/metal
+  metal-3:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "3"
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - metal-3-data:/var/lib/metal
+
+networks:
+  metal_net: {}
+
+volumes:
+  metal-1-data: {}
+  metal-2-data: {}
+  metal-3-data: {}

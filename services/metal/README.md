@@ -46,6 +46,7 @@ holds the start-time check.
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
 | `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b |
+| `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`) | 4c |
 
 ## Core pieces used
 
