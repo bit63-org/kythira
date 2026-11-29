@@ -15,6 +15,7 @@ Usage: ENDPOINT=http://localhost:8000 boto3_client.py
 """
 
 import os
+import time
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
@@ -172,17 +173,40 @@ def main():
     )
     ddb.describe_time_to_live(TableName=TABLE)
     arn = ddb.describe_table(TableName=TABLE)["Table"]["TableArn"]
-    ddb.tag_resource(ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}])
+    once_tags_settle(ddb.tag_resource, ResourceArn=arn, Tags=[{"Key": "k", "Value": "v"}])
     ddb.list_tags_of_resource(ResourceArn=arn)
-    ddb.untag_resource(ResourceArn=arn, TagKeys=["k"])
+    once_tags_settle(ddb.untag_resource, ResourceArn=arn, TagKeys=["k"])
 
     ddb.delete_item(
         TableName=TABLE,
         Key={"pk": {"S": "user#2"}, "sk": {"N": "1"}},
         ReturnValues="ALL_OLD",
     )
-    ddb.delete_table(TableName=TABLE)
+    once_tags_settle(ddb.delete_table, TableName=TABLE)
     print("boto3 evidence flow done")
+
+
+def once_tags_settle(call, **kwargs):
+    """Make `call`, waiting out a tag change AWS is still applying.
+
+    AWS applies TagResource and UntagResource asynchronously. Until one
+    finishes it refuses the next tag change with LimitExceededException
+    and DeleteTable with ResourceInUseException, both saying "Table tags
+    are being updated"; the real-AWS bundle hit each in turn (the untag
+    right after the tag, the delete right after the untag). The stub and
+    Kythira apply tags at once, so there the first call succeeds and the
+    recorded exchange is unchanged.
+    """
+    for attempt in range(30):
+        try:
+            return call(**kwargs)
+        except ClientError as e:
+            error = e.response["Error"]
+            settling = error["Code"] in ("LimitExceededException", "ResourceInUseException") and \
+                "tags are being updated" in error.get("Message", "")
+            if not settling or attempt == 29:
+                raise
+            time.sleep(2)
 
 
 if __name__ == "__main__":
