@@ -90,11 +90,17 @@ from the environment; `dynamodb_gateway_node --help` lists them all.
 | `KYTHIRA_DYNAMODB_DISK_FLOOR_BYTES` | writes are refused below this much free space (1 GiB) |
 | `KYTHIRA_DYNAMODB_SPLIT_BYTES`, `_SPLIT_KEYS`, `_SPLIT_INTERVAL_MS` | the split policy; both thresholds 0 turns splits off |
 | `KYTHIRA_DYNAMODB_COMPAT` | the cluster's compatibility profile (below) |
-| `KYTHIRA_DYNAMODB_ROLES` | the layers this node runs: unset is all four (`gateway,front_end,data,segments`), as before. `data` needs `segments` and makes the node a voter (`PEERS`); without `data` the node holds no replica and takes no `PEERS`. `gateway` and `front_end` together serve clients; `gateway` without `front_end` verifies each request (framing, limits, SigV4, `DescribeEndpoints`) and hands it to a front end in `FRONT_END_NODES`, keeping nothing itself when it is alone; `front_end` without `gateway` serves only gateways' handoffs; neither answers clients 404. A front end without `data` needs `DATA_NODES`, `FORWARD_SECRET` and `FRONT_ENDS`. Other sets are refused at start, naming what is missing (`.kiro/specs/dynamodb-independent-layers/`) |
+| `KYTHIRA_DYNAMODB_ROLES` | the layers this node runs: unset is all four (`gateway,front_end,data,segments`), as before. `data` makes the node a voter (`PEERS`), with its change log on its own disk under `segments` or in a volume on a segment node (`SEGMENT_NODES`) without it; without `data` the node holds no replica and takes no `PEERS`. `gateway` and `front_end` together serve clients; `gateway` without `front_end` verifies each request (framing, limits, SigV4, `DescribeEndpoints`) and hands it to a front end in `FRONT_END_NODES`, keeping nothing itself when it is alone; `front_end` without `gateway` serves only gateways' handoffs; neither answers clients 404. A front end without `data` needs `DATA_NODES`, `FORWARD_SECRET` and `FRONT_ENDS`. Other sets are refused at start, naming what is missing (`.kiro/specs/dynamodb-independent-layers/`) |
 | `KYTHIRA_DYNAMODB_DATA_NODES` | `host:port,...`: data nodes' gateways a front end without the data role asks for routes first; the routes name the rest (each voter's `PEER_GATEWAYS` entry, so list a voter's own gateway there too, or set its `ADVERTISED_ENDPOINT`) |
 | `KYTHIRA_DYNAMODB_FRONT_ENDS` | how many front ends share each capacity limit; unset is the number of voters. Set the same count on every node that serves clients |
 | `KYTHIRA_DYNAMODB_FRONT_END_NODES` | `host:port,...`: the front ends a gateway without the front_end role hands its verified calls to, in turn; a front end that cannot be reached, or answers that it did not run the call, is skipped for two seconds and the call goes to the next. Needs `FORWARD_SECRET` |
+| `KYTHIRA_DYNAMODB_SEGMENT_NODES` | `id=host:port[@group],...`: the segment nodes holding the change log volumes of data nodes without the segments role; `ROLES=segments` alone makes a segment node, listed here under its own id |
+| `KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS` | how long a segment node may stay silent before the catalog leader moves its volumes (60000) |
 | `KYTHIRA_DYNAMODB_DRAIN_TIMEOUT_MS` | how long a drain (`POST /_kythira/dynamodb/v1/drain`, signed with the forward secret, or shutdown) lets requests in flight finish; default 10000 |
+
+Which layers to run where, which layer holds which secret, sizing, and
+the runbook for moving a running cluster between layouts are in
+`services/dynamodb/doc/independent-layers.md`.
 
 Without `PEERS` the daemon runs one node with no Raft on the memory
 engine, like DynamoDB Local's `-inMemory`: good for tests, nothing kept.
