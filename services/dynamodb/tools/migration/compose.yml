@@ -1,0 +1,161 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The DynamoDB migration scenario in containers (.kiro/specs/
+# dynamodb-independent-layers/ task 8, run_migration.sh): every layer of
+# dynamodb_gateway_node moved off the co-located nodes and back.
+#
+#   ddb-1 .. ddb-3   the founding voters, every role at first, on RocksDB
+#                    in their own volumes, so a SIGKILLed node starts again
+#                    on what it had. ddb-1's roles, data nodes, peers,
+#                    voters and engine come from DDB1_*, so run_migration.sh
+#                    recreates it as a front end without data and back.
+#   ddb-4            a data-only node outside KYTHIRA_DYNAMODB_VOTERS: it
+#                    joins, takes ddb-1's replicas by evacuation and keeps
+#                    its change log in a volume on a segment node.
+#   ddb-seg-1 .. 3   segment nodes (ids 21-23) holding change log volumes.
+#   ddb-fe           a front end without data over ddb-2 and ddb-3.
+#   ddb-gw           a gateway without a front end, handing its calls to
+#                    the front ends in GW_FRONT_ENDS.
+#   driver           idles until run_migration.sh execs migration_driver.py
+#                    in it.
+#
+# No static addresses, no host networking, nothing published on the host:
+# it runs the same under rootful Docker and rootless Podman (CLAUDE.md).
+# MIGRATION_OUT is the host directory the driver shares with the script.
+
+name: kythira-dynamodb-migration
+
+x-common: &common
+  KYTHIRA_DYNAMODB_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_DYNAMODB_FORWARD_SECRET: dynamodb-migration-forward-secret
+  KYTHIRA_DYNAMODB_STATIC_KEYS: MIGRATION-driver:migration-secret-not-a-credential:000000000000:driver:admin
+  KYTHIRA_DYNAMODB_LOG_LEVEL: info
+  KYTHIRA_DYNAMODB_COMPAT: throttling=off
+  KYTHIRA_DYNAMODB_DISK_FLOOR_BYTES: "0"
+  # Each capacity limit's share: a front end without data refuses to start
+  # without it. Throttling is off here, so the count only has to be set.
+  KYTHIRA_DYNAMODB_FRONT_ENDS: "4"
+
+x-data: &data
+  <<: *common
+  KYTHIRA_DYNAMODB_PEERS: "1=http://ddb-1:7000,2=http://ddb-2:7000,3=http://ddb-3:7000"
+  KYTHIRA_DYNAMODB_VOTERS: "1,2,3"
+  KYTHIRA_DYNAMODB_ENGINE: rocksdb
+  KYTHIRA_DYNAMODB_DATA_DIR: /data
+  KYTHIRA_DYNAMODB_SEGMENT_NODES: "21=ddb-seg-1:8000,22=ddb-seg-2:8000,23=ddb-seg-3:8000"
+  # A segment node killed for a few seconds comes back long before its
+  # volumes would be moved elsewhere.
+  KYTHIRA_DYNAMODB_VOLUME_REPLACE_AFTER_MS: "120000"
+
+x-segment: &segment
+  <<: *common
+  KYTHIRA_DYNAMODB_ROLES: segments
+  KYTHIRA_DYNAMODB_SEGMENT_NODES: "21=ddb-seg-1:8000,22=ddb-seg-2:8000,23=ddb-seg-3:8000"
+  KYTHIRA_DYNAMODB_DATA_DIR: /data
+
+services:
+  ddb-1:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *data
+      KYTHIRA_DYNAMODB_NODE_ID: "1"
+      KYTHIRA_DYNAMODB_ROLES: ${DDB1_ROLES:-gateway,front_end,data,segments}
+      KYTHIRA_DYNAMODB_DATA_NODES: ${DDB1_DATA_NODES:-}
+      # Emptied while ddb-1 is a front end without data, which is no voter
+      # and keeps nothing.
+      KYTHIRA_DYNAMODB_PEERS: ${DDB1_PEERS-1=http://ddb-1:7000,2=http://ddb-2:7000,3=http://ddb-3:7000}
+      KYTHIRA_DYNAMODB_VOTERS: ${DDB1_VOTERS-1,2,3}
+      KYTHIRA_DYNAMODB_ENGINE: ${DDB1_ENGINE:-rocksdb}
+      KYTHIRA_DYNAMODB_PEER_GATEWAYS: "2=ddb-2:8000,3=ddb-3:8000"
+    volumes:
+      - ddb-1:/data
+
+  ddb-2:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *data
+      KYTHIRA_DYNAMODB_NODE_ID: "2"
+      KYTHIRA_DYNAMODB_ROLES: gateway,front_end,data,segments
+      KYTHIRA_DYNAMODB_PEER_GATEWAYS: "1=ddb-1:8000,3=ddb-3:8000"
+    volumes:
+      - ddb-2:/data
+
+  ddb-3:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *data
+      KYTHIRA_DYNAMODB_NODE_ID: "3"
+      KYTHIRA_DYNAMODB_ROLES: gateway,front_end,data,segments
+      KYTHIRA_DYNAMODB_PEER_GATEWAYS: "1=ddb-1:8000,2=ddb-2:8000"
+    volumes:
+      - ddb-3:/data
+
+  # The founders learn ddb-4 from the evacuation that names it.
+  ddb-4:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *data
+      KYTHIRA_DYNAMODB_NODE_ID: "4"
+      KYTHIRA_DYNAMODB_ROLES: data
+      KYTHIRA_DYNAMODB_PEERS: "1=http://ddb-1:7000,2=http://ddb-2:7000,3=http://ddb-3:7000,4=http://ddb-4:7000"
+      KYTHIRA_DYNAMODB_PEER_GATEWAYS: "1=ddb-1:8000,2=ddb-2:8000,3=ddb-3:8000"
+    volumes:
+      - ddb-4:/data
+
+  ddb-seg-1:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *segment
+      KYTHIRA_DYNAMODB_NODE_ID: "21"
+    volumes:
+      - ddb-seg-1:/data
+
+  ddb-seg-2:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *segment
+      KYTHIRA_DYNAMODB_NODE_ID: "22"
+    volumes:
+      - ddb-seg-2:/data
+
+  ddb-seg-3:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *segment
+      KYTHIRA_DYNAMODB_NODE_ID: "23"
+    volumes:
+      - ddb-seg-3:/data
+
+  ddb-fe:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *common
+      KYTHIRA_DYNAMODB_ROLES: front_end
+      KYTHIRA_DYNAMODB_DATA_NODES: ddb-2:8000,ddb-3:8000
+
+  ddb-gw:
+    image: kythira-dynamodb-node:dev
+    environment:
+      <<: *common
+      KYTHIRA_DYNAMODB_ROLES: gateway
+      KYTHIRA_DYNAMODB_FRONT_END_NODES: ${GW_FRONT_ENDS:-ddb-2:8000,ddb-3:8000}
+
+  driver:
+    image: docker.io/library/python:3.13.9-slim
+    entrypoint: ["sh", "-c", "pip install -q --root-user-action=ignore -r /tools/requirements.txt && exec sleep infinity"]
+    environment:
+      ENDPOINT: http://ddb-2:8000
+      FORWARD_SECRET: dynamodb-migration-forward-secret
+    volumes:
+      - ./:/tools:ro
+      - ${MIGRATION_OUT:?set MIGRATION_OUT}:/out
+
+volumes:
+  ddb-1:
+  ddb-2:
+  ddb-3:
+  ddb-4:
+  ddb-seg-1:
+  ddb-seg-2:
+  ddb-seg-3:
