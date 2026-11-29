@@ -43,9 +43,20 @@ permissions:
   contents: read
   pull-requests: read    # the script derives "closed" from the open-PR list
 
-# Two runs deleting the same entry would race and log spurious warnings.
+# Two runs deleting the same entry would race and log spurious warnings, so
+# runs of one kind queue behind each other. The scheduled sweep and the
+# PR-closed runs get separate groups, though. GitHub keeps only one pending
+# run per group and cancels the older pending one whenever a newer run
+# queues, whatever cancel-in-progress says. With one shared group, every PR
+# that closed while the 04:17 sweep waited for a runner replaced it, and the
+# sweep of superseded main caches was cancelled before starting on November
+# 27, 28 and 29, 2026. Losing a PR-closed run that way is harmless, since
+# the next one deletes the same closed PRs' caches; losing the sweep is not,
+# because nothing else prunes main. A sweep and a PR-closed run racing on
+# one entry only costs a warning: the script treats a failed DELETE as
+# "already gone".
 concurrency:
-  group: prune-actions-caches
+  group: prune-actions-caches-${{ github.event_name == 'pull_request' && 'pr-closed' || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
