@@ -120,6 +120,11 @@ struct kms_options {
     /// ignored); never from the environment, which other users of the host
     /// may read.
     std::filesystem::path pin_file;
+    /// A file the backing store holds an exclusive lock on (flock) for each
+    /// call into the library, so processes sharing a library that is not
+    /// safe across processes take turns; empty for none. SoftHSM2's file
+    /// store needs it when several nodes share one token directory.
+    std::filesystem::path pkcs11_lock;
 
     // -- The key jobs, on the job lease's holder --------------------------------------------------
     std::chrono::milliseconds job_interval{10000};

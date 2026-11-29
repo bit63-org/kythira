@@ -19,17 +19,22 @@
 
 #include <raft/memory_kv_engine.hpp>
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace kms = kythira::kms;
@@ -276,6 +281,35 @@ BOOST_AUTO_TEST_CASE(orphaned_backing_keys_are_destroyed_after_the_grace_period)
     BOOST_TEST(f.hsm.find(live, 1).has_value());
     BOOST_TEST(f.hsm_backend->objects().size() == 3U);
     BOOST_TEST((f.hsm.list() == std::vector<kms::backing_ref>{{live, 1}}));
+}
+
+// Processes sharing a library that is not safe across processes (SoftHSM2
+// on one token directory) take turns: each call holds the lock file.
+BOOST_AUTO_TEST_CASE(a_process_lock_is_held_for_each_call_and_only_then) {
+    const auto lock =
+        std::filesystem::temp_directory_path() / ("kythira-kms-lock-" + std::to_string(::getpid()));
+    auto backend = std::make_shared<kt::fake_backend>();
+    kms::backing_store hsm{backend, 1, "1234", lock};
+    BOOST_REQUIRE(std::filesystem::exists(lock));
+    // Another open of the file stands for another process.
+    const int other = ::open(lock.c_str(), O_RDWR | O_CLOEXEC);  // NOLINT(hicpp-vararg)
+    BOOST_REQUIRE(other >= 0);
+    std::optional<bool> held;
+    backend->on_random = [&] {
+        held = ::flock(other, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    };
+    (void)hsm.random(16);
+    BOOST_TEST(held.value_or(false));
+    BOOST_TEST(::flock(other, LOCK_EX | LOCK_NB) == 0);
+    (void)::flock(other, LOCK_UN);
+    ::close(other);
+    std::filesystem::remove(lock);
+}
+
+BOOST_AUTO_TEST_CASE(a_process_lock_that_cannot_be_opened_fails_construction) {
+    BOOST_CHECK_THROW(kms::backing_store(std::make_shared<kt::fake_backend>(), 1, "1234",
+                                         "/nonexistent-kythira-dir/tokens.lock"),
+                      std::system_error);
 }
 
 BOOST_AUTO_TEST_CASE(no_generated_material_reaches_the_log_engine_or_checkpoint) {
