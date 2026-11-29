@@ -103,7 +103,8 @@ set_tests_properties(dynamodb_gateway_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
 
 # The forward client keeps its deadline: a dial nothing answers and a peer
-# that never answers both end at its timeout, plain and TLS.
+# that never answers both end at its timeout, plain and TLS. And a forwarded
+# write whose answer was lost is answered with an error, not run again.
 kythira_dynamodb_test(dynamodb_forward_link_test dynamodb_forward_link_test.cpp)
 set_tests_properties(dynamodb_forward_link_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
