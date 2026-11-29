@@ -206,6 +206,21 @@ struct retry_record {
     friend auto operator==(const retry_record&, const retry_record&) -> bool = default;
 };
 
+/// A subscription replaying archived messages in one log partition
+/// (`ReplayPolicy`, task 8): its cursor was moved back to the start, and
+/// once it reaches `_end_seq` it jumps forward to `_resume_seq`, where it
+/// stood before, so the messages between are not delivered twice.
+struct replay_record {
+    /// Identifies the `ReplayPolicy` this replay serves (a hash of its
+    /// text), so setting a new policy starts a new replay.
+    std::uint64_t _policy_id = 0;
+    std::uint64_t _end_seq = 0;
+    std::uint64_t _resume_seq = 0;
+    bool _done = false;
+
+    friend auto operator==(const replay_record&, const replay_record&) -> bool = default;
+};
+
 /// (subscription, log partition).
 using cursor_key = std::pair<std::uint64_t, std::uint32_t>;
 /// (subscription, log partition, sequence).
@@ -402,12 +417,48 @@ struct commit_delivery_command {
     std::vector<retry_clear> _cleared{};
 };
 
+/// Removes a log partition's sealed segments that every subscription has
+/// passed (cursor, retry state and replays) and, when `_retention_ms` is
+/// set (a FIFO topic's `ArchivePolicy`), whose newest record is older than
+/// `_now_ms - _retention_ms`. The leader's worker proposes it; `apply()`
+/// decides what is safe, so every replica trims the same segments.
+struct trim_log_command {
+    std::uint64_t _topic_id = 0;
+    std::uint32_t _partition = 0;
+    std::int64_t _now_ms = 0;
+    std::int64_t _retention_ms = 0;
+};
+
+/// Starts a replay (see `replay_record`) under the partition's lease:
+/// the cursor goes back to `_start_seq - 1`, retry state at or after
+/// `_start_seq` is dropped (the replay delivers those again), and the
+/// replay ends at `_end_seq`.
+struct start_replay_command {
+    delivery_partition _partition{};
+    std::string _owner{};
+    std::uint64_t _token = 0;
+    std::uint64_t _subscription_id = 0;
+    std::uint64_t _policy_id = 0;
+    std::uint64_t _start_seq = 0;
+    std::uint64_t _end_seq = 0;
+};
+
+/// Ends a replay whose cursor reached its end: the cursor jumps to where
+/// it stood before the replay began.
+struct finish_replay_command {
+    delivery_partition _partition{};
+    std::string _owner{};
+    std::uint64_t _token = 0;
+    std::uint64_t _subscription_id = 0;
+};
+
 using topic_command =
     std::variant<create_topic_command, delete_topic_command, set_topic_attribute_command,
                  tag_topic_command, subscribe_command, confirm_subscription_command,
                  unsubscribe_command, set_subscription_attribute_command, publish_command,
                  acquire_lease_command, renew_lease_command, release_lease_command,
-                 commit_delivery_command>;
+                 commit_delivery_command, trim_log_command, start_replay_command,
+                 finish_replay_command>;
 
 namespace detail {
 
@@ -491,6 +542,19 @@ inline auto put(codec::writer& w, const commit_delivery_command& c) -> void {
     for (const auto& u : c._cleared) {
         w.u64(u._subscription_id).u64(u._seq);
     }
+}
+
+inline auto put(codec::writer& w, const trim_log_command& c) -> void {
+    w.u64(c._topic_id).u32(c._partition).i64(c._now_ms).i64(c._retention_ms);
+}
+inline auto put(codec::writer& w, const start_replay_command& c) -> void {
+    put(w, c._partition);
+    w.str(c._owner).u64(c._token).u64(c._subscription_id).u64(c._policy_id);
+    w.u64(c._start_seq).u64(c._end_seq);
+}
+inline auto put(codec::writer& w, const finish_replay_command& c) -> void {
+    put(w, c._partition);
+    w.str(c._owner).u64(c._token).u64(c._subscription_id);
 }
 
 }  // namespace detail
@@ -668,6 +732,36 @@ inline constexpr std::uint8_t k_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 13: {
+            trim_log_command c;
+            c._topic_id = r.u64();
+            c._partition = r.u32();
+            c._now_ms = r.i64();
+            c._retention_ms = r.i64();
+            out = c;
+            break;
+        }
+        case 14: {
+            start_replay_command c;
+            c._partition = detail::get_partition(r);
+            c._owner = r.str();
+            c._token = r.u64();
+            c._subscription_id = r.u64();
+            c._policy_id = r.u64();
+            c._start_seq = r.u64();
+            c._end_seq = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 15: {
+            finish_replay_command c;
+            c._partition = detail::get_partition(r);
+            c._owner = r.str();
+            c._token = r.u64();
+            c._subscription_id = r.u64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw sns_codec_error("sns codec: unknown command kind");
     }
@@ -828,6 +922,7 @@ public:
         _leases = std::move(incoming._leases);
         _cursors = std::move(incoming._cursors);
         _retries = std::move(incoming._retries);
+        _replays = std::move(incoming._replays);
         _last_applied_index = index;
     }
 
@@ -957,6 +1052,13 @@ public:
         return out;
     }
 
+    /// A subscription's replay in a log partition, if one was started.
+    [[nodiscard]] auto replay(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> const replay_record* {
+        const auto it = _replays.find(cursor_key{subscription_id, partition});
+        return it == _replays.end() ? nullptr : &it->second;
+    }
+
     [[nodiscard]] auto find_dedup(std::uint64_t topic_id, std::string_view dedup_id) const
         -> const dedup_record* {
         const auto it = _dedup.find(std::pair{topic_id, std::string(dedup_id)});
@@ -972,7 +1074,8 @@ public:
 
     // ---- snapshot codec ---------------------------------------------------
 
-    static constexpr std::uint8_t snapshot_version = 1;
+    /// 2 adds replays; a version 1 snapshot (none) still restores.
+    static constexpr std::uint8_t snapshot_version = 2;
 
     [[nodiscard]] auto serialize() const -> std::vector<std::byte> {
         codec::writer w;
@@ -1023,6 +1126,11 @@ public:
             w.u64(std::get<0>(key)).u32(std::get<1>(key)).u64(std::get<2>(key));
             w.u32(r._attempt).i64(r._next_ms);
         }
+        w.u32(static_cast<std::uint32_t>(_replays.size()));
+        for (const auto& [key, r] : _replays) {
+            w.u64(key.first).u32(key.second).u64(r._policy_id).u64(r._end_seq);
+            w.u64(r._resume_seq).boolean(r._done);
+        }
         return w.take();
     }
 
@@ -1030,7 +1138,8 @@ private:
     auto deserialize(std::span<const std::byte> blob,
                      std::vector<record_segment_descriptor>& active) -> void {
         codec::reader r(blob);
-        if (r.u8() != snapshot_version) {
+        const auto version = r.u8();
+        if (version != 1 && version != snapshot_version) {
             throw sns_codec_error("sns codec: unknown snapshot version");
         }
         _next_topic_id = r.u64();
@@ -1121,6 +1230,19 @@ private:
             rr._attempt = r.u32();
             rr._next_ms = r.i64();
             _retries.insert_or_assign(retry_key{sub, part, seq}, rr);
+        }
+        if (version >= 2) {
+            n = r.count(37);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto sub = r.u64();
+                const auto part = r.u32();
+                replay_record rp;
+                rp._policy_id = r.u64();
+                rp._end_seq = r.u64();
+                rp._resume_seq = r.u64();
+                rp._done = r.boolean();
+                _replays.insert_or_assign(cursor_key{sub, part}, rp);
+            }
         }
         r.expect_end("snapshot");
     }
@@ -1330,6 +1452,9 @@ private:
         });
         _retries.erase(_retries.lower_bound(retry_key{subscription_id, 0, 0}),
                        _retries.lower_bound(retry_key{subscription_id + 1, 0, 0}));
+        std::erase_if(_replays, [subscription_id](const auto& e) {
+            return e.first.first == subscription_id;
+        });
     }
 
     // ---- publishing ---------------------------------------------------------
@@ -1507,6 +1632,107 @@ private:
         return {._id = c._token};
     }
 
+    // ---- trimming and replays -----------------------------------------------
+
+    /// The highest sequence every subscription of the topic is done with in
+    /// a partition: below every cursor and every waiting retry.
+    [[nodiscard]] auto delivered_through(std::uint64_t topic_id, std::uint32_t part,
+                                         std::uint64_t last) const -> std::uint64_t {
+        auto safe = last;
+        for (auto it = _subscriptions.lower_bound(std::pair{topic_id, std::uint64_t{0}});
+             it != _subscriptions.end() && it->first.first == topic_id; ++it) {
+            const auto sub = it->first.second;
+            safe = std::min(safe, cursor(sub, part));
+            const auto r = _retries.lower_bound(retry_key{sub, part, 0});
+            if (r != _retries.end() && std::get<0>(r->first) == sub &&
+                std::get<1>(r->first) == part) {
+                safe = std::min(safe, std::get<2>(r->first) - 1);
+            }
+        }
+        return safe;
+    }
+
+    auto apply_one(const trim_log_command& c) -> apply_result {
+        const auto* t = topic_by_id(c._topic_id);
+        auto it = _partitions.find(std::pair{c._topic_id, c._partition});
+        if (t == nullptr || it == _partitions.end()) {
+            return refuse(apply_status::topic_not_found);
+        }
+        auto& p = it->second;
+        const auto safe = delivered_through(c._topic_id, c._partition, p._last_seq);
+        std::size_t n = 0;
+        while (n < p._sealed.size()) {
+            const auto& d = p._sealed[n];
+            if (d._last_seq > safe ||
+                (c._retention_ms > 0 && d._last_timestamp_ms > c._now_ms - c._retention_ms)) {
+                break;
+            }
+            ++n;
+        }
+        if (n == 0) {
+            return {._id = 0};
+        }
+        const auto before = p._sealed[n - 1]._last_seq + 1;
+        if (_store != nullptr) {
+            static_cast<void>(
+                _store->trim_before(publish_log_stream(c._topic_id, c._partition), before));
+        }
+        p._sealed.erase(p._sealed.begin(), p._sealed.begin() + static_cast<std::ptrdiff_t>(n));
+        return {._id = before};
+    }
+
+    auto apply_one(const start_replay_command& c) -> apply_result {
+        if (!holds(c._partition, c._owner, c._token)) {
+            return refuse(apply_status::lease_lost);
+        }
+        const auto* t = topic_by_id(c._partition._topic_id);
+        const auto* p = partition(c._partition._topic_id, c._partition._partition);
+        const auto* s = find_subscription(c._subscription_id);
+        if (t == nullptr || p == nullptr) {
+            return refuse(apply_status::topic_not_found);
+        }
+        if (s == nullptr || s->_topic_id != t->_id ||
+            bucket_of(*t, s->_id) != c._partition._bucket) {
+            return refuse(apply_status::subscription_not_found);
+        }
+        if (c._start_seq == 0 || c._start_seq > p->_last_seq + 1 || c._end_seq + 1 < c._start_seq ||
+            c._end_seq > p->_last_seq) {
+            return refuse(apply_status::invalid_parameter, "replay range");
+        }
+        const auto part = c._partition._partition;
+        const cursor_key key{c._subscription_id, part};
+        auto& cur = _cursors[key];
+        auto resume = cur;
+        if (const auto it = _replays.find(key); it != _replays.end() && !it->second._done) {
+            // A replay replacing one still running resumes where the first
+            // would have.
+            resume = std::max(resume, it->second._resume_seq);
+        }
+        cur = c._start_seq - 1;
+        _retries.erase(_retries.lower_bound(retry_key{c._subscription_id, part, c._start_seq}),
+                       _retries.lower_bound(retry_key{c._subscription_id, part + 1, 0}));
+        _replays.insert_or_assign(key, replay_record{._policy_id = c._policy_id,
+                                                     ._end_seq = c._end_seq,
+                                                     ._resume_seq = resume,
+                                                     ._done = false});
+        return {._id = c._token};
+    }
+
+    auto apply_one(const finish_replay_command& c) -> apply_result {
+        if (!holds(c._partition, c._owner, c._token)) {
+            return refuse(apply_status::lease_lost);
+        }
+        const cursor_key key{c._subscription_id, c._partition._partition};
+        const auto it = _replays.find(key);
+        if (it == _replays.end()) {
+            return refuse(apply_status::subscription_not_found);
+        }
+        auto& cur = _cursors[key];
+        cur = std::max(cur, it->second._resume_seq);
+        it->second._done = true;
+        return {._id = c._token};
+    }
+
     record_segment_store* _store = nullptr;
     segment_fetcher _fetch;
     LogIndex _last_applied_index{};
@@ -1527,6 +1753,7 @@ private:
     std::map<delivery_partition, lease_record> _leases;
     std::map<cursor_key, std::uint64_t> _cursors;
     std::map<retry_key, retry_record> _retries;
+    std::map<cursor_key, replay_record> _replays;
 };
 
 }  // namespace kythira::sns
