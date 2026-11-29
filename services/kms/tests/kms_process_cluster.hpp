@@ -309,6 +309,9 @@ public:
                      "KYTHIRA_KMS_AUTH=static",
                      "KYTHIRA_KMS_STATIC_KEYS_FILE=" + (_dir / "keys").string(),
                      std::string("KYTHIRA_KMS_PKCS11=") + KYTHIRA_SOFTHSM2_LIBRARY,
+                     // The members share one SoftHSM2 token directory, which
+                     // is not safe across processes without it.
+                     "KYTHIRA_KMS_PKCS11_LOCK=" + (_dir / "tokens.lock").string(),
                      // Task 14: an operator's alias limit, written by the leader.
                      "KYTHIRA_KMS_ACCOUNT_LIMITS=" + std::string(k_account) + "=100:3",
                      "KYTHIRA_KMS_JOB_INTERVAL_MS=200",

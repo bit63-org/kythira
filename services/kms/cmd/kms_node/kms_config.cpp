@@ -428,6 +428,10 @@ auto from_env(const env_fn& env) -> kms_options {
         throw fail("KYTHIRA_KMS_PKCS11 must be \"hsm\" or the absolute path of a PKCS#11 library");
     }
     o.pkcs11_identity = get_opt(env, "KYTHIRA_KMS_PKCS11_IDENTITY", o.pkcs11_identity);
+    o.pkcs11_lock = get_opt(env, "KYTHIRA_KMS_PKCS11_LOCK");
+    if (!o.pkcs11_lock.empty() && !o.pkcs11_lock.is_absolute()) {
+        throw fail("KYTHIRA_KMS_PKCS11_LOCK must be an absolute path");
+    }
     o.token_label = get_opt(env, "KYTHIRA_KMS_TOKEN_LABEL", o.token_label);
     if (o.token_label.size() > 32) {
         throw fail("KYTHIRA_KMS_TOKEN_LABEL is longer than a PKCS#11 label (32 bytes)");
@@ -585,6 +589,11 @@ auto usage_text() -> std::string_view {
   KYTHIRA_KMS_PKCS11_IDENTITY        the identity the KMS acts as on the
                                      co-located HSM, which its catalog must
                                      bind to the token (kms)
+  KYTHIRA_KMS_PKCS11_LOCK            a file each PKCS#11 call holds an
+                                     exclusive lock on, for a library that
+                                     is not safe across processes (SoftHSM2
+                                     on a token directory several nodes
+                                     share); unset for none
   KYTHIRA_KMS_TOKEN_LABEL            the token holding backing keys (kms)
   KYTHIRA_KMS_PIN_FILE               a file holding the token's user PIN
                                      (required on a front end, refused

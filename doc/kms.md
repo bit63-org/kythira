@@ -159,6 +159,14 @@ client certificate), or a YubiHSM 2, AWS CloudHSM or SoftHSM2 library. The
 token is found by `KYTHIRA_KMS_TOKEN_LABEL` and opened with the PIN in
 `KYTHIRA_KMS_PIN_FILE`. Every member must reach the same token.
 
+SoftHSM2 shares a token between processes only through its token
+directory, and its file store is not safe when several processes create
+objects in it at once: a key one node generates can be missing, or saved
+half built, on the next. Nodes sharing a SoftHSM2 token directory on one
+host set `KYTHIRA_KMS_PKCS11_LOCK` to the same file (for example next to
+the token directory), and each PKCS#11 call then holds an exclusive lock on
+it. A network HSM's client library needs no lock.
+
 `kms_node` can also run the HSM and an IAM replica in its own process
 (`KYTHIRA_SERVICES` picks among `kms`, `hsm` and `iam`).
 `kms_node --help` lists every setting; the important ones:

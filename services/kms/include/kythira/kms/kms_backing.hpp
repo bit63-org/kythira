@@ -27,10 +27,16 @@
 
 #include <raft/pkcs11_module.hpp>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,6 +45,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -154,13 +161,28 @@ struct gcm_sealed {
 /// The KMS's backing keys on one token, through one logged-in session.
 /// Thread-safe: calls are serialized on the session, which is reopened
 /// (and the call retried once) when the module lost it.
+///
+/// With a process lock, each call also holds an exclusive flock on that
+/// file, so processes sharing a library that is not safe across processes
+/// take turns. SoftHSM2 2.6's file store is one: a process that indexes
+/// the token directory while another is creating an object can drop that
+/// object from its view or persist it half built (CKA_TOKEN false, no
+/// label), so a key one node generated is missing on the next.
 class backing_store {
 public:
     backing_store(std::shared_ptr<kythira::pkcs11::backend> backend, CK_SLOT_ID slot,
-                  std::string pin)
+                  std::string pin, const std::filesystem::path& process_lock = {})
         : _b(std::move(backend)), _slot(slot), _pin(std::move(pin)) {
         if (!_b) {
             throw std::invalid_argument("kms backing_store: no backend");
+        }
+        if (!process_lock.empty()) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): POSIX open
+            _lock_fd = ::open(process_lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (_lock_fd < 0) {
+                throw std::system_error(errno, std::generic_category(),
+                                        "kms backing_store: open " + process_lock.string());
+            }
         }
     }
 
@@ -171,9 +193,13 @@ public:
     ~backing_store() {
         if (_session) {
             try {
+                const process_turn turn(_lock_fd);
                 _b->close_session(*_session);
             } catch (...) {  // NOLINT(bugprone-empty-catch): closing is best effort
             }
+        }
+        if (_lock_fd >= 0) {
+            ::close(_lock_fd);
         }
     }
 
@@ -508,8 +534,40 @@ private:
         }
     }
 
+    /// The process lock for one call, when there is one; flock's lock
+    /// belongs to the open file, so _mu still orders this process's
+    /// threads.
+    class process_turn {
+    public:
+        explicit process_turn(int fd) : _fd(fd) {
+            if (_fd < 0) {
+                return;
+            }
+            while (::flock(_fd, LOCK_EX) != 0) {
+                if (errno != EINTR) {
+                    throw backing_error(backing_error::kind::unavailable, CKR_GENERAL_ERROR,
+                                        std::string("kms backing store: lock: ") +
+                                            std::generic_category().message(errno));
+                }
+            }
+        }
+        process_turn(const process_turn&) = delete;
+        auto operator=(const process_turn&) -> process_turn& = delete;
+        process_turn(process_turn&&) = delete;
+        auto operator=(process_turn&&) -> process_turn& = delete;
+        ~process_turn() {
+            if (_fd >= 0) {
+                (void)::flock(_fd, LOCK_UN);
+            }
+        }
+
+    private:
+        int _fd;
+    };
+
     template<typename F> auto call(F&& f) -> std::invoke_result_t<F&, CK_SESSION_HANDLE> {
         const std::lock_guard lock(_mu);
+        const process_turn turn(_lock_fd);
         for (int attempt = 0;; ++attempt) {
             try {
                 return f(session());
@@ -552,6 +610,7 @@ private:
     std::shared_ptr<kythira::pkcs11::backend> _b;
     CK_SLOT_ID _slot;
     std::string _pin;
+    int _lock_fd = -1;  // the process lock's file, or -1
     std::mutex _mu;
     std::optional<CK_SESSION_HANDLE> _session;
     // label#class to handle, and label to public key; under _mu.

@@ -238,12 +238,22 @@ BOOST_FIXTURE_TEST_CASE(the_founding_voters, env_fixture) {
     BOOST_TEST(options().discard_catalog);
 }
 
+// Nodes sharing one SoftHSM2 token directory take turns on a lock file.
+BOOST_FIXTURE_TEST_CASE(the_pkcs11_lock_is_an_absolute_path_or_unset, env_fixture) {
+    BOOST_TEST(options().pkcs11_lock.empty());
+    set("KYTHIRA_KMS_PKCS11_LOCK", "/run/kms/tokens.lock");
+    BOOST_TEST(options().pkcs11_lock == fs::path("/run/kms/tokens.lock"));
+    set("KYTHIRA_KMS_PKCS11_LOCK", "tokens.lock");
+    BOOST_TEST(contains(refusal(), "KYTHIRA_KMS_PKCS11_LOCK must be an absolute path"));
+}
+
 BOOST_AUTO_TEST_CASE(usage_names_the_new_settings) {
     const auto u = std::string(kn::usage_text());
     for (const auto* name :
          {"KYTHIRA_KMS_ROLES", "KYTHIRA_KMS_BOUNDED_STALENESS_MS", "KYTHIRA_KMS_JOB_LEASE_MS",
           "KYTHIRA_KMS_FRONT_END_URLS", "KYTHIRA_KMS_FRONT_END_PROBE_MS", "KYTHIRA_KMS_CLUSTER",
-          "KYTHIRA_KMS_VOTERS", "KYTHIRA_KMS_DISCARD_CATALOG"}) {
+          "KYTHIRA_KMS_VOTERS", "KYTHIRA_KMS_DISCARD_CATALOG",
+          "KYTHIRA_KMS_PKCS11_LOCK"}) {
         BOOST_TEST(contains(u, name), name);
     }
 }

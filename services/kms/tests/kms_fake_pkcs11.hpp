@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +52,9 @@ public:
 
     bool sealed = false;
     int generated = 0;
+    /// Runs inside every generate_random, the call each backing_store
+    /// operation starts with that a test can watch.
+    std::function<void()> on_random;
 
     [[nodiscard]] auto library() -> p11::library_info override { return {}; }
     [[nodiscard]] auto tokens() -> std::vector<p11::token_info> override { return {}; }
@@ -265,6 +269,9 @@ public:
     [[nodiscard]] auto generate_random(CK_SESSION_HANDLE, std::size_t length)
         -> p11::bytes override {
         check_unsealed();
+        if (on_random) {
+            on_random();
+        }
         p11::bytes out(length);
         if (length > 0 && RAND_bytes(out.data(), static_cast<int>(out.size())) != 1) {
             throw p11::error("generate_random", CKR_FUNCTION_FAILED);
