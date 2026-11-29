@@ -1,0 +1,56 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# What layers_on_aws.sh adds to compose.yml for the real-cloud bundle of
+# .kiro/specs/dynamodb-independent-layers/ task 10. Never used on its own,
+# and never by CI on a pull request: everything here talks to real AWS
+# with the credentials in the environment (AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_REGION).
+#
+#   ddb-1 .. ddb-3, ddb-fe  table keys from AWS KMS (KYTHIRA_DYNAMODB_KMS=aws,
+#                           the owned key DDB_KMS_OWNED_KEY), and the AWS
+#                           credentials the Kinesis destinations sign with
+#   forwarder               Kinesis calls to real AWS Kinesis
+#                           (--kinesis-upstream), DynamoDB calls to
+#                           DDB_UPSTREAM as before (aws:REGION for the run
+#                           on AWS itself)
+#   destination-aws         kinesis_destination_aws.py through the
+#                           forwarder: a table on the cluster streaming to a
+#                           real Kinesis stream
+
+x-aws-env: &aws_env
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+  AWS_REGION: ${AWS_REGION:?}
+
+x-kms-env: &kms_env
+  <<: *aws_env
+  KYTHIRA_DYNAMODB_KMS: aws
+  KYTHIRA_DYNAMODB_KMS_OWNED_KEY: ${DDB_KMS_OWNED_KEY:?}
+  KYTHIRA_DYNAMODB_KMS_REGION: ${AWS_REGION:?}
+
+services:
+  ddb-1:
+    environment: *kms_env
+  ddb-2:
+    environment: *kms_env
+  ddb-3:
+    environment: *kms_env
+  ddb-fe:
+    environment: *kms_env
+
+  forwarder:
+    command: ["python3", "/tools/recording_stub.py", "--port", "8000", "--out", "/out",
+              "--dynamodb-upstream", "${DDB_UPSTREAM:-ddb-2:8000}",
+              "--kinesis-upstream", "aws:${AWS_REGION:?}"]
+    environment: *aws_env
+
+  destination-aws:
+    image: docker.io/library/python:3.13.9-slim
+    profiles: ["kythira"]
+    entrypoint: ["sh", "-c", "pip install -q --root-user-action=ignore -r /tools/clients/requirements.txt && exec python3 /tools/kinesis_destination_aws.py --gateway http://forwarder:8000 --key EVIDENCE-probe:evidence-secret-not-a-credential --region \"$$AWS_REGION\" --out /out/destination"]
+    environment: *aws_env
+    volumes:
+      - ./:/tools:ro
+      - ${EVIDENCE_OUT:?set EVIDENCE_OUT}:/out
