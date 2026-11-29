@@ -191,7 +191,11 @@ under Docker and rootless Podman.
   moves every replica node 1 holds to the targets, one membership change
   per group at a time (the new node is added as a learner, caught up and
   promoted before the old one is removed; a leader hands off first), while
-  clients keep writing. A target the cluster's settings do not list
+  clients keep writing. The node that takes the call hands the job to
+  every other data node, and keeps handing it for ten minutes to any that
+  did not answer (a node just restarted on a new address, say), since a
+  node without the job never moves the groups it leads. A target the
+  cluster's settings do not list
   carries `"raft"` and `"gateway"` addresses, and starts with
   `KINESIS_VOTERS` naming the founding voters so that it joins rather than
   forming groups of its own. `GET evacuate` reports every data node's view

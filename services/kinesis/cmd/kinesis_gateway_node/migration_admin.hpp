@@ -143,6 +143,9 @@ public:
         if (_thread.joinable()) {
             _thread.join();
         }
+        if (_relay_thread.joinable()) {
+            _relay_thread.join();
+        }
     }
 
     auto handle(const https::request& req, std::string_view op, std::string_view query)
@@ -162,6 +165,8 @@ public:
             {
                 const std::scoped_lock lock(_mu);
                 _request.reset();
+                _relay = {};
+                ++_relay_generation;
             }
             if (migration_detail::query_value(query, "fan_out") !=
                 std::optional<std::string>{"false"}) {
@@ -245,8 +250,18 @@ public:
         std::vector<boost::json::value> views;
         views.push_back(boost::json::parse(node_status()));
         for (const auto& gw : _hooks._peer_gateways()) {
-            const auto res = kinesis::admin_request(
-                _client, _secret, gw, boost::beast::http::verb::get, "evacuate?scope=node");
+            // Asked twice before counting a peer unreachable: the first call
+            // to a peer that came back on a new address (rootless Podman,
+            // after a recreate) dials the old one and fails, and only that
+            // failure makes the resolver look the name up again
+            // (bounded_resolver.hpp). Counting it would make the merged
+            // status, and the evacuee's release, fail on a peer that answers.
+            auto res = kinesis::admin_request(_client, _secret, gw, boost::beast::http::verb::get,
+                                              "evacuate?scope=node");
+            if (!res || res->_status != 200) {
+                res = kinesis::admin_request(_client, _secret, gw, boost::beast::http::verb::get,
+                                             "evacuate?scope=node");
+            }
             if (!res || res->_status != 200) {
                 boost::json::object miss;
                 miss["gateway"] = gw;
@@ -386,16 +401,89 @@ private:
             auto relay = *r;
             relay._fan_out = false;
             const auto body = kinesis::serialize(relay);
+            std::set<std::string> missed;
             for (const auto& gw : _hooks._peer_gateways()) {
-                const auto res = kinesis::admin_request(
-                    _client, _secret, gw, boost::beast::http::verb::post, "evacuate", body);
-                if (!res || res->_status != 202) {
+                if (!relay_to(gw, body)) {
+                    missed.insert(gw);
                     _hooks._log("kinesis migration: peer " + gw +
-                                " did not take the evacuation; its groups wait for it");
+                                " did not take the evacuation; sending it again until it does");
+                }
+            }
+            const std::scoped_lock lock(_mu);
+            ++_relay_generation;
+            _relay = {};
+            if (!missed.empty()) {
+                _relay._body = body;
+                _relay._pending = std::move(missed);
+                _relay._until = std::chrono::steady_clock::now() + k_relay_window;
+            }
+        } else {
+            // A relayed job replaces whatever this node was relaying.
+            const std::scoped_lock lock(_mu);
+            ++_relay_generation;
+            _relay = {};
+        }
+        return json(req, 202, R"({"started":true})");
+    }
+
+    /// Hands the job to one peer; true once it took it.
+    [[nodiscard]] auto relay_to(const std::string& gw, const std::string& body) -> bool {
+        const auto res = kinesis::admin_request(_client, _secret, gw,
+                                                boost::beast::http::verb::post, "evacuate", body);
+        return res && res->_status == 202;
+    }
+
+    /// Sends the job again to the peers that missed it. A peer that was
+    /// just recreated is the usual one: under rootless Podman it comes back
+    /// on a new address, and the first call to it dials the address the
+    /// resolver last saw, fails, and only then looks the name up again
+    /// (bounded_resolver.hpp). A peer without the job never acts on the
+    /// groups it leads, and the target of an evacuation is often handed a
+    /// group's leadership, so the evacuation would never finish. Runs on
+    /// its own thread: a peer that stays down (the evacuee itself, often)
+    /// must not slow the passes down.
+    void retry_relays() {
+        std::uint64_t generation = 0;
+        std::string body;
+        std::set<std::string> pending;
+        {
+            const std::scoped_lock lock(_mu);
+            if (_relay._pending.empty()) {
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= _relay._until) {
+                std::string names;
+                for (const auto& gw : _relay._pending) {
+                    names += (names.empty() ? "" : ", ") + gw;
+                }
+                _hooks._log("kinesis migration: gave up sending the evacuation to " + names +
+                            "; their groups wait for it");
+                _relay = {};
+                return;
+            }
+            generation = _relay_generation;
+            body = _relay._body;
+            pending = _relay._pending;
+        }
+        for (const auto& gw : pending) {
+            if (!_running.load(std::memory_order_acquire)) {
+                return;
+            }
+            {
+                // Never hand a peer a job that a newer one has replaced.
+                const std::scoped_lock lock(_mu);
+                if (_relay_generation != generation) {
+                    return;
+                }
+            }
+            if (relay_to(gw, body)) {
+                _hooks._log("kinesis migration: peer " + gw + " took the evacuation");
+                const std::scoped_lock lock(_mu);
+                if (_relay_generation == generation) {
+                    _relay._pending.erase(gw);
                 }
             }
         }
-        return json(req, 202, R"({"started":true})");
     }
 
     void ensure_thread() {
@@ -412,6 +500,19 @@ private:
                     _hooks._log(std::string("kinesis migration: pass failed: ") + e.what());
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds{200});
+            }
+        });
+        _relay_thread = std::thread([this] {
+            while (_running.load(std::memory_order_acquire)) {
+                try {
+                    retry_relays();
+                } catch (const std::exception& e) {
+                    _hooks._log(std::string("kinesis migration: relay failed: ") + e.what());
+                }
+                // Short naps, so stop() is not held up by the interval.
+                for (int i = 0; i < 10 && _running.load(std::memory_order_acquire); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+                }
             }
         });
     }
@@ -447,8 +548,23 @@ private:
     std::mutex _mu;
     std::optional<kinesis::evacuation_request> _request;
     typename evacuator_type::pass_type _last;
+    /// The job this node fanned out, and the peers that have not taken it.
+    struct relay_state {
+        std::string _body;
+        std::set<std::string> _pending;
+        std::chrono::steady_clock::time_point _until{};
+    };
+    /// How long a missed peer keeps being sent the job: long enough for
+    /// aardvark-dns to stop stalling a restarted peer's name (40 s and more
+    /// measured), short of retrying a node that is gone for good forever.
+    static constexpr auto k_relay_window = std::chrono::minutes{10};
+    relay_state _relay;
+    /// Bumped whenever the job changes, so a retry in flight for an older
+    /// job does not mark a peer as having taken the new one.
+    std::uint64_t _relay_generation = 0;
     std::atomic<bool> _running{false};
     std::thread _thread;
+    std::thread _relay_thread;
 };
 
 }  // namespace kythira::kinesis_node
