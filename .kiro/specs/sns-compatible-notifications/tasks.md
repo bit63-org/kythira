@@ -203,8 +203,27 @@ first builds it to that design). Each task is one PR unless noted.
     dropped. Publishing to such a topic without a provider answers
     KMSNotFound, and provider failures answer SNS's `KMS*` errors.
     Delivery to encrypted SQS queues needs nothing more (the queue seals
-    under its own key). Still to do: the FIFO archive (`ArchivePolicy`
-    retention and tiering) and `ReplayPolicy`.
+    under its own key).
+  - Part done (November 29, 2026): archive and replay. `sns_archive.hpp`
+    checks `ArchivePolicy` (`MessageRetentionPeriod` 1 to 365 days, FIFO
+    only) and `ReplayPolicy` (`PointType` `Timestamp`, `StartingPoint`,
+    optional `EndingPoint`, FIFO only). The state machine gained
+    `trim_log_command`, which drops sealed segments every subscription has
+    passed (cursor and waiting retries) and, under an archive policy, that
+    are also older than the retention, and `start_replay_command` /
+    `finish_replay_command`, which move a subscription's cursor back to the
+    replay's start under the partition's lease and, once it reaches the
+    end, forward to where it stood, so nothing between is sent twice.
+    Replays are in snapshots (version 2, which still reads version 1).
+    The holder of a log partition's bucket 0 trims it every minute; a
+    worker starts the replay a new policy asks for (found by a hash of the
+    policy text), stops each pass at its end, and finishes it after the
+    commit. New messages wait until the replay ends. GetSubscriptionAttributes
+    answers `ReplayStatus` (`Pending`, `In progress`, `Completed`).
+    Still to do: tiering archived segments to object storage as Kinesis
+    does, which needs the daemon's object tier (task 9); and the
+    `ReplayStatus` values and whether live messages wait for a replay are
+    to be checked against SNS in task 12.
 
 - [ ] 9. Independent layers
   - `KYTHIRA_SNS_ROLES`; local, remote and hybrid data access; publish log

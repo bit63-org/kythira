@@ -122,6 +122,8 @@ struct fixture {
         kythira::record_segment_store_options o;
         o._data_dir = dir._path;
         o._barriers_enabled = false;
+        // Small segments, so the archive tests seal and trim a few.
+        o._max_segment_bytes = 4096;
         return std::make_unique<kythira::record_segment_store>(o);
     }();
     sns::local_topic_store<> store{segments.get()};
@@ -786,6 +788,175 @@ BOOST_AUTO_TEST_CASE(seals_bind_the_topic_and_the_message) {
     BOOST_CHECK_THROW(static_cast<void>(sse.open(t1, "m1", sealed)), sns::payload_corrupt);
     sealed.resize(10);
     BOOST_CHECK_THROW(static_cast<void>(sse.open(t1, "m1", sealed)), sns::payload_corrupt);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(archive)
+
+BOOST_FIXTURE_TEST_CASE(a_replay_delivers_its_window_again_then_resumes, fixture) {
+    const auto arn =
+        create("ledger.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                               {"Attributes.entry.1.value", "true"},
+                               {"Attributes.entry.2.key", "ArchivePolicy"},
+                               {"Attributes.entry.2.value", R"({"MessageRetentionPeriod":"30"})"}});
+    const auto sub_arn = subscribe(arn, "sqs", k_fifo_queue);
+    std::vector<std::int64_t> at;
+    for (int i = 1; i <= 6; ++i) {
+        now += 1000;
+        at.push_back(now);
+        fifo_publish(arn, "m" + std::to_string(i), "g");
+    }
+    sns::delivery_worker w{state, targets, config()};
+    BOOST_TEST(w.run_once()._delivered == 6U);
+
+    const auto policy = R"({"PointType":"Timestamp","StartingPoint":")" +
+                        sns::sns_timestamp(at[1]) + R"(","EndingPoint":")" +
+                        sns::sns_timestamp(at[3]) + R"("})";
+    auto r = call("SetSubscriptionAttributes", {{"SubscriptionArn", sub_arn},
+                                                {"AttributeName", "ReplayPolicy"},
+                                                {"AttributeValue", policy}});
+    BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+    const auto status = [&] {
+        const auto g = call("GetSubscriptionAttributes", {{"SubscriptionArn", sub_arn}});
+        const auto at_key = g._body.find("<key>ReplayStatus</key>");
+        BOOST_REQUIRE(at_key != std::string::npos);
+        return element(g._body.substr(at_key), "value");
+    };
+    BOOST_TEST(status() == "Pending");
+    now += 1000;
+    fifo_publish(arn, "m7", "g");
+
+    // m2 to m4 again, and m7 waits for the replay to end.
+    auto stats = w.run_once();
+    BOOST_TEST(stats._replays_started == 1U);
+    BOOST_TEST(stats._replays_finished == 1U);
+    BOOST_TEST(stats._delivered == 3U);
+    std::vector<std::string> order;
+    for (std::size_t i = 6; i < rec._seen.size(); ++i) {
+        order.emplace_back(json(rec.sqs(i)._body).at("Message").as_string());
+    }
+    BOOST_TEST(order == (std::vector<std::string>{"m2", "m3", "m4"}),
+               boost::test_tools::per_element());
+    BOOST_TEST(status() == "Completed");
+
+    // Then it picks up after m6, where it stood: m5 and m6 are not sent
+    // twice, and the same policy does not replay again.
+    stats = w.run_once();
+    BOOST_TEST(stats._replays_started == 0U);
+    BOOST_REQUIRE_EQUAL(rec._seen.size(), 10U);
+    BOOST_TEST(json(rec.sqs(9)._body).at("Message").as_string() == "m7");
+
+    // A policy with no ending point replays to the end of the log.
+    const auto open_ended =
+        R"({"PointType":"Timestamp","StartingPoint":")" + sns::sns_timestamp(at[4]) + R"("})";
+    r = call("SetSubscriptionAttributes", {{"SubscriptionArn", sub_arn},
+                                           {"AttributeName", "ReplayPolicy"},
+                                           {"AttributeValue", open_ended}});
+    BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+    stats = w.run_once();
+    BOOST_TEST(stats._delivered == 3U);  // m5, m6, m7
+    BOOST_TEST(json(rec.sqs(12)._body).at("Message").as_string() == "m7");
+}
+
+BOOST_FIXTURE_TEST_CASE(archive_and_replay_policies_are_checked, fixture) {
+    const auto std_arn = create("plain");
+    const auto std_sub = subscribe(std_arn, "sqs", k_queue);
+    const auto* const replay =
+        R"({"PointType":"Timestamp","StartingPoint":"2026-11-29T08:00:00Z"})";
+    auto r = call("SetSubscriptionAttributes", {{"SubscriptionArn", std_sub},
+                                                {"AttributeName", "ReplayPolicy"},
+                                                {"AttributeValue", replay}});
+    BOOST_TEST(r._status == 400U);
+    r = call("SetTopicAttributes", {{"TopicArn", std_arn},
+                                    {"AttributeName", "ArchivePolicy"},
+                                    {"AttributeValue", R"({"MessageRetentionPeriod":"7"})"}});
+    BOOST_TEST(r._status == 400U);
+
+    const auto arn = create("audit.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                                           {"Attributes.entry.1.value", "true"}});
+    for (const auto* bad : {R"({"MessageRetentionPeriod":"0"})",
+                            R"({"MessageRetentionPeriod":366})", R"({"Other":"1"})", "[]"}) {
+        r = call("SetTopicAttributes",
+                 {{"TopicArn", arn}, {"AttributeName", "ArchivePolicy"}, {"AttributeValue", bad}});
+        BOOST_TEST(r._status == 400U, bad);
+    }
+    r = call("SetTopicAttributes", {{"TopicArn", arn},
+                                    {"AttributeName", "ArchivePolicy"},
+                                    {"AttributeValue", R"({"MessageRetentionPeriod":365})"}});
+    BOOST_TEST(r._status == 200U);
+    const auto sub = subscribe(arn, "sqs", k_fifo_queue);
+    for (const auto* bad : {R"({"PointType":"Sequence","StartingPoint":"2026-11-29T08:00:00Z"})",
+                            R"({"PointType":"Timestamp","StartingPoint":"yesterday"})",
+                            R"({"PointType":"Timestamp","StartingPoint":"2026-11-29T08:00:00Z",)"
+                            R"("EndingPoint":"2026-11-28T08:00:00Z"})"}) {
+        r = call(
+            "SetSubscriptionAttributes",
+            {{"SubscriptionArn", sub}, {"AttributeName", "ReplayPolicy"}, {"AttributeValue", bad}});
+        BOOST_TEST(r._status == 400U, bad);
+    }
+    r = call(
+        "SetSubscriptionAttributes",
+        {{"SubscriptionArn", sub}, {"AttributeName", "ReplayPolicy"}, {"AttributeValue", replay}});
+    BOOST_TEST(r._status == 200U);
+}
+
+BOOST_FIXTURE_TEST_CASE(delivered_segments_are_trimmed_unless_archived, fixture) {
+    const auto plain = create("plain");
+    subscribe(plain, "sqs", k_queue);
+    const auto kept =
+        create("kept.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                             {"Attributes.entry.1.value", "true"},
+                             {"Attributes.entry.2.key", "ArchivePolicy"},
+                             {"Attributes.entry.2.value", R"({"MessageRetentionPeriod":"1"})"}});
+    subscribe(kept, "sqs", k_fifo_queue);
+    const std::string body(400, 'x');
+    for (int i = 0; i < 40; ++i) {
+        publish(plain, body + std::to_string(i));
+        publish(kept, body + std::to_string(i),
+                {{"MessageGroupId", "g"}, {"MessageDeduplicationId", "d" + std::to_string(i)}});
+    }
+    const auto first = [&](std::string_view name) {
+        const auto id = store.find_topic(k_account, name)->_id;
+        const auto recs = state.read(id, 0, 1, 1);
+        return recs.empty() ? 0U : recs.front()._seq;
+    };
+    sns::delivery_worker w{state, targets, config()};
+    auto stats = w.run_once();  // trims before it delivers: nothing yet
+    BOOST_TEST(stats._delivered == 80U);
+    BOOST_TEST(stats._trims == 0U);
+
+    now += 30'000;  // not yet time to trim again
+    BOOST_TEST(w.run_once()._trims == 0U);
+    now += 30'000;
+    BOOST_TEST(w.run_once()._trims == 1U);
+    BOOST_TEST(first("plain") > 1U);
+    BOOST_TEST(first("kept.fifo") == 1U);
+
+    now += sns::k_ms_per_day;
+    BOOST_TEST(w.run_once()._trims == 1U);
+    BOOST_TEST(first("kept.fifo") > 1U);
+}
+
+BOOST_AUTO_TEST_CASE(timestamps_and_policies_parse) {
+    BOOST_TEST(sns::parse_sns_timestamp("1970-01-01T00:00:01Z").value_or(0) == 1000);
+    BOOST_TEST((sns::parse_sns_timestamp("2026-11-18T17:52:56.583Z") ==
+                std::optional<std::int64_t>(1'795'024'376'583)));
+    BOOST_TEST((sns::parse_sns_timestamp("2026-11-18T17:52:56.5+00:00") ==
+                std::optional<std::int64_t>(1'795'024'376'500)));
+    BOOST_TEST(!sns::parse_sns_timestamp("2026-11-18T17:52:56+01:00"));
+    BOOST_TEST(!sns::parse_sns_timestamp("2026-13-18T17:52:56Z"));
+    BOOST_TEST(!sns::parse_sns_timestamp("2026-11-18"));
+    BOOST_TEST((sns::archive_retention_ms(R"({"MessageRetentionPeriod":"2"})") ==
+                std::optional<std::int64_t>(2 * sns::k_ms_per_day)));
+    BOOST_TEST(!sns::archive_retention_ms(R"({"MessageRetentionPeriod":"-1"})"));
+    BOOST_TEST(sns::replay_policy_id("a") != sns::replay_policy_id("b"));
+    BOOST_TEST(sns::replay_status("", 1, {}).empty());
+    sns::replay_record r{._policy_id = sns::replay_policy_id("p"), ._end_seq = 3};
+    BOOST_TEST(sns::replay_status("p", 2, {r}) == "Pending");
+    BOOST_TEST(sns::replay_status("p", 1, {r}) == "In progress");
+    r._done = true;
+    BOOST_TEST(sns::replay_status("p", 1, {r}) == "Completed");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
