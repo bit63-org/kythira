@@ -191,6 +191,20 @@ first builds it to that design). Each task is one PR unless noted.
   - FIFO archive retention and tiering, replay policies; SSE sealing in
     the front end, opening in delivery
   - _Requirements: 8.1, 8.2, 9.1, 9.2_
+  - Part done (November 29, 2026): SSE. `sns_sse.hpp` seals a message
+    of a topic with `KmsMasterKeyId` in the front end, under a data key
+    from the shared `kms_key_provider` that is reused for five minutes per
+    (topic, key). The encryption context is `aws:sns:topicArn`, and the
+    additional data binds the key id, the topic ARN and the message id.
+    The log, snapshots and data nodes hold only ciphertext. Delivery
+    workers open it (`use_sse`) before filtering. A key that cannot be had
+    now stops the pass at that message and it is retried, as is a sealed
+    message on a worker without SSE; a payload that will never open is
+    dropped. Publishing to such a topic without a provider answers
+    KMSNotFound, and provider failures answer SNS's `KMS*` errors.
+    Delivery to encrypted SQS queues needs nothing more (the queue seals
+    under its own key). Still to do: the FIFO archive (`ArchivePolicy`
+    retention and tiering) and `ReplayPolicy`.
 
 - [ ] 9. Independent layers
   - `KYTHIRA_SNS_ROLES`; local, remote and hybrid data access; publish log
