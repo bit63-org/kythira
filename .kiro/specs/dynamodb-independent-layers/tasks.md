@@ -335,6 +335,16 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     its streams and tables and prints a cost note.
   - _Requirements: 12.6_
 
-- [ ] 11. Documentation
+- [x] 11. Documentation
   - Layers, roles, which layer holds which secret, sizing, runbook
+  - Status: built. services/dynamodb/doc/independent-layers.md: the four
+    layers, the role sets and what each kind of node needs, a table of
+    which layer holds which secret (table keys and every cloud
+    credential on data nodes only, ciphertext on segment nodes), sizing
+    per layer with the measured cost of each hop, and the migration
+    runbook for each layer both ways with the admin calls and what to do
+    when a step fails. doc/dynamodb.md points to it and lists
+    SEGMENT_NODES and VOLUME_REPLACE_AFTER_MS. It records one gap found
+    while writing it: every node needs the access keys at start,
+    although only gateways check signatures.
   - _Requirements: 13.1_

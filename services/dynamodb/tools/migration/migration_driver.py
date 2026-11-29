@@ -46,7 +46,9 @@ moves the cluster's layers apart and back and kills one node of each.
             (measure_layers.sh, task 9)
 
 ENDPOINT (wait, setup, verify) is a gateway URL; FORWARD_SECRET is the
-cluster's forward secret.
+cluster's forward secret; ADMIN_SCHEME=https makes the admin calls over TLS
+(services/dynamodb/doc/independent-layers.md uses them as the runbook's
+tool).
 """
 
 import argparse
@@ -71,6 +73,9 @@ KEY_ID = "MIGRATION-driver"
 SECRET = "migration-secret-not-a-credential"
 ADMIN_PREFIX = "/_kythira/dynamodb/v1/admin/"
 FORWARD_SECRET = os.environ.get("FORWARD_SECRET", "")
+# The admin calls' scheme: http for the plaintext test clusters, https for
+# a node serving TLS (the CA from SSL_CERT_FILE, as urllib reads it).
+ADMIN_SCHEME = os.environ.get("ADMIN_SCHEME", "http")
 
 # One attempt per call: the driver counts a lost answer as unknown, which
 # only holds if botocore never sends the call again. botocore's
@@ -587,7 +592,7 @@ def admin(node, op, body, timeout=20):
         FORWARD_SECRET.encode(), (now + "\n" + path + "\n").encode() + data, hashlib.sha256
     ).hexdigest()
     req = urllib.request.Request(
-        "http://%s%s" % (node, path),
+        "%s://%s%s" % (ADMIN_SCHEME, node, path),
         data=data,
         method="POST",
         headers={
