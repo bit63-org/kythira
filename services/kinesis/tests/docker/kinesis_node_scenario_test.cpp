@@ -1622,6 +1622,17 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
                                   300s),
                               "evacuate " << body << " never finished: " << evacuation_views());
     };
+    // Releases an evacuee, asking again while it refuses: the evacuee
+    // checks the evacuation is done in every data node's view, and its own
+    // first call to a peer that was just recreated can fail (under rootless
+    // Podman the peer is on a new address that the evacuee's resolver has
+    // not looked up yet), which the test's done, read through kin-2, does
+    // not show. An operator would ask again the same way.
+    const auto release = [&](const std::string& evacuee) {
+        BOOST_REQUIRE_MESSAGE(
+            eventually([&] { return admin(evacuee, "POST", "release").has_value(); }, 60s),
+            evacuee << " was not released");
+    };
     // Starts a store move on kin-3 and waits for it; the answer's report.
     // A move refused because kin-3 cannot reach the volume yet is started
     // again, as an operator would once the segment node is back: kin-3's
@@ -1697,8 +1708,7 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
             evacuate(R"({"node":"1","targets":[{"id":"4","raft":"http://kin-4:7100",)"
                      R"("gateway":"kin-4:4567"}]})");
         });
-        BOOST_REQUIRE_MESSAGE(admin("kin-1", "POST", "release").has_value(),
-                              "kin-1 was not released");
+        release("kin-1");
         ::setenv("KINESIS_SCENARIO_KIN1_ROLES", "gateway,front_end", 1);
         ::setenv("KINESIS_SCENARIO_KIN1_DATA_NODES", "kin-2:4567,kin-3:4567,kin-4:4567", 1);
         os::checked_exec(os::real_exec,
@@ -1737,8 +1747,7 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
             "kin-1 never answered an admin call as a data node");
         produce_during(gateway, "m9", 400,
                        [&] { evacuate(R"({"node":"4","targets":[{"id":"1"}]})"); });
-        BOOST_REQUIRE_MESSAGE(admin("kin-4", "POST", "release").has_value(),
-                              "kin-4 was not released");
+        release("kin-4");
         os::checked_exec(os::real_exec, compose_cmd({"--profile", "migration", "stop", "kin-4"}));
         answers(endpoint(1), "kin-1 back as a data node");
     }
