@@ -65,8 +65,8 @@ side only (quorum management and peer discovery against real AWS).
 - Antikythera's own wire formats, hull, helm and the oars. They are
   specified in antikythera; this module consumes its `src/proto/` codecs
   and test vectors.
-- Security groups, routes to anything but a network interface or the
-  gateways of Requirement 19, peering, transit gateways, VPN, endpoints,
+- Routes to anything but a network interface or the gateways of
+  Requirement 19, peering, transit gateways, VPN, endpoints,
   private NAT gateways, bring-your-own-IP calls, Spot, Auto Scaling,
   load balancers, placement groups and dedicated hosts. They are refused
   (Requirement 14) until antikythera backs them.
@@ -244,8 +244,9 @@ link.
 
 #### Acceptance Criteria
 
-1. Envelopes, `MapUpdate`, `VpcConfig`, `GroupPolicy`, `TunnelPeers`
-   and `ReplicaConfig` frames SHALL be signed with Ed25519 over exactly the
+1. Envelopes, `MapUpdate`, `VpcConfig`, `GroupPolicy`,
+   `SecurityPolicy`, `TunnelPeers` and `ReplicaConfig` frames SHALL be
+   signed with Ed25519 over exactly the
    bytes antikythera verifies, by a key held in Kythira KMS
    (`ECC_NIST_EDWARDS25519`, `Sign` with `ED25519_SHA_512`) or in the
    virtual HSM, never in the EC2 module's memory or state.
@@ -543,18 +544,17 @@ and keep it from being abused (controller-interface Requirement 7).
 #### Acceptance Criteria
 
 1. Features with no backing yet SHALL be refused with
-   `UnsupportedOperation`, never silently accepted: security groups
-   (`CreateSecurityGroup`, and `SecurityGroupIds` on launch or on an
-   interface), routes to targets other than a network interface or the
-   gateways of Requirement 19 (`VpcPeeringConnectionId`,
+   `UnsupportedOperation`, never silently accepted: routes to targets
+   other than a network interface or the gateways of Requirement 19
+   (`VpcPeeringConnectionId`,
    `TransitGatewayId`, `VpcEndpointId`, `GatewayId` naming a virtual
    private gateway, and the rest), transit gateways, private NAT
    gateways (`ConnectivityType=private`), bring-your-own-IP calls
    (`ProvisionByoipCidr` and the rest), Spot, placement groups, dedicated hosts,
    `RebootInstances` until hull has a reset command, and the EBS
    features of controller-interface Requirement 9.10.
-2. Read-only calls for refused features (`DescribeSecurityGroups`,
-   `DescribeTransitGateways` and the like) SHALL
+2. Read-only calls for refused features (`DescribeTransitGateways`,
+   `DescribeVpcPeeringConnections` and the like) SHALL
    answer empty lists, so tools that list before they act keep working.
 
 ### Requirement 15: Independent layers
@@ -617,7 +617,9 @@ and co-located by default.
    report, lose a server and partition a server from the controller.
 3. The AWS CLI, boto3, aws-sdk-java-v2, aws-sdk-go-v2, aws-sdk-js-v3,
    Terraform's AWS provider (`aws_instance`, `aws_ebs_volume`,
-   `aws_volume_attachment`, `aws_vpc`, `aws_network_interface`) and
+   `aws_volume_attachment`, `aws_vpc`, `aws_network_interface`,
+   `aws_security_group`, `aws_vpc_security_group_ingress_rule` and
+   `aws_vpc_security_group_egress_rule`) and
    Kythira's own `aws_ec2_quorum_manager` and `aws_ec2_peer_discovery`
    SHALL run in CI against the simulated backend, co-located and split.
 4. Every migration path SHALL have its own test in both directions:
@@ -636,7 +638,10 @@ and co-located by default.
 6. End to end on antikythera: the AWS CLI's `run-instances` against
    Kythira SHALL land an instance in a harbor server, boot from a network
    volume, attach and detach a second volume, stop, start on another
-   server and terminate (antikythera controller-interface task 7); runs on
+   server and terminate (antikythera controller-interface task 7), and
+   two instances in different subnets SHALL connect or be refused as
+   their security groups say, before and after a rule changes under a
+   live connection (antikythera vpc-security-groups task 13); runs on
    tikhov need Clark's go.
 7. A measurement row SHALL record launch latency (API call to `running`)
    and control-plane throughput, co-located and split.
@@ -728,3 +733,90 @@ launch, and NAT gateways (antikythera vpc-internet-gateways).
     address is allocated (associated or idle) and each NAT gateway exists
     SHALL come from controller state. `drop_nat_ports` SHALL be exported
     as the NAT gateway's `ErrorPortAllocation` metric.
+
+### Requirement 20: Security groups
+
+**User Story:** As a Kythira user, I want EC2's security groups, stateful
+as on AWS, on every interface the API makes (antikythera
+vpc-security-groups).
+
+#### Acceptance Criteria
+
+1. `CreateSecurityGroup`, `DeleteSecurityGroup`,
+   `DescribeSecurityGroups`, `DescribeSecurityGroupRules`,
+   `AuthorizeSecurityGroupIngress`, `AuthorizeSecurityGroupEgress`,
+   `RevokeSecurityGroupIngress`, `RevokeSecurityGroupEgress`,
+   `ModifySecurityGroupRules`,
+   `UpdateSecurityGroupRuleDescriptionsIngress` and
+   `UpdateSecurityGroupRuleDescriptionsEgress` SHALL be served with
+   EC2's identifiers (`sg-…` and `sgr-…`, rendered with antikythera's
+   `proto::ec2_id`), shapes and errors, rules addressable both by their
+   rule ID and by their old-style `IpPermissions`.
+   `ModifyNetworkInterfaceAttribute` SHALL accept `Groups` and
+   `ConnectionTrackingSpecification`, and `RunInstances` and
+   `CreateNetworkInterface` SHALL accept `SecurityGroupIds` (and
+   `SecurityGroups` by name in the default VPC) and
+   `ConnectionTrackingSpecification`.
+2. Each VPC SHALL get, in the commit that creates it, a group named
+   `default` that allows all inbound traffic from its own members and
+   all outbound traffic, and that cannot be deleted
+   (`CannotDelete`). A new group SHALL start with one rule allowing all
+   outbound traffic. An interface created without groups SHALL join
+   its VPC's default group. Group names SHALL be unique per VPC, and
+   names starting `sg-` SHALL be refused, as on EC2.
+3. A rule's peer SHALL be an IPv4 or IPv6 CIDR or a group of the same
+   VPC; prefix lists and groups of other VPCs or accounts SHALL be
+   refused with `UnsupportedOperation`. Protocols SHALL be `tcp`, `udp`,
+   `icmp`, `icmpv6`, `-1` (all) or a protocol number, with EC2's port
+   and type/code validation and its normalisation (a duplicate rule is
+   `InvalidPermission.Duplicate`; a missing one on revoke is
+   `InvalidPermission.NotFound`).
+4. EC2's quotas SHALL be enforced with EC2's errors, settable per
+   account under Requirement 2.3: 2,500 groups per region, 60 inbound
+   and 60 outbound rules per group, 5 groups per interface (at most 16),
+   and at most 1,000 rules per direction across one interface's groups
+   (`RulesPerSecurityGroupLimitExceeded`,
+   `SecurityGroupsPerInterfaceLimitExceeded`,
+   `SecurityGroupLimitExceeded`).
+5. A group SHALL NOT be deleted while an interface is a member or a
+   rule of another group references it (`DependencyViolation`), and a
+   VPC's default group SHALL be deleted only with the VPC.
+6. `ConnectionTrackingSpecification` SHALL carry
+   `TcpEstablishedTimeout` (60-432,000 s, default 432,000),
+   `UdpStreamTimeout` (60-180 s, default 180) and `UdpTimeout` (30-60 s,
+   default 30). Each interface's flow limit SHALL come from its
+   instance type's conntrack allowance in the instance-type catalog
+   (Requirement 2.4), or the network role's default where the type
+   names none, and SHALL follow the interface when it moves to another
+   instance type.
+7. Every interface the API creates SHALL be enforced: its `MapUpdate`
+   version 4 entry SHALL carry the security-groups flag (flags bit 1),
+   so antikythera filters it from its first frame and denies it
+   everything until its membership arrives.
+8. Each VPC's groups, rules, memberships and tracking settings SHALL
+   have one committed policy version, bumped in the same commit as any
+   change to them. For every server hosting an interface of the VPC the
+   controller SHALL build, sign (Requirement 6) and commit to that
+   server's outbox one `SecurityPolicy` frame carrying the membership of
+   every interface in the VPC, the rules of every group with a member on
+   that server, and the tracking settings of that server's interfaces.
+   As with `MapUpdate`, the outbox SHALL keep only the newest frame per
+   server and VNI.
+9. A server's first `SecurityPolicy` frame for a VPC SHALL be committed
+   to its outbox before the `MapUpdate` that puts the VPC's first
+   enforced interface on it, and an interface's new membership before
+   any `MapUpdate` that moves it to another server, so in commit order
+   no enforced interface is attached without its rules.
+10. The controller SHALL check every frame's bounds (1,024 groups,
+    4,096 rules, 4,096 members, 16,384 memberships, 1,024 tracking
+    entries) before it commits, refusing a call that would push any
+    server's frame past them with EC2's limit error, and placement SHALL
+    treat a server whose frame would overflow as without capacity for
+    the instance.
+11. `security_usage` readings SHALL become per-attachment deltas, keyed
+    by `(server_id, boot_id, slot, nic_id, attachment)` as in
+    Requirement 12.4, with the same fault rule for a falling reading.
+    `drop_flow_limit` SHALL be exported as the interface's
+    `conntrack_allowance_exceeded`, and every counter as a Prometheus
+    metric per interface; `drop_flow_budget` (the server's shared budget,
+    not the tenant's allowance) SHALL also raise an operator alarm.

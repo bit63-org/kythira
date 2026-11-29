@@ -269,6 +269,35 @@ is one PR unless noted.
   - This is antikythera vpc-internet-gateways task 13
   - _Requirements: 14.1, 19.1-19.12_
 
+- [ ] 17b. Security groups
+  - Group and rule model in the VPC's network group: `CreateSecurityGroup`,
+    `DeleteSecurityGroup`, `DescribeSecurityGroups`,
+    `DescribeSecurityGroupRules`, authorize, revoke and
+    `ModifySecurityGroupRules` both directions, rule description
+    updates; `sg-`/`sgr-` IDs; EC2's validation, normalisation and errors
+  - The default group per VPC and the new-group egress rule; interfaces
+    without groups joining the default; deletion rules
+    (`DependencyViolation`, `CannotDelete`); quotas per account
+  - `SecurityGroupIds` / `SecurityGroups` and
+    `ConnectionTrackingSpecification` on `RunInstances` and
+    `CreateNetworkInterface`; `ModifyNetworkInterfaceAttribute` with
+    `Groups` and `ConnectionTrackingSpecification`; conntrack allowance
+    per instance type in the catalog
+  - The enforcement bit on every API-made interface's `MapUpdate` entry
+  - Per-VPC policy versions and the per-server `SecurityPolicy` builder,
+    signed and committed before the first enforced interface's
+    `MapUpdate` on a server and before a move's; bounds checked before
+    commit and in placement
+  - `security_usage` series, `conntrack_allowance_exceeded` and the
+    Prometheus counters
+  - Tests against antikythera's `security_policy` codec and vectors on
+    the simulated backend: a frame per server carrying exactly the
+    groups with a local member, the policy-before-mapping order on
+    attach and on move, a refused call at each frame bound, the default
+    group's rules, and a group deletion refused while referenced
+  - This is antikythera vpc-security-groups task 12
+  - _Requirements: 6.1, 14.1, 20.1-20.11_
+
 - [ ] 18. Client suites in CI
   - CLI, boto3, the Java, Go and JavaScript SDKs, Terraform's AWS
     provider, and Kythira's `aws_ec2_quorum_manager` and
@@ -289,6 +318,12 @@ is one PR unless noted.
     boot from a network volume, attach and detach a second volume, stop,
     start on another server, terminate (antikythera controller-interface
     task 7); harbor runs on tikhov need Clark's go
+  - Security groups from the CLI: `create-security-group`,
+    `authorize-security-group-ingress` with a CIDR and with a group,
+    `run-instances --security-group-ids` into two subnets, connections
+    allowed and refused as the rules say, `revoke-security-group-ingress`
+    under a live connection, `modify-network-interface-attribute
+    --groups` (antikythera vpc-security-groups task 13)
   - _Requirements: 17.6_
 
 - [ ] 21. Measurement and documentation
