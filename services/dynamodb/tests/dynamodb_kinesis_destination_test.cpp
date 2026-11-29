@@ -6,7 +6,8 @@
 // store: the four actions and their refusals, the publisher's status moves,
 // AWS's record format, per-item order across batches and partial failures,
 // at-least-once resends, resuming from stored cursors, the stored forms,
-// and the SigV4 HTTP sink against a fake endpoint.
+// the SigV4 HTTP sink against a fake endpoint, and which Kinesis path a
+// node takes in each layout (dynamodb-independent-layers task 9).
 
 #define BOOST_TEST_MODULE dynamodb_kinesis_destination_test
 
@@ -422,6 +423,53 @@ BOOST_FIXTURE_TEST_CASE(ttl_deletes_carry_the_service_identity, destination_fixt
     const auto& who = docs[1].at("userIdentity").as_object();
     BOOST_TEST(who.at("principalId").as_string() == "dynamodb.amazonaws.com");
     BOOST_TEST(who.at("type").as_string() == "Service");
+}
+
+// Where a node's destinations publish (dynamodb-independent-layers task 9,
+// Requirement 10.1): the co-located Kinesis module's `kinesis.put_records`
+// when its registry has one, which only a node running Kinesis's gateway
+// and front end publishes (kinesis_node_config_test), and the network
+// otherwise; a given sink or an endpoint set on purpose wins.
+BOOST_AUTO_TEST_CASE(destinations_publish_in_process_only_beside_a_kinesis_front_end) {
+    using route = ddb::kinesis_route;
+    BOOST_TEST((ddb::choose_kinesis_route(false, true, "") == route::in_process));
+    BOOST_TEST((ddb::choose_kinesis_route(false, false, "") == route::network));
+    BOOST_TEST((ddb::choose_kinesis_route(false, true, "kinesis.other:4567") == route::network));
+    BOOST_TEST((ddb::choose_kinesis_route(false, false, "kinesis.other:4567") == route::network));
+    BOOST_TEST((ddb::choose_kinesis_route(true, true, "") == route::configured));
+    BOOST_TEST((ddb::choose_kinesis_route(true, false, "kinesis.other:4567") == route::configured));
+}
+
+// A node whose layout changes between restarts (Kinesis's gateway and
+// front end moved onto it or off it) swaps the publisher's sink: the
+// records go on from the stored cursors to the new Kinesis path, each
+// once and in order per item.
+BOOST_FIXTURE_TEST_CASE(a_layout_change_moves_the_records_to_the_new_path, destination_fixture) {
+    streaming("tbl");
+    put("tbl", "a", "1");
+    put("tbl", "b", "1");
+    BOOST_TEST(publisher.pass() == 2U);
+    fake_kinesis in_process;
+    publisher.set_sink(in_process.sink());
+    put("tbl", "a", "2");
+    put("tbl", "c", "1");
+    BOOST_TEST(publisher.pass() == 2U);
+    publisher.set_sink(kinesis.sink());
+    remove("tbl", "b");
+    BOOST_TEST(publisher.pass() == 1U);
+    BOOST_TEST((landed() == std::vector<std::string>{"a=1", "b=1", "b=-"}));
+    std::vector<std::string> moved;
+    for (const auto& doc : in_process.documents()) {
+        moved.emplace_back(doc.at("dynamodb")
+                               .as_object()
+                               .at("Keys")
+                               .as_object()
+                               .at("pk")
+                               .as_object()
+                               .at("S")
+                               .as_string());
+    }
+    BOOST_TEST((moved == std::vector<std::string>{"a", "c"}));
 }
 
 BOOST_AUTO_TEST_CASE(descriptors_with_destinations_round_trip) {

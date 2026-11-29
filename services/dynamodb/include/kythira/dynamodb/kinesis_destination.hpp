@@ -917,6 +917,37 @@ private:
     }
 };
 
+/// Where a node's streaming destinations publish (dynamodb-independent-
+/// layers Requirement 10.1).
+enum class kinesis_route : std::uint8_t {
+    /// The sink the embedder gave the gateway (tests, a fake).
+    configured,
+    /// The co-located Kinesis module's `kinesis.put_records`, which only a
+    /// node running Kinesis's gateway and front-end roles publishes.
+    in_process,
+    /// `kinesis_sink_from_env`: the Kinesis endpoint over the network.
+    network,
+};
+
+/// The route for a node whose gateway was given a sink (`configured`),
+/// whose module registry has `kinesis.put_records` (`co_located`), and
+/// whose KYTHIRA_DYNAMODB_KINESIS_ENDPOINT is `endpoint`. A given sink
+/// wins; an endpoint set on purpose wins over the co-located module, so an
+/// operator can point a node at another Kinesis; otherwise the co-located
+/// module when there is one, and the network when not, so a node whose
+/// Kinesis runs without the gateway or front-end role, or no Kinesis at
+/// all, keeps publishing through the network client.
+[[nodiscard]] inline auto choose_kinesis_route(bool configured, bool co_located,
+                                               std::string_view endpoint) -> kinesis_route {
+    if (configured) {
+        return kinesis_route::configured;
+    }
+    if (co_located && endpoint.empty()) {
+        return kinesis_route::in_process;
+    }
+    return kinesis_route::network;
+}
+
 /// The sink the gateway uses unless told otherwise, from the environment:
 /// `KYTHIRA_DYNAMODB_KINESIS_ENDPOINT` ("host:port"; unset is AWS's),
 /// `KYTHIRA_DYNAMODB_KINESIS_TLS` (`0` for plain HTTP; default on),
