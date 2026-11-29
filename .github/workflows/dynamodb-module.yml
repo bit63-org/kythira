@@ -258,7 +258,9 @@ jobs:
         run: services/dynamodb/tools/evidence/clients_on_kythira.sh compose "$RUNNER_TEMP/kcl-docker"
 
       # Independent layers task 9: the SDK, lock-client and KCL 3.x suites
-      # on the four-service layout, every call crossing each layer.
+      # on the four-service layout, every call crossing each layer; and
+      # task 10's CI half, the operations corpus recorded against DynamoDB
+      # Local replayed through the same layers (ops-corpus).
       - name: Clients on the split layout (docker)
         env:
           KYTHIRA_CONTAINER_RUNTIME: docker
@@ -266,7 +268,7 @@ jobs:
           KYTHIRA_DYNAMODB_LAYOUT: split
         run: >-
           services/dynamodb/tools/evidence/clients_on_kythira.sh compose
-          "$RUNNER_TEMP/split-docker" boto3 java-sdk lock-client kcl3
+          "$RUNNER_TEMP/split-docker" boto3 java-sdk lock-client kcl3 ops-corpus
 
       - name: Chaos on Kythira (docker)
         env:
@@ -338,7 +340,7 @@ jobs:
           KYTHIRA_DYNAMODB_LAYOUT: split
         run: >-
           services/dynamodb/tools/evidence/clients_on_kythira.sh compose
-          "$RUNNER_TEMP/split-podman" boto3 java-sdk lock-client kcl3
+          "$RUNNER_TEMP/split-podman" boto3 java-sdk lock-client kcl3 ops-corpus
 
       - name: Chaos on Kythira (podman)
         env:

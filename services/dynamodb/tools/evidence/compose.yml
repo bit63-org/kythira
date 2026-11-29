@@ -101,7 +101,7 @@ services:
       KYTHIRA_DYNAMODB_LOG_LEVEL: warning
       # The keys the evidence clients sign with (EVIDENCE-<client>).
       KYTHIRA_DYNAMODB_STATIC_KEYS: &static_keys >-
-        EVIDENCE-aws-cli:evidence-secret-not-a-credential:000000000000:aws-cli:admin,EVIDENCE-boto3:evidence-secret-not-a-credential:000000000000:boto3:admin,EVIDENCE-java-sdk:evidence-secret-not-a-credential:000000000000:java-sdk:admin,EVIDENCE-lock-client:evidence-secret-not-a-credential:000000000000:lock-client:admin,EVIDENCE-terraform:evidence-secret-not-a-credential:000000000000:terraform:admin,EVIDENCE-kcl2:evidence-secret-not-a-credential:000000000000:kcl2:admin,EVIDENCE-kcl3:evidence-secret-not-a-credential:000000000000:kcl3:admin,EVIDENCE-streams-adapter:evidence-secret-not-a-credential:000000000000:streams-adapter:admin,EVIDENCE-probe:evidence-secret-not-a-credential:000000000000:probe:admin
+        EVIDENCE-aws-cli:evidence-secret-not-a-credential:000000000000:aws-cli:admin,EVIDENCE-boto3:evidence-secret-not-a-credential:000000000000:boto3:admin,EVIDENCE-java-sdk:evidence-secret-not-a-credential:000000000000:java-sdk:admin,EVIDENCE-lock-client:evidence-secret-not-a-credential:000000000000:lock-client:admin,EVIDENCE-terraform:evidence-secret-not-a-credential:000000000000:terraform:admin,EVIDENCE-kcl2:evidence-secret-not-a-credential:000000000000:kcl2:admin,EVIDENCE-kcl3:evidence-secret-not-a-credential:000000000000:kcl3:admin,EVIDENCE-streams-adapter:evidence-secret-not-a-credential:000000000000:streams-adapter:admin,EVIDENCE-probe:evidence-secret-not-a-credential:000000000000:probe:admin,EVIDENCE-ops-corpus:evidence-secret-not-a-credential:000000000000:ops-corpus:admin
 
   ddb-2:
     <<: *ddb
@@ -180,6 +180,17 @@ services:
       - ddb-1
       - ddb-2
       - ddb-3
+
+  # The operations corpus recorded against DynamoDB Local
+  # (tests/data/ops_corpus.jsonl) replayed against the cluster through the
+  # forwarder (dynamodb-independent-layers task 10, ../ops-corpus/replay.py).
+  ops-corpus:
+    image: docker.io/library/python:3.13.9-slim
+    profiles: ["kythira"]
+    command: ["python3", "/replay/replay.py", "http://forwarder:8000", "/corpus/ops_corpus.jsonl"]
+    volumes:
+      - ../ops-corpus:/replay:ro
+      - ../../tests/data:/corpus:ro
 
 volumes:
   m2:
