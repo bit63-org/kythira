@@ -59,11 +59,17 @@
 /// confirmed. `throttlePolicy.maxReceivesPerSecond` is a token bucket per
 /// subscription in the worker; a throttled subscription's cursor waits.
 ///
+/// ### Signatures and encryption
+///
+/// Signatures come from `_sign` (`sns_signing.hpp`'s `use_keyring`; without
+/// it the signature members are left out). Messages sealed under SSE are
+/// opened by `_open` (`use_sse`). A message whose key cannot be had now (a
+/// KMS outage) stops the pass at that message, with nothing after it
+/// delivered or committed, and is tried again next pass; one that will
+/// never open is dropped.
+///
 /// ### Not here yet
 ///
-/// Signatures come from `_sign` (`sns_signing.hpp`; without it the
-/// signature members are left out). Opening messages sealed under SSE is
-/// task 8's (`_open`).
 /// Workers on their own nodes, with the state reached over the network, are
 /// task 9's: they implement `delivery_state` remotely.
 
@@ -72,6 +78,7 @@
 #include <kythira/sns/sns_filter_policy.hpp>
 #include <kythira/sns/sns_message.hpp>
 #include <kythira/sns/sns_service.hpp>
+#include <kythira/sns/sns_sse.hpp>
 #include <kythira/sns/sns_targets.hpp>
 #include <kythira/sns/sns_topic_state_machine.hpp>
 
@@ -214,9 +221,10 @@ struct delivery_config {
     std::function<std::optional<envelope_signature>(const topic_record&,
                                                     const confirmation_fields&)>
         _sign_confirmation{};
-    /// Task 8: the published message bytes from a record's payload (opens
-    /// it under SSE). Unset: the payload is the message.
-    std::function<std::vector<std::byte>(const topic_record&, std::span<const std::byte>)> _open{};
+    /// The published message bytes from a record (opens it under SSE;
+    /// `use_sse`). Throws `payload_unavailable` to try again later and
+    /// `payload_corrupt` to drop it. Unset: the payload is the message.
+    std::function<std::vector<std::byte>(const topic_record&, const stored_message&)> _open{};
     std::function<std::int64_t()> _now_ms = service_detail::system_now_ms;
 
     [[nodiscard]] auto endpoint() const -> std::string {
@@ -363,6 +371,14 @@ inline auto send_confirmation(const delivery_targets& targets, const delivery_co
     return targets.deliver(build_confirmation(cfg, t, s, service_detail::random_uuid()));
 }
 
+/// Opens sealed messages with `sse`, which must outlive the worker. Call it
+/// once `_region` and `_partition` are set: the topic ARN binds the seal.
+inline auto use_sse(delivery_config& c, sns_sse& sse) -> void {
+    c._open = [&sse, cfg = c](const topic_record& t, const stored_message& sm) {
+        return sse.open(cfg.topic_arn(t), sm._message_id, sm._payload);
+    };
+}
+
 // ---- the worker -----------------------------------------------------------
 
 struct delivery_stats {
@@ -376,6 +392,8 @@ struct delivery_stats {
     /// Gave up with no dead-letter queue, or the queue refused.
     std::uint64_t _dropped = 0;
     std::uint64_t _throttled = 0;
+    /// Messages whose key could not be had; tried again next pass.
+    std::uint64_t _unavailable = 0;
     std::uint64_t _commits = 0;
     std::uint64_t _leases_acquired = 0;
     std::uint64_t _leases_lost = 0;
@@ -388,6 +406,7 @@ struct delivery_stats {
         _dead_lettered += o._dead_lettered;
         _dropped += o._dropped;
         _throttled += o._throttled;
+        _unavailable += o._unavailable;
         _commits += o._commits;
         _leases_acquired += o._leases_acquired;
         _leases_lost += o._leases_lost;
@@ -564,15 +583,24 @@ private:
         // these messages again (at least once).
     }
 
+    /// A record's message; nullopt when it will never open. Lets
+    /// `payload_unavailable` through.
     [[nodiscard]] auto open(const topic_record& t, const segment_record& rec,
                             stored_message& sm) const -> std::optional<published_message> {
         try {
             sm = decode_stored_message(rec._data);
             if (_config._open) {
-                return decode_published_message(_config._open(t, sm._payload));
+                return decode_published_message(_config._open(t, sm));
+            }
+            if (is_sealed_payload(sm._payload)) {
+                // Sealed, and this node cannot open it: wait for a node, or
+                // a configuration, that can, rather than drop it.
+                throw payload_unavailable("sns: sealed message and no SSE on this worker");
             }
             return decode_published_message(sm._payload);
         } catch (const sns_codec_error&) {
+            return std::nullopt;
+        } catch (const payload_corrupt&) {
             return std::nullopt;
         }
     }
@@ -588,7 +616,13 @@ private:
                 continue;
             }
             stored_message sm;
-            const auto m = open(t, recs.front(), sm);
+            std::optional<published_message> m;
+            try {
+                m = open(t, recs.front(), sm);
+            } catch (const payload_unavailable&) {
+                ++stats._unavailable;
+                continue;
+            }
             if (!m) {
                 c._cleared.push_back({v._sub._id, seq});
                 ++stats._dropped;
@@ -646,7 +680,14 @@ private:
         const auto recs = _state.read(t._id, dp._partition, from + 1, _config._batch_records);
         for (const auto& rec : recs) {
             stored_message sm;
-            const auto m = open(t, rec, sm);
+            std::optional<published_message> m;
+            try {
+                m = open(t, rec, sm);
+            } catch (const payload_unavailable&) {
+                // Nothing at or after this record moves this pass.
+                ++stats._unavailable;
+                return;
+            }
             for (auto& v : subs) {
                 if (v._throttled || rec._seq <= v._new_cursor) {
                     continue;

@@ -128,6 +128,37 @@ struct fixture {
     sns::local_delivery_state<> state{store};
     std::int64_t now = 1'763'467'200'000;
 
+    /// A key provider that counts its calls and can be made to fail.
+    struct test_provider {
+        std::shared_ptr<int> _generated = std::make_shared<int>(0);
+        std::shared_ptr<int> _decrypted = std::make_shared<int>(0);
+        std::shared_ptr<bool> _down = std::make_shared<bool>(false);
+        kythira::kms_provider::local_kms_provider _inner{"test passphrase"};
+        auto generate_data_key(const std::string& id,
+                               const kythira::kms_provider::encryption_context& c)
+            -> kythira::kms_provider::generated_data_key {
+            ++*_generated;
+            return _inner.generate_data_key(id, c);
+        }
+        auto decrypt_data_key(const std::string& id, const std::string& wrapped,
+                              const kythira::kms_provider::encryption_context& c)
+            -> kythira::kms_provider::data_key_bytes {
+            ++*_decrypted;
+            if (*_down) {
+                throw kythira::kms_provider::kms_error(
+                    kythira::kms_provider::kms_failure::unavailable, "down");
+            }
+            return _inner.decrypt_data_key(id, wrapped, c);
+        }
+    };
+    test_provider provider;
+    sns::sns_sse sse{[this] {
+        sns::sse_config c;
+        c._provider = kythira::kms_provider::key_provider(provider);
+        c._now_ms = [this] { return now; };
+        return c;
+    }()};
+
     allow_all auth;
     sns::front_end<allow_all> fe{sns::front_end_config{}, auth};
     std::vector<std::pair<sns::topic_record, sns::subscription_record>> confirmations;
@@ -137,6 +168,7 @@ struct fixture {
                                  c._on_confirmation_needed = [this](const auto& t, const auto& s) {
                                      confirmations.emplace_back(t, s);
                                  };
+                                 c._sse = &sse;
                                  return c;
                              }()};
 
@@ -666,3 +698,94 @@ BOOST_FIXTURE_TEST_CASE(deliveries_are_signed_and_the_certificate_is_served, fix
     BOOST_TEST(sns::verify_signature(cert._body, sns::string_to_sign(f),
                                      std::string(doc.at("Signature").as_string()), "2"));
 }
+
+BOOST_AUTO_TEST_SUITE(encryption)
+
+BOOST_FIXTURE_TEST_CASE(sealed_in_the_log_and_opened_by_delivery, fixture) {
+    const auto arn = create("secret", {{"Attributes.entry.1.key", "KmsMasterKeyId"},
+                                       {"Attributes.entry.1.value", "alias/aws/sns"}});
+    subscribe(arn, "sqs", k_queue, {{"FilterPolicy", R"({"color":["red"]})"}});
+    const auto red = std::vector<std::pair<std::string, std::string>>{
+        {"MessageAttributes.entry.1.Name", "color"},
+        {"MessageAttributes.entry.1.Value.DataType", "String"},
+        {"MessageAttributes.entry.1.Value.StringValue", "red"}};
+    publish(arn, "top secret text", red);
+    publish(arn, "second secret", red);
+    // One data key for both, within the reuse period.
+    BOOST_TEST(*provider._generated == 1);
+
+    // The log holds ciphertext only.
+    const auto topic_id = store.find_topic(k_account, "secret")->_id;
+    for (const auto& r : state.read(topic_id, 0, 1, 10)) {
+        const auto sm = sns::decode_stored_message(r._data);
+        BOOST_TEST(sns::is_sealed_payload(sm._payload));
+        const std::string bytes(reinterpret_cast<const char*>(sm._payload.data()),
+                                sm._payload.size());
+        BOOST_TEST(bytes.find("secret") == std::string::npos);
+        BOOST_TEST(bytes.find("red") == std::string::npos);
+    }
+
+    // A worker without SSE leaves them for one that has it.
+    sns::delivery_worker blind{state, targets, config("blind")};
+    auto stats = blind.run_once();
+    BOOST_TEST(stats._unavailable == 1U);
+    BOOST_TEST(stats._dropped == 0U);
+    blind.release_all();
+
+    auto cfg = config();
+    sns::use_sse(cfg, sse);
+    sns::delivery_worker w{state, targets, cfg};
+    *provider._down = true;
+    stats = w.run_once();
+    BOOST_TEST(stats._unavailable == 1U);
+    BOOST_TEST(rec._seen.empty());
+    *provider._down = false;
+    stats = w.run_once();
+    BOOST_TEST(stats._delivered == 2U);
+    BOOST_TEST(json(rec.sqs(0)._body).at("Message").as_string() == "top secret text");
+    BOOST_TEST(json(rec.sqs(1)._body).at("Message").as_string() == "second secret");
+}
+
+BOOST_FIXTURE_TEST_CASE(publishing_needs_a_provider, fixture) {
+    const auto arn = create("secret", {{"Attributes.entry.1.key", "KmsMasterKeyId"},
+                                       {"Attributes.entry.1.value", "alias/aws/sns"}});
+    // A front end whose service has no SSE refuses to publish in clear.
+    sns::service_config c;
+    c._now_ms = [this] { return now; };
+    sns::sns_service plain{store, c};
+    sns::front_end<allow_all> fe2{sns::front_end_config{}, auth};
+    plain.attach(fe2);
+    sns::front_end_request r;
+    r._method = "POST";
+    r._path = "/";
+    r._body = "Action=Publish&Version=2010-03-31&Message=m&TopicArn=" + q::url_encode(arn);
+    r._headers = {{"Host", "sns.us-east-1.amazonaws.com"},
+                  {"Content-Type", "application/x-www-form-urlencoded"}};
+    const auto res = fe2.handle(r);
+    BOOST_TEST(res._status == 400U);
+    BOOST_TEST(element(res._body, "Code") == "KMSNotFound");
+}
+
+BOOST_AUTO_TEST_CASE(seals_bind_the_topic_and_the_message) {
+    std::int64_t now = 0;
+    sns::sse_config c;
+    c._provider =
+        kythira::kms_provider::key_provider(kythira::kms_provider::local_kms_provider("pass"));
+    c._now_ms = [&now] { return now; };
+    sns::sns_sse sse(c);
+    const std::vector<std::byte> text{std::byte{1}, std::byte{'h'}, std::byte{'i'}};
+    const std::string t1 = "arn:aws:sns:us-east-1:111122223333:a";
+    auto sealed = sse.seal(t1, "alias/k", "m1", text);
+    BOOST_TEST(sns::is_sealed_payload(sealed));
+    BOOST_TEST((sse.open(t1, "m1", sealed) == text));
+    // Plaintext passes through.
+    BOOST_TEST((sse.open(t1, "m1", text) == text));
+    // Another message id, or a flipped byte, does not open.
+    BOOST_CHECK_THROW(static_cast<void>(sse.open(t1, "m2", sealed)), sns::payload_corrupt);
+    sealed.back() ^= std::byte{1};
+    BOOST_CHECK_THROW(static_cast<void>(sse.open(t1, "m1", sealed)), sns::payload_corrupt);
+    sealed.resize(10);
+    BOOST_CHECK_THROW(static_cast<void>(sse.open(t1, "m1", sealed)), sns::payload_corrupt);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
