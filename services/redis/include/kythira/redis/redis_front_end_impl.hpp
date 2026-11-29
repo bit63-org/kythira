@@ -2340,12 +2340,21 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
                         parsed._body.rfind("KYTHIRA.MOVED", 0) == 0) {
                         throw redis_gateway_detail::txn_moved_error(parsed._body);
                     }
-                    if (parsed._kind != kind::error ||
-                        parsed._body.find("retry") == std::string::npos) {
+                    // A node that runs no front end cannot be the shard
+                    // leader's gateway: the address this node used for the
+                    // leader reached another node (a gateway apart from its
+                    // front ends), so the route or the address is stale.
+                    // Ask again after a pause, as for a leader that moved.
+                    const bool misdirected =
+                        parsed._kind == kind::error &&
+                        parsed._body.find("this node runs no front end") != std::string::npos;
+                    if (!misdirected && (parsed._kind != kind::error ||
+                                         parsed._body.find("retry") == std::string::npos)) {
                         throw std::runtime_error("peer gateway refused a transaction op: " +
                                                  parsed._body);
                     }
-                    last = parsed._body;
+                    last = "node " + node_id_traits<node_id_type>::to_text(*to) + " at " +
+                           forward_endpoint(*to).value_or("?") + ": " + parsed._body;
                 }
             }
             if (std::chrono::steady_clock::now() >= deadline) {
