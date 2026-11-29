@@ -302,7 +302,7 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
       percent of co-located; each hop shows mostly in p99.
   - _Requirements: 10.1, 10.2, 12.2, 12.4_
 
-- [ ] 10. Interoperability with real AWS
+- [x] 10. Interoperability with real AWS
   - CI (no spend): recorded AWS DynamoDB fixtures replayed against the
     four-way split layout
   - Real-cloud bundle (dispatch-only, repo-variable switch): Kinesis
@@ -320,7 +320,22 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     ops-corpus` runs it, and the module's CI job runs it on the split
     layout under Docker and rootless Podman: 12 scenarios, 359 steps, no
     mismatch, locally on one node and on the split layout.
-  - Real-cloud bundle built, not yet run (each run needs Clark's go):
+  - Real-cloud bundle run and passed December 4, 2026 (Clark's go
+    November 29; run 47285685039, the 16th attempt; every resource
+    deleted; about $0.02, $0.015 of it the destination's Kinesis
+    stream). aws-cli, boto3, aws-sdk-java-v2 and the lock client saw
+    the same outcomes on real DynamoDB and on the split layout (14, 20,
+    11 and 6). KCL 3.x read a real Kinesis stream with its leases on
+    the split cluster. The Kinesis destination streamed 227 records
+    from a split-cluster table to real Kinesis, with no duplicates and
+    none after disable. Table keys came from a real AWS KMS key. Earlier
+    attempts found and fixed: AWS applying tags asynchronously (tag,
+    untag and delete refused while they settle), a table streaming
+    only to a stream in its own account (the evidence keys now name the
+    caller's account), and a write whose leader still lacked its new
+    table's key being answered 500 although it then landed
+    (`kythira::apply_deferred`).
+  - The bundle (each run needs Clark's go):
     tools/evidence/layers_on_aws.sh, the dispatch-only `layers-on-aws`
     job in dynamodb-module.yml (repository variable
     REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED), and the CI role's
@@ -335,6 +350,16 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     its streams and tables and prints a cost note.
   - _Requirements: 12.6_
 
-- [ ] 11. Documentation
+- [x] 11. Documentation
   - Layers, roles, which layer holds which secret, sizing, runbook
+  - Status: built. services/dynamodb/doc/independent-layers.md: the four
+    layers, the role sets and what each kind of node needs, a table of
+    which layer holds which secret (table keys and every cloud
+    credential on data nodes only, ciphertext on segment nodes), sizing
+    per layer with the measured cost of each hop, and the migration
+    runbook for each layer both ways with the admin calls and what to do
+    when a step fails. doc/dynamodb.md points to it and lists
+    SEGMENT_NODES and VOLUME_REPLACE_AFTER_MS. It records one gap found
+    while writing it: every node needs the access keys at start,
+    although only gateways check signatures.
   - _Requirements: 13.1_
