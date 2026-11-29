@@ -33,7 +33,9 @@
 #       17+, and boto3 for boto3); the AWS CLI and Terraform need theirs.
 #
 # CLIENT names a subset (default all): aws-cli boto3 java-sdk lock-client
-# terraform kcl2 kcl3 streams-adapter.
+# terraform kcl2 kcl3 streams-adapter, and ops-corpus (not in the default),
+# which replays the operations corpus recorded against DynamoDB Local
+# (../ops-corpus/replay.py) and fails on any answer that differs.
 #
 # KYTHIRA_DYNAMODB_GATEWAY names the dynamodb_gateway_node binary (default
 # build/dynamodb_gateway_node under the checkout).
@@ -178,6 +180,8 @@ sys.exit(0 if urllib.request.urlopen(r, timeout=30).status == 200 else 1)
         case "${c}" in
             aws-cli | boto3 | terraform)
                 "${compose[@]}" run --rm --no-deps -e ENDPOINT=http://forwarder:8000 "${c}" ;;
+            ops-corpus)
+                "${compose[@]}" run --rm --no-deps ops-corpus ;;
             *)
                 "${compose[@]}" run --rm --no-deps -e ENDPOINT=http://forwarder:8000 \
                     -e SOURCE_TABLE="${source_table}" java "${c}" ;;
@@ -209,6 +213,9 @@ elif [ "${mode}" = native ]; then
             aws-cli) sh "${here}/clients/aws_cli.sh" ;;
             boto3) python3 "${here}/clients/boto3_client.py" ;;
             terraform) sh "${here}/clients/terraform/run_terraform.sh" ;;
+            ops-corpus)
+                python3 "${here}/../ops-corpus/replay.py" "${ENDPOINT}" \
+                    "${root}/services/dynamodb/tests/data/ops_corpus.jsonl" ;;
             *) sh "${here}/clients/run_java.sh" "${c}" ;;
         esac
     done
@@ -217,7 +224,14 @@ else
     exit 2
 fi
 status=0
-python3 "${here}/check_client_runs.py" "${out}" "${clients[@]}" || status=$?
+# The corpus replay checks its own answers, refusals it expects included.
+checked=()
+for c in "${clients[@]}"; do
+    [ "${c}" = ops-corpus ] || checked+=("${c}")
+done
+if [ "${#checked[@]}" -gt 0 ]; then
+    python3 "${here}/check_client_runs.py" "${out}" "${checked[@]}" || status=$?
+fi
 if [ "${status}" -ne 0 ]; then
     # The artifact keeps nodes.log, but say here why any request was
     # answered 500 (the gateway logs each cause), so the job log alone
