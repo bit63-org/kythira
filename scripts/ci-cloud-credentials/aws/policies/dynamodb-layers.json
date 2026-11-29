@@ -1,0 +1,53 @@
+[
+  {
+    "Sid": "DdbLayersTables",
+    "Effect": "Allow",
+    "Action": [
+      "dynamodb:*"
+    ],
+    "Resource": "arn:aws:dynamodb:*:{{ACCOUNT_ID}}:table/evidence-*"
+  },
+  {
+    "Sid": "DdbLayersListTables",
+    "Effect": "Allow",
+    "Action": [
+      "dynamodb:ListTables",
+      "dynamodb:DescribeLimits",
+      "dynamodb:DescribeEndpoints"
+    ],
+    "Resource": "*"
+  },
+  {
+    "Sid": "DdbLayersMetrics",
+    "Effect": "Allow",
+    "Action": "cloudwatch:GetMetricStatistics",
+    "Resource": "*"
+  },
+  {
+    "Sid": "DdbLayersStreams",
+    "Effect": "Allow",
+    "Action": "kinesis:*",
+    "Resource": [
+      "arn:aws:kinesis:*:{{ACCOUNT_ID}}:stream/evidence-stream",
+      "arn:aws:kinesis:*:{{ACCOUNT_ID}}:stream/evidence-stream/*",
+      "arn:aws:kinesis:*:{{ACCOUNT_ID}}:stream/kythira-ddb-dest-*",
+      "arn:aws:kinesis:*:{{ACCOUNT_ID}}:stream/kythira-ddb-dest-*/*"
+    ]
+  },
+  {
+    "Sid": "DdbLayersKmsTaggedKeyOnly",
+    "Effect": "Allow",
+    "Action": [
+      "kms:DescribeKey",
+      "kms:Encrypt",
+      "kms:Decrypt",
+      "kms:GenerateDataKey"
+    ],
+    "Resource": "arn:aws:kms:*:{{ACCOUNT_ID}}:key/*",
+    "Condition": {
+      "StringEquals": {
+        "aws:ResourceTag/kythira:purpose": "dynamodb-layers-bundle"
+      }
+    }
+  }
+]
