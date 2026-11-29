@@ -425,6 +425,57 @@ template<typename Descriptor>
     return out;
 }
 
+/// Whether serving `op` may change state: a write, a catalog change, a
+/// drop, a transaction step, an isolate or a shrink, or a `routed` one of
+/// those. An unreadable op counts as one.
+[[nodiscard]] inline auto op_mutates(std::string_view op) -> bool {
+    if (op.empty()) {
+        return true;
+    }
+    switch (static_cast<op_tag>(op[0])) {
+        case op_tag::read:
+        case op_tag::page:
+        case op_tag::describe:
+        case op_tag::list:
+        case op_tag::pending:
+        case op_tag::segment:
+        case op_tag::segment_info:
+        case op_tag::shards:
+        case op_tag::changes:
+        case op_tag::routes:
+            return false;
+        case op_tag::routed: {
+            detail::reader in(op.substr(1));
+            const auto group = in.varint();
+            const auto version = in.varint();
+            const auto conf = in.varint();
+            const auto key = in.bytes();
+            const auto inner = in.bytes();
+            if (!group || !version || !conf || !key || !inner) {
+                return true;
+            }
+            return op_mutates(*inner);
+        }
+        default:
+            return true;
+    }
+}
+
+/// What a forwarder answers for `op` when its request went out and no
+/// answer came back: for an op that may change state, an error, since the
+/// peer may have applied it and running it again could apply it twice (a
+/// conditional write would then be refused by its own first run, and the
+/// client told its write failed when it took effect); none for an op that
+/// is safe to run again, so the caller retries it.
+[[nodiscard]] inline auto lost_answer(std::string_view op) -> std::optional<std::string> {
+    if (!op_mutates(op)) {
+        return std::nullopt;
+    }
+    std::string out(1, static_cast<char>(answer_tag::error));
+    out += "a forwarded write's answer was lost, so its outcome is unknown";
+    return out;
+}
+
 /// The smallest key after `key`.
 [[nodiscard]] inline auto just_after(std::string key) -> std::string {
     key.push_back('\0');
