@@ -1168,8 +1168,8 @@ private:
             set_hsm(hsm_state::no_token);
             return false;
         }
-        _store =
-            std::make_shared<kythira::kms::backing_store>(_backend, *slot, read_pin(_opt.pin_file));
+        _store = std::make_shared<kythira::kms::backing_store>(
+            _backend, *slot, read_pin(_opt.pin_file), _opt.pkcs11_lock);
         return true;
     }
 
