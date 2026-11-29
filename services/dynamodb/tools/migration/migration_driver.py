@@ -39,6 +39,11 @@ moves the cluster's layers apart and back and kills one node of each.
   evacuate  start an evacuation on one node and wait until every data node
             reports it done
   store-move  start an in-place move of a node's change log and wait for it
+  measure   THREADS clients for SECONDS against ENDPOINT, each putting an
+            item under its own key and reading it back strongly
+            consistent, then one JSON line: the layout's LABEL, ops/s and
+            p50/p90/p99 latency in ms per operation, and errors
+            (measure_layers.sh, task 9)
 
 ENDPOINT (wait, setup, verify) is a gateway URL; FORWARD_SECRET is the
 cluster's forward secret.
@@ -670,6 +675,76 @@ def cmd_store_move(args):
     return 0 if json.loads(report).get("state") == "done" else 1
 
 
+def percentile(sorted_ms, q):
+    if not sorted_ms:
+        return None
+    i = min(len(sorted_ms) - 1, int(round(q * (len(sorted_ms) - 1))))
+    return round(sorted_ms[i], 2)
+
+
+def cmd_measure(args):
+    ep = endpoint_arg()
+    # Each thread warms its own connection first, so the first calls'
+    # handshakes do not count.
+    lat = {"put": [], "get": []}
+    errors = {"put": 0, "get": 0}
+    lock = threading.Lock()
+    start = threading.Barrier(args.threads + 1)
+    stop_at = [0.0]
+
+    def run(n):
+        c = client(ep)
+        try:
+            retry(ep, lambda c: c.describe_table(TableName=TABLE), seconds=60)
+        finally:
+            start.wait()
+        mine = {"put": [], "get": []}
+        bad = {"put": 0, "get": 0}
+        i = 0
+        while time.monotonic() < stop_at[0]:
+            key = {"pk": {"S": "bench-%d-%d" % (n, i % 1000)}}
+            for op in ("put", "get"):
+                t = time.perf_counter()
+                try:
+                    if op == "put":
+                        c.put_item(
+                            TableName=TABLE,
+                            Item=dict(key, g={"S": "bench"}, n={"N": str(i)}),
+                        )
+                    else:
+                        c.get_item(TableName=TABLE, Key=key, ConsistentRead=True)
+                    mine[op].append((time.perf_counter() - t) * 1000)
+                except (ClientError, BotoCoreError):
+                    bad[op] += 1
+            i += 1
+        with lock:
+            for op in lat:
+                lat[op].extend(mine[op])
+                errors[op] += bad[op]
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(args.threads)]
+    for t in threads:
+        t.start()
+    stop_at[0] = time.monotonic() + args.seconds
+    start.wait()
+    began = time.monotonic()
+    for t in threads:
+        t.join()
+    elapsed = time.monotonic() - began
+    row = {"label": args.label, "threads": args.threads, "seconds": round(elapsed, 1)}
+    for op, ms in lat.items():
+        ms.sort()
+        row[op] = {
+            "ops_per_s": round(len(ms) / elapsed, 1),
+            "p50_ms": percentile(ms, 0.50),
+            "p90_ms": percentile(ms, 0.90),
+            "p99_ms": percentile(ms, 0.99),
+            "errors": errors[op],
+        }
+    print(json.dumps(row))
+    return 0 if all(e == 0 for e in errors.values()) else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -692,6 +767,10 @@ def main():
         s.add_argument("node")
         s.add_argument("body")
         s.add_argument("--seconds", type=float, default=300)
+    s = sub.add_parser("measure")
+    s.add_argument("label")
+    s.add_argument("--threads", type=int, default=8)
+    s.add_argument("--seconds", type=float, default=20)
     args = p.parse_args()
     return {
         "wait": cmd_wait,
@@ -702,6 +781,7 @@ def main():
         "admin": cmd_admin,
         "evacuate": cmd_evacuate,
         "store-move": cmd_store_move,
+        "measure": cmd_measure,
     }[args.cmd](args) or 0
 
 
