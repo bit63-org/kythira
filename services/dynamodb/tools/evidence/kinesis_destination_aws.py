@@ -312,9 +312,10 @@ def main():
     hours = max(1, -(-report.get("stream_seconds", 0) // 3600))
     units = report.get("payload_bytes", 0) // 25000 + report.get("records", 0)
     report["estimated_cost_usd"] = round(hours * 0.015 + units * 0.014 / 1e6, 4)
+    print(json.dumps(report, indent=2), flush=True)
     out = Path(args.out) / "kinesis_destination_aws.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
     return 0 if ok else 1
 
 
