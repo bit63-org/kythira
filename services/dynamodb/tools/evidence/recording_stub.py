@@ -38,9 +38,23 @@ the KCL clients run on Kythira's DynamoDB API with a stand-in Kinesis
 stream (clients_on_kythira.sh, task 11), and the Streams Kinesis Adapter reads
 a real Kythira stream (task 16).
 
+`--dynamodb-upstream aws:REGION` passes them to real AWS instead
+(dynamodb.REGION.amazonaws.com and streams.dynamodb.REGION.amazonaws.com
+over HTTPS), signed again with the credentials in AWS_ACCESS_KEY_ID,
+AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, and `--kinesis-upstream
+aws:REGION` does the same for Kinesis requests rather than serving them
+from the stand-in stream, writing those exchanges to <client>.kinesis.jsonl. That is how the clients run against real AWS
+for comparison, and KCL 3.x reads a real Kinesis stream with its leases
+on Kythira (layers_on_aws.sh, dynamodb-independent-layers task 10).
+
 Usage:
-    recording_stub.py --port 8000 --out DIR [--dynamodb-upstream HOST:PORT]
+    recording_stub.py --port 8000 --out DIR [--dynamodb-upstream HOST:PORT|aws:REGION]
+        [--kinesis-upstream aws:REGION]
 """
+
+import datetime
+import hashlib
+import hmac
 
 import argparse
 import base64
@@ -742,6 +756,57 @@ class ApiError(Exception):
 
 
 # --------------------------------------------------------------------------
+# Real AWS upstreams
+# --------------------------------------------------------------------------
+
+AWS_HOSTS = {
+    DDB: ("dynamodb.%s.amazonaws.com", "dynamodb"),
+    STREAMS: ("streams.dynamodb.%s.amazonaws.com", "dynamodb"),
+    KINESIS: ("kinesis.%s.amazonaws.com", "kinesis"),
+}
+
+
+def aws_request(region, target_service, headers_in, raw):
+    """(host, port, headers) for `raw` sent to AWS in `region`: the client's
+    content type and target kept, signed with SigV4 as this process."""
+    host_fmt, signing = AWS_HOSTS[target_service]
+    host = host_fmt % region
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    lower = {k.lower(): v for k, v in headers_in.items()}
+    headers = {
+        "content-type": lower.get("content-type", "application/x-amz-json-1.0"),
+        "host": host,
+        "x-amz-date": stamp,
+        "x-amz-target": lower.get("x-amz-target", ""),
+    }
+    token = os.environ.get("AWS_SESSION_TOKEN", "")
+    if token:
+        headers["x-amz-security-token"] = token
+    signed = ";".join(sorted(headers))
+    canonical = "\n".join(
+        ["POST", "/", ""]
+        + [k + ":" + headers[k] for k in sorted(headers)]
+        + ["", signed, hashlib.sha256(raw).hexdigest()]
+    )
+    scope = "%s/%s/%s/aws4_request" % (day, region, signing)
+    to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()]
+    )
+    key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+    for part in (day, region, signing, "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (
+        os.environ["AWS_ACCESS_KEY_ID"],
+        scope,
+        signed,
+        sig,
+    )
+    return host, 443, headers
+
+
+# --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
 
@@ -751,6 +816,7 @@ class Handler(BaseHTTPRequestHandler):
     store = None
     out_dir = None
     upstream = ""
+    kinesis_upstream = ""
     files = {}
     files_lock = threading.Lock()
     seq = {}
@@ -780,19 +846,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def forward(self, client, op, raw, body):
-        """Passes one DynamoDB or Streams request to the upstream as it came and relays
-        the answer, writing the exchange to <client>.upstream.jsonl."""
-        host, _, port = self.upstream.rpartition(":")
+    def forward(self, client, op, raw, body, upstream, service):
+        """Passes one request to `upstream` and relays the answer, writing the
+        exchange to <client>.upstream.jsonl (a Kinesis one to
+        <client>.kinesis.jsonl, which check_client_runs.py does not read). A HOST:PORT upstream gets the
+        request as it came, over plain HTTP; an aws:REGION one gets it over
+        HTTPS, signed again with this process's AWS credentials."""
         headers = {
             k: v for k, v in self.headers.items() if k.lower() not in ("connection", "expect")
         }
+        if upstream.startswith("aws:"):
+            host, port, headers = aws_request(upstream[4:], service, headers, raw)
+            connection = http.client.HTTPSConnection
+        else:
+            host, _, port = upstream.rpartition(":")
+            connection = http.client.HTTPConnection
         # A container runtime's DNS can lag the first requests after the
         # services start (seen once under rootless Podman). A failed lookup
         # sent nothing upstream, so it is safe to try again; any other
         # error is relayed at once.
         for attempt in range(20):
-            conn = http.client.HTTPConnection(host, int(port), timeout=60)
+            conn = connection(host, int(port), timeout=60)
             try:
                 conn.request("POST", self.path, body=raw, headers=headers)
                 resp = conn.getresponse()
@@ -814,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             parsed = {"<unparsed>": base64.b64encode(out).decode()}
         self.write_record(
-            client + ".upstream",
+            client + (".kinesis" if service == KINESIS else ".upstream"),
             {"operation": op, "body": record_body(body), "status": status, "response": parsed},
         )
         self.send_response(status)
@@ -857,7 +931,10 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
         if service in (DDB, STREAMS) and self.upstream:
-            self.forward(client, op, raw, body)
+            self.forward(client, op, raw, body, self.upstream, service)
+            return
+        if service == KINESIS and self.kinesis_upstream:
+            self.forward(client, op, raw, body, self.kinesis_upstream, service)
             return
         try:
             with self.store.lock:
@@ -890,13 +967,24 @@ def main(argv):
         "--dynamodb-upstream",
         default="",
         metavar="HOST:PORT",
-        help="pass DynamoDB requests, unchanged, to this plain-HTTP server",
+        help="pass DynamoDB requests, unchanged, to this plain-HTTP server, or with "
+        "aws:REGION to real AWS, signed again",
+    )
+    ap.add_argument(
+        "--kinesis-upstream",
+        default="",
+        metavar="aws:REGION",
+        help="pass Kinesis requests to real AWS, signed again, instead of the stand-in",
     )
     args = ap.parse_args(argv)
     os.makedirs(args.out, exist_ok=True)
     Handler.store = Store()
     Handler.out_dir = args.out
     Handler.upstream = args.dynamodb_upstream
+    Handler.kinesis_upstream = args.kinesis_upstream
+    for up in (args.dynamodb_upstream, args.kinesis_upstream):
+        if up.startswith("aws:") and not os.environ.get("AWS_ACCESS_KEY_ID"):
+            ap.error("%s needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" % up)
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     print("recording stub on %s:%d, writing %s" % (args.bind, args.port, args.out), flush=True)
     try:
