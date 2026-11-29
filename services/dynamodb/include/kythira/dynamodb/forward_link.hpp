@@ -194,6 +194,14 @@ public:
         return reply.body;
     }
 
+    /// `send_to`'s whole exchange: whether the op went out and what came
+    /// back, so a caller can tell a peer that was never reached (safe to
+    /// try again) from one that took the op and whose answer was lost.
+    [[nodiscard]] auto exchange_op(const forward_peer& peer, const std::string& op) const
+        -> forward_reply {
+        return exchange(peer, make_request(peer, _config.path, op, op));
+    }
+
     /// POSTs `body` to `path` on `peer`, signed over `path_signed_text`,
     /// and says whether it was written and what came back. Never throws.
     [[nodiscard]] auto post(const forward_peer& peer, std::string_view path,

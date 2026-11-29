@@ -31,6 +31,7 @@
 #include <kythira/dynamodb/gateway_relay.hpp>
 #include <kythira/dynamodb/group_state_machine.hpp>
 #include <kythira/dynamodb/migration.hpp>
+#include <kythira/dynamodb/forward_op.hpp>
 #include <kythira/dynamodb/raft_backend.hpp>
 #include <kythira/dynamodb/remote_backend.hpp>
 #include <kythira/dynamodb/routed_backend.hpp>
@@ -713,7 +714,7 @@ public:
         _backend = std::make_unique<backend_type>(
             _local->host(),
             [this](const node_id& to, const std::string& op) {
-                return _forward.send(traits::to_text(to), op);
+                return ddb::forward_op(_forward, _forward.peer_of(traits::to_text(to)), op);
             },
             options);
         _backend->set_change_log(_local->change_log());
@@ -1707,11 +1708,7 @@ public:
             std::move(seeds),
             [this](const std::string& address,
                    const std::string& op) -> std::optional<std::string> {
-                const auto peer = ddb::gateway_detail::parse_host_port(address);
-                if (!peer) {
-                    return std::nullopt;
-                }
-                return _forward.send_to(*peer, op);
+                return ddb::forward_op(_forward, ddb::gateway_detail::parse_host_port(address), op);
             },
             options);
     }
