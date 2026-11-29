@@ -266,11 +266,22 @@ BOOST_AUTO_TEST_CASE(evacuation_views_merge_and_release_only_a_finished_evacuee)
     const auto unreachable = wire::merge_evacuation_views(own, peers);
     BOOST_TEST(!done(unreachable));
     BOOST_TEST(unreachable.find("\"unreachable\":true") != std::string::npos);
-    // Done, but one node runs no job for node 1 (it restarted): no release.
+    // A leader that runs no job (it restarted) or an earlier job (it was
+    // never sent this one) says nothing of this job: not done, no release.
     peers.front()._body = view("3", "", {1, 2}, {{2, "done"}});
+    const auto none = wire::merge_evacuation_views(own, peers);
+    BOOST_TEST(!done(none));
+    BOOST_TEST(!wire::released_by(none, "1"));
+    peers.front()._body = view("3", "4", {1, 2}, {{2, "done"}});
     const auto other = wire::merge_evacuation_views(own, peers);
-    BOOST_TEST(done(other));
+    BOOST_TEST(!done(other));
     BOOST_TEST(!wire::released_by(other, "1"));
+    // Done, but a node holding no leadership runs no job: no release.
+    peers.front()._body = view("3", "1", {1, 2}, {{2, "done"}});
+    peers.back()._body = view("1", "", {1, 2}, {});
+    const auto idle = wire::merge_evacuation_views(own, peers);
+    BOOST_TEST(done(idle));
+    BOOST_TEST(!wire::released_by(idle, "1"));
     BOOST_TEST(!wire::released_by("not json", "1"));
 }
 
