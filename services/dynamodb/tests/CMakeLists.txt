@@ -102,6 +102,12 @@ set_target_properties(dynamodb_gateway_test PROPERTIES JOB_POOL_COMPILE heavy_tu
 set_tests_properties(dynamodb_gateway_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
 
+# The forward client keeps its deadline: a dial nothing answers and a peer
+# that never answers both end at its timeout, plain and TLS.
+kythira_dynamodb_test(dynamodb_forward_link_test dynamodb_forward_link_test.cpp)
+set_tests_properties(dynamodb_forward_link_test PROPERTIES
+    LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
+
 # dynamodb_gateway_node as a three-node cluster in one process: the daemon's
 # run_cluster() on the memory engine, Raft and gateways on free loopback
 # ports, requests on every node crossing the forward link (task 7). Only
