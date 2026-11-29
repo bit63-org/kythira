@@ -36,6 +36,7 @@
 /// here follow SNS's documented `Invalid parameter: <name> Reason: <why>`
 /// form.
 
+#include <kythira/sns/sns_archive.hpp>
 #include <kythira/sns/sns_compat_profile.hpp>
 #include <kythira/sns/sns_errors.hpp>
 #include <kythira/sns/sns_filter_policy.hpp>
@@ -107,6 +108,13 @@ public:
     /// Every subscription by id, after `after_id`, at most `limit`.
     [[nodiscard]] virtual auto subscriptions_after(std::uint64_t after_id, std::size_t limit) const
         -> std::vector<subscription_record> = 0;
+
+    /// A subscription's replay records, one per log partition that has
+    /// started a replay (task 8); none on a store that keeps no replays.
+    [[nodiscard]] virtual auto replays_of(std::uint64_t /*subscription_id*/) const
+        -> std::vector<replay_record> {
+        return {};
+    }
 };
 
 /// A store over one in-process topic state machine: a single-node cluster,
@@ -161,6 +169,19 @@ public:
         std::vector<subscription_record> out;
         for (const auto* sub : _sm.subscriptions_after(after_id, limit)) {
             out.push_back(*sub);
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto replays_of(std::uint64_t subscription_id) const
+        -> std::vector<replay_record> override {
+        std::vector<replay_record> out;
+        const auto* sub = _sm.find_subscription(subscription_id);
+        const auto* t = sub == nullptr ? nullptr : _sm.topic_by_id(sub->_topic_id);
+        for (std::uint32_t p = 0; t != nullptr && p < t->_partitions; ++p) {
+            if (const auto* r = _sm.replay(subscription_id, p)) {
+                out.push_back(*r);
+            }
         }
         return out;
     }
@@ -289,7 +310,11 @@ inline constexpr std::string_view k_tracing_config = "TracingConfig";
         }
         return std::nullopt;
     }
-    if (name == "DeliveryPolicy" || name == "ArchivePolicy" || name == "DataProtectionPolicy") {
+    if (name == "ArchivePolicy") {
+        // An empty policy turns archiving off.
+        return value.empty() || archive_retention_ms(value) ? std::nullopt : std::optional(bad());
+    }
+    if (name == "DeliveryPolicy" || name == "DataProtectionPolicy") {
         return is_json_object(value) ? std::nullopt : std::optional(bad());
     }
     if (name == "SignatureVersion") {
@@ -925,6 +950,10 @@ public:
             if (auto bad = check_subscription_attribute(*protocol, k, v)) {
                 return *bad;
             }
+            if (k == "ReplayPolicy" && !v.empty() && !t->_fifo) {
+                return invalid_parameter("Attributes",
+                                         "ReplayPolicy is only valid for FIFO topics");
+            }
             stored.insert_or_assign(k, v);
         }
         if (auto bad = check_filter_policy(*t, stored, 0)) {
@@ -1058,6 +1087,11 @@ public:
         out.insert_or_assign("PendingConfirmation", sub->_confirmed ? "false" : "true");
         out.insert_or_assign("ConfirmationWasAuthenticated", sub->_confirmed ? "true" : "false");
         out.try_emplace("RawMessageDelivery", "false");
+        if (const auto rp = sub->_attributes.find("ReplayPolicy");
+            rp != sub->_attributes.end() && !rp->second.empty()) {
+            out.insert_or_assign("ReplayStatus", replay_status(rp->second, t->_partitions,
+                                                               _store.replays_of(sub->_id)));
+        }
         if (sub->_protocol == "http" || sub->_protocol == "https") {
             const auto own = sub->_attributes.find("DeliveryPolicy");
             const auto topic = t->_attributes.find("DeliveryPolicy");
@@ -1088,6 +1122,16 @@ public:
         }
         if (auto bad = check_subscription_attribute(sub->_protocol, *name, value)) {
             return *bad;
+        }
+        if (*name == "ReplayPolicy" && !value.empty()) {
+            const auto t = _store.topic_by_id(sub->_topic_id);
+            if (!t) {
+                return subscription_not_found();
+            }
+            if (!t->_fifo) {
+                return invalid_parameter("AttributeName",
+                                         "ReplayPolicy is only valid for FIFO topics");
+            }
         }
         if (*name == "FilterPolicy" || *name == "FilterPolicyScope") {
             auto after = sub->_attributes;
@@ -1617,8 +1661,12 @@ private:
             if (value != "MessageAttributes" && value != "MessageBody") {
                 return bad();
             }
-        } else if (name == "DeliveryPolicy" || name == "ReplayPolicy") {
+        } else if (name == "DeliveryPolicy") {
             if (!service_detail::is_json_object(value)) {
+                return bad();
+            }
+        } else if (name == "ReplayPolicy") {
+            if (!value.empty() && !parse_replay_policy(value)) {
                 return bad();
             }
         } else if (name == "RedrivePolicy") {

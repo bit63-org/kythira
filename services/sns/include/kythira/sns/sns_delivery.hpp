@@ -68,11 +68,24 @@
 /// delivered or committed, and is tried again next pass; one that will
 /// never open is dropped.
 ///
+/// ### Archive and replay
+///
+/// The holder of a log partition's bucket 0 sends `trim_log_command` every
+/// `_trim_interval_ms` with the FIFO topic's archive retention
+/// (`sns_archive.hpp`): sealed segments every subscription has passed, and
+/// that are older than the retention, go. A subscription whose
+/// `ReplayPolicy` has not started in this partition has its replay started
+/// (`start_replay_command`, which moves its cursor back); each pass then
+/// stops at the replay's last message, and once the committed cursor
+/// reaches it `finish_replay_command` moves the cursor on to where it
+/// stood. New messages for that subscription wait until then.
+///
 /// ### Not here yet
 ///
 /// Workers on their own nodes, with the state reached over the network, are
 /// task 9's: they implement `delivery_state` remotely.
 
+#include <kythira/sns/sns_archive.hpp>
 #include <kythira/sns/sns_delivery_format.hpp>
 #include <kythira/sns/sns_delivery_policy.hpp>
 #include <kythira/sns/sns_filter_policy.hpp>
@@ -137,6 +150,13 @@ public:
     [[nodiscard]] virtual auto read(std::uint64_t topic_id, std::uint32_t partition,
                                     std::uint64_t from_seq, std::size_t max_records) const
         -> std::vector<segment_record> = 0;
+    /// A subscription's replay in a log partition, if one was started.
+    [[nodiscard]] virtual auto replay(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> std::optional<replay_record> = 0;
+    /// The first retained sequence of a log partition published at or
+    /// after `timestamp_ms`; `last_seq + 1` when there is none.
+    [[nodiscard]] virtual auto first_seq_at(std::uint64_t topic_id, std::uint32_t partition,
+                                            std::int64_t timestamp_ms) const -> std::uint64_t = 0;
 };
 
 /// A worker on the node that holds the state machine and its publish log
@@ -187,6 +207,41 @@ public:
         limits._max_records = max_records;
         return store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
     }
+    [[nodiscard]] auto replay(std::uint64_t subscription_id, std::uint32_t partition) const
+        -> std::optional<replay_record> override {
+        const auto* r = sm().replay(subscription_id, partition);
+        return r == nullptr ? std::nullopt : std::optional<replay_record>(*r);
+    }
+    [[nodiscard]] auto first_seq_at(std::uint64_t topic_id, std::uint32_t partition,
+                                    std::int64_t timestamp_ms) const -> std::uint64_t override {
+        const auto* p = sm().partition(topic_id, partition);
+        if (p == nullptr) {
+            return 1;
+        }
+        // Timestamps never go down along a log, so the sealed segments'
+        // descriptors find the segment, and a scan finds the record.
+        std::uint64_t from = 1;
+        for (const auto& d : p->_sealed) {
+            if (d._last_timestamp_ms >= timestamp_ms) {
+                from = d._first_seq;
+                break;
+            }
+            from = d._last_seq + 1;
+        }
+        while (from <= p->_last_seq) {
+            const auto recs = read(topic_id, partition, from, 256);
+            if (recs.empty()) {
+                break;
+            }
+            for (const auto& r : recs) {
+                if (r._timestamp_ms >= timestamp_ms) {
+                    return r._seq;
+                }
+            }
+            from = recs.back()._seq + 1;
+        }
+        return p->_last_seq + 1;
+    }
 
 private:
     [[nodiscard]] auto sm() const -> const topic_state_machine<LogIndex>& {
@@ -210,6 +265,9 @@ struct delivery_config {
     std::size_t _batch_records = 100;
     /// How long a failed dead-letter send waits before it is tried again.
     std::int64_t _dead_letter_retry_ms = 20'000;
+    /// How often the holder of a log partition's bucket 0 trims it (task
+    /// 8). 0 never trims.
+    std::int64_t _trim_interval_ms = 60'000;
     /// Which delivery partitions this worker serves. Unset: every one (the
     /// co-located layout, where each node delivers what it holds).
     std::function<bool(const delivery_partition&)> _owns{};
@@ -397,6 +455,10 @@ struct delivery_stats {
     std::uint64_t _commits = 0;
     std::uint64_t _leases_acquired = 0;
     std::uint64_t _leases_lost = 0;
+    /// Trims that dropped at least one sealed segment.
+    std::uint64_t _trims = 0;
+    std::uint64_t _replays_started = 0;
+    std::uint64_t _replays_finished = 0;
 
     auto operator+=(const delivery_stats& o) -> delivery_stats& {
         _delivered += o._delivered;
@@ -407,6 +469,9 @@ struct delivery_stats {
         _dropped += o._dropped;
         _throttled += o._throttled;
         _unavailable += o._unavailable;
+        _trims += o._trims;
+        _replays_started += o._replays_started;
+        _replays_finished += o._replays_finished;
         _commits += o._commits;
         _leases_acquired += o._leases_acquired;
         _leases_lost += o._leases_lost;
@@ -446,6 +511,9 @@ public:
         }
         // Topics that went away take their leases with them.
         std::erase_if(_held, [&](const auto& e) { return !live.contains(e.first); });
+        std::erase_if(_trim_at, [&](const auto& e) {
+            return !live.contains(delivery_partition{e.first.first, e.first.second, 0});
+        });
         return stats;
     }
 
@@ -484,6 +552,9 @@ private:
         /// FIFO groups with a message still waiting in retry state.
         std::set<std::string> _blocked;
         bool _throttled = false;
+        /// The last sequence of a replay this subscription is running: the
+        /// pass goes no further until the replay finishes.
+        std::optional<std::uint64_t> _replay_end;
     };
 
     // ---- leases -------------------------------------------------------------
@@ -530,17 +601,24 @@ private:
                  delivery_stats& stats) -> void {
         commit_delivery_command c{
             ._partition = dp, ._owner = _config._owner, ._token = _held.at(dp)};
+        trim(t, dp, now, stats);
         const auto last = _state.last_seq(t._id, dp._partition);
         std::vector<sub_view> subs;
         for (auto& s : _state.subscriptions_in(dp)) {
-            const auto cursor = _state.cursor(s._id, dp._partition);
             if (!s._confirmed) {
-                if (cursor < last) {
+                if (_state.cursor(s._id, dp._partition) < last) {
                     c._cursors.push_back({s._id, last});
                 }
                 continue;
             }
+            bool lost = false;
+            const auto replay_end = replay(t, dp, s, last, lost, stats);
+            if (lost) {
+                return;
+            }
+            const auto cursor = _state.cursor(s._id, dp._partition);
             sub_view v;
+            v._replay_end = replay_end;
             v._policy = effective_delivery_policy(
                 s._protocol, delivery_detail::attribute(t._attributes, "DeliveryPolicy"),
                 delivery_detail::attribute(s._attributes, "DeliveryPolicy"));
@@ -569,18 +647,106 @@ private:
                 c._cursors.push_back({v._sub._id, v._new_cursor});
             }
         }
-        if (c._cursors.empty() && c._retries.empty() && c._cleared.empty()) {
+        if (!c._cursors.empty() || !c._retries.empty() || !c._cleared.empty()) {
+            const auto r = _state.submit(c);
+            if (r && r->_status == apply_status::ok) {
+                ++stats._commits;
+            } else {
+                if (r && r->_status == apply_status::lease_lost) {
+                    ++stats._leases_lost;
+                    _held.erase(dp);
+                }
+                // Not committed: the cursors stay, and the next pass
+                // delivers these messages again (at least once).
+                return;
+            }
+        }
+        // A replay whose cursor reached its end jumps back to where the
+        // subscription stood.
+        for (const auto& v : subs) {
+            if (!v._replay_end || v._new_cursor < *v._replay_end) {
+                continue;
+            }
+            const auto r = _state.submit(finish_replay_command{._partition = dp,
+                                                               ._owner = _config._owner,
+                                                               ._token = _held.at(dp),
+                                                               ._subscription_id = v._sub._id});
+            if (r && r->_status == apply_status::ok) {
+                ++stats._replays_finished;
+            } else if (r && r->_status == apply_status::lease_lost) {
+                ++stats._leases_lost;
+                _held.erase(dp);
+                return;
+            }
+        }
+    }
+
+    // ---- archive and replay (task 8) ----------------------------------------
+
+    /// Trims a log partition every `_trim_interval_ms`: only the holder of
+    /// its bucket 0 does, and the state machine keeps whatever a
+    /// subscription in any bucket has not passed, or the archive policy
+    /// still keeps.
+    auto trim(const topic_record& t, const delivery_partition& dp, std::int64_t now,
+              delivery_stats& stats) -> void {
+        if (dp._bucket != 0 || _config._trim_interval_ms <= 0) {
             return;
         }
-        const auto r = _state.submit(c);
-        if (r && r->_status == apply_status::ok) {
-            ++stats._commits;
-        } else if (r && r->_status == apply_status::lease_lost) {
-            ++stats._leases_lost;
-            _held.erase(dp);
+        auto& at = _trim_at[std::pair{t._id, dp._partition}];
+        if (now < at) {
+            return;
         }
-        // Not committed: the cursors stay, and the next pass delivers
-        // these messages again (at least once).
+        at = now + _config._trim_interval_ms;
+        const auto r = _state.submit(trim_log_command{._topic_id = t._id,
+                                                      ._partition = dp._partition,
+                                                      ._now_ms = now,
+                                                      ._retention_ms = topic_retention_ms(t)});
+        if (r && r->_status == apply_status::ok && r->_id != 0) {
+            ++stats._trims;
+        }
+    }
+
+    /// The last sequence of the replay `s` runs in this partition, first
+    /// starting the one its `ReplayPolicy` asks for when that has not
+    /// started; nullopt when no replay runs. Sets `lost` when the lease
+    /// went.
+    auto replay(const topic_record& t, const delivery_partition& dp, const subscription_record& s,
+                std::uint64_t last, bool& lost, delivery_stats& stats)
+        -> std::optional<std::uint64_t> {
+        auto rp = _state.replay(s._id, dp._partition);
+        const auto text = delivery_detail::attribute(s._attributes, "ReplayPolicy");
+        if (t._fifo && !text.empty()) {
+            const auto id = replay_policy_id(text);
+            const auto policy = parse_replay_policy(text);
+            if (policy && (!rp || rp->_policy_id != id)) {
+                const auto start = _state.first_seq_at(t._id, dp._partition, policy->_start_ms);
+                auto end = policy->_end_ms
+                               ? _state.first_seq_at(t._id, dp._partition, *policy->_end_ms + 1) - 1
+                               : last;
+                end = std::max(std::min(end, last), start - 1);
+                const auto r = _state.submit(start_replay_command{._partition = dp,
+                                                                  ._owner = _config._owner,
+                                                                  ._token = _held.at(dp),
+                                                                  ._subscription_id = s._id,
+                                                                  ._policy_id = id,
+                                                                  ._start_seq = start,
+                                                                  ._end_seq = end});
+                if (r && r->_status == apply_status::lease_lost) {
+                    ++stats._leases_lost;
+                    _held.erase(dp);
+                    lost = true;
+                    return std::nullopt;
+                }
+                if (r && r->_status == apply_status::ok) {
+                    ++stats._replays_started;
+                    rp = _state.replay(s._id, dp._partition);
+                }
+            }
+        }
+        if (rp && !rp->_done) {
+            return rp->_end_seq;
+        }
+        return std::nullopt;
     }
 
     /// A record's message; nullopt when it will never open. Lets
@@ -689,7 +855,8 @@ private:
                 return;
             }
             for (auto& v : subs) {
-                if (v._throttled || rec._seq <= v._new_cursor) {
+                if (v._throttled || rec._seq <= v._new_cursor ||
+                    (v._replay_end && rec._seq > *v._replay_end)) {
                     continue;
                 }
                 if (!m) {
@@ -847,6 +1014,8 @@ private:
     std::map<delivery_partition, std::uint64_t> _held;
     std::map<delivery_partition, std::int64_t> _renew_at;
     std::map<std::uint64_t, bucket> _buckets;
+    /// When each (topic, log partition) is next trimmed.
+    std::map<std::pair<std::uint64_t, std::uint32_t>, std::int64_t> _trim_at;
 };
 
 }  // namespace kythira::sns
