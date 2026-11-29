@@ -311,6 +311,16 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     on the split layout; SDK and lock-client suites against real AWS
     DynamoDB and the split layout, results compared
   - Each run needs Clark's go, reports cost, deletes what it made
+  - Status: CI half built. tools/ops-corpus/replay.py replays the
+    operations corpus (tests/data/ops_corpus.jsonl, recorded against
+    DynamoDB Local; there is no real-AWS recording of item operations to
+    replay without spend) over SigV4 against a running cluster, with
+    dynamodb_ops_corpus_test's comparisons plus waits for table and index
+    states and retries for GSI reads. `clients_on_kythira.sh ...
+    ops-corpus` runs it, and the module's CI job runs it on the split
+    layout under Docker and rootless Podman: 12 scenarios, 359 steps, no
+    mismatch, locally on one node and on the split layout. The
+    real-cloud bundle is not built yet.
   - _Requirements: 12.6_
 
 - [ ] 11. Documentation
