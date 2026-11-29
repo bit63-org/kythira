@@ -292,7 +292,7 @@ counters in the catalog too; running out is an error, never a wrap.
 | catalog | allocators, accounts' defaults, instance types, signing key table, ClientToken index | one group |
 | instance | instances, their workflows, metadata records | `i/<id>` hash |
 | volume | volumes, attachments, lineages, snapshots, the volume master's committed state | `v/<lineage>` hash, so a lineage's clones and snapshots share a group |
-| network | VPCs, subnets, ENIs, address pools, mapping and peer-set versions | `n/<vni>` |
+| network | VPCs, subnets, ENIs, address pools, security groups, mapping, policy and peer-set versions | `n/<vni>` |
 | server | server records, reservations, inventory, report windows, outbox, sequence numbers, metering readings | `s/<server_id>` hash |
 | image | images, launch permissions | `a/<id>` hash |
 
@@ -392,6 +392,59 @@ fed in the right order.
   address hours and NAT gateway hours come from the edge group's
   committed history.
 
+### Security groups
+
+Antikythera's `vpc-security-groups` filters at each NIC's own VTEP with
+a per-NIC connection table, and resolves group references itself from
+the signed mapping it already holds. The controller's job is the EC2
+model, the enforcement bit, and one policy frame per server in the right
+order.
+
+- **State lives in the VPC's network group.** Groups, their rules
+  (with `sgr-` IDs and descriptions), each interface's group list and
+  tracking settings, and the VPC's policy version sit in `n/<vni>` next
+  to the mapping, so a change to rules and the `MapUpdate` it may need
+  (an interface joining a group, an interface moving) commit together.
+  Groups cannot reference other VPCs (refused), so no change spans two
+  network groups. Group IDs come from the catalog's counters.
+- **One version per VPC, one frame per server.** Every committed change
+  bumps the VPC's policy version and rebuilds the frame for each server
+  hosting one of its interfaces: the whole VPC's membership (a rule
+  naming a group matches by membership, so every server needs all of
+  it), the rules of groups with a member on that server, and that
+  server's interfaces' tracking entries. Servers whose frame did not
+  change still get the new version, so versions stay one per VPC.
+  Antikythera rejects a frame that lists a local member of a group
+  whose rules it lacks, so the builder derives the group list from the
+  same membership it writes.
+- **Order.** The outbox delivers in commit order. The workflow step that
+  attaches the first enforced interface of a VPC to a server commits
+  that server's `SecurityPolicy` before the `MapUpdate` naming the
+  interface; a move commits the target server's frame (now carrying the
+  interface's groups and tracking entry) before the `MapUpdate` that
+  moves it. Antikythera fails closed in the other order (an enforced
+  NIC with no membership is in no group), so a mistake here shows up as
+  dropped traffic, never as traffic the rules forbid.
+- **Bounds before commit.** The handler computes the size of every
+  affected server's frame from committed state and refuses the call
+  with EC2's limit error rather than letting the encoder fail after the
+  commit (as for `VpcConfig`). Placement asks the same question for a
+  candidate server.
+- **The enforcement bit.** `MapUpdate` version 4 entries for interfaces
+  made by the API always carry flags bit 1. Nothing the API exposes
+  clears it, so an EC2 interface is never unfiltered.
+- **Flow limits.** The instance-type catalog gains a conntrack
+  allowance per type; the interface's tracking entry carries it as
+  `max_flows` (0 when the type names none, which means the role's
+  default). Changing an instance's type changes its interfaces'
+  entries in the next frame.
+- **Metering.** `security_usage` readings (report kind 21) feed the
+  metering worker as their own series. `drop_flow_limit` is the
+  interface's `conntrack_allowance_exceeded`; `drop_flow_budget` means
+  the server's shared budget ran out, which is the operator's problem,
+  not the tenant's, so it raises an alarm. The rest are Prometheus
+  metrics. None of them is billed.
+
 ### Metering and the multicast setting
 
 Tags with the reserved `kythira:multicast:` prefix (`mode`,
@@ -425,6 +478,7 @@ billed as zero.
 | Fleet | `ec2_fleet.hpp` | link server, outbox streams, report submit, lease relay |
 | Simulated backend | `ec2_sim_fleet.hpp` | fake helms over the real link codecs |
 | Metadata records | `ec2_metadata.hpp` | per-NIC records for helm's IMDS |
+| Security policy | `ec2_security_groups.hpp` | rule model, quotas, per-server `SecurityPolicy` builder |
 | Metering | `ec2_metering.hpp` | deltas, exports |
 | Handlers | `ec2_service.hpp` | through the codec |
 | Daemon | `cmd/ec2_node/` | roles, TLS, link listener |
