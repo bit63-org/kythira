@@ -276,6 +276,45 @@ grants and roughly one more bundle.
 Applying this bundle to the live CI role, and the first real runs, need
 Clark's go-ahead (spec task 7).
 
+## The `dynamodb-layers` bundle
+
+Grants what `services/dynamodb/tools/evidence/layers_on_aws.sh` needs
+(`.kiro/specs/dynamodb-independent-layers/` task 10): the evidence clients'
+tables on real DynamoDB, the Kinesis stream KCL 3.x reads, the stream
+`kinesis_destination_aws.py` makes and deletes, and one AWS KMS key the
+split cluster's table keys come from.
+
+```sh
+scripts/ci-cloud-credentials/aws/provision-oidc-role.sh \
+    --github-org <org> --github-repo <repo> \
+    --bundles <every bundle the role already has>,dynamodb-layers
+# The table keys' KMS key, made once by an administrator, never by CI:
+aws kms create-key --description "kythira dynamodb layers bundle" \
+    --tags TagKey=kythira:purpose,TagValue=dynamodb-layers-bundle \
+    --query KeyMetadata.Arn --output text
+gh variable set AWS_DYNAMODB_LAYERS_KMS_KEY_ARN --body <that ARN>
+gh variable set REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED --body true
+```
+
+The bundle runs only from a `workflow_dispatch` of `dynamodb-module.yml`
+with that variable `true` (its `layers-on-aws` job), never on a pull
+request, a push or a schedule, and each run needs Clark's go.
+
+| `Sid` | Resource | Why |
+|---|---|---|
+| `DdbLayersTables` | tables named `evidence-*` (and their streams and indexes) | The clients name their tables `evidence-cli`, `evidence-boto3`, `evidence-java`, `evidence-locks` and `evidence-locks-sorted`; nothing else in the account is reachable. |
+| `DdbLayersListTables` | `*` | `ListTables`, `DescribeLimits` and `DescribeEndpoints` have no resource. All are read-only. |
+| `DdbLayersMetrics` | `*` | `kinesis_destination_aws.py` reads its stream's throttling count from CloudWatch; `GetMetricStatistics` has no resource. Read-only. |
+| `DdbLayersStreams` | streams named `evidence-stream` and `kythira-ddb-dest-*` | The stream KCL 3.x reads, and the destination script's per-run streams. |
+| `DdbLayersKmsTaggedKeyOnly` | this account's keys, conditioned on `aws:ResourceTag/kythira:purpose` | Only the key the administrator tagged. |
+
+Not granted, on purpose: `kms:CreateKey`, `kms:TagResource` and
+`kms:ScheduleKeyDeletion`. Tags given in `CreateKey` need
+`kms:TagResource`, and a `TagResource` grant would let CI tag any key in
+the account into the condition above and then use it, or with
+`ScheduleKeyDeletion` delete it. A standing key costs $1 a month; a key
+per run would cost less but needs exactly those grants.
+
 ## The `cloudhsm-interop` bundle
 
 Grants what `.github/workflows/hsm-cloudhsm-interop.yml` and
@@ -419,6 +458,7 @@ prefers spot pricing where available):
 | `asg-quorum-manager` (one to three `t3.micro`s per case, every ASG at desired capacity 0 between cases) | ≈ cents; not yet measured |
 | `acm-pca` (two short-lived CAs for ~10 min plus 4 certificates; runs on both matrix legs) | ≈ $0.25 per leg; not yet measured |
 | `cloudhsm-interop` (one HSM for about an hour, billed per started HSM-hour, plus a `t3.large` for the same time; dispatch only) | ≈ $2 - $4; teardown prints the HSM-hours |
+| `dynamodb-layers` (one Kinesis shard for the run, a second for the destination check, a few hundred on-demand DynamoDB calls; plus the standing KMS key's $1 a month) | ≈ cents per run; not yet measured |
 | `aws-ec2-launch-options` job, on `ec2-quorum-manager` (6 cases, a few instances each for minutes; `c5.large`/`c6g.medium` for the cluster placement group, else `t3.micro`/`t4g.micro`) | ≈ cents; not yet measured |
 
 IAM itself (roles, policies, instance profiles, the OIDC provider) carries
