@@ -37,6 +37,11 @@
 #
 # KYTHIRA_DYNAMODB_GATEWAY names the dynamodb_gateway_node binary (default
 # build/dynamodb_gateway_node under the checkout).
+#
+# KYTHIRA_DYNAMODB_LAYOUT=split (compose only) runs the clients on the
+# four-service layout instead (.kiro/specs/dynamodb-independent-layers/
+# task 9, compose.yml's `split` profile): a gateway, a front end, three
+# data nodes and three segment nodes, every call crossing each layer.
 
 set -euo pipefail
 
@@ -70,9 +75,24 @@ if [ "${mode}" = compose ]; then
     export EVIDENCE_OUT="${out}"
     cd "${here}"
     compose+=(--profile kythira)
-    trap '"${compose[@]}" logs ddb-1 ddb-2 ddb-3 > "${out}/nodes.log" 2>&1 || true;
+    nodes=(ddb-1 ddb-2 ddb-3)
+    case "${KYTHIRA_DYNAMODB_LAYOUT:-co-located}" in
+        co-located) ;;
+        split)
+            compose+=(--profile split)
+            nodes+=(ddb-seg-1 ddb-seg-2 ddb-seg-3 ddb-fe ddb-gw)
+            export DDB_DATA_ROLES=data
+            export DDB_SEGMENT_NODES="21=ddb-seg-1:8000,22=ddb-seg-2:8000,23=ddb-seg-3:8000"
+            export DDB_UPSTREAM=ddb-gw:8000
+            ;;
+        *)
+            echo "KYTHIRA_DYNAMODB_LAYOUT: co-located or split" >&2
+            exit 2
+            ;;
+    esac
+    trap '"${compose[@]}" logs "${nodes[@]}" > "${out}/nodes.log" 2>&1 || true;
           "${compose[@]}" down -v --remove-orphans' EXIT
-    "${compose[@]}" up -d ddb-1 ddb-2 ddb-3 forwarder
+    "${compose[@]}" up -d "${nodes[@]}" forwarder
     # Ready when a request through the forwarder gets an API answer from
     # ddb-2 (its unknown probe key is refused): the stub serves and the node
     # listens. A cluster still electing is fine, since the KCL retries
@@ -99,6 +119,50 @@ except urllib.error.HTTPError as e:
         fi
         sleep 1
     done
+    # The split layout answers the probe at its gateway while the data
+    # nodes are still opening their change log volumes; wait until a
+    # signed ListTables crosses every layer and is answered.
+    served='
+import datetime, hashlib, hmac, sys, urllib.request
+body = b"{}"
+now = datetime.datetime.now(datetime.timezone.utc)
+stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+target = "DynamoDB_20120810.ListTables"
+headers = {"content-type": "application/x-amz-json-1.0", "host": "127.0.0.1:8000",
+           "x-amz-date": stamp, "x-amz-target": target}
+signed = ";".join(sorted(headers))
+canonical = "\n".join(["POST", "/", ""] + [k + ":" + headers[k] for k in sorted(headers)]
+                       + ["", signed, hashlib.sha256(body).hexdigest()])
+scope = day + "/us-east-1/dynamodb/aws4_request"
+to_sign = "\n".join(["AWS4-HMAC-SHA256", stamp, scope,
+                      hashlib.sha256(canonical.encode()).hexdigest()])
+key = ("AWS4" + "evidence-secret-not-a-credential").encode()
+for part in (day, "us-east-1", "dynamodb", "aws4_request"):
+    key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+sig = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+headers["authorization"] = ("AWS4-HMAC-SHA256 Credential=EVIDENCE-probe/" + scope +
+                            ", SignedHeaders=" + signed + ", Signature=" + sig)
+r = urllib.request.Request("http://127.0.0.1:8000/", data=body, headers=headers)
+sys.exit(0 if urllib.request.urlopen(r, timeout=30).status == 200 else 1)
+'
+    if [ "${ready}" = 1 ] && [ "${KYTHIRA_DYNAMODB_LAYOUT:-co-located}" = split ]; then
+        ready=0
+        for _ in $(seq 1 120); do
+            if "${compose[@]}" exec -T forwarder python3 -c "${served}" > /dev/null 2>&1; then
+                ready=1
+                break
+            fi
+            sleep 1
+        done
+    fi
+    # A node that refuses its settings exits at once, and the forwarder's
+    # probe may still be answered by another; every node must be running.
+    for n in "${nodes[@]}"; do
+        if [ -z "$("${compose[@]}" ps -q --status running "${n}")" ]; then
+            ready=0
+            echo "${n} is not running" >&2
+        fi
+    done
     if [ "${ready}" != 1 ]; then
         "${compose[@]}" logs >&2 || true
         echo "the Kythira cluster or the forwarder did not come up" >&2
@@ -120,7 +184,7 @@ except urllib.error.HTTPError as e:
         esac
         # Keep the nodes' logs after every client, so a 500 an earlier
         # client met keeps its cause even if a node is ever replaced.
-        "${compose[@]}" logs ddb-1 ddb-2 ddb-3 > "${out}/nodes-after-${c}.log" 2>&1 || true
+        "${compose[@]}" logs "${nodes[@]}" > "${out}/nodes-after-${c}.log" 2>&1 || true
     done
 elif [ "${mode}" = native ]; then
     api_port="${KCL_KYTHIRA_PORT:-8766}"
@@ -159,7 +223,7 @@ if [ "${status}" -ne 0 ]; then
     # answered 500 (the gateway logs each cause), so the job log alone
     # names it.
     if [ "${mode}" = compose ]; then
-        "${compose[@]}" logs ddb-1 ddb-2 ddb-3 > "${out}/nodes.log" 2>&1 || true
+        "${compose[@]}" logs "${nodes[@]}" > "${out}/nodes.log" 2>&1 || true
     fi
     grep -h "answered InternalServerError" "${out}"/nodes*.log 2>/dev/null | sort -u >&2 || true
 fi

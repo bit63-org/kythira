@@ -271,10 +271,35 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
       this job's.
   - _Requirements: 11.3, 11.4, 12.3, 12.5_
 
-- [ ] 9. Compose layout, Kinesis interaction and measurement
+- [x] 9. Compose layout, Kinesis interaction and measurement
   - Four-service compose file wired by name; SDK, KCL 3.x and lock-client
     suites; Kinesis destination with and without co-located Kinesis
     gateway roles; measurement row against today's
+  - Status: built.
+    - The evidence compose file's `split` profile
+      (services/dynamodb/tools/evidence/compose.yml): a gateway (ddb-gw),
+      a front end without data (ddb-fe), three data-only voters and
+      three segment nodes, wired by service name.
+      `KYTHIRA_DYNAMODB_LAYOUT=split clients_on_kythira.sh compose`
+      waits until a signed call crosses every layer, then runs the
+      clients through ddb-gw; the module's CI job runs boto3,
+      aws-sdk-java-v2, the lock client and KCL 3.x (lease table, its
+      GSI and the worker-metrics entries, Requirement 10.2) on it under
+      Docker and rootless Podman.
+    - Kinesis destinations (Requirement 10.1): `publishes_put_records`
+      (Kinesis's config.cpp) says only a node with Kinesis's gateway and
+      front-end roles publishes `kinesis.put_records`, and
+      `choose_kinesis_route` (kinesis_destination.hpp) sends a node's
+      destinations to it when its registry has it and no endpoint is set,
+      to the network otherwise. kinesis_node_config_test covers every role
+      set, dynamodb_kinesis_destination_test the routes and a layout
+      change that moves a publisher to the other path mid-stream with
+      every record delivered once in order.
+    - Measurement: `migration_driver.py measure` and
+      `tools/migration/measure_layers.sh` put the same load on five
+      layouts; the numbers are in doc/dynamodb.md ("What each layer
+      apart costs"). On one host every layout is within about ten
+      percent of co-located; each hop shows mostly in p99.
   - _Requirements: 10.1, 10.2, 12.2, 12.4_
 
 - [ ] 10. Interoperability with real AWS
