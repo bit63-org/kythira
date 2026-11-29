@@ -778,6 +778,11 @@ auto is_segment_node(kythira::layers::role_set roles) -> bool {
     return roles.has(role::segments) && !roles.has(role::data);
 }
 
+auto publishes_put_records(kythira::layers::role_set roles) -> bool {
+    using kythira::layers::role;
+    return roles.has(role::gateway) && roles.has(role::front_end);
+}
+
 auto volume_assignments(const node_options& o) -> std::vector<kythira::volume_assignment> {
     if (o._segment_nodes.empty()) {
         return {};

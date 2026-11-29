@@ -447,8 +447,9 @@ public:
             kythira::service_node::interface_names::kinesis_put_records);
         // NOLINTNEXTLINE(concurrency-mt-unsafe): read at start
         const char* endpoint = std::getenv("KYTHIRA_DYNAMODB_KINESIS_ENDPOINT");
-        if (co_located && !_cfg.kinesis.configured() &&
-            (endpoint == nullptr || *endpoint == '\0')) {
+        if (ddb::choose_kinesis_route(_cfg.kinesis.configured(), co_located != nullptr,
+                                      endpoint == nullptr ? "" : endpoint) ==
+            ddb::kinesis_route::in_process) {
             kinesis = in_process_kinesis_sink(co_located);
             std::cerr << "[info] dynamodb_gateway_node: Kinesis streaming destinations publish "
                          "to the co-located Kinesis module\n";

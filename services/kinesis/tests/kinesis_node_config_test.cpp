@@ -890,3 +890,22 @@ BOOST_AUTO_TEST_CASE(held_replicas_are_the_numbered_raft_directories) {
     BOOST_TEST(k::left_marker(dir).parent_path() == dir);
     std::filesystem::remove_all(dir);
 }
+
+// Which nodes publish `kinesis.put_records` for a co-located DynamoDB
+// module's streaming destinations (dynamodb-independent-layers task 9,
+// Requirement 10.1): only one that runs the gateway and the front end, in
+// whatever other roles. Every other layout leaves the destinations on their
+// network client.
+BOOST_AUTO_TEST_CASE(only_a_gateway_with_a_front_end_publishes_put_records) {
+    using kythira::layers::role_set;
+    for (const char* roles :
+         {"gateway,front_end,data,segments", "gateway,front_end", "gateway,front_end,data"}) {
+        BOOST_TEST(kn::publishes_put_records(role_set::parse(roles)), roles);
+    }
+    for (const char* roles :
+         {"gateway", "front_end", "front_end,data,segments", "data,segments", "data", "segments"}) {
+        BOOST_TEST(!kn::publishes_put_records(role_set::parse(roles)), roles);
+    }
+    // KINESIS_ROLES unset is every role, which publishes.
+    BOOST_TEST(kn::publishes_put_records(kn::from_env(lookup(role_vars("")))._roles));
+}
