@@ -1360,6 +1360,40 @@ commands:
     status: shipped
     task: 11
 
+  - name: DUMP
+    id: 200
+    group: generic
+    since: 2.6.0
+    arity: 2
+    flags: [readonly]
+    acl: [keyspace, read, slow]
+    keys: [1, 1, 1]
+    path: R
+    status: shipped
+    task: 43
+  - name: RESTORE
+    id: 201
+    group: generic
+    since: 2.6.0
+    arity: -4
+    flags: [write, denyoom]
+    acl: [keyspace, write, slow, dangerous]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 43
+  - name: MIGRATE
+    id: 202
+    group: generic
+    since: 2.6.0
+    arity: -6
+    flags: [write, movablekeys]
+    acl: [keyspace, write, slow, dangerous]
+    keys: [0, 0, 0]
+    path: M
+    status: shipped
+    task: 43
+
 # Commands removed after their id was issued: `- name: X` and `id: N` only.
   - name: KYTHIRA.CATALOG
     id: 119
