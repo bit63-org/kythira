@@ -3101,6 +3101,140 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
     BOOST_CHECK(farm.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb"}).starts_with("-NOPERM"));
 }
 
+// redis-migration-tooling task 4: KYTHIRA.RDB EXPORT writes what the
+// cluster holds as an RDB file another server loads; reading it back gives
+// every key, and importing it gives the same keyspace.
+BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    const auto dir = kythira::testing::fast_scratch_root() /
+                     ("kythira-rdb-export-" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir / "out");
+    fs::copy_file(fs::path(KYTHIRA_REDIS_RDB_GOLDEN_DIR) / "redis-8.4.rdb", dir / "in.rdb");
+    struct cleanup {
+        fs::path _dir;
+        ~cleanup() {
+            std::error_code ec;
+            fs::remove_all(_dir, ec);
+        }
+    } guard{dir};
+    redis_gateway_config cfg;
+    cfg._migration_dir = dir.string();
+    auto c = typed_cluster(cfg);
+    // The export reads this node's replicas; on the group it leads (keys
+    // from "m", where zz:after lives) after a read barrier.
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    auto imported = status({"KYTHIRA.RDB", "IMPORT", "in.rdb", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(imported, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(r.call({"SET", "zz:after", "late"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"PEXPIREAT", "zz:after", "4102444800500"}), ":1\r\n");
+
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.RDB", "EXPORT", "out.rdb", "VERSION", "9"}),
+                      "-ERR VERSION must be 10, 11, 12 or 80\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.RDB", "EXPORT", "nowhere/out.rdb"}),
+                      "-ERR the destination's directory does not exist\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.RDB", "EXPORT", "../out.rdb"}),
+                      "-ERR the path must be inside the migration directory\r\n");
+
+    for (const auto* version : {"11", "10", "12", "80"}) {
+        BOOST_TEST_CONTEXT("VERSION " << version) {
+            const std::string name = std::string("out/v") + version + ".rdb";
+            auto done = status({"KYTHIRA.RDB", "EXPORT", name, "VERSION", version, "WAIT"});
+            BOOST_REQUIRE_MESSAGE(status_field(done, "state")->_text == "done",
+                                  status_field(done, "error")->_text);
+            const auto written = status_count(done, "keys-written");
+            BOOST_CHECK_EQUAL(written, status_count(imported, "keys-written") + 1);
+            BOOST_CHECK_EQUAL(status_count(done, "groups"), 2);
+            // Nothing but the file is left behind.
+            BOOST_CHECK_EQUAL(
+                std::distance(fs::directory_iterator(dir / "out"), fs::directory_iterator{}),
+                std::string(version) == "11"   ? 1
+                : std::string(version) == "10" ? 2
+                : std::string(version) == "12" ? 3
+                                               : 4);
+            kythira::rdb_file_source src((dir / name).string());
+            kythira::rdb_reader reader(src);
+            BOOST_CHECK_EQUAL(reader.format()._version, std::stoi(version));
+            int keys = 0;
+            int groups = 0;
+            bool per_group = false;
+            while (auto rec = reader.next()) {
+                if (const auto* aux = std::get_if<kythira::rdb_aux>(&*rec)) {
+                    groups += aux->_key == "kythira-group" ? 1 : 0;
+                    per_group |= aux->_key == "kythira-consistency" && aux->_value == "per-group";
+                }
+                const auto* k = std::get_if<kythira::rdb_key>(&*rec);
+                if (k == nullptr) {
+                    continue;
+                }
+                ++keys;
+                BOOST_TEST_CONTEXT(k->_key) {
+                    const auto mine = kythira::rdb_dump_value(
+                        kythira::rdb_decode_value(reader.format(), k->_type, k->_payload));
+                    const auto theirs = bulk_body(r.call({"DUMP", k->_key}));
+                    // Same value: DUMP writes RDB 11, so compare decoded.
+                    const auto a = kythira::rdb_dump_unwrap(mine);
+                    const auto b = kythira::rdb_dump_unwrap(theirs);
+                    auto canon = [](kythira::rdb_value v) {
+                        if (v._kind != kythira::rdb_value_kind::list) {
+                            std::ranges::sort(v._elements);
+                        }
+                        std::ranges::sort(v._fields, {}, &kythira::rdb_hash_field::_field);
+                        return v;
+                    };
+                    BOOST_CHECK(canon(kythira::rdb_decode_value(a._format, a._type, a._payload)) ==
+                                canon(kythira::rdb_decode_value(b._format, b._type, b._payload)));
+                    const auto pexp = r.call({"PEXPIRETIME", k->_key});
+                    BOOST_CHECK_EQUAL(pexp, k->_expire_ms
+                                                ? ":" + std::to_string(*k->_expire_ms) + "\r\n"
+                                                : std::string(":-1\r\n"));
+                }
+            }
+            BOOST_CHECK_EQUAL(keys, written);
+            BOOST_CHECK_EQUAL(groups, 2);
+            BOOST_CHECK(per_group);
+        }
+    }
+
+    // The export imports back: skip finds every key already there.
+    auto again = status({"KYTHIRA.RDB", "IMPORT", "out/v11.rdb", "ON-CONFLICT", "skip", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(again, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(again, "keys-skipped-existing"),
+                      status_count(imported, "keys-written") + 1);
+    BOOST_CHECK_EQUAL(status_count(again, "keys-refused"), 0);
+
+    // DB 3 has no keys; an async export answers its job id.
+    auto empty = status({"KYTHIRA.RDB", "EXPORT", "out/db3.rdb", "DB", "3", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(empty, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(empty, "keys-written"), 0);
+    const auto id = bulk_body(r.call({"KYTHIRA.RDB", "EXPORT", "out/async.rdb"}));
+    BOOST_CHECK(id.starts_with("rdb-export-"));
+    for (int i = 0; i < 500; ++i) {
+        if (status_field(status({"KYTHIRA.MIGRATE", "STATUS", id}), "state")->_text == "done") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK(fs::exists(dir / "out" / "async.rdb"));
+    // KYTHIRA_RDB_EXPORT_KEEP=DIR keeps the exports for
+    // golden/rdb/generate_rdb_goldens.py --load-check (Requirement 4.3).
+    if (const char* keep = std::getenv("KYTHIRA_RDB_EXPORT_KEEP")) {
+        fs::create_directories(keep);
+        fs::copy(dir / "out", keep,
+                 fs::copy_options::overwrite_existing | fs::copy_options::recursive);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
     if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
         return;

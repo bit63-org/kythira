@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 3/16 tasks complete (phase A: 3/11, phase B: 0/5)
+## Status: 4/16 tasks complete (phase A: 4/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -45,11 +45,18 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     Tests import every reference and AWS backup file. Object-store sources
     wait for credentials by reference (task 8).
 
-- [ ] 4. RDB export
+- [x] 4. RDB export
   - `KYTHIRA.RDB EXPORT` at one timestamp (snapshot build) or per-group
     indexes recorded in `AUX`; version choice; load tests in
     `redis-server` and Valkey; S3 policy docs for ElastiCache/MemoryDB
   - _Requirements: 4.1-4.3_
+  - Done: `redis_rdb_export.hpp`, `KYTHIRA.RDB EXPORT` (versions 10, 11,
+    12, 80) as a job; per-group indexes in `AUX` on every build (the
+    snapshot build's single-timestamp read is a follow-up); written aside
+    and renamed. `rdb_export_round_trip` reads each version back and
+    re-imports it; on 2026-11-30 its exports loaded in Redis 7.2-8.4 and
+    Valkey 7.2-9.0 (`--load-check`, every version each server reads). S3
+    bucket policies in `doc/redis-gateway.md`.
 
 - [ ] 5. Inbound replication
   - `REPLICAOF`/`SLAVEOF`, `psync_client`, full sync through the key
