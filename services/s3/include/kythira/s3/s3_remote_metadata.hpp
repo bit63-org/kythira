@@ -35,7 +35,7 @@
 /// where `<call>` is one of `propose`, `bucket`, `list_buckets`, `version`,
 /// `list_objects`, `list_versions`, `upload`, `list_uploads`, and for the
 /// workers `refcount`, `pending_deletions`, `pending_restores`,
-/// `tier_garbage_list`, `change_cursor`, `read_changes`. Every body starts
+/// `tier_garbage_list`, `change_cursor`, `read_changes`, `placement`. Every body starts
 /// with a format byte. Errors: 400 a body that does not decode, 404 an
 /// unknown call, 405 another method, 503 the node cannot serve now (not the
 /// group's leader, still starting), 500 the call threw. Who may call is the
@@ -357,6 +357,12 @@ private:
                 w.u64(cm.change_cursor(consumer));
                 return w.take();
             }
+        } else if (call == "placement") {
+            if constexpr (placement_access<M>) {
+                r.done("placement");
+                w.str(codec::encode_placement(cm.placement()));
+                return w.take();
+            }
         } else if (call == "read_changes") {
             if constexpr (change_log_access<M>) {
                 const auto after = r.u64();
@@ -606,6 +612,14 @@ public:
         return out;
     }
 
+    [[nodiscard]] auto placement() const -> placement_state {
+        const auto answer = call("placement", metadata_wire::begin().take());
+        auto r = metadata_wire::open(answer, "metadata answer");
+        auto out = codec::decode_placement(r.str());
+        r.done("placement answer");
+        return out;
+    }
+
     [[nodiscard]] auto change_cursor(std::string_view consumer) const -> std::uint64_t {
         auto w = metadata_wire::begin();
         w.str(consumer);
@@ -651,6 +665,7 @@ private:
 
 static_assert(metadata_access<remote_metadata>);
 static_assert(change_log_access<remote_metadata>);
+static_assert(placement_access<remote_metadata>);
 
 /// What `hybrid_metadata` asks about each call.
 struct metadata_call {
@@ -745,6 +760,14 @@ public:
     {
         return pick({metadata_call::kind::worker, {}, 0},
                     [&](const auto& m) { return m.read_changes(after, max); });
+    }
+
+    /// The placement map, a catalog read, when both sides have it.
+    [[nodiscard]] auto placement() const -> placement_state
+    requires placement_access<L> && placement_access<R>
+    {
+        return pick({metadata_call::kind::read, {}, 0},
+                    [](const auto& m) { return m.placement(); });
     }
 
     /// Calls served by each side.

@@ -26,6 +26,15 @@
 ///    placement is copied there from a node that has it, through the
 ///    verified read (10.6). A node that does not answer the listing is not
 ///    written to and does not count as missing anything.
+/// 4. **Release** (`sweep(true)`, the placement move of task 18,
+///    Requirement 15.4). A live chunk also held by nodes outside its
+///    placement has those copies deleted, but only once every node of its
+///    placement answered and holds a copy that a verified read (SHA-256)
+///    has just confirmed, or that was written there this pass. Otherwise
+///    the copies stay and count as `misplaced`, and a later pass tries
+///    again. `s3_placement_mover.hpp` decides when releasing is safe (no
+///    front end can still be reading by the old map) and ends the move
+///    after a pass with nothing misplaced.
 ///
 /// **Why deleting is safe.** A write stores its chunks first and commits
 /// the manifest after, so between the two the index has never heard of
@@ -166,9 +175,21 @@ struct sweep_report {
     /// Copies written to restore placements, and copies that could not be.
     std::uint64_t repaired = 0;
     std::uint64_t repair_failures = 0;
+    /// Copies outside their chunk's placement deleted (`sweep(true)`), and
+    /// those left because the placement was not yet whole or the node did
+    /// not answer the delete.
+    std::uint64_t released = 0;
+    std::uint64_t misplaced = 0;
     std::uint64_t chunks_listed = 0;
     /// Nodes whose listing failed part way (or at once).
     std::uint64_t unreachable_nodes = 0;
+
+    /// Every live chunk is on every node of its placement and nowhere
+    /// else, as far as a pass with releasing on can tell: every node
+    /// answered, nothing failed to copy and nothing is left to release.
+    [[nodiscard]] auto placed() const noexcept -> bool {
+        return unreachable_nodes == 0 && repair_failures == 0 && misplaced == 0;
+    }
 };
 
 template<chunk_metadata_access M> class chunk_sweeper {
@@ -189,12 +210,25 @@ public:
         }
     }
 
-    auto sweep() -> sweep_report {
+    /// One pass. `release`: delete live chunks' copies outside their
+    /// placement once the placement holds verified copies (4. above).
+    auto sweep(bool release = false) -> sweep_report { return sweep(_placement, release); }
+
+    /// One pass under `placement` instead of the constructor's: the
+    /// placement mover pins the map it read for the whole pass, so a map
+    /// set part way through cannot change what it releases.
+    auto sweep(const placement_fn& placement, bool release) -> sweep_report {
+        if (!placement) {
+            throw std::invalid_argument("s3 sweeper: a pass needs a placement");
+        }
         sweep_report r;
+        _release = release;
+        _pass_placement = &placement;
         const auto nodes = _nodes();
         collect(r);
         walk(nodes, r);
         finish_pending(nodes, r);
+        _pass_placement = nullptr;
         return r;
     }
 
@@ -325,35 +359,91 @@ private:
 
     void repair(const chunk_sha& sha, const std::vector<const chunk_inventory*>& holders,
                 const std::vector<cursor>& cursors, sweep_report& r) {
-        const auto p = _placement(sha);
+        const auto p = (*_pass_placement)(sha);
+        const auto holds = [&](std::string_view node) {
+            return std::ranges::any_of(holders,
+                                       [&](const chunk_inventory* h) { return h->node() == node; });
+        };
         std::vector<const chunk_inventory*> lacking;
+        std::vector<const chunk_inventory*> holding;
+        bool whole = true;  // every placement node answered
         for (const auto& node : p.nodes) {
             const auto c = std::ranges::find_if(
                 cursors, [&](const cursor& k) { return k.inv->node() == node; });
             if (c == cursors.end() || c->failed) {
+                whole = false;
                 continue;  // not reachable: neither written nor counted
             }
-            if (std::ranges::none_of(holders,
-                                     [&](const chunk_inventory* h) { return h->node() == node; })) {
-                lacking.push_back(c->inv);
+            (holds(node) ? holding : lacking).push_back(c->inv);
+        }
+        std::vector<const chunk_inventory*> extra;
+        for (const auto* h : holders) {
+            if (std::ranges::find(p.nodes, h->node()) == p.nodes.end()) {
+                extra.push_back(h);
             }
         }
-        if (lacking.empty()) {
+        if (lacking.empty() && extra.empty()) {
             return;
         }
+        // The good bytes, read once from any holder, on demand.
         std::optional<std::vector<std::byte>> bytes;
-        for (const auto* h : holders) {
-            auto got = h->copy().read(sha);  // verified against the hash
-            if (got._status == chunk_read_status::found) {
-                bytes = std::move(got._bytes);
-                break;
+        bool looked = false;
+        const auto good = [&]() -> const std::optional<std::vector<std::byte>>& {
+            if (!looked) {
+                looked = true;
+                for (const auto* h : holders) {
+                    auto got = h->copy().read(sha);  // verified against the hash
+                    if (got._status == chunk_read_status::found) {
+                        bytes = std::move(got._bytes);
+                        break;
+                    }
+                }
             }
-        }
+            return bytes;
+        };
         for (const auto* to : lacking) {
-            if (bytes && is_durable(to->copy().write(sha, *bytes))) {
+            if (good() && is_durable(to->copy().write(sha, *good()))) {
                 ++r.repaired;
             } else {
                 ++r.repair_failures;
+                whole = false;
+            }
+        }
+        if (extra.empty()) {
+            return;
+        }
+        if (!_release) {
+            r.misplaced += extra.size();
+            return;
+        }
+        // Before a copy outside the placement goes, confirm each copy the
+        // listing says the placement holds: a corrupt one is rewritten.
+        for (std::size_t i = 0; whole && i < holding.size(); ++i) {
+            const auto* h = holding[i];
+            const auto got = h->copy().read(sha);
+            if (got._status == chunk_read_status::found) {
+                continue;
+            }
+            if (got._status != chunk_read_status::unavailable && good() &&
+                is_durable(h->copy().write(sha, *good()))) {
+                ++r.repaired;
+                continue;
+            }
+            whole = false;
+        }
+        if (!whole) {
+            r.misplaced += extra.size();
+            return;
+        }
+        for (const auto* e : extra) {
+            switch (e->remove(sha)) {
+                case chunk_remove_result::removed:
+                case chunk_remove_result::missing:
+                    ++r.released;
+                    break;
+                case chunk_remove_result::unavailable:
+                    ++r.misplaced;
+                    break;
             }
         }
     }
@@ -419,6 +509,8 @@ private:
     inventory_list_fn _nodes;
     placement_fn _placement;
     sweep_options _options;
+    bool _release = false;
+    const placement_fn* _pass_placement = nullptr;
     /// Record-less chunks and when this sweeper first saw each.
     std::map<chunk_sha, std::uint64_t> _candidates;
 };

@@ -147,7 +147,7 @@ the chunk is local.
 | Object index state machine | `s3_index_state_machine.hpp` | manifests, versions, locks, refcounts |
 | Handlers | `s3_service.hpp` | per operation family |
 | Authorizer glue | `s3_actions.hpp`, `s3_access.hpp` | actions, policies, ownership, BPA |
-| Placement | `s3_placement.hpp` | map, rendezvous, move, repair |
+| Placement | `s3_placement.hpp`, `s3_placement_mover.hpp` | map, rendezvous, view, move, repair |
 | Workers | `s3_lifecycle.hpp`, `s3_notifications.hpp`, `s3_replication.hpp`, `s3_sweeps.hpp` | |
 | Daemon | `cmd/s3_gateway_node/` | roles, TLS, endpoints |
 

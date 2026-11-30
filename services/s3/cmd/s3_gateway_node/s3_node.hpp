@@ -30,6 +30,7 @@
 #include <kythira/s3/s3_node_config.hpp>
 #include <kythira/s3/s3_notifications.hpp>
 #include <kythira/s3/s3_outbound.hpp>
+#include <kythira/s3/s3_placement_mover.hpp>
 #include <kythira/s3/s3_remote_metadata.hpp>
 #include <kythira/s3/s3_replication.hpp>
 #include <kythira/s3/s3_roles.hpp>
@@ -306,7 +307,11 @@ public:
     void start_with(M& meta, std::function<bool()> leads, route_handler group_routes) {
         build_blobs();
         build_outbound();
-        build_data_path();
+        s3::placement_view::fetch_fn fetch = [] { return s3::placement_state{}; };
+        if constexpr (s3::placement_access<M>) {
+            fetch = [&meta] { return meta.placement(); };
+        }
+        build_data_path(std::move(fetch));
         if (_cfg.roles.has(s3::role::data)) {
             auto server = std::make_shared<s3::metadata_server<M>>(meta);
             _metadata_routes = [server](std::string_view method, std::string_view target,
@@ -491,7 +496,22 @@ private:
             s3::notification_sink(s3::notification_api_sink(s3::make_event_api_call(_outbound)));
     }
 
-    void build_data_path() {
+    /// Every node's chunk access a placement may name: this node's store,
+    /// the metadata nodes' (co-located) and the blob nodes' (a pool).
+    void add_copy(const std::string& id, const std::string& url) {
+        if (id == _cfg.node_id && _local_chunks) {
+            return;  // this node's own store, in process
+        }
+        if (std::ranges::any_of(_copies, [&](const s3::chunk_copy& c) { return c.node() == id; })) {
+            return;
+        }
+        _remote_chunks.push_back(std::make_unique<kythira::remote_chunk_access>(
+            internal_client_config(_cfg), url, kythira::chunk_store_options{}._max_chunk_bytes));
+        _copies.emplace_back(id, *_remote_chunks.back());
+        _inventories.push_back(std::make_unique<s3::chunk_inventory>(id, *_remote_chunks.back()));
+    }
+
+    void build_data_path(s3::placement_view::fetch_fn fetch) {
         if (!_cfg.roles.has(s3::role::front_end) && !_cfg.roles.has(s3::role::data)) {
             return;
         }
@@ -501,25 +521,20 @@ private:
                 std::make_unique<s3::chunk_inventory>(_cfg.node_id, *_local_chunks));
         }
         for (const auto& [id, url] : _cfg.metadata_endpoints) {
-            if (id == _cfg.node_id) {
-                continue;  // this node's own store, in process
-            }
-            _remote_chunks.push_back(std::make_unique<kythira::remote_chunk_access>(
-                internal_client_config(_cfg), url,
-                kythira::chunk_store_options{}._max_chunk_bytes));
-            _copies.emplace_back(id, *_remote_chunks.back());
-            _inventories.push_back(
-                std::make_unique<s3::chunk_inventory>(id, *_remote_chunks.back()));
+            add_copy(id, url);
+        }
+        for (const auto& [id, url] : _cfg.blob_endpoints) {
+            add_copy(id, url);
         }
         _replicas = replicas();
+        _view =
+            std::make_unique<s3::placement_view>(std::move(fetch), _replicas, placement_refresh_ms);
         _data = std::make_unique<s3::data_path>(
-            [this](const kythira::chunk_sha& sha) {
-                return s3::place(s3::placement_map{}, sha, _replicas);
-            },
-            s3::resolver_for(_copies), s3::data_path_options{},
+            _view->writes(), s3::resolver_for(_copies), s3::data_path_options{},
             [](const s3::chunk_event& e) {
                 log_line(true, "chunk copy on " + e.node + (e.repaired ? " repaired" : " missing"));
             });
+        _data->set_read_placement(_view->reads());
     }
 
     void start_internal() {
@@ -804,30 +819,10 @@ private:
                             return r.failures == 0 ? std::string{}
                                                    : std::to_string(r.failures) + " failures";
                         }});
-        if (!_inventories.empty()) {
-            s3::sweep_options so;
-            so.grace_ms = grace_ms();
-            so.max_write_ms = max_write_ms();
-            auto sweeper = std::make_shared<s3::chunk_sweeper<M>>(
-                meta,
-                [this] {
-                    std::vector<const s3::chunk_inventory*> out;
-                    for (const auto& i : _inventories) {
-                        out.push_back(i.get());
-                    }
-                    return out;
-                },
-                [this](const kythira::chunk_sha& sha) {
-                    return s3::place(s3::placement_map{}, sha, _replicas);
-                },
-                so);
-            jobs.push_back({"sweeper", every, [sweeper] {
-                                const auto r = sweeper->sweep();
-                                return r.deleted + r.repaired == 0
-                                           ? std::string{}
-                                           : std::to_string(r.deleted) + " deleted, " +
-                                                 std::to_string(r.repaired) + " repaired";
-                            }});
+        if constexpr (s3::placement_access<M>) {
+            if (!_inventories.empty()) {
+                start_mover(meta, jobs, every);
+            }
         }
         if (_notifications) {
             s3::notification_options no;
@@ -858,6 +853,59 @@ private:
         _workers->start();
     }
 
+    /// The sweeper's pass under the placement mover (task 18): chunks
+    /// collected, orphans claimed, copies repaired, and during a move copied
+    /// to the new map and released from the old.
+    template<s3::metadata_access M>
+    requires s3::chunk_metadata_access<M> && s3::placement_access<M>
+    void start_mover(M& meta, std::vector<s3::worker_job>& jobs, std::chrono::milliseconds every) {
+        s3::sweep_options so;
+        so.grace_ms = grace_ms();
+        so.max_write_ms = max_write_ms();
+        auto sweeper = std::make_shared<s3::chunk_sweeper<M>>(
+            meta,
+            [this] {
+                std::vector<const s3::chunk_inventory*> out;
+                for (const auto& i : _inventories) {
+                    out.push_back(i.get());
+                }
+                return out;
+            },
+            _view->writes(), so);
+        s3::placement_mover_options mo;
+        mo.desired = _cfg.placement;
+        mo.settle_ms = 2 * placement_refresh_ms + s3::chunk_clock_skew_ms;
+        mo.max_write_ms = max_write_ms();
+        auto mover = std::make_shared<s3::placement_mover<M>>(meta, *sweeper, *_view, mo);
+        jobs.push_back({"sweeper", every, [sweeper, mover] {
+                            const auto r = mover->run();
+                            std::string out;
+                            const auto add = [&out](const std::string& part) {
+                                out += (out.empty() ? "" : ", ") + part;
+                            };
+                            if (r.proposed) {
+                                add("placement epoch " + std::to_string(r.epoch) + " set, moving");
+                            } else if (!r.refused.empty()) {
+                                add("placement refused: " + r.refused);
+                            }
+                            if (r.sweep.deleted + r.sweep.repaired != 0) {
+                                add(std::to_string(r.sweep.deleted) + " deleted, " +
+                                    std::to_string(r.sweep.repaired) + " repaired");
+                            }
+                            if (r.sweep.released != 0) {
+                                add(std::to_string(r.sweep.released) + " released");
+                            }
+                            if (r.finished) {
+                                add("placement move to epoch " + std::to_string(r.epoch) + " done");
+                            }
+                            return out;
+                        }});
+    }
+
+    /// How often a node reads the placement map again; a move releases old
+    /// copies two of these (and the clock allowance) after it starts.
+    static constexpr std::uint64_t placement_refresh_ms = 5000;
+
     const s3::node_config& _cfg;
     std::unique_ptr<kythira::chunk_store> _store;
     std::unique_ptr<kythira::local_chunk_access> _local_chunks;
@@ -866,6 +914,7 @@ private:
     std::vector<s3::chunk_copy> _copies;
     std::vector<std::unique_ptr<s3::chunk_inventory>> _inventories;
     std::vector<std::string> _replicas;
+    std::unique_ptr<s3::placement_view> _view;
     std::unique_ptr<s3::data_path> _data;
 
     std::unique_ptr<kythira::record_segment_store> _changes;

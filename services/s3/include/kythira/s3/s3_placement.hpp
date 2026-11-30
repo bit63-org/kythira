@@ -5,7 +5,7 @@
 
 /// @file s3_placement.hpp
 /// @brief Where a chunk's copies live (.kiro/specs/s3-compatible-storage/
-///        task 5, design "Placement"; Requirements 15.1, 15.2 and 15.5).
+///        tasks 5 and 18, design "Placement"; Requirements 15.1-15.5).
 ///
 /// Both placements are one `placement_map` with an epoch, as the design
 /// asks, so a migration between them is a change of map:
@@ -21,11 +21,23 @@
 ///   SHA-256, one per placement group before any group holds two, with the
 ///   map's copy count and write quorum (15.2). Every node computes the same
 ///   answer from the map alone, and adding or removing a node moves only the
-///   chunks whose top choices change. The map's replication in the catalog
-///   and the background move between maps are tasks 12 and 18.
+///   chunks whose top choices change.
+///
+/// **In the catalog (15.3).** The index keeps a `placement_state` under
+/// `\0meta/s3/placement`: the current map with its epoch, and while a move
+/// is under way the map it replaced. A new map is proposed against the
+/// current epoch (`index_command::kind::set_placement`) and becomes epoch
+/// + 1; the move ends with `finish_placement_move`, which drops the old map
+/// once `s3_placement_mover.hpp` has copied every chunk to its new nodes.
+/// Writes go to the current map only; reads try the current map's nodes,
+/// then the old map's (`read_nodes`), so no object is unreadable while its
+/// chunks move (15.4). The catalog holds the nodes' ids, groups and weights;
+/// how to reach a node is each process's configuration.
 ///
 /// Erasure coding (15.5) would be a third rule whose copies are shards; the
 /// callers see only "these nodes, this quorum".
+
+#include <kythira/s3/s3_index_records.hpp>
 
 #include <raft/chunk_store.hpp>
 
@@ -36,6 +48,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -176,5 +189,118 @@ inline void validate(const placement_map& map) {
     }
     return p;
 }
+
+/// The placement the catalog holds (15.3): the current map and, while a
+/// move is under way, the map it replaced.
+struct placement_state {
+    placement_map current;
+    std::optional<placement_map> previous;
+    /// When the current map was set (the entry's time), so a move is not
+    /// finished before writes that began under the old map have ended.
+    std::uint64_t set_ms = 0;
+
+    [[nodiscard]] auto moving() const noexcept -> bool { return previous.has_value(); }
+
+    friend auto operator==(const placement_state&, const placement_state&) -> bool = default;
+};
+
+/// True when `a` and `b` place chunks alike (everything but the epoch).
+[[nodiscard]] inline auto same_layout(const placement_map& a, const placement_map& b) -> bool {
+    return a.rule == b.rule &&
+           (a.rule == placement_rule::co_located ||
+            (a.nodes == b.nodes && a.copies == b.copies && a.write_quorum == b.write_quorum));
+}
+
+/// Where a read looks for `sha`: the current map's nodes, then the old
+/// map's that are not among them, so a chunk is found wherever a move has
+/// left it.
+[[nodiscard]] inline auto read_nodes(const placement_state& st, const chunk_sha& sha,
+                                     std::span<const std::string> owning_replicas)
+    -> chunk_placement {
+    auto p = place(st.current, sha, owning_replicas);
+    if (st.previous) {
+        for (auto& n : place(*st.previous, sha, owning_replicas).nodes) {
+            if (std::ranges::find(p.nodes, n) == p.nodes.end()) {
+                p.nodes.push_back(std::move(n));
+            }
+        }
+    }
+    return p;
+}
+
+namespace codec {
+
+inline constexpr std::uint8_t placement_format = 1;
+
+inline void write_placement_map(detail::writer& w, const placement_map& m) {
+    w.u8(static_cast<std::uint8_t>(m.rule)).u64(m.epoch).u32(m.copies).u32(m.write_quorum);
+    w.u32(static_cast<std::uint32_t>(m.nodes.size()));
+    for (const auto& n : m.nodes) {
+        w.str(n.id).str(n.group).u32(n.weight);
+    }
+}
+
+[[nodiscard]] inline auto read_placement_map(detail::reader& r) -> placement_map {
+    placement_map m;
+    const auto rule = r.u8();
+    if (rule != static_cast<std::uint8_t>(placement_rule::co_located) &&
+        rule != static_cast<std::uint8_t>(placement_rule::rendezvous)) {
+        throw index_format_error("s3 index: unknown placement rule");
+    }
+    m.rule = static_cast<placement_rule>(rule);
+    m.epoch = r.u64();
+    m.copies = r.u32();
+    m.write_quorum = r.u32();
+    m.nodes.resize(r.u32());
+    for (auto& n : m.nodes) {
+        n.id = r.str();
+        n.group = r.str();
+        n.weight = r.u32();
+    }
+    return m;
+}
+
+/// A map alone: what `set_placement` carries.
+[[nodiscard]] inline auto encode_placement_map(const placement_map& m) -> std::string {
+    detail::writer w;
+    w.u8(placement_format);
+    write_placement_map(w, m);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_placement_map(std::string_view bytes) -> placement_map {
+    detail::reader r(bytes);
+    r.expect_format(placement_format, "placement map");
+    auto m = read_placement_map(r);
+    r.done("placement map");
+    return m;
+}
+
+[[nodiscard]] inline auto encode_placement(const placement_state& st) -> std::string {
+    detail::writer w;
+    w.u8(placement_format);
+    write_placement_map(w, st.current);
+    w.boolean(st.previous.has_value());
+    if (st.previous) {
+        write_placement_map(w, *st.previous);
+    }
+    w.u64(st.set_ms);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_placement(std::string_view bytes) -> placement_state {
+    detail::reader r(bytes);
+    r.expect_format(placement_format, "placement");
+    placement_state st;
+    st.current = read_placement_map(r);
+    if (r.boolean()) {
+        st.previous = read_placement_map(r);
+    }
+    st.set_ms = r.u64();
+    r.done("placement");
+    return st;
+}
+
+}  // namespace codec
 
 }  // namespace kythira::s3

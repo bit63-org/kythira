@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """s3_gateway_node end to end (.kiro/specs/s3-compatible-storage/ tasks 16,
-16a, 17 and 17b).
+16a, 17, 17b and 18).
 
 Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
 (standard library only, so the test needs no SDK):
@@ -26,6 +26,10 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               gateway, a signed aws-chunked body whose second chunk fails
               its signature committing nothing, and a front end lost
               midway through a body committing nothing (task 17b).
+  pool        a metadata node without blobs over three blob nodes (blobs
+              alone): the node sets the pool in the catalog, chunks land
+              on the blob nodes only, and with one blob node down reads
+              and writes go on (two of three copies are the quorum).
   raft        three co-located members running the index on Raft (where
               the binary was built with RocksDB, which its --help says) and
               a front end naming all three: objects written through one
@@ -34,7 +38,7 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               member restarted on its data directory and catching up; and
               every member stopped and started again with nothing lost.
 
-The split and raft layouts need the openssl command to make their
+The split, apart, pool and raft layouts need the openssl command to make their
 certificates and are skipped (with a message) without it.
 
 usage: s3_gateway_node_test.py <path to s3_gateway_node>
@@ -616,6 +620,89 @@ def gateway_apart(binary, work):
                 p.wait(timeout=30)
 
 
+def stored_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            total += os.path.getsize(os.path.join(root, name))
+    return total
+
+
+def blob_pool(binary, work):
+    print("pool: a metadata node over three blob nodes")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    blobs = ("b1", "b2", "b3")
+    ca, certs = make_certs(work, (("meta", "gateway,front_end,data"),
+                                  *((b, "segments") for b in blobs)), cluster="pool")
+    internal = {b: free_port() for b in blobs}
+
+    def tls(name):
+        return {"KYTHIRA_S3_CLUSTER": "pool", "KYTHIRA_S3_NODE_ID": name,
+                "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[name][0],
+                "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[name][1],
+                "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+                "KYTHIRA_S3_DATA_DIR": os.path.join(work, "pool-" + name)}
+
+    port = free_port()
+    meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "gateway,front_end,metadata",
+                "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+                "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+                "KYTHIRA_S3_STATIC_KEYS_FILE": keys_file(work),
+                "KYTHIRA_S3_PLACEMENT": "pool",
+                "KYTHIRA_S3_BLOB_POOL": "b1@r1,b2@r2,b3@r3",
+                "KYTHIRA_S3_BLOB_ENDPOINTS": ",".join(
+                    f"{b}=https://127.0.0.1:{internal[b]}" for b in blobs),
+                "KYTHIRA_S3_WORKER_INTERVAL_SECONDS": "1"}
+    procs = {}
+    try:
+        for b in blobs:
+            procs[b] = start(binary, {**tls(b), "KYTHIRA_S3_ROLES": "blobs",
+                                      "KYTHIRA_S3_PLACEMENT": "pool",
+                                      "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[b]}"},
+                             os.path.join(work, f"pool-{b}.log"))
+        for b in blobs:
+            wait_for(internal[b], procs[b], f"blob node {b}")
+        procs["meta"] = start(binary, meta_env, os.path.join(work, "pool-meta.log"))
+        wait_for(port, procs["meta"], "the metadata node")
+        status, _, _ = request(port, "PUT", "/pool")
+        check(status == 200, "CreateBucket pool")
+        payload = os.urandom(3 * MIB)
+        # Until the node's worker sets the pool in the catalog, a chunk's
+        # co-located home is the metadata node, which has no store.
+        until("PutObject succeeds once the pool is set",
+              lambda: request(port, "PUT", "/pool/first", payload)[0] == 200)
+        status, _, data = request(port, "GET", "/pool/first")
+        check(status == 200 and data == payload, "GetObject returns the bytes from the pool")
+        for b in blobs:
+            check(stored_bytes(os.path.join(work, "pool-" + b, "blobs")) >= len(payload),
+                  f"blob node {b} holds a copy of every chunk (three copies, three nodes)")
+        check(not os.path.exists(os.path.join(work, "pool-meta", "blobs")),
+              "the metadata node stores no chunks")
+        object_round_trip(port, "pool2")
+
+        procs["b2"].terminate()
+        procs["b2"].wait(timeout=30)
+        status, _, data = request(port, "GET", "/pool/first")
+        check(status == 200 and data == payload, "with b2 down the object is still read")
+        second = os.urandom(MIB)
+        status, _, _ = request(port, "PUT", "/pool/second", second)
+        check(status == 200, "with b2 down a write still reaches its quorum of two")
+        status, _, data = request(port, "GET", "/pool/second")
+        check(status == 200 and data == second, "and reads back")
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+    with open(os.path.join(work, "pool-meta.log"), "rb") as f:
+        check(b"placement epoch 1 set" in f.read(), "the node logs the pool it set")
+
+
 def lost_mid_body(port, procs, name):
     """Starts a PUT through the gateway, kills front end `name` (the only
     one left) partway through its body, and checks the client is answered
@@ -784,7 +871,8 @@ def refused_layouts(binary, work):
         ({"KYTHIRA_S3_ROLES": "gateway"}, b"KYTHIRA_S3_FRONT_END_ENDPOINTS"),
         ({"KYTHIRA_S3_ROLES": "front_end", "KYTHIRA_S3_INSECURE_PLAINTEXT": "1"},
          b"KYTHIRA_S3_METADATA_ENDPOINTS"),
-        ({"KYTHIRA_S3_ROLES": "metadata"}, b"task 18"),
+        ({"KYTHIRA_S3_ROLES": "metadata"}, b"KYTHIRA_S3_PLACEMENT=pool"),
+        ({"KYTHIRA_S3_ROLES": "blobs"}, b"KYTHIRA_S3_PLACEMENT=pool"),
         ({"KYTHIRA_S3_ROLES": "storage"}, b"unknown S3 role"),
     ):
         full = {k: v for k, v in os.environ.items() if not k.startswith("KYTHIRA_S3_")}
@@ -805,6 +893,7 @@ def main():
         colocated(binary, work)
         split(binary, work)
         gateway_apart(binary, work)
+        blob_pool(binary, work)
         help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
         if b"runs the index on Raft" in help_text:
             raft_cluster(binary, work)

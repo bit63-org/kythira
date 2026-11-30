@@ -612,10 +612,37 @@ builds it to that design). Each task is one PR unless noted.
     nothing; a front end killed 8 MiB into a body answered with 500 and
     nothing stored).
 
-- [ ] 18. Blob nodes and placement changes
+- [x] 18. Blob nodes and placement changes
   - `blobs` role; placement map with epoch; rendezvous placement with copy
     count and write quorum; background moves with read fallback
   - _Requirements: 15.2-15.5_
+  - Done: the index keeps a `placement_state` under `\0meta/s3/placement`
+    (the current map with its epoch and, while a move is under way, the
+    map it replaced), set by `set_placement` compared against the epoch
+    and ended by `finish_placement_move`; every metadata access answers
+    `placement()` (local, Raft, remote over a new `placement` call,
+    hybrid). `s3_placement_mover.hpp` adds `placement_view`, each
+    process's cached copy (5 s refresh) that the data path writes by and
+    reads by (new map first, then the old one, `read_nodes`; a copy a new
+    node lacks is repaired from the old one on read), and
+    `placement_mover`, the leader's worker: it proposes the configured
+    layout, runs a sweeper pass pinned to the map it read, and ends the
+    move after a pass that found every live chunk placed. The sweeper's
+    new release step deletes copies outside a chunk's placement only once
+    every placement node holds a copy confirmed by a verified read (a
+    corrupt one is rewritten first), and only after every view has seen
+    the move; the move ends only once writes begun under the old map are
+    over (`max_write_ms`). Daemon: `KYTHIRA_S3_PLACEMENT=pool|co_located`,
+    `KYTHIRA_S3_BLOB_POOL` (`id@group[:weight]`), `KYTHIRA_S3_BLOB_COPIES`
+    (3), `KYTHIRA_S3_BLOB_WRITE_QUORUM` (2), `KYTHIRA_S3_BLOB_ENDPOINTS`;
+    metadata-only and blobs-only nodes run under pool placement. Tests:
+    `s3_placement_move_test` (catalog compare-and-set, codec, view, a move
+    to the pool and back, read fallback, a blob node down holding the old
+    copies and the move, a corrupt new copy, the write quorum), settings
+    cases in `s3_layers_test`, and a daemon run of a metadata node over
+    three blob nodes with one stopped. Erasure coding (15.5) stays a
+    possible third rule; nothing assumes copies are whole chunks beyond
+    `place()` and the sweeper's copy step.
 
 - [ ] 19. Migration operations
   - `evacuate` for metadata; placement switch co-located to pool and back
