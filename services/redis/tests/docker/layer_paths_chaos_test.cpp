@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -647,6 +648,40 @@ void remove_node(int id) {
 }
 
 /// A fresh co-located cluster on lp-1..lp-3.
+/// Prints the node logs once if a step runs past `limit`. The case's
+/// Boost timeout ends the process with SIGALRM, which skips the fixture's
+/// log dump, so a hung step otherwise leaves no trace of where it hung.
+class step_watchdog {
+public:
+    step_watchdog(std::string name, std::chrono::seconds limit)
+        : _thread([this, name = std::move(name), limit] {
+              std::unique_lock lock(_mu);
+              if (!_cv.wait_for(lock, limit, [this] { return _done; })) {
+                  std::cerr << "── step \"" << name << "\" still running after " << limit.count()
+                            << " s; node logs ──\n"
+                            << node_logs();
+              }
+          }) {}
+    ~step_watchdog() {
+        {
+            const std::scoped_lock lock(_mu);
+            _done = true;
+        }
+        _cv.notify_all();
+        _thread.join();
+    }
+    step_watchdog(const step_watchdog&) = delete;
+    step_watchdog& operator=(const step_watchdog&) = delete;
+    step_watchdog(step_watchdog&&) = delete;
+    step_watchdog& operator=(step_watchdog&&) = delete;
+
+private:
+    std::mutex _mu;
+    std::condition_variable _cv;
+    bool _done = false;
+    std::thread _thread;
+};
+
 struct LayerPathsFixture {
     LayerPathsFixture() {
         for (int id = 1; id <= k_slots; ++id) {
@@ -697,6 +732,7 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
 
     auto step = [&](const std::string& name, const std::function<void()>& body) {
         BOOST_TEST_MESSAGE("step: " << name);
+        const step_watchdog watchdog(name, 600s);
         const auto before = l._acked.load();
         body();
         BOOST_REQUIRE_MESSAGE(await([&] { return l._acked.load() > before + 20; }, 90s),
