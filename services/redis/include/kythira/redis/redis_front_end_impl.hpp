@@ -7290,8 +7290,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_rdb(session& s, const resp_c
         return *e;
     }
     const auto sub = resp_to_upper(a[1]);
+    if (sub == "EXPORT") {
+        return rdb_export_command(s, cmd);
+    }
     if (sub != "IMPORT") {
-        return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try KYTHIRA.RDB IMPORT.");
+        return s._writer.error("ERR unknown subcommand '" + a[1] +
+                               "'. Try KYTHIRA.RDB IMPORT|EXPORT.");
     }
     auto parsed = parse_redis_rdb_import(a);
     if (const auto* err = std::get_if<std::string>(&parsed)) {
@@ -7386,6 +7390,8 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
         try {
             if (job._kind == redis_migration_kind::rdb_import) {
                 run_rdb_import_job(std::move(job));
+            } else if (job._kind == redis_migration_kind::rdb_export) {
+                run_rdb_export_job(std::move(job));
             }
         } catch (const std::exception& e) {
             _logger.log(log_level::error, "redis migration: worker failed",
@@ -7439,7 +7445,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
     try {
         for (const auto& r : store->list()) {
             const auto& j = r._job;
-            if (busy.contains(j._id) || j._kind != redis_migration_kind::rdb_import) {
+            if (busy.contains(j._id) || (j._kind != redis_migration_kind::rdb_import &&
+                                         j._kind != redis_migration_kind::rdb_export)) {
                 continue;
             }
             const bool orphaned = j._state == redis_migration_state::running &&
@@ -7448,7 +7455,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                 continue;
             }
             // A file job runs where its file is.
-            if (!std::holds_alternative<std::filesystem::path>(migration_path(j._source))) {
+            const auto& file =
+                j._kind == redis_migration_kind::rdb_export ? j._destination : j._source;
+            if (!std::holds_alternative<std::filesystem::path>(migration_path(file))) {
                 continue;
             }
             if (auto claimed = redis_migration_claim(*store, j._id, migration_owner(), now,
@@ -7624,6 +7633,309 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_
                  {"expired", std::to_string(result._counts._expired)},
                  {"error", result._error}});
     finish(result._error.empty() ? std::nullopt : std::optional<std::string>(result._error));
+}
+
+// ── RDB export (redis-migration-tooling task 4) ─────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::rdb_export_command(session& s, const resp_command& cmd)
+    -> std::string {
+    if constexpr (k_string_only_store) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        auto parsed = parse_redis_rdb_export(cmd._argv);
+        if (const auto* err = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*err);
+        }
+        const auto& opt = std::get<redis_rdb_export_options>(parsed);
+        auto path = migration_path(opt._destination);
+        if (const auto* err = std::get_if<std::string>(&path)) {
+            return s._writer.error(*err);
+        }
+        const auto& file = std::get<std::filesystem::path>(path);
+        if (std::error_code ec; !std::filesystem::is_directory(file.parent_path(), ec)) {
+            return s._writer.error("ERR the destination's directory does not exist");
+        }
+        if (_data.remote() != nullptr) {
+            return s._writer.error(
+                "ERR KYTHIRA.RDB EXPORT runs on a node with a replica of every group");
+        }
+        redis_migration_job job;
+        const auto now = now_ms();
+        {
+            static std::atomic<std::uint64_t> serial{0};
+            std::ostringstream id;
+            id << "rdb-export-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU)
+               << "-" << serial.fetch_add(1);
+            job._id = id.str();
+        }
+        job._kind = redis_migration_kind::rdb_export;
+        job._source = opt._db ? "db " + std::to_string(*opt._db) : "all databases";
+        job._destination = opt._destination;
+        job._operator = s._identity ? s._identity->_user : std::string{};
+        job._options["db"] = opt._db ? std::to_string(*opt._db) : "all";
+        job._options["version"] = std::to_string(opt._format._version);
+        auto store = migration_store();
+        try {
+            if (!redis_migration_create(*store, job, now)) {
+                return s._writer.error("ERR migration job id taken, retry");
+            }
+            auto claimed = redis_migration_claim(*store, job._id, migration_owner(), now,
+                                                 k_migration_lease_ms);
+            if (!claimed) {
+                return s._writer.error("ERR could not claim the new migration job");
+            }
+            audit(s, "KYTHIRA.RDB", "EXPORT " + job._destination + " as job " + job._id);
+            _logger.log(log_level::info, "redis migration: job created",
+                        {{"job", job._id},
+                         {"kind", redis_migration_kind_name(job._kind)},
+                         {"source", job._source},
+                         {"destination", job._destination},
+                         {"operator", job._operator}});
+            start_migration_worker(std::move(*claimed));
+        } catch (const std::exception& e) {
+            return s._writer.error(std::string("ERR migration job store: ") + e.what());
+        }
+        if (!opt._wait) {
+            return s._writer.bulk(job._id);
+        }
+        for (;;) {
+            auto read = store->get(job._id);
+            if (!read) {
+                return s._writer.error("ERR migration job '" + job._id + "' disappeared");
+            }
+            const auto state = read->_job._state;
+            if (redis_migration_finished(state) || state == redis_migration_state::paused ||
+                !_running.load()) {
+                return migration_job_reply(s, read->_job);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+}
+
+/// One export job. Each group is read at its applied index in one pass
+/// under its state machine (keys and their immutable entries, no values
+/// copied), then written outside it; the file goes to a temporary name
+/// and is renamed over the destination once synced. An interruption
+/// (pause, cancel, a stopping gateway) removes the temporary file; a
+/// resumed export starts over.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_rdb_export_job(redis_migration_job job) -> void {
+    if constexpr (k_string_only_store) {
+        return;
+    } else {
+        namespace fs = std::filesystem;
+        auto store = migration_store();
+        const auto epoch = job._lease._epoch;
+        const auto finish = [&](std::optional<std::string> error) {
+            try {
+                redis_migration_finish(*store, job._id, epoch, now_ms(), std::move(error));
+            } catch (const redis_migration_lease_lost&) {
+            }
+        };
+        auto path = migration_path(job._destination);
+        if (const auto* err = std::get_if<std::string>(&path)) {
+            finish(*err);
+            return;
+        }
+        const auto file = std::get<fs::path>(path);
+        const auto temp = fs::path(file.string() + ".kythira-" + job._id + ".tmp");
+        std::optional<std::int64_t> only_db;
+        if (auto it = job._options.find("db"); it != job._options.end() && it->second != "all") {
+            only_db = std::stoll(it->second);
+        }
+        rdb_format format{rdb_magic::redis, 11};
+        if (auto it = job._options.find("version"); it != job._options.end()) {
+            format = redis_rdb_export_format(it->second).value_or(format);
+        }
+        struct interrupted {};
+        struct stopping {};
+        auto last_write = now_ms();
+        auto heartbeat = [&] {
+            if (_migration_stopping.load() || !_running.load()) {
+                throw stopping{};
+            }
+            if (now_ms() < last_write + k_migration_lease_ms / 3) {
+                return;
+            }
+            const auto signal =
+                redis_migration_record(*store, job._id, epoch, now_ms(), k_migration_lease_ms,
+                                       [](redis_migration_job&) {});
+            last_write = now_ms();
+            if (signal != redis_migration_signal::carry_on) {
+                throw interrupted{};
+            }
+        };
+        std::uint64_t keys = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t groups = 0;
+        std::map<std::string, std::uint64_t> by_type;
+        std::vector<std::string> refusals;
+        std::string error;
+        try {
+            // Database 0 is the only one; `DB n` for another exports none.
+            const bool db0 = !only_db || *only_db == 0;
+            struct group_read {
+                std::string _name;
+                std::uint64_t _index = 0;
+                std::vector<std::pair<std::string, entry_handle>> _entries;
+                value_context _context;
+            };
+            std::vector<group_read> reads;
+            std::string from;
+            int replans = 0;
+            while (db0) {
+                heartbeat();
+                auto route = _data.route(from);
+                if (!route) {
+                    throw std::runtime_error("no group owns key '" + from + "'");
+                }
+                const auto group = route->group_id();
+                // On a group this node leads, every write committed before
+                // the export began is applied first. A follower's replica is
+                // read at its own applied index, which may trail the leader
+                // by its replication lag; the index is in the file's AUX.
+                if (auto* node = _data.local_replica(group); node != nullptr && node->is_leader()) {
+                    (void)_data.read_barrier(from, _config._command_timeout).get();
+                }
+                const auto now = now_ms();
+                group_read read;
+                std::optional<std::string> next;
+                auto served =
+                    _data.with_local_state_machine(group, [&](auto& sm, const auto& d) -> bool {
+                        if (!d._range.contains(from)) {
+                            return false;
+                        }
+                        auto& kv = redis_gateway_detail::kv_of(sm);
+                        if constexpr (requires { sm.last_applied_index(); }) {
+                            read._index = static_cast<std::uint64_t>(sm.last_applied_index());
+                        } else if constexpr (requires { kv.last_applied_index(); }) {
+                            read._index = static_cast<std::uint64_t>(kv.last_applied_index());
+                        }
+                        read._context = value_access::context_of(sm);
+                        kv.scan_keys(
+                            from, d._range._end,
+                            [&](const std::string& key, std::uint64_t expire, redis_value_type) {
+                                if (expire != 0 && expire <= now) {
+                                    return true;
+                                }
+                                if (auto e = kv.lookup(key)) {
+                                    read._entries.emplace_back(key, std::move(e));
+                                }
+                                return true;
+                            });
+                        next = d._range._end;
+                        return true;
+                    });
+                if (!served) {
+                    throw std::runtime_error(
+                        "no replica here of the group owning '" + from +
+                        "'; run the export on a node with a replica of every group");
+                }
+                if (!*served) {
+                    if (++replans > 16) {
+                        throw std::runtime_error("the groups kept moving; retry");
+                    }
+                    continue;
+                }
+                std::ostringstream name;
+                name << group;
+                read._name = name.str();
+                reads.push_back(std::move(read));
+                ++groups;
+                if (!next) {
+                    break;
+                }
+                from = *next;
+            }
+            std::vector<std::pair<std::string, std::string>> aux{
+                {"kythira-ver", std::to_string(k_redis_format_level)},
+                {"ctime", std::to_string(now_ms() / 1000)},
+                {"kythira-consistency", "per-group"},
+            };
+            for (const auto& r : reads) {
+                aux.emplace_back("kythira-group", r._name + ":" + std::to_string(r._index));
+            }
+            {
+                rdb_file_sink sink(temp.string());
+                redis_rdb_export_writer writer(sink, format, aux);
+                if (db0) {
+                    writer.select_db(0);
+                }
+                for (auto& r : reads) {
+                    for (auto& [key, entry] : r._entries) {
+                        heartbeat();
+                        std::string bytes;
+                        if (redis_entry_type(*entry) == redis_value_type::string) {
+                            auto value = value_access::read(r._context, *entry);
+                            if (!value) {
+                                continue;
+                            }
+                            const auto view = value->view();
+                            bytes.assign(reinterpret_cast<const char*>(view.data()), view.size());
+                        }
+                        const auto value = redis_rdb_value_of(*entry, bytes);
+                        if (auto why = writer.add(key, value, entry->_expire_at_ms)) {
+                            ++refused;
+                            if (refusals.size() < 100) {
+                                refusals.push_back("0 " + key + " unsupported " + *why);
+                            }
+                            continue;
+                        }
+                        ++keys;
+                        ++by_type[std::string("keys.0:") +
+                                  std::string(redis_value_type_name(redis_entry_type(*entry)))];
+                    }
+                    r._entries.clear();
+                }
+                writer.finish();
+            }
+            fs::rename(temp, file);
+        } catch (const interrupted&) {
+            std::error_code ec;
+            fs::remove(temp, ec);
+            return;
+        } catch (const stopping&) {
+            std::error_code ec;
+            fs::remove(temp, ec);
+            redis_migration_release(*store, job._id, epoch, now_ms());
+            return;
+        } catch (const redis_migration_lease_lost&) {
+            std::error_code ec;
+            fs::remove(temp, ec);
+            return;
+        } catch (const std::exception& e) {
+            std::error_code ec;
+            fs::remove(temp, ec);
+            error = e.what();
+        }
+        try {
+            (void)redis_migration_record(*store, job._id, epoch, now_ms(), k_migration_lease_ms,
+                                         [&](redis_migration_job& j) {
+                                             j._counts = by_type;
+                                             j._counts["keys-written"] = keys;
+                                             j._counts["keys-refused"] = refused;
+                                             j._counts["refused.unsupported"] = refused;
+                                             j._counts["groups"] = groups;
+                                             std::error_code ec;
+                                             if (error.empty()) {
+                                                 j._counts["bytes-written"] =
+                                                     fs::file_size(file, ec);
+                                             }
+                                             j._refusals = refusals;
+                                             j._options["consistency"] = "per-group";
+                                         });
+        } catch (const redis_migration_lease_lost&) {
+            return;
+        }
+        _logger.log(log_level::info, "redis migration: export ended",
+                    {{"job", job._id},
+                     {"written", std::to_string(keys)},
+                     {"refused", std::to_string(refused)},
+                     {"error", error}});
+        finish(error.empty() ? std::nullopt : std::optional<std::string>(error));
+    }
 }
 
 }  // namespace kythira
