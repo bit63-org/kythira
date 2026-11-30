@@ -100,6 +100,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -474,6 +475,7 @@ public:
             // serve (it holds no replica and no segments), no Raft to drive,
             // no shard it leads to maintain. A front end serves the
             // front-end API on this listener.
+            start_route_warmer();
             _started = true;
             std::cout << "kinesis_gateway_node " << kythira::host_node_id_text(_opt._node_id)
                       << " ready: "
@@ -610,6 +612,14 @@ public:
         _maintaining.store(false, std::memory_order_release);
         if (_maintainer.joinable()) {
             _maintainer.join();
+        }
+        {
+            const std::scoped_lock lock(_warm_mu);
+            _warming = false;
+        }
+        _warm_cv.notify_all();
+        if (_warmer.joinable()) {
+            _warmer.join();
         }
         if (_server) {
             _server->stop();
@@ -1305,6 +1315,31 @@ private:
         wire_layers(
             [this](const kinesis::authenticated_call& c) { return _remote_leases->execute(c); },
             [this] { return _remote_service->metrics_text(); });
+    }
+
+    /// A front end without data learns the routes and looks up every data
+    /// node's name as soon as it starts, and again every
+    /// `k_route_warm_interval`, rather than on its first call: a name it
+    /// first looks up while DNS stalls (rootless Podman's aardvark-dns,
+    /// around a data node's restart) is one it cannot dial, and the
+    /// leader's was the one it needed (route_cache::warm). Retried each
+    /// second until a data node answers.
+    void start_route_warmer() {
+        if (!_remote_data) {
+            return;
+        }
+        _warming = true;
+        _warmer = std::thread([this] {
+            bool warmed = false;
+            std::unique_lock lock(_warm_mu);
+            while (_warming) {
+                lock.unlock();
+                warmed = _remote_data->routes().warm() || warmed;
+                lock.lock();
+                _warm_cv.wait_for(lock, warmed ? k_route_warm_interval : std::chrono::seconds{1},
+                                  [this] { return !_warming; });
+            }
+        });
     }
 
     [[nodiscard]] auto make_front_end_config() const -> kinesis::front_end_config {
@@ -2130,6 +2165,13 @@ private:
     std::unique_ptr<migration_admin<raft_host>> _migration;
     std::atomic<bool> _maintaining{false};
     std::thread _maintainer;
+    /// start_route_warmer: a front end without data keeps its routes and
+    /// the data nodes' names fresh.
+    static constexpr std::chrono::seconds k_route_warm_interval{30};
+    std::mutex _warm_mu;
+    std::condition_variable _warm_cv;
+    bool _warming = false;
+    std::thread _warmer;
     std::atomic<bool> _started{false};
 };
 
