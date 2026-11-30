@@ -387,7 +387,10 @@ public:
     }
 
     /// Every check over everything the workload did so far; the failures,
-    /// one line each.
+    /// one line each. Each step re-reads the whole history, so a later
+    /// move that loses an old write is caught, which makes the reads grow
+    /// with the run: every op's keys share batched MGETs (one round trip
+    /// for an MSET or MULTI each made the late steps take 15 min).
     std::vector<std::string> verify(ledger& l) {
         std::map<std::uint64_t, ledger::op> ops;
         {
@@ -395,84 +398,104 @@ public:
             ops = l._ops;
         }
         std::vector<std::string> bad;
-        // Single keys in batches of one MGET each.
-        std::vector<std::pair<std::uint64_t, ledger::op>> singles;
-        auto flush = [&] {
-            if (singles.empty()) {
-                return;
+        struct pending {
+            std::uint64_t _seq;
+            ledger::op _op;
+            std::size_t _first;  // index of its first key in `keys`
+            std::size_t _count;
+        };
+        std::vector<pending> batch;
+        std::vector<std::string> keys;
+        auto check_one = [&](const pending& p, const std::vector<std::string>& got) {
+            const auto v = value(p._seq);
+            const std::vector<std::string> mine(
+                got.begin() + static_cast<std::ptrdiff_t>(p._first),
+                got.begin() + static_cast<std::ptrdiff_t>(p._first + p._count));
+            const bool all =
+                std::all_of(mine.begin(), mine.end(), [&](const std::string& g) { return g == v; });
+            const bool none = std::all_of(mine.begin(), mine.end(),
+                                          [](const std::string& g) { return g == k_nil; });
+            switch (p._op._kind) {
+                case ledger::kind::set:
+                case ledger::kind::setex:
+                    if (p._op._acked && !all) {
+                        bad.push_back("lost " + keys[p._first] + ": " + mine[0]);
+                    } else if (!p._op._acked && !all && !none) {
+                        bad.push_back("wrong " + keys[p._first] + ": " + mine[0]);
+                    }
+                    // Deadlines on a sample, one TTL each.
+                    if (p._op._kind == ledger::kind::setex && all && p._seq % 16 == 3) {
+                        const auto t = ttl(keys[p._first]);
+                        if (t <= 0 || t > k_ttl) {
+                            bad.push_back("deadline of " + keys[p._first] + ": " +
+                                          std::to_string(t));
+                        }
+                    }
+                    break;
+                case ledger::kind::mset:
+                case ledger::kind::multi: {
+                    if (p._op._acked ? !all : !(all || none)) {
+                        bad.push_back(
+                            std::string(p._op._kind == ledger::kind::mset ? "MSET " : "MULTI ") +
+                            std::to_string(p._seq) + " acked " + (p._op._acked ? "1" : "0") + ": " +
+                            join(mine));
+                    }
+                    if (p._op._kind == ledger::kind::multi && all && p._seq % 16 == 3) {
+                        const auto& last = keys[p._first + p._count - 1];
+                        const auto t = ttl(last);
+                        if (t <= 0 || t > k_ttl) {
+                            bad.push_back("deadline of " + last + ": " + std::to_string(t));
+                        }
+                    }
+                    break;
+                }
             }
-            std::vector<std::string> keys;
-            for (const auto& [seq, op] : singles) {
-                keys.push_back(op._kind == ledger::kind::set ? set_key(seq) : setex_key(seq));
+        };
+        auto flush = [&] {
+            if (batch.empty()) {
+                return;
             }
             const auto got = mget(keys);
             if (got.size() != keys.size()) {
                 bad.push_back("MGET of " + std::to_string(keys.size()) +
                               " keys: " + (got.empty() ? std::string{} : got.front()));
-                singles.clear();
-                return;
-            }
-            for (std::size_t i = 0; i < keys.size(); ++i) {
-                const auto& [seq, op] = singles[i];
-                const auto v = value(seq);
-                if (op._acked && got[i] != v) {
-                    bad.push_back("lost " + keys[i] + ": " + got[i]);
-                } else if (!op._acked && got[i] != v && got[i] != k_nil) {
-                    bad.push_back("wrong " + keys[i] + ": " + got[i]);
-                }
-                // Deadlines on a sample, one TTL each.
-                if (op._kind == ledger::kind::setex && got[i] == v && seq % 16 == 3) {
-                    const auto t = ttl(keys[i]);
-                    if (t <= 0 || t > k_ttl) {
-                        bad.push_back("deadline of " + keys[i] + ": " + std::to_string(t));
-                    }
+            } else {
+                for (const auto& p : batch) {
+                    check_one(p, got);
                 }
             }
-            singles.clear();
+            batch.clear();
+            keys.clear();
         };
         for (const auto& [seq, op] : ops) {
             if (bad.size() > 10) {
                 break;
             }
-            const auto v = value(seq);
+            const auto first = keys.size();
             switch (op._kind) {
                 case ledger::kind::set:
+                    keys.push_back(set_key(seq));
+                    break;
                 case ledger::kind::setex:
-                    singles.emplace_back(seq, op);
-                    // The gateway takes at most 64 array elements a command
-                    // (resp_limits), MGET's name included.
-                    if (singles.size() >= 48) {
-                        flush();
+                    keys.push_back(setex_key(seq));
+                    break;
+                case ledger::kind::mset:
+                    for (const auto& k : mset_keys(seq)) {
+                        keys.push_back(k);
                     }
                     break;
-                case ledger::kind::mset: {
-                    const auto keys = mset_keys(seq);
-                    const auto got = mget({keys[0], keys[1]});
-                    const bool both = got == std::vector<std::string>{v, v};
-                    const bool neither = got == std::vector<std::string>{k_nil, k_nil};
-                    if (op._acked ? !both : !(both || neither)) {
-                        bad.push_back("MSET " + std::to_string(seq) + " acked " +
-                                      std::to_string(op._acked) + ": " + join(got));
+                case ledger::kind::multi:
+                    for (const auto& k : multi_keys(seq)) {
+                        keys.push_back(k);
                     }
                     break;
-                }
-                case ledger::kind::multi: {
-                    const auto keys = multi_keys(seq);
-                    const auto got = mget({keys[0], keys[1], keys[2]});
-                    const bool all = got == std::vector<std::string>{v, v, v};
-                    const bool none = got == std::vector<std::string>{k_nil, k_nil, k_nil};
-                    if (op._acked ? !all : !(all || none)) {
-                        bad.push_back("MULTI " + std::to_string(seq) + " acked " +
-                                      std::to_string(op._acked) + ": " + join(got));
-                    }
-                    if (all && seq % 16 == 3) {
-                        const auto t = ttl(keys[2]);
-                        if (t <= 0 || t > k_ttl) {
-                            bad.push_back("deadline of " + keys[2] + ": " + std::to_string(t));
-                        }
-                    }
-                    break;
-                }
+            }
+            batch.push_back(pending{seq, op, first, keys.size() - first});
+            // The gateway takes at most 64 array elements a command
+            // (resp_limits), MGET's name included; an op's keys never
+            // straddle two batches.
+            if (keys.size() >= 60) {
+                flush();
             }
         }
         flush();
