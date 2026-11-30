@@ -33,15 +33,40 @@ cd "${dir}"
 #   how the first failure on #896 read. What did download stays in the
 #   local repository, so a retry only fetches what is still missing.
 #
+# - Odd attempts download through Google's Maven Central mirror
+#   (maven-central.storage-download.googleapis.com, the repository the
+#   Kinesis Gradle clients already try first), even ones from Central
+#   itself. Central rate-limits by address, and GitHub-hosted runners
+#   share addresses, so on a busy day all four attempts against Central
+#   got 429 (#1064 and two real-AWS dispatches on #1068, 2026-11-30).
+#   The mirror holds the same artifacts with the same checksums.
+#
 # This retries dependency resolution and compilation only, never the
 # client run below, so a failing client is never rerun until it passes.
 attempts=4
 delay=30
 attempt=1
 update=""
+mirror_settings="$(mktemp)"
+trap 'rm -f "${mirror_settings}"' EXIT
+cat > "${mirror_settings}" <<'XML'
+<settings>
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+    </mirror>
+  </mirrors>
+</settings>
+XML
 while :; do
-    # shellcheck disable=SC2086 # $update is empty or one flag
-    mvn -q -B ${update} \
+    settings=""
+    if [ $((attempt % 2)) -eq 1 ]; then
+        settings="-s ${mirror_settings}"
+    fi
+    # shellcheck disable=SC2086 # $update and $settings are empty or flags
+    mvn -q -B ${update} ${settings} \
         -Daether.connector.http.retryHandler.count=8 \
         -Daether.connector.http.retryHandler.interval=10000 \
         -Daether.connector.basic.threads=1 \
@@ -59,4 +84,6 @@ while :; do
     update="-U"
 done
 # KCL's Kinesis client speaks CBOR unless told not to; the stub speaks JSON.
+rm -f "${mirror_settings}"
+trap - EXIT
 exec java -Daws.cborEnabled=false -cp "target/classes:$(cat target/cp.txt)" evidence.Main
