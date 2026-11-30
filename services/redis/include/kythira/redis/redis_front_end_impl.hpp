@@ -6004,7 +6004,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
     if (auto e = authorize(s, "SCAN", {})) {
         return *e;
     }
-    const auto cursor = redis_string_detail::parse_u64(cmd._argv[1]);
+    const auto cursor = redis_cursor_parse(cmd._argv[1]);
     if (!cursor) {
         return s._writer.error("ERR invalid cursor");
     }
@@ -6088,7 +6088,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_member_scan(session& s, std:
     if (auto e = authorize(s, upper, {key})) {
         return *e;
     }
-    const auto cursor = redis_string_detail::parse_u64(cmd._argv[2]);
+    const auto cursor = redis_cursor_parse(cmd._argv[2]);
     if (!cursor) {
         return s._writer.error("ERR invalid cursor");
     }
