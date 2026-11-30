@@ -132,12 +132,37 @@ CellKeyCertificate {          // signed by a root key; antikythera src/proto/
 - hull's key table becomes "root keys" plus "certified keys": hull
   accepts a slot signed by `key_id` K if K is a root key (one-cell
   deployments) or a certified key whose certificate names hull's cell
-  and is valid. helm pushes certificates to hull with a mailbox command
-  carrying the certificate (antikythera task), and to roles over OarLink.
+  and is valid. helm pushes certificates to hull and to the roles (see
+  Delivery below).
 - The regional network key has purpose 2 and no cell; every server
   accepts it for VPC streams and edge prefix plans only.
 - Revocation: a root-signed `CellKeyRevocations` list, small, pushed to
-  every server; a revoked cell key's commands are refused at once.
+  every server; a revoked cell key's commands are refused at once. The
+  list names certificate serials (at most 1,024 unexpired entries) and
+  copies `CredentialRevocations`' layout with the cell field reserved,
+  since it is regional. antikythera's `src/proto/cell_key.hpp` is the
+  reference for both formats; vectors 110-119 are reserved for this spec.
+- Acceptance: a certified key ID never equals a root key ID, and a cell
+  key certificate may name cell 0 so a one-cell deployment can move to
+  delegated keys and back. Certificate windows are checked on every
+  verification, and certified keys are held in memory only, so a
+  restarted server trusts its roots alone until helm pushes them again.
+- Delivery: the controller sends both frames to helm as controller-only
+  link records 40 (`cell_key_certificate`) and 41
+  (`cell_key_revocations`); fleet-cells owns link types 40-49. helm keeps
+  the newest certificate per certified key ID and the newest list, and
+  forwards them unchanged: to the roles over OarLink (MCTP vendor type
+  0x38 `cell_key`; fleet-cells owns 0x38-0x3F), replayed first whenever a
+  role's sideband opens, and to hull in `CELL_KEY_CHUNK` (mailbox 0x0052,
+  an unsigned helm command like `STANDING_CHUNK`), sent again after every
+  `agent_restarted`. helm does not check them itself; every receiver
+  checks the root signature, its cell and the window.
+- Placement: a server's cell is configuration, not something a host may
+  choose. helm takes it from its config (`cell N`) and writes it into the
+  measured provisioning frame (version 2, `cell_id` at 0x20; a server
+  with no cell keeps the version 1 frame byte for byte); hull-init passes
+  it to hull-agent as `--cell-id`, and the data-plane roles take the same
+  option. Without one, a process trusts its root keys alone.
 - Rotation: certify the new key, push certificates, switch the cell
   signer, wait for every server's `last_command_seq` under the new key,
   retire the old certificate.
