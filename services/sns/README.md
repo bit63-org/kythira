@@ -46,7 +46,9 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_node_options.hpp`, `doc/configuration.md` | `sns_node`'s settings from its environment, checked before a port is bound | 9 |
 | `include/kythira/sns/sns_listener.hpp`, `sns_links.hpp` | the API on core's Beast server, and the unsigned `SubscribeURL` route | 9 |
 | `include/kythira/sns/sns_local_node.hpp` | one node with every layer in the process: the state behind one lock for the handlers and the delivery worker, and the delivery thread | 9 |
-| `cmd/sns_node/` | the daemon: one node, topics in memory, delivering to SQS, HTTP/HTTPS and SMTP with signed documents; `--self-test` checks the operation table | 1, 9 |
+| `include/kythira/sns/sns_raft_store.hpp`, `sns_forward.hpp` | the topics on a `multi_raft` host: proposals on the leader, forwarding from a follower that then waits for its replica, and the HMAC-signed peer wire for forwarded commands and publish log segments | 9 |
+| `cmd/sns_node/sns_module.hpp` | the SNS service module (number 10) for `kythira_node` and durable `sns_node`: one Raft group, the publish log in the node's record segment store, a delivery worker per node under leases | 9 |
+| `cmd/sns_node/` | the daemon: in memory on one node, or the durable module when `KYTHIRA_NODE_DATA_DIR` is set; delivering to SQS, HTTP/HTTPS and SMTP with signed documents; `--self-test` checks the operation table | 1, 9 |
 
 ## Upgrading the model
 
