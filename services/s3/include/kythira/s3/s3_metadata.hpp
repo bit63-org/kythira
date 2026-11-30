@@ -73,6 +73,14 @@ concept change_log_access = metadata_access<M> && requires(const M& cm, std::str
     { cm.read_changes(n, m) } -> std::same_as<std::vector<sequenced_change>>;
 };
 
+/// The placement map in the catalog (task 18): what the data path, the
+/// sweeper and the placement mover read (`s3_placement_mover.hpp`). New
+/// maps are proposed with `index_command::kind::set_placement`.
+template<typename M>
+concept placement_access = requires(const M& cm) {
+    { cm.placement() } -> std::same_as<placement_state>;
+};
+
 /// One state machine in process, entries applied in order.
 class local_metadata {
 public:
@@ -149,6 +157,11 @@ public:
         return _sm.tier_garbage_list(max);
     }
 
+    [[nodiscard]] auto placement() const -> placement_state {
+        const std::scoped_lock lock(_mutex);
+        return _sm.placement();
+    }
+
     [[nodiscard]] auto change_cursor(std::string_view consumer) const -> std::uint64_t {
         const std::scoped_lock lock(_mutex);
         return _sm.change_cursor(consumer);
@@ -171,5 +184,6 @@ private:
 
 static_assert(metadata_access<local_metadata>);
 static_assert(change_log_access<local_metadata>);
+static_assert(placement_access<local_metadata>);
 
 }  // namespace kythira::s3

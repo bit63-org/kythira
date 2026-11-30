@@ -170,14 +170,14 @@ struct layout {
     }
     if (l.placement == placement_rule::co_located) {
         if (r.has(role::data) && !r.has(role::segments)) {
-            return "the metadata role without blobs needs a blob pool (rendezvous placement, "
-                   "s3-compatible-storage task 18): co-located placement keeps a group's "
-                   "chunks on its metadata nodes";
+            return "the metadata role without blobs needs a blob pool (KYTHIRA_S3_PLACEMENT=pool "
+                   "with KYTHIRA_S3_BLOB_POOL): co-located placement keeps a group's chunks on "
+                   "its metadata nodes";
         }
         if (r.has(role::segments) && !r.has(role::data)) {
-            return "the blobs role without metadata holds chunks only under a blob pool "
-                   "(rendezvous placement, s3-compatible-storage task 18): co-located placement "
-                   "keeps a group's chunks on its metadata nodes";
+            return "the blobs role without metadata holds chunks only in a blob pool "
+                   "(KYTHIRA_S3_PLACEMENT=pool): co-located placement keeps a group's chunks on "
+                   "its metadata nodes";
         }
     }
     return std::nullopt;
