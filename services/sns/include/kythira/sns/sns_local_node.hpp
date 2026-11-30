@@ -167,6 +167,11 @@ private:
             const std::scoped_lock lock(_s._mutex);
             return _s._delivery.first_seq_at(topic_id, partition, timestamp_ms);
         }
+        [[nodiscard]] auto lease_of(const delivery_partition& p) const
+            -> std::optional<lease_record> override {
+            const std::scoped_lock lock(_s._mutex);
+            return _s._delivery.lease_of(p);
+        }
 
     private:
         local_node_state& _s;

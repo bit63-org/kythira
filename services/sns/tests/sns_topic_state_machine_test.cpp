@@ -869,6 +869,56 @@ BOOST_AUTO_TEST_CASE(a_restore_truncates_a_tail_past_the_snapshot) {
     BOOST_TEST(log_of(x, 1, 0).size() == 2U);
 }
 
+BOOST_AUTO_TEST_CASE(a_restore_drops_logs_the_snapshot_does_not_know) {
+    replica x;
+    x.run(create("t"));
+    x.run(publish_one("t", "m1", 1000));
+    const auto snap = x._sm->get_state();
+    x.run(create("u"));
+    x.run(publish_one("u", "n1", 1000));
+    BOOST_TEST(log_of(x, 2, 0).size() == 1U);
+
+    // Topic u came after the snapshot: its log goes, and replaying the
+    // entries writes it again from its first sequence.
+    x._sm->restore_from_snapshot(snap, 2);
+    x._index = 2;
+    BOOST_TEST(log_of(x, 2, 0).empty());
+    BOOST_TEST(log_of(x, 1, 0).size() == 1U);
+    x.run(create("u"));
+    const auto again = x.run(publish_one("u", "n1", 1000));
+    BOOST_TEST((again._entries[0]._status == s::publish_status::ok));
+    BOOST_TEST(log_of(x, 2, 0).size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_restart_without_a_snapshot_replays_over_its_old_logs) {
+    // A node restarted with no snapshot replays its Raft log from the first
+    // entry into a fresh state machine over the store it wrote before.
+    replica x;
+    std::vector<s::topic_command> log;
+    log.emplace_back(create("t", false, 2));
+    for (int i = 0; i < 20; ++i) {
+        auto c = publish_one("t", "m" + std::to_string(i), 1000 + i, {}, {},
+                             static_cast<std::uint32_t>(i % 2));
+        c._entries[0]._payload = bytes_of(std::string(300, 'x'));
+        log.emplace_back(std::move(c));
+    }
+    for (const auto& c : log) {
+        x.run(c);
+    }
+    const auto before = log_of(x, 1, 0).size() + log_of(x, 1, 1).size();
+    BOOST_REQUIRE(before == 20U);
+
+    x._sm = std::make_unique<sm_type>(x._store.get());
+    x._index = 0;
+    for (const auto& c : log) {
+        const auto r = x.run(c);
+        BOOST_TEST((r._status == s::apply_status::ok));
+    }
+    BOOST_TEST(log_of(x, 1, 0).size() == 10U);
+    BOOST_TEST(log_of(x, 1, 1).size() == 10U);
+    BOOST_TEST(x._sm->partition(1, 0)->_last_seq == 10U);
+}
+
 BOOST_AUTO_TEST_CASE(a_snapshot_naming_a_missing_segment_needs_a_fetcher) {
     replica x;
     x.run(create("t"));
@@ -881,6 +931,30 @@ BOOST_AUTO_TEST_CASE(a_snapshot_naming_a_missing_segment_needs_a_fetcher) {
     bare.restore_from_snapshot(snap, 2);
     BOOST_TEST(bare.find_topic(account, "t")->_id == 1U);
     BOOST_CHECK_THROW(bare.restore_from_snapshot({std::byte{9}}, 3), s::sns_codec_error);
+}
+
+BOOST_AUTO_TEST_CASE(a_restore_fetches_every_segment_it_lacks_sealed_ones_too) {
+    replica x;
+    x.run(create("t"));
+    for (int i = 0; i < 30; ++i) {
+        auto c = publish_one("t", "m" + std::to_string(i), 1000 + i);
+        c._entries[0]._payload = bytes_of(std::string(300, 'x'));
+        x.run(c);
+    }
+    const auto sealed = x._sm->partition(1, 0)->_sealed.size();
+    BOOST_REQUIRE(sealed >= 2U);
+    const auto snap = x._sm->get_state();
+    // The fetcher copies from x's store, as a peer's listener would.
+    std::size_t fetched = 0;
+    replica y([&](const kythira::record_segment_descriptor& d) {
+        ++fetched;
+        const auto bytes = x._store->read_segment_bytes(d._stream, d._first_seq, d._bytes);
+        BOOST_REQUIRE(bytes.has_value());
+        BOOST_REQUIRE(y._store->install_segment(d, *bytes));
+    });
+    y._sm->restore_from_snapshot(snap, x._index);
+    BOOST_TEST(fetched == sealed + 1);  // the sealed ones and the active one
+    BOOST_TEST(log_of(y, 1, 0).size() == 30U);
 }
 
 // ---- trimming and replays (task 8) ----------------------------------------

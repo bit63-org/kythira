@@ -1,0 +1,528 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The SNS module on multi_raft (`.kiro/specs/sns-compatible-notifications/`
+// task 9): whole nodes, each a Beast Raft transport, a node host and the
+// module, with real sockets and real SigV4. One node keeps its topics and
+// keeps publishing across restarts (the Raft log replays over the publish
+// log it wrote before); in three nodes every node answers every request, a
+// follower forwards to the leader, a subscription made on one node is
+// confirmed by its link on another, and a notification published on any
+// node is delivered once; and the settings a cluster refuses.
+
+#define BOOST_TEST_MODULE sns_module_test
+#include <boost/test/unit_test.hpp>
+
+#include "sns_module.hpp"
+
+#include <raft/kythira_node_host.hpp>
+#include <raft/node_core.hpp>
+#include <raft/sigv4_verifier.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json.hpp>
+
+#include "test_ports.hpp"
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <folly/init/Init.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <unistd.h>
+
+namespace sn = kythira::service_node;
+namespace sv4 = kythira::sigv4;
+namespace http = boost::beast::http;
+namespace json = boost::json;
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+namespace {
+// The Folly backend's futures time out through folly::Timekeeper, which
+// aborts the process unless folly::Init ran first.
+struct folly_init_fixture {
+    folly_init_fixture() {
+        int argc = 1;
+        char* argv_data[] = {const_cast<char*>("sns_module_test"), nullptr};
+        char** argv = argv_data;
+        _init = std::make_unique<folly::Init>(&argc, &argv);
+    }
+    std::unique_ptr<folly::Init> _init;
+};
+}  // namespace
+BOOST_GLOBAL_FIXTURE(folly_init_fixture);
+#endif
+
+namespace {
+
+using host_type = sn::kythira_node_host;
+using module_type = kythira::sns_node::sns_module<host_type>;
+
+constexpr std::string_view k_secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+
+struct temp_dir {
+    std::filesystem::path path;
+    temp_dir() {
+        path = std::filesystem::temp_directory_path() /
+               ("sns_module_test_" + std::to_string(::getpid()) + "_" +
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(path);
+        std::ofstream(path / "keys") << "AKIDADMIN " << k_secret << " 111122223333 admin admin\n";
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    temp_dir(const temp_dir&) = delete;
+    auto operator=(const temp_dir&) -> temp_dir& = delete;
+    temp_dir(temp_dir&&) = delete;
+    auto operator=(temp_dir&&) -> temp_dir& = delete;
+};
+
+auto form_escape(std::string_view v) -> std::string {
+    static constexpr std::string_view hex = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : v) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) != 0 || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[u >> 4U]);
+            out.push_back(hex[u & 0xFU]);
+        }
+    }
+    return out;
+}
+
+auto element(const std::string& xml, std::string_view tag) -> std::string {
+    const auto open = "<" + std::string(tag) + ">";
+    const auto close = "</" + std::string(tag) + ">";
+    const auto a = xml.find(open);
+    const auto b = xml.find(close, a);
+    if (a == std::string::npos || b == std::string::npos) {
+        return {};
+    }
+    return xml.substr(a + open.size(), b - a - open.size());
+}
+
+auto send(std::uint16_t port, http::verb verb, const std::string& target,
+          const std::vector<std::pair<std::string, std::string>>& headers, const std::string& body)
+    -> http::response<http::string_body> {
+    boost::asio::io_context io;
+    boost::beast::tcp_stream stream(io);
+    stream.expires_after(std::chrono::seconds(20));
+    stream.connect(
+        boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+    http::request<http::string_body> req{verb, target, 11};
+    for (const auto& [k, v] : headers) {
+        req.set(k, v);
+    }
+    req.body() = body;
+    req.prepare_payload();
+    http::write(stream, req);
+    boost::beast::flat_buffer buf;
+    // Read through a parser and release its message: clang-analyzer's Move
+    // checker loses track of the message beast's read(stream, buf, res)
+    // moves out of its own internal parser, and calls `res` moved-from.
+    http::response_parser<http::string_body> parser;
+    http::read(stream, buf, parser);
+    boost::system::error_code ec;
+    (void)stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+    return parser.release();
+}
+
+/// An HTTP endpoint on a free loopback port that keeps every POST body.
+class subscriber {
+public:
+    subscriber() : _acceptor(_io, {boost::asio::ip::make_address("127.0.0.1"), 0}) {
+        _thread = std::thread([this] { serve(); });
+    }
+    ~subscriber() {
+        _stop = true;
+        boost::system::error_code ec;
+        // Wake the blocking accept with a connection of our own.
+        try {
+            boost::asio::io_context io;
+            boost::asio::ip::tcp::socket s(io);
+            s.connect({boost::asio::ip::make_address("127.0.0.1"), port()});
+        } catch (const std::exception&) {
+        }
+        _thread.join();
+        (void)_acceptor.close(ec);
+    }
+    subscriber(const subscriber&) = delete;
+    auto operator=(const subscriber&) -> subscriber& = delete;
+    subscriber(subscriber&&) = delete;
+    auto operator=(subscriber&&) -> subscriber& = delete;
+
+    [[nodiscard]] auto port() const -> std::uint16_t { return _acceptor.local_endpoint().port(); }
+    [[nodiscard]] auto url() const -> std::string {
+        return "http://127.0.0.1:" + std::to_string(port()) + "/hook";
+    }
+
+    /// The bodies received so far, waiting up to 20 seconds for `count`.
+    auto wait(std::size_t count) -> std::vector<json::object> {
+        std::unique_lock lock(_mu);
+        _cv.wait_for(lock, std::chrono::seconds(20), [&] { return _bodies.size() >= count; });
+        return _bodies;
+    }
+
+private:
+    boost::asio::io_context _io;
+    boost::asio::ip::tcp::acceptor _acceptor;
+    std::thread _thread;
+    std::atomic<bool> _stop{false};
+    std::mutex _mu;
+    std::condition_variable _cv;
+    std::vector<json::object> _bodies;
+
+    void serve() {
+        while (!_stop) {
+            boost::asio::ip::tcp::socket s(_io);
+            boost::system::error_code ec;
+            (void)_acceptor.accept(s, ec);
+            if (ec || _stop) {
+                continue;
+            }
+            try {
+                boost::beast::flat_buffer buf;
+                for (;;) {
+                    http::request<http::string_body> req;
+                    http::read(s, buf, req);
+                    {
+                        const std::scoped_lock lock(_mu);
+                        _bodies.push_back(json::parse(req.body()).as_object());
+                    }
+                    _cv.notify_all();
+                    http::response<http::string_body> res{http::status::ok, req.version()};
+                    res.keep_alive(req.keep_alive());
+                    res.prepare_payload();
+                    http::write(s, res);
+                    if (!req.keep_alive()) {
+                        break;
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+};
+
+using env_map = std::map<std::string, std::string, std::less<>>;
+
+/// One whole node: transport, host and the module, stand-alone (sns_node's
+/// durable shape).
+class node {
+public:
+    explicit node(env_map env) : _env(std::move(env)) {
+        const auto lookup = env_fn();
+        auto parsed = sn::node_config_from_env(lookup);
+        if (const auto* refused = std::get_if<std::string>(&parsed)) {
+            BOOST_FAIL(*refused);
+        }
+        _config = std::get<sn::node_config>(parsed);
+        _stack = std::make_unique<sn::kythira_node_stack>(_config);
+        _host =
+            std::make_unique<host_type>(_config, sn::kythira_node_stack::parse_id(_config.node_id),
+                                        _stack->client(), _stack->server());
+        sn::module_plan<host_type> plan;
+        auto m = std::make_unique<module_type>(true);
+        _module = m.get();
+        plan.modules.push_back(std::move(m));
+        plan.spaces.push_back(sn::group_space::standalone(sn::module_numbers::sns));
+        _runner = std::make_unique<sn::node_runner<host_type>>(std::move(plan), _config);
+        _runner->start(*_host, lookup);
+    }
+    ~node() { stop(); }
+    node(const node&) = delete;
+    auto operator=(const node&) -> node& = delete;
+    node(node&&) = delete;
+    auto operator=(node&&) -> node& = delete;
+
+    void stop() {
+        if (_runner) {
+            _runner->stop([this] { _stack->shutdown(); });
+            _runner.reset();
+        }
+        _host.reset();
+        _stack.reset();
+    }
+
+    [[nodiscard]] auto port() const -> std::uint16_t { return _module->api_port(); }
+    [[nodiscard]] auto module() const -> module_type& { return *_module; }
+
+    /// One signed query-protocol call.
+    auto call(std::string_view action,
+              const std::vector<std::pair<std::string, std::string>>& in = {})
+        -> http::response<http::string_body> {
+        std::string body = "Action=" + std::string(action) + "&Version=2010-03-31";
+        for (const auto& [k, v] : in) {
+            body += "&" + form_escape(k) + "=" + form_escape(v);
+        }
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        const auto amz_date = sv4::detail::format_amz_date(now);
+        const std::vector<std::pair<std::string, std::string>> headers{
+            {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"},
+            {"Host", "localhost"},
+            {"X-Amz-Date", amz_date}};
+        sv4::service_rules rules;
+        rules.service = "sns";
+        const sv4::credential_scope scope{amz_date.substr(0, 8), "us-east-1", "sns"};
+        auto signing = headers;
+        signing.emplace_back(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIDADMIN/" + scope.text() +
+                ", SignedHeaders=content-type;host;x-amz-date, Signature=" + std::string(64, '0'));
+        const auto parsed = sv4::parse(sv4::request{"POST", "/", "", signing, body}, rules, now);
+        BOOST_REQUIRE_MESSAGE(parsed.has_value(), parsed.error().message);
+        auto& auth = signing.back().second;
+        auth.replace(auth.size() - 64, 64,
+                     sv4::compute_signature(*parsed, sv4::derive_signing_key(k_secret, scope)));
+        return send(port(), http::verb::post, "/", signing, body);
+    }
+
+    /// `call` until it answers 200 or `deadline` passes (an election, or a
+    /// follower that has not heard of its leader yet, answers retryably).
+    auto call_until_ok(std::string_view action,
+                       const std::vector<std::pair<std::string, std::string>>& in = {},
+                       std::chrono::seconds deadline = std::chrono::seconds(20))
+        -> http::response<http::string_body> {
+        const auto end = std::chrono::steady_clock::now() + deadline;
+        for (;;) {
+            auto r = call(action, in);
+            if (r.result_int() == 200U || std::chrono::steady_clock::now() > end) {
+                return r;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    /// An unsigned GET of a link a node minted (`http://127.0.0.1:<port>/...`).
+    auto open(const std::string& url) -> http::response<http::string_body> {
+        const auto path = url.find('/', url.find("//") + 2);
+        BOOST_REQUIRE(path != std::string::npos);
+        return send(port(), http::verb::get, url.substr(path), {{"Host", "localhost"}}, "");
+    }
+
+    [[nodiscard]] auto metric(std::string_view name) const -> double {
+        for (const auto& m : _module->metrics()) {
+            if (m.name == name) {
+                return m.value;
+            }
+        }
+        return 0;
+    }
+
+private:
+    env_map _env;
+    sn::node_config _config;
+    std::unique_ptr<sn::kythira_node_stack> _stack;
+    std::unique_ptr<host_type> _host;
+    std::unique_ptr<sn::node_runner<host_type>> _runner;
+    module_type* _module = nullptr;
+
+    [[nodiscard]] auto env_fn() const -> sn::env_lookup {
+        return [this](std::string_view name) -> std::optional<std::string> {
+            const auto it = _env.find(name);
+            return it == _env.end() ? std::nullopt : std::optional<std::string>(it->second);
+        };
+    }
+};
+
+auto base_env(const temp_dir& dir, const std::string& id, std::uint16_t raft_port,
+              std::uint16_t api_port) -> env_map {
+    std::filesystem::create_directories(dir.path / id);
+    return {
+        {"KYTHIRA_NODE_ID", id},
+        {"KYTHIRA_NODE_DATA_DIR", (dir.path / id).string()},
+        {"KYTHIRA_NODE_RAFT_BIND", "127.0.0.1"},
+        {"KYTHIRA_NODE_RAFT_PORT", std::to_string(raft_port)},
+        {"KYTHIRA_NODE_INSECURE_PLAINTEXT", "1"},
+        {"SNS_LISTEN", "127.0.0.1:" + std::to_string(api_port)},
+        {"SNS_STATIC_KEYS_FILE", (dir.path / "keys").string()},
+        {"SNS_FORWARD_SECRET", "forwarding-secret-0123456789"},
+        {"SNS_DELIVERY_IDLE_MS", "20"},
+        {"KYTHIRA_ELECTION_TIMEOUT_MIN_MS", "150"},
+        {"KYTHIRA_ELECTION_TIMEOUT_MAX_MS", "300"},
+        {"KYTHIRA_HEARTBEAT_INTERVAL_MS", "40"},
+        {"KYTHIRA_LOG_LEVEL", "warning"},
+    };
+}
+
+/// A signing key and certificate every node of a cluster shares.
+void write_signing_key(const temp_dir& dir) {
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto key = kythira::sns::signing_key::generate("sns.test", now_s - 60);
+    std::ofstream(dir.path / "sign.key") << key.private_key_pem();
+    std::ofstream(dir.path / "sign.crt") << key.certificate_pem();
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(sns_module)
+
+BOOST_AUTO_TEST_CASE(one_node_keeps_its_topics_and_publishes_across_restarts) {
+    temp_dir dir;
+    const auto raft_port = kythira::testing::free_port();
+    const auto api_port = kythira::testing::free_port();
+    auto env = base_env(dir, "1", raft_port, api_port);
+    env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api_port);
+    subscriber hook;
+    std::string arn;
+    {
+        node n(env);
+        BOOST_TEST(n.module().health().healthy);
+        auto r = n.call_until_ok("CreateTopic", {{"Name", "orders"}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        arn = element(r.body(), "TopicArn");
+        BOOST_TEST(arn == "arn:aws:sns:us-east-1:111122223333:orders");
+        r = n.call_until_ok("Subscribe",
+                            {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto confirmation = hook.wait(1);
+        BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+        r = n.open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        for (int i = 0; i < 3; ++i) {
+            r = n.call_until_ok("Publish",
+                                {{"TopicArn", arn}, {"Message", "before " + std::to_string(i)}});
+            BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        }
+        BOOST_TEST_REQUIRE(hook.wait(4).size() == 4U);
+    }
+    // Twice: each start replays the Raft log over the publish log the run
+    // before wrote, and must neither refuse those appends (which halts the
+    // group's apply loop, so nothing commits) nor deliver anything again.
+    for (int round = 0; round < 2; ++round) {
+        node again(env);
+        auto r = again.call_until_ok("ListSubscriptionsByTopic", {{"TopicArn", arn}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        BOOST_TEST(element(r.body(), "Endpoint") == hook.url());
+        r = again.call_until_ok("Publish",
+                                {{"TopicArn", arn}, {"Message", "after " + std::to_string(round)}},
+                                std::chrono::seconds(10));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto got = hook.wait(5 + static_cast<std::size_t>(round));
+        BOOST_TEST_REQUIRE(got.size() == 5U + static_cast<std::size_t>(round));
+        BOOST_TEST(got.back().at("Message").as_string() == "after " + std::to_string(round));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
+    temp_dir dir;
+    write_signing_key(dir);
+    const auto raft = kythira::testing::free_port_block(3);
+    const auto api = kythira::testing::free_port_block(3);
+    std::string peers;
+    std::string endpoints;
+    for (int i = 0; i < 3; ++i) {
+        const auto sep = std::string(i == 0 ? "" : ",") + std::to_string(i + 1);
+        peers += sep + "=127.0.0.1:" + std::to_string(raft + i);
+        endpoints += sep + "=http://127.0.0.1:" + std::to_string(api + i);
+    }
+    std::vector<std::unique_ptr<node>> nodes(3);
+    std::vector<std::thread> starting;
+    for (int i = 0; i < 3; ++i) {
+        auto env = base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
+                            static_cast<std::uint16_t>(api + i));
+        env["KYTHIRA_NODE_PEERS"] = peers;
+        env["SNS_PEER_ENDPOINTS"] = endpoints;
+        env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api + i);
+        env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
+        env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
+        starting.emplace_back(
+            [&nodes, i, env] { nodes[static_cast<std::size_t>(i)] = std::make_unique<node>(env); });
+    }
+    for (auto& t : starting) {
+        t.join();
+    }
+
+    subscriber hook;
+    auto r = nodes[0]->call_until_ok("CreateTopic", {{"Name", "orders"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto arn = element(r.body(), "TopicArn");
+    // Read back on another node at once: a forwarded write waits for the
+    // forwarding replica to apply it before answering.
+    r = nodes[1]->call_until_ok(
+        "Subscribe", {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto confirmation = hook.wait(1);
+    BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+    BOOST_TEST(confirmation[0].at("Type").as_string() == "SubscriptionConfirmation");
+    // The link names the node that minted it; any node confirms it.
+    r = nodes[2]->open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+
+    for (int i = 0; i < 3; ++i) {
+        r = nodes[static_cast<std::size_t>(i)]->call_until_ok(
+            "Publish", {{"TopicArn", arn}, {"Message", "from " + std::to_string(i)}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    auto got = hook.wait(4);
+    BOOST_TEST_REQUIRE(got.size() == 4U);
+    std::vector<std::string> messages;
+    for (std::size_t i = 1; i < got.size(); ++i) {
+        BOOST_TEST(got[i].at("Type").as_string() == "Notification");
+        messages.emplace_back(got[i].at("Message").as_string());
+    }
+    std::sort(messages.begin(), messages.end());
+    BOOST_TEST((messages == std::vector<std::string>{"from 0", "from 1", "from 2"}));
+
+    double forwarded = 0;
+    double leases = 0;
+    for (const auto& n : nodes) {
+        forwarded += n->metric("proposals_forwarded");
+        leases += n->metric("leases_acquired");
+    }
+    // Two of the three nodes follow, and each forwarded at least its
+    // publish; one worker holds the topic's one delivery partition.
+    BOOST_TEST(forwarded >= 2);
+    BOOST_TEST(leases == 1);
+    // Nothing more arrives: each notification went out once.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_TEST(hook.wait(4).size() == 4U);
+}
+
+BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
+    temp_dir dir;
+    module_type m(true);
+    auto env = base_env(dir, "1", 7400, 9911);
+    env["KYTHIRA_NODE_PEERS"] = "1=127.0.0.1:7400,2=127.0.0.1:7401";
+    env.erase("SNS_FORWARD_SECRET");
+    const auto lookup = [&env](std::string_view name) -> std::optional<std::string> {
+        const auto it = env.find(name);
+        return it == env.end() ? std::nullopt : std::optional<std::string>(it->second);
+    };
+    auto e = m.configure(lookup);
+    BOOST_TEST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("SNS_FORWARD_SECRET is required with more than one node") !=
+               std::string::npos);
+    env["SNS_FORWARD_SECRET"] = "forwarding-secret-0123456789";
+    e = m.configure(lookup);
+    BOOST_TEST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE are required") !=
+               std::string::npos);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -157,7 +157,67 @@ public:
     /// after `timestamp_ms`; `last_seq + 1` when there is none.
     [[nodiscard]] virtual auto first_seq_at(std::uint64_t topic_id, std::uint32_t partition,
                                             std::int64_t timestamp_ms) const -> std::uint64_t = 0;
+    /// The lease the replica records on a delivery partition, if any. A
+    /// worker reads it before proposing to take the partition, so a lease
+    /// another worker holds costs no Raft entry each pass. A state that
+    /// cannot tell answers nullopt, and the worker proposes as before.
+    [[nodiscard]] virtual auto lease_of(const delivery_partition& p) const
+        -> std::optional<lease_record> {
+        static_cast<void>(p);
+        return std::nullopt;
+    }
 };
+
+/// Up to `max_records` records of a log partition from `from_seq` on, from
+/// the store `sm` appends to; what `delivery_state::read` answers on a node
+/// that holds the replica.
+template<typename LogIndex>
+[[nodiscard]] auto read_publish_log(const topic_state_machine<LogIndex>& sm, std::uint64_t topic_id,
+                                    std::uint32_t partition, std::uint64_t from_seq,
+                                    std::size_t max_records) -> std::vector<segment_record> {
+    auto* store = sm.store();
+    if (store == nullptr) {
+        return {};
+    }
+    segment_read_limits limits;
+    limits._max_records = max_records;
+    return store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
+}
+
+/// `delivery_state::first_seq_at` from a replica: the first retained
+/// sequence published at or after `timestamp_ms`.
+template<typename LogIndex>
+[[nodiscard]] auto first_publish_seq_at(const topic_state_machine<LogIndex>& sm,
+                                        std::uint64_t topic_id, std::uint32_t partition,
+                                        std::int64_t timestamp_ms) -> std::uint64_t {
+    const auto* p = sm.partition(topic_id, partition);
+    if (p == nullptr) {
+        return 1;
+    }
+    // Timestamps never go down along a log, so the sealed segments'
+    // descriptors find the segment, and a scan finds the record.
+    std::uint64_t from = 1;
+    for (const auto& d : p->_sealed) {
+        if (d._last_timestamp_ms >= timestamp_ms) {
+            from = d._first_seq;
+            break;
+        }
+        from = d._last_seq + 1;
+    }
+    while (from <= p->_last_seq) {
+        const auto recs = read_publish_log(sm, topic_id, partition, from, 256);
+        if (recs.empty()) {
+            break;
+        }
+        for (const auto& r : recs) {
+            if (r._timestamp_ms >= timestamp_ms) {
+                return r._seq;
+            }
+        }
+        from = recs.back()._seq + 1;
+    }
+    return p->_last_seq + 1;
+}
 
 /// A worker on the node that holds the state machine and its publish log
 /// (the co-located layout, design "Delivery partitions and leases").
@@ -199,13 +259,7 @@ public:
     }
     [[nodiscard]] auto read(std::uint64_t topic_id, std::uint32_t partition, std::uint64_t from_seq,
                             std::size_t max_records) const -> std::vector<segment_record> override {
-        auto* store = sm().store();
-        if (store == nullptr) {
-            return {};
-        }
-        segment_read_limits limits;
-        limits._max_records = max_records;
-        return store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
+        return read_publish_log(sm(), topic_id, partition, from_seq, max_records);
     }
     [[nodiscard]] auto replay(std::uint64_t subscription_id, std::uint32_t partition) const
         -> std::optional<replay_record> override {
@@ -214,33 +268,12 @@ public:
     }
     [[nodiscard]] auto first_seq_at(std::uint64_t topic_id, std::uint32_t partition,
                                     std::int64_t timestamp_ms) const -> std::uint64_t override {
-        const auto* p = sm().partition(topic_id, partition);
-        if (p == nullptr) {
-            return 1;
-        }
-        // Timestamps never go down along a log, so the sealed segments'
-        // descriptors find the segment, and a scan finds the record.
-        std::uint64_t from = 1;
-        for (const auto& d : p->_sealed) {
-            if (d._last_timestamp_ms >= timestamp_ms) {
-                from = d._first_seq;
-                break;
-            }
-            from = d._last_seq + 1;
-        }
-        while (from <= p->_last_seq) {
-            const auto recs = read(topic_id, partition, from, 256);
-            if (recs.empty()) {
-                break;
-            }
-            for (const auto& r : recs) {
-                if (r._timestamp_ms >= timestamp_ms) {
-                    return r._seq;
-                }
-            }
-            from = recs.back()._seq + 1;
-        }
-        return p->_last_seq + 1;
+        return first_publish_seq_at(sm(), topic_id, partition, timestamp_ms);
+    }
+    [[nodiscard]] auto lease_of(const delivery_partition& p) const
+        -> std::optional<lease_record> override {
+        const auto* l = sm().lease(p);
+        return l == nullptr ? std::nullopt : std::optional<lease_record>(*l);
     }
 
 private:
@@ -581,6 +614,12 @@ private:
             // Not committed: keep delivering under the token we have; the
             // commit is the fence.
             return true;
+        }
+        if (const auto l = _state.lease_of(dp);
+            l && l->_owner != _config._owner && l->_expires_ms > now) {
+            // Another worker's lease is live on the replica: proposing now
+            // would only commit a refusal. Try again once it lapses.
+            return false;
         }
         const auto r = _state.submit(acquire_lease_command{._partition = dp,
                                                            ._owner = _config._owner,

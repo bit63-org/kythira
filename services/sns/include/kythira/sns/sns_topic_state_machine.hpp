@@ -74,9 +74,10 @@
 /// last timestamp, the sealed segment descriptors, and (taken from the store
 /// when the snapshot is serialized) the active segment's descriptor with its
 /// digest so far. A replica restoring the snapshot truncates any local tail
-/// past the snapshot's counters and fetches an active segment it lacks
-/// through the `segment_fetcher` hook, as the Kinesis stream state machine
-/// does. A store-less instance (tests of the topic logic) keeps the counters
+/// past the snapshot's counters and fetches every segment it lacks, active
+/// or sealed, through the `segment_fetcher` hook (task 9: delivery reads the
+/// log on any replica, so a sealed segment missing there would skip
+/// messages). A store-less instance (tests of the topic logic) keeps the counters
 /// but writes nothing.
 
 #include <kythira/sns/sns_codec.hpp>
@@ -874,6 +875,14 @@ public:
     // ---- kythira::state_machine -------------------------------------------
 
     auto apply(const std::vector<std::byte>& command, LogIndex index) -> std::vector<std::byte> {
+        if (!_store_reconciled) {
+            // Nothing was restored before this first entry, so the Raft log
+            // replays from its start and rewrites every publish log: what a
+            // previous run left in the store goes first (an append at or
+            // below a stream's last sequence is refused, and would halt
+            // this replica's apply loop).
+            drop_untracked_streams();
+        }
         _last_applied_index = index;
         topic_command c;
         try {
@@ -898,6 +907,12 @@ public:
                 _store->truncate_after(
                     publish_log_stream(key.first, key.second),
                     p._last_seq == 0 ? std::nullopt : std::optional{p._last_seq});
+            }
+            // Sealed segments the replica lacks are fetched too: delivery
+            // reads the log here, and a missing segment would read as
+            // absent records (messages skipped), not as an error.
+            for (const auto& [key, p] : incoming._partitions) {
+                active.insert(active.end(), p._sealed.begin(), p._sealed.end());
             }
             for (const auto& d : active) {
                 if (!_store->has_segment(d)) {
@@ -924,6 +939,9 @@ public:
         _retries = std::move(incoming._retries);
         _replays = std::move(incoming._replays);
         _last_applied_index = index;
+        // A publish log the snapshot does not know (a topic first published
+        // to after it, written before a crash) goes; the log replays it.
+        drop_untracked_streams();
     }
 
     [[nodiscard]] auto last_applied_index() const noexcept -> LogIndex {
@@ -1735,6 +1753,32 @@ private:
 
     record_segment_store* _store = nullptr;
     segment_fetcher _fetch;
+    /// Whether the store has been brought in line with this state: by a
+    /// restore, or by the first apply (which drops what no state names).
+    bool _store_reconciled = false;
+
+    /// Every publish log stream this state has written to.
+    [[nodiscard]] auto publish_log_streams() const -> std::set<std::string> {
+        std::set<std::string> out;
+        for (const auto& [key, p] : _partitions) {
+            out.insert(publish_log_stream(key.first, key.second));
+        }
+        return out;
+    }
+
+    /// Drops every publish log in the store this state does not name, then
+    /// marks the store reconciled.
+    void drop_untracked_streams() {
+        if (_store != nullptr) {
+            const auto known = publish_log_streams();
+            for (const auto& stream : _store->streams()) {
+                if (stream.starts_with("t/") && !known.contains(stream)) {
+                    _store->drop_stream(stream);
+                }
+            }
+        }
+        _store_reconciled = true;
+    }
     LogIndex _last_applied_index{};
 
     std::uint64_t _next_topic_id = 0;
