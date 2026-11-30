@@ -8,7 +8,9 @@
 // log it wrote before); in three nodes every node answers every request, a
 // follower forwards to the leader, a subscription made on one node is
 // confirmed by its link on another, and a notification published on any
-// node is delivered once; and the settings a cluster refuses.
+// node is delivered once; an API node with no replica serving clients from
+// three data nodes apart (KYTHIRA_SNS_ROLES); and the settings a cluster
+// refuses.
 
 #define BOOST_TEST_MODULE sns_module_test
 #include <boost/test/unit_test.hpp>
@@ -501,6 +503,98 @@ BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
     BOOST_TEST(hook.wait(4).size() == 4U);
 }
 
+BOOST_AUTO_TEST_CASE(an_api_node_serves_clients_from_data_nodes_apart) {
+    // Three data nodes hold the group and deliver; a fourth runs the
+    // gateway and front end with no replica, reaching them over
+    // SNS_DATA_ENDPOINTS. Every link names the API node, which serves the
+    // shared certificate.
+    temp_dir dir;
+    write_signing_key(dir);
+    const auto raft = kythira::testing::free_port_block(4);
+    const auto api = kythira::testing::free_port_block(4);
+    const auto public_url = "http://127.0.0.1:" + std::to_string(api + 3);
+    std::string peers;
+    std::string endpoints;
+    std::string data_urls;
+    for (int i = 0; i < 3; ++i) {
+        const auto sep = std::string(i == 0 ? "" : ",");
+        const auto url = "http://127.0.0.1:" + std::to_string(api + i);
+        peers += sep + std::to_string(i + 1) + "=127.0.0.1:" + std::to_string(raft + i);
+        endpoints += sep + std::to_string(i + 1) + "=" + url;
+        data_urls += sep + url;
+    }
+    const auto with_common = [&](env_map env) {
+        env["SNS_ENDPOINT"] = public_url;
+        env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
+        env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
+        return env;
+    };
+    std::vector<std::unique_ptr<node>> data(3);
+    std::vector<std::thread> starting;
+    for (int i = 0; i < 3; ++i) {
+        auto env =
+            with_common(base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
+                                 static_cast<std::uint16_t>(api + i)));
+        env["KYTHIRA_SNS_ROLES"] = "data";
+        env["KYTHIRA_NODE_PEERS"] = peers;
+        env["SNS_PEER_ENDPOINTS"] = endpoints;
+        starting.emplace_back(
+            [&data, i, env] { data[static_cast<std::size_t>(i)] = std::make_unique<node>(env); });
+    }
+    for (auto& t : starting) {
+        t.join();
+    }
+    auto api_env = with_common(base_env(dir, "4", static_cast<std::uint16_t>(raft + 3),
+                                        static_cast<std::uint16_t>(api + 3)));
+    api_env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
+    api_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    node front(api_env);
+
+    // A data node apart serves no clients.
+    BOOST_TEST(data[0]->call("ListTopics").result_int() == 404U);
+
+    subscriber hook;
+    auto r = front.call_until_ok("CreateTopic", {{"Name", "orders"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto arn = element(r.body(), "TopicArn");
+    r = front.call_until_ok("Subscribe",
+                            {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto confirmation = hook.wait(1);
+    BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+    const auto link = std::string(confirmation[0].at("SubscribeURL").as_string());
+    BOOST_TEST(link.starts_with(public_url));
+    r = front.open(link);
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    for (int i = 0; i < 3; ++i) {
+        r = front.call_until_ok("Publish",
+                                {{"TopicArn", arn}, {"Message", "m" + std::to_string(i)}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    const auto got = hook.wait(4);
+    BOOST_TEST_REQUIRE(got.size() == 4U);
+    // Delivered by a data node, signed with the shared key, its
+    // certificate served by the API node.
+    const auto cert_url = std::string(got[1].at("SigningCertURL").as_string());
+    BOOST_TEST(cert_url.starts_with(public_url));
+    BOOST_TEST(front.open(cert_url).result_int() == 200U);
+    // The runner adds a pass to its totals after the pass ends.
+    double delivered = 0;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (delivered < 3 && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        delivered = 0;
+        for (const auto& n : data) {
+            delivered += n->metric("delivered");
+        }
+    }
+    BOOST_TEST(delivered == 3);
+    BOOST_TEST(front.metric("delivered") == 0);
+    // Create, subscribe, confirm and three publishes: every commit went to
+    // the data layer.
+    BOOST_TEST(front.metric("remote_commits") >= 6);
+}
+
 BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     temp_dir dir;
     module_type m(true);
@@ -520,6 +614,17 @@ BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     BOOST_TEST_REQUIRE(e.has_value());
     BOOST_TEST(e->find("SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE are required") !=
                std::string::npos);
+
+    // A node leaving the data role must not leave a replica behind.
+    env.erase("KYTHIRA_NODE_PEERS");
+    env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
+    env["SNS_DATA_ENDPOINTS"] = "http://127.0.0.1:9912";
+    std::filesystem::create_directories(dir.path / "1" / "raft" / "1");
+    e = m.configure(lookup);
+    BOOST_TEST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("holds a data replica") != std::string::npos);
+    std::filesystem::remove_all(dir.path / "1" / "raft");
+    BOOST_TEST(!m.configure(lookup).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
