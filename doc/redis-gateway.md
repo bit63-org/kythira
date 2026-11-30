@@ -1028,8 +1028,8 @@ KYTHIRA_CACHE_PERSISTENCE=memory or engine`, and its formats never change.
   (`GET`, `INCR`, `APPEND`, ...) on a hash, answers `-WRONGTYPE Operation
   against a key holding the wrong kind of value` and changes nothing.
   Plain `SET` replaces a key of any type, as in Redis. `TYPE` and
-  `OBJECT ENCODING` (`listpack` or `hashtable`, by Redis's default
-  thresholds) report it.
+  `OBJECT ENCODING` (`listpack` up to 512 fields of at most 64 bytes,
+  otherwise `hashtable`: Redis's compiled-in defaults) report it.
 - `HDEL` of the last field deletes the key. Field writes keep the key's
   deadline; `EXPIRE`, `PERSIST`, `RENAME`, `COPY` and `DEL` work on a hash as
   on a string. A `RENAME` or `COPY` whose keys are in different shards
@@ -1164,6 +1164,56 @@ Differences from Redis:
 `kythira_blocked_total`, `kythira_block_timeouts`,
 `kythira_block_wakes_sent` (as a leader) and
 `kythira_block_wakes_received` (as a front end).
+
+## Serialization and key migration
+
+`DUMP`, `RESTORE` and `MIGRATE` move single values in Redis's own RDB
+serialization (Requirement 44 of `.kiro/specs/redis-general-data-types/`),
+for strings, hashes, sets and lists, with the same stores, format level and
+limits as the typed commands.
+
+| Command | Notes |
+|---|---|
+| `DUMP key` | answers in RDB 11 (Redis 7.2), which every Redis 7.2-8.4 and Valkey 7.2-9.0 restores; nil for a missing key |
+| `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME s] [FREQ f]` | reads RDB 9-12 and Valkey 9's version 80; `BUSYKEY` without `REPLACE` |
+| `MIGRATE host port key\|"" db timeout [COPY] [REPLACE] [AUTH pw] [AUTH2 user pw] [KEYS ...]` | to any Redis-protocol server; refused to a gateway of this cluster |
+| `OBJECT REFCOUNT\|IDLETIME\|FREQ\|HELP` | see below |
+
+- `RESTORE` checks the payload's CRC64 and version (`-ERR DUMP payload
+  version or checksum are wrong`) and decodes every encoding the reference
+  servers write: listpacks, intsets, quicklists and, from older files,
+  ziplists and zipmaps. Malformed blobs are refused as Redis's
+  `sanitize-dump-payload yes` would refuse them, with the reason after
+  `-ERR Bad data format`. Sorted sets, streams, module values and hashes
+  with field expirations are refused the same way until Kythira holds
+  them. The log carries the decoded value, not the payload, so replicas
+  never decode RDB, and the stored value is exactly what a `HSET`, `SADD`
+  or `RPUSH` of the same elements would hold.
+- A relative TTL counts from the command's time in the log. An `ABSTTL`
+  deadline in the past installs nothing (and removes the key under
+  `REPLACE`), as in Redis. Under the immutable-value rule `RESTORE REPLACE`
+  of an existing key needs the key to be in the user's mutable prefixes.
+- `IDLETIME` and `FREQ` are checked as Redis checks them, then ignored:
+  access statistics are kept by each shard's leader and never replicated,
+  so a restored key starts fresh.
+- `MIGRATE` serializes each key where it lives (asking the key's leader
+  when that is another node), opens one plain TCP connection, sends
+  `AUTH`/`SELECT` when asked and one `RESTORE` per key, and then deletes
+  the keys the target accepted unless `COPY`. A key a target refuses stays,
+  and the reply is `-ERR Target instance replied with error: ...`. A target
+  that resolves to this gateway or another gateway of the same cluster is
+  refused, since the keyspace is shared: the check compares addresses with
+  the gateways' listen and forwarding addresses, so a gateway reached
+  through another address (a load balancer) is not recognized.
+- `RESTORE` and `MIGRATE` are `@dangerous`, so they need an admin user, as
+  they need `+@dangerous` in Redis. `DUMP` needs a read scope on the key.
+- `OBJECT REFCOUNT` is computed, as `OBJECT ENCODING` is (D16): 2147483647
+  for the strings Redis keeps as shared integers (0 to 9999), 1 for
+  anything else. `OBJECT IDLETIME` is the seconds since the shard's leader
+  last saw the key read or written (0 when it has not since it became
+  leader, and from a node that serves reads from any replica). `OBJECT
+  FREQ` answers Redis's error for a server without an LFU policy until
+  memory policies ship.
 
 ## Iterating the keyspace
 

@@ -565,6 +565,11 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"ASKING", "phase 2 cluster protocol; the reference servers run standalone"},
         {"READONLY", "phase 2 cluster protocol; the reference servers run standalone"},
         {"READWRITE", "phase 2 cluster protocol; the reference servers run standalone"},
+        // Task 43: payloads embed encodings that differ by design (D16), and
+        // the RDB goldens restore-check them against real servers instead.
+        {"DUMP", "task 43; payload encodings differ by design, checked by the RDB goldens"},
+        {"RESTORE", "task 43; takes DUMP payloads, checked by the RDB goldens"},
+        {"MIGRATE", "task 43; needs a second server, checked by the gateway tests"},
     };
     return table;
 }

@@ -1085,6 +1085,24 @@ protected:
     /// TYPE, TOUCH and OBJECT ENCODING.
     auto handle_key_read(session& s, std::string_view upper, const resp_command& cmd)
         -> std::string;
+    /// `DUMP`, `RESTORE`, `MIGRATE` and `OBJECT IDLETIME|FREQ|REFCOUNT|HELP`
+    /// (task 43, redis_dump_restore.hpp).
+    auto handle_dump(session& s, const resp_command& cmd) -> std::string;
+    auto handle_restore(session& s, const resp_command& cmd) -> std::string;
+    auto handle_migrate(session& s, const resp_command& cmd) -> std::string;
+    auto handle_object(session& s, const resp_command& cmd) -> std::string;
+    /// The `DUMP` body of `key`'s value, `nullopt` when it holds none; on a
+    /// read failure `error` gets the encoded reply (and `forward_to` a
+    /// leader to ask, when one is known).
+    /// Its second member is the value's deadline (0: none).
+    auto dump_of(session& s, const std::string& key, std::string& error,
+                 std::optional<node_id_type>& forward_to)
+        -> std::optional<std::pair<std::string, std::uint64_t>>;
+    /// Whether `host:port` is a gateway of this cluster (MIGRATE refuses a
+    /// target sharing this keyspace, Requirement 44.2).
+    auto is_own_endpoint(const std::string& host, std::uint16_t port) -> bool;
+    /// Seconds since this leader last saw `key` touched, 0 when unknown.
+    auto idle_seconds(const std::string& key) -> std::int64_t;
     auto handle_ttl(session& s, const resp_command& cmd) -> std::string;
     auto handle_set(session& s, const resp_command& cmd, bool with_expiry) -> std::string;
     auto handle_del(session& s, const resp_command& cmd) -> std::string;
@@ -1688,6 +1706,9 @@ protected:
     struct lru_state {
         std::list<std::string> _order;  // front = most recent
         std::unordered_map<std::string, std::list<std::string>::iterator> _index;
+        /// When each key in `_order` was last touched (steady ms), for
+        /// `OBJECT IDLETIME` (task 43).
+        std::unordered_map<std::string, std::uint64_t> _touched_ms;
     };
     std::mutex _lru_mutex;
     std::map<group_id_type, lru_state> _lru;
