@@ -666,10 +666,6 @@ void start_joiner(int id) {
                           service(id) << " does not answer: " << first_line(on(id, {"PING"})));
 }
 
-void remove_node(int id) {
-    os::try_exec(os::real_exec, compose_cmd({"rm", "-s", "-f", service(id)}));
-}
-
 /// A fresh co-located cluster on lp-1..lp-3.
 /// Prints the node logs once if a step runs past `limit`. The case's
 /// Boost timeout ends the process with SIGALRM, which skips the fixture's
@@ -764,8 +760,10 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
         const auto began = std::chrono::steady_clock::now();
         const auto before = l._acked.load();
         body();
+        const auto bodied = std::chrono::steady_clock::now();
         BOOST_REQUIRE_MESSAGE(await([&] { return l._acked.load() > before + 20; }, 90s),
                               name << ": no writes were acknowledged");
+        const auto verifying = std::chrono::steady_clock::now();
         const auto bad = check.verify(l);
         for (const auto& b : bad) {
             BOOST_ERROR(name << ": " << b);
@@ -776,8 +774,9 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
         };
         const auto now = std::chrono::steady_clock::now();
         BOOST_TEST_MESSAGE("  " << l._acked.load() << " acknowledged, " << l._unacked.load()
-                                << " not; step " << secs(now - began) << " s, case "
-                                << secs(now - case_began) << " s");
+                                << " not; step " << secs(now - began) << " s (body "
+                                << secs(bodied - began) << " s, verify " << secs(now - verifying)
+                                << " s), case " << secs(now - case_began) << " s");
     };
     // KYTHIRA.EVACUATE through `admin`, a node running gateway and data.
     auto evacuate = [&](int admin, int from, int to) {
@@ -950,10 +949,14 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
                  evacuate(admin, from, back);
                  cancel(admin);
                  require_serves(back);
-                 remove_node(from);
                  e.set({1, 2, 3});
              });
     }
+    // The evacuated nodes stay up to the end, and the fixture's teardown
+    // removes them: the gateways not yet merged back still list them as
+    // data nodes, and under rootless Podman a removed container's name
+    // stalls each lookup to its deadline instead of failing at once, so
+    // removing one mid-walk turned every routed command into a timeout.
 
     work.stop();
     const auto bad = check.verify(l);
