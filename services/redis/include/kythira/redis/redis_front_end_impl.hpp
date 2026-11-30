@@ -8,10 +8,16 @@
 ///        authentication (.kiro/specs/redis-general-data-types/ task 15).
 
 #include <raft/asio_listeners.hpp>
+#include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_gateway.hpp>
+#include <kythira/redis/redis_rdb.hpp>
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netdb.h>
 
 #include <algorithm>
 #include <array>
@@ -589,8 +595,13 @@ auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, cons
         queued.insert(key);
         return;
     }
+    const auto now =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
     std::lock_guard<std::mutex> lock(_lru_mutex);
     auto& lru = _lru[group];
+    lru._touched_ms[key] = now;
     auto it = lru._index.find(key);
     if (it != lru._index.end()) {
         lru._order.splice(lru._order.begin(), lru._order, it->second);
@@ -598,6 +609,28 @@ auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, cons
     }
     lru._order.push_front(key);
     lru._index.emplace(key, lru._order.begin());
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::idle_seconds(const std::string& key) -> std::int64_t {
+    const auto desc = _data.route(key);
+    if (!desc) {
+        return 0;
+    }
+    const auto now =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+    std::lock_guard<std::mutex> lock(_lru_mutex);
+    const auto g = _lru.find(desc->group_id());
+    if (g == _lru.end()) {
+        return 0;
+    }
+    const auto it = g->second._touched_ms.find(key);
+    if (it == g->second._touched_ms.end() || it->second > now) {
+        return 0;
+    }
+    return static_cast<std::int64_t>((now - it->second) / 1000U);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -622,6 +655,7 @@ auto redis_front_end<Host, Logger, Metrics>::forget_lru(group_id_type group, con
     if (g == _lru.end()) {
         return;
     }
+    g->second._touched_ms.erase(key);
     auto it = g->second._index.find(key);
     if (it != g->second._index.end()) {
         g->second._order.erase(it->second);
@@ -1186,7 +1220,28 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         if (auto e = arity(2, std::numeric_limits<std::size_t>::max())) {
             return *e;
         }
+        if (resp_to_upper(cmd._argv[1]) != "ENCODING") {
+            return handle_object(s, cmd);
+        }
         return handle_key_read(s, upper, cmd);
+    }
+    if (upper == "DUMP") {
+        if (auto e = arity(2, 2)) {
+            return *e;
+        }
+        return handle_dump(s, cmd);
+    }
+    if (upper == "RESTORE") {
+        if (auto e = arity(4, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_restore(s, cmd);
+    }
+    if (upper == "MIGRATE") {
+        if (auto e = arity(6, std::numeric_limits<std::size_t>::max())) {
+            return *e;
+        }
+        return handle_migrate(s, cmd);
     }
     if (upper == "MEMORY") {
         if (auto e = arity(2, 5)) {
@@ -3672,6 +3727,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                 disk_freed += reclaim;
                 victims.push_back(key);
                 lru._index.erase(key);
+                lru._touched_ms.erase(key);
                 it = lru._order.erase(it);
             }
         }
@@ -5148,6 +5204,421 @@ auto redis_front_end<Host, Logger, Metrics>::handle_key_read(session& s, std::st
         }
     }
     return s._writer.integer(touched);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DUMP, RESTORE, MIGRATE, OBJECT (task 43, redis_dump_restore.hpp)
+// ─────────────────────────────────────────────────────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::dump_of(session& s, const std::string& key,
+                                                     std::string& error,
+                                                     std::optional<node_id_type>& forward_to)
+    -> std::optional<std::pair<std::string, std::uint64_t>> {
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        // The key's leader is elsewhere: ask it for the payload and the
+        // deadline (two reads, as Redis's own MIGRATE reads TTL and DUMP
+        // apart). Commands like MIGRATE are not forwarded whole: the hop
+        // runs as the internal user, which may not run @dangerous ones.
+        if (r._forward_to && !s._internal && _config._forwarding && _data.remote() == nullptr) {
+            const auto dump = forward_argv({"DUMP", key}, *r._forward_to, "DUMP");
+            const auto deadline =
+                dump ? forward_argv({"PEXPIRETIME", key}, *r._forward_to, "PEXPIRETIME")
+                     : std::nullopt;
+            const auto body = dump ? parse_resp2_reply(*dump) : std::nullopt;
+            const auto when = deadline ? parse_resp2_reply(*deadline) : std::nullopt;
+            if (body && when) {
+                if (body->_kind == redis_reply_kind::null) {
+                    return std::nullopt;
+                }
+                if (body->_kind == redis_reply_kind::bulk &&
+                    when->_kind == redis_reply_kind::integer) {
+                    return std::pair{body->_text, static_cast<std::uint64_t>(
+                                                      std::max<std::int64_t>(when->_integer, 0))};
+                }
+                if (body->_kind == redis_reply_kind::error) {
+                    error = s._writer.error(body->_text);
+                    return std::nullopt;
+                }
+            }
+        }
+        error = std::move(r._error);
+        forward_to = r._forward_to;
+        return std::nullopt;
+    }
+    if (!r._entry || is_expired(*r._entry)) {
+        return std::nullopt;
+    }
+    std::string bytes;
+    if (redis_entry_type(*r._entry) == redis_value_type::string) {
+        auto value = value_access::read(r._context, *r._entry);
+        if (!value) {
+            // A chunk vanished or failed its hash after the lookup.
+            return std::nullopt;
+        }
+        const auto view = value->view();
+        bytes.assign(reinterpret_cast<const char*>(view.data()), view.size());
+    }
+    try {
+        return std::pair{rdb_dump_value(redis_rdb_value_of(*r._entry, bytes)),
+                         static_cast<std::uint64_t>(r._entry->_expire_at_ms)};
+    } catch (const rdb_error& e) {
+        error = s._writer.error(std::string("ERR cannot serialize the value: ") + e.what());
+        return std::nullopt;
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_dump(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& key = cmd._argv[1];
+    if (auto e = authorize(s, "DUMP", {key})) {
+        return *e;
+    }
+    std::string error;
+    std::optional<node_id_type> forward_to;
+    auto dump = dump_of(s, key, error, forward_to);
+    if (!error.empty()) {
+        if (forward_to) {
+            if (auto reply = forward(s, cmd, *forward_to)) {
+                return *reply;
+            }
+        }
+        return error;
+    }
+    if (!dump) {
+        return s._writer.null();
+    }
+    return s._writer.bulk(dump->first);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_restore(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto& key = a[1];
+    if (auto e = authorize(s, "RESTORE", {key})) {
+        return *e;
+    }
+    auto parsed = parse_redis_restore(a);
+    if (const auto* err = std::get_if<std::string>(&parsed)) {
+        return s._writer.error(*err);
+    }
+    const auto& opt = std::get<redis_restore_options>(parsed);
+    rdb_value_limits limits;
+    limits._max_string_bytes =
+        std::max<std::uint64_t>(_config._max_value_bytes, _config._max_collection_bytes);
+    auto decoded = redis_restore_payload(a[3], limits);
+    if (const auto* err = std::get_if<std::string>(&decoded)) {
+        return s._writer.error(*err);
+    }
+    auto& value = std::get<redis_restore_value>(decoded);
+    if (value._type == "string") {
+        if (value._bytes > _config._max_value_bytes) {
+            ++_stats._oversize_rejections;
+            emit("redis.oversize_rejections", "RESTORE");
+            return s._writer.error("ERR value exceeds the configured maximum of " +
+                                   std::to_string(_config._max_value_bytes) + " bytes");
+        }
+    } else if (value._count > _config._max_collection_elements) {
+        return s._writer.error("ERR collection exceeds the configured maximum of " +
+                               std::to_string(_config._max_collection_elements) + " elements");
+    } else if (value._bytes > _config._max_collection_bytes) {
+        return s._writer.error("ERR collection exceeds the configured maximum of " +
+                               std::to_string(_config._max_collection_bytes) + " bytes");
+    }
+    auto args = make_redis_restore_args(key, opt._replace, opt._absttl, opt._ttl_ms,
+                                        std::move(value._type), std::move(value._elements));
+    return propose_exec(s, cmd, key, redis_command_id::restore, std::move(args), true);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_object(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto sub = resp_to_upper(a[1]);
+    if (sub == "HELP" && a.size() == 2) {
+        std::vector<std::string> lines;
+        for (const auto& line : redis_object_help()) {
+            lines.push_back(s._writer.simple_string(line));
+        }
+        return s._writer.array(lines);
+    }
+    if (a.size() != 3 || (sub != "IDLETIME" && sub != "FREQ" && sub != "REFCOUNT")) {
+        return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" + a[1] +
+                               "'. Try OBJECT HELP.");
+    }
+    const auto& key = a[2];
+    if (auto e = authorize(s, "OBJECT", {key})) {
+        return *e;
+    }
+    auto r = read_local(s, key);
+    if (!r._error.empty()) {
+        if (r._forward_to) {
+            if (auto reply = forward(s, cmd, *r._forward_to)) {
+                return *reply;
+            }
+        }
+        return r._error;
+    }
+    if (!r._entry || is_expired(*r._entry)) {
+        return s._writer.null();
+    }
+    if (sub == "FREQ") {
+        return s._writer.error(std::string(k_redis_object_freq_error));
+    }
+    if (sub == "IDLETIME") {
+        // Leader-local access statistics (Requirement 44.3): reads go to
+        // the leader unless the connection reads from any replica.
+        return s._writer.integer(idle_seconds(key));
+    }
+    const auto type = redis_entry_type(*r._entry);
+    std::string bytes;
+    if (type == redis_value_type::string && value_access::size(*r._entry) <= 4) {
+        if (auto value = value_access::read(r._context, *r._entry)) {
+            const auto view = value->view();
+            bytes.assign(reinterpret_cast<const char*>(view.data()), view.size());
+        }
+    }
+    return s._writer.integer(redis_object_refcount(type, bytes));
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::is_own_endpoint(const std::string& host,
+                                                             std::uint16_t port) -> bool {
+    // Every address `host:port` resolves to, as (family, address, port).
+    using address = std::tuple<int, std::string, std::uint16_t>;
+    const auto resolve = [](const std::string& h, std::uint16_t p) {
+        std::vector<address> out;
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        const auto service = std::to_string(p);
+        if (getaddrinfo(h.empty() ? nullptr : h.c_str(), service.c_str(), &hints, &res) != 0) {
+            return out;
+        }
+        for (auto* ai = res; ai != nullptr; ai = ai->ai_next) {
+            std::array<char, INET6_ADDRSTRLEN> text{};
+            const void* raw = nullptr;
+            if (ai->ai_family == AF_INET) {
+                raw = &reinterpret_cast<const sockaddr_in*>(ai->ai_addr)->sin_addr;
+            } else if (ai->ai_family == AF_INET6) {
+                raw = &reinterpret_cast<const sockaddr_in6*>(ai->ai_addr)->sin6_addr;
+            } else {
+                continue;
+            }
+            if (inet_ntop(ai->ai_family, raw, text.data(), text.size()) != nullptr) {
+                out.emplace_back(ai->ai_family, text.data(), p);
+            }
+        }
+        freeaddrinfo(res);
+        return out;
+    };
+    const auto target = resolve(host, port);
+    if (target.empty()) {
+        return false;
+    }
+    // This host's own addresses, for listeners bound to every interface.
+    std::set<std::string> local{"127.0.0.1", "::1"};
+    ifaddrs* ifs = nullptr;
+    if (getifaddrs(&ifs) == 0) {
+        for (auto* i = ifs; i != nullptr; i = i->ifa_next) {
+            if (i->ifa_addr == nullptr) {
+                continue;
+            }
+            std::array<char, INET6_ADDRSTRLEN> text{};
+            const void* raw = nullptr;
+            if (i->ifa_addr->sa_family == AF_INET) {
+                raw = &reinterpret_cast<const sockaddr_in*>(i->ifa_addr)->sin_addr;
+            } else if (i->ifa_addr->sa_family == AF_INET6) {
+                raw = &reinterpret_cast<const sockaddr_in6*>(i->ifa_addr)->sin6_addr;
+            } else {
+                continue;
+            }
+            if (inet_ntop(i->ifa_addr->sa_family, raw, text.data(), text.size()) != nullptr) {
+                local.insert(text.data());
+            }
+        }
+        freeifaddrs(ifs);
+    }
+    const auto matches = [&](const std::string& endpoint) {
+        if (endpoint.empty()) {
+            return false;
+        }
+        std::pair<std::string, std::uint16_t> hp;
+        try {
+            hp = redis_gateway_detail::parse_listen(endpoint);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (hp.second != port) {
+            return false;
+        }
+        if (hp.first.empty() || hp.first == "0.0.0.0" || hp.first == "::") {
+            return std::ranges::any_of(
+                target, [&](const address& t) { return local.contains(std::get<1>(t)); });
+        }
+        for (const auto& mine : resolve(hp.first, hp.second)) {
+            if (std::ranges::find(target, mine) != target.end()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (matches(_config._listen) || matches(_config._tls_listen) ||
+        matches(_config._advertise_address)) {
+        return true;
+    }
+    // Every other gateway this one forwards to.
+    std::set<node_id_type> nodes;
+    for (const auto& route : _data.all_routes()) {
+        nodes.insert(route.voters().begin(), route.voters().end());
+        nodes.insert(route.learners().begin(), route.learners().end());
+    }
+    for (const auto& node : nodes) {
+        if (auto endpoint = forward_endpoint(node); endpoint && matches(*endpoint)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_migrate(session& s, const resp_command& cmd)
+    -> std::string {
+    auto parsed = parse_redis_migrate(cmd._argv);
+    if (const auto* err = std::get_if<std::string>(&parsed)) {
+        return s._writer.error(*err);
+    }
+    const auto& o = std::get<redis_migrate_options>(parsed);
+    std::vector<std::string_view> key_views(o._keys.begin(), o._keys.end());
+    if (auto e = authorize(s, "MIGRATE", key_views)) {
+        return *e;
+    }
+    // Requirement 44.2: another gateway of this cluster holds the same keys.
+    if (is_own_endpoint(o._host, o._port)) {
+        return s._writer.error(
+            "ERR MIGRATE to a gateway of this Kythira cluster is pointless: the keyspace is "
+            "shared");
+    }
+    // Serialize every key that exists, with the time it has left.
+    struct item {
+        std::string _key;
+        std::string _dump;
+        std::uint64_t _ttl_ms = 0;
+    };
+    std::vector<item> items;
+    const auto now = now_ms();
+    for (const auto& key : o._keys) {
+        std::string error;
+        std::optional<node_id_type> forward_to;
+        auto dump = dump_of(s, key, error, forward_to);
+        if (!error.empty()) {
+            return error;
+        }
+        if (!dump) {
+            continue;
+        }
+        const auto deadline = dump->second;
+        const std::uint64_t ttl = deadline == 0 ? 0 : (deadline > now ? deadline - now : 1);
+        items.push_back({key, std::move(dump->first), ttl});
+    }
+    if (items.empty()) {
+        return s._writer.simple_string("NOKEY");
+    }
+
+    // One connection, the whole exchange inside the timeout.
+    resp_writer w;
+    std::string wire;
+    std::size_t preamble = 0;
+    const auto command = [&](const std::vector<std::string>& argv) {
+        std::vector<std::string> parts;
+        parts.reserve(argv.size());
+        for (const auto& x : argv) {
+            parts.push_back(w.bulk(x));
+        }
+        wire += w.array(parts);
+    };
+    if (o._password) {
+        command(o._user ? std::vector<std::string>{"AUTH", *o._user, *o._password}
+                        : std::vector<std::string>{"AUTH", *o._password});
+        ++preamble;
+    }
+    if (o._db != 0) {
+        command({"SELECT", std::to_string(o._db)});
+        ++preamble;
+    }
+    for (const auto& it : items) {
+        std::vector<std::string> argv{"RESTORE", it._key, std::to_string(it._ttl_ms), it._dump};
+        if (o._replace) {
+            argv.emplace_back("REPLACE");
+        }
+        command(argv);
+    }
+    redis_forward_link link(nullptr);
+    link.set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds{o._timeout_ms});
+    try {
+        link.connect(o._host, o._port);
+    } catch (const std::exception&) {
+        return s._writer.error("IOERR error or timeout connecting to the client");
+    }
+    std::vector<std::string> replies;
+    try {
+        link.write(boost::asio::buffer(wire));
+        std::string buf;
+        std::array<char, 16 * 1024> chunk{};
+        while (replies.size() < preamble + items.size()) {
+            std::size_t len = 0;
+            while ((len = resp_reply_length(buf)) == 0) {
+                if (buf.size() > 1024U * 1024U) {
+                    throw std::runtime_error("oversized reply");
+                }
+                const auto n = link.read_some(boost::asio::buffer(chunk));
+                buf.append(chunk.data(), n);
+            }
+            replies.push_back(buf.substr(0, len));
+            buf.erase(0, len);
+        }
+    } catch (const std::exception&) {
+        return s._writer.error("IOERR error or timeout reading to target instance");
+    }
+    const auto target_error = [&](const std::string& reply) {
+        // "-<message>\r\n" -> "ERR Target instance replied with error: <message>"
+        return s._writer.error("ERR Target instance replied with error: " +
+                               reply.substr(1, reply.size() - 3));
+    };
+    for (std::size_t i = 0; i < preamble; ++i) {
+        if (replies[i].starts_with('-')) {
+            return target_error(replies[i]);
+        }
+    }
+    std::vector<std::string> moved;
+    std::optional<std::string> failure;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& reply = replies[preamble + i];
+        if (reply.starts_with('-')) {
+            if (!failure) {
+                failure = reply;
+            }
+        } else {
+            moved.push_back(items[i]._key);
+        }
+    }
+    // Keys the target took leave here unless COPY, as Redis's MIGRATE does
+    // even when a later key failed.
+    if (!o._copy && !moved.empty()) {
+        const auto first = moved.front();
+        auto deleted = propose_exec(s, cmd, first, redis_command_id::del, std::move(moved), false);
+        if (deleted.starts_with('-')) {
+            return deleted;
+        }
+    }
+    if (failure) {
+        return target_error(*failure);
+    }
+    return s._writer.simple_string("OK");
 }
 
 template<typename Host, typename Logger, typename Metrics>

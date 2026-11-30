@@ -389,11 +389,19 @@ is extended as the rest land.
     with the cross-group rule (D15)
   - _Requirements: 42.1, 42.2_
 
-- [ ] 43. RDB codec, `DUMP`/`RESTORE`, `OBJECT`
+- [x] 43. RDB codec, `DUMP`/`RESTORE`, `OBJECT`
   - `redis_rdb.hpp` for RDB 9-12 and the `DUMP` envelope; round trips
     against Redis 7.2 and Valkey 8 for every phase 1 type; computed
     `OBJECT ENCODING` (D16), `IDLETIME`/`FREQ`/`REFCOUNT`
   - `MIGRATE` to another Redis-protocol server by `DUMP` + `RESTORE`
+  - Done: the value codec `redis_rdb.hpp` (#1088) on the file framing of
+    `redis-migration-tooling` task 1 (#887), with Kythira's `DUMP`s
+    restore-checked in Redis 7.2-8.4 and Valkey 7.2-9.0
+    (`generate_rdb_goldens.py --restore-check`); `DUMP`, `RESTORE`,
+    `MIGRATE` and `OBJECT REFCOUNT`/`IDLETIME`/`FREQ`/`HELP` in the
+    gateway (`redis_dump_restore.hpp`, registry ids 200-202). `FREQ`
+    answers Redis's no-LFU error until task 47; hashes with field
+    expirations are refused until task 42
   - _Requirements: 44.1-44.3_
 
 - [ ] 44. Multiple databases
