@@ -264,6 +264,32 @@ BOOST_AUTO_TEST_CASE(refresh_reports_failure_when_nobody_answers) {
     BOOST_TEST(c.stats().refresh_failures == 2U);
 }
 
+// A front end warms its cache at start: every route, and every node an
+// answer named looked up while names resolve (route_cache::warm).
+BOOST_AUTO_TEST_CASE(warming_learns_every_route_and_looks_up_every_named_node) {
+    std::vector<range> asked;
+    cache c(
+        {"127.0.0.1:7000"},
+        [&asked](const std::string&, const range& r) -> std::optional<cache::routes_reply> {
+            asked.push_back(r);
+            return cache::routes_reply{
+                .routes = {row(1, nullptr, "m", 1, {1, 2}, 2), row(2, "m", nullptr, 1, {2, 3})},
+                .addresses = {{1, "127.0.0.1:7000"}, {2, "127.0.0.2:7000"}, {3, "127.0.0.3:7000"}}};
+        });
+    BOOST_TEST(c.warm());
+    BOOST_REQUIRE(asked.size() == 1U);
+    BOOST_TEST((!asked.front()._start.has_value() && !asked.front()._end.has_value()));
+    BOOST_TEST(c.routes().size() == 2U);
+    BOOST_TEST((c.address_of(3) == std::optional<std::string>("127.0.0.3:7000")));
+
+    cache cold({"127.0.0.1:7000"},
+               [](const std::string&, const range&) -> std::optional<cache::routes_reply> {
+                   return std::nullopt;
+               });
+    BOOST_TEST(!cold.warm());
+    BOOST_TEST(cold.routes().empty());
+}
+
 BOOST_AUTO_TEST_CASE(names_resolve_at_use) {
     cache c({}, {});
     c.learn(cache::routes_reply{.routes = {row(1, nullptr, nullptr, 1, {1})},

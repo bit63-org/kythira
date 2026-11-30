@@ -450,6 +450,32 @@ public:
         return false;
     }
 
+    /// Refreshes every route, then looks up the name of every node an
+    /// answer gave an address for. `net_resolve` remembers each answer and
+    /// keeps an address that resolved through later transient failures, so
+    /// a cache warmed while the names resolve can still dial every replica
+    /// when they briefly stop: rootless Podman's aardvark-dns answers
+    /// nothing on a network for tens of seconds while it forwards a dead
+    /// container's name, and a front end that first looked a leader up
+    /// then could not reach it (bounded_resolver.hpp). Returns whether a
+    /// node answered the refresh.
+    auto warm() -> bool {
+        if (!refresh(unbounded_shard_range<Key>())) {
+            return false;
+        }
+        std::vector<NodeId> nodes;
+        {
+            const std::lock_guard lock(_mu);
+            for (const auto& [node, address] : _addresses) {
+                nodes.push_back(node);
+            }
+        }
+        for (const auto& node : nodes) {
+            (void)resolve(node);
+        }
+        return true;
+    }
+
     /// The addresses `node`'s name resolves to now, through `net_resolve`
     /// (names are resolved at use, never pinned). `nullopt` when the node
     /// has no known address or the name does not resolve in time.
