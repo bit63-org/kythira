@@ -27,6 +27,7 @@
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
 #include <kythira/redis/redis_call_wire.hpp>
+#include <kythira/redis/redis_blocking.hpp>
 #include <kythira/redis/redis_catalog_access.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
@@ -391,6 +392,14 @@ struct redis_gateway_config {
     /// own; the in-process rolling-upgrade tests set a lower one to stand
     /// for a node still running an older binary.
     std::uint16_t _reported_format_level = 0;
+
+    /// The blocking list commands (redis-general-data-types task 24,
+    /// `CONFIG_REDIS_GATEWAY_BLOCKING`): `BLPOP`, `BRPOP`, `BLMOVE`,
+    /// `BRPOPLPUSH` and `BLMPOP`. Off, they answer as unknown commands.
+    bool _blocking = false;
+    /// How long a group leader keeps a front end's key watch; the front end
+    /// renews every third of it (redis_blocking.hpp).
+    std::chrono::milliseconds _block_watch_lease{redis_blocking::k_default_lease};
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -452,6 +461,14 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _txn_unknown{0};
     /// Plain writes that met a transaction's lock and resolved it.
     std::atomic<std::uint64_t> _txn_lock_resolves{0};
+    /// Blocking list commands (task 24): clients parked now and ever, those
+    /// whose timeout answered them, and wakes this front end received from
+    /// group leaders and sent as one.
+    std::atomic<std::uint64_t> _blocked_clients{0};
+    std::atomic<std::uint64_t> _blocked_total{0};
+    std::atomic<std::uint64_t> _block_timeouts{0};
+    std::atomic<std::uint64_t> _block_wakes_received{0};
+    std::atomic<std::uint64_t> _block_wakes_sent{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -614,6 +631,7 @@ public:
 protected:
     ~redis_front_end() = default;
 
+    struct blocked_client;
     /// Per-connection protocol state that is independent of the socket.
     struct session {
         resp_parser _parser;
@@ -663,6 +681,23 @@ protected:
         /// a transaction (task 11): the transaction's view. Reads come from
         /// it and `exec` records apply to it, nothing is proposed.
         redis_txn_view* _txn_view = nullptr;
+        /// A client connection, which the gateway can park (task 24); a
+        /// `KYTHIRA.CALL`'s session or a test's cannot.
+        bool _can_block = false;
+        /// Set by a blocking command that found nothing: the gateway parks
+        /// the connection and hands this to `park()`.
+        std::shared_ptr<blocked_client> _block;
+    };
+
+    /// A parked client (task 24). The gateway sets `_resume` before it
+    /// parks; the front end calls it once, with the reply, from its
+    /// blocking thread, and the connection runs its next command.
+    struct blocked_client {
+        session* _session = nullptr;
+        redis_blocking::request _request;
+        std::function<void(std::string)> _resume;
+        /// The connection closed: drop the client unanswered.
+        std::atomic<bool> _gone{false};
     };
 
     /// The coordinator's view of the shards (`txn_participant_client`):
@@ -1118,6 +1153,38 @@ protected:
     /// The gateways of the data nodes this node knows.
     auto catalog_data_endpoints() -> std::vector<std::string>;
 
+    // ---- blocking list commands (redis-general-data-types task 24) ------
+
+    /// `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`: one try of the
+    /// non-blocking form, then (on a client connection, outside `MULTI`)
+    /// `s._block`, which parks the connection.
+    auto handle_blocking(session& s, redis_command_id id, const resp_command& cmd) -> std::string;
+    /// One try of every attempt of `r`, in order, on `s`.
+    auto block_attempt(session& s, const redis_blocking::request& r)
+        -> std::pair<redis_blocking::attempt_result, std::string>;
+    /// Takes a parked client: registers it and its keys' watches.
+    auto park(std::shared_ptr<blocked_client> client) -> void;
+    /// `KYTHIRA.DATA WATCH <key> <lease-ms> <endpoint>` (a group leader) and
+    /// `KYTHIRA.DATA WOKEN <key>...` (a front end).
+    auto handle_block_data(session& s, const resp_command& cmd) -> std::string;
+    /// A local proposal touching `keys` committed: wake the front ends that
+    /// watch any of them. Cheap when nothing is watched.
+    auto note_written(const std::vector<std::string>& keys) -> void;
+    /// As `note_written`, for an encoded entry.
+    auto note_written_entry(const std::vector<std::byte>& entry) -> void;
+    /// Where leaders reach this front end with `WOKEN`.
+    auto block_endpoint() -> std::optional<std::string>;
+    auto start_blocking() -> void;
+    auto stop_blocking() -> void;
+    /// The blocking thread: sends wakes, answers timeouts, keeps the watches
+    /// registered with the current leaders, and tries the pops.
+    auto blocking_loop() -> void;
+    /// Registers (or renews) the watch on `key` with `leader`.
+    auto send_watch(const std::string& key, const node_id_type& leader) -> bool;
+    /// Tries parked client `id`: true when it was answered, false when it
+    /// keeps waiting, nullopt when it was gone or answered already.
+    auto serve_blocked(std::uint64_t id) -> std::optional<bool>;
+
     /// Send each shard leader the reads this node served for it and the
     /// cache hooks' advisory payload.
     auto send_advisories() -> void;
@@ -1239,6 +1306,27 @@ protected:
     /// The catalog (task 23): made on first use, under `_catalog_mu`.
     std::mutex _catalog_mu;
     std::unique_ptr<redis_catalog::access> _catalog_access;
+
+    /// Blocking list commands (task 24), all under `_block_mu`: the parked
+    /// clients, the watch each waited-on key has with its leader, keys a
+    /// leader woke, clients to try again (and when), this node's own table
+    /// as a leader, and wakes it still has to send.
+    struct watch_registration {
+        node_id_type _leader{};
+        redis_blocking::clock::time_point _renewed{};
+    };
+    std::mutex _block_mu;
+    std::condition_variable _block_cv;
+    redis_blocking::waiters<std::shared_ptr<blocked_client>> _waiters;
+    std::map<std::string, watch_registration> _watch_regs;
+    std::map<std::string, redis_blocking::clock::time_point> _watch_failed;
+    std::deque<std::string> _woken_keys;
+    std::map<std::uint64_t, redis_blocking::clock::time_point> _block_retry;
+    redis_blocking::watch_table _watches;
+    std::atomic<std::size_t> _watched_keys{0};
+    std::deque<std::pair<std::string, std::vector<std::string>>> _wakes_to_send;
+    bool _block_stop = false;
+    std::thread _block_thread;
 };
 
 /// The gateway layer over an in-process front end (see `redis_front_end`).

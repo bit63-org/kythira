@@ -881,8 +881,7 @@ deadlines, chunking and immutable-value rule. `SSCAN` is described with
 `LLEN`, `LINDEX`, `LRANGE`, `LSET`, `LINSERT`, `LREM`, `LTRIM`, `LPOS`,
 `LMOVE`, `RPOPLPUSH` and `LMPOP` behave as in Redis 7, on the same stores and
 format level as hashes, with the same type errors, limits, deadlines and
-immutable-value rule. The blocking forms (`BLPOP`, `BRPOP`, `BLMOVE`,
-`BRPOPLPUSH`, `BLMPOP`) answer `-ERR unknown command` until a later release.
+immutable-value rule. The blocking forms are described below.
 
 - A list is stored in chunks of at most 128 elements. Pushing or popping
   at either end copies one chunk and the list of chunks, never the
@@ -891,6 +890,56 @@ immutable-value rule. The blocking forms (`BLPOP`, `BRPOP`, `BLMOVE`,
   shard make one log entry; keys in several shards run as one transaction
   where transactions are on, and answer `-CROSSSLOT` elsewhere.
 - `OBJECT ENCODING` reports `quicklist`, as Redis 7.0 does for every list.
+
+### Blocking list commands
+
+`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH` and `BLMPOP` behave as in Redis 7,
+with Redis's timeouts: seconds, fractions allowed, `0` waiting forever, a
+timeout answering a null array (`BLPOP`, `BRPOP`, `BLMPOP`) or a null bulk
+string (`BLMOVE`, `BRPOPLPUSH`). They are built in with
+`CONFIG_REDIS_GATEWAY_BLOCKING` (on by default); without it they answer
+`-ERR unknown command`. Nothing about them is stored, so turning them on or
+off changes no format.
+
+A client whose lists are empty is **parked**: its connection runs no other
+command, and its idle timeout does not close it, until an element arrives
+or its timeout ends. Meanwhile the front end holds a **key watch** with the
+leader of each key's group (`KYTHIRA.DATA WATCH`, a lease of 10 seconds by
+default, renewed every third of that). When the leader commits any write to
+a watched key, it tells the front end (`KYTHIRA.DATA WOKEN`), which pops for
+its parked clients on that key, oldest first. A pop that finds the list
+empty, because another client was faster, parks the client again; it never
+answers early.
+
+Watches are soft state, kept only in the leader's memory. A new leader has
+none, so a front end re-registers its watches as soon as it sees a key's
+group change leader, and on every renewal, and after each registration
+pops once more for its clients on the key. A push that landed while no
+watch was registered is found by that pop, because a pop always reads the
+list: a leader change, a lost wake or a lease that ran out delays a client
+at most until the next registration, and never loses an element.
+
+Differences from Redis:
+
+- Clients blocked on one key at one front end are served in the order they
+  blocked. Across front ends there is no order: a push may go to a client
+  that blocked later on another front end.
+- A client that disconnects while its pop is in flight may take an element
+  with it, which nobody receives (Redis, being single-threaded, has no such
+  window).
+- Inside `MULTI` a blocking command does not block, as in Redis: it pops if
+  it can and otherwise answers the timeout's null.
+- `BLMOVE`, `BRPOPLPUSH` and `BLMPOP` across shards follow their
+  non-blocking forms: one transaction where transactions are on,
+  `-CROSSSLOT` elsewhere, answered before any wait.
+- A gateway without a front end (`KYTHIRA_REDIS_ROLES` without
+  `front_end`) answers them with an error for now; its connections cannot
+  be parked at the front end it calls.
+
+`INFO clients` reports `blocked_clients`, and `INFO stats` the totals
+`kythira_blocked_total`, `kythira_block_timeouts`,
+`kythira_block_wakes_sent` (as a leader) and
+`kythira_block_wakes_received` (as a front end).
 
 ## Iterating the keyspace
 
