@@ -34,6 +34,7 @@
 
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
+#include <kythira/redis/redis_load_exec.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
@@ -97,6 +98,8 @@ namespace kythira {
                 out.push_back(i);
             }
             break;
+        case redis_command_id::kythira_load:
+            return redis_load_key_positions(args);
         default:
             if (!args.empty()) {
                 out.push_back(0);
