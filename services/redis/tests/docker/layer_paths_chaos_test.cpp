@@ -723,7 +723,12 @@ struct LayerPathsFixture {
 }  // namespace
 
 BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPathsFixture,
-                        *boost::unit_test::timeout(1500)) {
+                        *boost::unit_test::timeout(2700)) {
+    // Eleven steps, each holding the workload until writes land and the
+    // checker passes, plus three evacuations with RELEASE retries: a
+    // healthy run on a busy runner took all of 1500 s and reached the
+    // last step, so the case budget is 45 min (the job allows 180).
+    const auto case_began = std::chrono::steady_clock::now();
     entries e;
     e.set({1, 2, 3});
     ledger l;
@@ -733,6 +738,7 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
     auto step = [&](const std::string& name, const std::function<void()>& body) {
         BOOST_TEST_MESSAGE("step: " << name);
         const step_watchdog watchdog(name, 600s);
+        const auto began = std::chrono::steady_clock::now();
         const auto before = l._acked.load();
         body();
         BOOST_REQUIRE_MESSAGE(await([&] { return l._acked.load() > before + 20; }, 90s),
@@ -742,8 +748,13 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
             BOOST_ERROR(name << ": " << b);
         }
         BOOST_REQUIRE_MESSAGE(bad.empty(), name);
+        const auto secs = [](auto d) {
+            return std::chrono::duration_cast<std::chrono::seconds>(d).count();
+        };
+        const auto now = std::chrono::steady_clock::now();
         BOOST_TEST_MESSAGE("  " << l._acked.load() << " acknowledged, " << l._unacked.load()
-                                << " not");
+                                << " not; step " << secs(now - began) << " s, case "
+                                << secs(now - case_began) << " s");
     };
     // KYTHIRA.EVACUATE through `admin`, a node running gateway and data.
     auto evacuate = [&](int admin, int from, int to) {
