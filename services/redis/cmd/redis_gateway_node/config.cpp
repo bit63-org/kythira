@@ -732,6 +732,7 @@ auto from_env() -> node_options {
                                   get_opt("KYTHIRA_REDIS_IMMUTABLE_VALUES", "true"));
     g._forwarding =
         to_bool("KYTHIRA_REDIS_FORWARDING", get_opt("KYTHIRA_REDIS_FORWARDING", "true"));
+    g._migration_dir = get_opt("KYTHIRA_REDIS_MIGRATION_DIR", "");
     g._internal_user = get_opt("KYTHIRA_REDIS_INTERNAL_USER", "kythira-internal");
     g._internal_secret = get_opt("KYTHIRA_REDIS_INTERNAL_SECRET", "");
     // Forwarding carries the internal secret, so it follows the listener: a
@@ -1345,6 +1346,7 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_SWEEP_BATCH                                                [1024]\n"
            "  KYTHIRA_REDIS_IMMUTABLE_VALUES                                           [true]\n"
            "  KYTHIRA_REDIS_FORWARDING                                                 [true]\n"
+           "  KYTHIRA_REDIS_MIGRATION_DIR      KYTHIRA.RDB IMPORT/EXPORT files; empty refuses\n"
            "  KYTHIRA_REDIS_INTERNAL_USER      ACL user forwarded commands run as     "
            "[kythira-internal]\n"
            "  KYTHIRA_REDIS_INTERNAL_SECRET    that user's secret; empty disables forwarding\n"

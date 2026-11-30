@@ -67,6 +67,9 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <fstream>
+#include <sstream>
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -3037,9 +3040,160 @@ BOOST_AUTO_TEST_CASE(migration_job_controls, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_EQUAL(r.call({"KYTHIRA.LOAD", "R", "sccache/k", "0", "string", "1", "v"}),
                       "-NOPERM KYTHIRA.LOAD is internal to the gateways\r\n");
     BOOST_CHECK_EQUAL(r.call({"GET", "sccache/k"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"KYTHIRA.RDB", "IMPORT", "dump.rdb"}),
+        "-ERR KYTHIRA.RDB needs a migration directory (KYTHIRA_REDIS_MIGRATION_DIR)\r\n");
     resp_client farm(c->port(c->a_follower_of(k_sccache_group)));
     BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
     BOOST_CHECK(farm.call({"KYTHIRA.MIGRATE", "STATUS"}).starts_with("-NOPERM"));
+}
+
+// redis-migration-tooling task 3: KYTHIRA.RDB IMPORT of a real Redis
+// dump.rdb into the cluster, as a job.
+namespace {
+/// A field of a KYTHIRA.MIGRATE STATUS map (RESP2: a flat array).
+auto status_field(const kythira::redis_reply& map, std::string_view name)
+    -> std::optional<kythira::redis_reply> {
+    for (std::size_t i = 0; i + 1 < map._elements.size(); i += 2) {
+        if (map._elements[i]._text == name) {
+            return map._elements[i + 1];
+        }
+    }
+    return std::nullopt;
+}
+auto status_count(const kythira::redis_reply& map, std::string_view name) -> std::int64_t {
+    auto counts = status_field(map, "counts");
+    if (!counts) {
+        return -1;
+    }
+    auto v = status_field(*counts, name);
+    return v ? v->_integer : 0;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._migration_dir = KYTHIRA_REDIS_RDB_GOLDEN_DIR;
+    auto c = typed_cluster(cfg);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+
+    // Paths stay inside the migration directory; object stores wait for
+    // credentials by reference.
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.RDB", "IMPORT", "../redis/command_ids.txt"}),
+                      "-ERR the path must be inside the migration directory\r\n");
+    BOOST_CHECK(r.call({"KYTHIRA.RDB", "IMPORT", "s3://bucket/dump.rdb"})
+                    .starts_with("-ERR object-store sources are not supported yet"));
+    BOOST_CHECK(r.call({"KYTHIRA.RDB", "IMPORT", "missing.rdb"}).starts_with("-ERR RDB io"));
+    BOOST_CHECK(r.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.keys"})
+                    .starts_with("-ERR RDB unsupported_version"));
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb", "ON-CONFLICT", "x"}),
+                      "-ERR ON-CONFLICT must be replace, skip or fail\r\n");
+
+    // DRYRUN writes nothing and reports what the import would do.
+    auto dry = status({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb", "DRYRUN", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(dry, "state")->_text, "done");
+    BOOST_CHECK_GT(status_count(dry, "keys-written"), 10);
+    BOOST_CHECK_EQUAL(status_count(dry, "refused.database"), 4);
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "s:short"}), ":0\r\n");
+
+    // The real import, every key Kythira holds, in both groups.
+    auto done = status({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(done, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(done, "keys-written"), status_count(dry, "keys-written"));
+    BOOST_CHECK_GT(status_count(done, "refused.unsupported"), 0);
+    BOOST_CHECK_EQUAL(status_field(done, "operator")->_text, "ops");
+    BOOST_CHECK(!status_field(done, "refusals")->_elements.empty());
+    std::ifstream keys(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-8.4.keys");
+    std::string line;
+    int checked = 0;
+    while (std::getline(keys, line)) {
+        std::istringstream f(line);
+        std::string db;
+        std::string hexkey;
+        std::string exp;
+        std::string hexdump;
+        f >> db >> hexkey >> exp >> hexdump;
+        auto unhex = [](const std::string& h) {
+            std::string out;
+            for (std::size_t i = 0; i + 1 < h.size(); i += 2) {
+                out.push_back(static_cast<char>(std::stoi(h.substr(i, 2), nullptr, 16)));
+            }
+            return out;
+        };
+        const auto key = unhex(hexkey);
+        const auto serialized = unhex(hexdump);  // parts point into it
+        const auto parts = kythira::rdb_dump_unwrap(serialized);
+        kythira::rdb_value want;
+        try {
+            want = kythira::rdb_decode_value(parts._format, parts._type, parts._payload);
+        } catch (const kythira::rdb_error& e) {
+            BOOST_TEST_CONTEXT(key << ": " << e.what()) {
+                BOOST_CHECK_EQUAL(r.call({"EXISTS", key}), ":0\r\n");
+            }
+            continue;
+        }
+        if (db != "0" || want.has_field_expiry()) {
+            continue;
+        }
+        BOOST_TEST_CONTEXT(key) {
+            const auto dump = bulk_body(r.call({"DUMP", key}));
+            const auto got = kythira::rdb_dump_unwrap(dump);
+            auto have = kythira::rdb_decode_value(got._format, got._type, got._payload);
+            auto canon = [](kythira::rdb_value v) {
+                std::ranges::sort(v._elements);
+                std::ranges::sort(v._fields, {}, &kythira::rdb_hash_field::_field);
+                return v;
+            };
+            if (want._kind == kythira::rdb_value_kind::list) {
+                BOOST_CHECK(have == want);
+            } else {
+                BOOST_CHECK(canon(have) == canon(want));
+            }
+            if (exp != "-1") {
+                BOOST_CHECK_EQUAL(r.call({"PEXPIRETIME", key}), ":" + exp + "\r\n");
+            }
+            ++checked;
+        }
+    }
+    BOOST_CHECK_GT(checked, 15);
+
+    // ON-CONFLICT fail stops at the first key already there; skip counts
+    // them; without WAIT the answer is the job id and STATUS follows it.
+    auto failed = status({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb", "ON-CONFLICT", "fail", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(failed, "state")->_text, "failed");
+    BOOST_CHECK(status_field(failed, "error")->_text.find("stopped at key") != std::string::npos);
+    const auto id = bulk_body(
+        r.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb", "ON-CONFLICT", "skip", "DB", "0"}));
+    BOOST_REQUIRE(id.starts_with("rdb-import-"));
+    kythira::redis_reply skipped;
+    for (int i = 0; i < 500; ++i) {
+        skipped = status({"KYTHIRA.MIGRATE", "STATUS", id});
+        if (status_field(skipped, "state")->_text == "done") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK_EQUAL(status_field(skipped, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(skipped, "keys-written"), 0);
+    BOOST_CHECK_EQUAL(status_count(skipped, "keys-skipped-existing"),
+                      status_count(done, "keys-written"));
+    BOOST_CHECK_EQUAL(status_count(skipped, "keys-other-db"), 4);
+    BOOST_CHECK_EQUAL(status({"KYTHIRA.MIGRATE", "STATUS"})._elements.size(), 4U);
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "CANCEL", id}).starts_with("-ERR migration job"));
+
+    // An operator outside the admin role cannot import.
+    resp_client farm(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+    BOOST_CHECK(farm.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb"}).starts_with("-NOPERM"));
 }
 
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {

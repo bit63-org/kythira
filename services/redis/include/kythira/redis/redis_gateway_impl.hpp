@@ -900,6 +900,7 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
     // Before the connections close: no parked client is resumed after.
     this->stop_blocking();
     this->stop_pubsub();
+    this->stop_migration_workers();
     if constexpr (k_transactional) {
         // Both hosts' hooks, so neither resolver calls a stopped gateway.
         _data.host().set_txn_forwarder({});
