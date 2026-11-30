@@ -60,6 +60,23 @@ if(TARGET s3_gateway_node)
         COMMAND "${Python3_EXECUTABLE}" "${_s3_dir}tests/s3_gateway_node_test.py"
                 $<TARGET_FILE:s3_gateway_node>)
     set(_s3_node_tests s3_gateway_node_self_test s3_gateway_node_test)
+    # Task 20: every migration path both ways under load, one test per
+    # path so they run side by side (s3_migration_path_test.py; skipped
+    # without RocksDB, as the index then cannot run on Raft).
+    set(_s3_migration_paths gateway front_end metadata blobs whole)
+    foreach(_path IN LISTS _s3_migration_paths)
+        add_test(NAME s3_migration_path_${_path}
+            COMMAND "${Python3_EXECUTABLE}" "${_s3_dir}tests/s3_migration_path_test.py"
+                    $<TARGET_FILE:s3_gateway_node> ${_path})
+        set_tests_properties(s3_migration_path_${_path} PROPERTIES
+            # slow: Build & Test (ci.yml) leaves these to the S3 module
+            # workflow, which builds the daemon with RocksDB.
+            LABELS "integration;slow;s3;s3-module"
+            # Up to ten daemons; a blob move takes a minute each way.
+            TIMEOUT 900)
+    endforeach()
+    # Co-located to four-way and back, with a reversal midway.
+    set_tests_properties(s3_migration_path_whole PROPERTIES TIMEOUT 1800)
 endif()
 
 # Task 3: S3's route table over the core REST-XML router. Every request the
