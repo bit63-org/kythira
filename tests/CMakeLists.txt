@@ -3503,6 +3503,18 @@ target_compile_features(otlp_logger_test PRIVATE cxx_std_23)
 add_test(NAME otlp_logger_test COMMAND otlp_logger_test)
 set_tests_properties(otlp_logger_test PROPERTIES TIMEOUT 60 LABELS "unit")
 
+# OTLP protobuf encoding and series budgets (.kiro/specs/fleet-cells/
+# Requirement 10): wire bytes read back field by field, the exporter
+# switching Content-Type by configuration, and max_series.
+add_executable(otlp_protobuf_test otlp_protobuf_test.cpp)
+target_link_libraries(otlp_protobuf_test PRIVATE
+    network_simulator
+    boost_json
+)
+target_compile_features(otlp_protobuf_test PRIVATE cxx_std_23)
+add_test(NAME otlp_protobuf_test COMMAND otlp_protobuf_test)
+set_tests_properties(otlp_protobuf_test PROPERTIES TIMEOUT 60 LABELS "unit")
+
 # ── Self-hosted metrics backends (doc/TODO.md "Metrics Backends") ────────────
 
 # prometheus_metrics: registry aggregation across copied handles, text

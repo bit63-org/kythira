@@ -10,6 +10,7 @@
 
 #include <raft/logger.hpp>
 #include <raft/otlp_exporter.hpp>
+#include <raft/otlp_protobuf.hpp>
 
 #include <boost/json.hpp>
 
@@ -79,6 +80,37 @@ namespace otlp_logger_detail {
     return boost::json::object{{"resourceLogs", boost::json::array{resource_logs}}};
 }
 
+// The same batch as an OTLP ExportLogsServiceRequest (protobuf). Field
+// numbers are opentelemetry-proto v1's logs.proto:
+//   ExportLogsServiceRequest { repeated ResourceLogs resource_logs = 1; }
+//   ResourceLogs { Resource resource = 1; repeated ScopeLogs scope_logs = 2; }
+//   ScopeLogs { repeated LogRecord log_records = 2; }
+//   LogRecord { fixed64 time_unix_nano = 1; SeverityNumber severity_number = 2;
+//               string severity_text = 3; AnyValue body = 5;
+//               repeated KeyValue attributes = 6; }
+[[nodiscard]] inline auto encode_batch_protobuf(const otlp_resource& resource,
+                                                std::span<const otlp_log_record> records)
+    -> std::string {
+    otlp_pb::writer scope;
+    for (const auto& record : records) {
+        otlp_pb::writer log;
+        log.fixed64_field(1, record.time_unix_nano);
+        log.uint64_field(2, static_cast<std::uint64_t>(record.severity_number));
+        log.bytes_field(3, record.severity_text);
+        otlp_pb::writer body;
+        body.bytes_field(1, record.body);
+        log.message(5, body);
+        otlp_pb::put_attributes(log, 6, record.attributes);
+        scope.message(2, log);
+    }
+    otlp_pb::writer resource_logs;
+    resource_logs.message(1, otlp_pb::resource(resource));
+    resource_logs.message(2, scope);
+    otlp_pb::writer request;
+    request.message(1, resource_logs);
+    return std::move(request).bytes();
+}
+
 }  // namespace otlp_logger_detail
 
 /// @brief `kythira::diagnostic_logger` implementation emitting OTLP/HTTP
@@ -95,7 +127,8 @@ public:
                          http_poster_fn poster = real_http_poster())
         : _min_level(min_level),
           _exporter(std::move(config), std::move(resource), "/v1/logs",
-                    &otlp_logger_detail::encode_batch, std::move(poster)) {}
+                    &otlp_logger_detail::encode_batch, std::move(poster),
+                    &otlp_logger_detail::encode_batch_protobuf) {}
 
     // Hand-written rather than `= default`: std::mutex has no move
     // constructor, so a defaulted one would silently be deleted (matches
