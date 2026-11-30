@@ -17,17 +17,18 @@
 /// | `/_kythira/sns/v1/propose` | front ends and followers, on the leader | front_end, data |
 /// | `/_kythira/sns/v1/query` | front ends, on a data node | front_end, data |
 /// | `/_kythira/sns/v1/segment` | replicas restoring a snapshot | data |
+/// | `/_kythira/sns/v1/call` | gateways, on a front end | gateway |
 ///
 /// A caller whose verified certificate names an identity of this cluster
 /// is held to its roles. A caller with no identity (certificates that
 /// predate identities, or a plaintext development cluster) proves the
-/// forwarding secret instead and holds `data` alone over TLS, which reaches
-/// every route above; on plaintext the secret opens every route, as in the
-/// SQS module, since a split cluster on plaintext has no other way to tell
-/// its layers apart.
+/// forwarding secret instead, which opens every route above, over TLS as
+/// on plaintext, as in the SQS module: such a cluster has no other way to
+/// tell its layers apart.
 
 #include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_forward.hpp>
+#include <kythira/sns/sns_gateway.hpp>
 #include <kythira/sns/sns_listener.hpp>
 
 #include <raft/layer_identity.hpp>
@@ -53,6 +54,7 @@ inline constexpr std::string_view k_identity_service = "sns";
         {.path_prefix = std::string(data_wire::k_query_path), .allowed = callers},
         {.path_prefix = std::string(forward::k_segment_path),
          .allowed = layers::role_set{role::data}},
+        {.path_prefix = std::string(k_call_path), .allowed = layers::role_set{role::gateway}},
     };
 }
 
@@ -81,8 +83,8 @@ inline constexpr std::string_view k_identity_service = "sns";
 
 /// The listener's peer check (`sns_http_handler::set_peer_check`): the
 /// guard's verdict, except that a caller with no identity of this cluster
-/// that proves the forwarding secret holds `data`, over TLS as on
-/// plaintext.
+/// that proves the forwarding secret may call every internal route, over
+/// TLS as on plaintext.
 [[nodiscard]] inline auto identity_peer_check(layers::route_guard guard) -> peer_check_fn {
     return [guard = std::move(guard)](const https::request& req,
                                       const https::request_context& ctx) -> std::string {
@@ -96,11 +98,7 @@ inline constexpr std::string_view k_identity_service = "sns";
             const auto* rule =
                 guard.rule_for(std::string_view(req.target().data(), req.target().size()));
             if (rule != nullptr && o.forward_secret && o.forward_secret(req)) {
-                if (rule->allowed.has(layers::role::data)) {
-                    return {};
-                }
-                return "the forward secret may not call " + rule->path_prefix + " (needs " +
-                       rule->allowed.to_string() + ")";
+                return {};
             }
         }
         return v.reason;
