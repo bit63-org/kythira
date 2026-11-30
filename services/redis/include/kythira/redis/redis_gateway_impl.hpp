@@ -63,6 +63,7 @@ public:
         }
         _session._parser = resp_parser(gw._config._parser_limits);
         _session._conn_id = gw._next_conn_id.fetch_add(1);
+        _session._can_block = true;
         if (gw._config._allow_anonymous && gw._acl.empty()) {
             _session._identity = redis_identity{"anonymous", redis_role::admin, {""}};
         }
@@ -93,7 +94,9 @@ public:
     /// worker on it, no reply bytes waiting. drain() waits for this.
     [[nodiscard]] auto idle() -> bool {
         std::lock_guard<std::mutex> lock(_mutex);
-        return _closed || (_queue.empty() && !_busy && _out.empty() && _writing_bytes == 0);
+        // A parked client (task 24) has nothing in flight to lose.
+        return _closed || (_queue.empty() && (!_busy || _parked != nullptr) && _out.empty() &&
+                           _writing_bytes == 0);
     }
 
 private:
@@ -212,6 +215,12 @@ private:
                 self->_gw._logger.log(log_level::info, "redis gateway: credential expired",
                                       {{"source", self->_session._source}});
                 self->do_close();
+                return;
+            }
+            if (self->_is_parked.load()) {
+                // Redis never times out a blocked client: its command is
+                // still running.
+                self->arm_idle();
                 return;
             }
             self->_gw._logger.log(log_level::debug, "redis gateway: idle timeout",
@@ -449,7 +458,45 @@ private:
                 _close_after_flush = true;
             }
             flush();
+            if (_session._block) {
+                // A blocking command found nothing (task 24): run nothing
+                // more until the front end answers it. `_busy` stays set, so
+                // no other worker takes the queue meanwhile.
+                park();
+                return;
+            }
         }
+    }
+
+    /// Hands the session's blocked client to the front end. Its reply
+    /// resumes this connection on a worker.
+    auto park() -> void {
+        auto client = std::move(_session._block);
+        _session._block.reset();
+        auto self = this->shared_from_this();
+        client->_resume = [self](std::string reply) {
+            boost::asio::post(*self->_gw._workers, [self, reply = std::move(reply)]() mutable {
+                {
+                    std::lock_guard<std::mutex> lock(self->_mutex);
+                    self->_parked.reset();
+                }
+                self->_is_parked.store(false);
+                self->queue_reply(std::move(reply));
+                self->flush();
+                self->process();
+            });
+        };
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_closed) {
+                client->_resume = nullptr;
+                _busy = false;
+                return;
+            }
+            _parked = client;
+        }
+        _is_parked.store(true);
+        _gw.park(std::move(client));
     }
 
     auto queue_reply(std::string bytes) -> void {
@@ -532,6 +579,12 @@ private:
                 dropped += q._bytes;
             }
             _queue.clear();
+            if (_parked) {
+                // The front end drops it on its next pass, and with it the
+                // reference to this connection.
+                _parked->_gone = true;
+                _parked.reset();
+            }
         }
         if (dropped != 0) {
             _gw._inflight_bytes.fetch_sub(dropped);
@@ -573,6 +626,10 @@ private:
     bool _read_pending = false;
     bool _close_after_flush = false;
     std::atomic<bool> _closed{false};
+    /// A blocking command parked this connection (task 24), under `_mutex`;
+    /// `_is_parked` mirrors it for the strand's idle timer.
+    std::shared_ptr<typename front_end::blocked_client> _parked;
+    std::atomic<bool> _is_parked{false};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -750,6 +807,7 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
 
     // Before the first connection: commands read the front-end directory.
     start_membership();
+    this->start_blocking();
     for (const auto& acceptor : _acceptors) {
         accept_loop(acceptor, false);
     }
@@ -767,6 +825,8 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
         return;
     }
     stop_membership();
+    // Before the connections close: no parked client is resumed after.
+    this->stop_blocking();
     if constexpr (k_transactional) {
         if (_config._transactions) {
             _data.host().set_txn_forwarder({});

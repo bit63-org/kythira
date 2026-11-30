@@ -56,6 +56,8 @@ kythira_redis_test(redis_scan_unit_test redis_scan_unit_test.cpp)
 kythira_redis_test(redis_admin_unit_test redis_admin_unit_test.cpp)
 # Task 23: the catalog group's records, snapshot and state machine.
 kythira_redis_test(redis_catalog_unit_test redis_catalog_unit_test.cpp)
+# Task 24: blocking commands' parsing, watch table and FIFO of clients.
+kythira_redis_test(redis_blocking_unit_test redis_blocking_unit_test.cpp)
 target_link_libraries(redis_format_gate_unit_test PRIVATE OpenSSL::Crypto)
 # Task 12: snapshot isolation over three hosts whose shards keep versions.
 kythira_redis_test(multi_raft_txn_snapshot_test multi_raft_txn_snapshot_test.cpp)
@@ -168,6 +170,11 @@ set_tests_properties(redis_layer_migration_test PROPERTIES
 kythira_redis_test(redis_catalog_test redis_catalog_test.cpp)
 target_link_libraries(redis_catalog_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_catalog_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+# Task 24: clients blocked on one node woken by pushes on another, in
+# arrival order, through a group leader's loss.
+kythira_redis_test(redis_blocking_test redis_blocking_test.cpp)
+target_link_libraries(redis_blocking_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(redis_blocking_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -251,7 +258,8 @@ foreach(_redis_gateway_heavy_test IN ITEMS
         redis_gateway_snapshot_test
         redis_differential_replay_test
         redis_layer_migration_test
-        redis_catalog_test)
+        redis_catalog_test
+        redis_blocking_test)
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()

@@ -456,9 +456,10 @@ same counters per node.
 
 The gateway parks the connection (it already handles a connection whose
 reply is pending). The front end registers `KYTHIRA.DATA WATCH <key>
-<lease>` with the leader of each key's group; the leader keeps a soft
-`key → {front end, lease}` table, not replicated. On applying any entry
-that pushes to a watched key, the leader sends `KYTHIRA.WOKEN <key>` to the
+<lease> <endpoint>` with the leader of each key's group; the leader keeps a
+soft `key → {front end, lease}` table, not replicated. On committing any
+entry that names a watched key (a push or not: a wake only leads to a pop
+that reads the list), the leader sends `KYTHIRA.DATA WOKEN <key>...` to the
 watching front ends. The front end proposes the pop for its oldest parked
 client on that key; an empty result re-parks. Leader change: the new
 leader has no table, so front ends renew watches on a route change and on

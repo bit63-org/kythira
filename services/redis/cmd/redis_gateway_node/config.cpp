@@ -577,6 +577,11 @@ auto from_env() -> node_options {
             "CONFIG_REDIS_GATEWAY_TRANSACTIONS=y");
     }
 #endif
+    // The blocking list commands (redis-general-data-types task 24) are
+    // the build's choice: they change no format, only what is accepted.
+#if defined(KYTHIRA_REDIS_GATEWAY_BLOCKING)
+    g._blocking = true;
+#endif
     {
         auto level = get_opt("KYTHIRA_REDIS_TXN_ISOLATION", "read_committed");
         auto parsed = parse_txn_isolation(level);

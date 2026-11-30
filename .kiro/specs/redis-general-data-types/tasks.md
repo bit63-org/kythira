@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 21/57 tasks complete (phase 1: 19/23, phase 2: 2/14, phase 3: 0/20)
+## Status: 22/58 tasks complete (phase 1: 19/23, phase 2: 3/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -262,13 +262,31 @@ is extended as the rest land.
     caches refresh on demand and on a writer's `REFRESH`
   - _Requirements: 26.1, 26.4, 29.2, 32.1, 33.1_
 
-- [ ] 24. Blocking list commands
+- [x] 24. Blocking list commands
   - Key watches with leases on group leaders, wake on push, parked
     clients FIFO per front end, re-registration on route change, pop retry
     after renew; `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`;
     non-blocking inside `MULTI`; behind `CONFIG_REDIS_GATEWAY_BLOCKING`
   - Tests: leader kill while clients are blocked loses no push
   - _Requirements: 27.1-27.5_
+  - Done: `kythira/redis/redis_blocking.hpp` (parsing, the leader's watch
+    table, the front end's FIFO of parked clients); the gateway parks a
+    connection until the front end's blocking thread answers it. Watches
+    and wakes are `KYTHIRA.DATA WATCH` / `WOKEN` subcommands (the design's
+    `KYTHIRA.WOKEN`), and a leader wakes on any committed write naming a
+    watched key, not only a push: a spurious wake costs one empty pop.
+    `CONFIG_REDIS_GATEWAY_BLOCKING` defaults to on (no format changes).
+    `redis_blocking_unit_test`, `redis_blocking_test` (cross-node wake,
+    FIFO, timeouts, disconnect, leader cut off with six clients blocked),
+    and a MULTI/commit case in `redis_gateway_txn_test`. A gateway without
+    a front end refuses them: task 24b.
+
+- [ ] 24b. Blocking through a gateway without a front end
+  - A gateway that calls front ends (`KYTHIRA_REDIS_ROLES` without
+    `front_end`) parks the client itself and keeps one call per blocked
+    client open at its pinned front end, or polls it; layer migration
+    tests cover a client blocked while its front end moves
+  - _Requirements: 27.1-27.4, 20_
 
 - [x] 25. Lua 5.1 overlay and sandbox
   - `vcpkg-overlays/lua51/` with deterministic number formatting, Redis's
