@@ -1552,6 +1552,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "KYTHIRA.MIGRATE") {
         return handle_migration_job(s, cmd);
     }
+    if (upper == "KYTHIRA.RDB") {
+        return handle_rdb(s, cmd);
+    }
     if (upper == "KYTHIRA.FORMAT") {
         return handle_format(s, cmd);
     }
@@ -4819,6 +4822,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     if (!data().running()) {
         return 0;
     }
+    run_migration_jobs();
     std::size_t proposals = run_copier();
     const auto now = now_ms();
     for (const auto& group : data().local_groups()) {
@@ -11936,6 +11940,405 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
     } catch (const std::exception& e) {
         return s._writer.error(std::string("ERR migration job store: ") + e.what());
     }
+}
+
+// ── RDB import (redis-migration-tooling task 3) ─────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::migration_owner() const -> std::string {
+    std::ostringstream o;
+    o << "gateway-" << _data.self();
+    return o.str();
+}
+
+/// Requirement 2.4 names object-store URLs too; those need credentials by
+/// reference (task 8), so until then a file is copied into the migration
+/// directory first. A path may not leave the directory, through `..` or a
+/// symbolic link.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::migration_path(const std::string& source) const
+    -> std::variant<std::filesystem::path, std::string> {
+    namespace fs = std::filesystem;
+    if (_config._migration_dir.empty()) {
+        return std::string(
+            "ERR KYTHIRA.RDB needs a migration directory (KYTHIRA_REDIS_MIGRATION_DIR)");
+    }
+    std::string rel = source;
+    if (rel.starts_with("file://")) {
+        rel = rel.substr(7);
+    } else if (rel.find("://") != std::string::npos) {
+        return std::string(
+            "ERR object-store sources are not supported yet; copy the file into the migration "
+            "directory");
+    }
+    std::error_code ec;
+    const auto root = fs::weakly_canonical(fs::path(_config._migration_dir), ec);
+    if (ec) {
+        return std::string("ERR migration directory: ") + ec.message();
+    }
+    fs::path p(rel);
+    if (p.is_absolute()) {
+        p = p.lexically_relative(root);
+        if (p.empty()) {
+            return std::string("ERR the path must be inside the migration directory");
+        }
+    }
+    auto full = fs::weakly_canonical(root / p, ec);
+    if (ec) {
+        return std::string("ERR ") + ec.message();
+    }
+    const auto inside = full.lexically_relative(root);
+    if (inside.empty() || inside == "." || *inside.begin() == "..") {
+        return std::string("ERR the path must be inside the migration directory");
+    }
+    return full;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_rdb(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (a.size() < 2) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.rdb' command");
+    }
+    if (auto e = authorize(s, "KYTHIRA.RDB", {})) {
+        return *e;
+    }
+    const auto sub = resp_to_upper(a[1]);
+    if (sub != "IMPORT") {
+        return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try KYTHIRA.RDB IMPORT.");
+    }
+    auto parsed = parse_redis_rdb_import(a);
+    if (const auto* err = std::get_if<std::string>(&parsed)) {
+        return s._writer.error(*err);
+    }
+    const auto& opt = std::get<redis_rdb_import_options>(parsed);
+    auto path = migration_path(opt._source);
+    if (const auto* err = std::get_if<std::string>(&path)) {
+        return s._writer.error(*err);
+    }
+    try {
+        rdb_file_source probe(std::get<std::filesystem::path>(path).string());
+        rdb_reader header(probe);
+    } catch (const rdb_error& e) {
+        return s._writer.error(std::string("ERR ") + e.what());
+    }
+    redis_migration_job job;
+    const auto now = now_ms();
+    {
+        static std::atomic<std::uint64_t> serial{0};
+        std::ostringstream id;
+        id << "rdb-import-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU) << "-"
+           << serial.fetch_add(1);
+        job._id = id.str();
+    }
+    job._kind = redis_migration_kind::rdb_import;
+    job._source = opt._source;
+    job._destination = opt._db ? "db " + std::to_string(*opt._db) : "all databases";
+    job._operator = s._identity ? s._identity->_user : std::string{};
+    job._options["db"] = opt._db ? std::to_string(*opt._db) : "all";
+    job._options["on-conflict"] = std::string(redis_on_conflict_name(opt._on_conflict));
+    if (opt._prefix) {
+        job._options["prefix-old"] = opt._prefix->first;
+        job._options["prefix-new"] = opt._prefix->second;
+    }
+    if (opt._dry_run) {
+        job._options["dryrun"] = "1";
+    }
+    if (opt._strict) {
+        job._options["strict"] = "1";
+    }
+    auto store = migration_store();
+    try {
+        if (!redis_migration_create(*store, job, now)) {
+            return s._writer.error("ERR migration job id taken, retry");
+        }
+        auto claimed =
+            redis_migration_claim(*store, job._id, migration_owner(), now, k_migration_lease_ms);
+        if (!claimed) {
+            return s._writer.error("ERR could not claim the new migration job");
+        }
+        audit(s, "KYTHIRA.RDB", "IMPORT " + job._source + " as job " + job._id);
+        _logger.log(log_level::info, "redis migration: job created",
+                    {{"job", job._id},
+                     {"kind", redis_migration_kind_name(job._kind)},
+                     {"source", job._source},
+                     {"destination", job._destination},
+                     {"operator", job._operator}});
+        start_migration_worker(std::move(*claimed));
+    } catch (const std::exception& e) {
+        return s._writer.error(std::string("ERR migration job store: ") + e.what());
+    }
+    if (!opt._wait) {
+        return s._writer.bulk(job._id);
+    }
+    for (;;) {
+        auto read = store->get(job._id);
+        if (!read) {
+            return s._writer.error("ERR migration job '" + job._id + "' disappeared");
+        }
+        const auto state = read->_job._state;
+        if (redis_migration_finished(state) || state == redis_migration_state::paused ||
+            !_running.load()) {
+            return migration_job_reply(s, read->_job);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migration_job job)
+    -> void {
+    std::lock_guard lock(_migration_workers_mutex);
+    if (_migration_stopping.load()) {
+        auto store = migration_store();
+        redis_migration_release(*store, job._id, job._lease._epoch, now_ms());
+        return;
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    const auto id = job._id;
+    std::thread t([this, done, job = std::move(job)]() mutable {
+        try {
+            if (job._kind == redis_migration_kind::rdb_import) {
+                run_rdb_import_job(std::move(job));
+            }
+        } catch (const std::exception& e) {
+            _logger.log(log_level::error, "redis migration: worker failed",
+                        {{"job", job._id}, {"error", e.what()}});
+        }
+        done->store(true);
+    });
+    auto& slot = _migration_workers[id];
+    if (slot._thread.joinable()) {
+        slot._thread.join();
+    }
+    slot = migration_worker{std::move(t), std::move(done)};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_migration_workers() -> void {
+    _migration_stopping.store(true);
+    std::map<std::string, migration_worker> workers;
+    {
+        std::lock_guard lock(_migration_workers_mutex);
+        workers.swap(_migration_workers);
+    }
+    for (auto& [id, w] : workers) {
+        if (w._thread.joinable()) {
+            w._thread.join();
+        }
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
+    const auto now = now_ms();
+    if (_migration_stopping.load() || now < _migration_scan_ms.load() + 2000) {
+        return;
+    }
+    _migration_scan_ms.store(now);
+    std::set<std::string> busy;
+    {
+        std::lock_guard lock(_migration_workers_mutex);
+        for (auto it = _migration_workers.begin(); it != _migration_workers.end();) {
+            if (it->second._done->load()) {
+                it->second._thread.join();
+                it = _migration_workers.erase(it);
+            } else {
+                busy.insert(it->first);
+                ++it;
+            }
+        }
+    }
+    auto store = migration_store();
+    try {
+        for (const auto& r : store->list()) {
+            const auto& j = r._job;
+            if (busy.contains(j._id) || j._kind != redis_migration_kind::rdb_import) {
+                continue;
+            }
+            const bool orphaned = j._state == redis_migration_state::running &&
+                                  (j._lease._owner.empty() || j._lease._expires_ms <= now);
+            if (j._state != redis_migration_state::pending && !orphaned) {
+                continue;
+            }
+            // A file job runs where its file is.
+            if (!std::holds_alternative<std::filesystem::path>(migration_path(j._source))) {
+                continue;
+            }
+            if (auto claimed = redis_migration_claim(*store, j._id, migration_owner(), now,
+                                                     k_migration_lease_ms)) {
+                _logger.log(log_level::info, "redis migration: job claimed",
+                            {{"job", j._id},
+                             {"epoch", std::to_string(claimed->_lease._epoch)},
+                             {"position", std::to_string(claimed->_position)}});
+                start_migration_worker(std::move(*claimed));
+            }
+        }
+    } catch (const std::exception& e) {
+        _logger.log(log_level::warning, "redis migration: job scan failed", {{"error", e.what()}});
+    }
+}
+
+/// One import job, start to end or until it is paused, cancelled, its lease
+/// is lost, or the front end stops (which hands the job back). Progress is
+/// recorded under the job's lease after each acknowledged batch, with the
+/// counts of earlier runs added in, so a resumed job reports the whole
+/// import.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_job job) -> void {
+    auto store = migration_store();
+    const auto epoch = job._lease._epoch;
+    const auto finish = [&](std::optional<std::string> error) {
+        try {
+            redis_migration_finish(*store, job._id, epoch, now_ms(), std::move(error));
+        } catch (const redis_migration_lease_lost&) {
+        }
+    };
+    auto identity = _acl.identity_of(job._operator);
+    if (!identity) {
+        finish("the operator '" + job._operator + "' no longer exists");
+        return;
+    }
+    auto path = migration_path(job._source);
+    if (const auto* err = std::get_if<std::string>(&path)) {
+        finish(*err);
+        return;
+    }
+    redis_rdb_import_options opt;
+    opt._source = job._source;
+    if (auto it = job._options.find("db"); it != job._options.end() && it->second != "all") {
+        opt._db = std::stoll(it->second);
+    }
+    if (auto it = job._options.find("on-conflict"); it != job._options.end()) {
+        opt._on_conflict = parse_redis_on_conflict(it->second).value_or(redis_on_conflict::replace);
+    }
+    if (job._options.contains("prefix-old")) {
+        opt._prefix = std::make_pair(job._options["prefix-old"], job._options["prefix-new"]);
+    }
+    opt._dry_run = job._options.contains("dryrun");
+    opt._strict = job._options.contains("strict");
+
+    session op;
+    op._identity = identity;
+    op._source = "migration:" + job._id;
+    migration_sink sink(*this, op);
+    redis_key_writer_options w;
+    w._max_value_bytes = _config._max_value_bytes;
+    w._max_collection_elements = _config._max_collection_elements;
+    w._max_collection_bytes = _config._max_collection_bytes;
+    if constexpr (k_transactional && !k_string_only_store) {
+        w._transactional = _config._transactions;
+    }
+    w._key_check = [identity](const std::string& key) -> std::optional<std::string> {
+        if (redis_acl::authorize(*identity, "RESTORE", {key}) != acl_decision::allow) {
+            return "the operator may not write this key";
+        }
+        return std::nullopt;
+    };
+    // Keys before the checkpoint were written by an earlier run.
+    const std::uint64_t resume = job._position;
+    const auto base_counts = job._counts;
+    const auto base_refusals = job._refusals;
+    constexpr std::size_t k_refusals_kept = 100;
+    struct interrupted {};
+    struct stopping {};
+    auto last_write = now_ms();
+    auto progress = [&](const redis_key_writer_checkpoint* cp, const redis_key_writer_counts& c,
+                        const std::vector<redis_key_refusal>& refusals, std::uint64_t other_db,
+                        std::uint64_t functions, std::uint64_t module_aux) {
+        return redis_migration_record(
+            *store, job._id, epoch, now_ms(), k_migration_lease_ms, [&](redis_migration_job& j) {
+                if (cp != nullptr) {
+                    j._position = cp->_position;
+                    j._db = cp->_db;
+                    j._last_key = cp->_last_key;
+                }
+                j._counts = base_counts;
+                for (const auto& [k, v] :
+                     redis_rdb_import_counts(c, other_db, functions, module_aux)) {
+                    j._counts[k] += v;
+                }
+                j._refusals = base_refusals;
+                for (const auto& r : refusals) {
+                    if (j._refusals.size() >= k_refusals_kept) {
+                        break;
+                    }
+                    j._refusals.push_back(redis_refusal_line(r));
+                }
+            });
+    };
+    redis_rdb_import_result result;
+    try {
+        rdb_file_source src(std::get<std::filesystem::path>(path).string());
+        result = redis_rdb_import(
+            src, sink, opt, w, resume, [this] { return now_ms(); },
+            [&](const redis_key_writer_checkpoint& cp, const redis_key_writer_counts& c) {
+                if (_migration_stopping.load() || !_running.load()) {
+                    throw stopping{};
+                }
+                // Refusals are named in the record when the run ends; the
+                // counts move with every checkpoint.
+                static const std::vector<redis_key_refusal> none;
+                if (progress(&cp, c, none, 0, 0, 0) != redis_migration_signal::carry_on) {
+                    throw interrupted{};
+                }
+                last_write = now_ms();
+            },
+            [&] {
+                if (_migration_stopping.load() || !_running.load()) {
+                    throw stopping{};
+                }
+                if (now_ms() < last_write + k_migration_lease_ms / 3) {
+                    return;
+                }
+                // Renew the lease and notice a pause or cancel, recording
+                // nothing new.
+                const auto signal =
+                    redis_migration_record(*store, job._id, epoch, now_ms(), k_migration_lease_ms,
+                                           [](redis_migration_job&) {});
+                last_write = now_ms();
+                if (signal != redis_migration_signal::carry_on) {
+                    throw interrupted{};
+                }
+            });
+    } catch (const interrupted&) {
+        _logger.log(log_level::info, "redis migration: job paused or cancelled",
+                    {{"job", job._id}});
+        return;
+    } catch (const stopping&) {
+        redis_migration_release(*store, job._id, epoch, now_ms());
+        return;
+    } catch (const redis_migration_lease_lost&) {
+        _logger.log(log_level::warning, "redis migration: lease lost", {{"job", job._id}});
+        return;
+    } catch (const rdb_error& e) {
+        finish(std::string(e.what()));
+        return;
+    }
+    if (_migration_stopping.load() || !_running.load()) {
+        // A batch that failed because the front end is stopping is not the
+        // job's failure: hand it back.
+        redis_migration_release(*store, job._id, epoch, now_ms());
+        return;
+    }
+    try {
+        (void)progress(result._error.empty() ? &result._checkpoint : nullptr, result._counts,
+                       result._refusals, result._other_db, result._functions, result._module_aux);
+    } catch (const redis_migration_lease_lost&) {
+        return;
+    }
+    emit("redis.migration_keys_written", "rdb-import",
+         static_cast<std::int64_t>(result._counts._written));
+    emit("redis.migration_keys_refused", "rdb-import",
+         static_cast<std::int64_t>(result._counts._refused));
+    _logger.log(log_level::info, "redis migration: import ended",
+                {{"job", job._id},
+                 {"written", std::to_string(result._counts._written)},
+                 {"refused", std::to_string(result._counts._refused)},
+                 {"expired", std::to_string(result._counts._expired)},
+                 {"error", result._error}});
+    finish(result._error.empty() ? std::nullopt : std::optional<std::string>(result._error));
 }
 
 }  // namespace kythira
