@@ -231,6 +231,30 @@ first builds it to that design). Each task is one PR unless noted.
     delivery scaling through the membership group; credentials only on
     delivery nodes
   - _Requirements: 10.1-10.6_
+  - Part done (November 30, 2026): `sns_node` serves the API. One node
+    with every layer in the process (`sns_local_node.hpp`): the handlers
+    and a delivery worker share the state machine behind one lock, each
+    call holding it alone, and `delivery_runner` is the delivery thread
+    (woken by each handler commit, idle wait otherwise, jobs between
+    passes so Subscribe's confirmation never waits on the endpoint, leases
+    released on stop). Settings come from the environment
+    (`sns_node_options.hpp`, `doc/configuration.md`): the listener, static
+    keys, the signing key (generated when none is given), HTTP, Kythira
+    SQS through its API, real SQS for listed accounts and SMTP. The
+    listener (`sns_listener.hpp`) serves the certificates and, through
+    `sns_links.hpp`, the unsigned `ConfirmSubscription` GET a
+    `SubscribeURL` makes, while a request with an `Authorization` header
+    or `X-Amz-*` parameters still goes to SigV4. `sns_node_test` drives it
+    over real sockets and SigV4 to a signed notification checked against
+    the served certificate. Topics are in memory, so this is the
+    development mode. Still to do: the durable module on `multi_raft`
+    (topic groups, publish log on the node's store), `KYTHIRA_SNS_ROLES`
+    with remote and hybrid data access, delivery nodes apart with
+    `delivery_state` over the network and the AWS and SMTP credentials
+    only there, delivery capacity through the membership group, the
+    publish log on `segment_store` volumes, sealing and sharing the
+    signing key, SSE key providers in the daemon, and the unsigned
+    `UnsubscribeURL` (needs `AuthenticateOnUnsubscribe` recorded).
 
 - [ ] 10. Migration operations and path tests
   - Drain for gateway, front-end and delivery roles (leases released after
