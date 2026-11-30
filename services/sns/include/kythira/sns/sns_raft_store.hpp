@@ -96,7 +96,7 @@ public:
             ++_forward_failures;
             return std::nullopt;
         }
-        wait_applied(answer->_applied_index);
+        static_cast<void>(wait_applied(answer->_applied_index));
         return decode_result(answer->_result);
     }
 
@@ -127,6 +127,26 @@ public:
     [[nodiscard]] auto applied_index() const -> std::uint64_t {
         return any_read([](const auto& sm) { return std::uint64_t{sm.last_applied_index()}; },
                         std::uint64_t{0});
+    }
+
+    /// Waits until this replica has applied `index`, up to `wait` (the
+    /// proposal timeout by default); whether it got there. A forwarding
+    /// node that times out still answers the leader's result, so a read
+    /// right after may miss the write, which SNS's eventual consistency
+    /// allows; a data node answering a remote read refuses instead.
+    [[nodiscard]] auto wait_applied(
+        std::uint64_t index, std::optional<std::chrono::milliseconds> wait = std::nullopt) const
+        -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + wait.value_or(_timeout);
+        auto pause = std::chrono::milliseconds{1};
+        while (applied_index() < index) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(pause);
+            pause = std::min(pause * 2, std::chrono::milliseconds{20});
+        }
+        return true;
     }
 
     [[nodiscard]] auto forwarded_count() const -> std::uint64_t { return _forwarded.load(); }
@@ -335,19 +355,6 @@ private:
         auto out = _host.with_group_state_machine(
             d->_group_id, [&f](auto& sm, const auto& /*descriptor*/) -> R { return f(sm); });
         return out ? std::move(*out) : std::move(fallback);
-    }
-
-    /// Waits until this replica has applied `index`, up to the timeout. A
-    /// replica that is slower still answers the leader's result; a read
-    /// right after may then miss the write, which SNS's eventual consistency
-    /// allows.
-    void wait_applied(std::uint64_t index) const {
-        const auto deadline = std::chrono::steady_clock::now() + _timeout;
-        auto pause = std::chrono::milliseconds{1};
-        while (applied_index() < index && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(pause);
-            pause = std::min(pause * 2, std::chrono::milliseconds{20});
-        }
     }
 };
 

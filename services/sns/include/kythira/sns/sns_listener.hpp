@@ -17,10 +17,16 @@
 ///
 /// A durable node's listener also serves its peers (`sns_forward.hpp`),
 /// once `set_internal` gives it the shared secret: forwarded commands at
-/// `/_kythira/sns/v1/propose` and publish log segments at
-/// `/_kythira/sns/v1/segment`. The HMAC is checked before the body is
-/// read; a node without the secret answers 404 there.
+/// `/_kythira/sns/v1/propose`, publish log segments at
+/// `/_kythira/sns/v1/segment` and, on a data node that `set_query` gives a
+/// replica, the named reads of nodes without one at
+/// `/_kythira/sns/v1/query` (`sns_data_access.hpp`). The caller is checked
+/// before the body is used: by the HMAC, or by `set_peer_check` (layer
+/// identities, `sns_layers.hpp`) when one is set. A node without the secret
+/// answers 404 there. `set_client_api(false)` answers 404 to everything
+/// else, on a node that serves no clients.
 
+#include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
 
@@ -81,6 +87,14 @@ using local_proposer =
 using segment_reader = std::function<std::optional<std::vector<std::byte>>(
     const std::string& stream, std::uint64_t first_seq, std::uint64_t length)>;
 
+/// Answers a named read (an encoded `data_read`); nullopt when this node
+/// cannot answer it at the index it asks for.
+using query_answerer = std::function<std::optional<std::string>(std::string_view body)>;
+
+/// Why the caller of an internal path is refused; empty when it may call.
+using peer_check_fn =
+    std::function<std::string(const https::request&, const https::request_context&)>;
+
 /// The handler of an SNS listener. `FrontEnd` is `front_end<A>`, which
 /// outlives the handler.
 template<typename FrontEnd> class sns_http_handler {
@@ -98,11 +112,29 @@ public:
         _segments = std::move(segments);
     }
 
+    /// Serves named reads from this node's replica (set before serving).
+    void set_query(query_answerer answer) { _query = std::move(answer); }
+
+    /// Checks internal callers with `check` instead of the HMAC alone.
+    void set_peer_check(peer_check_fn check) { _peer_check = std::move(check); }
+
+    /// false: only the internal endpoints answer (set before serving).
+    void set_client_api(bool on) { _client_api = on; }
+
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const std::string_view target = req.target();
-        if (target == forward::k_propose_path || target == forward::k_segment_path) {
-            return internal(req, target == forward::k_propose_path);
+        if (target == forward::k_propose_path) {
+            return internal(req, ctx, route::propose);
+        }
+        if (target == forward::k_segment_path) {
+            return internal(req, ctx, route::segment);
+        }
+        if (target == data_wire::k_query_path) {
+            return internal(req, ctx, route::query);
+        }
+        if (!_client_api) {
+            return plain(404, "", req.version());
         }
         return listener_detail::to_beast(
             _front_end.handle(listener_detail::to_front_end_request(req, ctx)), req.version());
@@ -114,6 +146,15 @@ private:
     std::string _secret;
     local_proposer _propose;
     segment_reader _segments;
+    query_answerer _query;
+    peer_check_fn _peer_check;
+    bool _client_api = true;
+
+    enum class route : std::uint8_t {
+        propose,
+        segment,
+        query
+    };
 
     [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
         -> https::response {
@@ -124,19 +165,38 @@ private:
         return out;
     }
 
-    auto internal(const https::request& req, bool propose) -> https::response {
-        if (_secret.empty() || (propose ? !_propose : !_segments)) {
+    auto internal(const https::request& req, const https::request_context& ctx, route which)
+        -> https::response {
+        const bool served = which == route::propose   ? static_cast<bool>(_propose)
+                            : which == route::segment ? static_cast<bool>(_segments)
+                                                      : static_cast<bool>(_query);
+        if (_secret.empty() || !served) {
             return plain(404, "", req.version());
         }
         if (req.method() != boost::beast::http::verb::post) {
             return plain(405, "", req.version());
         }
-        const auto header = req[forward::k_header];
-        if (!forward::verify(_secret, std::string_view(header.data(), header.size()), req.body(),
-                             _clock())) {
-            return plain(403, "", req.version());
+        if (_peer_check) {
+            if (auto why = _peer_check(req, ctx); !why.empty()) {
+                return plain(403, why + "\n", req.version());
+            }
+        } else {
+            const auto header = req[forward::k_header];
+            if (!forward::verify(_secret, std::string_view(header.data(), header.size()),
+                                 req.body(), _clock())) {
+                return plain(403, "", req.version());
+            }
         }
-        if (propose) {
+        if (which == route::query) {
+            try {
+                auto out = _query(req.body());
+                return out ? plain(200, std::move(*out), req.version())
+                           : plain(503, "", req.version());
+            } catch (const sns_codec_error&) {
+                return plain(400, "", req.version());
+            }
+        }
+        if (which == route::propose) {
             std::vector<std::byte> command;
             command.reserve(req.body().size());
             for (const char c : req.body()) {

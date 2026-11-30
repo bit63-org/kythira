@@ -32,10 +32,15 @@
 /// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
+/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | the layers this node runs: `gateway` with `front_end` serves the API, `data` holds a replica and delivers (`doc/configuration.md`) |
+/// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end without the `data` role |
+/// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
 /// Everything is checked here, before a port is bound; a refusal names the
 /// variable. Secrets are read from files, never from the environment.
+
+#include <raft/layer_roles.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -80,6 +85,11 @@ struct sns_node_options {
     std::uint64_t _max_body_bytes = std::uint64_t{4} * 1024 * 1024;
     std::uint64_t _delivery_idle_ms = 200;
     std::string _forward_secret;
+    layers::role_set _roles{layers::role::gateway, layers::role::front_end, layers::role::data};
+    std::vector<std::string> _data_endpoints;
+    std::string _identity_cluster = "default";
+
+    [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
 };
 
 /// Reads one variable; nullopt when unset.
@@ -277,6 +287,51 @@ namespace node_options_detail {
     o._forward_secret = get_or("SNS_FORWARD_SECRET", "");
     if (!o._forward_secret.empty() && o._forward_secret.size() < 16) {
         return std::string("SNS_FORWARD_SECRET must be at least 16 bytes");
+    }
+    if (const auto v = get("KYTHIRA_SNS_ROLES")) {
+        try {
+            o._roles = layers::role_set::parse(*v);
+        } catch (const std::invalid_argument& e) {
+            return std::string("KYTHIRA_SNS_ROLES: ") + e.what();
+        }
+        if (o._roles.has(layers::role::segments)) {
+            // The publish log on segment volumes is a later part of task 9.
+            return std::string("KYTHIRA_SNS_ROLES: segments is not served yet");
+        }
+        if (o._roles.empty()) {
+            return std::string(
+                "KYTHIRA_SNS_ROLES must name at least one of gateway, front_end, "
+                "data");
+        }
+        // Until gateways hand requests to front ends, the two go together:
+        // a gateway alone would have nothing to serve, and a front end
+        // alone no client to serve.
+        if (o._roles.has(layers::role::gateway) != o._roles.has(layers::role::front_end)) {
+            return std::string("KYTHIRA_SNS_ROLES: gateway and front_end go together for now");
+        }
+    }
+    for (const auto& url : split_list(get_or("SNS_DATA_ENDPOINTS", ""))) {
+        if (!is_base_url(url)) {
+            return std::string(
+                "SNS_DATA_ENDPOINTS items must be scheme://host:port with no trailing slash");
+        }
+        o._data_endpoints.push_back(url);
+    }
+    if (o.has(layers::role::front_end) && !o.has(layers::role::data) && o._data_endpoints.empty()) {
+        return std::string("SNS_DATA_ENDPOINTS is required by a front end without the data role");
+    }
+    if (!o.has(layers::role::data) && o._forward_secret.empty()) {
+        return std::string(
+            "SNS_FORWARD_SECRET is required without the data role: every call to the data "
+            "layer is signed with it");
+    }
+    o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);
+    if (o._identity_cluster.empty() || o._identity_cluster.size() > 128 ||
+        o._identity_cluster.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                                              "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~") !=
+            std::string::npos) {
+        return std::string(
+            "SNS_IDENTITY_CLUSTER must be 1-128 letters, digits, '-', '.', '_' or '~'");
     }
     return o;
 }
