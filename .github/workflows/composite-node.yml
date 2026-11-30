@@ -92,8 +92,15 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels its older run. On main a started run keeps the
+# group (GitHub collapses newer pushes into one pending run behind it);
+# cancel-stale-runs.yml cancels a superseded main run only while main has a
+# finished result from the last few hours, so main always gets one.
+# workflow_dispatch runs get a group of their own (run id), so nothing
+# replaces or cancels them, and scheduled runs get one per ref, apart from
+# the push runs that would otherwise replace them.
 concurrency:
-  group: composite-node-${{ github.event.pull_request.number || github.ref }}
+  group: composite-node-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
