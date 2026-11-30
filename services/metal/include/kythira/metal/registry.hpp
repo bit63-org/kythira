@@ -387,6 +387,7 @@ enum class event_kind : std::uint8_t {
     certificate,
     goal,
     enrollment_window,
+    step,
 };
 
 /// Where the operator asked a host to go (task 3); the workflow engine
@@ -455,6 +456,74 @@ struct host_event {
     friend auto operator==(const host_event&, const host_event&) -> bool = default;
 };
 
+/// What the workflow engine (task 4, workflow.hpp) is waiting on in the
+/// host's current state.
+enum class step_kind : std::uint8_t {
+    netboot = 1,  ///< the boot node sets network boot once and powers on
+    enroll,       ///< the host enrolls (task 8); no actor, a deadline
+    checks,       ///< checks before service (task 9)
+    join,         ///< the owning service admits the host (task 11)
+    drain,        ///< the owning service drains it (task 11)
+    wipe,         ///< the boot node netboots the wipe image, which reports
+};
+inline constexpr std::uint8_t last_step_kind = static_cast<std::uint8_t>(step_kind::wipe);
+
+[[nodiscard]] constexpr auto to_string(step_kind k) noexcept -> std::string_view {
+    switch (k) {
+        case step_kind::netboot:
+            return "netboot";
+        case step_kind::enroll:
+            return "enroll";
+        case step_kind::checks:
+            return "checks";
+        case step_kind::join:
+            return "join";
+        case step_kind::drain:
+            return "drain";
+        case step_kind::wipe:
+            return "wipe";
+    }
+    return "unknown";
+}
+
+/// The steps the boot node acts on with the power driver.
+[[nodiscard]] constexpr auto needs_power(step_kind k) noexcept -> bool {
+    return k == step_kind::netboot || k == step_kind::wipe;
+}
+
+enum class step_status : std::uint8_t {
+    pending = 1,
+    /// The boot node committed that it is about to act: a boot node that
+    /// resumes the step reads the power state instead of acting again
+    /// (Requirement 5.7).
+    running,
+    done,
+    failed,
+};
+
+/// The host's current workflow step (Requirement 1.5): committed before
+/// any side effect, current only while the host stays in the state entry
+/// it was begun in.
+struct host_step {
+    std::uint64_t seq = 0;  ///< 0 before the first step; never reused
+    step_kind kind = step_kind::netboot;
+    host_state state = host_state::registered;
+    /// `host_record::state_entered` when begun.
+    std::uint64_t state_entered = 0;
+    std::int64_t begun_ms = 0;
+    /// The registry time by which the host must have left `state`; 0 for
+    /// none (a manual driver without a configured deadline, Requirement
+    /// 5.5).
+    std::int64_t deadline_ms = 0;
+    step_status status = step_status::pending;
+    /// For a step that needs power: the boot node's power action is done.
+    bool powered = false;
+    /// Why it failed (a driver's error, a check's report).
+    std::string detail;
+
+    friend auto operator==(const host_step&, const host_step&) -> bool = default;
+};
+
 /// Requirement 1.1. A `retired` record is a tombstone: kept with its
 /// history, its identity free for a new registration.
 struct host_record {
@@ -481,6 +550,13 @@ struct host_record {
     host_goal goal = host_goal::none;
     /// An open enrollment window's end (registry clock); 0 for none.
     std::int64_t window_expires_ms = 0;
+    /// The event that moved the host into its current state (the
+    /// registration for `registered`), so a state visited twice (booting
+    /// on a reprovision) is two entries with their own steps.
+    std::uint64_t state_entered = 0;
+    /// A goal was set again on a failed host: the engine retries it.
+    bool retry_pending = false;
+    host_step step;
     std::int64_t created_ms = 0;
     std::vector<host_event> events;
 
@@ -634,6 +710,46 @@ struct open_window_command {
         -> bool = default;
 };
 
+/// The engine begins `kind` for the host's current state entry. Applying
+/// it again (a replay, a new leader) answers `existing`.
+struct begin_step_command {
+    std::uint64_t host_id = 0;
+    host_state state = host_state::registered;
+    std::uint64_t state_entered = 0;
+    step_kind kind = step_kind::netboot;
+    std::int64_t deadline_ms = 0;
+
+    friend auto operator==(const begin_step_command&, const begin_step_command&) -> bool = default;
+};
+
+enum class power_phase : std::uint8_t {
+    started = 1,  ///< about to act; the state was read first
+    done,
+    failed,
+};
+
+/// The boot node's progress on a step that needs power.
+struct step_power_command {
+    std::uint64_t host_id = 0;
+    std::uint64_t seq = 0;
+    power_phase phase = power_phase::started;
+    std::string detail;
+
+    friend auto operator==(const step_power_command&, const step_power_command&) -> bool = default;
+};
+
+/// The outcome of a step something other than the power driver finishes
+/// (checks, join, drain, wipe).
+struct report_step_command {
+    std::uint64_t host_id = 0;
+    std::uint64_t seq = 0;
+    bool ok = true;
+    std::string detail;
+
+    friend auto operator==(const report_step_command&, const report_step_command&)
+        -> bool = default;
+};
+
 struct put_image_command {
     std::string name;
     host_role role = host_role::khold;
@@ -699,7 +815,7 @@ using registry_operation =
                  set_certificate_command, put_image_command, delete_image_command,
                  put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
                  report_unclaimed_command, discard_unclaimed_command, set_goal_command,
-                 open_window_command>;
+                 open_window_command, begin_step_command, step_power_command, report_step_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -781,6 +897,9 @@ inline auto get_state(rc::reader& r) -> host_state {
 inline auto put_state(rc::writer& w, host_state s) -> void {
     w.u8(static_cast<std::uint8_t>(s));
 }
+inline auto get_step_kind(rc::reader& r) -> step_kind {
+    return r.enumeration<step_kind>(1, last_step_kind);
+}
 inline auto get_goal(rc::reader& r) -> host_goal {
     return r.enumeration<host_goal>(0, static_cast<std::uint8_t>(host_goal::retired));
 }
@@ -855,6 +974,14 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.u64(c.host_id).u8(static_cast<std::uint8_t>(c.goal)).u64(c.expected_version);
             } else if constexpr (std::is_same_v<T, open_window_command>) {
                 w.u64(c.host_id).i64(c.duration_ms);
+            } else if constexpr (std::is_same_v<T, begin_step_command>) {
+                w.u64(c.host_id);
+                put_state(w, c.state);
+                w.u64(c.state_entered).u8(static_cast<std::uint8_t>(c.kind)).i64(c.deadline_ms);
+            } else if constexpr (std::is_same_v<T, step_power_command>) {
+                w.u64(c.host_id).u64(c.seq).u8(static_cast<std::uint8_t>(c.phase)).str(c.detail);
+            } else if constexpr (std::is_same_v<T, report_step_command>) {
+                w.u64(c.host_id).u64(c.seq).boolean(c.ok).str(c.detail);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -967,6 +1094,31 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             open_window_command c;
             c.host_id = r.u64();
             c.duration_ms = r.i64();
+            return c;
+        }
+        case 14: {
+            begin_step_command c;
+            c.host_id = r.u64();
+            c.state = get_state(r);
+            c.state_entered = r.u64();
+            c.kind = get_step_kind(r);
+            c.deadline_ms = r.i64();
+            return c;
+        }
+        case 15: {
+            step_power_command c;
+            c.host_id = r.u64();
+            c.seq = r.u64();
+            c.phase = r.enumeration<power_phase>(1, static_cast<std::uint8_t>(power_phase::failed));
+            c.detail = r.str(registry_limits::reason);
+            return c;
+        }
+        case 16: {
+            report_step_command c;
+            c.host_id = r.u64();
+            c.seq = r.u64();
+            c.ok = r.boolean();
+            c.detail = r.str(registry_limits::reason);
             return c;
         }
         default:
@@ -1388,6 +1540,7 @@ private:
                      std::string(to_string(h.cls)) + " " + std::string(to_string(h.role)) + "/" +
                          std::string(to_string(h.kind)) + ", " +
                          std::string(to_string(h.power.driver)) + " driver");
+        h.state_entered = h.events.size();
         index(h);
         auto r = host_result(h);
         _hosts.emplace(h.host_id, std::move(h));
@@ -1558,6 +1711,8 @@ private:
                 (detail.empty() ? "" : "; ") + std::string("certificate ") + op.certificate_serial;
         }
         append_event(h, c, event_kind::transition, from, op.to, std::move(detail));
+        h.state_entered = h.events.size();
+        h.retry_pending = false;
         if (op.to == host_state::retired) {
             // A tombstone: history kept, identity free (Requirement 1.6).
             unindex(h);
@@ -1633,14 +1788,161 @@ private:
                                              " host cannot be given the goal " +
                                              std::string(to_string(op.goal)));
         }
+        if (h.state == host_state::failed && op.goal != host_goal::none) {
+            // Asking again is the retry (Requirement 1.3): the engine
+            // returns the host to where it failed from.
+            if (h.goal == op.goal && h.retry_pending) {
+                auto r = host_result(h);
+                r.existing = true;
+                return r;
+            }
+            h.goal = op.goal;
+            h.retry_pending = true;
+            append_event(h, c, event_kind::goal, h.state, h.state,
+                         "goal " + std::string(to_string(op.goal)) + ", retry");
+            return host_result(h);
+        }
         if (h.goal == op.goal) {
             auto r = host_result(h);
             r.existing = true;
             return r;
         }
         h.goal = op.goal;
+        if (op.goal == host_goal::none) {
+            h.retry_pending = false;
+        }
         append_event(h, c, event_kind::goal, h.state, h.state,
                      "goal " + std::string(to_string(op.goal)));
+        return host_result(h);
+    }
+
+    /// The host's current step `seq`, or the refusal for a stale one.
+    [[nodiscard]] auto current_step(host_record& h, std::uint64_t seq) const
+        -> std::optional<registry_result> {
+        if (h.step.seq != seq || h.step.state_entered != h.state_entered) {
+            return wrong_state_result(h, "step " + std::to_string(seq) + " is not current");
+        }
+        return std::nullopt;
+    }
+
+    auto apply_one(const registry_command& c, const begin_step_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (h.state != op.state || h.state_entered != op.state_entered) {
+            return wrong_state_result(h, "the host has left that state");
+        }
+        if (h.state == host_state::failed || h.state == host_state::retired ||
+            h.state == host_state::lost) {
+            return wrong_state_result(
+                h, "no steps for a " + std::string(to_string(h.state)) + " host");
+        }
+        if (h.step.seq != 0 && h.step.state_entered == h.state_entered) {
+            if (h.step.kind == op.kind) {
+                auto r = host_result(h);
+                r.existing = true;
+                return r;
+            }
+            return wrong_state_result(
+                h, "step " + std::string(to_string(h.step.kind)) + " is already under way");
+        }
+        if (op.deadline_ms < 0) {
+            return fail(registry_status::invalid_parameter, "a negative deadline");
+        }
+        h.step = host_step{.seq = h.step.seq + 1,
+                           .kind = op.kind,
+                           .state = h.state,
+                           .state_entered = h.state_entered,
+                           .begun_ms = _clock_ms,
+                           .deadline_ms = op.deadline_ms,
+                           .status = step_status::pending,
+                           .powered = false,
+                           .detail = {}};
+        append_event(h, c, event_kind::step, h.state, h.state,
+                     "step " + std::to_string(h.step.seq) + " " + std::string(to_string(op.kind)) +
+                         " begun");
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const step_power_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto stale = current_step(h, op.seq)) {
+            return *stale;
+        }
+        auto& s = h.step;
+        if (!needs_power(s.kind)) {
+            return fail(registry_status::invalid_parameter,
+                        "step " + std::string(to_string(s.kind)) + " takes no power action");
+        }
+        auto existing = [&] {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        };
+        if (s.status == step_status::failed || (s.powered && op.phase != power_phase::failed)) {
+            return existing();  // a duplicate or late report
+        }
+        std::string what;
+        switch (op.phase) {
+            case power_phase::started:
+                if (s.status == step_status::running) {
+                    return existing();
+                }
+                s.status = step_status::running;
+                what = "power action started";
+                break;
+            case power_phase::done:
+                s.powered = true;
+                if (s.kind == step_kind::netboot) {
+                    s.status = step_status::done;
+                }
+                what = "powered on for network boot";
+                break;
+            case power_phase::failed:
+                if (s.powered) {
+                    return existing();
+                }
+                s.status = step_status::failed;
+                s.detail = op.detail.empty() ? "power driver failed" : op.detail;
+                what = "power action failed: " + s.detail;
+                break;
+        }
+        append_event(h, c, event_kind::step, h.state, h.state,
+                     "step " + std::to_string(s.seq) + " " + what);
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const report_step_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto stale = current_step(h, op.seq)) {
+            return *stale;
+        }
+        auto& s = h.step;
+        if (s.kind == step_kind::netboot || s.kind == step_kind::enroll) {
+            return fail(registry_status::invalid_parameter,
+                        "step " + std::string(to_string(s.kind)) + " ends without a report");
+        }
+        if (s.status == step_status::done || s.status == step_status::failed) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        s.status = op.ok ? step_status::done : step_status::failed;
+        s.detail = op.detail;
+        append_event(h, c, event_kind::step, h.state, h.state,
+                     "step " + std::to_string(s.seq) + " " + std::string(to_string(s.kind)) +
+                         (op.ok ? " done" : " failed") +
+                         (op.detail.empty() ? std::string() : ": " + op.detail));
         return host_result(h);
     }
 
@@ -1858,6 +2160,15 @@ private:
         w.str(h.failure_reason).u64(h.image_id).str(h.boot_node).str(h.certificate_serial);
         detail::put(w, h.pinned_pcrs);
         w.u8(static_cast<std::uint8_t>(h.goal)).i64(h.window_expires_ms);
+        w.u64(h.state_entered).boolean(h.retry_pending);
+        w.u64(h.step.seq).u8(static_cast<std::uint8_t>(h.step.kind));
+        detail::put_state(w, h.step.state);
+        w.u64(h.step.state_entered)
+            .i64(h.step.begun_ms)
+            .i64(h.step.deadline_ms)
+            .u8(static_cast<std::uint8_t>(h.step.status))
+            .boolean(h.step.powered)
+            .str(h.step.detail);
         w.i64(h.created_ms).u32(static_cast<std::uint32_t>(h.events.size()));
         for (const auto& e : h.events) {
             w.u64(e.seq).i64(e.time_ms).u8(static_cast<std::uint8_t>(e.kind));
@@ -1886,6 +2197,18 @@ private:
         h.pinned_pcrs = detail::get_pcrs(r);
         h.goal = detail::get_goal(r);
         h.window_expires_ms = r.i64();
+        h.state_entered = r.u64();
+        h.retry_pending = r.boolean();
+        h.step.seq = r.u64();
+        h.step.kind = detail::get_step_kind(r);
+        h.step.state = detail::get_state(r);
+        h.step.state_entered = r.u64();
+        h.step.begun_ms = r.i64();
+        h.step.deadline_ms = r.i64();
+        h.step.status =
+            r.enumeration<step_status>(1, static_cast<std::uint8_t>(step_status::failed));
+        h.step.powered = r.boolean();
+        h.step.detail = r.str(registry_limits::reason);
         h.created_ms = r.i64();
         const auto n = r.count(28, any);
         h.events.reserve(n);
@@ -1893,8 +2216,7 @@ private:
             host_event e;
             e.seq = r.u64();
             e.time_ms = r.i64();
-            e.kind = r.enumeration<event_kind>(
-                1, static_cast<std::uint8_t>(event_kind::enrollment_window));
+            e.kind = r.enumeration<event_kind>(1, static_cast<std::uint8_t>(event_kind::step));
             e.from = detail::get_state(r);
             e.to = detail::get_state(r);
             e.actor = r.str(registry_limits::actor);

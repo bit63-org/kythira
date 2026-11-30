@@ -34,6 +34,8 @@ holds the start-time check.
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
 | `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
+| `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` | 4a |
+| `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults, and the environment that plays the rest of the system for them | 4a |
 | `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
 | `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
