@@ -31,6 +31,7 @@
 /// | `SNS_COMPAT` | | compatibility switches, `name=value` comma-separated (`sns_compat_profile.hpp`) |
 /// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
+/// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
 // clang-format on
 ///
 /// Everything is checked here, before a port is bound; a refusal names the
@@ -78,6 +79,7 @@ struct sns_node_options {
     std::vector<std::pair<std::string, std::string>> _compat;
     std::uint64_t _max_body_bytes = std::uint64_t{4} * 1024 * 1024;
     std::uint64_t _delivery_idle_ms = 200;
+    std::string _forward_secret;
 };
 
 /// Reads one variable; nullopt when unset.
@@ -271,6 +273,10 @@ namespace node_options_detail {
             return std::string("SNS_DELIVERY_IDLE_MS must be from 10 to 60000");
         }
         o._delivery_idle_ms = *n;
+    }
+    o._forward_secret = get_or("SNS_FORWARD_SECRET", "");
+    if (!o._forward_secret.empty() && o._forward_secret.size() < 16) {
+        return std::string("SNS_FORWARD_SECRET must be at least 16 bytes");
     }
     return o;
 }

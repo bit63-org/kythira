@@ -379,7 +379,8 @@ BOOST_AUTO_TEST_CASE(every_setting_is_read) {
                                       {"SNS_SMTP_FROM", "sns@example.com"},
                                       {"SNS_COMPAT", "a=1,b=2"},
                                       {"SNS_MAX_BODY_BYTES", "2048"},
-                                      {"SNS_DELIVERY_IDLE_MS", "50"}}));
+                                      {"SNS_DELIVERY_IDLE_MS", "50"},
+                                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}));
     BOOST_REQUIRE(std::holds_alternative<sns::sns_node_options>(parsed));
     const auto& o = std::get<sns::sns_node_options>(parsed);
     BOOST_TEST(o._listen_host == "::1");
@@ -394,6 +395,7 @@ BOOST_AUTO_TEST_CASE(every_setting_is_read) {
     BOOST_TEST(o._compat.size() == 2U);
     BOOST_TEST(o._max_body_bytes == 2048U);
     BOOST_TEST(o._delivery_idle_ms == 50U);
+    BOOST_TEST(o._forward_secret == "forwarding-secret-0123");
 }
 
 BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
@@ -422,6 +424,7 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
     BOOST_TEST(refusal(with({{"SNS_COMPAT", "nonsense"}})).starts_with("SNS_COMPAT"));
     BOOST_TEST(refusal(with({{"SNS_MAX_BODY_BYTES", "12"}})).starts_with("SNS_MAX_BODY_BYTES"));
     BOOST_TEST(refusal(with({{"SNS_DELIVERY_IDLE_MS", "0"}})).starts_with("SNS_DELIVERY_IDLE_MS"));
+    BOOST_TEST(refusal(with({{"SNS_FORWARD_SECRET", "short"}})).starts_with("SNS_FORWARD_SECRET"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

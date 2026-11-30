@@ -10,9 +10,14 @@
 // directory, and a delivery thread that delivers to Kythira or Amazon SQS,
 // HTTP/HTTPS endpoints and an SMTP relay, signing each document. Topics and
 // subscriptions are kept in memory and lost when it stops: it is for
-// development and client suites until the durable module and the split
-// layers (task 9's later parts) arrive. Settings come from the environment
+// development and client suites. Settings come from the environment
 // (`sns_node_options.hpp`).
+//
+// With KYTHIRA_NODE_DATA_DIR set (in builds with the durable module,
+// KYTHIRA_SNS_NODE_DURABLE) it runs the SNS service module alone on a node
+// instead (`sns_module.hpp`): the topics in a Raft group over the node's
+// transport, kept in the data directory, with KYTHIRA_NODE_PEERS as the
+// group's voters. kythira_node runs the same module with KYTHIRA_SERVICES=sns.
 //
 // --self-test checks the generated operation table and exits; it is all a
 // build without the listener (no Boost.Beast or OpenSSL TLS) offers.
@@ -54,6 +59,13 @@
 #include <variant>
 #endif
 
+#ifdef KYTHIRA_SNS_NODE_DURABLE
+#include "sns_module.hpp"
+
+#include <raft/kythira_node_host.hpp>
+#include <raft/node_core.hpp>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -75,6 +87,13 @@ constexpr std::string_view usage =
     "SNS_AWS_SECRET_KEY_FILE, SNS_AWS_SESSION_TOKEN_FILE, SNS_SMTP_RELAY,\n"
     "SNS_SMTP_TLS, SNS_SMTP_USERNAME, SNS_SMTP_PASSWORD_FILE, SNS_SMTP_FROM,\n"
     "SNS_COMPAT, SNS_MAX_BODY_BYTES, SNS_DELIVERY_IDLE_MS (doc/configuration.md).\n"
+    "\n"
+    "With KYTHIRA_NODE_DATA_DIR set (in builds with the durable module) the\n"
+    "node keeps its topics in a Raft group in that directory instead, with the\n"
+    "node settings of kythira_node (KYTHIRA_NODE_ID, KYTHIRA_NODE_LISTEN,\n"
+    "KYTHIRA_NODE_PEERS, KYTHIRA_NODE_TLS_*) plus SNS_FORWARD_SECRET,\n"
+    "SNS_PEER_ENDPOINTS, SNS_PEER_CA and SNS_PROPOSE_TIMEOUT_MS; more than one\n"
+    "node needs SNS_FORWARD_SECRET and SNS_SIGNING_KEY_FILE.\n"
     "\n"
     "  --help       print this text\n"
     "  --self-test  check the generated operation table, then exit\n";
@@ -385,6 +404,70 @@ auto serve(char* program_name) -> int {
 
 #endif
 
+#ifdef KYTHIRA_SNS_NODE_DURABLE
+
+auto process_env(std::string_view name) -> std::optional<std::string> {
+    const auto* v = std::getenv(std::string(name).c_str());
+    return v == nullptr || *v == '\0' ? std::nullopt : std::optional<std::string>(v);
+}
+
+/// The SNS module alone on a node: kythira_node's transport and host, the
+/// module in a stand-alone group space (no id offset or key prefix).
+auto serve_durable(char* program_name) -> int {
+    namespace sn = kythira::service_node;
+    using host_type = sn::kythira_node_host;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    // folly::Init (where Folly is linked) after the mask, so Folly's
+    // threads inherit it and future timeouts find the Timekeeper.
+    const kythira::process_init process_init(program_name);
+
+    auto parsed = sn::node_config_from_env(process_env);
+    if (const auto* refused = std::get_if<std::string>(&parsed)) {
+        std::cerr << "sns_node: " << *refused << std::endl;
+        return 2;
+    }
+    const auto config = std::get<sn::node_config>(parsed);
+    int status = 0;
+    try {
+        sn::kythira_node_stack stack(config);
+        host_type host(config, sn::kythira_node_stack::parse_id(config.node_id), stack.client(),
+                       stack.server());
+        sn::module_plan<host_type> plan;
+        plan.modules.push_back(std::make_unique<kythira::sns_node::sns_module<host_type>>(true));
+        plan.spaces.push_back(sn::group_space::standalone(sn::module_numbers::sns));
+        sn::node_runner<host_type> runner(
+            std::move(plan), config, [](bool error, std::string_view line) {
+                std::cerr << "sns_node: " << (error ? "error: " : "") << line << std::endl;
+            });
+        try {
+            runner.start(host, process_env);
+            wait_for_signal();
+        } catch (const std::invalid_argument& e) {
+            std::cerr << "sns_node: " << e.what() << std::endl;
+            status = 2;
+        } catch (const std::exception& e) {
+            std::cerr << "sns_node: " << e.what() << std::endl;
+            status = 1;
+        }
+        // The module closes its listener, stops its delivery worker and its
+        // group before the transport goes.
+        runner.stop([&stack] { stack.shutdown(); });
+    } catch (const std::exception& e) {
+        std::cerr << "sns_node: " << e.what() << std::endl;
+        return 1;
+    }
+    if (status == 0) {
+        std::cout << "sns_node stopped" << std::endl;
+    }
+    return status;
+}
+
+#endif
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -392,6 +475,11 @@ auto main(int argc, char** argv) -> int {
     if (argc == 2 && arg == "--self-test") {
         return self_test();
     }
+#ifdef KYTHIRA_SNS_NODE_DURABLE
+    if (argc == 1 && process_env("KYTHIRA_NODE_DATA_DIR")) {
+        return serve_durable(argv[0]);
+    }
+#endif
 #ifdef KYTHIRA_SNS_NODE_SERVE
     if (argc == 1) {
         return serve(argv[0]);

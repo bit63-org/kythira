@@ -24,7 +24,9 @@
 //               a client whose certificate names an IAM role sees the token
 //               only once a role policy grants hsm:OpenToken on its ARN
 //               (KYTHIRA_HSM_IAM, the co-located IAM module deciding), and
-//               one seal reaches every node.
+//               one seal reaches every node;
+//   * sns       every node's listener answers, refusing an unsigned call
+//               as SNS does (sns_module_test drives the API).
 //
 // The services come from `kythira_node --help`, so a build with only some
 // modules runs only their checks (ci.yml's full builds have no ledger;
@@ -114,6 +116,7 @@ struct node_proc {
     std::uint16_t hsm_clients = 0;
     std::uint16_t kms = 0;
     std::uint16_t metal = 0;
+    std::uint16_t sns = 0;
     pid_t pid = -1;
 };
 
@@ -139,6 +142,10 @@ public:
             p.metal = b + 10;
             nodes.push_back(p);
         }
+        const auto sns_base = kythira::testing::free_port_block(3);
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            nodes[i].sns = static_cast<std::uint16_t>(sns_base + i);
+        }
         kythira::iam::testing::test_pki_options o;
         o.dir = _dir;
         for (const auto& p : nodes) {
@@ -155,6 +162,10 @@ public:
         raft::write_private_file(_metal_keys.string(), std::string(k_metal_key) + " " +
                                                            std::string(k_metal_secret) +
                                                            " 111122223333 admin admin\n");
+        _sns_keys = _dir / "sns-keys";
+        raft::write_private_file(_sns_keys.string(),
+                                 std::string("AKIDSNSADMIN kythira-node-cluster-test-sns ") +
+                                     k_account + " admin admin\n");
     }
 
     node_cluster(const node_cluster&) = delete;
@@ -274,6 +285,16 @@ public:
             "KYTHIRA_METAL_STATIC_KEYS_FILE=" + _metal_keys.string(),
             "KYTHIRA_METAL_PEER_URLS=" +
                 map("https://localhost:", [](const auto& q) { return q.metal; }),
+            // SNS: its listener on the node's certificate (the TLS
+            // defaults), peers by their own ports, and node 1's key as the
+            // signing key every node shares (any key and certificate pair
+            // signs).
+            "SNS_LISTEN=127.0.0.1:" + std::to_string(p.sns),
+            "SNS_PEER_ENDPOINTS=" + map("https://localhost:", [](const auto& q) { return q.sns; }),
+            "SNS_FORWARD_SECRET=kythira-node-cluster-test-sns",
+            "SNS_STATIC_KEYS_FILE=" + _sns_keys.string(),
+            "SNS_SIGNING_KEY_FILE=" + pki.node_key(make_id(1)).string(),
+            "SNS_SIGNING_CERT_FILE=" + pki.node_cert(make_id(1)).string(),
             // No cloud here: without this the AWS SDK looks up its region from
             // EC2 instance metadata, which off EC2 can hold up module start until
             // connections to 169.254.169.254 time out.
@@ -374,6 +395,7 @@ private:
     fs::path _roles;
     fs::path _kms_pin;
     fs::path _metal_keys;
+    fs::path _sns_keys;
 };
 
 /// A SigV4-signed AWS JSON call (`<target_prefix>.<action>`) to `service`.
@@ -798,6 +820,23 @@ BOOST_AUTO_TEST_CASE(every_compiled_in_service_on_one_cluster, *boost::unit_test
         BOOST_REQUIRE_MESSAGE(led.has_value(), "no metal member answered DescribeHosts");
         BOOST_TEST(json_of(led->body).contains("Hosts"), led->body);
         BOOST_TEST_MESSAGE("metal: the registry leader answered DescribeHosts");
+    }
+
+    if (c.has("sns")) {
+        BOOST_TEST_CHECKPOINT("sns");
+        // Every node's SNS listener is up and runs the front end: an
+        // unsigned POST is refused in SNS's words, not left unanswered.
+        for (const auto& p : c.nodes) {
+            auto r = until(400U, [&] {
+                return https_call(p.sns, c.pki, http::verb::post, "/", {}, {}, {},
+                                  {{"Content-Type", "application/x-www-form-urlencoded"}},
+                                  "Action=ListTopics&Version=2010-03-31");
+            });
+            BOOST_REQUIRE(r.has_value());
+            BOOST_TEST(r->status == 400U, r->body);
+            BOOST_TEST(r->body.find("<ErrorResponse") != std::string::npos, r->body);
+        }
+        BOOST_TEST_MESSAGE("sns: every node's listener answers");
     }
 
     if (c.has("hsm")) {

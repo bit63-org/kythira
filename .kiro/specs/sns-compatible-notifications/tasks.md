@@ -247,9 +247,32 @@ first builds it to that design). Each task is one PR unless noted.
     or `X-Amz-*` parameters still goes to SigV4. `sns_node_test` drives it
     over real sockets and SigV4 to a signed notification checked against
     the served certificate. Topics are in memory, so this is the
-    development mode. Still to do: the durable module on `multi_raft`
-    (topic groups, publish log on the node's store), `KYTHIRA_SNS_ROLES`
-    with remote and hybrid data access, delivery nodes apart with
+    development mode.
+  - Part done (November 30, 2026): the durable module
+    (`cmd/sns_node/sns_module.hpp`, registered for `kythira_node` as
+    `sns`; `sns_node` runs it alone when `KYTHIRA_NODE_DATA_DIR` is set).
+    One Raft group over the whole key space with every node of
+    `KYTHIRA_NODE_PEERS` voting, as SQS's first step did; the publish log
+    in the node's record segment store. `raft_topic_store` proposes on the
+    leader and, on a follower, forwards to the leader's listener
+    (`sns_forward.hpp`, HMAC under `SNS_FORWARD_SECRET`) and waits for its
+    own replica to reach the answered index, so a handler reads back what
+    it wrote; a replica restoring a snapshot fetches the segments it lacks
+    (sealed ones too) from its peers. Every node runs a delivery worker
+    under the leases. Running a three-node cluster found two bugs, both
+    fixed with tests: a restart without a snapshot replayed the Raft log
+    over the publish log the last run wrote, and the refused re-appends
+    halted the replica's apply loop (the state machine now drops the
+    streams no restored state names, on restore or before the first
+    replayed entry); and every worker proposed a doomed `acquire_lease`
+    each pass for partitions another node held, about seven entries a
+    second on an idle cluster (workers now read the replica's lease first,
+    `delivery_state::lease_of`). `sns_raft_store_test` covers the store on
+    a fake host and the wire; `sns_module_test` runs whole in-process
+    nodes: two restarts, three nodes answering, forwarding and confirming
+    each other's links with one delivery per notification, and the
+    refused cluster settings. Still to do: topics spread over groups,
+    `KYTHIRA_SNS_ROLES` with remote and hybrid data access, delivery nodes apart with
     `delivery_state` over the network and the AWS and SMTP credentials
     only there, delivery capacity through the membership group, the
     publish log on `segment_store` volumes, sealing and sharing the
