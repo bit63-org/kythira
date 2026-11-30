@@ -110,3 +110,22 @@ else()
 endif()
 
 kythira_scale_test_timeouts()
+
+# Task 4b: the module as whole in-process nodes over kythira_node's Beast
+# Raft transport (cmd/metal_node/metal_module.hpp): a simulated host driven
+# to service and kept across a restart, a follower's redirect, a leader
+# stopped mid-workflow, and the settings a member refuses. Built where the
+# daemon is (KYTHIRA_METAL_MODULE_AVAILABLE, cmd/); add_beast_test is
+# tests/'s helper, defined before this directory, and pools the compile in
+# heavy_tu.
+if(KYTHIRA_METAL_MODULE_AVAILABLE)
+    find_package(Threads REQUIRED)
+    add_beast_test(metal_module_test metal_module_test.cpp)
+    target_link_libraries(metal_module_test PRIVATE
+        kythira_metal_node_common kythira_test_support Threads::Threads)
+    set_target_properties(metal_module_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+    set_tests_properties(metal_module_test PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "integration;metal;metal-module" TIMEOUT 300)
+endif()
