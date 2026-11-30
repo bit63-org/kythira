@@ -277,6 +277,12 @@ struct coap_server_config {
     // Worst-case reassembly memory is this times `max_concurrent_sessions`;
     // constrained deployments lower both, and `snapshot_chunk_size` with them.
     std::size_t max_request_size{4 * 1024 * 1024};
+    // Most members a batched AppendEntries may carry. A larger batch is
+    // answered 4.13 before any member reaches a group, and the sender resends
+    // its members one by one (.kiro/specs/multi-raft-message-batching/
+    // Requirement 5.4). Matches `batching_config::_max_messages`' default and
+    // the HTTP servers' `max_append_entries_batch_members`.
+    std::size_t max_append_entries_batch_members{256};
     // Bytes of sent replies the cantcoap server keeps so it can answer a
     // retransmitted request whose reply was lost (RFC 7252 Section 4.5). 0
     // disables replay. libcoap and libnyoci ignore this: they replay inside the
