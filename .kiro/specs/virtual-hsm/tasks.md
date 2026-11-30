@@ -240,7 +240,7 @@ task is one PR unless noted.
     token created through a follower and a cluster-wide seal; checked by
     hand with `hsm_ctl` on three nodes, including a rekey to 3 of 5.
 
-- [ ] 8. Node unseal
+- [x] 8. Node unseal
   - Share sealing backends: key file, TPM 2.0, AWS KMS, Azure Key Vault,
     GCP KMS; peer share exchange over mTLS checked against catalog
     membership; stays sealed below `k`

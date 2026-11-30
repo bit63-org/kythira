@@ -154,21 +154,35 @@ spec.
     Docker and rootless Podman
   - _Requirements: 15.1, 15.2, 15.5, 20.4_
 
-- [ ] 16. **(antikythera)** oar-blk initiator version 2
+- [x] 16. **(antikythera)** oar-blk initiator version 2
   - Stripe map, per-group sessions (or per-gateway), leader cache,
     redirects only to layout members, resend of unacknowledged parts,
     splitting at stripe units, `no_space` and `repairing` handling,
     virtio-blk discard and write-zeroes for khold volumes
   - Forward `take_faults()` to helm as `volume_fault` reports (also for
     hold volumes)
+  - Done in bit63-org/antikythera#120: `KholdInitiatorCore` (no I/O) with
+    one session per server capped at `max_sessions`, gateway rotation in
+    split layouts, and `unknown_group` and `fenced` handled beside
+    `no_space` and `repairing`; `HoldTransport` (mutual TLS 1.3, server
+    URI checked against the layout), now shared with hold v1; layouts
+    reach a live slot over MCTP `volume_layout`. Adds
+    `VolumeFaultKind::checksum_mismatch`, which the hold master ignores
   - _Requirements: 3.3, 3.4, 4.2, 9.9, 11.3, 11.4_
 
-- [ ] 17. **(antikythera)** helm and inventory for khold
+- [x] 17. **(antikythera)** helm and inventory for khold
   - Storage role type `khold`: launch, `cert_request` with role `khold`,
     `VolumeLayout` relay and replay byte for byte, acknowledged reports
   - Inventory: storage link speed, per-drive capacity and measured
     IOPS and throughput from a short self-test at enrollment and on
     demand
+  - Done in bit63-org/antikythera#121: `oar::Role::khold`, MCTP
+    `self_test`, and helm keeping the newest layout per volume to replay
+    to a role whose sideband reopens (and sending it to the previous
+    epoch's roles so they learn they are out). The `ak-khold` role
+    (`src/khold/`) launches `khold_node` with a file contract
+    (`RUN_DIR/layouts/<volume>.vlay` in, `RUN_DIR/reports/*.rpt` out,
+    SIGHUP on a new certificate) whose node side is task 13
   - _Requirements: 12.1, 16.1_
 
 - [ ] 18. Mirror migration, khold and controller side

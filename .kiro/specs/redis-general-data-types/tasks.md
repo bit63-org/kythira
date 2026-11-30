@@ -394,6 +394,15 @@ is extended as the rest land.
     against Redis 7.2 and Valkey 8 for every phase 1 type; computed
     `OBJECT ENCODING` (D16), `IDLETIME`/`FREQ`/`REFCOUNT`
   - `MIGRATE` to another Redis-protocol server by `DUMP` + `RESTORE`
+  - Status: the file framing is on `main` from `redis-migration-tooling`
+    task 1 (#887): `redis_rdb_file.hpp` reads and writes whole RDB files
+    and hands out each key's payload, which is a `DUMP` body without its
+    footer, with `redis_rdb_crc64.hpp` and `redis_rdb_lzf.hpp` beside it.
+    The value codec this task adds (`redis_rdb.hpp`, `decode(type,
+    payload)` and `encode(value)`) and the `DUMP`, `RESTORE`, `MIGRATE`
+    and `OBJECT IDLETIME`/`FREQ`/`REFCOUNT` commands are not built.
+    `OBJECT ENCODING` answers today from the front end for the types the
+    gateway already serves
   - _Requirements: 44.1-44.3_
 
 - [ ] 44. Multiple databases
