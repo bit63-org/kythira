@@ -4623,6 +4623,16 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
     hop._argv = {"KYTHIRA.EXEC", std::to_string(static_cast<unsigned>(id)), bits,
                  may_grow ? "1" : "0"};
     hop._argv.insert(hop._argv.end(), args.begin(), args.end());
+    // A leader that does not know KYTHIRA.EXEC runs a build from before
+    // format levels (a rolling upgrade's old node). The group cannot have
+    // passed the gate, which every replica must answer, so the reply is
+    // the one a replica here below the gate gives.
+    const auto forwarded = [&](std::string reply) -> std::string {
+        if (reply.starts_with("-ERR unknown command 'KYTHIRA.EXEC'")) {
+            return s._writer.error(std::string(k_redis_format_gate_error));
+        }
+        return reply;
+    };
     // Plan (Component 5): every key in one group, or a cross-group write.
     if (keys.size() > 1) {
         std::optional<group_id_type> group;
@@ -4657,7 +4667,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
         if (node == nullptr) {
             if (forward_to) {
                 if (auto reply = forward(s, hop, *forward_to)) {
-                    return *reply;
+                    return forwarded(std::move(*reply));
                 }
             }
             return error;
@@ -4689,7 +4699,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
         }
         if (forward_to) {
             if (auto reply = forward(s, hop, *forward_to)) {
-                return *reply;
+                return forwarded(std::move(*reply));
             }
         }
         return error;
