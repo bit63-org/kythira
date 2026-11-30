@@ -767,6 +767,7 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
         return;
     }
     stop_membership();
+    this->stop_migration_workers();
     if constexpr (k_transactional) {
         if (_config._transactions) {
             _data.host().set_txn_forwarder({});
