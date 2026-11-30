@@ -91,6 +91,8 @@ builds it to that spec's design. Each task is one PR unless noted.
     the cluster and its backups
   - _Requirements: 10.5_
 
-- [ ] 9. Documentation
+- [x] 9. Documentation
   - Exposure-by-role table, crypto member list, rekey on removal, runbook
+    (`services/hsm/README.md` "Independent layers", `doc/hsm.md`
+    "Splitting the layers", and `hsm_ctl store-members [move]`, done)
   - _Requirements: 11.1_

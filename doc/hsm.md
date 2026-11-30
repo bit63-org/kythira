@@ -60,6 +60,28 @@ certificate. Set it up once:
     export HSM_CTL_KEY=/etc/kythira/operator.key
     export HSM_CTL_CA=/etc/kythira/ca.pem
 
+### Splitting the layers
+
+A node can also run only some of the HSM's three layers
+(`KYTHIRA_HSM_ROLES`: `endpoint`, `crypto`, `store`), so the nodes that keep
+the encrypted keys on disk never hold the master key and the nodes that
+hold it keep nothing durable. The layouts, what a compromised node of each
+role exposes, the crypto member list and its rekey rule, and the step by
+step runbook for splitting a running cluster and folding it back are in
+`services/hsm/README.md`, "Independent layers". The settings each role
+needs beyond the table above:
+
+| Setting | Who sets it |
+|---|---|
+| `KYTHIRA_HSM_ROLES` | every node not running all three layers |
+| `KYTHIRA_HSM_STORE_CLIENTS` | store nodes: the identities of the crypto-only nodes allowed to use their store API |
+| `KYTHIRA_HSM_CRYPTO_URLS` | every node, once the crypto member list is seeded: where each crypto identity takes share deliveries |
+| `KYTHIRA_HSM_VOTERS` | a store node joining a running cluster: the current voters, so it joins as a learner |
+| `KYTHIRA_HSM_RELAY_BACKENDS` | an endpoint node: the crypto nodes' client listeners (and their HSM listeners, for health) |
+
+The commands are `hsm_ctl crypto-members` (seed, admit, remove with
+`--rekey`) and `hsm_ctl store-members` (list, and `move FROM TO`).
+
 ## Choosing an unseal mode
 
 A new cluster is sealed: it answers every cryptographic call with

@@ -42,6 +42,116 @@ process with the other services, so a memory disclosure in any of them
 discloses the master key and every opened token key; stand-alone, nothing
 else runs where the keys are.
 
+## Independent layers
+
+A node runs any non-empty subset of three layers, named by
+`KYTHIRA_HSM_ROLES` (unset: all three, the co-located layout above). Each
+layer can run co-located with the others or on nodes of its own, and a
+cluster moves between the layouts both ways while it serves
+(`.kiro/specs/hsm-independent-layers/`).
+
+| Role | Runs | Holds |
+|---|---|---|
+| `endpoint` | a layer-4 relay (`endpoint_relay.hpp`) in front of the crypto nodes' client listeners: each client connection is pinned whole to one unsealed crypto node and its TLS is never terminated | nothing of the HSM: no key, no share, no certificate the clients trust |
+| `crypto` | the PKCS#11 wire server, sessions, the key vault, every mechanism, key generation and wrapping, unseal and node-unseal shares | the MK and the opened token keys in memory while unsealed; a node-unseal share sealed at rest |
+| `store` | the catalog group and one group per token (`hsm_host.hpp`), and the store API crypto-only nodes read and propose through (`store_api.hpp`) | ciphertext only: wrapped token keys, wrapped objects, PIN verifiers, the MK check value. Never unsealed |
+
+A crypto node without the store role is in no group: it reaches the
+members' store API (`KYTHIRA_HSM_API_URLS`) with its own certificate, which
+each member lists in `KYTHIRA_HSM_STORE_CLIENTS`, through
+`remote_hsm_store.hpp`. Every store answer carries the catalog's seal state,
+so a `seal` or a rekey committed anywhere seals a crypto-only node on its
+next call, and its watch of the catalog seals an idle one within the
+maintenance interval. An endpoint lists its crypto nodes in
+`KYTHIRA_HSM_RELAY_BACKENDS`; any layer-4 balancer can stand in for it.
+
+### What a compromised node exposes
+
+| Role of the node | An attacker with root on it gets |
+|---|---|
+| `store` only | ciphertext: every wrapped key and object, the token labels and bindings, PIN verifiers (scrypt). Nothing that opens them: a store node holds no MK, no share and no token key, and the plaintext scan checks that after every split-layout test |
+| `endpoint` only | traffic metadata: which clients connect, when, to which crypto node, and how much they send. PINs and key bytes stay inside each client's TLS session with the crypto node |
+| `crypto` (alone or with others) | while unsealed, the MK and every token key opened since, so every key of every token; in node unseal mode also this node's share, sealed under its share key or sealer |
+
+Splitting buys this: the nodes that keep durable key material (store) have
+nothing that opens it, and the nodes that can open it (crypto) keep no
+durable key material beyond their own sealed share. Co-located, every node
+is in the last row.
+
+### The crypto member list and the rekey rule
+
+Which identities may be unsealed and receive shares is a catalog fact, the
+crypto member list, changed only by operators (`hsm_ctl crypto-members`,
+`/v1/crypto-members`):
+
+- `seed` writes the current store members in as the list, once, before the
+  first split (`KYTHIRA_HSM_CRYPTO_URLS` names where each listed identity
+  takes share deliveries). Until it is seeded the store members are the
+  crypto members, as before.
+- `admit IDENTITY` adds one. In operator mode the operators then unseal it
+  with the current shares; in node mode it gets a share from the next
+  rekey.
+- `remove IDENTITY --rekey` removes one **and rekeys in the same request**.
+  The removed node still knows its old share (and, in operator mode, the
+  operators' shares still rebuild the old MK), so a removal is complete only
+  after a rekey: every token key is re-sealed under a new MK, the old shares
+  open nothing, and every remaining crypto node is sealed until it is
+  unsealed with the new ones. Without `--rekey` the answer is 202 with
+  `"complete": false`.
+
+Node-mode shares go only to listed identities that present the crypto
+role; store and endpoint nodes are refused and logged, and count toward
+neither `k` nor `n`.
+
+### Moving the store
+
+A store replica moves between nodes with the ordinary Raft membership
+steps, one per call, on each group's leader (`store_move.hpp`): add the new
+node as a learner (it catches up through snapshots, which hold only
+ciphertext), promote it once it is within 16 entries, hand leadership over
+if the old node leads, and remove the old node. `hsm_ctl store-members
+move FROM TO` (or `POST /v1/store-members/move {"from","to"}`, which
+answers 503 to be called again until 200) runs it over the catalog and then
+every token group, so a joining node learns the tokens before it joins
+their groups. Any step can be retried after a crash or a lost leader, and
+moving `TO` back to `FROM` reverses it from any midway point. `hsm_ctl
+store-members` (`GET /v1/store-members`) shows each group's voters and
+learners. A new store node starts with `KYTHIRA_HSM_VOTERS` naming the
+current voters, so it joins as a learner rather than founding groups of
+its own; its id must be in every node's `KYTHIRA_HSM_API_URLS`.
+
+### Migration runbook
+
+Every step below keeps the HSM serving; clients reconnect through
+`libkythira_pkcs11.so` failover. `hsm_layer_migration_test` runs each one
+both ways under a workload, and checks after each that every acknowledged
+key is on every crypto node with the same handle and material.
+
+**Co-located to every layer apart:**
+
+1. Seed the crypto member list: `hsm_ctl crypto-members seed`.
+2. Store off, one founder at a time: start a store-only node (`ROLES=store`,
+   `VOTERS` = the current voters), `hsm_ctl store-members move <founder>
+   <new>` until it reports done, then restart the founder with
+   `ROLES=crypto` (listed in the store nodes' `STORE_CLIENTS`) and unseal
+   it.
+3. Crypto onto new nodes, if wanted: start each crypto-only node,
+   `hsm_ctl crypto-members admit <identity>`, unseal it (operator mode) or
+   rekey (node mode).
+4. Retire a crypto node: `hsm_ctl crypto-members remove <identity> --rekey`,
+   unseal every remaining crypto node with the new shares, then stop it or
+   restart it as `ROLES=store`.
+5. Put an endpoint in front: start a node with `ROLES=endpoint` and
+   `RELAY_BACKENDS` naming the crypto nodes, and point clients at it.
+
+**Back to co-located:** the same steps in reverse. Point clients back at
+the crypto nodes and stop the endpoint. For each founder: stop it, start it
+with all roles on an empty data directory and `VOTERS` naming the current
+store voters, `hsm_ctl store-members move <store node> <founder>` until
+done, unseal it, and stop the store node. Admit any founder that was
+removed from the crypto member list, and remove the extra crypto nodes
+with `--rekey`. A path can be stopped and reversed at any step.
+
 ## Unsealing: what each mode protects
 
 The master key (MK) is never written anywhere. `hsm_ctl init` splits it into
@@ -274,8 +384,13 @@ has no IAM to ask and refuses `KYTHIRA_HSM_IAM=true`.
 | `include/kythira/hsm/migrate.hpp` | the copy `hsm_ctl migrate` makes: an RSA-OAEP transport key, then every extractable key under RFC 5649 key wrap; non-extractable keys reported for re-issue | 12 |
 | `cmd/hsm_node/main.cpp` | `hsm_node`, the stand-alone daemon: `kythira_node` with only the HSM module (the same `KYTHIRA_NODE_*` and `KYTHIRA_HSM_*` settings, Raft listener, metrics and health endpoint), in the module's `kythira_node` group space and data directory so a cluster moves between layouts in place; `--self-test [--allow-unlocked-memory]` prepares key memory and exits. Where RocksDB, OpenSSL or the Beast transport is missing it is the self-test only | 1, 3, 11 |
 | `tests/` | `hsm_pkcs11_headers_test` (the vendored headers' version, ABI types and 3.0 function table) and `hsm_node_self_test`; `hsm_node_cluster_test` (three `hsm_node` processes: the token group's leader killed during key generation and the catalog's leader killed during rekeys, then every replica agreeing on whole key pairs that all still sign and verify; and no key value, PIN or share in any member's data directory after a rekey), `hsm_node_help` and `hsm_node_refuses_other_services`; `docker/hsm_chaos_test` (the docker-chaos scenario, `docker-hsm-chaos-tests`: three members from `docker/hsm-chaos-compose.yml`, stand-alone and co-located beside Redis, under Docker and rootless Podman, with the token leader killed and partitioned during key generation and the catalog leader killed during rekeys); `hsm_test_cluster.hpp` holds the scenarios both run; `hsm_shamir_test` (split and combine properties, encoding and every refusal); `hsm_secure_arena_test` (smaps flags, wiping, lock failures under a real zero `RLIMIT_MEMLOCK`, hardening); `hsm_mechanisms_test` (published vectors, round trips, tampering, exclusions); `hsm_attribute_policy_test` (one test per rule); `hsm_key_store_test` (both state machines, persistence, the no-plaintext scan); `hsm_session_layer_test` (the vault, bindings, session states, replicated PIN counters, read-index checks against a destroy or narrowing elsewhere, the key cache, sealing, multi-part operations); `hsm_object_import_test` (create, copy, wrap and unwrap rules, ECDH on both sides, the RFC 5869 HKDF vector); `hsm_host_test` (three members on the in-process fabric: groups on every member, forwarding, a destroy seen everywhere, a partitioned member answering `CKR_DEVICE_ERROR`, a leader change, deleted token ids); `hsm_peer_test` (the wire format, membership, refusals before the host is asked, mutual TLS against a real listener, plaintext only when both sides ask); `hsm_admin_test` (operators only, status, tokens sealed under the master key, bindings, refusals, init, unseal, a seal reaching another node, rekey keeping tokens and retiring old shares, shares answered when a commit is uncertain); `hsm_unseal_test` (k shares and no fewer, checks on arrival, expiry, the vault sealing after a seal or rekey); `hsm_node_unseal_test` (the owner-only key file, shares bound to their key and never overwritten, pruning, k needed and bad peer answers skipped, member-only routes, init and rekey delivering one share per member before committing); `hsm_share_sealers_test` (the KMS sealer's envelope, bindings, truncations and flipped bytes, a refusing KMS, a share store over it); `hsm_cloud_kms_providers_test` (Azure Key Vault and GCP Cloud KMS against fake clouds: requests, context binding, resolved key ids, error mapping, every token source and its cache); `hsm_tpm2_sealer_test` (against swtpm: the owner and a persistent storage key, context binding, a PCR policy that stops opening when a PCR moves, an unallocated bank refused, another TPM's blob; built where tpm2-tss and swtpm are installed); `hsm_wire_test` (every call through the dispatcher, mechanism parameters, malformed and forged requests refused, the socket's allow list, TLS identities, connection and frame limits); `hsm_pkcs11_library_test` (`libkythira_pkcs11.so` through `dlopen`: interfaces, sessions and logins, the length query, AES-GCM, attribute rules, find, wrap and unwrap, failover, many threads, the configuration file); `hsm_pkcs11_consumers_test` (pkcs11-tool, OpenSSL's pkcs11-provider with a TLS handshake, p11-kit and GnuTLS, Go's crypto11, Java's SunPKCS11 and pkcs11test against a served node; opt-in, `pkcs11/README.md`); `hsm_pkcs11_module_test` (core's consumer wrapper on three backends, in process, `libkythira_pkcs11.so` and SoftHSM2: every common-subset key pair, lookup by URI, every signature scheme and hash verified in software, RSA-OAEP, envelope sealing, a CA whose root key is on the token, RS256 and ES256 JWS signed by keys made on the token, the refusals; an unseal file sealed by `hsm_ctl seal-secret` on SoftHSM2 and opened by the nodes' reader; and `hsm_ctl migrate` to SoftHSM2, as a library call and as the command); `hsm_iam_test` (user and role ARNs as principals, the action table, the token ARN asked about, the cache); `hsm_audit_test` (the line, the queue's batches and drops, the ledger sink's order, ids, retries and gaps, the file sink, the metrics); `hsm_ca_cluster_test` (three `ca_cluster_node` processes with the CA's root key on one SoftHSM2 token: the root made on the token, certificates verified before and after a leader kill, no private key or PIN in any data directory; and an OIDC issuer whose ES256 key is made on the token and whose unseal passphrase is sealed under a token key, a token minted over mTLS verifying under the JWKS); `hsm_test_pki.hpp` issues the TLS tests' certificates; `hsm_test_node.hpp` and `hsm_test_store.hpp` are the shared fixtures | 1-14 |
+| `include/kythira/hsm/hsm_roles.hpp` | `KYTHIRA_HSM_ROLES`: the three layers, what each role set runs and the start-time check; only a node with crypto publishes the in-process client | layers 1 |
+| `include/kythira/hsm/store_api.hpp`, `remote_hsm_store.hpp` | the store API members serve to crypto-only nodes (reads with a read-index barrier and the catalog's seal state), and `hsm_store` over it: a mirror of each token's wrapped objects, proposals sent to the leader, a seal or rekey enforced on every answer and by a catalog watch | layers 3 |
+| `include/kythira/hsm/endpoint_relay.hpp` | the endpoint layer: a layer-4 relay that pins each client connection to an unsealed crypto node, never terminating TLS; health checks and drain | layers 4 |
+| `include/kythira/hsm/store_move.hpp` | one step of moving a store replica (learner, promote, leadership handover, removal) on a group's leader, and its peer wire forms; `basic_hsm_host::move_store` runs it over the catalog and every token group | layers 6 |
+| `tests/` (independent layers) | `hsm_roles_test`; `hsm_remote_store_test`; `hsm_endpoint_relay_test`; `hsm_store_move_test` (every step of a move from any midway point against a membership played by hand); `hsm_split_consumers_test` (core's consumer scenario through an endpoint, on a crypto-only node's listener and in a crypto layer in the test process, over three store-only `hsm_node` members); `hsm_layer_migration_test` (every migration path both ways under a sign, decrypt and key-administration workload, and the whole path reversed from midway, checking every acknowledged key after each step); `docker/hsm_layers_chaos_test` (`docker-hsm-layers-tests`: the whole path both ways in containers from `docker/hsm-layers-compose.yml`, killing each layer as it changes and sealing midway, under Docker and rootless Podman); `hsm_cloudhsm_interop_test` (the same consumer code against a split virtual HSM and an AWS CloudHSM token, keys made on one verified on the other; dispatch-only, `scripts/hsm-cloudhsm/`); `hsm_role_scan.hpp`, the per-role plaintext scan every split-layout test ends with; `hsm_process_cluster.hpp`, `hsm_node` processes in any role layout with planned store slots | layers 1-7 |
 | `pkcs11/` | `libkythira_pkcs11.so`, the PKCS#11 client library, as its own target: the entry points, the configuration file, failover, the exported-symbol map (`pkcs11/README.md`) | 10 |
-| `docker/` | the chaos image (`hsm-chaos/Dockerfile`: `hsm_node` and `kythira_node`) and `hsm-chaos-compose.yml`, three members addressed by service name in either layout | 11 |
+| `docker/` | the chaos image (`hsm-chaos/Dockerfile`: `hsm_node` and `kythira_node`) and `hsm-chaos-compose.yml`, three members addressed by service name in either layout; `hsm-layers-compose.yml`, nine nodes whose roles change between steps | 11, layers 6 |
 
 
 ## Core targets and variables used
