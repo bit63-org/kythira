@@ -28,6 +28,17 @@
 ///    (`raft/layer_identity.hpp`), never in plaintext;
 ///  - the website listener needs its domains.
 ///
+/// **Blob pool** (task 18). `KYTHIRA_S3_PLACEMENT=pool` with
+/// `KYTHIRA_S3_BLOB_POOL` (`id@group[:weight],...`), and optionally
+/// `KYTHIRA_S3_BLOB_COPIES` and `KYTHIRA_S3_BLOB_WRITE_QUORUM`, is the
+/// layout a metadata node sets in the catalog when it leads; the change is
+/// a placement move (`s3_placement_mover.hpp`). `KYTHIRA_S3_PLACEMENT=
+/// co_located` moves back; unset leaves the catalog's map alone. Every node
+/// that reads or writes chunks (front ends and metadata nodes) reaches the
+/// blob nodes at `KYTHIRA_S3_BLOB_ENDPOINTS`; a metadata node must be given
+/// one for each pool node but itself. `metadata` without `blobs`, and
+/// `blobs` without `metadata`, need `KYTHIRA_S3_PLACEMENT=pool`.
+///
 /// **The index on Raft** (task 16a). With `KYTHIRA_S3_RAFT_PEERS` (every
 /// metadata node's Raft address, this one's included) a metadata node runs
 /// the index group on Raft with the others, keeps it in RocksDB under
@@ -58,6 +69,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -146,6 +158,12 @@ struct node_config {
     /// The CA bundle outbound HTTPS checks servers against.
     std::string outbound_ca = "/etc/ssl/certs/ca-certificates.crt";
 
+    /// The layout this node sets in the catalog when it leads (task 18):
+    /// `KYTHIRA_S3_PLACEMENT`. None leaves the catalog's map alone.
+    std::optional<placement_map> placement;
+    /// The blob nodes' internal listeners, (node id, "https://host:port").
+    std::vector<std::pair<std::string, std::string>> blob_endpoints;
+
     /// How often each worker runs (metadata nodes only).
     std::chrono::seconds worker_interval{60};
     /// How long a chunk stays unreferenced before the sweeper deletes it.
@@ -201,6 +219,16 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_OUTBOUND_SESSION_TOKEN       replication are off)\n"
     "  KYTHIRA_S3_OUTBOUND_CA         CA bundle for outbound HTTPS\n"
     "                                 (/etc/ssl/certs/ca-certificates.crt)\n"
+    "  KYTHIRA_S3_PLACEMENT           pool or co_located: the chunk layout a\n"
+    "                                 metadata node sets in the catalog, which\n"
+    "                                 moves chunks in the background (none:\n"
+    "                                 leave the catalog's layout alone)\n"
+    "  KYTHIRA_S3_BLOB_POOL           id@group[:weight],... of the pool's blob\n"
+    "                                 nodes; copies spread over groups first\n"
+    "  KYTHIRA_S3_BLOB_COPIES         copies of each chunk in the pool (3)\n"
+    "  KYTHIRA_S3_BLOB_WRITE_QUORUM   copies a write waits for (2)\n"
+    "  KYTHIRA_S3_BLOB_ENDPOINTS      id=https://host:port,... of the blob\n"
+    "                                 nodes' internal listeners\n"
     "  KYTHIRA_S3_WORKER_INTERVAL_SECONDS  how often each worker runs (60)\n"
     "  KYTHIRA_S3_SWEEP_GRACE_SECONDS      unreferenced chunk grace (3600)\n";
 
@@ -270,6 +298,107 @@ namespace node_config_detail {
 
 [[nodiscard]] inline auto is_url(std::string_view u) -> bool {
     return u.starts_with("https://") || u.starts_with("http://");
+}
+
+/// `id=https://host:port,...` into `out`, refusing a repeated id.
+[[nodiscard]] inline auto read_endpoints(std::string_view name, std::string_view text,
+                                         std::vector<std::pair<std::string, std::string>>& out)
+    -> std::optional<std::string> {
+    for (const auto& item : split(text, ',')) {
+        const auto eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || !is_url(item.substr(eq + 1))) {
+            return std::string(name) + ": expected id=https://host:port, got '" + item + "'";
+        }
+        const auto id = item.substr(0, eq);
+        if (std::any_of(out.begin(), out.end(), [&](const auto& e) { return e.first == id; })) {
+            return std::string(name) + ": " + id + " is named twice";
+        }
+        out.emplace_back(id, item.substr(eq + 1));
+    }
+    return std::nullopt;
+}
+
+/// The blob pool settings (task 18) into `c.placement` and
+/// `c.blob_endpoints`.
+template<typename Get>
+[[nodiscard]] auto read_placement(const Get& get, node_config& c) -> std::optional<std::string> {
+    if (auto v = get("KYTHIRA_S3_BLOB_ENDPOINTS")) {
+        if (auto why = read_endpoints("KYTHIRA_S3_BLOB_ENDPOINTS", *v, c.blob_endpoints)) {
+            return why;
+        }
+    }
+    const auto rule = get("KYTHIRA_S3_PLACEMENT");
+    const auto pool = get("KYTHIRA_S3_BLOB_POOL");
+    const auto copies = get("KYTHIRA_S3_BLOB_COPIES");
+    const auto quorum = get("KYTHIRA_S3_BLOB_WRITE_QUORUM");
+    if (!rule) {
+        if (pool || copies || quorum) {
+            return std::string(
+                "KYTHIRA_S3_BLOB_POOL, KYTHIRA_S3_BLOB_COPIES and "
+                "KYTHIRA_S3_BLOB_WRITE_QUORUM go with KYTHIRA_S3_PLACEMENT=pool");
+        }
+        return std::nullopt;
+    }
+    placement_map m;
+    if (*rule == "co_located") {
+        if (pool || copies || quorum) {
+            return std::string("KYTHIRA_S3_PLACEMENT=co_located takes no blob pool settings");
+        }
+        c.placement = m;
+        return std::nullopt;
+    }
+    if (*rule != "pool") {
+        return "KYTHIRA_S3_PLACEMENT: expected pool or co_located, got '" + *rule + "'";
+    }
+    m.rule = placement_rule::rendezvous;
+    if (pool) {
+        for (const auto& item : split(*pool, ',')) {
+            const auto at = item.find('@');
+            const auto colon = item.find(':', at == std::string::npos ? 0 : at);
+            blob_node n;
+            n.id = item.substr(0, at);
+            n.group = at == std::string::npos
+                          ? std::string{}
+                          : item.substr(at + 1, colon == std::string::npos ? std::string::npos
+                                                                           : colon - at - 1);
+            if (colon != std::string::npos) {
+                const auto w = parse_count(std::string_view(item).substr(colon + 1));
+                if (!w || *w == 0 || *w > 1000) {
+                    return "KYTHIRA_S3_BLOB_POOL: weight in '" + item + "' must be 1 to 1000";
+                }
+                n.weight = static_cast<std::uint32_t>(*w);
+            }
+            if (at == std::string::npos || n.id.empty() || n.group.empty()) {
+                return "KYTHIRA_S3_BLOB_POOL: expected id@group[:weight], got '" + item + "'";
+            }
+            m.nodes.push_back(std::move(n));
+        }
+    }
+    for (const auto& [name, value, field] :
+         {std::tuple<std::string_view, const std::optional<std::string>&, std::uint32_t*>{
+              "KYTHIRA_S3_BLOB_COPIES", copies, &m.copies},
+          {"KYTHIRA_S3_BLOB_WRITE_QUORUM", quorum, &m.write_quorum}}) {
+        if (value) {
+            const auto n = parse_count(*value);
+            if (!n || *n == 0 || *n > 16) {
+                return std::string(name) + ": expected 1 to 16";
+            }
+            *field = static_cast<std::uint32_t>(*n);
+        }
+    }
+    if (!pool) {
+        // Only a metadata node sets the map; the node checks below insist.
+        c.placement = std::move(m);
+        return std::nullopt;
+    }
+    try {
+        validate(m);
+    } catch (const std::invalid_argument& e) {
+        return std::string("KYTHIRA_S3_PLACEMENT=pool: ") + e.what() +
+               " (KYTHIRA_S3_BLOB_POOL, KYTHIRA_S3_BLOB_COPIES, KYTHIRA_S3_BLOB_WRITE_QUORUM)";
+    }
+    c.placement = std::move(m);
+    return std::nullopt;
 }
 
 }  // namespace node_config_detail
@@ -459,11 +588,17 @@ namespace node_config_detail {
         }
     }
 
+    if (auto why = d::read_placement(get, c)) {
+        return *why;
+    }
+
     // What the settings add up to.
     const bool gateway = c.roles.has(role::gateway);
     const bool front = c.roles.has(role::front_end);
     const bool meta = c.roles.has(role::data);
-    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty(), placement_rule::co_located,
+    const bool pool = c.placement && c.placement->rule == placement_rule::rendezvous;
+    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty(),
+                                 pool ? placement_rule::rendezvous : placement_rule::co_located,
                                  !c.front_end_endpoints.empty()})) {
         return "KYTHIRA_S3_ROLES=" + s3_roles_string(c.roles) + ": " + *why;
     }
@@ -523,8 +658,24 @@ namespace node_config_detail {
     if (c.website && c.website_domains.empty()) {
         return "KYTHIRA_S3_WEBSITE_DOMAINS: the website listener needs at least one domain";
     }
-    const bool needs_internal_tls =
-        c.internal.has_value() || !c.metadata_endpoints.empty() || !c.front_end_endpoints.empty();
+    if (pool && meta && c.placement->nodes.empty()) {
+        return std::string(
+            "KYTHIRA_S3_BLOB_POOL: a metadata node with KYTHIRA_S3_PLACEMENT=pool "
+            "names the pool's blob nodes");
+    }
+    if (pool && meta) {
+        for (const auto& n : c.placement->nodes) {
+            const bool here = n.id == c.node_id && c.roles.has(role::segments);
+            const bool reached = std::any_of(c.blob_endpoints.begin(), c.blob_endpoints.end(),
+                                             [&](const auto& e) { return e.first == n.id; });
+            if (!here && !reached) {
+                return "KYTHIRA_S3_BLOB_ENDPOINTS: has no internal listener for blob node " + n.id +
+                       " of KYTHIRA_S3_BLOB_POOL";
+            }
+        }
+    }
+    const bool needs_internal_tls = c.internal.has_value() || !c.metadata_endpoints.empty() ||
+                                    !c.front_end_endpoints.empty() || !c.blob_endpoints.empty();
     if (needs_internal_tls &&
         (c.internal_tls.cert.empty() || c.internal_tls.key.empty() || c.internal_tls.ca.empty())) {
         return "KYTHIRA_S3_INTERNAL_TLS_CERT, KYTHIRA_S3_INTERNAL_TLS_KEY and "

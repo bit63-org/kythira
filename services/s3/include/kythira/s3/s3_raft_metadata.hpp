@@ -316,6 +316,9 @@ public:
     [[nodiscard]] auto tier_garbage_list(std::size_t max) const -> std::vector<tier_garbage_entry> {
         return read([&](const auto& sm) { return sm.tier_garbage_list(max); });
     }
+    [[nodiscard]] auto placement() const -> placement_state {
+        return read([](const auto& sm) { return sm.placement(); });
+    }
     [[nodiscard]] auto change_cursor(std::string_view consumer) const -> std::uint64_t {
         return read([&](const auto& sm) { return sm.change_cursor(consumer); });
     }

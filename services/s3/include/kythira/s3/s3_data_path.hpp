@@ -53,7 +53,11 @@
 /// **Placement.** The path asks a `placement_fn` where each chunk goes and
 /// a `copy_resolver` for each node's access, so it is the same code
 /// co-located (the owning group's replicas, this node's in-process) and
-/// with a blob pool.
+/// with a blob pool. While a placement move is under way (task 18) reads
+/// ask a second function, `set_read_placement`, for the new placement's
+/// nodes followed by the old one's (`read_nodes`), so a chunk is found
+/// wherever the move has left it; a copy missing from a new node is then
+/// rewritten there from the old one like any other missing copy.
 
 #include <kythira/s3/s3_chunk_cipher.hpp>
 #include <kythira/s3/s3_index_records.hpp>
@@ -392,7 +396,7 @@ public:
     /// read before it.
     auto read_chunk(const chunk_ref& ref) -> aws_rest_xml::result<std::vector<std::byte>> {
         ++_stats.chunks_read;
-        const auto p = _placement(ref.sha);
+        const auto p = _read_placement ? _read_placement(ref.sha) : _placement(ref.sha);
         std::vector<std::pair<const chunk_copy*, chunk_read_status>> bad;
         for (const auto& node : p.nodes) {
             const auto* copy = _resolve(node);
@@ -476,6 +480,10 @@ public:
         return delivered;
     }
 
+    /// Where reads look, when it differs from where writes go (a placement
+    /// move); empty reads from the write placement.
+    void set_read_placement(placement_fn read) { _read_placement = std::move(read); }
+
     [[nodiscard]] auto stats() const noexcept -> const data_path_stats& { return _stats; }
     [[nodiscard]] auto options() const noexcept -> const data_path_options& { return _options; }
 
@@ -487,6 +495,7 @@ private:
     }
 
     placement_fn _placement;
+    placement_fn _read_placement;
     copy_resolver _resolve;
     data_path_options _options;
     chunk_event_fn _on_event;

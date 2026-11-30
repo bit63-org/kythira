@@ -12,6 +12,7 @@
 /// |---|---|---|
 /// | Catalog | `\0meta/s3/bucket/<name>` | `bucket_descriptor` |
 /// | Bucket ids | `\0meta/s3/next-bucket-id` | the next id, never reused (Requirement 6.3) |
+/// | Placement | `\0meta/s3/placement` | `placement_state`: map, epoch, old map while moving |
 /// | Object | `s3/o/<bucket id>/<key>\0<~stamp>` | `object_version`: a manifest or a delete marker
 /// | | Upload | `s3/u/<bucket id>/<key>\0<~stamp>` | `upload_record` with its parts | | Refcount |
 /// `s3/c/<sha256>` | `refcount_record` | | Zero index | `s3/z/<zero since ms><sha256>` | empty:
@@ -220,6 +221,8 @@ namespace keys {
 inline constexpr std::string_view catalog_prefix{"\0meta/s3/", 9};
 inline constexpr std::string_view bucket_prefix{"\0meta/s3/bucket/", 16};
 inline constexpr std::string_view next_bucket_id{"\0meta/s3/next-bucket-id", 23};
+/// The placement map and epoch (`placement_state`, s3_placement.hpp).
+inline constexpr std::string_view placement{"\0meta/s3/placement", 18};
 inline constexpr std::string_view object_space = "s3/o/";
 inline constexpr std::string_view upload_space = "s3/u/";
 inline constexpr std::string_view refcount_space = "s3/c/";
