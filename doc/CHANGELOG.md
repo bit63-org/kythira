@@ -190,6 +190,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
   export of `.kiro/specs/redis-migration-tooling/` build on. See
   `doc/redis-gateway.md`, "Serialization and key migration".
 
+- **`KYTHIRA.RDB EXPORT` writes RDB files real servers load.** The
+  cluster's keys export as RDB 10, 11 (default), 12 or Valkey 9's 80, each
+  loaded and checked in the pinned Redis 7.2-8.4 and Valkey 7.2-9.0
+  servers. Each group is read at its own applied index, recorded in the
+  file's `AUX` fields; the file is written aside and renamed into place.
+  `doc/redis-gateway.md` gives the S3 bucket policies ElastiCache and
+  MemoryDB need to restore one.
 - **`KYTHIRA.RDB IMPORT` loads Redis and Valkey `dump.rdb` files.** Any
   RDB file Redis 7.x-8.x, Valkey 7.2-9.x, ElastiCache or MemoryDB writes
   can be imported into a Kythira cluster as a job, with `DB`, `PREFIX`,
