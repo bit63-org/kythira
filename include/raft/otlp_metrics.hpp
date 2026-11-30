@@ -10,16 +10,19 @@
 
 #include <raft/metrics.hpp>
 #include <raft/otlp_exporter.hpp>
+#include <raft/otlp_protobuf.hpp>
 
 #include <boost/json.hpp>
 
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -133,6 +136,91 @@ namespace otlp_metrics_detail {
     return boost::json::object{{"resourceMetrics", boost::json::array{resource_metrics}}};
 }
 
+// The same batch as an OTLP ExportMetricsServiceRequest (protobuf). Field
+// numbers are opentelemetry-proto v1's metrics.proto:
+//   ExportMetricsServiceRequest { repeated ResourceMetrics resource_metrics = 1; }
+//   ResourceMetrics { Resource resource = 1; repeated ScopeMetrics scope_metrics = 2; }
+//   ScopeMetrics { repeated Metric metrics = 2; }
+//   Metric { string name = 1; Gauge gauge = 5; Sum sum = 7; Histogram histogram = 9; }
+//   Gauge { repeated NumberDataPoint data_points = 1; }
+//   Sum { repeated NumberDataPoint data_points = 1;
+//         AggregationTemporality aggregation_temporality = 2; bool is_monotonic = 3; }
+//   Histogram { repeated HistogramDataPoint data_points = 1;
+//               AggregationTemporality aggregation_temporality = 2; }
+//   NumberDataPoint { fixed64 start_time_unix_nano = 2; fixed64 time_unix_nano = 3;
+//                     double as_double = 4; sfixed64 as_int = 6;
+//                     repeated KeyValue attributes = 7; }
+//   HistogramDataPoint { fixed64 start_time_unix_nano = 2; fixed64 time_unix_nano = 3;
+//                        fixed64 count = 4; optional double sum = 5;
+//                        repeated fixed64 bucket_counts = 6;
+//                        repeated double explicit_bounds = 7;
+//                        repeated KeyValue attributes = 9; }
+[[nodiscard]] inline auto encode_metric_protobuf(const otlp_metric_record& record)
+    -> std::optional<otlp_pb::writer> {
+    otlp_pb::writer m;
+    m.bytes_field(1, record.name);
+    switch (record.shape) {
+        case otlp_metric_shape::sum_delta: {
+            otlp_pb::writer point;
+            point.fixed64_field(2, record.start_time_unix_nano);
+            point.fixed64_field(3, record.time_unix_nano);
+            point.fixed64_field(6, static_cast<std::uint64_t>(record.sum_count));
+            otlp_pb::put_attributes(point, 7, record.dimensions);
+            otlp_pb::writer sum;
+            sum.message(1, point);
+            sum.uint64_field(2, otlp_pb::aggregation_temporality_delta);
+            sum.uint64_field(3, 1);
+            m.message(7, sum);
+            return m;
+        }
+        case otlp_metric_shape::histogram: {
+            otlp_pb::writer point;
+            point.fixed64_field(2, record.start_time_unix_nano);
+            point.fixed64_field(3, record.time_unix_nano);
+            point.fixed64_field(4, 1);
+            point.double_field(5, record.histogram_sum_ms);
+            point.packed_fixed64(6, record.histogram_bucket_counts);
+            point.packed_double(7, record.histogram_bounds_ms);
+            otlp_pb::put_attributes(point, 9, record.dimensions);
+            otlp_pb::writer histogram;
+            histogram.message(1, point);
+            histogram.uint64_field(2, otlp_pb::aggregation_temporality_delta);
+            m.message(9, histogram);
+            return m;
+        }
+        case otlp_metric_shape::gauge: {
+            otlp_pb::writer point;
+            point.fixed64_field(3, record.time_unix_nano);
+            point.double_field(4, record.gauge_value);
+            otlp_pb::put_attributes(point, 7, record.dimensions);
+            otlp_pb::writer gauge;
+            gauge.message(1, point);
+            m.message(5, gauge);
+            return m;
+        }
+        case otlp_metric_shape::none:
+            break;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto encode_batch_protobuf(const otlp_resource& resource,
+                                                std::span<const otlp_metric_record> records)
+    -> std::string {
+    otlp_pb::writer scope;
+    for (const auto& record : records) {
+        if (auto m = encode_metric_protobuf(record)) {
+            scope.message(2, *m);
+        }
+    }
+    otlp_pb::writer resource_metrics;
+    resource_metrics.message(1, otlp_pb::resource(resource));
+    resource_metrics.message(2, scope);
+    otlp_pb::writer request;
+    request.message(1, resource_metrics);
+    return std::move(request).bytes();
+}
+
 }  // namespace otlp_metrics_detail
 
 /// @brief `kythira::metrics` implementation emitting OTLP/HTTP JSON.
@@ -150,9 +238,11 @@ public:
     explicit otlp_metrics(otlp_export_config config, otlp_resource resource,
                           http_poster_fn poster = real_http_poster())
         : _histogram_bounds(config.histogram_bounds_ms),
+          _max_series(config.max_series),
           _construction_time(otlp_now_unix_nanos()),
           _exporter(std::move(config), std::move(resource), "/v1/metrics",
-                    &otlp_metrics_detail::encode_batch, std::move(poster)) {}
+                    &otlp_metrics_detail::encode_batch, std::move(poster),
+                    &otlp_metrics_detail::encode_batch_protobuf) {}
 
     // Hand-written rather than `= default`: std::mutex has no move
     // constructor, so a defaulted one would silently be deleted (matches
@@ -161,16 +251,22 @@ public:
     otlp_metrics(otlp_metrics&& other) noexcept
         : _pending(std::move(other._pending)),
           _histogram_bounds(std::move(other._histogram_bounds)),
+          _max_series(other._max_series),
           _construction_time(other._construction_time),
           _series_start_time(std::move(other._series_start_time)),
+          _admitted_series(std::move(other._admitted_series)),
+          _over_budget(other._over_budget),
           _exporter(std::move(other._exporter)) {}
 
     auto operator=(otlp_metrics&& other) noexcept -> otlp_metrics& {
         if (this != &other) {
             _pending = std::move(other._pending);
             _histogram_bounds = std::move(other._histogram_bounds);
+            _max_series = other._max_series;
             _construction_time = other._construction_time;
             _series_start_time = std::move(other._series_start_time);
+            _admitted_series = std::move(other._admitted_series);
+            _over_budget = other._over_budget;
             _exporter = std::move(other._exporter);
         }
         return *this;
@@ -234,12 +330,24 @@ public:
             return;
         }
 
+        auto key = otlp_make_series_key(_pending.name, _pending.dimensions);
+        // fleet-cells Requirement 10: a series beyond the budget is dropped
+        // here, before it costs a queue slot, a collector series or a
+        // backend's cardinality. Series already admitted keep flowing.
+        if (_max_series != 0 && !_admitted_series.contains(key)) {
+            if (_admitted_series.size() >= _max_series) {
+                ++_over_budget;
+                _pending = otlp_metric_record{};
+                return;
+            }
+            _admitted_series.insert(key);
+        }
+
         const auto now = otlp_now_unix_nanos();
         _pending.time_unix_nano = now;
 
         if (_pending.shape != otlp_metric_shape::gauge) {
-            auto key = otlp_make_series_key(_pending.name, _pending.dimensions);
-            auto it = _series_start_time.try_emplace(key, _construction_time).first;
+            auto it = _series_start_time.try_emplace(std::move(key), _construction_time).first;
             _pending.start_time_unix_nano = it->second;
             it->second = now;
         }
@@ -252,12 +360,21 @@ public:
         return _exporter.dropped_record_count();
     }
 
+    // Records refused because their series was beyond max_series.
+    [[nodiscard]] auto over_budget_record_count() -> std::uint64_t {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _over_budget;
+    }
+
 private:
     std::mutex _mutex;
     otlp_metric_record _pending;
     std::vector<double> _histogram_bounds;
+    std::size_t _max_series = 0;
     std::uint64_t _construction_time;
     std::unordered_map<otlp_series_key, std::uint64_t> _series_start_time;
+    std::unordered_set<otlp_series_key> _admitted_series;
+    std::uint64_t _over_budget = 0;
     otlp_http_batch_exporter<otlp_metric_record> _exporter;
 };
 
