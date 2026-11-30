@@ -159,6 +159,19 @@ BOOST_AUTO_TEST_CASE(the_merge_is_done_only_when_every_held_group_is_led_and_don
     BOOST_TEST(c._done);
     BOOST_TEST(ev::released(c, "1"));
     BOOST_TEST(!ev::released(c, "2"));
+    // A target that missed the START fan-out runs no job. Leading nothing,
+    // it does not hold the release back; leading a group, it does.
+    auto missed = view("4", {"1", "2"}, {});
+    missed._running = false;
+    missed._evacuee.clear();
+    c = ev::merge({view("1", {}, {}), view("2", {"1", "2"}, {{"1", "done", "", ""}}),
+                   view("3", {"1", "2"}, {{"2", "done", "", ""}}), missed});
+    BOOST_TEST(c._done);
+    BOOST_TEST(ev::released(c, "1"));
+    missed._led = {{"2", "done", "", ""}};
+    c = ev::merge({view("1", {}, {}), view("2", {"1", "2"}, {{"1", "done", "", ""}}), missed});
+    BOOST_TEST(c._done);
+    BOOST_TEST(!ev::released(c, "1"));
     // A group nobody reports leading is not done.
     c = ev::merge({view("2", {"1", "2"}, {{"1", "done", "", ""}})});
     BOOST_TEST(!c._done);

@@ -370,15 +370,27 @@ struct cluster_view {
     return out;
 }
 
-/// Whether `self` may call itself released: the merge is done and every
-/// node that answered runs a job evacuating it.
+/// Whether `self` may call itself released: the merge is done, and every
+/// node that answered either runs a job evacuating it or runs no job and
+/// leads no group.
 [[nodiscard]] inline auto released(const cluster_view& c, const std::string& self) -> bool {
     if (!c._done) {
         return false;
     }
-    // A node the merge let be down (a member of no group) has no say.
     return std::all_of(c._nodes.begin(), c._nodes.end(), [&](const node_view& v) {
-        return !v._unreachable.empty() || (v._running && v._evacuee == self);
+        // A node the merge let be down (a member of no group) has no say.
+        if (!v._unreachable.empty()) {
+            return true;
+        }
+        if (v._running) {
+            return v._evacuee == self;  // another evacuee's job: not this release
+        }
+        // No job: it missed the START fan-out (a joining target whose name
+        // did not resolve yet, say). Leading nothing, it has no part in
+        // the move, and the merge being done already says every group is
+        // led and has dropped `self`. Refusing would wait on a job that
+        // only another START could give it.
+        return v._led.empty();
     });
 }
 
