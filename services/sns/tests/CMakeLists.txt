@@ -126,6 +126,14 @@ kythira_sns_test(sns_signing_test sns_signing_test.cpp)
 target_compile_definitions(sns_signing_test PRIVATE
     SNS_DELIVERIES_JSON="${CMAKE_CURRENT_SOURCE_DIR}/evidence/deliveries/deliveries.json")
 
+# Task 9: sns_node's single-node mode. Its settings and refusals, the API
+# over core's Beast server with real SigV4, a subscription confirmed by
+# opening its SubscribeURL unsigned, signed notifications from the delivery
+# thread checked against the certificate the listener serves, the link
+# route's limits, and the delivery runner.
+kythira_sns_test(sns_node_test sns_node_test.cpp)
+target_link_libraries(sns_node_test PRIVATE OpenSSL::SSL Threads::Threads)
+
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.
 add_test(NAME sns_actions_up_to_date

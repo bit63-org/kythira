@@ -1,0 +1,622 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// sns_node's single-node mode (`.kiro/specs/sns-compatible-notifications/`
+// task 9): the settings it reads from its environment and every refusal;
+// the API over core's Beast server with real sockets and real SigV4; a
+// subscription confirmed by opening its SubscribeURL unsigned, as an
+// endpoint owner does; a publish delivered by the delivery thread, signed
+// with a certificate the listener serves; the link route's limits (only an
+// unsigned ConfirmSubscription GET skips SigV4); and the delivery runner's
+// jobs, wake-ups and stop.
+
+#define BOOST_TEST_MODULE sns_node_test
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/sns/sns_actions.hpp>
+#include <kythira/sns/sns_delivery.hpp>
+#include <kythira/sns/sns_front_end.hpp>
+#include <kythira/sns/sns_links.hpp>
+#include <kythira/sns/sns_listener.hpp>
+#include <kythira/sns/sns_local_node.hpp>
+#include <kythira/sns/sns_node_options.hpp>
+#include <kythira/sns/sns_service.hpp>
+#include <kythira/sns/sns_signing.hpp>
+
+#include <raft/beast_https_server.hpp>
+#include <raft/record_segment_store.hpp>
+#include <raft/static_key_authorizer.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace sns = kythira::sns;
+namespace az = kythira::aws_auth;
+namespace sv4 = kythira::sigv4;
+namespace http = boost::beast::http;
+namespace json = boost::json;
+
+namespace {
+
+// ---- settings -------------------------------------------------------------
+
+auto options(const std::map<std::string, std::string>& vars)
+    -> std::variant<sns::sns_node_options, std::string> {
+    return sns::sns_node_options_from_env([&vars](std::string_view name) {
+        const auto it = vars.find(std::string(name));
+        return it == vars.end() ? std::nullopt : std::optional<std::string>(it->second);
+    });
+}
+
+/// The least a node needs: plaintext and a key file.
+auto base() -> std::map<std::string, std::string> {
+    return {{"SNS_ALLOW_PLAINTEXT", "on"}, {"SNS_STATIC_KEYS_FILE", "/keys"}};
+}
+
+auto refusal(std::map<std::string, std::string> vars) -> std::string {
+    const auto o = options(vars);
+    const auto* r = std::get_if<std::string>(&o);
+    return r == nullptr ? std::string("<accepted>") : *r;
+}
+
+auto with(std::initializer_list<std::pair<const std::string, std::string>> extra)
+    -> std::map<std::string, std::string> {
+    auto vars = base();
+    for (const auto& [k, v] : extra) {
+        vars.insert_or_assign(k, v);
+    }
+    return vars;
+}
+
+// ---- requests -------------------------------------------------------------
+
+constexpr std::string_view k_secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+constexpr std::string_view k_account = "111122223333";
+const auto k_now = sv4::detail::parse_amz_date("20261118T120000Z").value();
+
+/// The SigV4 `Authorization` header over `headers` as they will be sent.
+auto authorization(const std::string& method, const std::string& path, const std::string& query,
+                   std::vector<std::pair<std::string, std::string>> headers,
+                   const std::string& body) -> std::string {
+    sv4::service_rules rules;
+    rules.service = "sns";
+    const sv4::credential_scope scope{"20261118", "us-east-1", "sns"};
+    std::string signed_names;
+    for (const auto& [k, v] : headers) {
+        std::string lower;
+        for (const char c : k) {
+            lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        signed_names += (signed_names.empty() ? "" : ";") + lower;
+    }
+    headers.emplace_back("Authorization", "AWS4-HMAC-SHA256 Credential=AKIDADMIN/" + scope.text() +
+                                              ", SignedHeaders=" + signed_names +
+                                              ", Signature=" + std::string(64, '0'));
+    const auto parsed = sv4::parse(sv4::request{method, path, query, headers, body}, rules, k_now);
+    BOOST_REQUIRE_MESSAGE(parsed.has_value(), parsed.error().message);
+    auto value = headers.back().second;
+    value.replace(value.size() - 64, 64,
+                  sv4::compute_signature(*parsed, sv4::derive_signing_key(k_secret, scope)));
+    return value;
+}
+
+auto element(const std::string& xml, std::string_view tag) -> std::string {
+    const auto open = "<" + std::string(tag) + ">";
+    const auto close = "</" + std::string(tag) + ">";
+    const auto a = xml.find(open);
+    const auto b = xml.find(close, a);
+    if (a == std::string::npos || b == std::string::npos) {
+        return {};
+    }
+    return xml.substr(a + open.size(), b - a - open.size());
+}
+
+/// Percent-encodes a form value.
+auto form_escape(std::string_view v) -> std::string {
+    static constexpr std::string_view hex = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : v) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) != 0 || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[u >> 4U]);
+            out.push_back(hex[u & 0xFU]);
+        }
+    }
+    return out;
+}
+
+struct temp_dir {
+    std::string _path;
+    temp_dir() {
+        std::string pattern =
+            (std::filesystem::temp_directory_path() / "sns_node_test.XXXXXX").string();
+        BOOST_REQUIRE(mkdtemp(pattern.data()) != nullptr);
+        _path = pattern;
+    }
+    temp_dir(const temp_dir&) = delete;
+    temp_dir(temp_dir&&) = delete;
+    auto operator=(const temp_dir&) -> temp_dir& = delete;
+    auto operator=(temp_dir&&) -> temp_dir& = delete;
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(_path, ec);
+    }
+};
+
+/// What the HTTP target was handed, in order.
+struct endpoint_log {
+    std::mutex _mutex;
+    std::condition_variable _cv;
+    std::vector<sns::http_delivery> _seen;
+
+    auto take(const sns::http_delivery& d) -> sns::delivery_result {
+        {
+            const std::scoped_lock lock(_mutex);
+            _seen.push_back(d);
+        }
+        _cv.notify_all();
+        return sns::delivery_result::ok();
+    }
+
+    /// The `n`th delivery (from 0), waiting up to five seconds for it.
+    auto wait(std::size_t n) -> std::optional<sns::http_delivery> {
+        std::unique_lock lock(_mutex);
+        if (!_cv.wait_for(lock, std::chrono::seconds(5), [&] { return _seen.size() > n; })) {
+            return std::nullopt;
+        }
+        return _seen.at(n);
+    }
+
+    auto count() -> std::size_t {
+        const std::scoped_lock lock(_mutex);
+        return _seen.size();
+    }
+};
+
+using front_end_t = sns::front_end<az::static_key_authorizer>;
+
+/// sns_node's single-node composition, as main.cpp builds it, on a free
+/// loopback port, with the HTTP target recording instead of posting.
+struct node {
+    temp_dir dir;
+    std::unique_ptr<kythira::record_segment_store> segments = [this] {
+        kythira::record_segment_store_options o;
+        o._data_dir = dir._path;
+        o._barriers_enabled = false;
+        return std::make_unique<kythira::record_segment_store>(o);
+    }();
+    sns::local_node_state state{*segments};
+    az::static_key_authorizer auth{
+        std::vector<az::static_key>{{"AKIDADMIN", std::string(k_secret), std::string(k_account),
+                                     "admin", az::static_role::admin}},
+        "aws", [] { return std::chrono::system_clock::time_point(k_now); }};
+    endpoint_log endpoint;
+    sns::delivery_targets targets;
+    std::unique_ptr<kythira::https::server> server;
+    std::string base_url;
+    std::unique_ptr<sns::signing_keyring> keyring;
+    sns::delivery_config dc;
+    std::unique_ptr<sns::delivery_worker> worker;
+    std::unique_ptr<sns::delivery_runner> runner;
+    std::unique_ptr<sns::sns_service> service;
+    std::unique_ptr<front_end_t> fe;
+    std::unique_ptr<sns::sns_http_handler<front_end_t>> handler;
+
+    node() {
+        auth.register_service(sns::sns_static_roles());
+        targets._http = [this](const sns::http_delivery& d) { return endpoint.take(d); };
+
+        kythira::https::server_config hc;
+        hc.bind_address = "127.0.0.1";
+        hc.port = 0;
+        hc.insecure_plaintext = true;
+        server = std::make_unique<kythira::https::server>(
+            hc, [this](const kythira::https::request& r, const kythira::https::request_context& c) {
+                return (*handler)(r, c);
+            });
+        server->start();
+        base_url = "http://127.0.0.1:" + std::to_string(server->port()) + "/";
+
+        sns::keyring_config kc;
+        kc._cert_base_url = base_url;
+        keyring = std::make_unique<sns::signing_keyring>(kc);
+        keyring->add(sns::signing_key::generate("sns.us-east-1.kythira", 1'763'467'200),
+                     1'763'467'200'000);
+        dc._owner = "node-test";
+        dc._public_endpoint = base_url;
+        sns::use_keyring(dc, *keyring);
+        worker = std::make_unique<sns::delivery_worker>(state.delivery(), targets, dc);
+        runner = std::make_unique<sns::delivery_runner>(*worker, std::chrono::milliseconds(20));
+        state.set_on_commit([this] { runner->wake(); });
+
+        sns::service_config sc;
+        sc._on_confirmation_needed = [this](const sns::topic_record& t,
+                                            const sns::subscription_record& s) {
+            runner->post([this, t, s] { (void)sns::send_confirmation(targets, dc, t, s); });
+        };
+        service = std::make_unique<sns::sns_service>(state.topics(), sc);
+        fe = std::make_unique<front_end_t>(sns::front_end_config{}, auth);
+        service->attach(*fe);
+        fe->set_public_route(
+            sns::chain_routes({sns::certificate_route(*keyring),
+                               sns::subscription_link_route(*service, "us-east-1", "aws")}));
+        handler = std::make_unique<sns::sns_http_handler<front_end_t>>(*fe);
+        runner->start();
+    }
+
+    ~node() {
+        server->stop();
+        runner->stop();
+        state.set_on_commit({});
+    }
+    node(const node&) = delete;
+    auto operator=(const node&) -> node& = delete;
+    node(node&&) = delete;
+    auto operator=(node&&) -> node& = delete;
+
+    auto send(http::verb verb, const std::string& target,
+              const std::vector<std::pair<std::string, std::string>>& headers,
+              const std::string& body) -> http::response<http::string_body> {
+        boost::asio::io_context io;
+        boost::beast::tcp_stream stream(io);
+        stream.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"),
+                                                      server->port()));
+        http::request<http::string_body> req{verb, target, 11};
+        for (const auto& [k, v] : headers) {
+            req.set(k, v);
+        }
+        req.body() = body;
+        req.prepare_payload();
+        http::write(stream, req);
+        boost::beast::flat_buffer buf;
+        http::response<http::string_body> res;
+        http::read(stream, buf, res);
+        boost::system::error_code ec;
+        (void)stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+        return res;
+    }
+
+    /// A signed query-protocol POST.
+    auto call(std::string_view action, const std::vector<std::pair<std::string, std::string>>& in)
+        -> http::response<http::string_body> {
+        std::string body = "Action=" + std::string(action) + "&Version=2010-03-31";
+        for (const auto& [k, v] : in) {
+            body += "&" + form_escape(k) + "=" + form_escape(v);
+        }
+        std::vector<std::pair<std::string, std::string>> headers{
+            {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"},
+            {"Host", "localhost"},
+            {"X-Amz-Date", "20261118T120000Z"}};
+        auto all = headers;
+        all.emplace_back("Authorization", authorization("POST", "/", "", headers, body));
+        return send(http::verb::post, "/", all, body);
+    }
+
+    /// An unsigned GET of a URL this node minted.
+    auto open(const std::string& url) -> http::response<http::string_body> {
+        BOOST_REQUIRE(url.starts_with(base_url));
+        return send(http::verb::get, "/" + url.substr(base_url.size()), {{"Host", "localhost"}},
+                    "");
+    }
+
+    /// Creates a topic with an HTTP subscription, confirmed by its link.
+    auto confirmed_topic(const std::string& name) -> std::string {
+        const auto arn = element(call("CreateTopic", {{"Name", name}}).body(), "TopicArn");
+        BOOST_REQUIRE(!arn.empty());
+        const auto before = endpoint.count();
+        auto r = call("Subscribe", {{"TopicArn", arn},
+                                    {"Protocol", "http"},
+                                    {"Endpoint", "http://subscriber.example/hook"}});
+        BOOST_REQUIRE_EQUAL(r.result_int(), 200U);
+        const auto confirmation = endpoint.wait(before);
+        BOOST_REQUIRE(confirmation.has_value());
+        const auto doc = json::parse(confirmation->_body).as_object();
+        r = open(std::string(doc.at("SubscribeURL").as_string()));
+        BOOST_REQUIRE_EQUAL(r.result_int(), 200U);
+        return arn;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(settings)
+
+BOOST_AUTO_TEST_CASE(defaults_need_only_a_key_file_and_a_transport) {
+    const auto parsed = options(base());
+    BOOST_REQUIRE(std::holds_alternative<sns::sns_node_options>(parsed));
+    const auto& o = std::get<sns::sns_node_options>(parsed);
+    BOOST_TEST(o._listen_host == "0.0.0.0");
+    BOOST_TEST(o._listen_port == 9911U);
+    BOOST_TEST(o._region == "us-east-1");
+    BOOST_TEST(o._partition == "aws");
+    BOOST_TEST(o._endpoint.empty());
+    BOOST_TEST(o._signing_key_file.empty());
+    BOOST_TEST(o._sqs_endpoint.empty());
+    BOOST_TEST(o._smtp_relay.empty());
+    BOOST_TEST(o._smtp_tls == "starttls");
+    BOOST_TEST(o._max_body_bytes == 4U * 1024U * 1024U);
+    BOOST_TEST(o._delivery_idle_ms == 200U);
+}
+
+BOOST_AUTO_TEST_CASE(every_setting_is_read) {
+    const auto parsed = options(with({{"SNS_LISTEN", "[::1]:0"},
+                                      {"SNS_ENDPOINT", "https://sns.example:8443"},
+                                      {"SNS_REGION", "eu-west-1"},
+                                      {"SNS_PARTITION", "aws-cn"},
+                                      {"SNS_SIGNING_KEY_FILE", "/k"},
+                                      {"SNS_SIGNING_CERT_FILE", "/c"},
+                                      {"SNS_HTTP_CA", "/ca"},
+                                      {"SNS_SQS_ENDPOINT", "http://sqs:9324"},
+                                      {"SNS_SQS_ACCESS_KEY_ID", "AKIDSNS"},
+                                      {"SNS_SQS_SECRET_KEY_FILE", "/s"},
+                                      {"SNS_AWS_SQS_ACCOUNTS", "123456789012,210987654321"},
+                                      {"SNS_AWS_ACCESS_KEY_ID", "AKIAREAL"},
+                                      {"SNS_AWS_SECRET_KEY_FILE", "/a"},
+                                      {"SNS_SMTP_RELAY", "mail:465"},
+                                      {"SNS_SMTP_TLS", "implicit"},
+                                      {"SNS_SMTP_USERNAME", "u"},
+                                      {"SNS_SMTP_PASSWORD_FILE", "/p"},
+                                      {"SNS_SMTP_FROM", "sns@example.com"},
+                                      {"SNS_COMPAT", "a=1,b=2"},
+                                      {"SNS_MAX_BODY_BYTES", "2048"},
+                                      {"SNS_DELIVERY_IDLE_MS", "50"}}));
+    BOOST_REQUIRE(std::holds_alternative<sns::sns_node_options>(parsed));
+    const auto& o = std::get<sns::sns_node_options>(parsed);
+    BOOST_TEST(o._listen_host == "::1");
+    BOOST_TEST(o._listen_port == 0U);
+    BOOST_TEST(o._endpoint == "https://sns.example:8443");
+    BOOST_TEST(o._region == "eu-west-1");
+    BOOST_TEST(o._partition == "aws-cn");
+    BOOST_TEST(o._sqs_endpoint == "http://sqs:9324");
+    BOOST_TEST(o._aws_sqs_accounts.size() == 2U);
+    BOOST_TEST(o._smtp_tls == "implicit");
+    BOOST_TEST(o._smtp_from == "sns@example.com");
+    BOOST_TEST(o._compat.size() == 2U);
+    BOOST_TEST(o._max_body_bytes == 2048U);
+    BOOST_TEST(o._delivery_idle_ms == 50U);
+}
+
+BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
+    BOOST_TEST(refusal({{"SNS_ALLOW_PLAINTEXT", "on"}}) == "SNS_STATIC_KEYS_FILE is required");
+    BOOST_TEST(refusal({{"SNS_STATIC_KEYS_FILE", "/k"}}).starts_with("SNS_TLS_CERT and"));
+    BOOST_TEST(refusal(with({{"SNS_LISTEN", "9911"}})).starts_with("SNS_LISTEN"));
+    BOOST_TEST(refusal(with({{"SNS_LISTEN", "h:70000"}})).starts_with("SNS_LISTEN"));
+    BOOST_TEST(
+        refusal(with({{"SNS_ALLOW_PLAINTEXT", "maybe"}})).starts_with("SNS_ALLOW_PLAINTEXT"));
+    BOOST_TEST(refusal(with({{"SNS_ENDPOINT", "https://h/"}})).starts_with("SNS_ENDPOINT"));
+    BOOST_TEST(refusal(with({{"SNS_ENDPOINT", "h:1"}})).starts_with("SNS_ENDPOINT"));
+    BOOST_TEST(refusal(with({{"SNS_REGION", ""}})).starts_with("SNS_REGION"));
+    BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_FILE", "/k"}})).starts_with("SNS_SIGNING_KEY_FILE"));
+    BOOST_TEST(
+        refusal(with({{"SNS_SQS_ENDPOINT", "http://sqs"}})).starts_with("SNS_SQS_ENDPOINT needs"));
+    BOOST_TEST(
+        refusal(with({{"SNS_SQS_ENDPOINT", "sqs:9324"}})).starts_with("SNS_SQS_ENDPOINT must"));
+    BOOST_TEST(refusal(with({{"SNS_AWS_SQS_ACCOUNTS", "123456789012"}}))
+                   .starts_with("SNS_AWS_SQS_ACCOUNTS needs"));
+    BOOST_TEST(refusal(with({{"SNS_AWS_SQS_ACCOUNTS", "12345"}}))
+                   .starts_with("SNS_AWS_SQS_ACCOUNTS items"));
+    BOOST_TEST(refusal(with({{"SNS_SMTP_RELAY", "mail"}})).starts_with("SNS_SMTP_RELAY"));
+    BOOST_TEST(refusal(with({{"SNS_SMTP_TLS", "tls"}})).starts_with("SNS_SMTP_TLS"));
+    BOOST_TEST(refusal(with({{"SNS_SMTP_USERNAME", "u"}})).starts_with("SNS_SMTP_USERNAME"));
+    BOOST_TEST(refusal(with({{"SNS_SMTP_FROM", "nobody"}})).starts_with("SNS_SMTP_FROM"));
+    BOOST_TEST(refusal(with({{"SNS_COMPAT", "nonsense"}})).starts_with("SNS_COMPAT"));
+    BOOST_TEST(refusal(with({{"SNS_MAX_BODY_BYTES", "12"}})).starts_with("SNS_MAX_BODY_BYTES"));
+    BOOST_TEST(refusal(with({{"SNS_DELIVERY_IDLE_MS", "0"}})).starts_with("SNS_DELIVERY_IDLE_MS"));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(listener)
+
+BOOST_FIXTURE_TEST_CASE(a_subscription_confirmed_by_its_link_gets_signed_notifications, node) {
+    const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
+    BOOST_TEST(arn == "arn:aws:sns:us-east-1:111122223333:orders");
+    auto r = call(
+        "Subscribe",
+        {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", "http://subscriber.example/hook"}});
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(element(r.body(), "SubscriptionArn") == "pending confirmation");
+
+    // The confirmation arrives from the delivery thread, signed, its links
+    // on this node.
+    const auto confirmation = endpoint.wait(0);
+    BOOST_REQUIRE(confirmation.has_value());
+    BOOST_TEST(confirmation->_url == "http://subscriber.example/hook");
+    const auto conf = json::parse(confirmation->_body).as_object();
+    BOOST_TEST(conf.at("Type").as_string() == "SubscriptionConfirmation");
+    const std::string subscribe_url(conf.at("SubscribeURL").as_string());
+    BOOST_TEST(subscribe_url.starts_with(base_url + "?Action=ConfirmSubscription&TopicArn=" + arn));
+    const std::string cert_url(conf.at("SigningCertURL").as_string());
+    BOOST_TEST(cert_url.starts_with(base_url + "SimpleNotificationService-"));
+
+    // Opening the link, unsigned, confirms it.
+    r = open(subscribe_url);
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(r.body().find("<ConfirmSubscriptionResponse") != std::string::npos);
+    const auto sub_arn = element(r.body(), "SubscriptionArn");
+    BOOST_TEST(sub_arn.starts_with(arn + ":"));
+    r = call("GetSubscriptionAttributes", {{"SubscriptionArn", sub_arn}});
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(r.body().find("<key>PendingConfirmation</key><value>false</value>") !=
+               std::string::npos);
+
+    // A publish is delivered by the thread, and its signature verifies
+    // against the certificate the listener serves.
+    r = call("Publish", {{"TopicArn", arn}, {"Message", "hello"}, {"Subject", "greeting"}});
+    BOOST_TEST(r.result_int() == 200U);
+    const auto message_id = element(r.body(), "MessageId");
+    const auto delivered = endpoint.wait(1);
+    BOOST_REQUIRE(delivered.has_value());
+    const auto note = json::parse(delivered->_body).as_object();
+    BOOST_TEST(note.at("Type").as_string() == "Notification");
+    BOOST_TEST(note.at("MessageId").as_string() == message_id);
+    BOOST_TEST(note.at("Message").as_string() == "hello");
+    BOOST_TEST(note.at("UnsubscribeURL").as_string() ==
+               base_url + "?Action=Unsubscribe&SubscriptionArn=" + sub_arn);
+    const auto cert = open(std::string(note.at("SigningCertURL").as_string()));
+    BOOST_TEST(cert.result_int() == 200U);
+    BOOST_TEST(cert.body().starts_with("-----BEGIN CERTIFICATE-----"));
+    // The string to sign, by the documented rule, from the document's
+    // members as delivered.
+    const std::string signed_text = "Message\nhello\nMessageId\n" + message_id +
+                                    "\nSubject\ngreeting\nTimestamp\n" +
+                                    std::string(note.at("Timestamp").as_string()) + "\nTopicArn\n" +
+                                    arn + "\nType\nNotification\n";
+    BOOST_TEST(sns::verify_signature(cert.body(), signed_text,
+                                     std::string(note.at("Signature").as_string()), "1"));
+}
+
+BOOST_FIXTURE_TEST_CASE(a_link_with_a_wrong_token_or_topic_confirms_nothing, node) {
+    const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
+    (void)call(
+        "Subscribe",
+        {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", "http://subscriber.example/hook"}});
+    BOOST_REQUIRE(endpoint.wait(0).has_value());
+    auto r = open(base_url + "?Action=ConfirmSubscription&TopicArn=" + arn +
+                  "&Token=" + std::string(256, 'a'));
+    BOOST_TEST(r.result_int() == 400U);
+    BOOST_TEST(element(r.body(), "Code") == "InvalidParameter");
+    r = open(base_url + "?Action=ConfirmSubscription&TopicArn=nonsense&Token=x");
+    BOOST_TEST(r.result_int() == 400U);
+    BOOST_TEST(element(r.body(), "Code") == "InvalidParameter");
+    r = open(base_url + "?Action=ConfirmSubscription&TopicArn=" + arn.substr(0, arn.size() - 1) +
+             "x&Token=x");
+    BOOST_TEST(r.result_int() == 404U);
+    BOOST_TEST(element(r.body(), "Code") == "NotFound");
+    r = open(base_url + "?Action=ConfirmSubscription&Version=2009-01-01&TopicArn=" + arn +
+             "&Token=x");
+    BOOST_TEST(element(r.body(), "Code") == "InvalidAction");
+}
+
+BOOST_FIXTURE_TEST_CASE(only_an_unsigned_confirm_get_skips_sigv4, node) {
+    const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
+    (void)call(
+        "Subscribe",
+        {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", "http://subscriber.example/hook"}});
+    const auto confirmation = endpoint.wait(0);
+    BOOST_REQUIRE(confirmation.has_value());
+    const std::string token(json::parse(confirmation->_body).at("Token").as_string());
+    const auto pending = [&] {
+        const auto r = call("ListSubscriptionsByTopic", {{"TopicArn", arn}});
+        return element(r.body(), "SubscriptionArn") == "PendingConfirmation";
+    };
+    BOOST_REQUIRE(pending());
+
+    // Every other action unsigned is refused by SigV4, the unsubscribe
+    // link included.
+    for (const auto& target :
+         {std::string("/?Action=ListTopics"), "/?Action=Publish&Message=x&TopicArn=" + arn,
+          "/?Action=Unsubscribe&SubscriptionArn=" + arn +
+              ":00000001-0000-4000-8000-000000000001"}) {
+        const auto r = send(http::verb::get, target, {{"Host", "localhost"}}, "");
+        BOOST_TEST(r.result_int() == 400U, target);
+        BOOST_TEST(element(r.body(), "Code") == "IncompleteSignature", target);
+    }
+    // A presigned ConfirmSubscription goes to SigV4 even with the right
+    // token: its (bogus) signature is checked, not skipped.
+    const auto confirm = "/?Action=ConfirmSubscription&TopicArn=" + arn + "&Token=" + token;
+    auto r = send(http::verb::get,
+                  confirm +
+                      "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDADMIN%2F"
+                      "20261118%2Fus-east-1%2Fsns%2Faws4_request&X-Amz-Date=20261118T120000Z"
+                      "&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=" +
+                      std::string(64, '0'),
+                  {{"Host", "localhost"}}, "");
+    BOOST_TEST(r.result_int() >= 400U);
+    BOOST_TEST(r.body().find("ConfirmSubscriptionResponse") == std::string::npos);
+    // So does one with an Authorization header.
+    r = send(http::verb::get, confirm,
+             {{"Host", "localhost"}, {"Authorization", "AWS4-HMAC-SHA256 nonsense"}}, "");
+    BOOST_TEST(r.result_int() >= 400U);
+    BOOST_TEST(r.body().find("ConfirmSubscriptionResponse") == std::string::npos);
+    // And a POST of the same form.
+    const std::string form = confirm.substr(2);
+    r = send(http::verb::post, "/",
+             {{"Host", "localhost"}, {"Content-Type", "application/x-www-form-urlencoded"}}, form);
+    BOOST_TEST(element(r.body(), "Code") == "IncompleteSignature");
+    BOOST_TEST(pending());
+    // An unknown certificate is not served; the request goes on to SigV4.
+    r = send(http::verb::get, "/SimpleNotificationService-0000.pem", {{"Host", "localhost"}}, "");
+    BOOST_TEST(element(r.body(), "Code") == "IncompleteSignature");
+
+    // The unsigned link itself confirms.
+    r = send(http::verb::get, confirm, {{"Host", "localhost"}}, "");
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(!pending());
+}
+
+BOOST_FIXTURE_TEST_CASE(publishes_are_delivered_without_waiting_out_the_idle_time, node) {
+    runner->stop();
+    runner = std::make_unique<sns::delivery_runner>(*worker, std::chrono::hours(1));
+    runner->start();
+    const auto arn = confirmed_topic("orders");
+    for (int i = 0; i < 3; ++i) {
+        const auto r = call("Publish", {{"TopicArn", arn}, {"Message", "m" + std::to_string(i)}});
+        BOOST_TEST(r.result_int() == 200U);
+    }
+    // The hour-long idle wait is cut short by each publish's commit.
+    BOOST_REQUIRE(endpoint.wait(3).has_value());
+    // The totals are added once the pass that delivered returns.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner->totals()._delivered < 3U && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    BOOST_TEST(runner->totals()._delivered >= 3U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(runner)
+
+BOOST_FIXTURE_TEST_CASE(posted_jobs_run_on_the_thread_and_a_throwing_job_is_contained, node) {
+    std::atomic<int> ran{0};
+    std::promise<std::thread::id> where;
+    runner->post([] { throw std::runtime_error("boom"); });
+    runner->post([&] {
+        ++ran;
+        where.set_value(std::this_thread::get_id());
+    });
+    auto f = where.get_future();
+    BOOST_REQUIRE(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    BOOST_TEST(f.get() != std::this_thread::get_id());
+    BOOST_TEST(ran.load() == 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(stopping_releases_the_leases_for_another_worker, node) {
+    const auto arn = confirmed_topic("orders");
+    BOOST_REQUIRE(call("Publish", {{"TopicArn", arn}, {"Message", "one"}}).result_int() == 200U);
+    BOOST_REQUIRE(endpoint.wait(1).has_value());
+    runner->stop();
+    // A second worker under another name takes the partition at once,
+    // rather than after the 30 second lease, and delivers what follows.
+    sns::delivery_config other = dc;
+    other._owner = "node-test-2";
+    sns::delivery_worker second(state.delivery(), targets, other);
+    BOOST_REQUIRE(call("Publish", {{"TopicArn", arn}, {"Message", "two"}}).result_int() == 200U);
+    const auto s = second.run_once();
+    BOOST_TEST(s._leases_acquired >= 1U);
+    BOOST_TEST(s._delivered == 1U);
+    BOOST_TEST(json::parse(endpoint.wait(2)->_body).at("Message").as_string() == "two");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
