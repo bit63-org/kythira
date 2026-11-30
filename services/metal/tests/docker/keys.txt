@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The metal container scenario's only access key (static_keys_file.hpp).
+# A test fixture, valid nowhere but the scenario's private network.
+# access-key-id      secret                  account       name      role
+METALSCENARIOKEY     metal-scenario-secret   111122223333  scenario  admin
