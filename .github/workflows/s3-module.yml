@@ -265,8 +265,11 @@ jobs:
           echo "Building: ${targets[*]}"
           cmake --build build -j"$(nproc)" --target "${targets[@]}"
 
+      # In parallel: the migration path tests (task 20) each run up to ten
+      # daemons for several minutes, and claim their ports through the
+      # shared lock file, so they run side by side with the rest.
       - name: Run the module's tests
-        run: ctest --test-dir build -L '^s3$' --output-on-failure --no-tests=error
+        run: ctest --test-dir build -L '^s3$' --output-on-failure --no-tests=error --parallel "$(nproc)"
 
       - name: Configure (module off, ci_no_s3_defconfig, strict)
         run: |
