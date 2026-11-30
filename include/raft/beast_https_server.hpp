@@ -36,8 +36,23 @@
 /// have been read, before the body.
 ///
 /// Whole bodies are read into memory, up to `max_body_bytes`: the Query and
-/// JSON protocols this serves carry small bodies. A streaming handler for
-/// S3 objects would be a separate entry point.
+/// JSON protocols this serves carry small bodies.
+///
+/// **Streaming bodies.** A `body_handler` (`set_body_handler`) sees each
+/// HTTP/1.1 request once its headers are read, before any of its body, and
+/// may take it through a `body_exchange`: it reads the body as it arrives
+/// (`read`, a bounded piece at a time, with `max_streamed_body_bytes` as
+/// the only limit on the whole) and writes its answer as it is produced
+/// (`start` with a Content-Length or chunked, `write`, `finish`), so
+/// neither body is held whole (S3 objects, s3-compatible-storage task
+/// 17b). `Expect: 100-continue` is answered on the first `read`, so a
+/// request refused before its body never asks the client for it. The
+/// connection stays open for the next request only when the answer was
+/// finished and the request body was read to its end; a short unread rest
+/// is drained first (up to `streamed_drain_bytes`), so an early error
+/// answer reaches a client still sending. A handler that declines (returns
+/// false before touching the exchange) passes the request on to the
+/// handlers below. HTTP/2 requests reach those handlers with whole bodies.
 ///
 /// **Streaming responses.** A `stream_handler` (`set_stream_handler`) sees
 /// each request first and may answer with a `streaming_response`: its head
@@ -135,6 +150,12 @@ struct server_config {
     /// Also speak HTTP/2 (see the file comment). Ignored, with a warning
     /// at start, in a build without nghttp2.
     bool http2{false};
+    /// The most bytes a `body_handler` may read of one body; none when
+    /// unset (the handler bounds it itself).
+    std::optional<std::uint64_t> max_streamed_body_bytes;
+    /// The most unread body bytes drained after a streamed answer so the
+    /// connection can serve another request; a longer rest closes it.
+    std::uint64_t streamed_drain_bytes{std::uint64_t{256} * 1024};
 };
 
 /// What the server knows about who sent a request.
@@ -175,6 +196,48 @@ struct streaming_response {
 /// Sees each request before `handler`; nullopt passes it on.
 using stream_handler =
     std::function<std::optional<streaming_response>(const request&, const request_context&)>;
+
+/// One HTTP/1.1 request whose body a `body_handler` reads as it arrives
+/// and whose answer it writes as it goes (see the file comment). Every
+/// call runs on the connection's thread under the server's I/O timeout.
+class body_exchange {
+public:
+    body_exchange() = default;
+    body_exchange(const body_exchange&) = delete;
+    auto operator=(const body_exchange&) -> body_exchange& = delete;
+    body_exchange(body_exchange&&) = delete;
+    auto operator=(body_exchange&&) -> body_exchange& = delete;
+    virtual ~body_exchange() = default;
+
+    /// The request line and headers; its body is empty.
+    [[nodiscard]] virtual auto head() const -> const request& = 0;
+    /// Appends at most `max` more bytes of the body to `out`. True while
+    /// it appended bytes or more may follow; false once the body has
+    /// ended. Throws `std::runtime_error` when the body cannot be read:
+    /// the client went away or stalled, broke its framing, or sent more
+    /// than `max_streamed_body_bytes`.
+    virtual auto read(std::string& out, std::size_t max) -> bool = 0;
+    /// True once `read` has seen the end of the body.
+    [[nodiscard]] virtual auto body_done() const -> bool = 0;
+    /// Sends the status and headers, once. With `length` the body is that
+    /// many bytes (Content-Length; a HEAD answer reports it and sends
+    /// none); without, it is chunked. False when the client is gone.
+    virtual auto start(response head, std::optional<std::uint64_t> length) -> bool = 0;
+    /// True once `start` has been called.
+    [[nodiscard]] virtual auto started() const -> bool = 0;
+    /// Sends the next body bytes. False when the client is gone, or the
+    /// bytes would run past the length `start` gave.
+    virtual auto write(std::string_view bytes) -> bool = 0;
+    /// Ends the answer: false when it could not, or fewer bytes were
+    /// written than the length `start` gave.
+    virtual auto finish() -> bool = 0;
+};
+
+/// Takes HTTP/1.1 requests whose bodies stream. Returns false to pass a
+/// request on to the other handlers, which it may do only before reading
+/// any of the body or starting an answer. An exception before `start`
+/// answers 500; after it, the connection is cut.
+using body_handler = std::function<bool(body_exchange&, const request_context&)>;
 /// Receives the server's own log lines: (is_warning, message).
 using log_sink = std::function<void(bool, std::string_view)>;
 
@@ -416,6 +479,10 @@ public:
     /// Answers requests with a streaming body (see the file comment). Set
     /// before `start()`.
     void set_stream_handler(stream_handler h) { _stream_handler = std::move(h); }
+
+    /// Takes requests whose bodies stream both ways (see the file
+    /// comment). Set before `start()`.
+    void set_body_handler(body_handler h) { _body_handler = std::move(h); }
 
 private:
     using tcp = boost::asio::ip::tcp;
@@ -685,11 +752,52 @@ private:
 #endif
         bool first = true;
         while (_running.load()) {
+            lowest(stream).expires_after(first ? _config.header_timeout : _config.idle_timeout);
+            first = false;
+            if (_body_handler) {
+                http::request_parser<http::buffer_body> head_parser;
+                head_parser.header_limit(_config.max_header_bytes);
+                head_parser.body_limit(
+                    _config.max_streamed_body_bytes
+                        ? boost::optional<std::uint64_t>(*_config.max_streamed_body_bytes)
+                        : boost::none);
+                auto ec = drive(c.ioc, [&](auto h) {
+                    http::async_read_header(stream, buffer, head_parser, std::move(h));
+                });
+                if (ec == http::error::header_limit) {
+                    (void)write(c, stream, detail::plain_reply(431, "request header too large\n"));
+                    break;
+                }
+                if (ec == http::error::body_limit) {
+                    (void)write(c, stream, detail::plain_reply(413, "request body too large\n"));
+                    break;
+                }
+                if (ec) {
+                    break;
+                }
+                bool keep = false;
+                const auto taken = serve_streamed(c, stream, buffer, head_parser, ctx, keep);
+                if (taken) {
+                    if (!keep) {
+                        break;
+                    }
+                    continue;
+                }
+                // Declined: read the body whole for the other handlers.
+                http::request_parser<http::string_body> parser(std::move(head_parser));
+                if (const auto n = parser.content_length(); n && *n > _config.max_body_bytes) {
+                    (void)write(c, stream, detail::plain_reply(413, "request body too large\n"));
+                    break;
+                }
+                parser.body_limit(_config.max_body_bytes);
+                if (!serve_whole(c, stream, buffer, parser, ctx)) {
+                    break;
+                }
+                continue;
+            }
             http::request_parser<http::string_body> parser;
             parser.header_limit(_config.max_header_bytes);
             parser.body_limit(_config.max_body_bytes);
-            lowest(stream).expires_after(first ? _config.header_timeout : _config.idle_timeout);
-            first = false;
             auto ec = drive(c.ioc, [&](auto h) {
                 http::async_read_header(stream, buffer, parser, std::move(h));
             });
@@ -704,68 +812,7 @@ private:
             if (ec) {
                 break;  // closed, timed out, or not HTTP
             }
-            if (!parser.is_done()) {
-                if (detail::expects_continue(parser.get())) {
-                    // RFC 9110 15.2.1: a client that sent Expect:
-                    // 100-continue may wait for this before its body (KPL
-                    // waits its whole continue timeout on every batch).
-                    http::response<http::empty_body> go{http::status::continue_,
-                                                        parser.get().version()};
-                    lowest(stream).expires_after(_config.io_timeout);
-                    ec = drive(c.ioc, [&](auto h) { http::async_write(stream, go, std::move(h)); });
-                    if (ec) {
-                        break;
-                    }
-                }
-                lowest(stream).expires_after(_config.io_timeout);
-                ec = drive(c.ioc,
-                           [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
-                if (ec == http::error::body_limit) {
-                    (void)write(c, stream, detail::plain_reply(413, "request body too large\n"));
-                    break;
-                }
-                if (ec) {
-                    break;
-                }
-            }
-            ++_stats.requests;
-            const auto& req = parser.get();
-            if (_stream_handler) {
-                std::optional<streaming_response> streamed;
-                try {
-                    streamed = _stream_handler(req, ctx);
-                } catch (const std::exception& e) {
-                    warn(std::string("https server: stream handler failed: ") + e.what());
-                    (void)write(c, stream, detail::plain_reply(500, "internal error\n"));
-                    break;
-                }
-                if (streamed) {
-                    write_streaming(c, stream, req.version(), std::move(*streamed));
-                    break;
-                }
-            }
-            response res;
-            bool failed = false;
-            try {
-                res = _handler(req, ctx);
-            } catch (const std::exception& e) {
-                warn(std::string("https server: handler failed: ") + e.what());
-                res = detail::plain_reply(500, "internal error\n");
-                failed = true;
-            }
-            res.version(req.version());
-            if (failed || !req.keep_alive()) {
-                res.keep_alive(false);
-            }
-            // A HEAD answer keeps the Content-Length its handler set: the
-            // length of the body a GET would send (RFC 9110 section 9.3.2),
-            // not of its own empty body. S3's HeadObject depends on it.
-            const bool head_answer = req.method() == boost::beast::http::verb::head;
-            if (!head_answer || !res.has_content_length()) {
-                res.prepare_payload();
-            }
-            const bool keep = res.keep_alive();
-            if (!write(c, stream, std::move(res), head_answer) || !keep) {
+            if (!serve_whole(c, stream, buffer, parser, ctx)) {
                 break;
             }
         }
@@ -775,6 +822,342 @@ private:
         }
         boost::system::error_code ignored;
         (void)lowest(stream).socket().shutdown(tcp::socket::shutdown_both, ignored);
+    }
+
+    /// Reads the rest of a request whose headers `parser` holds, answers
+    /// it through the stream handler or `handler`, and says whether the
+    /// connection serves another request.
+    template<typename Stream>
+    auto serve_whole(connection& c, Stream& stream, boost::beast::flat_buffer& buffer,
+                     boost::beast::http::request_parser<boost::beast::http::string_body>& parser,
+                     const request_context& ctx) -> bool {
+        namespace http = boost::beast::http;
+        using detail::drive;
+        using detail::lowest;
+        if (!parser.is_done()) {
+            if (detail::expects_continue(parser.get())) {
+                // RFC 9110 15.2.1: a client that sent Expect:
+                // 100-continue may wait for this before its body (KPL
+                // waits its whole continue timeout on every batch).
+                http::response<http::empty_body> go{http::status::continue_,
+                                                    parser.get().version()};
+                lowest(stream).expires_after(_config.io_timeout);
+                auto ec =
+                    drive(c.ioc, [&](auto h) { http::async_write(stream, go, std::move(h)); });
+                if (ec) {
+                    return false;
+                }
+            }
+            lowest(stream).expires_after(_config.io_timeout);
+            auto ec = drive(
+                c.ioc, [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
+            if (ec == http::error::body_limit) {
+                (void)write(c, stream, detail::plain_reply(413, "request body too large\n"));
+                return false;
+            }
+            if (ec) {
+                return false;
+            }
+        }
+        ++_stats.requests;
+        const auto& req = parser.get();
+        if (_stream_handler) {
+            std::optional<streaming_response> streamed;
+            try {
+                streamed = _stream_handler(req, ctx);
+            } catch (const std::exception& e) {
+                warn(std::string("https server: stream handler failed: ") + e.what());
+                (void)write(c, stream, detail::plain_reply(500, "internal error\n"));
+                return false;
+            }
+            if (streamed) {
+                write_streaming(c, stream, req.version(), std::move(*streamed));
+                return false;
+            }
+        }
+        response res;
+        bool failed = false;
+        try {
+            res = _handler(req, ctx);
+        } catch (const std::exception& e) {
+            warn(std::string("https server: handler failed: ") + e.what());
+            res = detail::plain_reply(500, "internal error\n");
+            failed = true;
+        }
+        res.version(req.version());
+        if (failed || !req.keep_alive()) {
+            res.keep_alive(false);
+        }
+        // A HEAD answer keeps the Content-Length its handler set: the
+        // length of the body a GET would send (RFC 9110 section 9.3.2),
+        // not of its own empty body. S3's HeadObject depends on it.
+        const bool head_answer = req.method() == boost::beast::http::verb::head;
+        if (!head_answer || !res.has_content_length()) {
+            res.prepare_payload();
+        }
+        const bool keep = res.keep_alive();
+        return write(c, stream, std::move(res), head_answer) && keep;
+    }
+
+    /// A `body_exchange` over one connection's stream.
+    template<typename Stream> class exchange final : public body_exchange {
+    public:
+        exchange(server& s, connection& c, Stream& stream, boost::beast::flat_buffer& buffer,
+                 boost::beast::http::request_parser<boost::beast::http::buffer_body>& parser)
+            : _s(s),
+              _c(c),
+              _stream(stream),
+              _buffer(buffer),
+              _parser(parser),
+              _head(parser.get().base()),
+              _done(parser.is_done()) {}
+
+        [[nodiscard]] auto head() const -> const request& override { return _head; }
+        [[nodiscard]] auto body_done() const -> bool override { return _done; }
+        [[nodiscard]] auto started() const -> bool override { return _started; }
+        [[nodiscard]] auto finished() const -> bool { return _finished; }
+        [[nodiscard]] auto touched() const -> bool { return _read_any || _started; }
+
+        auto read(std::string& out, std::size_t max) -> bool override {
+            namespace http = boost::beast::http;
+            using detail::drive;
+            using detail::lowest;
+            if (_done) {
+                return false;
+            }
+            _read_any = true;
+            if (!_continued && !_started && detail::expects_continue(_parser.get())) {
+                _continued = true;
+                http::response<http::empty_body> go{http::status::continue_,
+                                                    _parser.get().version()};
+                lowest(_stream).expires_after(_s._config.io_timeout);
+                if (drive(_c.ioc, [&](auto h) { http::async_write(_stream, go, std::move(h)); })) {
+                    throw std::runtime_error("https server: the client went away");
+                }
+            }
+            _continued = true;
+            const auto before = out.size();
+            out.resize(before + std::max<std::size_t>(max, 1));
+            auto& body = _parser.get().body();
+            body.data = out.data() + before;
+            body.size = out.size() - before;
+            lowest(_stream).expires_after(_s._config.io_timeout);
+            auto ec = drive(
+                _c.ioc, [&](auto h) { http::async_read(_stream, _buffer, _parser, std::move(h)); });
+            const auto got = (out.size() - before) - body.size;
+            out.resize(before + got);
+            body.data = nullptr;
+            body.size = 0;
+            if (ec == http::error::need_buffer) {
+                ec = {};
+            }
+            if (ec == http::error::body_limit) {
+                _too_large = true;
+                throw std::runtime_error("https server: the request body is too large");
+            }
+            if (ec) {
+                throw std::runtime_error("https server: the request body could not be read: " +
+                                         ec.message());
+            }
+            _done = _parser.is_done();
+            return got > 0 || !_done;
+        }
+
+        auto start(response head, std::optional<std::uint64_t> length) -> bool override {
+            namespace http = boost::beast::http;
+            if (_started) {
+                return false;
+            }
+            _started = true;
+            _is_head = _head.method() == http::verb::head;
+            http::response<http::empty_body> h{head.base()};
+            h.version(_head.version());
+            if (!_head.keep_alive()) {
+                h.keep_alive(false);
+            }
+            if (!_done && !_too_large) {
+                // Answered before its body was read: say now whether the
+                // rest is short enough to drain (see reusable()).
+                // A client waiting for 100 Continue may never send it.
+                const auto rest = _parser.content_length_remaining();
+                if (!rest || *rest > _s._config.streamed_drain_bytes ||
+                    (!_continued && detail::expects_continue(_parser.get()))) {
+                    h.keep_alive(false);
+                }
+            } else if (_too_large) {
+                h.keep_alive(false);
+            }
+            if (length) {
+                h.content_length(*length);
+                _length = length;
+            } else if (!_is_head) {
+                h.chunked(true);
+            }
+            _keep = h.keep_alive();
+            http::response_serializer<http::empty_body> sr{h};
+            detail::lowest(_stream).expires_after(_s._config.io_timeout);
+            _ok = !detail::drive(
+                _c.ioc, [&](auto hd) { http::async_write_header(_stream, sr, std::move(hd)); });
+            return _ok;
+        }
+
+        auto write(std::string_view bytes) -> bool override {
+            namespace http = boost::beast::http;
+            if (!_started || !_ok || _finished) {
+                return false;
+            }
+            if (bytes.empty() || _is_head) {
+                return true;
+            }
+            detail::lowest(_stream).expires_after(_s._config.io_timeout);
+            if (_length) {
+                if (bytes.size() > *_length - _written) {
+                    _ok = false;
+                    return false;
+                }
+                _ok = !detail::drive(_c.ioc, [&](auto h) {
+                    boost::asio::async_write(_stream, boost::asio::buffer(bytes), std::move(h));
+                });
+            } else {
+                _ok = !detail::drive(_c.ioc, [&](auto h) {
+                    boost::asio::async_write(_stream, http::make_chunk(boost::asio::buffer(bytes)),
+                                             std::move(h));
+                });
+            }
+            _written += bytes.size();
+            return _ok;
+        }
+
+        auto finish() -> bool override {
+            namespace http = boost::beast::http;
+            if (!_started || !_ok || _finished) {
+                return false;
+            }
+            if (!_is_head) {
+                if (_length) {
+                    if (_written != *_length) {
+                        _ok = false;
+                        return false;
+                    }
+                } else {
+                    detail::lowest(_stream).expires_after(_s._config.io_timeout);
+                    _ok = !detail::drive(_c.ioc, [&](auto h) {
+                        boost::asio::async_write(_stream, http::make_chunk_last(), std::move(h));
+                    });
+                    if (!_ok) {
+                        return false;
+                    }
+                }
+            }
+            _finished = true;
+            return true;
+        }
+
+        /// After the handler: true when the connection can take another
+        /// request (the answer was finished and wants it, and the request
+        /// body is read to its end, draining a short rest).
+        auto reusable() -> bool {
+            if (!_finished || !_keep) {
+                return false;
+            }
+            if (_done) {
+                return true;
+            }
+            if (_too_large || (!_continued && detail::expects_continue(_parser.get()))) {
+                return false;
+            }
+            // A body the handler did not read: drain a short rest.
+            const auto limit = _s._config.streamed_drain_bytes;
+            if (const auto n = _parser.content_length_remaining(); n && *n > limit) {
+                return false;
+            }
+            std::string sink;
+            std::uint64_t drained = 0;
+            try {
+                while (!_done && drained <= limit) {
+                    sink.clear();
+                    (void)read(sink, 64 * 1024);
+                    drained += sink.size();
+                }
+            } catch (const std::exception&) {
+                return false;
+            }
+            return _done;
+        }
+
+        /// Answers a request the handler left unanswered after failing.
+        void fail_unstarted() {
+            if (_started) {
+                return;
+            }
+            _keep = false;
+            auto r = detail::plain_reply(500, "internal error\n");
+            (void)start(r, r.body().size());
+            (void)write(r.body());
+            (void)finish();
+        }
+
+    private:
+        server& _s;
+        connection& _c;
+        Stream& _stream;
+        boost::beast::flat_buffer& _buffer;
+        boost::beast::http::request_parser<boost::beast::http::buffer_body>& _parser;
+        request _head;
+        bool _done;
+        bool _read_any = false;
+        bool _continued = false;
+        bool _too_large = false;
+        bool _started = false;
+        bool _finished = false;
+        bool _ok = true;
+        bool _keep = false;
+        bool _is_head = false;
+        std::optional<std::uint64_t> _length;
+        std::uint64_t _written = 0;
+    };
+
+    /// Offers a request whose headers `parser` holds to the body handler.
+    /// False when it declined; `keep` then says nothing. Otherwise `keep`
+    /// says whether the connection serves another request.
+    template<typename Stream>
+    auto serve_streamed(connection& c, Stream& stream, boost::beast::flat_buffer& buffer,
+                        boost::beast::http::request_parser<boost::beast::http::buffer_body>& parser,
+                        const request_context& ctx, bool& keep) -> bool {
+        exchange<Stream> x(*this, c, stream, buffer, parser);
+        bool taken = false;
+        try {
+            taken = _body_handler(x, ctx);
+        } catch (const std::exception& e) {
+            if (!x.touched()) {
+                // Nothing read or sent: still a whole-body request.
+                warn(std::string("https server: body handler failed: ") + e.what());
+            } else {
+                debug(std::string("https server: streamed request ended: ") + e.what());
+            }
+            ++_stats.requests;
+            x.fail_unstarted();
+            keep = false;
+            return true;
+        }
+        if (!taken) {
+            if (x.touched()) {
+                // A handler that read or answered cannot pass it on.
+                ++_stats.requests;
+                x.fail_unstarted();
+                keep = false;
+                return true;
+            }
+            return false;
+        }
+        ++_stats.requests;
+        if (!x.started()) {
+            x.fail_unstarted();
+            keep = false;
+            return true;
+        }
+        keep = x.reusable();
+        return true;
     }
 
 #if defined(KYTHIRA_HAS_NGHTTP2)
@@ -933,6 +1316,7 @@ private:
     server_config _config;
     handler _handler;
     stream_handler _stream_handler;
+    body_handler _body_handler;
     log_sink _log;
     server_stats _stats;
     std::atomic<bool> _running{false};
