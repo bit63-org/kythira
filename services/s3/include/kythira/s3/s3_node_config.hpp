@@ -31,9 +31,10 @@
 /// **Blob pool** (task 18). `KYTHIRA_S3_PLACEMENT=pool` with
 /// `KYTHIRA_S3_BLOB_POOL` (`id@group[:weight],...`), and optionally
 /// `KYTHIRA_S3_BLOB_COPIES` and `KYTHIRA_S3_BLOB_WRITE_QUORUM`, is the
-/// layout a metadata node sets in the catalog when it leads; the change is
-/// a placement move (`s3_placement_mover.hpp`). `KYTHIRA_S3_PLACEMENT=
-/// co_located` moves back; unset leaves the catalog's map alone. Every node
+/// layout a new cluster starts with: the leading metadata node sets it in
+/// the catalog while the catalog has no map yet. Later changes go through
+/// the `placement` admin call (`s3_migration.hpp`, task 19), each a
+/// background placement move (`s3_placement_mover.hpp`). Every node
 /// that reads or writes chunks (front ends and metadata nodes) reaches the
 /// blob nodes at `KYTHIRA_S3_BLOB_ENDPOINTS`; a metadata node must be given
 /// one for each pool node but itself. `metadata` without `blobs`, and
@@ -139,6 +140,11 @@ struct node_config {
     /// listener's material.
     listen_address raft_listen;
 
+    /// The first start of a node joining a running index group (task 19):
+    /// it creates no group of its own and waits to be added as a learner
+    /// (an evacuation that names it as a target).
+    bool raft_join = false;
+
     [[nodiscard]] auto raft() const noexcept -> bool { return !raft_peers.empty(); }
 
     /// Where this node's chunk store lives (blobs role).
@@ -158,8 +164,8 @@ struct node_config {
     /// The CA bundle outbound HTTPS checks servers against.
     std::string outbound_ca = "/etc/ssl/certs/ca-certificates.crt";
 
-    /// The layout this node sets in the catalog when it leads (task 18):
-    /// `KYTHIRA_S3_PLACEMENT`. None leaves the catalog's map alone.
+    /// The layout a new cluster starts with (task 18):
+    /// `KYTHIRA_S3_PLACEMENT`. None leaves it co-located.
     std::optional<placement_map> placement;
     /// The blob nodes' internal listeners, (node id, "https://host:port").
     std::vector<std::pair<std::string, std::string>> blob_endpoints;
@@ -203,6 +209,10 @@ inline constexpr std::string_view node_env_help =
     "                                 Raft listener, this one included: the index\n"
     "                                 on Raft, kept in RocksDB (none: in process\n"
     "                                 and in memory, one metadata node)\n"
+    "  KYTHIRA_S3_RAFT_JOIN           1: this node joins a running index group;\n"
+    "                                 it waits to be added (an evacuate admin\n"
+    "                                 call naming it as a target) instead of\n"
+    "                                 starting a group of its own\n"
     "  KYTHIRA_S3_RAFT_LISTEN         Raft listener, host:port (0.0.0.0 at this\n"
     "                                 node's port in KYTHIRA_S3_RAFT_PEERS)\n"
     "  KYTHIRA_S3_DATA_DIR            chunks, and on a Raft member the index,\n"
@@ -219,10 +229,9 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_OUTBOUND_SESSION_TOKEN       replication are off)\n"
     "  KYTHIRA_S3_OUTBOUND_CA         CA bundle for outbound HTTPS\n"
     "                                 (/etc/ssl/certs/ca-certificates.crt)\n"
-    "  KYTHIRA_S3_PLACEMENT           pool or co_located: the chunk layout a\n"
-    "                                 metadata node sets in the catalog, which\n"
-    "                                 moves chunks in the background (none:\n"
-    "                                 leave the catalog's layout alone)\n"
+    "  KYTHIRA_S3_PLACEMENT           pool or co_located: the chunk layout a new\n"
+    "                                 cluster starts with (later changes: the\n"
+    "                                 placement admin call; none: co-located)\n"
     "  KYTHIRA_S3_BLOB_POOL           id@group[:weight],... of the pool's blob\n"
     "                                 nodes; copies spread over groups first\n"
     "  KYTHIRA_S3_BLOB_COPIES         copies of each chunk in the pool (3)\n"
@@ -352,27 +361,12 @@ template<typename Get>
     }
     m.rule = placement_rule::rendezvous;
     if (pool) {
-        for (const auto& item : split(*pool, ',')) {
-            const auto at = item.find('@');
-            const auto colon = item.find(':', at == std::string::npos ? 0 : at);
-            blob_node n;
-            n.id = item.substr(0, at);
-            n.group = at == std::string::npos
-                          ? std::string{}
-                          : item.substr(at + 1, colon == std::string::npos ? std::string::npos
-                                                                           : colon - at - 1);
-            if (colon != std::string::npos) {
-                const auto w = parse_count(std::string_view(item).substr(colon + 1));
-                if (!w || *w == 0 || *w > 1000) {
-                    return "KYTHIRA_S3_BLOB_POOL: weight in '" + item + "' must be 1 to 1000";
-                }
-                n.weight = static_cast<std::uint32_t>(*w);
-            }
-            if (at == std::string::npos || n.id.empty() || n.group.empty()) {
-                return "KYTHIRA_S3_BLOB_POOL: expected id@group[:weight], got '" + item + "'";
-            }
-            m.nodes.push_back(std::move(n));
+        std::string why;
+        auto nodes = parse_blob_pool(*pool, why);
+        if (!nodes) {
+            return "KYTHIRA_S3_BLOB_POOL: " + why;
         }
+        m.nodes = std::move(*nodes);
     }
     for (const auto& [name, value, field] :
          {std::tuple<std::string_view, const std::optional<std::string>&, std::uint32_t*>{
@@ -509,6 +503,12 @@ template<typename Get>
         if (c.raft_peers.empty()) {
             return std::string("KYTHIRA_S3_RAFT_PEERS: names no member");
         }
+    }
+    c.raft_join = d::truthy(get("KYTHIRA_S3_RAFT_JOIN"));
+    if (c.raft_join && c.raft_peers.empty()) {
+        return std::string(
+            "KYTHIRA_S3_RAFT_JOIN: joins the index group named by "
+            "KYTHIRA_S3_RAFT_PEERS, which is not set");
     }
     if (auto v = get("KYTHIRA_S3_RAFT_LISTEN")) {
         auto a = d::parse_listen(*v);

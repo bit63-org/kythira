@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +55,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -142,6 +144,54 @@ inline void validate(const placement_map& map) {
     if (map.nodes.size() < map.copies) {
         throw std::invalid_argument("s3 placement: fewer blob nodes than copies");
     }
+}
+
+/// A blob pool written as `id@group[:weight],...` (`KYTHIRA_S3_BLOB_POOL`
+/// and the `placement` admin call), or why it is not one.
+[[nodiscard]] inline auto parse_blob_pool(std::string_view text, std::string& why)
+    -> std::optional<std::vector<blob_node>> {
+    std::vector<blob_node> out;
+    while (!text.empty()) {
+        const auto comma = text.find(',');
+        auto item = text.substr(0, comma);
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+        while (!item.empty() && item.front() == ' ') {
+            item.remove_prefix(1);
+        }
+        while (!item.empty() && item.back() == ' ') {
+            item.remove_suffix(1);
+        }
+        if (item.empty()) {
+            continue;
+        }
+        const auto at = item.find('@');
+        if (at == std::string_view::npos || at == 0) {
+            why = "expected id@group[:weight], got '" + std::string(item) + "'";
+            return std::nullopt;
+        }
+        blob_node n;
+        n.id = std::string(item.substr(0, at));
+        auto rest = item.substr(at + 1);
+        const auto colon = rest.find(':');
+        n.group = std::string(rest.substr(0, colon));
+        if (n.group.empty()) {
+            why = "expected id@group[:weight], got '" + std::string(item) + "'";
+            return std::nullopt;
+        }
+        if (colon != std::string_view::npos) {
+            const auto w = rest.substr(colon + 1);
+            std::uint32_t value = 0;
+            const auto [p, ec] = std::from_chars(w.data(), w.data() + w.size(), value);
+            if (w.empty() || ec != std::errc{} || p != w.data() + w.size() || value == 0 ||
+                value > 1000) {
+                why = "weight in '" + std::string(item) + "' must be 1 to 1000";
+                return std::nullopt;
+            }
+            n.weight = value;
+        }
+        out.push_back(std::move(n));
+    }
+    return out;
 }
 
 /// Where `sha` goes. `owning_replicas` are the nodes holding the owning

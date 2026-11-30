@@ -27,6 +27,7 @@
 #include <kythira/s3/s3_authenticated_call.hpp>
 #include <kythira/s3/s3_gateway.hpp>
 #include <kythira/s3/s3_lifecycle.hpp>
+#include <kythira/s3/s3_migration.hpp>
 #include <kythira/s3/s3_node_config.hpp>
 #include <kythira/s3/s3_notifications.hpp>
 #include <kythira/s3/s3_outbound.hpp>
@@ -49,6 +50,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
+#include <mutex>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -258,6 +261,76 @@ using route_handler = std::function<std::pair<unsigned, std::string>(
     return c;
 }
 
+/// Every node's chunk access a placement may name, by node id: this
+/// node's store, the metadata nodes' (co-located) and the blob nodes' (a
+/// pool). Members learned at run time (an evacuation's target, task 19)
+/// are added while the data path reads it, so lookups lock; what is added
+/// stays put, so a pointer handed out remains good.
+class copy_set {
+public:
+    explicit copy_set(kythira::mtls::client_config client) : _client(std::move(client)) {}
+
+    void add_local(const std::string& id, kythira::local_chunk_access& local) {
+        const std::scoped_lock lock(_mutex);
+        if (find_locked(id) == nullptr) {
+            _copies.emplace_back(id, local);
+            _inventories.push_back(std::make_unique<s3::chunk_inventory>(id, local));
+        }
+    }
+
+    /// Adds `id` at `url` unless it is known already.
+    void add_remote(const std::string& id, const std::string& url) {
+        const std::scoped_lock lock(_mutex);
+        if (find_locked(id) != nullptr) {
+            return;
+        }
+        _remotes.push_back(std::make_unique<kythira::remote_chunk_access>(
+            _client, url, kythira::chunk_store_options{}._max_chunk_bytes));
+        _copies.emplace_back(id, *_remotes.back());
+        _inventories.push_back(std::make_unique<s3::chunk_inventory>(id, *_remotes.back()));
+    }
+
+    [[nodiscard]] auto find(std::string_view id) const -> const s3::chunk_copy* {
+        const std::scoped_lock lock(_mutex);
+        return find_locked(id);
+    }
+
+    [[nodiscard]] auto inventories() const -> std::vector<const s3::chunk_inventory*> {
+        const std::scoped_lock lock(_mutex);
+        std::vector<const s3::chunk_inventory*> out;
+        out.reserve(_inventories.size());
+        for (const auto& i : _inventories) {
+            out.push_back(i.get());
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto empty() const -> bool {
+        const std::scoped_lock lock(_mutex);
+        return _copies.empty();
+    }
+
+    [[nodiscard]] auto resolver() const -> s3::copy_resolver {
+        return [this](std::string_view id) { return find(id); };
+    }
+
+private:
+    [[nodiscard]] auto find_locked(std::string_view id) const -> const s3::chunk_copy* {
+        for (const auto& c : _copies) {
+            if (c.node() == id) {
+                return &c;
+            }
+        }
+        return nullptr;
+    }
+
+    kythira::mtls::client_config _client;
+    mutable std::mutex _mutex;
+    std::vector<std::unique_ptr<kythira::remote_chunk_access>> _remotes;
+    std::deque<s3::chunk_copy> _copies;
+    std::vector<std::unique_ptr<s3::chunk_inventory>> _inventories;
+};
+
 class node {
 public:
     explicit node(const s3::node_config& cfg) : _cfg(cfg) {}
@@ -318,6 +391,15 @@ public:
                                         std::string_view body) {
                 return server->handle(method, target, body);
             };
+            if constexpr (s3::placement_access<M>) {
+                auto admin = std::make_shared<s3::admin_server<M>>(
+                    meta, _evacuation,
+                    [this](const s3::placement_map& m) { return unreachable_in(m); });
+                _admin_routes = [admin](std::string_view method, std::string_view target,
+                                        std::string_view body) {
+                    return admin->handle(method, target, body);
+                };
+            }
         }
         _group_routes = std::move(group_routes);
         if (_cfg.roles.has(s3::role::front_end)) {
@@ -338,6 +420,47 @@ public:
                             (_cfg.raft() ? ", index on Raft with " +
                                                std::to_string(_cfg.raft_peers.size()) + " members"
                                          : ""));
+    }
+
+    /// The index group's members now, for co-located placement (a Raft
+    /// member's group changes as nodes join and are evacuated). Set before
+    /// `start_with`; unset uses the settings' members.
+    void set_replicas_source(std::function<std::vector<std::string>()> source) {
+        _replicas_source = std::move(source);
+    }
+
+    /// The evacuation admin calls, which the Raft module provides. Set
+    /// before `start_with`.
+    void set_evacuation(s3::evacuation_hooks hooks) { _evacuation = std::move(hooks); }
+
+    /// A metadata node learned at run time (an evacuation's target): its
+    /// chunk store joins the ones co-located placement may name.
+    void learn_member(const std::string& id, const std::string& url) {
+        if (id != _cfg.node_id) {
+            _copies.add_remote(id, url);
+        }
+    }
+
+    /// Whether every live chunk is placed on `voters`, as this node's last
+    /// sweeper pass found: true when that pass placed co-located chunks on
+    /// exactly these replicas and found every chunk on each of them, every
+    /// node answering, or when chunks live in a blob pool and so do not
+    /// follow the replicas. An evacuation removes a replica only then
+    /// (`s3_module.hpp`), so the replica leaves no chunk behind that the
+    /// group's other replicas lack. False before this node's first pass
+    /// (it runs on the leader only).
+    [[nodiscard]] auto chunks_placed_on(std::vector<std::string> voters) const -> bool {
+        const std::scoped_lock lock(_pass_mutex);
+        if (!_last_pass) {
+            return false;
+        }
+        if (_last_pass->rule == s3::placement_rule::rendezvous) {
+            return true;
+        }
+        auto used = _last_pass->replicas;
+        std::ranges::sort(used);
+        std::ranges::sort(voters);
+        return _last_pass->placed && used == voters;
     }
 
     /// Stops taking requests (the workers and every listener).
@@ -496,45 +619,50 @@ private:
             s3::notification_sink(s3::notification_api_sink(s3::make_event_api_call(_outbound)));
     }
 
-    /// Every node's chunk access a placement may name: this node's store,
-    /// the metadata nodes' (co-located) and the blob nodes' (a pool).
-    void add_copy(const std::string& id, const std::string& url) {
-        if (id == _cfg.node_id && _local_chunks) {
-            return;  // this node's own store, in process
-        }
-        if (std::ranges::any_of(_copies, [&](const s3::chunk_copy& c) { return c.node() == id; })) {
-            return;
-        }
-        _remote_chunks.push_back(std::make_unique<kythira::remote_chunk_access>(
-            internal_client_config(_cfg), url, kythira::chunk_store_options{}._max_chunk_bytes));
-        _copies.emplace_back(id, *_remote_chunks.back());
-        _inventories.push_back(std::make_unique<s3::chunk_inventory>(id, *_remote_chunks.back()));
-    }
-
     void build_data_path(s3::placement_view::fetch_fn fetch) {
         if (!_cfg.roles.has(s3::role::front_end) && !_cfg.roles.has(s3::role::data)) {
             return;
         }
         if (_local_chunks) {
-            _copies.emplace_back(_cfg.node_id, *_local_chunks);
-            _inventories.push_back(
-                std::make_unique<s3::chunk_inventory>(_cfg.node_id, *_local_chunks));
+            _copies.add_local(_cfg.node_id, *_local_chunks);
         }
         for (const auto& [id, url] : _cfg.metadata_endpoints) {
-            add_copy(id, url);
+            if (id != _cfg.node_id || !_local_chunks) {
+                _copies.add_remote(id, url);
+            }
         }
         for (const auto& [id, url] : _cfg.blob_endpoints) {
-            add_copy(id, url);
+            if (id != _cfg.node_id || !_local_chunks) {
+                _copies.add_remote(id, url);
+            }
         }
-        _replicas = replicas();
-        _view =
-            std::make_unique<s3::placement_view>(std::move(fetch), _replicas, placement_refresh_ms);
+        // Not named `replicas`: that would hide the member function inside
+        // its own initializer.
+        s3::placement_view::replicas_fn members = [fixed = replicas()] { return fixed; };
+        if (_replicas_source) {
+            members = _replicas_source;
+        }
+        _view = std::make_unique<s3::placement_view>(std::move(fetch), std::move(members),
+                                                     placement_refresh_ms);
         _data = std::make_unique<s3::data_path>(
-            _view->writes(), s3::resolver_for(_copies), s3::data_path_options{},
+            _view->writes(), _copies.resolver(), s3::data_path_options{},
             [](const s3::chunk_event& e) {
                 log_line(true, "chunk copy on " + e.node + (e.repaired ? " repaired" : " missing"));
             });
         _data->set_read_placement(_view->reads());
+    }
+
+    /// Why this node could not use `map`: a pool node it has no way to
+    /// reach (`KYTHIRA_S3_BLOB_ENDPOINTS`), or nullopt.
+    [[nodiscard]] auto unreachable_in(const s3::placement_map& map) const
+        -> std::optional<std::string> {
+        for (const auto& n : map.nodes) {
+            if (_copies.find(n.id) == nullptr) {
+                return "this node cannot reach blob node " + n.id +
+                       ": give every node its KYTHIRA_S3_BLOB_ENDPOINTS entry first";
+            }
+        }
+        return std::nullopt;
     }
 
     void start_internal() {
@@ -605,6 +733,11 @@ private:
         }
         if (target.starts_with(s3::group_route_prefix)) {
             return binary(_group_routes, "this node is not a member of an index group\n");
+        }
+        if (target.starts_with(s3::admin_route_prefix)) {
+            auto res = binary(_admin_routes, "this node has no metadata role\n");
+            res.set(http::field::content_type, "application/json");
+            return res;
         }
         if (kythira::chunk_service::owns(target) && _chunk_service) {
             if (auto res = _chunk_service->handle(req, ctx)) {
@@ -820,7 +953,7 @@ private:
                                                    : std::to_string(r.failures) + " failures";
                         }});
         if constexpr (s3::placement_access<M>) {
-            if (!_inventories.empty()) {
+            if (!_copies.empty()) {
                 start_mover(meta, jobs, every);
             }
         }
@@ -863,22 +996,18 @@ private:
         so.grace_ms = grace_ms();
         so.max_write_ms = max_write_ms();
         auto sweeper = std::make_shared<s3::chunk_sweeper<M>>(
-            meta,
-            [this] {
-                std::vector<const s3::chunk_inventory*> out;
-                for (const auto& i : _inventories) {
-                    out.push_back(i.get());
-                }
-                return out;
-            },
-            _view->writes(), so);
+            meta, [this] { return _copies.inventories(); }, _view->writes(), so);
         s3::placement_mover_options mo;
-        mo.desired = _cfg.placement;
+        mo.initial = _cfg.placement;
         mo.settle_ms = 2 * placement_refresh_ms + s3::chunk_clock_skew_ms;
         mo.max_write_ms = max_write_ms();
         auto mover = std::make_shared<s3::placement_mover<M>>(meta, *sweeper, *_view, mo);
-        jobs.push_back({"sweeper", every, [sweeper, mover] {
+        jobs.push_back({"sweeper", every, [this, sweeper, mover] {
                             const auto r = mover->run();
+                            {
+                                const std::scoped_lock lock(_pass_mutex);
+                                _last_pass = chunk_pass{r.rule, r.replicas, r.sweep.placed()};
+                            }
                             std::string out;
                             const auto add = [&out](const std::string& part) {
                                 out += (out.empty() ? "" : ", ") + part;
@@ -906,14 +1035,23 @@ private:
     /// copies two of these (and the clock allowance) after it starts.
     static constexpr std::uint64_t placement_refresh_ms = 5000;
 
+    /// What this node's last sweeper pass found (it runs on the leader).
+    struct chunk_pass {
+        s3::placement_rule rule = s3::placement_rule::co_located;
+        std::vector<std::string> replicas;
+        bool placed = false;
+    };
+    mutable std::mutex _pass_mutex;
+    std::optional<chunk_pass> _last_pass;
+
     const s3::node_config& _cfg;
     std::unique_ptr<kythira::chunk_store> _store;
     std::unique_ptr<kythira::local_chunk_access> _local_chunks;
     std::unique_ptr<kythira::chunk_service> _chunk_service;
-    std::vector<std::unique_ptr<kythira::remote_chunk_access>> _remote_chunks;
-    std::vector<s3::chunk_copy> _copies;
-    std::vector<std::unique_ptr<s3::chunk_inventory>> _inventories;
-    std::vector<std::string> _replicas;
+    copy_set _copies{internal_client_config(_cfg)};
+    std::function<std::vector<std::string>()> _replicas_source;
+    s3::evacuation_hooks _evacuation;
+    route_handler _admin_routes;
     std::unique_ptr<s3::placement_view> _view;
     std::unique_ptr<s3::data_path> _data;
 

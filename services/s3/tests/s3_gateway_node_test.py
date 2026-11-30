@@ -28,8 +28,13 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               midway through a body committing nothing (task 17b).
   pool        a metadata node without blobs over three blob nodes (blobs
               alone): the node sets the pool in the catalog, chunks land
-              on the blob nodes only, and with one blob node down reads
-              and writes go on (two of three copies are the quorum).
+              on the blob nodes only; the placement admin call moves the
+              chunks off one blob node with reads and writes going on, and
+              with that node stopped everything still reads (task 19).
+  evacuate    (with Raft) a fourth member joining a running group and the
+              third evacuated onto it through the admin call: the index and
+              the chunks follow, and the group keeps its majority without
+              the evacuee (task 19).
   raft        three co-located members running the index on Raft (where
               the binary was built with RocksDB, which its --help says) and
               a front end naming all three: objects written through one
@@ -50,6 +55,7 @@ import fcntl
 import hashlib
 import hmac
 import http.client
+import json
 import os
 import random
 import shutil
@@ -455,6 +461,25 @@ def internal_call(port, ca, cert, path):
         conn.close()
 
 
+def admin_call(port, ca, cert, method, call, body=None):
+    """A live migration admin call (task 19) with a metadata identity."""
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.load_cert_chain(cert[0], cert[1])
+    conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=30)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        conn.request(method, "/_kythira/s3/admin/v1/" + call, body=data,
+                     headers={"Content-Type": "application/json"})
+        res = conn.getresponse()
+        text = res.read()
+        try:
+            return res.status, json.loads(text)
+        except ValueError:
+            return res.status, text
+    finally:
+        conn.close()
+
+
 def split(binary, work):
     print("split: metadata,blobs behind gateway,front_end")
     if shutil.which("openssl") is None:
@@ -645,9 +670,11 @@ def blob_pool(binary, work):
                 "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
                 "KYTHIRA_S3_DATA_DIR": os.path.join(work, "pool-" + name)}
 
-    port = free_port()
+    port, meta_internal = free_port(), free_port()
     meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "gateway,front_end,metadata",
                 "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{meta_internal}",
+                "KYTHIRA_S3_SWEEP_GRACE_SECONDS": "30",
                 "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
                 "KYTHIRA_S3_STATIC_KEYS_FILE": keys_file(work),
                 "KYTHIRA_S3_PLACEMENT": "pool",
@@ -682,6 +709,32 @@ def blob_pool(binary, work):
               "the metadata node stores no chunks")
         object_round_trip(port, "pool2")
 
+        # The placement switch (task 19): b2 leaves the pool. Reads go on
+        # while the chunks move, and once the move is done b2 is not needed.
+        status, st = admin_call(meta_internal, ca, certs["meta"], "GET", "placement")
+        check(status == 200 and st["rule"] == "pool" and st["epoch"] == 1,
+              "GET placement shows the pool the node set")
+        # The first layout was itself a move (from the default); the next
+        # switch waits for it.
+        until("the move to the first layout finishes",
+              lambda: not admin_call(meta_internal, ca, certs["meta"], "GET",
+                                     "placement")[1]["moving"], budget=120)
+        status, st = admin_call(meta_internal, ca, certs["meta"], "POST", "placement",
+                                {"rule": "pool", "pool": "b1@r1,b3@r3", "copies": 2,
+                                 "write_quorum": 2})
+        check(status == 200 and st["epoch"] == 2 and st["moving"],
+              "POST placement starts a move to a pool without b2")
+        status, _ = admin_call(meta_internal, ca, certs["meta"], "POST", "placement",
+                               {"rule": "pool", "pool": "b1@r1,b2@r2,b3@r3"})
+        check(status == 409, "a second switch waits for the move to finish")
+        during = os.urandom(MIB)
+        status, _, _ = request(port, "PUT", "/pool/during", during)
+        check(status == 200, "a write during the move goes to the new pool")
+        check(request(port, "GET", "/pool/first")[2] == payload, "reads go on during the move")
+        until("the move finishes",
+              lambda: not admin_call(meta_internal, ca, certs["meta"], "GET",
+                                     "placement")[1]["moving"], budget=120)
+
         procs["b2"].terminate()
         procs["b2"].wait(timeout=30)
         status, _, data = request(port, "GET", "/pool/first")
@@ -691,6 +744,8 @@ def blob_pool(binary, work):
         check(status == 200, "with b2 down a write still reaches its quorum of two")
         status, _, data = request(port, "GET", "/pool/second")
         check(status == 200 and data == second, "and reads back")
+        check(request(port, "GET", "/pool/during")[2] == during,
+              "the object written during the move reads back without b2")
     finally:
         for p in procs.values():
             if p.poll() is None:
@@ -865,6 +920,104 @@ def raft_cluster(binary, work):
                     p.kill()
 
 
+def raft_evacuation(binary, work):
+    print("evacuate: a fourth member joins and the third is evacuated")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    ids = ("1", "2", "3", "4")
+    every = "gateway,front_end,data,segments"
+    ca, certs = make_certs(work, tuple((i, every) for i in ids), cluster="evac")
+    keys = keys_file(work)
+    api = {i: free_port() for i in ids}
+    internal = {i: free_port() for i in ids}
+    raft = {i: free_port() for i in ids}
+
+    def member_env(i, members):
+        return {
+            "KYTHIRA_S3_NODE_ID": i,
+            "KYTHIRA_S3_CLUSTER": "evac",
+            "KYTHIRA_S3_LISTEN": f"127.0.0.1:{api[i]}",
+            "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+            "KYTHIRA_S3_STATIC_KEYS_FILE": keys,
+            "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[i]}",
+            "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[i][0],
+            "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[i][1],
+            "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+            "KYTHIRA_S3_RAFT_PEERS": ",".join(f"{m}=127.0.0.1:{raft[m]}" for m in members),
+            "KYTHIRA_S3_RAFT_LISTEN": f"127.0.0.1:{raft[i]}",
+            "KYTHIRA_S3_METADATA_ENDPOINTS": ",".join(
+                f"{m}=https://127.0.0.1:{internal[m]}" for m in members),
+            "KYTHIRA_S3_WORKER_INTERVAL_SECONDS": "1",
+            "KYTHIRA_S3_DATA_DIR": os.path.join(work, f"evac-{i}"),
+        }
+
+    procs = {}
+
+    def get(i, key):
+        status, _, data = request(api[i], "GET", f"/moving/{key}")
+        return status, data
+
+    def evac(call="evacuate", method="GET", body=None, at="1"):
+        return admin_call(internal[at], ca, certs[at], method, call, body)
+
+    try:
+        for i in ("1", "2", "3"):
+            procs[i] = start(binary, member_env(i, ("1", "2", "3")),
+                             os.path.join(work, f"evac-{i}.log"))
+        for i in ("1", "2", "3"):
+            wait_for(api[i], procs[i], f"member {i}")
+        until("the members elect a leader and CreateBucket succeeds",
+              lambda: request(api["1"], "PUT", "/moving")[0] == 200)
+        objects = {f"o{n}": os.urandom(100_000 + n) for n in range(4)}
+        for key, body in objects.items():
+            status, _, _ = request(api["2"], "PUT", f"/moving/{key}", body)
+            check(status == 200, f"PutObject {key}")
+
+        # Member 4 joins: it knows every member, and waits to be added.
+        procs["4"] = start(binary, {**member_env("4", ids), "KYTHIRA_S3_RAFT_JOIN": "1"},
+                           os.path.join(work, "evac-4.log"))
+        wait_for(api["4"], procs["4"], "member 4")
+        status, body = evac(method="POST", body={
+            "node": "3", "replicas": 3,
+            "targets": [{"id": "4", "raft": f"127.0.0.1:{raft['4']}",
+                         "internal": f"https://127.0.0.1:{internal['4']}"}]})
+        check(status == 200 and body["started"], "POST evacuate starts the job")
+        check(sorted(body["passed_to"]) == ["2", "3", "4"],
+              f"the member that took the call passed it on to the others ({body})")
+        until("the index group moves off member 3 onto member 4",
+              lambda: evac()[1].get("done") and evac()[1]["voters"] and
+              sorted(evac()[1]["voters"]) == ["1", "2", "4"], budget=90)
+        for key, body in objects.items():
+            until(f"member 4 reads {key}", lambda: get("4", key) == (200, body))
+        during = os.urandom(120_000)
+        status, _, _ = request(api["4"], "PUT", "/moving/after", during)
+        check(status == 200, "PutObject through member 4")
+
+        # Member 3 is gone from the group: with it stopped and member 2 too,
+        # members 1 and 4 are still a majority of the three voters.
+        procs["3"].terminate()
+        procs["3"].wait(timeout=30)
+        until("the chunks reach member 4's store (placement repair)",
+              lambda: stored_bytes(os.path.join(work, "evac-4", "blobs")) >=
+              sum(len(b) for b in objects.values()), budget=60)
+        procs["2"].terminate()
+        procs["2"].wait(timeout=30)
+        last = os.urandom(80_000)
+        until("with members 2 and 3 stopped, members 1 and 4 still take writes",
+              lambda: request(api["1"], "PUT", "/moving/last", last)[0] == 200, budget=60)
+        for key, body in list(objects.items()) + [("after", during), ("last", last)]:
+            check(get("4", key) == (200, body), f"member 4 reads {key} with 2 and 3 stopped")
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
 def refused_layouts(binary, work):
     print("layouts refused at start")
     for env, needle in (
@@ -897,6 +1050,7 @@ def main():
         help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
         if b"runs the index on Raft" in help_text:
             raft_cluster(binary, work)
+            raft_evacuation(binary, work)
         else:
             print("raft: skipped (this build has no RocksDB)")
     except (Failure, RuntimeError, OSError, subprocess.SubprocessError) as e:

@@ -644,11 +644,39 @@ builds it to that design). Each task is one PR unless noted.
     possible third rule; nothing assumes copies are whole chunks beyond
     `place()` and the sweeper's copy step.
 
-- [ ] 19. Migration operations
+- [x] 19. Migration operations
   - `evacuate` for metadata; placement switch co-located to pool and back
   - Index group membership changes through Raft (a metadata node joining
     or leaving the `KYTHIRA_S3_RAFT_PEERS` group), moved here from task 16a
   - _Requirements: 16.1-16.3_
+  - Done: admin calls on a metadata node's internal listener under
+    `/_kythira/s3/admin/v1/` (`s3_migration.hpp`; metadata identities
+    only): `GET`/`POST placement` switches the chunk layout (pool to
+    co-located and back, or a different pool) by setting a new map against
+    the epoch, which the leader's placement mover then carries out; a map
+    naming a blob node this node cannot reach is refused. `KYTHIRA_S3_
+    PLACEMENT` became a new cluster's first layout only (proposed while
+    the catalog is at epoch 0), so settings never undo an operator's
+    switch. `POST evacuate` (with `GET` status and `evacuate/cancel`) runs
+    core `replica_evacuator` on the index group: learner, promote,
+    leadership transfer, remove; the member that takes the call passes it
+    to the others, every member runs the job, the leader acts. A target's
+    Raft address and internal listener make it reachable without
+    restarting the members. A joining node starts once with
+    `KYTHIRA_S3_RAFT_JOIN=1`: no group of its own, its replica created when
+    the leader first contacts it as a learner. Co-located placement now
+    follows the group's live voters, and chunk access for a learned member
+    is added at run time (`copy_set`), so the sweeper copies each chunk to
+    the new member and releases the evacuee's copies. Stateless roles move
+    with a drain and a restart (16.1). Tests: `s3_migration_test`
+    (requests, the placement switch against the epoch, evacuation only on
+    Raft, route rules), the placement move test's "and back" now through
+    the switch, and in `s3_gateway_node_test` a pool switch with reads and
+    writes going on and a fourth member joining while the third is
+    evacuated (the group then keeps its majority without the evacuee).
+    After an evacuation, the members' `KYTHIRA_S3_RAFT_PEERS` and
+    `KYTHIRA_S3_METADATA_ENDPOINTS` (and front ends' endpoints) should be
+    updated for their next restart.
 
 - [ ] 20. Migration path tests
   - One test per path in both directions under PUT, GET, multipart and
