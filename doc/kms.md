@@ -63,7 +63,9 @@ says otherwise (`.kiro/specs/kms-independent-layers/`):
   passed.
 
 A data node's ready line says `roles=data members=N`; a front end without
-`data` says `data_nodes=N`.
+`data` says `data_nodes=N`. `services/kms/doc/independent-layers.md` has
+the secrets each layer holds, sizing for each layer and the migration
+runbook.
 
 ### Moving between layouts
 
