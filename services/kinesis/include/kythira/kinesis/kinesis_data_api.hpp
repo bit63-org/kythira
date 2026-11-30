@@ -1062,8 +1062,16 @@ private:
             build(w, std::optional{ref});
             const auto body = data_api_detail::to_string(w.take());
             bool reroute = false;
-            for (const auto& node :
-                 write ? _routes.write_targets(key) : _routes.read_targets(key)) {
+            // Each node at most once a round. A not-leader answer puts the
+            // leader it names next, suspect or not (see below).
+            auto targets = write ? _routes.write_targets(key) : _routes.read_targets(key);
+            std::vector<std::string> tried;
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                const auto node = targets[i];
+                if (std::ranges::find(tried, node) != tried.end()) {
+                    continue;
+                }
+                tried.push_back(node);
                 const auto address = _routes.address_of(node);
                 if (!address) {
                     note(node, "-", "no address");
@@ -1098,8 +1106,24 @@ private:
                         trail += " hint=" + hint.value_or("none");
                     }
                     _routes.on_not_leader(route->_group_id, hint);
+                    // Nothing was proposed, so the round goes on: to the
+                    // leader named, next, when this cache has its address
+                    // and has not tried it yet, else to the route's other
+                    // replicas. The named leader is tried even when it is
+                    // suspect: the cache puts suspect nodes last, so a
+                    // round that stopped here sent every retry in the
+                    // suspect window to the same follower, which named
+                    // the same leader again, and the call failed without
+                    // the leader ever being asked. A round that stopped on
+                    // a hint with no address fared no better: the row was
+                    // dropped, and the routes asked again from that
+                    // follower put it first again.
+                    if (hint && std::ranges::find(tried, *hint) == tried.end() &&
+                        _routes.address_of(*hint)) {
+                        targets.insert(targets.begin() + static_cast<std::ptrdiff_t>(i) + 1, *hint);
+                    }
                     reroute = true;
-                    break;
+                    continue;
                 }
                 if (code == data_api::k_stale_route) {
                     count([](remote_data_stats& s) { ++s._stale_route; });
@@ -1309,9 +1333,12 @@ template<typename Host, typename RaftCluster, typename Local>
     // keep trying a replica that left, so every row this node holds a
     // replica of takes its voters and learners from that replica. A joint
     // configuration is in transit: the map's set stays until it lands.
-    // The leader hint stays this node when it leads, as before: a
-    // follower's last-known leader may be stale, and a not-leader answer
-    // names the leader anyway.
+    // The leader hint is this node when it leads, else the leader its
+    // replica knows. A follower's known leader may be stale, which costs
+    // one not-leader bounce; naming none sent every write to the first
+    // voter, and when that voter's not-leader hint named a node the front
+    // end had no address for, it dropped the route, asked the same voter
+    // again and never reached the leader.
     const auto current = [&host](auto row) {
         auto* n = host.group_node(row._group_id);
         if (n == nullptr) {
@@ -1323,6 +1350,8 @@ template<typename Host, typename RaftCluster, typename Local>
         }
         if (n->is_leader()) {
             row._leader_hint = host.node_id();
+        } else if (auto leader = n->known_leader()) {
+            row._leader_hint = std::move(leader);
         }
         return row;
     };
@@ -1389,19 +1418,20 @@ template<typename Host, typename RaftCluster, typename Local>
                     address_of = std::move(address_of)](const shard_range<std::string>& range) {
         data_route_cache::routes_reply reply;
         const auto map = host.shard_map_snapshot();
-        std::vector<typename std::remove_cvref_t<decltype(map)>::descriptor_type> rows;
-        for (const auto& row : routes_answer(map, range)) {
-            rows.push_back(current(row));
-        }
+        // Every node a front end may be sent to is named with its address:
+        // the row's voters and learners and its leader, which a follower's
+        // replica may know before its membership names it. A hint naming a
+        // node the front end has no address for leaves it no way there.
         std::vector<node_type> named;
-        for (const auto& row : rows) {
+        for (const auto& mapped : routes_answer(map, range)) {
+            const auto row = current(mapped);
+            for (const auto* nodes : {&row._voters, &row._learners}) {
+                named.insert(named.end(), nodes->begin(), nodes->end());
+            }
+            if (row._leader_hint) {
+                named.push_back(*row._leader_hint);
+            }
             reply.routes.push_back(to_route(row));
-            for (const auto& n : row._voters) {
-                named.push_back(n);
-            }
-            for (const auto& n : row._learners) {
-                named.push_back(n);
-            }
         }
         std::ranges::sort(named);
         named.erase(std::unique(named.begin(), named.end()), named.end());

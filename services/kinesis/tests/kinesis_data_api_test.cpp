@@ -737,8 +737,12 @@ struct membership_stub {
 struct replica_stub {
     membership_stub _membership;
     bool _leader = false;
+    std::optional<kythira::host_node_id> _known_leader;
     [[nodiscard]] auto current_membership() const -> membership_stub { return _membership; }
     [[nodiscard]] auto is_leader() const -> bool { return _leader; }
+    [[nodiscard]] auto known_leader() const -> std::optional<kythira::host_node_id> {
+        return _known_leader;
+    }
 };
 
 struct host_stub {
@@ -806,8 +810,7 @@ BOOST_AUTO_TEST_CASE(routes_name_the_replicas_a_group_has_now_not_the_ones_it_wa
     BOOST_REQUIRE(reply.routes.size() == 1U);
     const auto& row = reply.routes.front();
     BOOST_TEST((row._voters == std::vector<std::string>{"2", "3", "4"}));
-    // A follower names no leader (a not-leader answer hints it); a leader
-    // names itself.
+    // A follower that knows no leader names none; a leader names itself.
     BOOST_TEST(!row._leader_hint.has_value());
     const auto named_4 = std::ranges::find_if(
         reply.addresses, [](const auto& a) { return a.first == "4" && a.second == "kin-4:4567"; });
@@ -836,4 +839,70 @@ BOOST_AUTO_TEST_CASE(routes_name_the_replicas_a_group_has_now_not_the_ones_it_wa
     const auto bare = deps._routes({}).routes.front();
     BOOST_TEST((bare._voters == std::vector<std::string>{"1", "2", "3"}));
     BOOST_TEST(!bare._leader_hint.has_value());
+}
+
+// A follower names the leader its replica knows, with the leader's address,
+// even while its membership does not list it yet (a joint configuration in
+// transit keeps the map's set). Before, a follower named no leader, every
+// write went to the first voter, and a not-leader hint naming a node the
+// front end had no address for sent it back to that voter for good.
+BOOST_AUTO_TEST_CASE(a_follower_names_the_leader_it_knows_and_where_it_is) {
+    host_stub host;
+    host._map = host_stub::map_type::single_shard(7, {id(1), id(2), id(3)});
+    host._replicas[7] = replica_stub{
+        ._membership = {.voters = {id(1), id(2), id(3)}, .joint = true}, ._known_leader = id(4)};
+    cluster_stub cluster;
+    kin::remote_data_access local({}, [](const std::string&, std::string_view, std::string) {
+        return std::optional<std::pair<unsigned, std::string>>{};
+    });
+    const auto deps = kin::data_api_deps_over(
+        host, cluster, local, [](const kythira::host_node_id& n) -> std::optional<std::string> {
+            return "kin-" + kythira::host_node_id_text(n) + ":4567";
+        });
+
+    const auto reply = deps._routes({});
+    BOOST_REQUIRE(reply.routes.size() == 1U);
+    BOOST_TEST((reply.routes.front()._voters == std::vector<std::string>{"1", "2", "3"}));
+    BOOST_TEST((reply.routes.front()._leader_hint == std::optional<std::string>("4")));
+    BOOST_TEST((std::ranges::any_of(reply.addresses, [](const auto& a) {
+        return a.first == "4" && a.second == "kin-4:4567";
+    })));
+
+    // A stale-route answer carries the same hint.
+    const auto stale = deps._check("k", kin::route_ref{._group = 8, ._epoch = {}});
+    BOOST_REQUIRE((stale._kind == kythira::route_check_kind::stale));
+    BOOST_TEST((stale._route->_leader_hint == std::optional<std::string>("4")));
+}
+
+// The leader went suspect (one call to it failed) and came straight back.
+// The cache puts suspect nodes last, so each round began at a follower,
+// which answered not leader and named the leader. The round used to stop
+// there: every retry in the suspect window went to that follower and the
+// call failed without the leader being asked. Now the named leader is
+// tried next in the same round.
+BOOST_AUTO_TEST_CASE(a_write_follows_a_not_leader_hint_to_a_suspect_leader) {
+    std::int64_t clock = 1'762'776'000'000;
+    layout l(clock);
+    l.add_node("d1");
+    l.add_node("d2");
+    auto& d3 = l.add_node("d3");
+    l.add_group(1, range(std::nullopt, std::nullopt), "d3", {"d1", "d2", "d3"}, std::nullopt);
+
+    front_end_only f(l);
+    f.ok("CreateStream", {{"StreamName", "s"}, {"ShardCount", 1}});
+    const auto put = [&f] {
+        return f.call("PutRecord", {{"StreamName", "s"}, {"PartitionKey", "a"}, {"Data", "eA=="}});
+    };
+    BOOST_TEST(put().status == 200U);
+
+    d3._down = true;
+    BOOST_TEST(put().status != 200U);
+    const auto unreachable = f.data.stats()._unreachable;
+    d3._down = false;
+    // Within the suspect window (5 s by default): d1 says "d3 leads", and
+    // d3 is asked next.
+    const auto d3_before = d3._proposals_here.load();
+    BOOST_TEST(put().status == 200U);
+    BOOST_TEST(d3._proposals_here.load() == d3_before + 1U);
+    BOOST_TEST(f.data.stats()._unreachable == unreachable);
 }
