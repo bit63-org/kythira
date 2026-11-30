@@ -270,9 +270,10 @@ public:
     [[nodiscard]] auto module() const -> module_type& { return *_module; }
 
     /// One signed query-protocol call.
+    /// `action` signed with `secret` (the admin key's by default).
     auto call(std::string_view action,
-              const std::vector<std::pair<std::string, std::string>>& in = {})
-        -> http::response<http::string_body> {
+              const std::vector<std::pair<std::string, std::string>>& in = {},
+              std::string_view secret = k_secret) -> http::response<http::string_body> {
         std::string body = "Action=" + std::string(action) + "&Version=2010-03-31";
         for (const auto& [k, v] : in) {
             body += "&" + form_escape(k) + "=" + form_escape(v);
@@ -295,7 +296,7 @@ public:
         BOOST_REQUIRE_MESSAGE(parsed.has_value(), parsed.error().message);
         auto& auth = signing.back().second;
         auth.replace(auth.size() - 64, 64,
-                     sv4::compute_signature(*parsed, sv4::derive_signing_key(k_secret, scope)));
+                     sv4::compute_signature(*parsed, sv4::derive_signing_key(secret, scope)));
         return send(port(), http::verb::post, "/", signing, body);
     }
 
@@ -503,16 +504,18 @@ BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
     BOOST_TEST(hook.wait(4).size() == 4U);
 }
 
-BOOST_AUTO_TEST_CASE(an_api_node_serves_clients_from_data_nodes_apart) {
-    // Three data nodes hold the group and deliver; a fourth runs the
-    // gateway and front end with no replica, reaching them over
-    // SNS_DATA_ENDPOINTS. Every link names the API node, which serves the
-    // shared certificate.
+BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
+    // Three data nodes hold the group and deliver; a fourth runs the front
+    // end with no replica, reaching them over SNS_DATA_ENDPOINTS; a fifth,
+    // the gateway, checks each client's signature and hands the request to
+    // the front end over SNS_FRONT_END_ENDPOINTS. Every link names the
+    // gateway, which passes the unsigned GETs on whole.
     temp_dir dir;
     write_signing_key(dir);
-    const auto raft = kythira::testing::free_port_block(4);
-    const auto api = kythira::testing::free_port_block(4);
-    const auto public_url = "http://127.0.0.1:" + std::to_string(api + 3);
+    const auto raft = kythira::testing::free_port_block(5);
+    const auto api = kythira::testing::free_port_block(5);
+    const auto front_url = "http://127.0.0.1:" + std::to_string(api + 3);
+    const auto public_url = "http://127.0.0.1:" + std::to_string(api + 4);
     std::string peers;
     std::string endpoints;
     std::string data_urls;
@@ -546,12 +549,23 @@ BOOST_AUTO_TEST_CASE(an_api_node_serves_clients_from_data_nodes_apart) {
     }
     auto api_env = with_common(base_env(dir, "4", static_cast<std::uint16_t>(raft + 3),
                                         static_cast<std::uint16_t>(api + 3)));
-    api_env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
+    api_env["KYTHIRA_SNS_ROLES"] = "front_end";
     api_env["SNS_DATA_ENDPOINTS"] = data_urls;
-    node front(api_env);
+    node api_node(api_env);
+    auto gateway_env = with_common(base_env(dir, "5", static_cast<std::uint16_t>(raft + 4),
+                                            static_cast<std::uint16_t>(api + 4)));
+    gateway_env["KYTHIRA_SNS_ROLES"] = "gateway";
+    gateway_env["SNS_FRONT_END_ENDPOINTS"] = front_url;
+    node front(gateway_env);
 
-    // A data node apart serves no clients.
+    // Neither a data node nor a front end apart serves clients itself.
     BOOST_TEST(data[0]->call("ListTopics").result_int() == 404U);
+    BOOST_TEST(api_node.call("ListTopics").result_int() == 404U);
+    // A bad signature stops at the gateway.
+    BOOST_TEST(
+        front.call("ListTopics", {}, "not-the-secret-key-0000000000000000000").result_int() ==
+        403U);
+    BOOST_TEST(front.metric("gateway_calls") == 0);
 
     subscriber hook;
     auto r = front.call_until_ok("CreateTopic", {{"Name", "orders"}});
@@ -589,10 +603,12 @@ BOOST_AUTO_TEST_CASE(an_api_node_serves_clients_from_data_nodes_apart) {
         }
     }
     BOOST_TEST(delivered == 3);
-    BOOST_TEST(front.metric("delivered") == 0);
+    BOOST_TEST(api_node.metric("delivered") == 0);
     // Create, subscribe, confirm and three publishes: every commit went to
-    // the data layer.
-    BOOST_TEST(front.metric("remote_commits") >= 6);
+    // the data layer, every request through the gateway.
+    BOOST_TEST(api_node.metric("remote_commits") >= 6);
+    BOOST_TEST(front.metric("gateway_calls") >= 7);
+    BOOST_TEST(front.metric("gateway_failures") == 0);
 }
 
 BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {

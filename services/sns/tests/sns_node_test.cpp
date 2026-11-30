@@ -451,12 +451,35 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     BOOST_TEST(
         (o._data_endpoints == std::vector<std::string>{"https://d1:9911", "https://d2:9911"}));
 
+    // Gateways and front ends apart: a gateway names its front ends, and a
+    // front end without a gateway serves only their calls.
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "gateway"},
+                      {"SNS_FRONT_END_ENDPOINTS", "https://f1:9911,https://f2:9911"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(o.has(L::role::gateway));
+    BOOST_TEST(!o.has(L::role::front_end));
+    BOOST_TEST(
+        (o._front_end_endpoints == std::vector<std::string>{"https://f1:9911", "https://f2:9911"}));
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "front_end,data"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(!o.has(L::role::gateway));
+    BOOST_TEST(o.has(L::role::front_end));
+
     BOOST_TEST(
         refusal(with({{"KYTHIRA_SNS_ROLES", "data,cache"}})).starts_with("KYTHIRA_SNS_ROLES"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "data,segments"}}))
                    .starts_with("KYTHIRA_SNS_ROLES: segments"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data"}}))
-                   .starts_with("KYTHIRA_SNS_ROLES: gateway and front_end"));
+                   .starts_with("SNS_FRONT_END_ENDPOINTS is required"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data"},
+                             {"SNS_FRONT_END_ENDPOINTS", "https://f1:9911"}}))
+                   .starts_with("SNS_FORWARD_SECRET is required when gateways and front ends"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway"},
+                             {"SNS_FRONT_END_ENDPOINTS", "https://f1:9911/"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_FRONT_END_ENDPOINTS items"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
                              {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
                    .starts_with("SNS_DATA_ENDPOINTS is required"));
@@ -552,6 +575,75 @@ BOOST_FIXTURE_TEST_CASE(internal_routes_need_the_secret_and_their_handler, node)
     handler->set_client_api(false);
     BOOST_TEST((*handler)(request(bh::verb::post, "/", "Action=ListTopics", std::nullopt), ctx)
                    .result_int() == 404U);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_front_end_runs_gateways_calls_as_their_principal, node) {
+    namespace bh = boost::beast::http;
+    const std::string secret = "forwarding-secret-0123";
+    const auto call_request = [](std::string body, bool sign_it, const std::string& key) {
+        kythira::https::request r{bh::verb::post, sns::k_call_path, 11};
+        if (sign_it) {
+            r.set(std::string(sns::forward::k_header),
+                  sns::forward::sign(key, body, std::chrono::system_clock::now()));
+        }
+        r.body() = std::move(body);
+        r.prepare_payload();
+        return r;
+    };
+    const kythira::https::request_context ctx{};
+
+    // A request a gateway authenticated: no signature in it, only who
+    // signed it at the gateway.
+    sns::authenticated_call c;
+    c._request._method = "POST";
+    c._request._path = "/";
+    c._request._headers = {{"Content-Type", "application/x-www-form-urlencoded"}};
+    c._request._body = "Action=CreateTopic&Name=via-gateway&Version=2010-03-31";
+    c._request._source_ip = "198.51.100.7";
+    kythira::aws_auth::principal_context who;
+    who.account = std::string(k_account);
+    who.arn = "arn:aws:iam::" + std::string(k_account) + ":user/admin";
+    who.access_key_id = "AKIDADMIN";
+    who.username = "admin";
+    c._principal = who;
+    const auto body = sns::encode_call(c);
+
+    // Not served until the front end opens the route.
+    BOOST_TEST((*handler)(call_request(body, true, secret), ctx).result_int() == 404U);
+    handler->set_calls(secret);
+    BOOST_TEST((*handler)(call_request(body, false, secret), ctx).result_int() == 403U);
+    BOOST_TEST((*handler)(call_request(body, true, "another-secret-456789"), ctx).result_int() ==
+               403U);
+    BOOST_TEST((*handler)(call_request("garbage", true, secret), ctx).result_int() == 400U);
+
+    auto r = (*handler)(call_request(body, true, secret), ctx);
+    BOOST_TEST_REQUIRE(r.result_int() == 200U);
+    auto answer = sns::decode_call_answer(r.body());
+    BOOST_TEST(answer._status == 200U);
+    BOOST_TEST(element(answer._body, "TopicArn") ==
+               "arn:aws:sns:us-east-1:111122223333:via-gateway");
+
+    // Without a principal the front end authenticates the request itself:
+    // this one carries no signature, so it is refused as SNS refuses it.
+    c._principal.reset();
+    r = (*handler)(call_request(sns::encode_call(c), true, secret), ctx);
+    BOOST_TEST_REQUIRE(r.result_int() == 200U);
+    answer = sns::decode_call_answer(r.body());
+    BOOST_TEST(answer._status == 400U);
+    BOOST_TEST(element(answer._body, "Code") == "IncompleteSignature");
+
+    // A gateway hands every client request to its forwarder.
+    handler->set_gateway([](const sns::front_end_request& req) {
+        sns::front_end_response out;
+        out._status = 202;
+        out._body = "forwarded " + req._method + " " + req._path;
+        return out;
+    });
+    kythira::https::request client{bh::verb::get, "/somewhere?x=1", 11};
+    client.prepare_payload();
+    r = (*handler)(client, ctx);
+    BOOST_TEST(r.result_int() == 202U);
+    BOOST_TEST(r.body() == "forwarded GET /somewhere");
 }
 
 BOOST_FIXTURE_TEST_CASE(a_subscription_confirmed_by_its_link_gets_signed_notifications, node) {
