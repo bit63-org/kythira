@@ -95,9 +95,10 @@ struct node_config {
     bool insecure_plaintext = false;
     /// Virtual-hosted addressing domains (`<bucket>.<domain>`).
     std::vector<std::string> domains;
-    /// The largest request body the API listener reads (bodies are read
-    /// whole until the gateway streams, task 17).
-    std::uint64_t max_request_bytes = std::uint64_t{256} * 1024 * 1024;
+    /// The largest request body (its decoded bytes) a node takes: S3's own
+    /// single-PUT limit by default. Bodies stream through every listener
+    /// (task 17b), so this bounds a request, not what a node holds.
+    std::uint64_t max_request_bytes = std::uint64_t{5} << 30U;
 
     /// The website endpoint: plain HTTP, as S3's website endpoints are.
     std::optional<listen_address> website;
@@ -163,7 +164,8 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_INSECURE_PLAINTEXT  1 serves the API over plain HTTP (tests only)\n"
     "  KYTHIRA_S3_DOMAINS             virtual-hosted domains, ','-separated (front\n"
     "                                 ends take the same as their gateways)\n"
-    "  KYTHIRA_S3_MAX_REQUEST_BYTES   largest request body read (268435456)\n"
+    "  KYTHIRA_S3_MAX_REQUEST_BYTES   largest request body taken; bodies stream,\n"
+    "                                 so this is not held (5368709120)\n"
     "  KYTHIRA_S3_WEBSITE_LISTEN      website endpoint, host:port (none)\n"
     "  KYTHIRA_S3_WEBSITE_DOMAINS     website domains, ','-separated: a Host of\n"
     "                                 <bucket>.<domain> is served as a website\n"

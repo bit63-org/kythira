@@ -25,10 +25,12 @@
 // group and chunk routes over mutual TLS, each route open to the roles
 // internal_route_rules() names (s3_roles.hpp).
 //
-// What is not here yet: the gateway apart from the front end and streaming
-// bodies (task 17), blob pools and several index groups (task 18), cloud
-// tiers (the tier worker runs with none configured) and IAM authentication
-// (static keys only).
+// The gateway can run apart from its front ends (task 17), and bodies
+// stream through every listener and the hop between them (task 17b).
+//
+// What is not here yet: blob pools and several index groups (task 18),
+// cloud tiers (the tier worker runs with none configured) and IAM
+// authentication (static keys only).
 
 #include "s3_node.hpp"
 
