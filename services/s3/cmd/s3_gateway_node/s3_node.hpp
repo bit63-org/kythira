@@ -93,9 +93,9 @@ inline auto to_s3(const https::request& req, const https::request_context& ctx, 
     return in;
 }
 
-/// The pipeline's answer as the listener sends it. A streamed body is
-/// collected here: the listener writes whole bodies until the gateway
-/// streams (task 17).
+/// The pipeline's answer as a whole-body listener sends it: HTTP/2
+/// requests, which the streaming entry point does not take. A streamed
+/// body is collected here.
 inline auto from_s3(s3::s3_response out) -> https::response {
     https::response res{static_cast<http::status>(out.status), 11};
     for (const auto& [k, v] : out.headers) {
@@ -125,6 +125,95 @@ inline auto from_s3(s3::s3_response out) -> https::response {
     }
     return res;
 }
+
+/// The wire bytes a listener takes for a body of `max_request_bytes`: a
+/// sixteenth more for aws-chunked framing and multipart form fields.
+[[nodiscard]] inline auto wire_limit(std::uint64_t max_request_bytes) -> std::uint64_t {
+    return max_request_bytes + (max_request_bytes / 16) + (std::uint64_t{1} << 20U);
+}
+
+/// The listener's body as the pipeline pulls it, a piece at a time.
+[[nodiscard]] inline auto listener_body(https::body_exchange& x) -> s3::body_source {
+    return [&x](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+        try {
+            return x.read(out, s3::front_end_api::piece_bytes);
+        } catch (const std::exception& e) {
+            return kythira::aws_rest_xml::errors::make(
+                400, "IncompleteBody",
+                std::string("The request body could not be read: ") + e.what());
+        }
+    };
+}
+
+/// Sends `out` through `x`: the head with the body's length, then the
+/// body, streamed as an object read produces it. An object read that fails
+/// after the head leaves the answer unfinished, which cuts the connection,
+/// as S3 does.
+inline void send_streamed(https::body_exchange& x, s3::s3_response out) {
+    https::response head{static_cast<http::status>(out.status), 11};
+    std::optional<std::uint64_t> declared;
+    for (const auto& [k, v] : out.headers) {
+        if (kythira::aws_rest_xml::detail::iequals(k, "Content-Length")) {
+            try {
+                declared = std::stoull(v);
+            } catch (const std::exception&) {
+                declared.reset();
+            }
+        } else {
+            head.insert(k, v);
+        }
+    }
+    const bool head_request = x.head().method() == http::verb::head;
+    const std::uint64_t length = head_request ? declared.value_or(0)
+                                 : out.stream ? out.stream_length
+                                              : out.body.size();
+    if (!x.start(std::move(head), length)) {
+        return;
+    }
+    if (out.stream && !head_request) {
+        const auto err = out.stream([&x](std::span<const std::byte> b) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            return x.write(std::string_view(reinterpret_cast<const char*>(b.data()), b.size()));
+        });
+        if (err) {
+            log_line(true, "object read failed midway: " + err->message);
+            return;
+        }
+    } else if (!head_request && !x.write(out.body)) {
+        return;
+    }
+    (void)x.finish();
+}
+
+/// Serves S3 requests through a listener's streaming entry point (task
+/// 17b): the pipeline pulls the request body as it arrives and the answer
+/// streams back, so neither is held whole.
+[[nodiscard]] inline auto streamed_s3(std::function<s3::s3_response(s3::http_request)> serve,
+                                      bool secure) -> https::body_handler {
+    return [serve = std::move(serve), secure](https::body_exchange& x,
+                                              const https::request_context& ctx) {
+        auto in = to_s3(x.head(), ctx, secure);
+        in.body = listener_body(x);
+        send_streamed(x, serve(std::move(in)));
+        return true;
+    };
+}
+
+/// A call to a front end over the mutual-TLS client's streamed request.
+class mtls_call_channel final : public s3::call_channel {
+public:
+    explicit mtls_call_channel(std::unique_ptr<kythira::mtls::streamed_request> r)
+        : _r(std::move(r)) {}
+
+    auto write(std::string_view bytes) -> bool override { return _r->write(bytes); }
+    auto finish() -> std::optional<unsigned> override { return _r->finish(); }
+    auto read(std::string& out, std::size_t max) -> std::optional<bool> override {
+        return _r->read(out, max);
+    }
+
+private:
+    std::unique_ptr<kythira::mtls::streamed_request> _r;
+};
 
 /// A static-key authorizer that also answers anonymous requests: refused,
 /// so only ACL grants to AllUsers open a bucket to anonymous readers (there
@@ -447,18 +536,19 @@ private:
         sc.tls_key_path = _cfg.internal_tls.key;
         sc.client_ca_path = _cfg.internal_tls.ca;
         sc.max_body_bytes = kythira::chunk_store_options{}._max_chunk_bytes + (1U << 20U);
-        if (_execute) {
-            // A gateway's call carries a whole request body, framed.
-            sc.max_body_bytes =
-                std::max<std::uint64_t>(sc.max_body_bytes, _cfg.max_request_bytes + (1U << 20U));
-            sc.io_timeout = std::chrono::seconds(300);
-        }
+        // A gateway's call streams through the body handler, framed.
+        sc.max_streamed_body_bytes = wire_limit(_cfg.max_request_bytes);
+        sc.io_timeout = std::chrono::seconds(300);
         _internal = std::make_unique<https::server>(
             sc,
             [this](const https::request& req, const https::request_context& ctx) {
                 return internal(req, ctx);
             },
             log_line);
+        _internal->set_body_handler(
+            [this](https::body_exchange& x, const https::request_context& ctx) {
+                return front_end_call(x, ctx);
+            });
         _internal->start();
         log_line(false, "internal listener on " + _cfg.internal->bind + ":" +
                             std::to_string(_internal->port()));
@@ -483,8 +573,8 @@ private:
             return res;
         };
         if (target.starts_with(s3::front_end_route_prefix)) {
+            // HTTP/2 only: HTTP/1.1 calls stream through front_end_call.
             if (!_execute) {
-                // Not run: the gateway may give it to another front end.
                 return plain(503, std::string(s3::front_end_api::not_executed_body));
             }
             if (target != s3::front_end_api::call_path) {
@@ -507,6 +597,51 @@ private:
             }
         }
         return plain(404, "this node has no blobs role\n");
+    }
+
+    /// A gateway's call on the internal listener, streamed both ways (task
+    /// 17b): the call's body is read as the gateway sends it and the answer
+    /// written as the pipeline produces it. A call this node will not run
+    /// is answered before its body is asked for, so the gateway can give it
+    /// to another front end. Other routes are declined, to `internal`.
+    auto front_end_call(https::body_exchange& x, const https::request_context& ctx) -> bool {
+        const auto& req = x.head();
+        const std::string_view target(req.target().data(), req.target().size());
+        if (!target.starts_with(s3::front_end_route_prefix)) {
+            return false;
+        }
+        const auto early = [&x](unsigned status, std::string_view body) {
+            auto res = plain(status, std::string(body));
+            if (x.start(res, body.size()) && x.write(body)) {
+                (void)x.finish();
+            }
+            return true;
+        };
+        const auto v = _guard->check(req, ctx);
+        if (!v.permitted()) {
+            return early(403, v.reason + "\n");
+        }
+        if (!_execute) {
+            // Not run: the gateway may give it to another front end.
+            return early(503, s3::front_end_api::not_executed_body);
+        }
+        if (target != s3::front_end_api::call_path) {
+            return early(404, "no such front-end route\n");
+        }
+        const bool whole =
+            s3::serve_call(listener_body(x), _execute,
+                           {[&x](unsigned status) {
+                                https::response head{static_cast<http::status>(status), 11};
+                                head.set(http::field::content_type, "application/octet-stream");
+                                return x.start(std::move(head), std::nullopt);
+                            },
+                            [&x](std::string_view b) { return x.write(b); }});
+        if (whole) {
+            (void)x.finish();
+        }
+        // Otherwise unfinished: the connection is cut and the gateway sees
+        // the answer end early.
+        return true;
     }
 
     /// The front end: the pipeline over `meta`, serving this node's own
@@ -542,17 +677,30 @@ private:
             endpoints.push_back({id, url});
         }
         auto tls = internal_client_config(_cfg);
-        tls.timeout = std::chrono::seconds(300);
-        // Answers carry whole objects until the listeners stream (task 17b).
-        tls.max_body_bytes = _cfg.max_request_bytes + (1U << 20U);
+        // Each step of a streamed call: the dial, a write, the wait for an
+        // answer while the front end commits, a read.
+        tls.timeout = std::chrono::seconds(120);
         auto client = std::make_shared<kythira::mtls::client>(tls);
         _link = std::make_unique<s3::front_end_link>(
             std::move(endpoints),
-            [client](const std::string& url, std::string body) {
-                auto a = client->attempt_request(
-                    "POST", url, std::string(s3::front_end_api::call_path), std::move(body),
-                    "application/octet-stream", "kythira-s3");
-                return s3::call_attempt{std::move(a.answer), a.may_have_arrived};
+            [client](const std::string& url) -> s3::call_opening {
+                auto r = client->open("POST", url, std::string(s3::front_end_api::call_path),
+                                      "application/octet-stream", "kythira-s3", {},
+                                      /*expect_continue=*/true);
+                if (!r) {
+                    return {};
+                }
+                if (const auto status = r->early_status()) {
+                    std::string body;
+                    while (body.size() < 4096) {
+                        const auto more = r->read(body, 4096);
+                        if (!more || !*more) {
+                            break;
+                        }
+                    }
+                    return {nullptr, std::pair<unsigned, std::string>(*status, std::move(body))};
+                }
+                return {std::make_unique<mtls_call_channel>(std::move(r)), std::nullopt};
             },
             _cfg.node_id, _execute,
             [](const std::string& id, const std::string& what) {
@@ -588,7 +736,10 @@ private:
         sc.tls_cert_path = _cfg.api_tls.cert;
         sc.tls_key_path = _cfg.api_tls.key;
         sc.insecure_plaintext = _cfg.insecure_plaintext;
-        sc.max_body_bytes = _cfg.max_request_bytes;
+        // Bodies stream (task 17b); whole bodies only for HTTP/2, bounded
+        // as the internal routes are.
+        sc.max_body_bytes = std::min<std::uint64_t>(_cfg.max_request_bytes, 64U << 20U);
+        sc.max_streamed_body_bytes = wire_limit(_cfg.max_request_bytes);
         sc.io_timeout = std::chrono::seconds(300);
         const bool secure = !_cfg.insecure_plaintext;
         _api = std::make_unique<https::server>(
@@ -597,6 +748,7 @@ private:
                 return from_s3(serve(to_s3(req, ctx, secure)));
             },
             log_line);
+        _api->set_body_handler(streamed_s3(serve, secure));
         _api->start();
         log_line(false, "S3 API on " + _cfg.api.bind + ":" + std::to_string(_api->port()) +
                             (secure ? " (HTTPS)" : " (plain HTTP)"));
@@ -609,6 +761,7 @@ private:
             // is a CDN's job, as on AWS.
             wc.insecure_plaintext = true;
             wc.max_body_bytes = 64 * 1024;
+            wc.max_streamed_body_bytes = 64 * 1024;
             _website = std::make_unique<https::server>(
                 wc,
                 [serve](const https::request& req, const https::request_context& ctx) {
@@ -621,6 +774,8 @@ private:
                         log_line(warning, line);
                     }
                 });
+            // Pages stream back as objects do.
+            _website->set_body_handler(streamed_s3(serve, false));
             _website->start();
             log_line(false, "website endpoint on " + _cfg.website->bind + ":" +
                                 std::to_string(_website->port()) + " for *." +

@@ -23,8 +23,9 @@
 ///    anonymous. Whatever fails here never reaches a front end.
 /// 4. **Verify the body** through `payload_reader`: chunk signatures are
 ///    checked as the body is read, and the payload hash once it ends. A
-///    body that fails is answered here and no front end sees any of it, so
-///    nothing can be committed from it (Requirement 14.4).
+///    body that fails is answered here, and the call carrying it is cut
+///    before its end, so nothing can be committed from it (Requirement
+///    14.4).
 /// 5. **Hand over** the `authenticated_call` with the verified body and
 ///    its trailers to the front end its prefix maps to
 ///    (`front_end_link`), and pass the answer on unchanged.
@@ -33,11 +34,13 @@
 /// access decision; the front end owns authorization, rate buckets and
 /// everything stored.
 ///
-/// The verified body is collected before the call is sent, up to
-/// `max_body_bytes`: the listeners read whole bodies today, so streaming
-/// it on would buy nothing until they stream (task 17b), and a body
-/// collected first is one a failed front end can be given again. The wire
-/// already carries the body as frames for that change.
+/// The verified body streams to the front end as `payload_reader` releases
+/// it (task 17b), so the gateway holds about one piece of it, never the
+/// whole (Requirement 14.4). A chunk signature or payload hash that fails
+/// midway, or a body that runs past `max_body_bytes`, is answered here with
+/// its own error and the call is cut before its end frame, so the front end
+/// commits nothing of it. A declared length over the limit is refused
+/// before any front end is contacted.
 
 #include <kythira/s3/s3_auth.hpp>
 #include <kythira/s3/s3_authenticated_call.hpp>
@@ -53,6 +56,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -69,7 +73,7 @@ struct gateway_options {
     aws_rest_xml::addressing_config addressing;
     /// Hosts served as websites (`service_options::website_domains`).
     std::vector<std::string> website_domains;
-    /// The largest body handed to a front end.
+    /// The largest body handed to a front end (verified bytes).
     std::uint64_t max_body_bytes = std::uint64_t{256} * 1024 * 1024;
     /// The clock signatures are judged by; the system clock when empty.
     std::function<std::chrono::system_clock::time_point()> clock;
@@ -115,9 +119,43 @@ private:
         return e;
     }
 
-    /// The whole body as `src` gives it, or why not.
-    [[nodiscard]] auto collect(const body_source& src) const -> aws_rest_xml::result<std::string> {
-        return read_all(src, static_cast<std::size_t>(_options.max_body_bytes), too_large());
+    /// `src`, failing once it has given more than `max_body_bytes`.
+    [[nodiscard]] auto limited(body_source src) const -> body_source {
+        if (!src) {
+            return src;
+        }
+        auto seen = std::make_shared<std::uint64_t>(0);
+        return [src = std::move(src), seen, max = _options.max_body_bytes,
+                err = too_large()](std::string& out) -> aws_rest_xml::result<bool> {
+            const auto before = out.size();
+            auto r = src(out);
+            if (r) {
+                *seen += out.size() - before;
+                if (*seen > max) {
+                    return err;
+                }
+            }
+            return r;
+        };
+    }
+
+    /// True when the request declares a body longer than the limit.
+    [[nodiscard]] auto declared_too_large(const header_list& h) const -> bool {
+        for (const auto* name : {"x-amz-decoded-content-length", "Content-Length"}) {
+            if (auto v = find_header(h, name)) {
+                try {
+                    if (std::stoull(*v) > _options.max_body_bytes) {
+                        return true;
+                    }
+                } catch (const std::exception&) {
+                    // Malformed: the routing or the front end refuses it.
+                }
+                // The decoded length is the body's; Content-Length of an
+                // aws-chunked body counts its framing too.
+                return false;
+            }
+        }
+        return false;
     }
 
     auto serve_inner(http_request& in, authenticated_call& call) -> s3_response {
@@ -149,12 +187,11 @@ private:
             passthrough = resource ? affinity_key(resource->bucket, {}) : std::string{};
         }
         if (passthrough) {
-            auto body = collect(in.body);
-            if (!body) {
-                return fail(body.error());
+            if (declared_too_large(in.headers)) {
+                return fail(too_large());
             }
             call.kind = call_kind::unauthenticated;
-            return _link->call(call, *body, {}, *passthrough);
+            return _link->call(call, limited(std::move(in.body)), {}, *passthrough);
         }
 
         // 2. Route.
@@ -176,12 +213,13 @@ private:
             return fail(auth.error());
         }
 
-        // 4. The body as the signature vouches for it.
-        auto reader = std::make_shared<payload_reader>(*auth, signed_view);
-        auto body = collect(signed_body(reader, std::move(in.body)));
-        if (!body) {
-            return fail(body.error());
+        // 4. The body as the signature vouches for it, checked as it
+        // streams on.
+        if (declared_too_large(in.headers)) {
+            return fail(too_large());
         }
+        auto reader = std::make_shared<payload_reader>(*auth, signed_view);
+        auto body = limited(signed_body(reader, std::move(in.body)));
 
         // 5. Hand over.
         call.kind = call_kind::authenticated;
@@ -191,7 +229,8 @@ private:
         const auto& r = routed->resource;
         const auto affinity = affinity_key(
             r.bucket, !r.key.empty() ? r.key : routed->query.get("prefix").value_or(""));
-        return _link->call(call, *body, reader->trailers(), affinity);
+        return _link->call(
+            call, std::move(body), [reader] { return reader->trailers(); }, affinity);
     }
 
     gateway_options _options;

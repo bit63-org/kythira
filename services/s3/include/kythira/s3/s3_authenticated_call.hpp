@@ -27,18 +27,29 @@
 ///
 ///   POST /_kythira/s3/fe/v1/call     call + body frames -> answer
 ///
-/// The request body is the call, then the body as frames, so the same
-/// bytes can stream once the listeners do:
+/// The request body is the call, then the body as frames, written as the
+/// gateway verifies it (task 17b), so no layer holds an object body whole
+/// (Requirement 14.4):
 ///
 ///   u8 format, str call,
 ///   { 'D' str bytes }*            verified body bytes, in order
 ///   'E' u32 n { str name, str value }*n     the end, with the trailers
 ///
 /// A body that stops before its `E` frame is incomplete, never a short
-/// object: the front end answers `IncompleteBody` and commits nothing.
-/// The answer is `u8 format, u16 status, headers, body bytes to the end`:
-/// the client's response, which the gateway sends on unchanged. Strings
-/// are a u32 length and the bytes, as in the index records.
+/// object: the front end answers `IncompleteBody` and commits nothing. A
+/// gateway that finds a bad chunk signature or payload hash midway stops
+/// there and cuts the connection, so what the front end already took is
+/// never committed. The answer is
+///
+///   u8 format, u16 status, headers, bool streamed, u64 length, body
+///
+/// the client's response, which the gateway sends on unchanged: `length`
+/// body bytes follow (a HEAD answer's length is its Content-Length header's
+/// business, and it sends none), streamed as the front end produces them
+/// when `streamed`. The internal route's answer is chunked; one that ends
+/// before `length` bytes was cut short, and the gateway cuts the client's
+/// connection in turn, as S3 does for a read that fails midway. Strings are
+/// a u32 length and the bytes, as in the index records.
 ///
 /// ## Who may call
 ///
@@ -57,13 +68,15 @@
 ///
 /// ## Not executed
 ///
-/// A call moves to the next front end only when it cannot have run: the
-/// connection failed before the request was written, or the front end
-/// answered 503 with the `not executed` body (it runs no front end, or is
-/// stopping). A call that was sent and got no answer may have run, so the
-/// gateway answers `500 InternalError`, which every S3 client retries,
-/// rather than run a write twice; every front end refusing is `503
-/// ServiceUnavailable`.
+/// A call moves to the next front end only when it cannot have run, and so
+/// only before any of its body was sent: the connection failed before the
+/// request was written, or the front end answered before asking for the
+/// body (the gateway sends `Expect: 100-continue` and writes the call only
+/// on the interim 100) with 503 and the `not executed` body (it runs no
+/// front end, or is stopping). A call that was sent and got no answer may
+/// have run, so the gateway answers `500 InternalError`, which every S3
+/// client retries, rather than run a write twice; every front end refusing
+/// is `503 ServiceUnavailable`.
 
 #include <kythira/s3/s3_auth.hpp>
 #include <kythira/s3/s3_context.hpp>
@@ -97,13 +110,20 @@ namespace front_end_api {
 /// Path prefix of the front-end routes (the route guard's rule).
 inline constexpr std::string_view prefix = front_end_route_prefix;
 inline constexpr std::string_view call_path = "/_kythira/s3/fe/v1/call";
-/// The first byte of every call and answer.
-inline constexpr std::uint8_t format = 1;
+/// The first byte of every call and answer. 2 since answers stream (task
+/// 17b): an answer says how its body follows.
+inline constexpr std::uint8_t format = 2;
 /// A 503 with this body: the call did not run, so another front end may
 /// take it.
 inline constexpr std::string_view not_executed_body = "not executed\n";
 /// The most body bytes one data frame carries.
 inline constexpr std::size_t max_frame_bytes = std::size_t{1} << 20U;
+/// The most bytes read from a socket at a time on either side of the hop,
+/// and so about what a call in flight holds of its body.
+inline constexpr std::size_t piece_bytes = std::size_t{256} * 1024;
+/// The largest answer body that is not streamed (an error or XML
+/// document); a larger one is not an answer.
+inline constexpr std::uint64_t max_whole_answer_bytes = std::uint64_t{16} << 20U;
 
 inline constexpr char data_frame = 'D';
 inline constexpr char end_frame = 'E';
@@ -463,39 +483,104 @@ private:
     header_list _trailers;
 };
 
-/// The answer to a call: the client's response, its body whole.
-[[nodiscard]] inline auto encode_answer(s3_response r) -> std::string {
+/// Writes bytes onward; false once they cannot go.
+using byte_writer = std::function<bool(std::string_view)>;
+
+/// The start of an answer: the client's status and headers, and how many
+/// body bytes follow (`stream_length` for a streamed response).
+[[nodiscard]] inline auto encode_answer_head(const s3_response& r) -> std::string {
     detail::writer w;
     w.u8(front_end_api::format).u16(static_cast<std::uint16_t>(r.status));
     call_detail::put_pairs(w, r.headers);
-    auto out = w.take();
-    if (r.stream) {
-        const auto err = r.stream([&out](std::span<const std::byte> b) {
-            out.append(reinterpret_cast<const char*>(b.data()), b.size());  // NOLINT
+    const bool streamed = static_cast<bool>(r.stream);
+    w.boolean(streamed).u64(streamed ? r.stream_length : r.body.size());
+    return w.take();
+}
+
+/// Writes `r` as an answer through `out`, streaming an object body as it
+/// is read. False when `out` refused bytes or the object read failed
+/// after the head went out: the answer is then cut short.
+[[nodiscard]] inline auto write_answer(s3_response r, const byte_writer& out) -> bool {
+    if (!out(encode_answer_head(r))) {
+        return false;
+    }
+    if (!r.stream) {
+        return r.body.empty() || out(r.body);
+    }
+    std::uint64_t sent = 0;
+    bool refused = false;
+    const auto err = r.stream([&](std::span<const std::byte> b) {
+        sent += b.size();
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        refused = !out(std::string_view(reinterpret_cast<const char*>(b.data()), b.size()));
+        return !refused;
+    });
+    return !err && !refused && sent == r.stream_length;
+}
+
+/// The answer to a call with its body whole (tests, and small answers).
+/// Throws when an object read fails midway.
+[[nodiscard]] inline auto encode_answer(s3_response r) -> std::string {
+    std::string out;
+    if (!write_answer(std::move(r), [&out](std::string_view b) {
+            out.append(b);
             return true;
-        });
-        if (err) {
-            // After its headers an object read can only be cut short; the
-            // gateway sees no answer and the client a failed request.
-            throw std::runtime_error("object read failed: " + err->message);
-        }
-    } else {
-        out.append(r.body);
+        })) {
+        // After its headers an object read can only be cut short; the
+        // gateway sees no answer and the client a failed request.
+        throw std::runtime_error("object read failed midway");
     }
     return out;
 }
 
-/// The response an answer holds; nullopt when it is not an answer.
-[[nodiscard]] inline auto decode_answer(std::string_view bytes) -> std::optional<s3_response> {
+/// What an answer's head says.
+struct answer_head {
+    unsigned status = 0;
+    header_list headers;
+    bool streamed = false;
+    std::uint64_t length = 0;
+};
+
+/// The head at the start of `bytes`, and where the body starts; nullopt
+/// while `bytes` holds less than a whole head. Throws
+/// `std::invalid_argument` when it is not an answer at all.
+[[nodiscard]] inline auto parse_answer_head(std::string_view bytes)
+    -> std::optional<std::pair<answer_head, std::size_t>> {
+    if (bytes.empty()) {
+        return std::nullopt;
+    }
+    if (static_cast<std::uint8_t>(bytes.front()) != front_end_api::format) {
+        throw std::invalid_argument("s3 answer: unknown format");
+    }
     try {
         detail::reader r(bytes);
-        if (r.u8() != front_end_api::format) {
+        (void)r.u8();
+        answer_head h;
+        h.status = r.u16();
+        h.headers = call_detail::get_pairs(r);
+        h.streamed = r.boolean();
+        h.length = r.u64();
+        return std::pair{std::move(h), r.position()};
+    } catch (const index_format_error&) {
+        return std::nullopt;  // truncated: more bytes may complete it
+    }
+}
+
+/// The response a whole answer holds; nullopt when it is not one.
+[[nodiscard]] inline auto decode_answer(std::string_view bytes) -> std::optional<s3_response> {
+    try {
+        auto parsed = parse_answer_head(bytes);
+        if (!parsed) {
+            return std::nullopt;
+        }
+        auto& [h, at] = *parsed;
+        if (bytes.size() - at != h.length) {
             return std::nullopt;
         }
         s3_response out;
-        out.status = r.u16();
-        out.headers = call_detail::get_pairs(r);
-        out.body = std::string(bytes.substr(r.position()));
+        out.status = h.status;
+        out.headers = std::move(h.headers);
+        out.body = std::string(bytes.substr(at));
         return out;
     } catch (const std::exception&) {
         return std::nullopt;
@@ -503,22 +588,52 @@ private:
 }
 
 /// Runs a call a front end received: `execute` is the front end
-/// (`s3_service::execute`). Returns the internal route's status and body.
+/// (`s3_service::execute`).
 using call_executor = std::function<s3_response(const authenticated_call&, body_source,
                                                 std::function<header_list()>)>;
 
-[[nodiscard]] inline auto serve_call(body_source raw, const call_executor& execute)
-    -> std::pair<unsigned, std::string> {
+/// Where a front end writes its answer to a call: the internal route's
+/// status first, then the answer's bytes as they are produced.
+struct answer_writer {
+    std::function<bool(unsigned status)> start;
+    byte_writer write;
+};
+
+/// Reads a call from `raw` as it arrives, runs it, and streams its answer
+/// to `out`. A call that cannot be read is the route's 400. False when
+/// the answer could not be written whole: the caller cuts the connection
+/// rather than end it.
+[[nodiscard]] inline auto serve_call(body_source raw, const call_executor& execute,
+                                     const answer_writer& out) -> bool {
     auto reader = std::make_shared<call_reader>(std::move(raw));
     auto call = reader->open();
     if (!call) {
-        return {400, call.error().message + "\n"};
+        return out.start(400) && out.write(call.error().message + "\n");
     }
     auto body = reader->body();
     auto answer = execute(
-        *call, [reader, body](std::string& out) { return body(out); },
+        *call, [reader, body](std::string& o) { return body(o); },
         [reader] { return reader->trailers(); });
-    return {200, encode_answer(std::move(answer))};
+    return out.start(200) && write_answer(std::move(answer), out.write);
+}
+
+/// `serve_call` with the route's answer collected whole.
+[[nodiscard]] inline auto serve_call(body_source raw, const call_executor& execute)
+    -> std::pair<unsigned, std::string> {
+    std::pair<unsigned, std::string> out{0, {}};
+    const bool whole = serve_call(std::move(raw), execute,
+                                  {[&out](unsigned status) {
+                                       out.first = status;
+                                       return true;
+                                   },
+                                   [&out](std::string_view b) {
+                                       out.second.append(b);
+                                       return true;
+                                   }});
+    if (!whole) {
+        throw std::runtime_error("object read failed midway");
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -589,16 +704,42 @@ namespace call_detail {
     return out;
 }
 
-/// What became of one call sent to a front end: the internal route's
-/// status and body, if an answer came, and whether the request may have
-/// reached the front end (`mtls::client::attempt`).
-struct call_attempt {
-    std::optional<std::pair<unsigned, std::string>> answer;
-    bool may_have_arrived = false;
+/// A call open to one front end, which asked for its bytes: the sending
+/// side of the wire (s3_node.hpp's is the mutual-TLS client's streamed
+/// request). Each step fails for good once one has.
+class call_channel {
+public:
+    call_channel() = default;
+    call_channel(const call_channel&) = delete;
+    auto operator=(const call_channel&) -> call_channel& = delete;
+    call_channel(call_channel&&) = delete;
+    auto operator=(call_channel&&) -> call_channel& = delete;
+    /// Without `finish`, cuts the connection: the front end sees the call
+    /// end before its end frame.
+    virtual ~call_channel() = default;
+
+    /// Sends the next bytes of the call. False when they did not go.
+    virtual auto write(std::string_view bytes) -> bool = 0;
+    /// Ends the call and waits for the internal route's status; nothing
+    /// when no answer came.
+    virtual auto finish() -> std::optional<unsigned> = 0;
+    /// Appends at most `max` more bytes of the route's answer to `out`:
+    /// true while it appended bytes or more may follow, false at the end,
+    /// nothing when the answer was cut short.
+    virtual auto read(std::string& out, std::size_t max) -> std::optional<bool> = 0;
 };
 
-/// Sends a call's bytes to the front end at `url`.
-using call_send = std::function<call_attempt(const std::string& url, std::string body)>;
+/// What opening a call to a front end gave: a channel when the front end
+/// asked for the call's bytes; the route's status and body when it
+/// answered before asking (the call cannot have run); neither when it was
+/// not reached (nothing was written).
+struct call_opening {
+    std::unique_ptr<call_channel> channel;
+    std::optional<std::pair<unsigned, std::string>> early;
+};
+
+/// Opens a call to the front end at `url`.
+using call_open = std::function<call_opening(const std::string& url)>;
 
 /// Logs a failed attempt: (front end id, what happened).
 using call_log = std::function<void(const std::string&, const std::string&)>;
@@ -608,6 +749,8 @@ struct front_end_link_stats {
     std::atomic<std::uint64_t> forwarded{0};
     std::atomic<std::uint64_t> failovers{0};
     std::atomic<std::uint64_t> unanswered{0};
+    /// Calls cut because their body failed at the gateway midway.
+    std::atomic<std::uint64_t> body_failures{0};
 };
 
 /// A gateway's way to its front ends.
@@ -617,10 +760,10 @@ public:
     /// node's: no hop (Requirement 14.7).
     using local_fn = call_executor;
 
-    front_end_link(std::vector<front_end_endpoint> endpoints, call_send send,
+    front_end_link(std::vector<front_end_endpoint> endpoints, call_open open,
                    std::string self_id = {}, local_fn local = {}, call_log log = {})
         : _endpoints(std::move(endpoints)),
-          _send(std::move(send)),
+          _open(std::move(open)),
           _self(std::move(self_id)),
           _local(std::move(local)),
           _log(std::move(log)) {
@@ -629,17 +772,21 @@ public:
         }
         const bool all_local = std::all_of(_endpoints.begin(), _endpoints.end(),
                                            [&](const auto& e) { return is_local(e); });
-        if (!_send && !all_local) {
+        if (!_open && !all_local) {
             throw std::invalid_argument("s3 front-end link: needs a sender for remote front ends");
         }
     }
 
     /// Hands `c` to the front end `affinity` picks, failing over while the
-    /// call cannot have run.
-    auto call(const authenticated_call& c, const std::string& body, const header_list& trailers,
-              std::string_view affinity) -> s3_response {
+    /// call cannot have run, and streams `body` to it as it is read (its
+    /// trailers once it has ended). A body that fails midway is answered
+    /// with its own error and the call is cut, so the front end commits
+    /// none of it. The answer's body streams back as the front end sends
+    /// it.
+    auto call(const authenticated_call& c, body_source body,
+              const std::function<header_list()>& trailers, std::string_view affinity)
+        -> s3_response {
         const bool head = c.method == "HEAD";
-        std::optional<std::string> wire;
         bool first = true;
         for (const auto at : affinity_order(affinity, _endpoints)) {
             const auto& e = _endpoints[at];
@@ -649,43 +796,30 @@ public:
             first = false;
             if (is_local(e)) {
                 ++_stats.local;
-                return _local(c, memory_body(body), [trailers] { return trailers; });
-            }
-            if (!wire) {
-                wire = encode_call(c, body, trailers);
+                return _local(c, std::move(body), trailers);
             }
             ++_stats.forwarded;
-            auto sent = _send(e.url, *wire);
-            if (!sent.answer) {
-                if (sent.may_have_arrived) {
-                    // It may have run: answering is safe, running it twice
-                    // is not.
-                    ++_stats.unanswered;
-                    log(e.id, "no answer after the call was sent");
-                    return error_response(unanswered(), c.request_id, head);
+            auto opened = _open(e.url);
+            if (opened.early) {
+                const auto& [status, answer] = *opened.early;
+                if (status == 503 && answer == front_end_api::not_executed_body) {
+                    log(e.id, "did not run the call");
+                    continue;
                 }
-                log(e.id, "not reached");
-                continue;
-            }
-            const auto& [status, answer] = *sent.answer;
-            if (status == 503 && answer == front_end_api::not_executed_body) {
-                log(e.id, "did not run the call");
-                continue;
-            }
-            if (status != 200) {
                 // The route refused the call (a gateway without its layer
-                // identity, a front end that cannot read it): the client's
-                // request did not fail, the cluster's set-up did.
+                // identity): the client's request did not fail, the
+                // cluster's set-up did.
                 ++_stats.unanswered;
                 log(e.id, "refused the call with " + std::to_string(status) + ": " + answer);
                 return error_response(unanswered(), c.request_id, head);
             }
-            if (auto out = decode_answer(answer)) {
-                return std::move(*out);
+            if (!opened.channel) {
+                log(e.id, "not reached");
+                continue;
             }
-            ++_stats.unanswered;
-            log(e.id, "answered with something that is not a call answer");
-            return error_response(unanswered(), c.request_id, head);
+            // From here the front end may run the call: no other takes it.
+            return send(e, std::shared_ptr<call_channel>(std::move(opened.channel)), c, body,
+                        trailers);
         }
         return error_response(service_unavailable(), c.request_id, head);
     }
@@ -711,8 +845,143 @@ private:
         }
     }
 
+    /// Writes the call and its body to `ch`, then reads the answer.
+    auto send(const front_end_endpoint& e, const std::shared_ptr<call_channel>& ch,
+              const authenticated_call& c, const body_source& body,
+              const std::function<header_list()>& trailers) -> s3_response {
+        const bool head = c.method == "HEAD";
+        const auto lost = [&](const std::string& what) {
+            ++_stats.unanswered;
+            log(e.id, what);
+            return error_response(unanswered(), c.request_id, head);
+        };
+        detail::writer w;
+        w.u8(front_end_api::format).str(call_detail::encode_header(c));
+        if (!ch->write(w.take())) {
+            return lost("lost while the call was sent");
+        }
+        std::string piece;
+        for (bool more = static_cast<bool>(body); more;) {
+            piece.clear();
+            auto r = body(piece);
+            if (!r) {
+                // The body failed its signature, hash or size here: the
+                // call is cut before its end frame, so nothing commits.
+                ++_stats.body_failures;
+                return error_response(r.error(), c.request_id, head);
+            }
+            more = *r;
+            for (std::string_view rest = piece; !rest.empty();) {
+                const auto n = std::min(rest.size(), front_end_api::max_frame_bytes);
+                detail::writer f;
+                f.u8(static_cast<std::uint8_t>(front_end_api::data_frame))
+                    .u32(static_cast<std::uint32_t>(n));
+                if (!ch->write(f.take()) || !ch->write(rest.substr(0, n))) {
+                    return lost("lost while the body was sent");
+                }
+                rest.remove_prefix(n);
+            }
+        }
+        detail::writer end;
+        end.u8(static_cast<std::uint8_t>(front_end_api::end_frame));
+        call_detail::put_pairs(end, trailers ? trailers() : header_list{});
+        if (!ch->write(end.take())) {
+            return lost("lost while the body was sent");
+        }
+        const auto status = ch->finish();
+        if (!status) {
+            // It may have run: answering is safe, running it twice is not.
+            return lost("no answer after the call was sent");
+        }
+        std::string buf;
+        if (*status != 200) {
+            (void)read_up_to(*ch, buf, 4096);
+            return lost("refused the call with " + std::to_string(*status) + ": " + buf);
+        }
+        std::optional<std::pair<answer_head, std::size_t>> parsed;
+        try {
+            while (!(parsed = parse_answer_head(buf))) {
+                if (buf.size() > front_end_api::max_whole_answer_bytes) {
+                    return lost("answered with a head too large to be an answer");
+                }
+                const auto r = ch->read(buf, front_end_api::piece_bytes);
+                if (!r) {
+                    return lost("answer cut short");
+                }
+                if (!*r && !parse_answer_head(buf)) {
+                    return lost("answered with something that is not a call answer");
+                }
+            }
+        } catch (const std::invalid_argument&) {
+            return lost("answered with something that is not a call answer");
+        }
+        auto& [h, at] = *parsed;
+        s3_response out;
+        out.status = h.status;
+        out.headers = std::move(h.headers);
+        std::string rest = buf.substr(at);
+        if (!h.streamed) {
+            if (h.length > front_end_api::max_whole_answer_bytes) {
+                return lost("answered with a document too large to hold");
+            }
+            if (!read_up_to(*ch, rest, static_cast<std::size_t>(h.length) + 1) ||
+                rest.size() != h.length) {
+                return lost("answer cut short");
+            }
+            out.body = std::move(rest);
+            return out;
+        }
+        out.stream_length = h.length;
+        out.stream = [ch, rest = std::move(rest), length = h.length](
+                         const body_sink& sink) mutable -> std::optional<aws_rest_xml::error> {
+            const auto cut = [] {
+                return aws_rest_xml::errors::make(500, "InternalError",
+                                                  "The object read failed midway.");
+            };
+            std::uint64_t sent = 0;
+            std::string piece = std::move(rest);
+            for (;;) {
+                if (sent + piece.size() > length) {
+                    return cut();
+                }
+                if (!piece.empty()) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                    if (!sink({reinterpret_cast<const std::byte*>(piece.data()), piece.size()})) {
+                        return cut();  // the client is gone
+                    }
+                    sent += piece.size();
+                }
+                piece.clear();
+                const auto r = ch->read(piece, front_end_api::piece_bytes);
+                if (!r) {
+                    return cut();
+                }
+                if (!*r && piece.empty()) {
+                    return sent == length ? std::nullopt
+                                          : std::optional<aws_rest_xml::error>(cut());
+                }
+            }
+        };
+        return out;
+    }
+
+    /// Reads the rest of `ch`'s answer into `out`, at most `limit` bytes in
+    /// all; false when it was cut short.
+    static auto read_up_to(call_channel& ch, std::string& out, std::size_t limit) -> bool {
+        while (out.size() < limit) {
+            const auto r = ch.read(out, std::min(front_end_api::piece_bytes, limit - out.size()));
+            if (!r) {
+                return false;
+            }
+            if (!*r) {
+                return true;
+            }
+        }
+        return true;
+    }
+
     std::vector<front_end_endpoint> _endpoints;
-    call_send _send;
+    call_open _open;
     std::string _self;
     local_fn _local;
     call_log _log;

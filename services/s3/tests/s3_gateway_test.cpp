@@ -5,10 +5,10 @@
 /// @brief The gateway and the front end apart
 ///        (.kiro/specs/s3-compatible-storage/ task 17): the authenticated
 ///        call on the wire, gateways that verify signatures and bodies
-///        before any front end sees them, prefix affinity keeping a prefix's
-///        rate bucket on one front end, fail-over only while a call cannot
-///        have run, and the route rule that lets only gateways hand calls
-///        over.
+///        as they stream them on and cut a call whose body fails (task
+///        17b), prefix affinity keeping a prefix's rate bucket on one front
+///        end, fail-over only while a call cannot have run, and the route
+///        rule that lets only gateways hand calls over.
 
 #define BOOST_TEST_MODULE s3_gateway_test
 #include <boost/test/unit_test.hpp>
@@ -24,7 +24,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -33,6 +35,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -128,7 +131,122 @@ enum class fault : std::uint8_t {
     unreachable,
     not_executed,
     lost_after_send,
-    refused
+    refused,
+    lost_mid_body,    ///< the connection drops partway through the body
+    lost_mid_answer,  ///< the answer stops partway through its body
+};
+
+/// A call in flight to one front end over a pipe: the front end runs on
+/// its own thread and takes the call's bytes as the gateway writes them,
+/// as it does across the internal listener, so a call cut midway reaches
+/// it as a body that ends early.
+class piped_channel final : public s3::call_channel {
+public:
+    /// Every byte any channel was given, for checks that a body moves on
+    /// before the gateway reads the next of it.
+    static inline std::atomic<std::uint64_t> piped_bytes{0};
+
+    piped_channel(front_end& fe, fault f) : _fault(f) {
+        ++fe.calls;
+        _runner = std::thread([this, &fe] {
+            auto answer = s3::serve_call(
+                [this](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+                    std::unique_lock lock(_mu);
+                    _cv.wait(lock, [&] { return !_in.empty() || _closed || _cut; });
+                    if (!_in.empty()) {
+                        out.append(_in);
+                        _in.clear();
+                        return true;
+                    }
+                    if (_cut) {
+                        return kythira::aws_rest_xml::errors::make(400, "Cut", "connection lost");
+                    }
+                    return false;
+                },
+                [&fe](const s3::authenticated_call& c, s3::body_source b,
+                      std::function<s3::header_list()> t) {
+                    return fe.svc->execute(c, std::move(b), std::move(t));
+                });
+            const std::lock_guard lock(_mu);
+            _answer = std::move(answer);
+            _answered = true;
+            _cv.notify_all();
+        });
+    }
+    piped_channel(const piped_channel&) = delete;
+    auto operator=(const piped_channel&) -> piped_channel& = delete;
+    piped_channel(piped_channel&&) = delete;
+    auto operator=(piped_channel&&) -> piped_channel& = delete;
+    ~piped_channel() override {
+        {
+            const std::lock_guard lock(_mu);
+            if (!_closed) {
+                _cut = true;
+            }
+            _cv.notify_all();
+        }
+        _runner.join();
+    }
+
+    auto write(std::string_view bytes) -> bool override {
+        const std::lock_guard lock(_mu);
+        _written += bytes.size();
+        piped_bytes += bytes.size();
+        if (_fault == fault::lost_mid_body && _written > 20000) {
+            _cut = true;
+            _cv.notify_all();
+            return false;
+        }
+        _in.append(bytes);
+        _cv.notify_all();
+        return true;
+    }
+
+    auto finish() -> std::optional<unsigned> override {
+        std::unique_lock lock(_mu);
+        _closed = true;
+        _cv.notify_all();
+        _cv.wait(lock, [&] { return _answered; });
+        if (_fault == fault::lost_after_send) {
+            return std::nullopt;  // it ran; the answer never came
+        }
+        if (_fault == fault::lost_mid_answer) {
+            _answer.second.resize(_answer.second.size() / 2 + 20);
+        }
+        return _answer.first;
+    }
+
+    auto read(std::string& out, std::size_t max) -> std::optional<bool> override {
+        const std::lock_guard lock(_mu);
+        if (_at == _answer.second.size()) {
+            if (_fault == fault::lost_mid_answer) {
+                return std::nullopt;
+            }
+            return false;
+        }
+        const auto n = std::min(max, _answer.second.size() - _at);
+        out.append(_answer.second, _at, n);
+        _at += n;
+        return true;
+    }
+
+    [[nodiscard]] auto written() const -> std::uint64_t {
+        const std::lock_guard lock(_mu);
+        return _written;
+    }
+
+private:
+    fault _fault;
+    mutable std::mutex _mu;
+    std::condition_variable _cv;
+    std::string _in;
+    bool _closed = false;
+    bool _cut = false;
+    bool _answered = false;
+    std::uint64_t _written = 0;
+    std::pair<unsigned, std::string> _answer;
+    std::size_t _at = 0;
+    std::thread _runner;
 };
 
 struct answer {
@@ -182,25 +300,24 @@ struct cluster {
         -> std::unique_ptr<s3::front_end_link> {
         return std::make_unique<s3::front_end_link>(
             endpoints,
-            [this](const std::string& url, std::string body) -> s3::call_attempt {
+            [this](const std::string& url) -> s3::call_opening {
                 const auto id = url.substr(8, 3);
                 sent_to.push_back(id);
-                switch (faults[id]) {
+                const auto f = faults[id];
+                switch (f) {
                     case fault::unreachable:
                         return {};
                     case fault::not_executed:
-                        return {std::pair<unsigned, std::string>(
-                                    503, std::string(s3::front_end_api::not_executed_body)),
-                                true};
-                    case fault::lost_after_send:
-                        (void)fronts.at(id)->route(std::move(body));  // it ran
-                        return {std::nullopt, true};
+                        return {nullptr,
+                                std::pair<unsigned, std::string>(
+                                    503, std::string(s3::front_end_api::not_executed_body))};
                     case fault::refused:
-                        return {std::pair<unsigned, std::string>(403, "no gateway role\n"), true};
-                    case fault::none:
+                        return {nullptr,
+                                std::pair<unsigned, std::string>(403, "no gateway role\n")};
+                    default:
                         break;
                 }
-                return {fronts.at(id)->route(std::move(body)), true};
+                return {std::make_unique<piped_channel>(*fronts.at(id), f), std::nullopt};
             },
             std::move(self), std::move(local));
     }
@@ -401,7 +518,7 @@ BOOST_AUTO_TEST_CASE(a_cut_or_forged_call_is_refused) {
     BOOST_TEST(e.error().code == "IncompleteBody");
 
     // Another format, or a signed call naming nobody.
-    BOOST_TEST(!s3::call_reader(s3::memory_body("\x02" + wire.substr(1))).open().has_value());
+    BOOST_TEST(!s3::call_reader(s3::memory_body("\x01" + wire.substr(1))).open().has_value());
     c.who.reset();
     BOOST_TEST(!s3::call_reader(s3::memory_body(s3::encode_call(c, ""))).open().has_value());
     BOOST_TEST(s3::serve_call(s3::memory_body("junk"), {}).first == 400U);
@@ -457,18 +574,20 @@ BOOST_AUTO_TEST_CASE(objects_round_trip_through_a_gateway) {
     BOOST_TEST(c.total_calls() == 5);  // the forged one never left the gateway
 }
 
-BOOST_AUTO_TEST_CASE(a_body_that_fails_its_signature_never_reaches_a_front_end) {
+BOOST_AUTO_TEST_CASE(a_body_that_fails_its_signature_midway_commits_nothing) {
     cluster c;
     BOOST_TEST(c.send("PUT", "/bkt").status == 200U);
-    const auto before = c.total_calls();
 
-    // A payload hash that does not match the body.
+    // A payload hash that does not match the body: found at its end, after
+    // the bytes went on, so the call is cut before its end frame.
     auto wrong = cluster::signed_request("PUT", "/bkt/k", "the body", {},
                                          sv4::detail::sha256_hex("another body"));
     const auto wrong_answer = c.send(std::move(wrong));
     BOOST_TEST(wrong_answer.code() == "XAmzContentSHA256Mismatch");
+    BOOST_TEST(c.send("GET", "/bkt/k").code() == "NoSuchKey");
 
-    // A signed aws-chunked body with a flipped byte in its second chunk.
+    // A signed aws-chunked body with a flipped byte in its second chunk:
+    // the first chunk reached the front end before the second failed.
     const std::vector<std::string> chunks{std::string(9000, 'a'), std::string(9000, 'b'), "tail"};
     auto streaming = cluster::signed_request(
         "PUT", "/bkt/streamed", {},
@@ -477,18 +596,89 @@ BOOST_AUTO_TEST_CASE(a_body_that_fails_its_signature_never_reaches_a_front_end) 
     auto body = signed_chunks(seed_of(streaming), chunks);
     auto bad = streaming;
     auto flipped = body;
-    flipped[flipped.find('b') + 10] = 'c';
-    bad.body = s3::memory_body(flipped);
+    flipped[flipped.find(std::string(100, 'b')) + 10] = 'c';
+    // One chunk of the wire at a time, as a listener hands it over.
+    const auto in_pieces = [](std::string wire) {
+        auto at = std::make_shared<std::size_t>(0);
+        return s3::body_source(
+            [wire = std::move(wire), at](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+                const auto n = std::min<std::size_t>(4096, wire.size() - *at);
+                out.append(wire, *at, n);
+                *at += n;
+                return *at < wire.size();
+            });
+    };
+    bad.body = in_pieces(flipped);
+    const auto before = piped_channel::piped_bytes.load();
     const auto bad_answer = c.send(std::move(bad));
     BOOST_TEST(bad_answer.code() == "SignatureDoesNotMatch");
-    BOOST_TEST(c.total_calls() == before);
+    BOOST_TEST(piped_channel::piped_bytes.load() - before > 9000U);
+    BOOST_TEST(c.link->stats().body_failures.load() == 2U);
     BOOST_TEST(c.send("GET", "/bkt/streamed").code() == "NoSuchKey");
 
     // The good body: verified at the gateway, stored decoded.
-    streaming.body = s3::memory_body(body);
+    streaming.body = in_pieces(body);
     const auto ok = c.send(std::move(streaming));
     BOOST_TEST_REQUIRE(ok.status == 200U, ok.body);
     BOOST_TEST(c.send("GET", "/bkt/streamed").body == chunks[0] + chunks[1] + chunks[2]);
+}
+
+BOOST_AUTO_TEST_CASE(bodies_stream_through_the_gateway_both_ways) {
+    cluster c;
+    c.gateway = [&] {
+        s3::gateway_options o;
+        o.addressing.domains = {std::string(k_host)};
+        o.clock = test_clock;
+        o.max_body_bytes = std::uint64_t{64} << 20U;
+        return std::make_unique<s3::s3_gateway<az::static_key_authorizer>>(c.gate_auth, o, *c.link);
+    }();
+    BOOST_TEST(c.send("PUT", "/bkt").status == 200U);
+    // 24 MiB in 64 KiB pieces, made as they are pulled: each piece must
+    // have gone on to the front end before the gateway pulls the next.
+    constexpr std::size_t piece = 64 * 1024;
+    constexpr int pieces = 384;
+    auto in = cluster::signed_request("PUT", "/bkt/big", {}, {}, "UNSIGNED-PAYLOAD");
+    auto pulled = std::make_shared<int>(0);
+    auto lagged = std::make_shared<int>(0);
+    const auto start = piped_channel::piped_bytes.load();
+    in.body = [pulled, lagged, start](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+        const auto sent = piped_channel::piped_bytes.load() - start;
+        if (*pulled > 0 && sent < static_cast<std::uint64_t>(*pulled) * piece) {
+            ++*lagged;
+        }
+        out.append(piece, static_cast<char>('a' + (*pulled % 26)));
+        ++*pulled;
+        return *pulled < pieces;
+    };
+    const auto put = c.send(std::move(in));
+    BOOST_TEST_REQUIRE(put.status == 200U, put.body);
+    BOOST_TEST(*pulled == pieces);
+    BOOST_TEST(*lagged == 0);
+
+    // The answer streams back: a producer of the object's length, not a
+    // body held whole at the gateway.
+    auto got = c.gateway->serve(cluster::signed_request("GET", "/bkt/big", {}));
+    BOOST_TEST(got.status == 200U);
+    BOOST_TEST(got.body.empty());
+    BOOST_TEST_REQUIRE(static_cast<bool>(got.stream));
+    BOOST_TEST(got.stream_length == std::uint64_t{piece} * pieces);
+    std::uint64_t n = 0;
+    std::size_t largest = 0;
+    bool in_order = true;
+    const auto err = got.stream([&](std::span<const std::byte> b) {
+        largest = std::max(largest, b.size());
+        for (std::size_t i = 0; i < b.size(); i += 4096) {
+            const auto at = n + i;
+            in_order =
+                in_order && static_cast<char>(b[i]) == static_cast<char>('a' + (at / piece) % 26);
+        }
+        n += b.size();
+        return true;
+    });
+    BOOST_TEST(!err.has_value());
+    BOOST_TEST(n == std::uint64_t{piece} * pieces);
+    BOOST_TEST(in_order);
+    BOOST_TEST(largest <= s3::front_end_api::piece_bytes);
 }
 
 BOOST_AUTO_TEST_CASE(trailers_found_at_the_gateway_are_checked_at_the_front_end) {
@@ -642,6 +832,31 @@ BOOST_AUTO_TEST_CASE(a_call_moves_on_only_while_it_cannot_have_run) {
     c.faults[first] = fault::none;
     BOOST_TEST(c.send("GET", "/bkt/f/k").body == "three");  // it did run
 
+    // Lost partway through the body: no other front end takes it, and the
+    // one that had it saw a body end early and committed nothing.
+    c.faults[first] = fault::lost_mid_body;
+    c.sent_to.clear();
+    const auto cut = c.send("PUT", "/bkt/f/k", std::string(100000, 'q'));
+    BOOST_TEST(cut.code() == "InternalError");
+    BOOST_TEST(c.sent_to == std::vector<std::string>{first});
+    c.faults[first] = fault::none;
+    BOOST_TEST(c.send("GET", "/bkt/f/k").body == "three");
+
+    // Lost partway through the answer: the client's read fails midway,
+    // after its headers, as on S3.
+    BOOST_TEST(c.send("PUT", "/bkt/f/k", std::string(100000, 'r')).status == 200U);
+    c.faults[first] = fault::lost_mid_answer;
+    auto partial = c.gateway->serve(cluster::signed_request("GET", "/bkt/f/k", {}));
+    BOOST_TEST(partial.status == 200U);
+    BOOST_TEST_REQUIRE(static_cast<bool>(partial.stream));
+    std::uint64_t got = 0;
+    const auto failed = partial.stream([&](std::span<const std::byte> b) {
+        got += b.size();
+        return true;
+    });
+    BOOST_TEST(failed.has_value());
+    BOOST_TEST(got < 100000U);
+
     // A refused call is the cluster's set-up, answered without retrying.
     c.faults[first] = fault::refused;
     BOOST_TEST(c.send("GET", "/bkt/f/k").status == 500U);
@@ -693,7 +908,13 @@ BOOST_AUTO_TEST_CASE(a_body_over_the_gateway_limit_is_refused_there) {
     cluster c;
     BOOST_TEST(c.send("PUT", "/bkt").status == 200U);
     const auto before = c.total_calls();
+    // Declared too long: refused before any front end hears of it.
+    const auto declared = c.send("PUT", "/bkt/big", std::string(10, 'z'),
+                                 {{"Content-Length", std::to_string((1 << 20) + 1)}});
+    BOOST_TEST(declared.code() == "EntityTooLarge");
+    BOOST_TEST(c.total_calls() == before);
+    // Undeclared: cut once it runs past the limit, committing nothing.
     const auto big = c.send("PUT", "/bkt/big", std::string((1 << 20) + 1, 'z'));
     BOOST_TEST(big.code() == "EntityTooLarge");
-    BOOST_TEST(c.total_calls() == before);
+    BOOST_TEST(c.send("GET", "/bkt/big").code() == "NoSuchKey");
 }

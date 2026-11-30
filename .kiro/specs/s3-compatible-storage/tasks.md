@@ -540,12 +540,9 @@ builds it to that design). Each task is one PR unless noted.
     setting hands its own prefixes to its front end in process; a front end
     without the gateway serves only gateways' calls, on the internal
     listener; front ends take the gateways' `KYTHIRA_S3_DOMAINS` and
-    `KYTHIRA_S3_WEBSITE_DOMAINS`, since they route each call again. Not
-    here: streaming. Both listeners and the internal hop still carry whole
-    bodies (up to `KYTHIRA_S3_MAX_REQUEST_BYTES`, objects read through a
-    gateway apart included), so the gateway collects the verified body
-    before it sends the call; the wire's frames are built for task 17b to
-    stream. A browser POST upload goes to the front end its bucket maps
+    `KYTHIRA_S3_WEBSITE_DOMAINS`, since they route each call again.
+    Streaming came in task 17b; until then both listeners and the internal
+    hop carried whole bodies. A browser POST upload goes to the front end its bucket maps
     to (its key is inside the form), so its write counts there rather than
     on its key prefix's front end. An error the gateway answers (a bad signature) carries no CORS
     headers, since the gateway does not read the bucket. Tests:
@@ -560,7 +557,7 @@ builds it to that design). Each task is one PR unless noted.
     identity, a front end stopped with every prefix moving to the other,
     503 with none left).
 
-- [ ] 17b. Streaming bodies
+- [x] 17b. Streaming bodies
   - The API listener hands the pipeline a request body as it arrives and
     sends object reads as they are produced, instead of whole bodies
   - The gateway forwards verified data frames to the front end as they are
@@ -571,6 +568,49 @@ builds it to that design). Each task is one PR unless noted.
     co-located node and through a gateway apart, a bad chunk signature
     midway committing nothing, and a front end lost mid-body
   - _Requirements: 14.4_
+  - Done: core `https::server` gained a streaming entry point,
+    `set_body_handler`: a `body_exchange` reads an HTTP/1.1 request's body
+    a bounded piece at a time as it arrives (`Expect: 100-continue`
+    answered on the first read, so a request refused before its body is
+    never asked for it) and writes the answer with a Content-Length or
+    chunked as it is produced; a short unread rest is drained so an early
+    error keeps the connection. `mtls::client::open` is the client side: a
+    chunked request written in pieces, its answer read in pieces, each step
+    under the timeout, and with `Expect: 100-continue` a final answer
+    before the body reported as `early_status`. The S3 API and website
+    listeners serve every HTTP/1.1 request through the body handler
+    (`streamed_s3`), so the pipeline pulls the body and object reads go
+    out as the data path produces them; HTTP/2 keeps whole bodies. The
+    gateway streams the verified body on (`front_end_link` over a
+    `call_channel`) and passes the answer's body through as a producer;
+    the answer wire (format 2) says how many body bytes follow, so one cut
+    short is a failed read the gateway passes on by cutting the client's
+    connection. A chunk signature, payload hash or size limit failing
+    midway is answered at the gateway with its own error and the call cut
+    before its end frame, so the front end commits nothing; a declared
+    length over the limit is refused before any front end is contacted.
+    Fail-over: the gateway opens the call with `Expect: 100-continue` and
+    writes it only on the interim 100, so a front end that runs no front
+    end (503 `not executed`) or refuses the caller answers before any of
+    the body went and the next front end may take it; once the body
+    started the call is not given to another. `KYTHIRA_S3_MAX_REQUEST_BYTES`
+    now bounds a request (default 5 GiB, S3's single-PUT limit), not what
+    a node holds. Tests: `beast_https_server_test` (a 1 MiB body read in
+    16-byte pieces past a 100-byte whole-body limit, chunked request
+    bodies, refusal before the body with no interim 100, drain or close of
+    an unread rest, an answer cut short of its length, the streamed body
+    limit, HEAD lengths, the mutual-TLS client's streamed request with and
+    without Expect), `s3_gateway_test` (front ends on threads fed through a
+    pipe: a bad payload hash and a bad second chunk committing nothing
+    after part of the body reached the front end, 24 MiB moving on piece by
+    piece before the next is pulled, an answer streamed back in pieces, a
+    front end lost mid-body and mid-answer, the declared and undeclared
+    size limit) and `s3_gateway_node_test` (160 MiB up and down through a
+    co-located node and through a gateway apart with each process's peak
+    memory growing by under 96 MiB, 17 MiB at most in the run that added
+    it; a signed aws-chunked body whose second chunk fails committing
+    nothing; a front end killed 8 MiB into a body answered with 500 and
+    nothing stored).
 
 - [ ] 18. Blob nodes and placement changes
   - `blobs` role; placement map with epoch; rendezvous placement with copy
