@@ -1,0 +1,278 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file sns_node_options.hpp
+/// @brief `sns_node`'s settings from its environment
+///        (`.kiro/specs/sns-compatible-notifications/` task 9).
+///
+// clang-format off
+/// | Variable | Default | Meaning |
+/// |---|---|---|
+/// | `SNS_LISTEN` | `0.0.0.0:9911` | the API listener, `host:port` (port 0 picks one) |
+/// | `SNS_TLS_CERT`, `SNS_TLS_KEY` | | the listener's certificate chain and key |
+/// | `SNS_ALLOW_PLAINTEXT` | off | serve HTTP instead of HTTPS (development only) |
+/// | `SNS_ENDPOINT` | `http(s)://localhost:<port>` | the public URL that `SubscribeURL`, `UnsubscribeURL` and `SigningCertURL` name |
+/// | `SNS_REGION` | `us-east-1` | the region SigV4 scopes and ARNs name |
+/// | `SNS_PARTITION` | `aws` | the ARN partition |
+/// | `SNS_STATIC_KEYS_FILE` | required | static access keys (core's `static_keys_file.hpp`) |
+/// | `SNS_SIGNING_KEY_FILE`, `SNS_SIGNING_CERT_FILE` | | the message-signing key and its certificate, PEM (`doc/signatures.md`); both or neither, and without them a key is generated at start |
+/// | `SNS_HTTP_CA` | system store | the roots HTTPS subscription endpoints must chain to |
+/// | `SNS_SQS_ENDPOINT` | | Kythira SQS's API, `scheme://host[:port]`, for every queue not in `SNS_AWS_SQS_ACCOUNTS` |
+/// | `SNS_SQS_ACCESS_KEY_ID`, `SNS_SQS_SECRET_KEY_FILE` | | the key SNS signs those sends with |
+/// | `SNS_SQS_CA` | system store | the roots Kythira SQS's certificate chains to |
+/// | `SNS_AWS_SQS_ACCOUNTS` | | accounts whose queues are real Amazon SQS queues, comma-separated |
+/// | `SNS_AWS_ACCESS_KEY_ID`, `SNS_AWS_SECRET_KEY_FILE`, `SNS_AWS_SESSION_TOKEN_FILE` | | the AWS credentials for those sends; required with `SNS_AWS_SQS_ACCOUNTS` |
+/// | `SNS_SMTP_RELAY` | | `host:port` of the relay for `email` and `email-json`; unset turns email off |
+/// | `SNS_SMTP_TLS` | `starttls` | `starttls`, `implicit` (port 465) or `none` |
+/// | `SNS_SMTP_USERNAME`, `SNS_SMTP_PASSWORD_FILE` | | `AUTH PLAIN` |
+/// | `SNS_SMTP_FROM` | `no-reply@sns.kythira` | the envelope sender and `From:` |
+/// | `SNS_COMPAT` | | compatibility switches, `name=value` comma-separated (`sns_compat_profile.hpp`) |
+/// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
+/// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
+// clang-format on
+///
+/// Everything is checked here, before a port is bound; a refusal names the
+/// variable. Secrets are read from files, never from the environment.
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace kythira::sns {
+
+struct sns_node_options {
+    std::string _listen_host = "0.0.0.0";
+    std::uint16_t _listen_port = 9911;
+    std::string _tls_cert_path;
+    std::string _tls_key_path;
+    bool _allow_plaintext = false;
+    /// Empty: derived from the listener once its port is known.
+    std::string _endpoint;
+    std::string _region = "us-east-1";
+    std::string _partition = "aws";
+    std::string _static_keys_file;
+    std::string _signing_key_file;
+    std::string _signing_cert_file;
+    std::string _http_ca;
+    std::string _sqs_endpoint;
+    std::string _sqs_access_key_id;
+    std::string _sqs_secret_key_file;
+    std::string _sqs_ca;
+    std::vector<std::string> _aws_sqs_accounts;
+    std::string _aws_access_key_id;
+    std::string _aws_secret_key_file;
+    std::string _aws_session_token_file;
+    std::string _smtp_relay;
+    /// `starttls`, `implicit` or `none`.
+    std::string _smtp_tls = "starttls";
+    std::string _smtp_username;
+    std::string _smtp_password_file;
+    std::string _smtp_from = "no-reply@sns.kythira";
+    std::vector<std::pair<std::string, std::string>> _compat;
+    std::uint64_t _max_body_bytes = std::uint64_t{4} * 1024 * 1024;
+    std::uint64_t _delivery_idle_ms = 200;
+};
+
+/// Reads one variable; nullopt when unset.
+using sns_env = std::function<std::optional<std::string>(std::string_view)>;
+
+namespace node_options_detail {
+
+[[nodiscard]] inline auto parse_u64(std::string_view s) -> std::optional<std::uint64_t> {
+    if (s.empty() || s.size() > 19) {
+        return std::nullopt;
+    }
+    std::uint64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        v = v * 10 + static_cast<std::uint64_t>(c - '0');
+    }
+    return v;
+}
+
+[[nodiscard]] inline auto parse_flag(std::string_view s) -> std::optional<bool> {
+    if (s == "1" || s == "true" || s == "on" || s == "yes") {
+        return true;
+    }
+    if (s.empty() || s == "0" || s == "false" || s == "off" || s == "no") {
+        return false;
+    }
+    return std::nullopt;
+}
+
+/// `host:port`, with an IPv6 host in brackets; nullopt when malformed.
+[[nodiscard]] inline auto parse_host_port(std::string_view v)
+    -> std::optional<std::pair<std::string, std::uint16_t>> {
+    const auto colon = v.rfind(':');
+    if (colon == std::string_view::npos || colon == 0) {
+        return std::nullopt;
+    }
+    const auto port = parse_u64(v.substr(colon + 1));
+    if (!port || *port > 65535) {
+        return std::nullopt;
+    }
+    std::string host(v.substr(0, colon));
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    return std::pair{std::move(host), static_cast<std::uint16_t>(*port)};
+}
+
+[[nodiscard]] inline auto is_base_url(std::string_view v) -> bool {
+    return (v.starts_with("http://") || v.starts_with("https://")) && !v.ends_with("/") &&
+           v.find("://") + 3 < v.size();
+}
+
+[[nodiscard]] inline auto split_list(std::string_view v) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    while (!v.empty()) {
+        const auto comma = v.find(',');
+        if (const auto item = v.substr(0, comma); !item.empty()) {
+            out.emplace_back(item);
+        }
+        v = comma == std::string_view::npos ? std::string_view() : v.substr(comma + 1);
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto is_account(std::string_view v) -> bool {
+    return v.size() == 12 && v.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+}  // namespace node_options_detail
+
+/// The options, or the refusal to print.
+[[nodiscard]] inline auto sns_node_options_from_env(const sns_env& env)
+    -> std::variant<sns_node_options, std::string> {
+    using namespace node_options_detail;
+    sns_node_options o;
+    const auto get = [&](std::string_view name) { return env(name); };
+    const auto get_or = [&](std::string_view name, const std::string& fallback) {
+        return get(name).value_or(fallback);
+    };
+    if (const auto v = get("SNS_LISTEN")) {
+        const auto hp = parse_host_port(*v);
+        if (!hp) {
+            return std::string("SNS_LISTEN must be host:port, got '" + *v + "'");
+        }
+        o._listen_host = hp->first;
+        o._listen_port = hp->second;
+    }
+    if (const auto v = get("SNS_ALLOW_PLAINTEXT")) {
+        const auto f = parse_flag(*v);
+        if (!f) {
+            return std::string("SNS_ALLOW_PLAINTEXT must be on or off");
+        }
+        o._allow_plaintext = *f;
+    }
+    o._tls_cert_path = get_or("SNS_TLS_CERT", "");
+    o._tls_key_path = get_or("SNS_TLS_KEY", "");
+    if (!o._allow_plaintext && (o._tls_cert_path.empty() || o._tls_key_path.empty())) {
+        return std::string(
+            "SNS_TLS_CERT and SNS_TLS_KEY are required unless SNS_ALLOW_PLAINTEXT=on");
+    }
+    o._endpoint = get_or("SNS_ENDPOINT", "");
+    if (!o._endpoint.empty() && !is_base_url(o._endpoint)) {
+        return std::string("SNS_ENDPOINT must be http(s)://host[:port] with no trailing slash");
+    }
+    o._region = get_or("SNS_REGION", o._region);
+    o._partition = get_or("SNS_PARTITION", o._partition);
+    if (o._region.empty() || o._partition.empty()) {
+        return std::string("SNS_REGION and SNS_PARTITION must not be empty");
+    }
+    o._static_keys_file = get_or("SNS_STATIC_KEYS_FILE", "");
+    if (o._static_keys_file.empty()) {
+        return std::string("SNS_STATIC_KEYS_FILE is required");
+    }
+    o._signing_key_file = get_or("SNS_SIGNING_KEY_FILE", "");
+    o._signing_cert_file = get_or("SNS_SIGNING_CERT_FILE", "");
+    if (o._signing_key_file.empty() != o._signing_cert_file.empty()) {
+        return std::string("SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE go together");
+    }
+    o._http_ca = get_or("SNS_HTTP_CA", "");
+
+    o._sqs_endpoint = get_or("SNS_SQS_ENDPOINT", "");
+    if (!o._sqs_endpoint.empty() && !is_base_url(o._sqs_endpoint)) {
+        return std::string("SNS_SQS_ENDPOINT must be http(s)://host[:port] with no trailing slash");
+    }
+    o._sqs_access_key_id = get_or("SNS_SQS_ACCESS_KEY_ID", "");
+    o._sqs_secret_key_file = get_or("SNS_SQS_SECRET_KEY_FILE", "");
+    o._sqs_ca = get_or("SNS_SQS_CA", "");
+    if (!o._sqs_endpoint.empty() &&
+        (o._sqs_access_key_id.empty() || o._sqs_secret_key_file.empty())) {
+        return std::string(
+            "SNS_SQS_ENDPOINT needs SNS_SQS_ACCESS_KEY_ID and SNS_SQS_SECRET_KEY_FILE");
+    }
+
+    if (const auto v = get("SNS_AWS_SQS_ACCOUNTS")) {
+        o._aws_sqs_accounts = split_list(*v);
+        for (const auto& a : o._aws_sqs_accounts) {
+            if (!is_account(a)) {
+                return std::string("SNS_AWS_SQS_ACCOUNTS items must be 12-digit accounts, got '" +
+                                   a + "'");
+            }
+        }
+    }
+    o._aws_access_key_id = get_or("SNS_AWS_ACCESS_KEY_ID", "");
+    o._aws_secret_key_file = get_or("SNS_AWS_SECRET_KEY_FILE", "");
+    o._aws_session_token_file = get_or("SNS_AWS_SESSION_TOKEN_FILE", "");
+    if (!o._aws_sqs_accounts.empty() &&
+        (o._aws_access_key_id.empty() || o._aws_secret_key_file.empty())) {
+        return std::string(
+            "SNS_AWS_SQS_ACCOUNTS needs SNS_AWS_ACCESS_KEY_ID and SNS_AWS_SECRET_KEY_FILE");
+    }
+
+    o._smtp_relay = get_or("SNS_SMTP_RELAY", "");
+    if (!o._smtp_relay.empty() && !parse_host_port(o._smtp_relay)) {
+        return std::string("SNS_SMTP_RELAY must be host:port");
+    }
+    o._smtp_tls = get_or("SNS_SMTP_TLS", o._smtp_tls);
+    if (o._smtp_tls != "starttls" && o._smtp_tls != "implicit" && o._smtp_tls != "none") {
+        return std::string("SNS_SMTP_TLS must be starttls, implicit or none");
+    }
+    o._smtp_username = get_or("SNS_SMTP_USERNAME", "");
+    o._smtp_password_file = get_or("SNS_SMTP_PASSWORD_FILE", "");
+    if (o._smtp_username.empty() != o._smtp_password_file.empty()) {
+        return std::string("SNS_SMTP_USERNAME and SNS_SMTP_PASSWORD_FILE go together");
+    }
+    o._smtp_from = get_or("SNS_SMTP_FROM", o._smtp_from);
+    if (o._smtp_from.find('@') == std::string::npos) {
+        return std::string("SNS_SMTP_FROM must be an email address");
+    }
+
+    if (const auto v = get("SNS_COMPAT"); v && !v->empty()) {
+        for (const auto& item : split_list(*v)) {
+            const auto eq = item.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                return std::string("SNS_COMPAT items must be name=value");
+            }
+            o._compat.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+        }
+    }
+    if (const auto v = get("SNS_MAX_BODY_BYTES")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n < 1024) {
+            return std::string("SNS_MAX_BODY_BYTES must be a number of at least 1024");
+        }
+        o._max_body_bytes = *n;
+    }
+    if (const auto v = get("SNS_DELIVERY_IDLE_MS")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n < 10 || *n > 60'000) {
+            return std::string("SNS_DELIVERY_IDLE_MS must be from 10 to 60000");
+        }
+        o._delivery_idle_ms = *n;
+    }
+    return o;
+}
+
+}  // namespace kythira::sns
