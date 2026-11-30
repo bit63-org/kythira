@@ -4,10 +4,18 @@
 #pragma once
 
 // What one S3 node runs, built from its settings
-// (.kiro/specs/s3-compatible-storage/ tasks 16 and 16a): the chunk store,
-// the outbound clients, the data path, the internal listener, the S3 API
-// and website listeners, and the leader-side workers, over whichever
-// metadata layer the node has:
+// (.kiro/specs/s3-compatible-storage/ tasks 16, 16a and 17): the chunk
+// store, the outbound clients, the data path, the internal listener, the
+// front end, the S3 API and website listeners (the gateway), and the
+// leader-side workers, over whichever metadata layer the node has.
+//
+// The gateway serves the API through its own front end, in process, unless
+// `KYTHIRA_S3_FRONT_END_ENDPOINTS` names front ends: it then authenticates
+// each request and hands it to the front end its prefix maps to
+// (`s3_gateway.hpp`), its own included, in process, when its node id is
+// listed. A front end serves gateways' calls on the internal listener.
+//
+// Metadata:
 //
 //  - `start()`: the group in process and in memory (local_metadata) on a
 //    metadata node without Raft peers, or the metadata nodes over the
@@ -16,10 +24,13 @@
 //    module (s3_module.hpp) passes the index group on Raft, its leadership
 //    and the routes the members forward on.
 
+#include <kythira/s3/s3_authenticated_call.hpp>
+#include <kythira/s3/s3_gateway.hpp>
 #include <kythira/s3/s3_lifecycle.hpp>
 #include <kythira/s3/s3_node_config.hpp>
 #include <kythira/s3/s3_notifications.hpp>
 #include <kythira/s3/s3_outbound.hpp>
+#include <kythira/s3/s3_placement_mover.hpp>
 #include <kythira/s3/s3_remote_metadata.hpp>
 #include <kythira/s3/s3_replication.hpp>
 #include <kythira/s3/s3_roles.hpp>
@@ -83,9 +94,9 @@ inline auto to_s3(const https::request& req, const https::request_context& ctx, 
     return in;
 }
 
-/// The pipeline's answer as the listener sends it. A streamed body is
-/// collected here: the listener writes whole bodies until the gateway
-/// streams (task 17).
+/// The pipeline's answer as a whole-body listener sends it: HTTP/2
+/// requests, which the streaming entry point does not take. A streamed
+/// body is collected here.
 inline auto from_s3(s3::s3_response out) -> https::response {
     https::response res{static_cast<http::status>(out.status), 11};
     for (const auto& [k, v] : out.headers) {
@@ -115,6 +126,95 @@ inline auto from_s3(s3::s3_response out) -> https::response {
     }
     return res;
 }
+
+/// The wire bytes a listener takes for a body of `max_request_bytes`: a
+/// sixteenth more for aws-chunked framing and multipart form fields.
+[[nodiscard]] inline auto wire_limit(std::uint64_t max_request_bytes) -> std::uint64_t {
+    return max_request_bytes + (max_request_bytes / 16) + (std::uint64_t{1} << 20U);
+}
+
+/// The listener's body as the pipeline pulls it, a piece at a time.
+[[nodiscard]] inline auto listener_body(https::body_exchange& x) -> s3::body_source {
+    return [&x](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+        try {
+            return x.read(out, s3::front_end_api::piece_bytes);
+        } catch (const std::exception& e) {
+            return kythira::aws_rest_xml::errors::make(
+                400, "IncompleteBody",
+                std::string("The request body could not be read: ") + e.what());
+        }
+    };
+}
+
+/// Sends `out` through `x`: the head with the body's length, then the
+/// body, streamed as an object read produces it. An object read that fails
+/// after the head leaves the answer unfinished, which cuts the connection,
+/// as S3 does.
+inline void send_streamed(https::body_exchange& x, s3::s3_response out) {
+    https::response head{static_cast<http::status>(out.status), 11};
+    std::optional<std::uint64_t> declared;
+    for (const auto& [k, v] : out.headers) {
+        if (kythira::aws_rest_xml::detail::iequals(k, "Content-Length")) {
+            try {
+                declared = std::stoull(v);
+            } catch (const std::exception&) {
+                declared.reset();
+            }
+        } else {
+            head.insert(k, v);
+        }
+    }
+    const bool head_request = x.head().method() == http::verb::head;
+    const std::uint64_t length = head_request ? declared.value_or(0)
+                                 : out.stream ? out.stream_length
+                                              : out.body.size();
+    if (!x.start(std::move(head), length)) {
+        return;
+    }
+    if (out.stream && !head_request) {
+        const auto err = out.stream([&x](std::span<const std::byte> b) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            return x.write(std::string_view(reinterpret_cast<const char*>(b.data()), b.size()));
+        });
+        if (err) {
+            log_line(true, "object read failed midway: " + err->message);
+            return;
+        }
+    } else if (!head_request && !x.write(out.body)) {
+        return;
+    }
+    (void)x.finish();
+}
+
+/// Serves S3 requests through a listener's streaming entry point (task
+/// 17b): the pipeline pulls the request body as it arrives and the answer
+/// streams back, so neither is held whole.
+[[nodiscard]] inline auto streamed_s3(std::function<s3::s3_response(s3::http_request)> serve,
+                                      bool secure) -> https::body_handler {
+    return [serve = std::move(serve), secure](https::body_exchange& x,
+                                              const https::request_context& ctx) {
+        auto in = to_s3(x.head(), ctx, secure);
+        in.body = listener_body(x);
+        send_streamed(x, serve(std::move(in)));
+        return true;
+    };
+}
+
+/// A call to a front end over the mutual-TLS client's streamed request.
+class mtls_call_channel final : public s3::call_channel {
+public:
+    explicit mtls_call_channel(std::unique_ptr<kythira::mtls::streamed_request> r)
+        : _r(std::move(r)) {}
+
+    auto write(std::string_view bytes) -> bool override { return _r->write(bytes); }
+    auto finish() -> std::optional<unsigned> override { return _r->finish(); }
+    auto read(std::string& out, std::size_t max) -> std::optional<bool> override {
+        return _r->read(out, max);
+    }
+
+private:
+    std::unique_ptr<kythira::mtls::streamed_request> _r;
+};
 
 /// A static-key authorizer that also answers anonymous requests: refused,
 /// so only ACL grants to AllUsers open a bucket to anonymous readers (there
@@ -207,7 +307,11 @@ public:
     void start_with(M& meta, std::function<bool()> leads, route_handler group_routes) {
         build_blobs();
         build_outbound();
-        build_data_path();
+        s3::placement_view::fetch_fn fetch = [] { return s3::placement_state{}; };
+        if constexpr (s3::placement_access<M>) {
+            fetch = [&meta] { return meta.placement(); };
+        }
+        build_data_path(std::move(fetch));
         if (_cfg.roles.has(s3::role::data)) {
             auto server = std::make_shared<s3::metadata_server<M>>(meta);
             _metadata_routes = [server](std::string_view method, std::string_view target,
@@ -216,9 +320,12 @@ public:
             };
         }
         _group_routes = std::move(group_routes);
-        start_internal();
         if (_cfg.roles.has(s3::role::front_end)) {
-            start_front_end(meta);
+            build_front_end(meta);
+        }
+        start_internal();
+        if (_cfg.roles.has(s3::role::gateway)) {
+            start_gateway();
         }
         if constexpr (s3::change_log_access<M> && s3::tier_metadata_access<M> &&
                       s3::chunk_metadata_access<M>) {
@@ -246,6 +353,10 @@ public:
     }
 
     [[nodiscard]] auto api_port() const -> std::uint16_t { return _api ? _api->port() : 0; }
+
+    /// The gateway's way to its front ends; null when it serves through its
+    /// own front end alone.
+    [[nodiscard]] auto front_ends() const -> const s3::front_end_link* { return _link.get(); }
 
     /// The workers' counters, by job name.
     [[nodiscard]] auto worker_stats(std::string_view job) const -> s3::worker_job_stats {
@@ -385,7 +496,22 @@ private:
             s3::notification_sink(s3::notification_api_sink(s3::make_event_api_call(_outbound)));
     }
 
-    void build_data_path() {
+    /// Every node's chunk access a placement may name: this node's store,
+    /// the metadata nodes' (co-located) and the blob nodes' (a pool).
+    void add_copy(const std::string& id, const std::string& url) {
+        if (id == _cfg.node_id && _local_chunks) {
+            return;  // this node's own store, in process
+        }
+        if (std::ranges::any_of(_copies, [&](const s3::chunk_copy& c) { return c.node() == id; })) {
+            return;
+        }
+        _remote_chunks.push_back(std::make_unique<kythira::remote_chunk_access>(
+            internal_client_config(_cfg), url, kythira::chunk_store_options{}._max_chunk_bytes));
+        _copies.emplace_back(id, *_remote_chunks.back());
+        _inventories.push_back(std::make_unique<s3::chunk_inventory>(id, *_remote_chunks.back()));
+    }
+
+    void build_data_path(s3::placement_view::fetch_fn fetch) {
         if (!_cfg.roles.has(s3::role::front_end) && !_cfg.roles.has(s3::role::data)) {
             return;
         }
@@ -395,25 +521,20 @@ private:
                 std::make_unique<s3::chunk_inventory>(_cfg.node_id, *_local_chunks));
         }
         for (const auto& [id, url] : _cfg.metadata_endpoints) {
-            if (id == _cfg.node_id) {
-                continue;  // this node's own store, in process
-            }
-            _remote_chunks.push_back(std::make_unique<kythira::remote_chunk_access>(
-                internal_client_config(_cfg), url,
-                kythira::chunk_store_options{}._max_chunk_bytes));
-            _copies.emplace_back(id, *_remote_chunks.back());
-            _inventories.push_back(
-                std::make_unique<s3::chunk_inventory>(id, *_remote_chunks.back()));
+            add_copy(id, url);
+        }
+        for (const auto& [id, url] : _cfg.blob_endpoints) {
+            add_copy(id, url);
         }
         _replicas = replicas();
+        _view =
+            std::make_unique<s3::placement_view>(std::move(fetch), _replicas, placement_refresh_ms);
         _data = std::make_unique<s3::data_path>(
-            [this](const kythira::chunk_sha& sha) {
-                return s3::place(s3::placement_map{}, sha, _replicas);
-            },
-            s3::resolver_for(_copies), s3::data_path_options{},
+            _view->writes(), s3::resolver_for(_copies), s3::data_path_options{},
             [](const s3::chunk_event& e) {
                 log_line(true, "chunk copy on " + e.node + (e.repaired ? " repaired" : " missing"));
             });
+        _data->set_read_placement(_view->reads());
     }
 
     void start_internal() {
@@ -430,12 +551,19 @@ private:
         sc.tls_key_path = _cfg.internal_tls.key;
         sc.client_ca_path = _cfg.internal_tls.ca;
         sc.max_body_bytes = kythira::chunk_store_options{}._max_chunk_bytes + (1U << 20U);
+        // A gateway's call streams through the body handler, framed.
+        sc.max_streamed_body_bytes = wire_limit(_cfg.max_request_bytes);
+        sc.io_timeout = std::chrono::seconds(300);
         _internal = std::make_unique<https::server>(
             sc,
             [this](const https::request& req, const https::request_context& ctx) {
                 return internal(req, ctx);
             },
             log_line);
+        _internal->set_body_handler(
+            [this](https::body_exchange& x, const https::request_context& ctx) {
+                return front_end_call(x, ctx);
+            });
         _internal->start();
         log_line(false, "internal listener on " + _cfg.internal->bind + ":" +
                             std::to_string(_internal->port()));
@@ -459,6 +587,19 @@ private:
             res.set(http::field::content_type, "application/octet-stream");
             return res;
         };
+        if (target.starts_with(s3::front_end_route_prefix)) {
+            // HTTP/2 only: HTTP/1.1 calls stream through front_end_call.
+            if (!_execute) {
+                return plain(503, std::string(s3::front_end_api::not_executed_body));
+            }
+            if (target != s3::front_end_api::call_path) {
+                return plain(404, "no such front-end route\n");
+            }
+            auto [status, body] = s3::serve_call(s3::memory_body(req.body()), _execute);
+            auto res = plain(status, std::move(body));
+            res.set(http::field::content_type, "application/octet-stream");
+            return res;
+        }
         if (target.starts_with(s3::metadata_route_prefix)) {
             return binary(_metadata_routes, "this node has no metadata role\n");
         }
@@ -473,7 +614,54 @@ private:
         return plain(404, "this node has no blobs role\n");
     }
 
-    template<s3::metadata_access M> void start_front_end(M& meta) {
+    /// A gateway's call on the internal listener, streamed both ways (task
+    /// 17b): the call's body is read as the gateway sends it and the answer
+    /// written as the pipeline produces it. A call this node will not run
+    /// is answered before its body is asked for, so the gateway can give it
+    /// to another front end. Other routes are declined, to `internal`.
+    auto front_end_call(https::body_exchange& x, const https::request_context& ctx) -> bool {
+        const auto& req = x.head();
+        const std::string_view target(req.target().data(), req.target().size());
+        if (!target.starts_with(s3::front_end_route_prefix)) {
+            return false;
+        }
+        const auto early = [&x](unsigned status, std::string_view body) {
+            auto res = plain(status, std::string(body));
+            if (x.start(res, body.size()) && x.write(body)) {
+                (void)x.finish();
+            }
+            return true;
+        };
+        const auto v = _guard->check(req, ctx);
+        if (!v.permitted()) {
+            return early(403, v.reason + "\n");
+        }
+        if (!_execute) {
+            // Not run: the gateway may give it to another front end.
+            return early(503, s3::front_end_api::not_executed_body);
+        }
+        if (target != s3::front_end_api::call_path) {
+            return early(404, "no such front-end route\n");
+        }
+        const bool whole =
+            s3::serve_call(listener_body(x), _execute,
+                           {[&x](unsigned status) {
+                                https::response head{static_cast<http::status>(status), 11};
+                                head.set(http::field::content_type, "application/octet-stream");
+                                return x.start(std::move(head), std::nullopt);
+                            },
+                            [&x](std::string_view b) { return x.write(b); }});
+        if (whole) {
+            (void)x.finish();
+        }
+        // Otherwise unfinished: the connection is cut and the gateway sees
+        // the answer end early.
+        return true;
+    }
+
+    /// The front end: the pipeline over `meta`, serving this node's own
+    /// gateway in process and other gateways' calls.
+    template<s3::metadata_access M> void build_front_end(M& meta) {
         _auth = std::make_unique<static_authorizer>(_cfg.keys, _cfg.partition);
 
         s3::service_options o;
@@ -488,6 +676,74 @@ private:
         auto svc = std::make_shared<s3::s3_service<M, static_authorizer>>(meta, *_data, *_auth,
                                                                           std::move(o));
         _service_keepalive = svc;
+        _serve = [svc](s3::http_request in) { return svc->serve(std::move(in)); };
+        _execute = [svc](const s3::authenticated_call& c, s3::body_source body,
+                         std::function<s3::header_list()> trailers) {
+            return svc->execute(c, std::move(body), std::move(trailers));
+        };
+    }
+
+    /// The gateway's link to the front ends `KYTHIRA_S3_FRONT_END_ENDPOINTS`
+    /// names; this node's own front end in process.
+    void build_link() {
+        std::vector<s3::front_end_endpoint> endpoints;
+        endpoints.reserve(_cfg.front_end_endpoints.size());
+        for (const auto& [id, url] : _cfg.front_end_endpoints) {
+            endpoints.push_back({id, url});
+        }
+        auto tls = internal_client_config(_cfg);
+        // Each step of a streamed call: the dial, a write, the wait for an
+        // answer while the front end commits, a read.
+        tls.timeout = std::chrono::seconds(120);
+        auto client = std::make_shared<kythira::mtls::client>(tls);
+        _link = std::make_unique<s3::front_end_link>(
+            std::move(endpoints),
+            [client](const std::string& url) -> s3::call_opening {
+                auto r = client->open("POST", url, std::string(s3::front_end_api::call_path),
+                                      "application/octet-stream", "kythira-s3", {},
+                                      /*expect_continue=*/true);
+                if (!r) {
+                    return {};
+                }
+                if (const auto status = r->early_status()) {
+                    std::string body;
+                    while (body.size() < 4096) {
+                        const auto more = r->read(body, 4096);
+                        if (!more || !*more) {
+                            break;
+                        }
+                    }
+                    return {nullptr, std::pair<unsigned, std::string>(*status, std::move(body))};
+                }
+                return {std::make_unique<mtls_call_channel>(std::move(r)), std::nullopt};
+            },
+            _cfg.node_id, _execute,
+            [](const std::string& id, const std::string& what) {
+                log_line(true, "front end " + id + ": " + what);
+            });
+    }
+
+    /// The S3 API and website listeners.
+    void start_gateway() {
+        std::function<s3::s3_response(s3::http_request)> serve = _serve;
+        if (!_cfg.front_end_endpoints.empty()) {
+            build_link();
+            _gate_auth = std::make_unique<static_authorizer>(_cfg.keys, _cfg.partition);
+            s3::gateway_options go;
+            go.region = _cfg.region;
+            go.addressing.domains = _cfg.domains;
+            go.website_domains = _cfg.website_domains;
+            go.max_body_bytes = _cfg.max_request_bytes;
+            auto gw = std::make_shared<s3::s3_gateway<static_authorizer>>(*_gate_auth, go, *_link);
+            _gateway_keepalive = gw;
+            serve = [gw](s3::http_request in) { return gw->serve(std::move(in)); };
+            log_line(false, "gateway hands calls to " +
+                                std::to_string(_cfg.front_end_endpoints.size()) +
+                                " front ends by prefix");
+        }
+        if (!serve) {
+            throw std::logic_error("s3 node: a gateway needs a front end, here or named");
+        }
 
         https::server_config sc;
         sc.bind_address = _cfg.api.bind;
@@ -495,15 +751,19 @@ private:
         sc.tls_cert_path = _cfg.api_tls.cert;
         sc.tls_key_path = _cfg.api_tls.key;
         sc.insecure_plaintext = _cfg.insecure_plaintext;
-        sc.max_body_bytes = _cfg.max_request_bytes;
+        // Bodies stream (task 17b); whole bodies only for HTTP/2, bounded
+        // as the internal routes are.
+        sc.max_body_bytes = std::min<std::uint64_t>(_cfg.max_request_bytes, 64U << 20U);
+        sc.max_streamed_body_bytes = wire_limit(_cfg.max_request_bytes);
         sc.io_timeout = std::chrono::seconds(300);
         const bool secure = !_cfg.insecure_plaintext;
         _api = std::make_unique<https::server>(
             sc,
-            [svc, secure](const https::request& req, const https::request_context& ctx) {
-                return from_s3(svc->serve(to_s3(req, ctx, secure)));
+            [serve, secure](const https::request& req, const https::request_context& ctx) {
+                return from_s3(serve(to_s3(req, ctx, secure)));
             },
             log_line);
+        _api->set_body_handler(streamed_s3(serve, secure));
         _api->start();
         log_line(false, "S3 API on " + _cfg.api.bind + ":" + std::to_string(_api->port()) +
                             (secure ? " (HTTPS)" : " (plain HTTP)"));
@@ -516,10 +776,11 @@ private:
             // is a CDN's job, as on AWS.
             wc.insecure_plaintext = true;
             wc.max_body_bytes = 64 * 1024;
+            wc.max_streamed_body_bytes = 64 * 1024;
             _website = std::make_unique<https::server>(
                 wc,
-                [svc](const https::request& req, const https::request_context& ctx) {
-                    return from_s3(svc->serve(to_s3(req, ctx, false)));
+                [serve](const https::request& req, const https::request_context& ctx) {
+                    return from_s3(serve(to_s3(req, ctx, false)));
                 },
                 [](bool warning, std::string_view line) {
                     // The listener's plaintext warning is aimed at the API;
@@ -528,6 +789,8 @@ private:
                         log_line(warning, line);
                     }
                 });
+            // Pages stream back as objects do.
+            _website->set_body_handler(streamed_s3(serve, false));
             _website->start();
             log_line(false, "website endpoint on " + _cfg.website->bind + ":" +
                                 std::to_string(_website->port()) + " for *." +
@@ -556,30 +819,10 @@ private:
                             return r.failures == 0 ? std::string{}
                                                    : std::to_string(r.failures) + " failures";
                         }});
-        if (!_inventories.empty()) {
-            s3::sweep_options so;
-            so.grace_ms = grace_ms();
-            so.max_write_ms = max_write_ms();
-            auto sweeper = std::make_shared<s3::chunk_sweeper<M>>(
-                meta,
-                [this] {
-                    std::vector<const s3::chunk_inventory*> out;
-                    for (const auto& i : _inventories) {
-                        out.push_back(i.get());
-                    }
-                    return out;
-                },
-                [this](const kythira::chunk_sha& sha) {
-                    return s3::place(s3::placement_map{}, sha, _replicas);
-                },
-                so);
-            jobs.push_back({"sweeper", every, [sweeper] {
-                                const auto r = sweeper->sweep();
-                                return r.deleted + r.repaired == 0
-                                           ? std::string{}
-                                           : std::to_string(r.deleted) + " deleted, " +
-                                                 std::to_string(r.repaired) + " repaired";
-                            }});
+        if constexpr (s3::placement_access<M>) {
+            if (!_inventories.empty()) {
+                start_mover(meta, jobs, every);
+            }
         }
         if (_notifications) {
             s3::notification_options no;
@@ -610,6 +853,59 @@ private:
         _workers->start();
     }
 
+    /// The sweeper's pass under the placement mover (task 18): chunks
+    /// collected, orphans claimed, copies repaired, and during a move copied
+    /// to the new map and released from the old.
+    template<s3::metadata_access M>
+    requires s3::chunk_metadata_access<M> && s3::placement_access<M>
+    void start_mover(M& meta, std::vector<s3::worker_job>& jobs, std::chrono::milliseconds every) {
+        s3::sweep_options so;
+        so.grace_ms = grace_ms();
+        so.max_write_ms = max_write_ms();
+        auto sweeper = std::make_shared<s3::chunk_sweeper<M>>(
+            meta,
+            [this] {
+                std::vector<const s3::chunk_inventory*> out;
+                for (const auto& i : _inventories) {
+                    out.push_back(i.get());
+                }
+                return out;
+            },
+            _view->writes(), so);
+        s3::placement_mover_options mo;
+        mo.desired = _cfg.placement;
+        mo.settle_ms = 2 * placement_refresh_ms + s3::chunk_clock_skew_ms;
+        mo.max_write_ms = max_write_ms();
+        auto mover = std::make_shared<s3::placement_mover<M>>(meta, *sweeper, *_view, mo);
+        jobs.push_back({"sweeper", every, [sweeper, mover] {
+                            const auto r = mover->run();
+                            std::string out;
+                            const auto add = [&out](const std::string& part) {
+                                out += (out.empty() ? "" : ", ") + part;
+                            };
+                            if (r.proposed) {
+                                add("placement epoch " + std::to_string(r.epoch) + " set, moving");
+                            } else if (!r.refused.empty()) {
+                                add("placement refused: " + r.refused);
+                            }
+                            if (r.sweep.deleted + r.sweep.repaired != 0) {
+                                add(std::to_string(r.sweep.deleted) + " deleted, " +
+                                    std::to_string(r.sweep.repaired) + " repaired");
+                            }
+                            if (r.sweep.released != 0) {
+                                add(std::to_string(r.sweep.released) + " released");
+                            }
+                            if (r.finished) {
+                                add("placement move to epoch " + std::to_string(r.epoch) + " done");
+                            }
+                            return out;
+                        }});
+    }
+
+    /// How often a node reads the placement map again; a move releases old
+    /// copies two of these (and the clock allowance) after it starts.
+    static constexpr std::uint64_t placement_refresh_ms = 5000;
+
     const s3::node_config& _cfg;
     std::unique_ptr<kythira::chunk_store> _store;
     std::unique_ptr<kythira::local_chunk_access> _local_chunks;
@@ -618,6 +914,7 @@ private:
     std::vector<s3::chunk_copy> _copies;
     std::vector<std::unique_ptr<s3::chunk_inventory>> _inventories;
     std::vector<std::string> _replicas;
+    std::unique_ptr<s3::placement_view> _view;
     std::unique_ptr<s3::data_path> _data;
 
     std::unique_ptr<kythira::record_segment_store> _changes;
@@ -632,6 +929,11 @@ private:
     s3::notification_sink _notifications;
     std::unique_ptr<static_authorizer> _auth;
     std::shared_ptr<void> _service_keepalive;
+    std::function<s3::s3_response(s3::http_request)> _serve;
+    s3::call_executor _execute;
+    std::unique_ptr<s3::front_end_link> _link;
+    std::unique_ptr<static_authorizer> _gate_auth;
+    std::shared_ptr<void> _gateway_keepalive;
 
     std::unique_ptr<kythira::layers::route_guard> _guard;
     std::unique_ptr<https::server> _internal;

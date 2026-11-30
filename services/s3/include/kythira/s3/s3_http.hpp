@@ -85,6 +85,17 @@ using body_source = std::function<aws_rest_xml::result<bool>(std::string& out)>;
     }
 }
 
+/// A request as the listener parsed it.
+struct http_request {
+    std::string method;
+    std::string host;
+    std::string target;  ///< path and query, as sent
+    header_list headers;
+    body_source body;
+    std::string source_ip;
+    bool secure_transport = true;
+};
+
 /// What a handler sees of a request.
 struct s3_request {
     std::string method;

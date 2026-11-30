@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
 
-"""s3_gateway_node end to end (.kiro/specs/s3-compatible-storage/ tasks 16
-and 16a).
+"""s3_gateway_node end to end (.kiro/specs/s3-compatible-storage/ tasks 16,
+16a, 17, 17b and 18).
 
 Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
 (standard library only, so the test needs no SDK):
@@ -17,6 +17,19 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               requests through the front end, a caller whose identity has
               the wrong role refused on the metadata route, and a front end
               whose metadata node is gone answering 503.
+  apart       a gateway alone in front of two front ends over a metadata
+              node: calls handed over by prefix, fail-over to the other
+              front end, and the internal call route's identity check.
+  bodies      (co-located and apart) a body several times the listeners'
+              memory bound streamed both ways without the processes' peak
+              memory growing by more than a fraction of it; through the
+              gateway, a signed aws-chunked body whose second chunk fails
+              its signature committing nothing, and a front end lost
+              midway through a body committing nothing (task 17b).
+  pool        a metadata node without blobs over three blob nodes (blobs
+              alone): the node sets the pool in the catalog, chunks land
+              on the blob nodes only, and with one blob node down reads
+              and writes go on (two of three copies are the quorum).
   raft        three co-located members running the index on Raft (where
               the binary was built with RocksDB, which its --help says) and
               a front end naming all three: objects written through one
@@ -25,7 +38,7 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               member restarted on its data directory and catching up; and
               every member stopped and started again with nothing lost.
 
-The split and raft layouts need the openssl command to make their
+The split, apart, pool and raft layouts need the openssl command to make their
 certificates and are skipped (with a message) without it.
 
 usage: s3_gateway_node_test.py <path to s3_gateway_node>
@@ -113,13 +126,16 @@ def free_port() -> int:
     raise RuntimeError("free_port: no free loopback port below the ephemeral range")
 
 
-def sign(method, path, query, headers, body):
-    """Adds SigV4 headers for s3 to `headers` (a dict) in place."""
+def sign(method, path, query, headers, body, payload=None):
+    """Adds SigV4 headers for s3 to `headers` (a dict) in place: the body's
+    hash, or `payload` (UNSIGNED-PAYLOAD, a streaming marker) as the
+    x-amz-content-sha256 value. Returns (signing key, signature, amz date,
+    scope) for chunk signatures."""
     now = datetime.datetime.now(datetime.timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date = amz_date[:8]
     headers["x-amz-date"] = amz_date
-    headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
+    headers["x-amz-content-sha256"] = payload or hashlib.sha256(body).hexdigest()
     names = sorted(k.lower() for k in headers)
     canonical_headers = "".join(
         f"{n}:{str(next(v for k, v in headers.items() if k.lower() == n)).strip()}\n"
@@ -148,6 +164,7 @@ def sign(method, path, query, headers, body):
         f"AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/{scope}, "
         f"SignedHeaders={signed}, Signature={sig}"
     )
+    return key, sig, amz_date, scope
 
 
 def request(port, method, target, body=b"", headers=None, signed=True, host=None):
@@ -250,6 +267,118 @@ def website(port, website_port, bucket):
           "a missing page is S3's HTML error page")
 
 
+MIB = 1024 * 1024
+# A body several times what the listeners once held whole (their 64 MiB
+# whole-body bound), streamed in pieces made as they are sent.
+BIG_BODY = 160 * MIB
+# The most a process's peak memory may grow while it carries BIG_BODY: the
+# data path's chunks in flight and the pieces in the listeners, a fraction
+# of the body.
+BIG_BODY_GROWTH = 96 * MIB
+
+
+def peak_bytes(proc):
+    """The process's peak resident memory (VmHWM)."""
+    with open(f"/proc/{proc.pid}/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    raise RuntimeError("no VmHWM in /proc status")
+
+
+def pattern_piece(i, size=MIB):
+    return bytes([(i * 7 + 13) % 251]) * size
+
+
+def big_put(port, target, total=BIG_BODY):
+    """PUTs `total` bytes made a MiB at a time, UNSIGNED-PAYLOAD; returns
+    the status and the body's SHA-256."""
+    headers = {"Host": f"127.0.0.1:{port}", "Content-Length": str(total)}
+    path, _, query = target.partition("?")
+    sign("PUT", path, query, headers, b"", payload="UNSIGNED-PAYLOAD")
+    digest = hashlib.sha256()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        conn.putrequest("PUT", target, skip_host=True, skip_accept_encoding=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        for i in range(total // MIB):
+            piece = pattern_piece(i)
+            digest.update(piece)
+            conn.send(piece)
+        res = conn.getresponse()
+        res.read()
+        return res.status, digest.hexdigest()
+    finally:
+        conn.close()
+
+
+def big_get(port, target):
+    """GETs `target` a piece at a time; returns the status, the length and
+    the SHA-256 of what came."""
+    headers = {"Host": f"127.0.0.1:{port}"}
+    path, _, query = target.partition("?")
+    sign("GET", path, query, headers, b"")
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        conn.request("GET", target, headers=headers)
+        res = conn.getresponse()
+        digest = hashlib.sha256()
+        n = 0
+        while True:
+            piece = res.read(MIB)
+            if not piece:
+                break
+            digest.update(piece)
+            n += len(piece)
+        return res.status, n, digest.hexdigest()
+    finally:
+        conn.close()
+
+
+def big_bodies(port, procs, bucket):
+    """A BIG_BODY object up and down through `port`, with `procs` (name to
+    process) each growing its peak memory by less than BIG_BODY_GROWTH."""
+    before = {name: peak_bytes(p) for name, p in procs.items()}
+    status, digest = big_put(port, f"/{bucket}/big.bin")
+    check(status == 200, f"PutObject of {BIG_BODY // MIB} MiB streams in")
+    status, n, got = big_get(port, f"/{bucket}/big.bin")
+    check(status == 200 and n == BIG_BODY and got == digest,
+          f"GetObject streams the {BIG_BODY // MIB} MiB back")
+    for name, p in procs.items():
+        grew = peak_bytes(p) - before[name]
+        check(grew < BIG_BODY_GROWTH,
+              f"{name} held no body whole (peak memory grew {grew // MIB} MiB)")
+
+
+def chunk_signed_put(port, target, chunks, flip_chunk=None):
+    """PUTs `chunks` as a signed aws-chunked body; with `flip_chunk`, that
+    chunk's data is changed after it was signed."""
+    total = sum(len(c) for c in chunks)
+    headers = {"Host": f"127.0.0.1:{port}", "Content-Encoding": "aws-chunked",
+               "x-amz-decoded-content-length": str(total)}
+    path, _, query = target.partition("?")
+    key, prev, amz_date, scope = sign("PUT", path, query, headers, b"",
+                                      payload="STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+    wire = b""
+    for i, data in enumerate(list(chunks) + [b""]):
+        to_sign = "\n".join(["AWS4-HMAC-SHA256-PAYLOAD", amz_date, scope, prev,
+                             hashlib.sha256(b"").hexdigest(), hashlib.sha256(data).hexdigest()])
+        prev = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+        if i == flip_chunk:
+            data = b"X" + data[1:]
+        wire += f"{len(data):x};chunk-signature={prev}\r\n".encode() + data + b"\r\n"
+    headers["Content-Length"] = str(len(wire))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        conn.request("PUT", target, body=wire, headers=headers)
+        res = conn.getresponse()
+        return res.status, res.read()
+    finally:
+        conn.close()
+
+
 def keys_file(work):
     path = os.path.join(work, "keys")
     with open(path, "w") as f:
@@ -275,6 +404,7 @@ def colocated(binary, work):
         wait_for(website_port, proc, "the website listener")
         object_round_trip(port, "colocated")
         website(port, website_port, "site")
+        big_bodies(port, {"the node": proc}, "colocated")
     finally:
         proc.terminate()
         code = proc.wait(timeout=30)
@@ -380,6 +510,228 @@ def split(binary, work):
             if p is not None and p.poll() is None:
                 p.terminate()
                 p.wait(timeout=30)
+
+
+def gateway_apart(binary, work):
+    print("apart: a gateway in front of two front ends over a metadata node")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    ca, certs = make_certs(work, (("meta", "data,segments"), ("fe1", "front_end"),
+                                  ("fe2", "front_end"), ("gw", "gateway")), cluster="apart")
+    keys = keys_file(work)
+    internal = {name: free_port() for name in ("meta", "fe1", "fe2")}
+
+    def tls(name):
+        return {
+            "KYTHIRA_S3_NODE_ID": name,
+            "KYTHIRA_S3_CLUSTER": "apart",
+            "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[name][0],
+            "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[name][1],
+            "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+            "KYTHIRA_S3_DATA_DIR": os.path.join(work, "apart-" + name),
+        }
+
+    meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "metadata,blobs",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal['meta']}"}
+
+    def front_env(name):
+        # A front end routes the request again, so it takes the gateway's
+        # domains.
+        return {**tls(name), "KYTHIRA_S3_ROLES": "front_end",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[name]}",
+                "KYTHIRA_S3_DOMAINS": DOMAIN,
+                "KYTHIRA_S3_WEBSITE_DOMAINS": WEBSITE_DOMAIN,
+                "KYTHIRA_S3_STATIC_KEYS_FILE": keys,
+                "KYTHIRA_S3_METADATA_ENDPOINTS": f"meta=https://127.0.0.1:{internal['meta']}"}
+
+    port, website_port = free_port(), free_port()
+    gw_env = {**tls("gw"), "KYTHIRA_S3_ROLES": "gateway",
+              "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+              "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+              "KYTHIRA_S3_DOMAINS": DOMAIN,
+              "KYTHIRA_S3_WEBSITE_LISTEN": f"127.0.0.1:{website_port}",
+              "KYTHIRA_S3_WEBSITE_DOMAINS": WEBSITE_DOMAIN,
+              "KYTHIRA_S3_STATIC_KEYS_FILE": keys,
+              "KYTHIRA_S3_FRONT_END_ENDPOINTS":
+                  f"fe1=https://127.0.0.1:{internal['fe1']},fe2=https://127.0.0.1:{internal['fe2']}"}
+    procs = {}
+    try:
+        procs["meta"] = start(binary, meta_env, os.path.join(work, "apart-meta.log"))
+        wait_for(internal["meta"], procs["meta"], "the metadata node")
+        for name in ("fe1", "fe2"):
+            procs[name] = start(binary, front_env(name), os.path.join(work, f"apart-{name}.log"))
+            wait_for(internal[name], procs[name], f"front end {name}")
+        procs["gw"] = start(binary, gw_env, os.path.join(work, "apart-gw.log"))
+        wait_for(port, procs["gw"], "the gateway")
+        object_round_trip(port, "apart")
+        website(port, website_port, "apartsite")
+        big_bodies(port, {"the gateway": procs["gw"], "front end fe1": procs["fe1"],
+                          "front end fe2": procs["fe2"]}, "apart")
+        chunks = [os.urandom(200_000), os.urandom(200_000), os.urandom(5_000)]
+        status, data = chunk_signed_put(port, "/apart/chunked", chunks, flip_chunk=1)
+        check(status == 403 and b"SignatureDoesNotMatch" in data,
+              "a chunk whose signature fails midway is refused at the gateway")
+        status, _, data = request(port, "GET", "/apart/chunked")
+        check(status == 404 and b"NoSuchKey" in data, "and nothing of its body was committed")
+        status, _ = chunk_signed_put(port, "/apart/chunked", chunks)
+        check(status == 200, "the same body with good chunk signatures is stored")
+        status, _, data = request(port, "GET", "/apart/chunked")
+        check(status == 200 and data == b"".join(chunks), "and reads back decoded")
+
+        call = "/_kythira/s3/fe/v1/call"
+        status, _ = internal_call(internal["fe1"], ca, certs["meta"], call)
+        check(status == 403, "only a gateway identity may hand a front end a call")
+        status, _ = internal_call(internal["fe1"], ca, certs["gw"], call)
+        check(status == 400, "a gateway's malformed call is refused as malformed")
+
+        keys_by_prefix = [f"p{i}/k" for i in range(12)]
+        for key in keys_by_prefix:
+            status, _, _ = request(port, "PUT", f"/apart/{key}", key.encode())
+            check(status == 200, f"PutObject {key} through the gateway")
+        procs["fe1"].terminate()
+        procs["fe1"].wait(timeout=30)
+        for key in keys_by_prefix:
+            status, _, data = request(port, "GET", f"/apart/{key}")
+            check(status == 200 and data == key.encode(),
+                  f"GetObject {key} with front end fe1 gone moves to fe2")
+        lost_mid_body(port, procs, "fe2")
+        procs["fe2"] = start(binary, front_env("fe2"), os.path.join(work, "apart-fe2b.log"))
+        wait_for(internal["fe2"], procs["fe2"], "front end fe2 again")
+        status, _, data = request(port, "GET", "/apart/cut.bin")
+        check(status == 404 and b"NoSuchKey" in data,
+              "the front end lost mid-body committed none of it")
+        procs["fe2"].terminate()
+        procs["fe2"].wait(timeout=30)
+        status, _, data = request(port, "GET", f"/apart/{keys_by_prefix[0]}")
+        check(status == 503 and b"<Code>ServiceUnavailable</Code>" in data,
+              "with no front end left the gateway answers 503 ServiceUnavailable")
+        forged = {"Authorization": "AWS4-HMAC-SHA256 Credential=AKIDNOBODY/20261128/"
+                                   f"{REGION}/s3/aws4_request, SignedHeaders=host, "
+                                   "Signature=" + "0" * 64}
+        status, _, data = request(port, "GET", f"/apart/{keys_by_prefix[0]}", headers=forged,
+                                  signed=False)
+        check(status in (400, 403) and b"ServiceUnavailable" not in data,
+              "a request whose signature fails is answered by the gateway alone")
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=30)
+
+
+def stored_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            total += os.path.getsize(os.path.join(root, name))
+    return total
+
+
+def blob_pool(binary, work):
+    print("pool: a metadata node over three blob nodes")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    blobs = ("b1", "b2", "b3")
+    ca, certs = make_certs(work, (("meta", "gateway,front_end,data"),
+                                  *((b, "segments") for b in blobs)), cluster="pool")
+    internal = {b: free_port() for b in blobs}
+
+    def tls(name):
+        return {"KYTHIRA_S3_CLUSTER": "pool", "KYTHIRA_S3_NODE_ID": name,
+                "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[name][0],
+                "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[name][1],
+                "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+                "KYTHIRA_S3_DATA_DIR": os.path.join(work, "pool-" + name)}
+
+    port = free_port()
+    meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "gateway,front_end,metadata",
+                "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+                "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+                "KYTHIRA_S3_STATIC_KEYS_FILE": keys_file(work),
+                "KYTHIRA_S3_PLACEMENT": "pool",
+                "KYTHIRA_S3_BLOB_POOL": "b1@r1,b2@r2,b3@r3",
+                "KYTHIRA_S3_BLOB_ENDPOINTS": ",".join(
+                    f"{b}=https://127.0.0.1:{internal[b]}" for b in blobs),
+                "KYTHIRA_S3_WORKER_INTERVAL_SECONDS": "1"}
+    procs = {}
+    try:
+        for b in blobs:
+            procs[b] = start(binary, {**tls(b), "KYTHIRA_S3_ROLES": "blobs",
+                                      "KYTHIRA_S3_PLACEMENT": "pool",
+                                      "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[b]}"},
+                             os.path.join(work, f"pool-{b}.log"))
+        for b in blobs:
+            wait_for(internal[b], procs[b], f"blob node {b}")
+        procs["meta"] = start(binary, meta_env, os.path.join(work, "pool-meta.log"))
+        wait_for(port, procs["meta"], "the metadata node")
+        status, _, _ = request(port, "PUT", "/pool")
+        check(status == 200, "CreateBucket pool")
+        payload = os.urandom(3 * MIB)
+        # Until the node's worker sets the pool in the catalog, a chunk's
+        # co-located home is the metadata node, which has no store.
+        until("PutObject succeeds once the pool is set",
+              lambda: request(port, "PUT", "/pool/first", payload)[0] == 200)
+        status, _, data = request(port, "GET", "/pool/first")
+        check(status == 200 and data == payload, "GetObject returns the bytes from the pool")
+        for b in blobs:
+            check(stored_bytes(os.path.join(work, "pool-" + b, "blobs")) >= len(payload),
+                  f"blob node {b} holds a copy of every chunk (three copies, three nodes)")
+        check(not os.path.exists(os.path.join(work, "pool-meta", "blobs")),
+              "the metadata node stores no chunks")
+        object_round_trip(port, "pool2")
+
+        procs["b2"].terminate()
+        procs["b2"].wait(timeout=30)
+        status, _, data = request(port, "GET", "/pool/first")
+        check(status == 200 and data == payload, "with b2 down the object is still read")
+        second = os.urandom(MIB)
+        status, _, _ = request(port, "PUT", "/pool/second", second)
+        check(status == 200, "with b2 down a write still reaches its quorum of two")
+        status, _, data = request(port, "GET", "/pool/second")
+        check(status == 200 and data == second, "and reads back")
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+    with open(os.path.join(work, "pool-meta.log"), "rb") as f:
+        check(b"placement epoch 1 set" in f.read(), "the node logs the pool it set")
+
+
+def lost_mid_body(port, procs, name):
+    """Starts a PUT through the gateway, kills front end `name` (the only
+    one left) partway through its body, and checks the client is answered
+    with a retryable error rather than a stored object."""
+    total = 64 * MIB
+    headers = {"Host": f"127.0.0.1:{port}", "Content-Length": str(total)}
+    sign("PUT", "/apart/cut.bin", "", headers, b"", payload="UNSIGNED-PAYLOAD")
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    try:
+        conn.putrequest("PUT", "/apart/cut.bin", skip_host=True, skip_accept_encoding=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        sent = 0
+        try:
+            for i in range(total // MIB):
+                if i == 8:
+                    procs[name].kill()
+                    procs[name].wait(timeout=30)
+                conn.send(pattern_piece(i))
+                sent += MIB
+        except OSError:
+            pass  # the gateway answered and closed before the rest went
+        res = conn.getresponse()
+        data = res.read()
+        check(res.status == 500 and b"InternalError" in data,
+              f"a front end killed {sent // MIB} MiB into a body: the gateway answers 500")
+    finally:
+        conn.close()
 
 
 def until(what, fn, budget=30):
@@ -516,10 +868,11 @@ def raft_cluster(binary, work):
 def refused_layouts(binary, work):
     print("layouts refused at start")
     for env, needle in (
-        ({"KYTHIRA_S3_ROLES": "gateway"}, b"task 17"),
+        ({"KYTHIRA_S3_ROLES": "gateway"}, b"KYTHIRA_S3_FRONT_END_ENDPOINTS"),
         ({"KYTHIRA_S3_ROLES": "front_end", "KYTHIRA_S3_INSECURE_PLAINTEXT": "1"},
          b"KYTHIRA_S3_METADATA_ENDPOINTS"),
-        ({"KYTHIRA_S3_ROLES": "metadata"}, b"task 18"),
+        ({"KYTHIRA_S3_ROLES": "metadata"}, b"KYTHIRA_S3_PLACEMENT=pool"),
+        ({"KYTHIRA_S3_ROLES": "blobs"}, b"KYTHIRA_S3_PLACEMENT=pool"),
         ({"KYTHIRA_S3_ROLES": "storage"}, b"unknown S3 role"),
     ):
         full = {k: v for k, v in os.environ.items() if not k.startswith("KYTHIRA_S3_")}
@@ -539,6 +892,8 @@ def main():
         refused_layouts(binary, work)
         colocated(binary, work)
         split(binary, work)
+        gateway_apart(binary, work)
+        blob_pool(binary, work)
         help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
         if b"runs the index on Raft" in help_text:
             raft_cluster(binary, work)

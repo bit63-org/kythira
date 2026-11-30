@@ -13,13 +13,31 @@
 /// naming the variable (Kinesis Requirement 2.4):
 ///
 ///  - the role set must be one `check_layout` (`s3_roles.hpp`) accepts;
-///  - a node with the front end needs an API listener's TLS material, or
-///    `KYTHIRA_S3_INSECURE_PLAINTEXT=1` (tests only);
+///  - a node with the gateway serves the S3 API and needs its listener's
+///    TLS material, or `KYTHIRA_S3_INSECURE_PLAINTEXT=1` (tests only);
+///  - a front end without the gateway takes calls only from gateways, on
+///    the internal listener (task 17); a gateway with
+///    `KYTHIRA_S3_FRONT_END_ENDPOINTS` hands its calls to those front ends,
+///    and to its own front end in process when it has one and its node id
+///    is among them. A front end routes each call again from its `Host`
+///    and target, so front ends take the same `KYTHIRA_S3_DOMAINS` and
+///    `KYTHIRA_S3_WEBSITE_DOMAINS` as their gateways;
 ///  - a node with the metadata role that other nodes reach, and every node
 ///    that reaches one, needs the internal listener's mutual-TLS material:
 ///    internal calls are authenticated by layer identity
 ///    (`raft/layer_identity.hpp`), never in plaintext;
 ///  - the website listener needs its domains.
+///
+/// **Blob pool** (task 18). `KYTHIRA_S3_PLACEMENT=pool` with
+/// `KYTHIRA_S3_BLOB_POOL` (`id@group[:weight],...`), and optionally
+/// `KYTHIRA_S3_BLOB_COPIES` and `KYTHIRA_S3_BLOB_WRITE_QUORUM`, is the
+/// layout a metadata node sets in the catalog when it leads; the change is
+/// a placement move (`s3_placement_mover.hpp`). `KYTHIRA_S3_PLACEMENT=
+/// co_located` moves back; unset leaves the catalog's map alone. Every node
+/// that reads or writes chunks (front ends and metadata nodes) reaches the
+/// blob nodes at `KYTHIRA_S3_BLOB_ENDPOINTS`; a metadata node must be given
+/// one for each pool node but itself. `metadata` without `blobs`, and
+/// `blobs` without `metadata`, need `KYTHIRA_S3_PLACEMENT=pool`.
 ///
 /// **The index on Raft** (task 16a). With `KYTHIRA_S3_RAFT_PEERS` (every
 /// metadata node's Raft address, this one's included) a metadata node runs
@@ -51,6 +69,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -82,15 +101,16 @@ struct node_config {
     std::string region = "us-east-1";
     std::string partition = "aws";
 
-    /// The S3 API (front end): HTTPS, or plaintext for tests.
+    /// The S3 API (gateway): HTTPS, or plaintext for tests.
     listen_address api{"0.0.0.0", 9000};
     tls_files api_tls;
     bool insecure_plaintext = false;
     /// Virtual-hosted addressing domains (`<bucket>.<domain>`).
     std::vector<std::string> domains;
-    /// The largest request body the API listener reads (bodies are read
-    /// whole until the gateway streams, task 17).
-    std::uint64_t max_request_bytes = std::uint64_t{256} * 1024 * 1024;
+    /// The largest request body (its decoded bytes) a node takes: S3's own
+    /// single-PUT limit by default. Bodies stream through every listener
+    /// (task 17b), so this bounds a request, not what a node holds.
+    std::uint64_t max_request_bytes = std::uint64_t{5} << 30U;
 
     /// The website endpoint: plain HTTP, as S3's website endpoints are.
     std::optional<listen_address> website;
@@ -99,6 +119,11 @@ struct node_config {
     /// The internal listener (metadata and chunk routes), mutual TLS.
     std::optional<listen_address> internal;
     tls_files internal_tls;
+
+    /// The front ends' internal listeners, (node id, "https://host:port"),
+    /// that a gateway hands authenticated calls to (task 17). Empty: the
+    /// gateway serves through its own front end.
+    std::vector<std::pair<std::string, std::string>> front_end_endpoints;
 
     /// The metadata nodes' internal listeners, (node id,
     /// "https://host:port"): the ones a front end without the metadata
@@ -133,6 +158,12 @@ struct node_config {
     /// The CA bundle outbound HTTPS checks servers against.
     std::string outbound_ca = "/etc/ssl/certs/ca-certificates.crt";
 
+    /// The layout this node sets in the catalog when it leads (task 18):
+    /// `KYTHIRA_S3_PLACEMENT`. None leaves the catalog's map alone.
+    std::optional<placement_map> placement;
+    /// The blob nodes' internal listeners, (node id, "https://host:port").
+    std::vector<std::pair<std::string, std::string>> blob_endpoints;
+
     /// How often each worker runs (metadata nodes only).
     std::chrono::seconds worker_interval{60};
     /// How long a chunk stays unreferenced before the sweeper deletes it.
@@ -149,16 +180,22 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_TLS_CERT            API certificate chain, leaf first (PEM)\n"
     "  KYTHIRA_S3_TLS_KEY             API private key (PEM)\n"
     "  KYTHIRA_S3_INSECURE_PLAINTEXT  1 serves the API over plain HTTP (tests only)\n"
-    "  KYTHIRA_S3_DOMAINS             virtual-hosted domains, ','-separated\n"
-    "  KYTHIRA_S3_MAX_REQUEST_BYTES   largest request body read (268435456)\n"
+    "  KYTHIRA_S3_DOMAINS             virtual-hosted domains, ','-separated (front\n"
+    "                                 ends take the same as their gateways)\n"
+    "  KYTHIRA_S3_MAX_REQUEST_BYTES   largest request body taken; bodies stream,\n"
+    "                                 so this is not held (5368709120)\n"
     "  KYTHIRA_S3_WEBSITE_LISTEN      website endpoint, host:port (none)\n"
     "  KYTHIRA_S3_WEBSITE_DOMAINS     website domains, ','-separated: a Host of\n"
     "                                 <bucket>.<domain> is served as a website\n"
+    "                                 (front ends take the same as their gateways)\n"
     "  KYTHIRA_S3_INTERNAL_LISTEN     internal listener, host:port (none)\n"
     "  KYTHIRA_S3_INTERNAL_TLS_CERT   this node's certificate, with its layer\n"
     "                                 identity kythira://s3/<cluster>/<id>?roles=..\n"
     "  KYTHIRA_S3_INTERNAL_TLS_KEY    its private key\n"
     "  KYTHIRA_S3_INTERNAL_TLS_CA     the cluster CA bundle\n"
+    "  KYTHIRA_S3_FRONT_END_ENDPOINTS id=https://host:port,... of the front ends'\n"
+    "                                 internal listeners a gateway hands calls to,\n"
+    "                                 by prefix (none: its own front end)\n"
     "  KYTHIRA_S3_METADATA_ENDPOINTS  id=https://host:port,... of the metadata\n"
     "                                 nodes' internal listeners (on a Raft member:\n"
     "                                 every member, this node included)\n"
@@ -182,6 +219,16 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_OUTBOUND_SESSION_TOKEN       replication are off)\n"
     "  KYTHIRA_S3_OUTBOUND_CA         CA bundle for outbound HTTPS\n"
     "                                 (/etc/ssl/certs/ca-certificates.crt)\n"
+    "  KYTHIRA_S3_PLACEMENT           pool or co_located: the chunk layout a\n"
+    "                                 metadata node sets in the catalog, which\n"
+    "                                 moves chunks in the background (none:\n"
+    "                                 leave the catalog's layout alone)\n"
+    "  KYTHIRA_S3_BLOB_POOL           id@group[:weight],... of the pool's blob\n"
+    "                                 nodes; copies spread over groups first\n"
+    "  KYTHIRA_S3_BLOB_COPIES         copies of each chunk in the pool (3)\n"
+    "  KYTHIRA_S3_BLOB_WRITE_QUORUM   copies a write waits for (2)\n"
+    "  KYTHIRA_S3_BLOB_ENDPOINTS      id=https://host:port,... of the blob\n"
+    "                                 nodes' internal listeners\n"
     "  KYTHIRA_S3_WORKER_INTERVAL_SECONDS  how often each worker runs (60)\n"
     "  KYTHIRA_S3_SWEEP_GRACE_SECONDS      unreferenced chunk grace (3600)\n";
 
@@ -251,6 +298,107 @@ namespace node_config_detail {
 
 [[nodiscard]] inline auto is_url(std::string_view u) -> bool {
     return u.starts_with("https://") || u.starts_with("http://");
+}
+
+/// `id=https://host:port,...` into `out`, refusing a repeated id.
+[[nodiscard]] inline auto read_endpoints(std::string_view name, std::string_view text,
+                                         std::vector<std::pair<std::string, std::string>>& out)
+    -> std::optional<std::string> {
+    for (const auto& item : split(text, ',')) {
+        const auto eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || !is_url(item.substr(eq + 1))) {
+            return std::string(name) + ": expected id=https://host:port, got '" + item + "'";
+        }
+        const auto id = item.substr(0, eq);
+        if (std::any_of(out.begin(), out.end(), [&](const auto& e) { return e.first == id; })) {
+            return std::string(name) + ": " + id + " is named twice";
+        }
+        out.emplace_back(id, item.substr(eq + 1));
+    }
+    return std::nullopt;
+}
+
+/// The blob pool settings (task 18) into `c.placement` and
+/// `c.blob_endpoints`.
+template<typename Get>
+[[nodiscard]] auto read_placement(const Get& get, node_config& c) -> std::optional<std::string> {
+    if (auto v = get("KYTHIRA_S3_BLOB_ENDPOINTS")) {
+        if (auto why = read_endpoints("KYTHIRA_S3_BLOB_ENDPOINTS", *v, c.blob_endpoints)) {
+            return why;
+        }
+    }
+    const auto rule = get("KYTHIRA_S3_PLACEMENT");
+    const auto pool = get("KYTHIRA_S3_BLOB_POOL");
+    const auto copies = get("KYTHIRA_S3_BLOB_COPIES");
+    const auto quorum = get("KYTHIRA_S3_BLOB_WRITE_QUORUM");
+    if (!rule) {
+        if (pool || copies || quorum) {
+            return std::string(
+                "KYTHIRA_S3_BLOB_POOL, KYTHIRA_S3_BLOB_COPIES and "
+                "KYTHIRA_S3_BLOB_WRITE_QUORUM go with KYTHIRA_S3_PLACEMENT=pool");
+        }
+        return std::nullopt;
+    }
+    placement_map m;
+    if (*rule == "co_located") {
+        if (pool || copies || quorum) {
+            return std::string("KYTHIRA_S3_PLACEMENT=co_located takes no blob pool settings");
+        }
+        c.placement = m;
+        return std::nullopt;
+    }
+    if (*rule != "pool") {
+        return "KYTHIRA_S3_PLACEMENT: expected pool or co_located, got '" + *rule + "'";
+    }
+    m.rule = placement_rule::rendezvous;
+    if (pool) {
+        for (const auto& item : split(*pool, ',')) {
+            const auto at = item.find('@');
+            const auto colon = item.find(':', at == std::string::npos ? 0 : at);
+            blob_node n;
+            n.id = item.substr(0, at);
+            n.group = at == std::string::npos
+                          ? std::string{}
+                          : item.substr(at + 1, colon == std::string::npos ? std::string::npos
+                                                                           : colon - at - 1);
+            if (colon != std::string::npos) {
+                const auto w = parse_count(std::string_view(item).substr(colon + 1));
+                if (!w || *w == 0 || *w > 1000) {
+                    return "KYTHIRA_S3_BLOB_POOL: weight in '" + item + "' must be 1 to 1000";
+                }
+                n.weight = static_cast<std::uint32_t>(*w);
+            }
+            if (at == std::string::npos || n.id.empty() || n.group.empty()) {
+                return "KYTHIRA_S3_BLOB_POOL: expected id@group[:weight], got '" + item + "'";
+            }
+            m.nodes.push_back(std::move(n));
+        }
+    }
+    for (const auto& [name, value, field] :
+         {std::tuple<std::string_view, const std::optional<std::string>&, std::uint32_t*>{
+              "KYTHIRA_S3_BLOB_COPIES", copies, &m.copies},
+          {"KYTHIRA_S3_BLOB_WRITE_QUORUM", quorum, &m.write_quorum}}) {
+        if (value) {
+            const auto n = parse_count(*value);
+            if (!n || *n == 0 || *n > 16) {
+                return std::string(name) + ": expected 1 to 16";
+            }
+            *field = static_cast<std::uint32_t>(*n);
+        }
+    }
+    if (!pool) {
+        // Only a metadata node sets the map; the node checks below insist.
+        c.placement = std::move(m);
+        return std::nullopt;
+    }
+    try {
+        validate(m);
+    } catch (const std::invalid_argument& e) {
+        return std::string("KYTHIRA_S3_PLACEMENT=pool: ") + e.what() +
+               " (KYTHIRA_S3_BLOB_POOL, KYTHIRA_S3_BLOB_COPIES, KYTHIRA_S3_BLOB_WRITE_QUORUM)";
+    }
+    c.placement = std::move(m);
+    return std::nullopt;
 }
 
 }  // namespace node_config_detail
@@ -323,6 +471,22 @@ namespace node_config_detail {
     c.internal_tls.key = get("KYTHIRA_S3_INTERNAL_TLS_KEY").value_or("");
     c.internal_tls.ca = get("KYTHIRA_S3_INTERNAL_TLS_CA").value_or("");
 
+    if (auto v = get("KYTHIRA_S3_FRONT_END_ENDPOINTS")) {
+        for (const auto& item : d::split(*v, ',')) {
+            const auto eq = item.find('=');
+            if (eq == std::string::npos || eq == 0 || !d::is_url(item.substr(eq + 1))) {
+                return "KYTHIRA_S3_FRONT_END_ENDPOINTS: expected id=https://host:port, got '" +
+                       item + "'";
+            }
+            const auto id = item.substr(0, eq);
+            for (const auto& [seen, url] : c.front_end_endpoints) {
+                if (seen == id) {
+                    return "KYTHIRA_S3_FRONT_END_ENDPOINTS: front end " + id + " is named twice";
+                }
+            }
+            c.front_end_endpoints.emplace_back(id, item.substr(eq + 1));
+        }
+    }
     if (auto v = get("KYTHIRA_S3_METADATA_ENDPOINTS")) {
         for (const auto& item : d::split(*v, ',')) {
             const auto eq = item.find('=');
@@ -424,10 +588,18 @@ namespace node_config_detail {
         }
     }
 
+    if (auto why = d::read_placement(get, c)) {
+        return *why;
+    }
+
     // What the settings add up to.
+    const bool gateway = c.roles.has(role::gateway);
     const bool front = c.roles.has(role::front_end);
     const bool meta = c.roles.has(role::data);
-    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty()})) {
+    const bool pool = c.placement && c.placement->rule == placement_rule::rendezvous;
+    if (auto why = check_layout({c.roles, !c.metadata_endpoints.empty(),
+                                 pool ? placement_rule::rendezvous : placement_rule::co_located,
+                                 !c.front_end_endpoints.empty()})) {
         return "KYTHIRA_S3_ROLES=" + s3_roles_string(c.roles) + ": " + *why;
     }
     if (c.raft()) {
@@ -468,28 +640,50 @@ namespace node_config_detail {
                "holds its own index group alone; set KYTHIRA_S3_RAFT_PEERS to run it with other "
                "metadata nodes";
     }
-    if (front && !c.insecure_plaintext && (c.api_tls.cert.empty() || c.api_tls.key.empty())) {
+    if (!c.front_end_endpoints.empty() && !gateway) {
+        return std::string(
+            "KYTHIRA_S3_FRONT_END_ENDPOINTS: only a gateway hands calls to front ends");
+    }
+    if (gateway && !c.insecure_plaintext && (c.api_tls.cert.empty() || c.api_tls.key.empty())) {
         return "KYTHIRA_S3_TLS_CERT and KYTHIRA_S3_TLS_KEY are required (or "
                "KYTHIRA_S3_INSECURE_PLAINTEXT=1, for tests only)";
     }
-    if (front && c.keys.empty()) {
-        return "KYTHIRA_S3_STATIC_KEYS_FILE: the front end needs at least one access key";
+    if ((gateway || front) && c.keys.empty()) {
+        return "KYTHIRA_S3_STATIC_KEYS_FILE: the gateway and the front end need at least one "
+               "access key";
     }
-    if (c.website && !front) {
-        return "KYTHIRA_S3_WEBSITE_LISTEN: the website endpoint is served by the front end";
+    if (c.website && !gateway) {
+        return "KYTHIRA_S3_WEBSITE_LISTEN: the website endpoint is served by the gateway";
     }
     if (c.website && c.website_domains.empty()) {
         return "KYTHIRA_S3_WEBSITE_DOMAINS: the website listener needs at least one domain";
     }
-    const bool needs_internal_tls = c.internal.has_value() || !c.metadata_endpoints.empty();
+    if (pool && meta && c.placement->nodes.empty()) {
+        return std::string(
+            "KYTHIRA_S3_BLOB_POOL: a metadata node with KYTHIRA_S3_PLACEMENT=pool "
+            "names the pool's blob nodes");
+    }
+    if (pool && meta) {
+        for (const auto& n : c.placement->nodes) {
+            const bool here = n.id == c.node_id && c.roles.has(role::segments);
+            const bool reached = std::any_of(c.blob_endpoints.begin(), c.blob_endpoints.end(),
+                                             [&](const auto& e) { return e.first == n.id; });
+            if (!here && !reached) {
+                return "KYTHIRA_S3_BLOB_ENDPOINTS: has no internal listener for blob node " + n.id +
+                       " of KYTHIRA_S3_BLOB_POOL";
+            }
+        }
+    }
+    const bool needs_internal_tls = c.internal.has_value() || !c.metadata_endpoints.empty() ||
+                                    !c.front_end_endpoints.empty() || !c.blob_endpoints.empty();
     if (needs_internal_tls &&
         (c.internal_tls.cert.empty() || c.internal_tls.key.empty() || c.internal_tls.ca.empty())) {
         return "KYTHIRA_S3_INTERNAL_TLS_CERT, KYTHIRA_S3_INTERNAL_TLS_KEY and "
                "KYTHIRA_S3_INTERNAL_TLS_CA are required for internal calls, which are "
                "authenticated by layer identity";
     }
-    if (!front && !c.internal) {
-        return "KYTHIRA_S3_INTERNAL_LISTEN: a node without the front end serves only internal "
+    if (!gateway && !c.internal) {
+        return "KYTHIRA_S3_INTERNAL_LISTEN: a node without the gateway serves only internal "
                "calls, so it needs the internal listener";
     }
     return c;

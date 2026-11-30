@@ -508,15 +508,141 @@ builds it to that design). Each task is one PR unless noted.
     `configs/ci_dynamodb_defconfig` (RocksDB) so the node test runs the
     Raft layout.
 
-- [ ] 17. Gateway and front end apart
+- [x] 17. Gateway and front end apart
   - Authenticated call with body streaming; prefix-affinity routing; role
     checks on internal routes
   - _Requirements: 13.2, 14.3-14.5_
+  - Done: `s3_authenticated_call.hpp` and `s3_gateway.hpp`. A gateway
+    routes the request, verifies SigV4 (header or presigned) and the body
+    through `payload_reader` (chunk signatures as it reads, the payload
+    hash at the end), and hands the front end an `authenticated_call`: the
+    request as sent, the principal, the verified body and its trailers. A
+    body that fails is answered at the gateway, so no front end sees any of
+    it and nothing can be committed from it. The front end
+    (`s3_service::execute`) runs the pipeline from the bucket on (rate
+    bucket, access check, handler); `serve` stays the co-located path with
+    no hop (Requirement 14.7). Preflights, website requests and browser
+    POST uploads travel as `unauthenticated` calls the front end serves as
+    a co-located node does (a POST's signature is a form field in the
+    body). The call is one route, `POST /_kythira/s3/fe/v1/call`, which the
+    route guard opens to the `gateway` role only; its body is the call then
+    the body as data frames and an end frame carrying the trailers, so a
+    cut body is `IncompleteBody`, never a short object. Prefix affinity:
+    rendezvous hashing of the bucket and rate prefix with a hash that is
+    the same on every node, so every gateway sends a prefix to the same
+    front end and its rate bucket is whole (Requirement 13.2); adding a
+    front end moves only the prefixes it takes. `front_end_link` moves a
+    call on only while it cannot have run (not reached, or a 503 `not
+    executed`), answers `500 InternalError` for a call sent and unanswered
+    (it may have run), and `503 ServiceUnavailable` when no front end takes
+    it. Daemon: a node with the gateway and no front end needs
+    `KYTHIRA_S3_FRONT_END_ENDPOINTS`; a gateway with a front end and the
+    setting hands its own prefixes to its front end in process; a front end
+    without the gateway serves only gateways' calls, on the internal
+    listener; front ends take the gateways' `KYTHIRA_S3_DOMAINS` and
+    `KYTHIRA_S3_WEBSITE_DOMAINS`, since they route each call again.
+    Streaming came in task 17b; until then both listeners and the internal
+    hop carried whole bodies. A browser POST upload goes to the front end its bucket maps
+    to (its key is inside the form), so its write counts there rather than
+    on its key prefix's front end. An error the gateway answers (a bad signature) carries no CORS
+    headers, since the gateway does not read the bucket. Tests:
+    `s3_gateway_test` (the call's round trip and refusals, the route rule,
+    round trips through a gateway, bad payload hashes and chunk signatures
+    stopped at the gateway, trailers checked at the front end,
+    unauthenticated calls, a rate bucket shared by two gateways, affinity
+    stability, fail-over rules, the in-process local front end, the body
+    limit), `s3_layers_test` (the settings) and `s3_gateway_node_test` (a
+    gateway before two front ends over a metadata node: objects and a
+    website through the gateway, the route refused to a non-gateway
+    identity, a front end stopped with every prefix moving to the other,
+    503 with none left).
 
-- [ ] 18. Blob nodes and placement changes
+- [x] 17b. Streaming bodies
+  - The API listener hands the pipeline a request body as it arrives and
+    sends object reads as they are produced, instead of whole bodies
+  - The gateway forwards verified data frames to the front end as they are
+    released and the front end streams the answer back, so object bodies
+    are never buffered whole on any layer (Requirement 14.4); a call is
+    given to another front end only before any of its body was sent
+  - Tests: a body larger than the listeners' memory bound through a
+    co-located node and through a gateway apart, a bad chunk signature
+    midway committing nothing, and a front end lost mid-body
+  - _Requirements: 14.4_
+  - Done: core `https::server` gained a streaming entry point,
+    `set_body_handler`: a `body_exchange` reads an HTTP/1.1 request's body
+    a bounded piece at a time as it arrives (`Expect: 100-continue`
+    answered on the first read, so a request refused before its body is
+    never asked for it) and writes the answer with a Content-Length or
+    chunked as it is produced; a short unread rest is drained so an early
+    error keeps the connection. `mtls::client::open` is the client side: a
+    chunked request written in pieces, its answer read in pieces, each step
+    under the timeout, and with `Expect: 100-continue` a final answer
+    before the body reported as `early_status`. The S3 API and website
+    listeners serve every HTTP/1.1 request through the body handler
+    (`streamed_s3`), so the pipeline pulls the body and object reads go
+    out as the data path produces them; HTTP/2 keeps whole bodies. The
+    gateway streams the verified body on (`front_end_link` over a
+    `call_channel`) and passes the answer's body through as a producer;
+    the answer wire (format 2) says how many body bytes follow, so one cut
+    short is a failed read the gateway passes on by cutting the client's
+    connection. A chunk signature, payload hash or size limit failing
+    midway is answered at the gateway with its own error and the call cut
+    before its end frame, so the front end commits nothing; a declared
+    length over the limit is refused before any front end is contacted.
+    Fail-over: the gateway opens the call with `Expect: 100-continue` and
+    writes it only on the interim 100, so a front end that runs no front
+    end (503 `not executed`) or refuses the caller answers before any of
+    the body went and the next front end may take it; once the body
+    started the call is not given to another. `KYTHIRA_S3_MAX_REQUEST_BYTES`
+    now bounds a request (default 5 GiB, S3's single-PUT limit), not what
+    a node holds. Tests: `beast_https_server_test` (a 1 MiB body read in
+    16-byte pieces past a 100-byte whole-body limit, chunked request
+    bodies, refusal before the body with no interim 100, drain or close of
+    an unread rest, an answer cut short of its length, the streamed body
+    limit, HEAD lengths, the mutual-TLS client's streamed request with and
+    without Expect), `s3_gateway_test` (front ends on threads fed through a
+    pipe: a bad payload hash and a bad second chunk committing nothing
+    after part of the body reached the front end, 24 MiB moving on piece by
+    piece before the next is pulled, an answer streamed back in pieces, a
+    front end lost mid-body and mid-answer, the declared and undeclared
+    size limit) and `s3_gateway_node_test` (160 MiB up and down through a
+    co-located node and through a gateway apart with each process's peak
+    memory growing by under 96 MiB, 17 MiB at most in the run that added
+    it; a signed aws-chunked body whose second chunk fails committing
+    nothing; a front end killed 8 MiB into a body answered with 500 and
+    nothing stored).
+
+- [x] 18. Blob nodes and placement changes
   - `blobs` role; placement map with epoch; rendezvous placement with copy
     count and write quorum; background moves with read fallback
   - _Requirements: 15.2-15.5_
+  - Done: the index keeps a `placement_state` under `\0meta/s3/placement`
+    (the current map with its epoch and, while a move is under way, the
+    map it replaced), set by `set_placement` compared against the epoch
+    and ended by `finish_placement_move`; every metadata access answers
+    `placement()` (local, Raft, remote over a new `placement` call,
+    hybrid). `s3_placement_mover.hpp` adds `placement_view`, each
+    process's cached copy (5 s refresh) that the data path writes by and
+    reads by (new map first, then the old one, `read_nodes`; a copy a new
+    node lacks is repaired from the old one on read), and
+    `placement_mover`, the leader's worker: it proposes the configured
+    layout, runs a sweeper pass pinned to the map it read, and ends the
+    move after a pass that found every live chunk placed. The sweeper's
+    new release step deletes copies outside a chunk's placement only once
+    every placement node holds a copy confirmed by a verified read (a
+    corrupt one is rewritten first), and only after every view has seen
+    the move; the move ends only once writes begun under the old map are
+    over (`max_write_ms`). Daemon: `KYTHIRA_S3_PLACEMENT=pool|co_located`,
+    `KYTHIRA_S3_BLOB_POOL` (`id@group[:weight]`), `KYTHIRA_S3_BLOB_COPIES`
+    (3), `KYTHIRA_S3_BLOB_WRITE_QUORUM` (2), `KYTHIRA_S3_BLOB_ENDPOINTS`;
+    metadata-only and blobs-only nodes run under pool placement. Tests:
+    `s3_placement_move_test` (catalog compare-and-set, codec, view, a move
+    to the pool and back, read fallback, a blob node down holding the old
+    copies and the move, a corrupt new copy, the write quorum), settings
+    cases in `s3_layers_test`, and a daemon run of a metadata node over
+    three blob nodes with one stopped. Erasure coding (15.5) stays a
+    possible third rule; nothing assumes copies are whole chunks beyond
+    `place()` and the sweeper's copy step.
 
 - [ ] 19. Migration operations
   - `evacuate` for metadata; placement switch co-located to pool and back

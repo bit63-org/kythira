@@ -75,6 +75,7 @@
 
 #include <kythira/s3/s3_change_log.hpp>
 #include <kythira/s3/s3_index_records.hpp>
+#include <kythira/s3/s3_placement.hpp>
 
 #include <raft/memory_kv_engine.hpp>
 #include <raft/persistent_state_machine.hpp>
@@ -269,6 +270,16 @@ struct index_command {
         /// record up to `change_seq` (task 14). A cursor never goes back;
         /// sealed segments every consumer has passed are trimmed.
         advance_change_log = 18,
+        /// Set the placement map (task 18): `document` is the encoded map
+        /// (`codec::encode_placement_map`) and `change_seq` the epoch it
+        /// replaces, compared and set. The new map becomes epoch + 1 and
+        /// the old one is kept for reads until the move ends; refused
+        /// while a move is under way.
+        set_placement = 19,
+        /// End the move to the map of epoch `change_seq`: drop the old map
+        /// (`s3_placement_mover.hpp` proposes it once every chunk is on
+        /// its new nodes).
+        finish_placement_move = 20,
     };
 
     kind op = kind::put_object;
@@ -459,7 +470,7 @@ inline void write_opt_u64(detail::writer& w, const std::optional<std::uint64_t>&
     r.expect_format(command_format, "command");
     index_command c;
     const auto op = r.u8();
-    if (op < 1 || op > 18) {
+    if (op < 1 || op > 20) {
         throw index_format_error("s3 index: unknown command");
     }
     c.op = static_cast<index_command::kind>(op);
@@ -833,6 +844,15 @@ public:
                                          rec._data.size()))});
         }
         return out;
+    }
+
+    /// The placement map in the catalog, and the old map while a move is
+    /// under way; co-located at epoch 0 until one is set.
+    [[nodiscard]] auto placement() const -> placement_state {
+        if (auto v = engine().get(column_family::data, std::string(keys::placement))) {
+            return codec::decode_placement(*v);
+        }
+        return {};
     }
 
     [[nodiscard]] auto bucket(std::string_view name) const -> std::optional<bucket_descriptor> {
@@ -1253,8 +1273,70 @@ private:
                 return drop_tier_garbage(t, c);
             case k::advance_change_log:
                 return advance_change_log(c);
+            case k::set_placement:
+                return set_placement(t, c);
+            case k::finish_placement_move:
+                return finish_placement_move(t, c);
         }
         return fail(400, "InvalidRequest", "Unknown index command");
+    }
+
+    // ---- placement (task 18) ------------------------------------------------
+
+    [[nodiscard]] static auto placement_conflict(std::string message) -> index_result {
+        return fail(409, "OperationAborted", std::move(message));
+    }
+
+    [[nodiscard]] auto placement_in(const txn& t) const -> placement_state {
+        const std::string key(keys::placement);
+        if (auto v = t.get(key)) {
+            return codec::decode_placement(*v);
+        }
+        return {};
+    }
+
+    auto set_placement(txn& t, const index_command& c) -> index_result {
+        if (!c.document) {
+            return fail(400, "InvalidRequest", "set_placement needs a map");
+        }
+        placement_map next;
+        try {
+            next = codec::decode_placement_map(*c.document);
+            validate(next);
+        } catch (const std::exception& e) {
+            return fail(400, "InvalidRequest", std::string("bad placement map: ") + e.what());
+        }
+        auto st = placement_in(t);
+        if (c.change_seq != st.current.epoch) {
+            return placement_conflict("The placement map changed: epoch " +
+                                      std::to_string(st.current.epoch) + " is current.");
+        }
+        if (same_layout(next, st.current)) {
+            return index_result{};  // already so
+        }
+        if (st.moving()) {
+            return placement_conflict("A placement move is under way; it must finish first.");
+        }
+        next.epoch = st.current.epoch + 1;
+        st.previous = std::move(st.current);
+        st.current = std::move(next);
+        st.set_ms = c.now_ms;
+        t.put(std::string(keys::placement), codec::encode_placement(st));
+        return index_result{};
+    }
+
+    auto finish_placement_move(txn& t, const index_command& c) -> index_result {
+        auto st = placement_in(t);
+        if (c.change_seq != st.current.epoch) {
+            return placement_conflict("The placement map changed: epoch " +
+                                      std::to_string(st.current.epoch) + " is current.");
+        }
+        if (!st.moving()) {
+            return index_result{};
+        }
+        st.previous.reset();
+        t.put(std::string(keys::placement), codec::encode_placement(st));
+        return index_result{};
     }
 
     // ---- buckets ------------------------------------------------------------

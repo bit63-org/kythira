@@ -41,9 +41,17 @@
 /// Every response carries `x-amz-request-id` and `x-amz-id-2`; every
 /// error is S3's XML `<Error>` (none for HEAD), or on a website endpoint
 /// S3's HTML error page.
+///
+/// `execute` is the same pipeline from step 3 on, for a call a gateway on
+/// another node authenticated (task 17, `s3_authenticated_call.hpp`): the
+/// principal is the call's and the body has already been checked against
+/// the signature, so only the bucket, the rate bucket, the access check and
+/// the handler run here. `serve` stays the co-located path, with no hop
+/// (Requirement 14.7).
 
 #include <kythira/s3/s3_access.hpp>
 #include <kythira/s3/s3_auth.hpp>
+#include <kythira/s3/s3_authenticated_call.hpp>
 #include <kythira/s3/s3_authz.hpp>
 #include <kythira/s3/s3_buckets.hpp>
 #include <kythira/s3/s3_context.hpp>
@@ -75,17 +83,6 @@
 #include <vector>
 
 namespace kythira::s3 {
-
-/// A request as the listener parsed it.
-struct http_request {
-    std::string method;
-    std::string host;
-    std::string target;  ///< path and query, as sent
-    header_list headers;
-    body_source body;
-    std::string source_ip;
-    bool secure_transport = true;
-};
 
 /// The operations `serve` implements (`implemented-operations.txt`).
 [[nodiscard]] inline auto implemented_operations() -> const std::set<std::string, std::less<>>& {
@@ -141,12 +138,36 @@ public:
     [[nodiscard]] auto options() const -> const service_options& { return _options; }
     [[nodiscard]] auto rates() const -> const prefix_rates& { return _rates; }
 
-    auto serve(http_request in) -> s3_response {
-        const auto request_id = new_request_id();
+    auto serve(http_request in) -> s3_response { return run(in, new_request_id(), nullptr, {}); }
+
+    /// Runs a call a gateway handed over. `body` is the verified body and
+    /// `trailers` its trailers once it has ended.
+    auto execute(const authenticated_call& call, body_source body,
+                 std::function<header_list()> trailers) -> s3_response {
+        http_request in;
+        in.method = call.method;
+        in.host = call.host;
+        in.target = call.target;
+        in.headers = call.headers;
+        in.body = std::move(body);
+        in.source_ip = call.source_ip;
+        in.secure_transport = call.secure_transport;
+        if (call.kind == call_kind::unauthenticated) {
+            return run(in, call.request_id, nullptr, {});
+        }
+        const auto auth = call.authentication();
+        return run(in, call.request_id, &auth, std::move(trailers));
+    }
+
+private:
+    /// `verified`: what a gateway established (the body is then already
+    /// checked); null authenticates here.
+    auto run(http_request& in, const std::string& request_id, const authenticated* verified,
+             std::function<header_list()> trailers) -> s3_response {
         std::optional<cors_configuration> cors;
         s3_response out;
         try {
-            out = serve_inner(in, request_id, cors);
+            out = serve_inner(in, request_id, cors, verified, std::move(trailers));
         } catch (const metadata_unavailable&) {
             // Requirement 14.2: a remote metadata layer that does not answer
             // is S3's retryable 503, never a dropped connection.
@@ -167,7 +188,6 @@ public:
         return out;
     }
 
-private:
     using handler_fn = handler_result (*)(handler_context<M>&, const s3_request&,
                                           const authenticated&, bucket_state&);
 
@@ -257,11 +277,15 @@ private:
     }
 
     auto serve_inner(http_request& in, const std::string& request_id,
-                     std::optional<cors_configuration>& cors) -> s3_response {
+                     std::optional<cors_configuration>& cors, const authenticated* verified,
+                     std::function<header_list()> trailers) -> s3_response {
         const bool head = in.method == "HEAD";
         const auto fail = [&](const aws_rest_xml::error& e) {
             return error_response(e, request_id, head);
         };
+        if (verified != nullptr) {
+            return serve_api(in, request_id, cors, verified, std::move(trailers));
+        }
         if (auto site = website_resource(in.host, in.target, _options.website_domains)) {
             if (!*site) {
                 return website_error_response(site->error(), request_id, head);
@@ -285,7 +309,17 @@ private:
             form_boundary(content_type)) {
             return post_upload(in, request_id, cors);
         }
+        return serve_api(in, request_id, cors, nullptr, {});
+    }
 
+    /// Steps 1-5 for a request signed with SigV4 headers or a presigned
+    /// URL, or anonymous.
+    auto serve_api(http_request& in, const std::string& request_id,
+                   std::optional<cors_configuration>& cors, const authenticated* verified,
+                   std::function<header_list()> trailers) -> s3_response {
+        const auto fail = [&](const aws_rest_xml::error& e) {
+            return error_response(e, request_id, in.method == "HEAD");
+        };
         const auto has_header = [&](std::string_view name) {
             return find_header(in.headers, name).has_value();
         };
@@ -299,7 +333,9 @@ private:
                                                ? std::string_view{}
                                                : std::string_view(in.target).substr(qmark + 1);
         const sigv4::request signed_view{in.method, path, raw_query, in.headers, std::nullopt};
-        auto auth = authenticate(*_authorizer, signed_view, _rules, now_seconds());
+        auto auth = verified != nullptr
+                        ? aws_rest_xml::result<authenticated>(*verified)
+                        : authenticate(*_authorizer, signed_view, _rules, now_seconds());
         if (!auth) {
             return fail(auth.error());
         }
@@ -313,9 +349,16 @@ private:
         req.source_ip = in.source_ip;
         req.secure_transport = in.secure_transport;
         req.request_id = request_id;
-        auto reader = std::make_shared<payload_reader>(*auth, signed_view);
-        req.trailers = [reader] { return reader->trailers(); };
-        req.body = checked_body(reader, std::move(in.body));
+        if (verified != nullptr) {
+            // The gateway checked the body against the signature as it
+            // read it, and hands over the trailers it found.
+            req.trailers = trailers ? std::move(trailers) : [] { return header_list{}; };
+            req.body = std::move(in.body);
+        } else {
+            auto reader = std::make_shared<payload_reader>(*auth, signed_view);
+            req.trailers = [reader] { return reader->trailers(); };
+            req.body = signed_body(reader, std::move(in.body));
+        }
 
         const std::string op(req.op());
         if (!implemented_operations().contains(op)) {
@@ -326,37 +369,6 @@ private:
             return fail(result.error());
         }
         return std::move(*result);
-    }
-
-    /// The raw body through the payload reader.
-    [[nodiscard]] static auto checked_body(std::shared_ptr<payload_reader> reader, body_source raw)
-        -> body_source {
-        auto done = std::make_shared<bool>(false);
-        return
-            [reader, done, raw = std::move(raw)](std::string& out) -> aws_rest_xml::result<bool> {
-                if (*done) {
-                    return false;
-                }
-                std::string chunk;
-                bool more = false;
-                if (raw) {
-                    auto r = raw(chunk);
-                    if (!r) {
-                        return r.error();
-                    }
-                    more = *r;
-                }
-                if (auto e = reader->feed(chunk, out)) {
-                    return *e;
-                }
-                if (!more) {
-                    *done = true;
-                    if (auto e = reader->finish()) {
-                        return *e;
-                    }
-                }
-                return more;
-            };
     }
 
     // ---- authorization ------------------------------------------------------
