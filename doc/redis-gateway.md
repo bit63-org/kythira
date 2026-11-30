@@ -1227,6 +1227,44 @@ limits as the typed commands.
   FREQ` answers Redis's error for a server without an LFU policy until
   memory policies ship.
 
+### Migration jobs
+
+The migration tooling (`.kiro/specs/redis-migration-tooling/`) runs RDB
+imports and exports, replication and bulk copies as **jobs**. A job record
+holds its kind, endpoints (never credentials, only a reference to them),
+options, state, checkpoint, counts, the first refusals by name, and a
+lease. A worker claims a job with a fenced lease: claiming bumps the
+lease epoch, every progress write carries the epoch, and a write under an
+epoch that is no longer current is refused, so a worker that lost its
+lease (it stalled and another took over) cannot move the checkpoint back.
+A job whose worker stops renewing goes to the next worker, which resumes
+from the checkpoint.
+
+| Command | Effect |
+|---|---|
+| `KYTHIRA.MIGRATE STATUS [job]` | The job (a map), or every job (an array of maps): state, endpoints, operator, checkpoint (`position`, `db`, `last-key`), lease, `counts`, `refusals`, `options` |
+| `KYTHIRA.MIGRATE PAUSE job` | A job no worker holds pauses at once; a running one is asked to, and its worker pauses after its current batch |
+| `KYTHIRA.MIGRATE RESUME job` | A paused job goes back to `pending` for a worker to claim |
+| `KYTHIRA.MIGRATE CANCEL job` | As `PAUSE`, but the job ends as `cancelled` |
+
+`KYTHIRA.MIGRATE` is admin only. Every change is logged and audited with
+the job, its endpoints and the operator. Job records live in memory on the
+front end that runs them until the catalog group ships, after which every
+front end answers for every job.
+
+Keys reach the cluster through the **key writer**: it batches keys per
+Raft group (or, with transactions on, across groups as one multi-Raft
+transaction) into one `KYTHIRA.LOAD` record per batch, an internal
+command no client can send. Each key in a batch is answered on its own:
+installed, expired (its deadline already passed), left because it exists
+(`ON-CONFLICT skip` or `fail`), or refused by the immutable-value rule.
+Keys the cluster cannot hold (a database other than 0, a type Kythira lacks,
+a hash with field expirations, a value over the configured limits, a key
+outside the operator's ACL scope) are refused by name and counted, and
+the job goes on unless it is strict. The checkpoint after each
+acknowledged batch is the earliest source position not yet written, so a
+restart rewrites a few keys at most and never skips one.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with

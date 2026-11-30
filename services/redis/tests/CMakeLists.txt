@@ -55,6 +55,8 @@ kythira_redis_test(redis_set_exec_unit_test redis_set_exec_unit_test.cpp)
 kythira_redis_test(redis_list_exec_unit_test redis_list_exec_unit_test.cpp)
 # Task 11: typed values in transactions (view, commit records, KYTHIRA.INSTALL).
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)
+# redis-migration-tooling task 2: the key writer, KYTHIRA.LOAD and job state.
+kythira_redis_test(redis_key_writer_unit_test redis_key_writer_unit_test.cpp)
 kythira_redis_test(redis_scan_unit_test redis_scan_unit_test.cpp)
 kythira_redis_test(redis_admin_unit_test redis_admin_unit_test.cpp)
 # Task 23: the catalog group's records, snapshot and state machine.

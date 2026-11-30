@@ -1394,6 +1394,29 @@ commands:
     status: shipped
     task: 43
 
+  - name: KYTHIRA.LOAD
+    id: 203
+    group: kythira
+    since: 7.0.0
+    arity: -6
+    flags: [write, admin, noscript, loading, stale]
+    acl: [admin, write, slow, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 0
+  - name: KYTHIRA.MIGRATE
+    id: 204
+    group: kythira
+    since: 7.0.0
+    arity: -2
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 0
+
 # Commands removed after their id was issued: `- name: X` and `id: N` only.
   - name: KYTHIRA.CATALOG
     id: 119

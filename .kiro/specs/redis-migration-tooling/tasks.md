@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 1/16 tasks complete (phase A: 1/11, phase B: 0/5)
+## Status: 2/16 tasks complete (phase A: 2/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -22,11 +22,17 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     MemoryDB (Redis OSS 7.1, Valkey 7.3) on 2026-11-18 (Clark's go, about
     $0.10, everything deleted); fuzz test.
 
-- [ ] 2. Key writer and job state
+- [x] 2. Key writer and job state
   - Batched per-group / transactional writes, conflicts, refusals report,
     checkpoints; job records and fenced leases in the catalog;
     `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL`
   - _Requirements: 1.2-1.4, 11.3, 12.1-12.3_
+  - Done: `redis_key_writer.hpp` (writer and front-end sink),
+    `redis_load_exec.hpp` (`KYTHIRA.LOAD`, id 203), `redis_migration_job.hpp`
+    (records, store interface, fenced leases, controls), `KYTHIRA.MIGRATE`
+    (id 204); unit and gateway tests. Jobs use an in-memory store per
+    front end until the catalog group (`redis-general-data-types` task 23)
+    lands; the catalog backing (its migration section) is a follow-up.
 
 - [ ] 3. RDB import
   - `KYTHIRA.RDB IMPORT` with `DB`, `PREFIX`, `ON-CONFLICT`, `DRYRUN`;

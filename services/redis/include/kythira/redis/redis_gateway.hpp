@@ -51,7 +51,9 @@
 #include <kythira/redis/redis_txn_view.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_layer_membership.hpp>
+#include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
+#include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 #include <raft/credential_verifier.hpp>
 #include <raft/future_default.hpp>
@@ -695,6 +697,19 @@ public:
     redis_front_end(Host& host, redis_acl& acl, Logger& logger, Metrics& metrics,
                     redis_gateway_config config, endpoint_resolver resolver);
 
+    /// Where migration jobs live (redis-migration-tooling task 2). Memory
+    /// by default, so jobs are this front end's own; the catalog group's
+    /// migration section replaces it once the catalog ships, making
+    /// `KYTHIRA.MIGRATE` answer the same on every front end.
+    auto set_migration_store(std::shared_ptr<redis_migration_store> store) -> void {
+        std::lock_guard lock(_migration_mutex);
+        _migration_jobs = std::move(store);
+    }
+    [[nodiscard]] auto migration_store() -> std::shared_ptr<redis_migration_store> {
+        std::lock_guard lock(_migration_mutex);
+        return _migration_jobs;
+    }
+
     redis_front_end(const redis_front_end&) = delete;
     auto operator=(const redis_front_end&) -> redis_front_end& = delete;
     redis_front_end(redis_front_end&&) = delete;
@@ -858,6 +873,77 @@ protected:
         std::function<void(std::string)> _resume;
         /// The connection closed: drop the client unanswered.
         std::atomic<bool> _gone{false};
+    };
+
+    /// The migration key writer's sink (redis_key_writer.hpp,
+    /// redis-migration-tooling task 2): each batch is one `KYTHIRA.LOAD`
+    /// record through `propose_exec`, so it takes the normal write path
+    /// (forwarding to a leader elsewhere, the format gate, the space
+    /// hooks, and a cross-group batch as one transaction). Keys are judged
+    /// mutable or not by the operator's identity, as the immutable-value
+    /// rule wants (Requirement 3.5). A batch refused as a whole with a
+    /// "retry" error is tried again a few times before it fails.
+    class migration_sink {
+    public:
+        migration_sink(redis_front_end& front_end, const session& operator_session)
+            : _front_end(front_end) {
+            _session._identity = operator_session._identity;
+            _session._source = operator_session._source;
+            _session._isolation = operator_session._isolation;
+            _cmd._argv = {"KYTHIRA.LOAD"};
+        }
+
+        auto group_of(const std::string& key) -> std::optional<std::uint64_t> {
+            auto desc = _front_end._data.route(key);
+            if (!desc) {
+                return std::nullopt;
+            }
+            auto [it, fresh] = _groups.try_emplace(desc->group_id(), _groups.size());
+            return it->second;
+        }
+
+        auto write(redis_load_mode mode, std::vector<redis_load_item>& items)
+            -> std::vector<redis_reply> {
+            if (items.empty()) {
+                return {};
+            }
+            auto args = make_redis_load_args(mode, items);
+            std::string bits;
+            for (const auto& it : items) {
+                bits +=
+                    _session._identity && redis_acl::key_is_mutable(*_session._identity, it._key)
+                        ? '1'
+                        : '0';
+            }
+            std::string last;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds{50 << std::min(attempt, 5)});
+                }
+                const auto reply =
+                    _front_end.propose_exec(_session, _cmd, items.front()._key,
+                                            redis_command_id::kythira_load, args, true, bits);
+                auto tree = parse_resp2_reply(reply);
+                if (!tree) {
+                    throw std::runtime_error("unreadable KYTHIRA.LOAD reply");
+                }
+                if (tree->_kind == redis_reply_kind::array) {
+                    return std::move(tree->_elements);
+                }
+                last = tree->_text;
+                if (!tree->is_error() || last.find("retry") == std::string::npos) {
+                    break;
+                }
+            }
+            throw std::runtime_error(last.empty() ? "KYTHIRA.LOAD failed" : last);
+        }
+
+    private:
+        redis_front_end& _front_end;
+        session _session;
+        resp_command _cmd;
+        std::map<group_id_type, std::uint64_t> _groups;
     };
 
     /// The coordinator's view of the shards (`txn_participant_client`):
@@ -1091,6 +1177,11 @@ protected:
     auto handle_restore(session& s, const resp_command& cmd) -> std::string;
     auto handle_migrate(session& s, const resp_command& cmd) -> std::string;
     auto handle_object(session& s, const resp_command& cmd) -> std::string;
+    /// `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL` (redis-migration-tooling
+    /// task 2).
+    auto handle_migration_job(session& s, const resp_command& cmd) -> std::string;
+    /// A job record as `KYTHIRA.MIGRATE STATUS` answers it.
+    auto migration_job_reply(session& s, const redis_migration_job& j) -> std::string;
     /// The `DUMP` body of `key`'s value, `nullopt` when it holds none; on a
     /// read failure `error` gets the encoded reply (and `forward_to` a
     /// leader to ask, when one is known).
@@ -1712,6 +1803,9 @@ protected:
     };
     std::mutex _lru_mutex;
     std::map<group_id_type, lru_state> _lru;
+    std::mutex _migration_mutex;
+    std::shared_ptr<redis_migration_store> _migration_jobs =
+        std::make_shared<redis_migration_memory_store>();
     /// SCAN-family cursors this front end issued (task 12): a key walk's
     /// next key and end, or a collection walk's key and last element.
     struct scan_cursor {
