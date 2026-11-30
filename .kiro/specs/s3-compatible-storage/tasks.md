@@ -686,6 +686,20 @@ builds it to that design). Each task is one PR unless noted.
   - docker-chaos scenario of the full path killing one node per layer,
     Docker and rootless Podman
   - _Requirements: 16.4, 17.4_
+  - Progress: the per-path tests are in (`tests/s3_migration_path_test.py`,
+    one CTest per path: `s3_migration_path_gateway`, `_front_end`,
+    `_metadata`, `_blobs`, `_whole`). Each starts from three co-located
+    Raft members, moves the layer out and back with drain-and-restart,
+    evacuation or placement switches, and runs a PUT, GET, overwrite,
+    multipart and list workload through whichever nodes serve clients,
+    checking 16.4 (acknowledged writes read back and are listed, read and
+    list after write, an upload started before every step completes after
+    it, presigned GET and PUT issued before a step work after it). The
+    whole path goes halfway, stops, turns back, then goes all the way to
+    the four-way split and back. Its first run found that back-to-back
+    evacuations could remove the last old co-located replica before repair
+    copied its chunks; task 19's evacuation now waits for them. Left: the
+    docker-chaos scenario.
 
 ### Phase 4: conformance and interoperability
 
