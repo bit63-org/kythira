@@ -414,10 +414,13 @@ auto apply_redis_hash_exec(Store& store, const redis_kv_exec_command& c, std::ui
     }
 }
 
-/// `OBJECT ENCODING` of a hash: what Redis 7 would choose under its default
-/// `hash-max-listpack-entries 128` / `hash-max-listpack-value 64`.
+/// `OBJECT ENCODING` of a hash: what Redis 7 would choose under its
+/// compiled-in `hash-max-listpack-entries 512` / `hash-max-listpack-value
+/// 64` (redis.conf's example says 128, but a server started without it, as
+/// the reference images are, uses 512: the RDB goldens' 200-field hash is a
+/// listpack on every version).
 [[nodiscard]] inline auto redis_hash_encoding(const redis_hash& h) -> std::string {
-    if (h.size() > 128) {
+    if (h.size() > 512) {
         return "hashtable";
     }
     bool small = true;

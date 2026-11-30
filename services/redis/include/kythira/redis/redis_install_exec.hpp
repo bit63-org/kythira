@@ -24,6 +24,7 @@
 /// | command id        | arguments                                         | reply |
 /// |-------------------|---------------------------------------------------|-------|
 /// | `KYTHIRA.INSTALL` | key type expire-at-ms element [element ...]       | OK    |
+/// | `RESTORE`         | key flags ttl-ms type element [element ...]       | OK, or `BUSYKEY` |
 ///
 /// `type` is `string`, `hash`, `set` or `list`; the elements are the value
 /// (a string's bytes; a hash's field and value pairs, fields in byte order;
@@ -41,11 +42,15 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_value.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,76 +96,189 @@ template<typename Entry>
     return out;
 }
 
-/// Applies a `KYTHIRA.INSTALL` record at command time `t`. `Store` is the
-/// interface the other appliers take. Returns `nullopt` for any other
-/// command id. A malformed record (only a bug can propose one) answers an
-/// error and changes nothing.
-template<typename Store>
-auto apply_redis_install_exec(Store& store, const redis_kv_exec_command& c, std::uint64_t t)
-    -> std::optional<redis_reply> {
-    if (static_cast<redis_command_id>(c._command_id) != redis_command_id::kythira_install) {
-        return std::nullopt;
-    }
-    const auto& a = c._args;
-    const auto malformed = [] {
-        return redis_reply::error("ERR malformed KYTHIRA.INSTALL record");
-    };
-    if (a.size() < 4) {
-        return malformed();
-    }
-    const std::string& key = a[0];
-    std::uint64_t expire = 0;
-    if (std::from_chars(a[2].data(), a[2].data() + a[2].size(), expire).ec != std::errc{} ||
-        std::to_string(expire) != a[2]) {
-        return malformed();
-    }
-    using entry_type = std::remove_cvref_t<decltype(*store.find(key))>;
-    auto e = std::make_shared<entry_type>();
+namespace redis_install_detail {
+
+/// The entry a `type element...` run describes, with deadline `expire`;
+/// null when the run is malformed (an unknown type, a string with other
+/// than one element, an odd hash, or fields or members out of byte order).
+template<typename Entry, typename It>
+[[nodiscard]] auto make_entry(const std::string& type, std::uint64_t expire, It first, It last)
+    -> std::shared_ptr<Entry> {
+    auto e = std::make_shared<Entry>();
     e->_expire_at_ms = expire;
-    const auto first = a.begin() + 3;
-    if (a[1] == "string") {
-        if (a.size() != 4) {
-            return malformed();
+    const auto n = static_cast<std::size_t>(last - first);
+    if (type == "string") {
+        if (n != 1) {
+            return nullptr;
         }
-        e->_value.resize(a[3].size());
-        for (std::size_t i = 0; i < a[3].size(); ++i) {
-            e->_value[i] = static_cast<std::byte>(a[3][i]);
+        e->_value.resize(first->size());
+        for (std::size_t i = 0; i < first->size(); ++i) {
+            e->_value[i] = static_cast<std::byte>((*first)[i]);
         }
-    } else if (a[1] == "hash") {
-        if ((a.size() - 3) % 2 != 0) {
-            return malformed();
+    } else if (type == "hash") {
+        if (n % 2 != 0) {
+            return nullptr;
         }
         std::vector<redis_hash::entry> fields;
-        fields.reserve((a.size() - 3) / 2);
-        for (auto it = first; it != a.end(); it += 2) {
+        fields.reserve(n / 2);
+        for (auto it = first; it != last; it += 2) {
             if (!fields.empty() && fields.back().first >= *it) {
-                return malformed();
+                return nullptr;
             }
             fields.emplace_back(*it, *(it + 1));
         }
         e->_type = redis_value_type::hash;
         e->_hash = std::make_shared<const redis_hash>(redis_hash::from_sorted(std::move(fields)));
-    } else if (a[1] == "set") {
-        std::vector<std::string> members(first, a.end());
+    } else if (type == "set") {
+        std::vector<std::string> members(first, last);
         for (std::size_t i = 1; i < members.size(); ++i) {
             if (members[i - 1] >= members[i]) {
-                return malformed();
+                return nullptr;
             }
         }
         e->_type = redis_value_type::set;
         e->_set = std::make_shared<const redis_set>(redis_set::from_sorted(std::move(members)));
-    } else if (a[1] == "list") {
+    } else if (type == "list") {
         e->_type = redis_value_type::list;
         e->_list = std::make_shared<const redis_list>(
-            redis_list::from_elements(std::vector<std::string>(first, a.end())));
+            redis_list::from_elements(std::vector<std::string>(first, last)));
     } else {
+        return nullptr;
+    }
+    return e;
+}
+
+[[nodiscard]] inline auto parse_u64_exact(const std::string& s) -> std::optional<std::uint64_t> {
+    std::uint64_t v = 0;
+    if (std::from_chars(s.data(), s.data() + s.size(), v).ec != std::errc{} ||
+        std::to_string(v) != s) {
+        return std::nullopt;
+    }
+    return v;
+}
+
+}  // namespace redis_install_detail
+
+/// The `RESTORE` record for installing a value `RESTORE` decoded
+/// (redis_rdb.hpp) at `key`: `key flags ttl-ms type element...`, where
+/// `flags` is `-`, or `R` (`REPLACE`) and/or `A` (`ABSTTL`), and the
+/// elements are as `KYTHIRA.INSTALL`'s. The log carries the decoded value,
+/// not the client's serialized payload, so replicas never run the RDB
+/// decoder and an upgrade of it cannot make them disagree.
+[[nodiscard]] inline auto make_redis_restore_args(const std::string& key, bool replace, bool absttl,
+                                                  std::uint64_t ttl_ms, std::string type,
+                                                  std::vector<std::string> elements)
+    -> std::vector<std::string> {
+    std::string flags;
+    if (replace) {
+        flags += 'R';
+    }
+    if (absttl) {
+        flags += 'A';
+    }
+    std::vector<std::string> out;
+    out.reserve(4 + elements.size());
+    out.push_back(key);
+    out.push_back(flags.empty() ? "-" : flags);
+    out.push_back(std::to_string(ttl_ms));
+    out.push_back(std::move(type));
+    std::ranges::move(elements, std::back_inserter(out));
+    return out;
+}
+
+/// Applies a `KYTHIRA.INSTALL` or `RESTORE` record at command time `t`.
+/// `Store` is the interface the other appliers take. Returns `nullopt` for
+/// any other command id. A malformed record (only a bug can propose one)
+/// answers an error and changes nothing.
+///
+/// `RESTORE` (task 43, Requirement 44.1) installs like `KYTHIRA.INSTALL`
+/// but decides in `apply()` what depends on the stored value: an existing
+/// live key answers `BUSYKEY` without `REPLACE`, and under the
+/// immutable-value rule needs its mutable bit to be replaced. A relative
+/// TTL counts from the record's command time `t`, so every replica computes
+/// the same deadline; one at or before `t` (an `ABSTTL` in the past)
+/// installs nothing and removes the key when `REPLACE` let it, as Redis
+/// does.
+template<typename Store>
+auto apply_redis_install_exec(Store& store, const redis_kv_exec_command& c, std::uint64_t t)
+    -> std::optional<redis_reply> {
+    using namespace redis_install_detail;
+    const auto id = static_cast<redis_command_id>(c._command_id);
+    if (id != redis_command_id::kythira_install && id != redis_command_id::restore) {
+        return std::nullopt;
+    }
+    const auto& a = c._args;
+    using entry_type = std::remove_cvref_t<decltype(*store.find(a.empty() ? std::string{} : a[0]))>;
+    if (id == redis_command_id::kythira_install) {
+        const auto malformed = [] {
+            return redis_reply::error("ERR malformed KYTHIRA.INSTALL record");
+        };
+        if (a.size() < 4) {
+            return malformed();
+        }
+        const std::string& key = a[0];
+        const auto expire = parse_u64_exact(a[2]);
+        if (!expire) {
+            return malformed();
+        }
+        auto e = make_entry<entry_type>(a[1], *expire, a.begin() + 3, a.end());
+        if (!e) {
+            return malformed();
+        }
+        if (*expire != 0 && *expire <= t) {
+            (void)store.erase(key);
+        } else {
+            store.put_entry(key, std::move(e));
+        }
+        return redis_reply::simple("OK");
+    }
+
+    const auto malformed = [] { return redis_reply::error("ERR malformed RESTORE record"); };
+    if (a.size() < 5) {
         return malformed();
     }
-    if (expire != 0 && expire <= t) {
-        (void)store.erase(key);
-    } else {
-        store.put_entry(key, std::move(e));
+    const std::string& key = a[0];
+    const std::string& flags = a[1];
+    if (flags.empty() || (flags != "-" && flags.find_first_not_of("RA") != std::string::npos)) {
+        return malformed();
     }
+    const bool replace = flags.find('R') != std::string::npos;
+    const bool absttl = flags.find('A') != std::string::npos;
+    const auto ttl = parse_u64_exact(a[2]);
+    if (!ttl) {
+        return malformed();
+    }
+    std::uint64_t expire = 0;
+    if (*ttl != 0) {
+        if (absttl) {
+            expire = *ttl;
+        } else if (*ttl > std::numeric_limits<std::uint64_t>::max() / 2 - t) {
+            return redis_reply::error("ERR Invalid TTL value, must be >= 0");
+        } else {
+            expire = t + *ttl;
+        }
+    }
+    auto e = make_entry<entry_type>(a[3], expire, a.begin() + 4, a.end());
+    if (!e) {
+        return malformed();
+    }
+    auto existing = store.find(key);
+    const bool live = existing && (existing->_expire_at_ms == 0 || existing->_expire_at_ms > t);
+    if (live) {
+        if (!replace) {
+            return redis_reply::error("BUSYKEY Target key name already exists.");
+        }
+        if (!redis_string_detail::may_mutate_key(c, 0)) {
+            return redis_reply::error(std::string(redis_string_detail::k_conflict));
+        }
+    }
+    if (expire != 0 && expire <= t) {
+        if (live || existing) {
+            (void)store.erase(key);
+        }
+        return redis_reply::simple("OK");
+    }
+    store.put_entry(key, std::move(e));
     return redis_reply::simple("OK");
 }
 
