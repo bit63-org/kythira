@@ -122,6 +122,33 @@ is one PR unless noted.
   - Fuzz targets for the HTTP surface and report decoders
   - _Requirements: 4.1-4.6, 14.5, 15.2, 15.4, 16.2_
 
+- [x] 5a. The boot layer's core, without a transport
+  - Discovery reports decoded strictly and matched by the data layer;
+    boot scripts by host state; provisioning files the data layer can
+    measure; boot snapshots with their codec; the dnsmasq configuration;
+    the boot surface over an uplink that may be down; seeded-mutation
+    fuzzing of every parser
+  - _Requirements: 3.1-3.4, 4.1-4.4, 4.6, 14.5, 15.4, 16.2_
+  - Done: `discovery.hpp` (the report, `derived_class`,
+    `accept_discovery`: unclaimed, `registered -> discovered` for a host
+    assigned to the reporting boot node, nothing for another boot node's
+    host or a serial or EK that differs) and `boot_layer.hpp`
+    (`boot_action_for`, `provisioning_file` and `provisioning_pcr_for`,
+    `build_boot_snapshot` with its codec, `boot_script`,
+    `dnsmasq_config`, `boot_uplink` and `local_uplink`,
+    `directory_image_store`, `boot_server`). Simulated hosts now report
+    discovery through `accept_discovery`. `metal_boot_layer_test` and
+    `metal_boot_fuzz_test`. The repository's fuzz convention is the
+    seeded-mutation Boost test (no libFuzzer harness exists in Kythira),
+    which the sanitizer legs run.
+
+- [ ] 5b. Serve the boot layer
+  - The boot surface over HTTPS on the LAN, the data layer's internal
+    endpoints for boot nodes, the mTLS uplink, the S3 image cache, the
+    encrypted last-copy cache, dnsmasq as a supervised child, and a
+    boot-only `metal_node`
+  - _Requirements: 4.4, 4.5, 14.5, 15.2_
+
 - [ ] 6. iPXE build and discovery image
   - iPXE `snponly.efi` with embedded CA and script, built reproducibly;
     a signed discovery UKI that reports hardware and powers off

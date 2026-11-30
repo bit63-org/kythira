@@ -14,8 +14,9 @@
 /// real system's other components do when a simulated host boots from the
 /// network, so workflows run end to end without hardware:
 ///
-/// - the boot layer (task 5): a `registered` host's discovery report
-///   moves it to `discovered`;
+/// - the discovery image (task 6): a `registered` host reports through
+///   its boot node, and `accept_discovery` (task 5) moves it to
+///   `discovered`;
 /// - enrollment (task 8): a `booting` host enrolls, moving through
 ///   `enrolling` to `checking` with a certificate serial and firmware PCRs,
 ///   and a host left in `enrolling` (its finish lost) tries again;
@@ -25,6 +26,7 @@
 /// Every simulated action counts, so tests can assert that no power action
 /// was repeated for a step.
 
+#include <kythira/metal/discovery.hpp>
 #include <kythira/metal/registry.hpp>
 #include <kythira/metal/workflow.hpp>
 
@@ -224,8 +226,24 @@ private:
         -> std::size_t {
         ++m.handled_boots;
         switch (h.state) {
-            case host_state::registered:
-                return move(h, now_ms, "boot-layer", host_state::discovered);
+            case host_state::registered: {
+                // The discovery image reports through the host's boot node,
+                // and the data layer matches it (discovery.hpp).
+                discovery_report r{.mac = h.identity.macs.front(),
+                                   .macs = h.identity.macs,
+                                   .serial = h.identity.serial,
+                                   .ek_hash = h.identity.ek_hash,
+                                   .cpu_model = "simulated",
+                                   .cpu_cores = 4,
+                                   .memory_bytes = 8ULL << 30U};
+                if (h.cls == host_class::storage) {
+                    r.drives.push_back({.serial = "SIMDRIVE-" + std::to_string(h.host_id),
+                                        .model = "simulated",
+                                        .bytes = 1ULL << 40U});
+                }
+                (void)accept_discovery(_registry, h.boot_node, r, now_ms);
+                return 1;
+            }
             case host_state::booting: {
                 // The role image enrolls: begin, then finish.
                 auto n = move(h, now_ms, "enrollment", host_state::enrolling);
