@@ -129,6 +129,12 @@ runs:
         # wide, ten jobs share. Any argument (`nproc --all`) goes straight
         # to the real one.
         #
+        # A cgroup CPU limit is the job's own reserved share, so under one
+        # the answer is just that limit. The load average is the whole
+        # host's: with 4-CPU pods and a load of 20+ the formula above gave
+        # floor 4/10 -> 1, and every leg built with ninja -j 1 inside a
+        # pod that had 4 CPUs to itself.
+        #
         # Do not add `ninja -l` on top. It was tried: the load average is
         # the whole host's, so once ten jobs pushed it past the CPU count
         # every ninja dropped to one job at a time together, and a cold
@@ -144,6 +150,8 @@ runs:
           if [ "$quota" != max ] && [ "${period:-0}" -gt 0 ]; then
             limit=$(( (quota + period - 1) / period ))
             [ "$limit" -lt "$n" ] && n=$limit
+            echo "$n"
+            exit 0
           fi
         fi
         floor=$(( n / ${KYTHIRA_RUNNER_SLOTS:-10} ))
