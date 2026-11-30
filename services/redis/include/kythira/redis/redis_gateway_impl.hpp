@@ -1015,6 +1015,12 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         if (upper == "KYTHIRA.MEMBERS") {
             return finish(handle_members(s, cmd));
         }
+        // A catalog writer's REFRESH (task 23) reaches every gateway,
+        // including one without a front end, which keeps its own copy.
+        if (upper == "KYTHIRA.DATA" && cmd._argv.size() >= 2 &&
+            resp_to_upper(cmd._argv[1]) == "CATALOG") {
+            return finish(this->handle_catalog_data(s, cmd));
+        }
         if (this->remote_front_ends()) {
             return finish(s._writer.error("ERR this node runs no front end (KYTHIRA_REDIS_ROLES=" +
                                           _config._layer_roles.to_string() + ")"));

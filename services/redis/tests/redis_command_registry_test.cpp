@@ -64,7 +64,7 @@ BOOST_AUTO_TEST_CASE(the_table_is_sorted_with_unique_names_and_ids) {
         BOOST_CHECK_MESSAGE(ids.insert(c.id).second, c.name << " reuses id " << c.id);
         BOOST_CHECK_NE(c.id, 0U);
         BOOST_CHECK(std::ranges::all_of(c.name, [](char ch) {
-            return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.';
+            return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_';
         }));
     }
 }
@@ -125,7 +125,8 @@ BOOST_AUTO_TEST_CASE(metadata_is_consistent) {
             if (c.first_key > 0) {
                 // The first key is an argument the arity guarantees.
                 BOOST_CHECK_LT(c.first_key, c.arity > 0 ? c.arity : -c.arity);
-                BOOST_CHECK(c.last_key == -1 || c.last_key >= c.first_key);
+                // A negative last key counts from the end (-2: BLPOP's timeout).
+                BOOST_CHECK(c.last_key < 0 || c.last_key >= c.first_key);
                 BOOST_CHECK_GE(c.step, 1);
             } else {
                 BOOST_CHECK_EQUAL(c.last_key, 0);

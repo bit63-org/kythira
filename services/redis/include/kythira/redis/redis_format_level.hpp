@@ -41,8 +41,17 @@
 
 namespace kythira {
 
-/// The newest Redis format level this binary reads and writes.
-inline constexpr std::uint16_t k_redis_format_level = 3;
+/// The newest Redis format level this binary reads and writes. Level 4
+/// (redis-general-data-types task 23) adds the catalog group; it changes no
+/// data group's records.
+inline constexpr std::uint16_t k_redis_format_level = 4;
+
+/// The newest version byte of a data group's log record this build decodes.
+/// A record's version byte is the level it needs, and level 4 (the catalog
+/// group) added no data record, so a `0x04` record would come from a build
+/// that gave level 4 one this build does not have: it is refused as too new,
+/// like any record above this build's level.
+inline constexpr std::uint16_t k_redis_newest_record_version = 3;
 
 /// The level the format-`0x03` records and the typed-value commands need.
 inline constexpr std::uint16_t k_redis_typed_values_level = 3;
@@ -109,7 +118,7 @@ private:
 /// Throws `redis_format_too_new` when `record` needs a level above this
 /// binary's. Every store calls it before decoding an entry.
 inline auto require_redis_record_level(std::span<const std::byte> record) -> void {
-    if (const auto needed = redis_record_level(record); needed > k_redis_format_level) {
+    if (const auto needed = redis_record_level(record); needed > k_redis_newest_record_version) {
         throw redis_format_too_new(needed);
     }
 }

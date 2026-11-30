@@ -45,7 +45,7 @@ PATHS = {"R": "read", "W": "write", "M": "multi_key", "F": "fan_out",
 STATUSES = ["shipped", "planned"]
 COMMAND_KEYS = ["name", "id", "group", "since", "arity", "flags", "acl", "keys",
                 "path", "status", "task"]
-NAME_RE = re.compile(r"^[A-Z][A-Z0-9.]*$")
+NAME_RE = re.compile(r"^[A-Z][A-Z0-9._]*$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -142,7 +142,9 @@ def validate(sections):
         keys = e["keys"]
         if not isinstance(keys, list) or len(keys) != 3:
             raise RegistryError(f"{where}: keys must be [first, last, step]")
-        first, last, step = (to_int(k, where, -1, 127) for k in keys)
+        # `last` may count from the end: -1 is the last argument, -2 the one
+        # before it (BLPOP and BRPOP end with a timeout).
+        first, last, step = (to_int(k, where, -2, 127) for k in keys)
         if (first, last, step) != (0, 0, 0) and (first < 1 or step < 1):
             raise RegistryError(f"{where}: keys must be all zero or start at 1 with step >= 1")
         if "movablekeys" in e["flags"] and (first, last, step) != (0, 0, 0):

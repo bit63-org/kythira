@@ -1188,6 +1188,59 @@ taken before the gate. An older binary that meets a gate, a record or a
 snapshot above its level does not skip it: the group stops applying its log
 and logs `this log needs Redis format level N; run a newer build`.
 
+### The catalog group (level 4)
+
+Level 4 adds the **catalog group**: one small Raft group on the data
+nodes that holds the cluster-wide state of the Redis module that is not
+keyed by a Redis key. Today that is cluster settings; the phase 2 features
+keep their state there too (replicated ACL users, function libraries, the
+keyspace-notification flags, the keyspace mode). `KYTHIRA.FORMAT UPGRADE 4`
+creates it, and a cluster that never runs that command has no catalog: no
+group, no heartbeat, no file.
+
+`UPGRADE 4` does what `UPGRADE 3` does, with one step first: it picks the
+catalog's voters, up to five data nodes (an odd number) from the voters of
+the Redis groups, and founds a replica on each. It refuses, changing
+nothing, unless a majority of them took one. A voter it could not reach
+joins later, when the leader reaches it. Then it gates every group at 4
+and records the cluster's level as the setting `format-level`. Repeating it
+is harmless.
+
+The group lives on a Raft host of its own beside the Redis groups, on the
+node's listener, with the group id before the layer membership group's.
+Its log is kept as the Redis groups' logs are: in memory for the memory
+store, under `raft/<group>` for the engine store, with the founding voters
+in `catalog-voters` in the data directory so a restart finds it. A
+replica moves with `KYTHIRA.EVACUATE` like any group, and `STATUS` lists
+it with the others.
+
+Every node reads the catalog: a data node with a replica from it, any
+other node (a front end or gateway without the data layer, or a data node
+outside the voters) from a cached copy it refreshes from a replica when the
+copy is older than a quarter of a second. Writes go to the leader, and
+reply only once every other gateway the node knows has refreshed to the new
+version, so the next read anywhere sees the change. A gateway that does not
+confirm in time is named in a `-TRYAGAIN the change applied ... but these
+nodes did not confirm it` answer: the change has applied, and that node
+picks it up on its next refresh.
+
+`KYTHIRA.CATALOG` (admin):
+
+| Subcommand | Answer |
+|---|---|
+| `STATUS` | this node's replica (group, leadership, leader, voters), the version it holds and the number of settings |
+| `VERSION` | the catalog version: a counter every change bumps |
+| `GET <setting>` | the setting's value, or nil |
+| `SET <setting> <value>` | `OK` once every node has it |
+| `DEL <setting>` | 1 when the setting was there, else 0 |
+| `LIST` | every setting and its value, in name order |
+
+Before the upgrade each answers `-ERR this cluster has no catalog yet
+(KYTHIRA.FORMAT UPGRADE 4)`. A binary below level 4 never holds a replica,
+since the upgrade refuses while any node reports less, and one started on a
+data directory with a catalog log stops on its first record as for any
+newer format.
+
 `INFO` (admin) reports the shards this node holds and leads, key and expiring
 key counts, approximate bytes, and counters for writes, deletes, value
 conflicts, oversize rejections, auth failures, authorization denials,

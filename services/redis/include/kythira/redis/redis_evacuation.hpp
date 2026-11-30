@@ -37,6 +37,7 @@
 /// leader has started the change.
 
 #include <kythira/redis/redis_admin_answer.hpp>
+#include <kythira/redis/redis_catalog.hpp>
 #include <kythira/redis/redis_data_wire.hpp>
 
 #include <raft/composite_node_id.hpp>
@@ -408,6 +409,9 @@ public:
         /// This node is a target again: a restart without `data` must refuse.
         std::function<void()> _unrelease;
         std::function<void(const std::string&)> _log;
+        /// This node's replica of the catalog group (task 23), which the
+        /// job moves like any group: on its own host, so stepped here.
+        std::shared_ptr<redis_catalog::catalog_group> _catalog;
     };
 
     /// @param replicas The voters a group keeps when `START` names none.
@@ -444,6 +448,9 @@ public:
         }
         if (sub == "CANCEL" && rest.size() <= 1 && (rest.empty() || local)) {
             _evacuator.cancel();
+            if (_hooks._catalog) {
+                _hooks._catalog->evacuation_cancel();
+            }
             log("redis evacuation: cancelled");
             if (!local) {
                 for (const auto& [id, gw] : _hooks._peers()) {
@@ -511,10 +518,18 @@ public:
         for (const auto& g : _host.group_ids()) {
             v._held.push_back(std::to_string(g));
         }
+        if (_hooks._catalog && _hooks._catalog->held()) {
+            v._held.push_back(std::to_string(_hooks._catalog->group_id()));
+        }
         const std::scoped_lock lock(_mu);
         for (const auto& g : _last._led) {
             v._led.push_back(led_group{std::to_string(g._group), kythira::to_string(g._action),
                                        g._node ? text(*g._node) : std::string{}, g._error});
+        }
+        if (_catalog_last && _hooks._catalog) {
+            v._led.push_back(led_group{std::to_string(_hooks._catalog->group_id()),
+                                       _catalog_last->_action, _catalog_last->_node,
+                                       _catalog_last->_error});
         }
         return v;
     }
@@ -540,8 +555,13 @@ public:
     /// Runs one pass now (the thread does this every 200 ms); for tests.
     void pass_now() {
         auto p = _evacuator.pass();
+        std::optional<redis_catalog::evacuation_step> c;
+        if (_hooks._catalog) {
+            c = _hooks._catalog->evacuation_pass();
+        }
         const std::scoped_lock lock(_mu);
         _last = std::move(p);
+        _catalog_last = std::move(c);
     }
 
 private:
@@ -608,9 +628,17 @@ private:
         job._replicas = r->_replicas != 0 ? r->_replicas : _replicas;
         r->_replicas = job._replicas;
         _evacuator.start(job);
+        if (_hooks._catalog) {
+            std::vector<std::string> targets;
+            for (const auto& t : job._targets) {
+                targets.push_back(text(t));
+            }
+            _hooks._catalog->evacuation_start(text(job._evacuee), targets, job._replicas);
+        }
         {
             const std::scoped_lock lock(_mu);
             _last = {};
+            _catalog_last.reset();
         }
         log("redis evacuation: evacuating node " + r->_node + " to " +
             std::to_string(job._targets.size()) + " target(s), " + std::to_string(job._replicas) +
@@ -650,6 +678,12 @@ private:
                 }
             }
         }
+        if (_hooks._catalog && _hooks._catalog->leading()) {
+            const auto v = _hooks._catalog->voters();
+            if (std::find(v.begin(), v.end(), text(self)) != v.end()) {
+                return answer::error("ERR this node still leads the catalog group");
+            }
+        }
         if (!released(cluster_status(), text(self))) {
             return answer::error(
                 "ERR no finished evacuation of this node on every data node "
@@ -668,6 +702,13 @@ private:
             std::from_chars(group_text.data(), group_text.data() + group_text.size(), group);
         if (ec != std::errc{} || end != group_text.data() + group_text.size()) {
             return answer::error("ERR group must be a number");
+        }
+        if (_hooks._catalog && static_cast<std::uint64_t>(group) == _hooks._catalog->group_id()) {
+            auto p = _hooks._catalog->descriptor_payload();
+            if (!p) {
+                return answer::error("ERR no replica of that group here");
+            }
+            return answer::bulk(std::move(*p));
         }
         auto d = kythira::live_descriptor(_host, group);
         if (!d) {
@@ -705,6 +746,7 @@ private:
     evacuator_type _evacuator;
     std::mutex _mu;
     typename evacuator_type::pass_type _last;
+    std::optional<redis_catalog::evacuation_step> _catalog_last;
     std::atomic<bool> _running{false};
     std::thread _thread;
 };

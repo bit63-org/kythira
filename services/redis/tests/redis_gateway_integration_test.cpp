@@ -2371,7 +2371,7 @@ BOOST_AUTO_TEST_CASE(kythira_format_is_admin_only, *boost::unit_test::timeout(12
     resp_client ops(c.port(1));
     BOOST_REQUIRE_EQUAL(ops.auth("ops", "ops-secret"), "+OK\r\n");
     BOOST_CHECK(ops.call({"KYTHIRA.FORMAT", "GATE", "3", "a"}).rfind("-NOPERM", 0) == 0);
-    BOOST_CHECK(ops.call({"KYTHIRA.FORMAT", "UPGRADE", "4"}).rfind("-ERR", 0) == 0);
+    BOOST_CHECK(ops.call({"KYTHIRA.FORMAT", "UPGRADE", "5"}).rfind("-ERR", 0) == 0);
     BOOST_CHECK(ops.call({"KYTHIRA.FORMAT", "UPGRADE", "2"}).rfind("-ERR", 0) == 0);
     BOOST_CHECK(ops.call({"KYTHIRA.FORMAT", "UPGRADE", "x"}).rfind("-ERR", 0) == 0);
     BOOST_CHECK(ops.call({"KYTHIRA.FORMAT"}).rfind("-ERR wrong number", 0) == 0);
