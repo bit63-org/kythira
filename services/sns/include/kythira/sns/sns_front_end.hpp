@@ -81,6 +81,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace kythira::sns {
@@ -292,8 +293,34 @@ public:
     /// Sets the admission (throttling) check, run after authentication.
     void set_admission(admission_check check) { _admit = std::move(check); }
 
+    /// A request's first steps: its size, the public route, its shape and
+    /// its SigV4 signature. Either the answer (an unsigned route served, or
+    /// a refusal) or who signed it, for `handle_as`.
+    using admission = std::variant<front_end_response, aws_auth::principal_context>;
+
+    [[nodiscard]] auto admit(const front_end_request& req) -> admission {
+        return admit(req, front_end_detail::new_request_id());
+    }
+
     [[nodiscard]] auto handle(const front_end_request& req) -> front_end_response {
         const auto id = front_end_detail::new_request_id();
+        auto a = admit(req, id);
+        if (auto* answered = std::get_if<front_end_response>(&a)) {
+            return std::move(*answered);
+        }
+        return handle_as(req, std::get<aws_auth::principal_context>(a), id);
+    }
+
+    /// Everything after authentication, for a request `who` signed: what a
+    /// front end runs on a gateway's authenticated call (`sns_gateway.hpp`).
+    /// The signature is not checked again.
+    [[nodiscard]] auto handle_as(const front_end_request& req,
+                                 const aws_auth::principal_context& who) -> front_end_response {
+        return handle_as(req, who, front_end_detail::new_request_id());
+    }
+
+private:
+    [[nodiscard]] auto admit(const front_end_request& req, const std::string& id) -> admission {
         if (req._body.size() > _config._max_body) {
             return refuse(request_too_large(), id);
         }
@@ -316,10 +343,26 @@ public:
             rules.regions = {_config._region};
         }
         const sigv4::request sreq{req._method, req._path, req._query, req._headers, req._body};
-        const auto who = _authorizer.authenticate(sreq, rules);
+        auto who = _authorizer.authenticate(sreq, rules);
         if (!who) {
             return refuse(from_sigv4(who.error()), id);
         }
+        return std::move(*who);
+    }
+
+    [[nodiscard]] auto handle_as(const front_end_request& req,
+                                 const aws_auth::principal_context& principal,
+                                 const std::string& id) -> front_end_response {
+        if (req._body.size() > _config._max_body) {
+            return refuse(request_too_large(), id);
+        }
+        const auto content_type = front_end_detail::header_value(req, "content-type");
+        const bool post = req._method == "POST" && front_end_detail::is_form(content_type);
+        const bool get = req._method == "GET";
+        if (!post && !get) {
+            return refuse(malformed_query("Requests must be a form-encoded POST or a GET."), id);
+        }
+        const auto* who = &principal;
 
         const auto form = aws_query::form::parse(post ? std::string_view(req._body)
                                                       : std::string_view(req._query));
@@ -391,7 +434,6 @@ public:
         }
     }
 
-private:
     front_end_config _config;
     Authorizer& _authorizer;
     std::map<std::string, front_end_handler, std::less<>> _handlers;

@@ -146,10 +146,17 @@ kythira_sns_test(sns_raft_store_test sns_raft_store_test.cpp)
 # worker run on it, and every named read round-trips the wire.
 kythira_sns_test(sns_remote_store_test sns_remote_store_test.cpp)
 
+# Task 9, Requirements 10.1 and 10.5: a gateway apart from front ends. The
+# authenticated call's wire form, the front end's admit / handle_as split,
+# and the forwarder against an in-process front end (refusals at the
+# gateway, unsigned GETs passed on whole, front ends in turn, a failed call
+# answered as InternalError and never sent twice).
+kythira_sns_test(sns_gateway_test sns_gateway_test.cpp)
+
 # Task 9: the module on multi_raft as whole in-process nodes over the Beast
 # Raft transport: restarts that replay the Raft log over the publish log,
 # three nodes answering and forwarding with one delivery per notification,
-# an API node serving clients from three data nodes apart, and the
+# every layer apart (a gateway, a front end and three data nodes), and the
 # settings a cluster refuses. Built where the module is
 # (KYTHIRA_SNS_MODULE_AVAILABLE, services/sns/cmd); add_beast_test is
 # tests/'s helper. In the heavy_tu pool, like the module and sns_node: it

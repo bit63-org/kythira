@@ -91,37 +91,54 @@ subset of `gateway`, `front_end` and `data`; all three by default.
   `KYTHIRA_NODE_PEERS`), runs a delivery worker, and answers the other
   layers' internal calls: commits at `/_kythira/sns/v1/propose` and the
   named reads of `sns_data_access.hpp` at `/_kythira/sns/v1/query`.
-- With `gateway` and `front_end`, the node serves the SNS API. Without
-  `data` it holds no replica and its `KYTHIRA_NODE_PEERS` is not read: every
-  commit goes to the data nodes of `SNS_DATA_ENDPOINTS` (the leader commits
-  it), and every read goes to one of them, at no lower an index than this
-  node has seen committed, so a client reads its own writes.
+- With `front_end`, the node runs the SNS API. Without `data` it holds no
+  replica and its `KYTHIRA_NODE_PEERS` is not read: every commit goes to
+  the data nodes of `SNS_DATA_ENDPOINTS` (the leader commits it), and every
+  read goes to one of them, at no lower an index than this node has seen
+  committed, so a client reads its own writes.
+- With `gateway`, the node takes clients' requests. With `front_end` too it
+  runs them itself. Without it, the gateway checks each request's SigV4
+  signature and hands the request to a front end of
+  `SNS_FRONT_END_ENDPOINTS`, in turn, as an authenticated call at
+  `/_kythira/sns/v1/call`: the request as it arrived (with the client's
+  address and transport, for `aws:SourceIp` and `aws:SecureTransport`)
+  and who signed it. The front end runs everything after authentication
+  and the gateway relays its answer. A bad signature stops at the gateway.
+  An unsigned GET (a `SubscribeURL`, an `UnsubscribeURL` or a
+  `SigningCertURL`) goes on whole, and the front end serves it. A call that
+  fails in transit is answered as SNS's retryable `InternalError` and is
+  not sent to another front end, since it may have run; the client's SDK
+  retries it. A gateway alone keeps no topic state, delivers nothing, and
+  has no signing key of its own.
 - Without `gateway`, the listener answers the internal routes only: a data
-  node apart serves no clients.
+  node or a front end apart serves no clients. A front end serves
+  gateways' calls whenever `SNS_FORWARD_SECRET` is set.
 
-For now `gateway` and `front_end` go together: the gateway's hand-off to
-front ends apart, delivery nodes apart (a `delivery` role), and the publish
-log on segment volumes (`segments`) are later parts of task 9. A node
-started without `data` refuses to run while a replica is left in its data
-directory, since that replica would still count toward the group's quorum.
+Delivery nodes apart (a `delivery` role) and the publish log on segment
+volumes (`segments`) are later parts of task 9. A node started without
+`data` refuses to run while a replica is left in its data directory, since
+that replica would still count toward the group's quorum.
 
 | Variable | Default | Notes |
 |---|---|---|
 | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | The layers above. |
-| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required without `data`. |
+| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end without `data`. |
+| `SNS_FRONT_END_ENDPOINTS` | | `scheme://host:port` of each front end's SNS listener, comma-separated. Required by a gateway without `front_end`. |
 | `SNS_IDENTITY_CLUSTER` | `default` | The cluster part of the layer identities accepted over TLS. |
 
 Over TLS with a peer CA, internal callers are held to their layer
 identities (`raft/layer_identity.hpp`, `kythira://sns/<cluster>/<node>?roles=...`
 in the certificate): commits and reads are open to `front_end` and `data`,
-segment fetches to `data` alone. A caller whose certificate carries no
-identity proves `SNS_FORWARD_SECRET` instead and counts as `data`. On
-plaintext the secret alone opens every internal route.
+segment fetches to `data` alone, and authenticated calls to `gateway`. A
+caller whose certificate carries no identity proves `SNS_FORWARD_SECRET`
+instead, which opens every internal route, over TLS as on plaintext.
+`SNS_FORWARD_SECRET` is required on every node of a cluster whose
+gateways and front ends run apart.
 
 Every link a notification carries (`SigningCertURL`, `UnsubscribeURL`) and
 every `SubscribeURL` is built from `SNS_ENDPOINT`, and a data node apart
 serves no clients, so in a split cluster set `SNS_ENDPOINT` on every node
-to the address clients reach the API nodes at, and give every node the
+to the address clients reach the gateways at, and give every node the
 same signing key.
 
 ```
@@ -129,6 +146,12 @@ same signing key.
 KYTHIRA_SNS_ROLES=data ...
 KYTHIRA_SNS_ROLES=gateway,front_end \
 SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
+
+# or every layer apart: data nodes as above, front ends, and gateways
+KYTHIRA_SNS_ROLES=front_end \
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
+KYTHIRA_SNS_ROLES=gateway \
+SNS_FRONT_END_ENDPOINTS=https://fe1:9911,https://fe2:9911 ...
 ```
 
 ## The listener

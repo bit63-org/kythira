@@ -287,8 +287,24 @@ first builds it to that design). Each task is one PR unless noted.
     data nodes, one down and one lagging; every read round-trips), the
     listener's internal routes in `sns_node_test`, and
     `sns_module_test`'s API node serving from three data nodes apart.
+  - Part done (November 30, 2026): the gateway's hand-off to front ends
+    apart (`sns_gateway.hpp`, Requirements 10.1 and 10.5). A node with
+    `gateway` and without `front_end` checks each client's SigV4
+    signature (`front_end::admit`) and hands the request to a front end of
+    `SNS_FRONT_END_ENDPOINTS`, in turn, as an authenticated call at
+    `/_kythira/sns/v1/call`: the request as it arrived, its source address
+    and transport, and the principal, in the module's binary codec. The
+    front end runs everything after authentication
+    (`front_end::handle_as`). Unsigned GETs go on whole; a call that fails
+    in transit is SNS's retryable InternalError and is never sent twice.
+    The call route is open to the `gateway` identity; a caller with the
+    forward secret and no identity now reaches every internal route over
+    TLS too. Tests: `sns_gateway_test` (the wire, admit and handle_as,
+    the forwarder against an in-process front end), the call route in
+    `sns_node_test`, and `sns_module_test` with every layer apart (a
+    gateway, a front end and three data nodes).
     Still to do: topics spread over groups (and with them hybrid access),
-    the gateway's hand-off to front ends apart, delivery nodes apart
+    delivery nodes apart
     with `delivery_state` over the network and the AWS and SMTP credentials
     only there, delivery capacity through the membership group, the
     publish log on `segment_store` volumes, sealing and sharing the
