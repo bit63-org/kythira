@@ -54,6 +54,7 @@
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
+#include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 #include <raft/credential_verifier.hpp>
@@ -1202,6 +1203,9 @@ protected:
     /// Run a claimed job on a thread of its own.
     auto start_migration_worker(redis_migration_job job) -> void;
     auto run_rdb_import_job(redis_migration_job job) -> void;
+    /// `KYTHIRA.RDB EXPORT` (task 4): create the job.
+    auto rdb_export_command(session& s, const resp_command& cmd) -> std::string;
+    auto run_rdb_export_job(redis_migration_job job) -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;

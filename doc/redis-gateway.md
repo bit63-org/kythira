@@ -1303,6 +1303,68 @@ the keys before it already written, so run `DRYRUN` first on a file you do
 not trust. Until the catalog group ships, a job lives on the gateway that
 started it, and resumes there.
 
+### Exporting an RDB file
+
+`KYTHIRA.RDB EXPORT` writes the cluster's keys as an RDB file that
+`redis-server`, Valkey, or ElastiCache's and MemoryDB's restore-from-S3
+load, as a job:
+
+    KYTHIRA.RDB EXPORT <file> [DB n|ALL] [VERSION v] [WAIT]
+
+| Option | Effect |
+|---|---|
+| `<file>` | A path inside `KYTHIRA_REDIS_MIGRATION_DIR` whose directory exists. The file is written beside it and renamed over it once synced, so a reader never sees half a file |
+| `VERSION` | `10` (Redis 7.0; what ElastiCache's and MemoryDB's Redis OSS 7.1 engines write), `11` (default: Redis 7.2 and Valkey 7.2-8.x, and every newer server), `12` (Redis 7.4 and later), `80` (Valkey 9). Each value is encoded the way that version's own server writes it; a value the version cannot hold is named in the job's refusals and left out |
+| `DB n` / `ALL` | Export one database or every one; only database 0 exists until multiple databases ship |
+| `WAIT` | Answer when the job ends, with its status; without it the answer is the job id |
+
+The export runs on the gateway it is sent to, which must hold a replica of
+every group (a front end without data refuses it). Each group is read at
+its own applied index from that replica, after a read barrier on the groups
+this node leads (a follower's replica can trail its leader by its
+replication lag). The keys and their immutable entries are taken in one
+pass under the group's state machine, so the read costs a pointer per key
+and holds the group only for that pass; the values are encoded and written
+after it. The file is therefore consistent per group, not across groups
+(deviation M3): it says so in the `kythira-consistency` `AUX` field
+(`per-group`) and records each group's index in a `kythira-group` field
+(`<group>:<index>`), and the job's options say `consistency per-group`.
+A single-timestamp export on the snapshot-isolation build is a follow-up.
+An interrupted export leaves no destination file and starts over when
+resumed. Expired keys are left out.
+
+Exports at each version load in every pinned server that reads it: RDB 10
+and 11 in Redis 7.2-8.4 and Valkey 7.2-9.0, RDB 12 in Redis 7.4-8.4, and
+RDB 80 in Valkey 9.0 (checked with `golden/rdb/generate_rdb_goldens.py
+--load-check`, using `KYTHIRA_RDB_EXPORT_KEEP=DIR` to keep the files that
+`redis_gateway_integration_test`'s `rdb_export_round_trip` writes).
+
+**Restoring into ElastiCache or MemoryDB.** Upload the file to S3 in the
+cache's region, and give the service read access with a bucket policy
+naming its regional service principal. For ElastiCache (`--snapshot-arns`
+on `create-replication-group` or `create-cache-cluster`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Service": "REGION.elasticache-snapshot.amazonaws.com"},
+    "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketAcl"],
+    "Resource": ["arn:aws:s3:::BUCKET", "arn:aws:s3:::BUCKET/*"]
+  }]
+}
+```
+
+For MemoryDB (`--snapshot-arns` on `create-cluster`), the same with
+`REGION.memorydb-snapshot.amazonaws.com`. MemoryDB clusters have only
+database 0. Pick the version the engine reads: `VERSION 10` for the
+Redis OSS 7.1 engines (they write RDB 10; reading RDB 11 has not been
+checked against them), `11` for the Valkey 7.2-8.x engines (MemoryDB's
+Valkey 7.3 writes RDB 11), and `80` or `11` for Valkey 9 (ElastiCache's
+Valkey 9.1 writes 80). Restoring into the managed services from Kythira
+exports is exercised by the real-cloud bundle (task 10), not by CI.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with
