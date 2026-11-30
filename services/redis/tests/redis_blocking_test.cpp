@@ -1,0 +1,572 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+/// The blocking list commands on a running cluster
+/// (.kiro/specs/redis-general-data-types/ task 24, design Component 12,
+/// Requirement 27): a push wakes a client blocked on another node, clients
+/// on one front end are served in arrival order, timeouts answer null, and
+/// killing a group's leader while clients are blocked loses no push.
+
+#define BOOST_TEST_MODULE redis_blocking_test
+#include <boost/test/unit_test.hpp>
+
+#include "multi_raft_test_fabric.hpp"
+
+#include <raft/console_logger.hpp>
+#include <raft/future_default.hpp>
+#include <raft/metrics.hpp>
+#include <raft/multi_raft_impl.hpp>
+#include <raft/persistence.hpp>
+
+#include <kythira/redis/redis_gateway_impl.hpp>
+#include <kythira/redis/redis_kv_state_machine.hpp>
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <folly/init/Init.h>
+#endif
+
+#include <boost/asio.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+namespace {
+struct folly_init_fixture {
+    folly_init_fixture() {
+        int argc = 1;
+        char* argv_data[] = {const_cast<char*>("redis_blocking_test"), nullptr};
+        char** argv = argv_data;
+        _init = std::make_unique<folly::Init>(&argc, &argv);
+    }
+    std::unique_ptr<folly::Init> _init;
+};
+}  // namespace
+BOOST_GLOBAL_FIXTURE(folly_init_fixture);
+#endif
+
+using namespace std::chrono_literals;
+namespace {
+
+using kythira::testing::fabric_client;
+using kythira::testing::fabric_server;
+using kythira::testing::message_fabric;
+
+using key_type = std::string;
+using group_id_type = std::uint64_t;
+using node_id_t = std::uint64_t;
+
+struct host_types {
+    using future_type = kythira::future_default<std::vector<std::byte>>;
+    using promise_type = kythira::promise_default<std::vector<std::byte>>;
+    using try_type = kythira::try_default<std::vector<std::byte>>;
+    using node_id_type = std::uint64_t;
+    using term_id_type = std::uint64_t;
+    using log_index_type = std::uint64_t;
+    using group_id_type = std::uint64_t;
+    using serialized_data_type = std::vector<std::byte>;
+    using serializer_type = kythira::json_rpc_serializer<serialized_data_type>;
+    using network_client_type = fabric_client;
+    using network_server_type = fabric_server;
+    using persistence_engine_type =
+        kythira::memory_persistence_engine<node_id_type, term_id_type, log_index_type>;
+    using logger_type = kythira::console_logger;
+    using metrics_type = kythira::noop_metrics;
+    using membership_manager_type = kythira::default_membership_manager<node_id_type>;
+    using state_machine_type = kythira::redis_kv_state_machine<log_index_type>;
+    using configuration_type = kythira::raft_configuration;
+    using log_entry_type = kythira::log_entry<term_id_type, log_index_type>;
+    using cluster_configuration_type = kythira::cluster_configuration<node_id_type>;
+    using snapshot_type = kythira::snapshot<node_id_type, term_id_type, log_index_type>;
+    using request_vote_request_type =
+        kythira::request_vote_request<node_id_type, term_id_type, log_index_type, group_id_type>;
+    using request_vote_response_type = kythira::request_vote_response<term_id_type, group_id_type>;
+    using append_entries_request_type =
+        kythira::append_entries_request<node_id_type, term_id_type, log_index_type, log_entry_type,
+                                        group_id_type>;
+    using append_entries_response_type =
+        kythira::append_entries_response<term_id_type, log_index_type, group_id_type>;
+    using install_snapshot_request_type =
+        kythira::install_snapshot_request<node_id_type, term_id_type, log_index_type,
+                                          group_id_type>;
+    using install_snapshot_response_type =
+        kythira::install_snapshot_response<term_id_type, group_id_type>;
+};
+
+using host_type = kythira::multi_raft<host_types, key_type, group_id_type>;
+using config_type = kythira::multi_raft_config<host_types, key_type, group_id_type>;
+using descriptor_type = kythira::shard_descriptor<group_id_type, key_type, node_id_t>;
+using gateway_type =
+    kythira::redis_gateway<host_type, kythira::console_logger, kythira::noop_metrics>;
+
+constexpr std::uint32_t k_kdf_iters = 1000;
+constexpr node_id_t k_nodes = 3;
+
+auto acl_text() -> std::string {
+    return "user ops " + kythira::redis_acl::hash_secret("ops-secret", k_kdf_iters) + " admin *\n" +
+           "user farm " + kythira::redis_acl::hash_secret("farm-secret", k_kdf_iters) +
+           " read_write *\n" + "user kythira-internal " +
+           kythira::redis_acl::hash_secret("internal-secret", k_kdf_iters) + " read_write *\n";
+}
+
+class resp_client {
+public:
+    explicit resp_client(std::uint16_t port) : _socket(_io) {
+        _socket.connect({boost::asio::ip::make_address("127.0.0.1"), port});
+    }
+    auto call(const std::vector<std::string>& argv) -> std::string {
+        std::string out = "*" + std::to_string(argv.size()) + "\r\n";
+        for (const auto& a : argv) {
+            out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+        }
+        boost::asio::write(_socket, boost::asio::buffer(out));
+        std::size_t len = 0;
+        while ((len = kythira::resp_reply_length(_buffer)) == 0) {
+            std::array<char, 65536> chunk{};
+            boost::system::error_code ec;
+            const auto n = _socket.read_some(boost::asio::buffer(chunk), ec);
+            if (ec) {
+                throw std::runtime_error("connection closed: " + ec.message());
+            }
+            _buffer.append(chunk.data(), n);
+        }
+        auto reply = _buffer.substr(0, len);
+        _buffer.erase(0, len);
+        return reply;
+    }
+
+    /// Hangs up, waking a call blocked in a read on another thread.
+    void hang_up() {
+        boost::system::error_code ec;
+        (void)_socket.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+    }
+
+private:
+    boost::asio::io_context _io;
+    boost::asio::ip::tcp::socket _socket;
+    std::string _buffer;
+};
+
+auto bulk(const std::string& s) -> std::string {
+    return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n";
+}
+
+auto arr(std::initializer_list<std::string> elems) -> std::string {
+    std::string out = "*" + std::to_string(elems.size()) + "\r\n";
+    for (const auto& e : elems) {
+        out += e;
+    }
+    return out;
+}
+
+/// Three data nodes with co-located gateways, two groups split at "m".
+/// Watch leases are short, so renewals run during a test.
+class cluster {
+public:
+    explicit cluster(std::chrono::milliseconds lease = 1500ms) {
+        _acl.reload(acl_text());
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            _hosts.push_back(std::make_unique<host_type>(make_config(id)));
+            for (const auto& d : founding_groups()) {
+                _hosts.back()->create_group(d);
+            }
+        }
+        for (auto& h : _hosts) {
+            h->start();
+        }
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            kythira::redis_gateway_config cfg;
+            cfg._listen = "127.0.0.1:0";
+            cfg._internal_secret = "internal-secret";
+            cfg._io_threads = 1;
+            cfg._worker_threads = 4;
+            cfg._command_timeout = 2000ms;
+            cfg._allow_plaintext_forwarding = true;
+            cfg._blocking = true;
+            cfg._immutable_values = false;
+            cfg._block_watch_lease = lease;
+            _gateways.push_back(std::make_unique<gateway_type>(
+                *_hosts[id - 1], _acl, _logger, _metrics, cfg,
+                [this](const node_id_t& to) -> std::optional<std::string> {
+                    if (to < 1 || to > _gateways.size() || !_gateways[to - 1]) {
+                        return std::nullopt;
+                    }
+                    return "127.0.0.1:" + std::to_string(_gateways[to - 1]->port());
+                }));
+        }
+        for (auto& g : _gateways) {
+            g->start();
+        }
+        _running = true;
+        for (auto& h : _hosts) {
+            _drivers.emplace_back([this, p = h.get()] {
+                while (_running.load()) {
+                    p->tick();
+                    std::this_thread::sleep_for(5ms);
+                }
+            });
+        }
+    }
+
+    ~cluster() {
+        _running = false;
+        for (auto& t : _drivers) {
+            t.join();
+        }
+        for (auto& g : _gateways) {
+            g->stop();
+        }
+        for (auto& h : _hosts) {
+            h->stop();
+        }
+    }
+
+    cluster(const cluster&) = delete;
+    auto operator=(const cluster&) -> cluster& = delete;
+
+    [[nodiscard]] auto port(node_id_t id) -> std::uint16_t { return _gateways.at(id - 1)->port(); }
+
+    /// The leader of group `g` among the nodes not cut off, or 0.
+    [[nodiscard]] auto leader_of(group_id_type g) -> node_id_t {
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            auto* n = _hosts[id - 1]->group_node(g);
+            if (!_isolated[id - 1].load() && n != nullptr && n->is_leader()) {
+                return id;
+            }
+        }
+        return 0;
+    }
+
+    /// Cuts a node's Raft traffic both ways; its gateway stays up.
+    void isolate(node_id_t id) {
+        _isolated[id - 1] = true;
+        for (node_id_t other = 1; other <= k_nodes; ++other) {
+            if (other != id) {
+                _fabric.partition(id, other);
+                _fabric.partition(other, id);
+            }
+        }
+    }
+
+    auto await(const std::function<bool()>& f, std::chrono::milliseconds budget) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (f()) {
+                return true;
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+        return f();
+    }
+
+    /// Both groups have leaders and the typed-values gate is up.
+    void ready() {
+        BOOST_REQUIRE(await([&] { return leader_of(1) != 0 && leader_of(2) != 0; }, 20s));
+        auto ops = client(1, "ops");
+        std::string r;
+        for (int attempt = 0; attempt < 50 && r != "+OK\r\n"; ++attempt) {
+            r = ops->call({"KYTHIRA.FORMAT", "UPGRADE", "3"});
+            if (r != "+OK\r\n") {
+                std::this_thread::sleep_for(100ms);
+            }
+        }
+        BOOST_REQUIRE_EQUAL(r, "+OK\r\n");
+    }
+
+    auto client(node_id_t id, const std::string& user = "farm") -> std::unique_ptr<resp_client> {
+        auto c = std::make_unique<resp_client>(port(id));
+        BOOST_REQUIRE_EQUAL(c->call({"AUTH", user, user + "-secret"}), "+OK\r\n");
+        return c;
+    }
+
+    /// INFO's `blocked_clients` on node `id`.
+    auto blocked(node_id_t id) -> long {
+        auto ops = client(id, "ops");
+        const auto info = ops->call({"INFO", "clients"});
+        const auto at = info.find("blocked_clients:");
+        if (at == std::string::npos) {
+            return -1;
+        }
+        return std::stol(info.substr(at + 16));
+    }
+
+private:
+    static auto founding_groups() -> std::vector<descriptor_type> {
+        const std::vector<node_id_t> voters{1, 2, 3};
+        return {
+            descriptor_type{._group_id = 1,
+                            ._range = kythira::shard_range<key_type>{._start = std::nullopt,
+                                                                     ._end = key_type{"m"}},
+                            ._epoch = kythira::shard_epoch{},
+                            ._voters = voters},
+            descriptor_type{._group_id = 2,
+                            ._range = kythira::shard_range<key_type>{._start = key_type{"m"},
+                                                                     ._end = std::nullopt},
+                            ._epoch = kythira::shard_epoch{},
+                            ._voters = voters},
+        };
+    }
+
+    auto make_config(node_id_t id) -> config_type {
+        config_type cfg{
+            .node_id = id,
+            .network_client = fabric_client{_fabric, id},
+            .network_server = fabric_server{_fabric, id},
+            .store_factory =
+                [](const group_id_type&) { return host_types::persistence_engine_type{}; },
+        };
+        cfg.config._election_timeout_min = 300ms;
+        cfg.config._election_timeout_max = 600ms;
+        cfg.config._heartbeat_interval = 50ms;
+        cfg.hibernation = kythira::hibernation_mode::off;
+        cfg.executor_stripes = 2;
+        cfg.automatic_split_merge_enabled = false;
+        cfg.partitioner = kythira::make_partitioner<key_type>(kythira::redis_kv_partitioner{});
+        cfg.logger_factory = [](const group_id_type&) {
+            return kythira::console_logger{kythira::log_level::warning};
+        };
+        return cfg;
+    }
+
+    message_fabric _fabric{8};
+    std::array<std::atomic<bool>, k_nodes> _isolated{};
+    kythira::redis_acl _acl;
+    kythira::console_logger _logger{kythira::log_level::warning};
+    kythira::noop_metrics _metrics;
+    std::vector<std::unique_ptr<host_type>> _hosts;
+    std::vector<std::unique_ptr<gateway_type>> _gateways;
+    std::vector<std::thread> _drivers;
+    std::atomic<bool> _running{false};
+};
+
+/// A write retried through elections.
+auto push(resp_client& c, const std::vector<std::string>& argv) -> std::string {
+    std::string r;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        r = c.call(argv);
+        if (r.rfind(':', 0) == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(100ms);
+    }
+    return r;
+}
+
+/// Runs a blocking command on its own connection and thread.
+struct blocked_call {
+    blocked_call(cluster& c, node_id_t node, std::vector<std::string> argv)
+        : _client(c.client(node)) {
+        _reply = std::async(std::launch::async,
+                            [this, argv = std::move(argv)] { return _client->call(argv); });
+    }
+    auto get(std::chrono::milliseconds budget = 20s) -> std::string {
+        if (_reply.wait_for(budget) != std::future_status::ready) {
+            return "(still blocked)";
+        }
+        try {
+            return _reply.get();
+        } catch (const std::exception& e) {
+            return std::string("(") + e.what() + ")";
+        }
+    }
+    [[nodiscard]] auto ready() -> bool { return _reply.wait_for(0ms) == std::future_status::ready; }
+    std::unique_ptr<resp_client> _client;
+    std::future<std::string> _reply;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(blocking)
+
+BOOST_AUTO_TEST_CASE(a_push_on_another_node_wakes_a_blocked_client,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    // "a" is in group 1, "q" in group 2: one wait each way.
+    for (const std::string key : {"a", "q"}) {
+        blocked_call b(c, 1, {"BLPOP", key, "0"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        std::this_thread::sleep_for(200ms);
+        BOOST_TEST(!b.ready());
+        auto w = c.client(3);
+        BOOST_TEST(push(*w, {"RPUSH", key, "x", "y"}) == ":2\r\n");
+        BOOST_TEST(b.get() == arr({bulk(key), bulk("x")}));
+        BOOST_TEST(w->call({"LRANGE", key, "0", "-1"}) == arr({bulk("y")}));
+        BOOST_TEST(c.await([&] { return c.blocked(1) == 0; }, 5s));
+    }
+    // An element already there answers at once; the second key of a
+    // BLPOP serves when the first is empty.
+    auto w = c.client(2);
+    BOOST_TEST(w->call({"BLPOP", "none", "a", "0"}) == arr({bulk("a"), bulk("y")}));
+}
+
+BOOST_AUTO_TEST_CASE(clients_on_one_front_end_are_served_in_arrival_order,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    std::vector<std::unique_ptr<blocked_call>> calls;
+    for (int i = 0; i < 4; ++i) {
+        calls.push_back(
+            std::make_unique<blocked_call>(c, 2, std::vector<std::string>{"BLPOP", "fifo", "0"}));
+        BOOST_REQUIRE(c.await([&] { return c.blocked(2) == i + 1; }, 5s));
+    }
+    auto w = c.client(1);
+    BOOST_TEST(push(*w, {"RPUSH", "fifo", "e1", "e2", "e3"}) == ":3\r\n");
+    BOOST_TEST(calls[0]->get() == arr({bulk("fifo"), bulk("e1")}));
+    BOOST_TEST(calls[1]->get() == arr({bulk("fifo"), bulk("e2")}));
+    BOOST_TEST(calls[2]->get() == arr({bulk("fifo"), bulk("e3")}));
+    std::this_thread::sleep_for(300ms);
+    BOOST_TEST(!calls[3]->ready());
+    BOOST_TEST(push(*w, {"LPUSH", "fifo", "e4"}) == ":1\r\n");
+    BOOST_TEST(calls[3]->get() == arr({bulk("fifo"), bulk("e4")}));
+}
+
+BOOST_AUTO_TEST_CASE(timeouts_answer_null_and_errors_answer_at_once,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    auto cl = c.client(1);
+    auto t0 = std::chrono::steady_clock::now();
+    BOOST_TEST(cl->call({"BLPOP", "empty", "0.3"}) == "*-1\r\n");
+    BOOST_CHECK(std::chrono::steady_clock::now() - t0 >= 300ms);
+    BOOST_TEST(cl->call({"BLMOVE", "empty", "d", "LEFT", "LEFT", "0.1"}) == "$-1\r\n");
+    BOOST_TEST(cl->call({"BRPOPLPUSH", "empty", "d", "0.1"}) == "$-1\r\n");
+    BOOST_TEST(cl->call({"BLMPOP", "0.1", "1", "empty", "LEFT"}) == "*-1\r\n");
+    // The connection works after a timeout.
+    BOOST_TEST(cl->call({"PING"}) == "+PONG\r\n");
+    // RESP3's null.
+    auto r3 = std::make_unique<resp_client>(c.port(1));
+    BOOST_TEST(r3->call({"HELLO", "3", "AUTH", "farm", "farm-secret"}).rfind('%', 0) == 0);
+    BOOST_TEST(r3->call({"BRPOP", "empty", "0.1"}) == "_\r\n");
+    BOOST_TEST(r3->call({"BLMOVE", "empty", "d", "LEFT", "LEFT", "0.1"}) == "_\r\n");
+
+    BOOST_TEST(cl->call({"SET", "str", "v"}) == "+OK\r\n");
+    BOOST_TEST(cl->call({"BLPOP", "str", "0"}).rfind("-WRONGTYPE", 0) == 0);
+    BOOST_TEST(cl->call({"BLPOP", "k", "-1"}) == "-ERR timeout is negative\r\n");
+    BOOST_TEST(cl->call({"BLPOP", "k", "soon"}) ==
+               "-ERR timeout is not a float or out of range\r\n");
+    BOOST_TEST(cl->call({"BLMPOP", "0", "0", "k", "LEFT"}) ==
+               "-ERR numkeys should be greater than 0\r\n");
+    BOOST_TEST(cl->call({"BLMOVE", "a", "b", "UP", "LEFT", "0"}) == "-ERR syntax error\r\n");
+    BOOST_TEST(cl->call({"BLMOVE", "a", "z", "LEFT", "LEFT", "0"}).rfind("-CROSSSLOT", 0) == 0);
+    BOOST_TEST(c.blocked(1) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(blmove_brpoplpush_and_blmpop_wake_on_a_push, *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    auto w = c.client(3);
+    {
+        // Both keys in group 2: without transactions a move stays in one
+        // group (CROSSSLOT otherwise, before any wait).
+        blocked_call b(c, 1, {"BLMOVE", "src", "zdst", "LEFT", "RIGHT", "0"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        BOOST_TEST(push(*w, {"RPUSH", "src", "s1", "s2"}) == ":2\r\n");
+        BOOST_TEST(b.get() == bulk("s1"));
+        BOOST_TEST(w->call({"LRANGE", "zdst", "0", "-1"}) == arr({bulk("s1")}));
+    }
+    {
+        blocked_call b(c, 2, {"BRPOPLPUSH", "src2", "sdst2", "5"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(2) == 1; }, 5s));
+        BOOST_TEST(push(*w, {"RPUSH", "src2", "p1", "p2"}) == ":2\r\n");
+        BOOST_TEST(b.get() == bulk("p2"));
+        BOOST_TEST(w->call({"LRANGE", "sdst2", "0", "-1"}) == arr({bulk("p2")}));
+    }
+    {
+        blocked_call b(c, 1, {"BLMPOP", "0", "2", "x1", "y1", "RIGHT", "COUNT", "2"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        BOOST_TEST(push(*w, {"RPUSH", "y1", "1", "2", "3"}) == ":3\r\n");
+        BOOST_TEST(b.get() == arr({bulk("y1"), arr({bulk("3"), bulk("2")})}));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_client_that_disconnects_while_blocked_takes_nothing,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    {
+        auto gone =
+            std::make_unique<blocked_call>(c, 1, std::vector<std::string>{"BLPOP", "d", "0"});
+        BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 1; }, 5s));
+        // Hanging up ends the call with an error on the client side.
+        gone->_client->hang_up();
+        (void)gone->get(5s);
+    }
+    BOOST_REQUIRE(c.await([&] { return c.blocked(1) == 0; }, 5s));
+    auto w = c.client(2);
+    BOOST_TEST(push(*w, {"RPUSH", "d", "kept"}) == ":1\r\n");
+    std::this_thread::sleep_for(300ms);
+    BOOST_TEST(w->call({"LRANGE", "d", "0", "-1"}) == arr({bulk("kept")}));
+}
+
+// Requirement 27.4: a leader change re-registers every watch, and the pop
+// rereads the list, so pushes made while the old leader is cut off, during
+// the election and after it, each reach exactly one blocked client.
+BOOST_AUTO_TEST_CASE(killing_the_leader_while_clients_are_blocked_loses_no_push,
+                     *boost::unit_test::timeout(240)) {
+    cluster c;
+    c.ready();
+    const auto leader = c.leader_of(1);
+    BOOST_REQUIRE(leader != 0);
+    std::vector<node_id_t> others;
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        if (id != leader) {
+            others.push_back(id);
+        }
+    }
+    // Clients blocked on both surviving nodes; their watches are with the
+    // leader about to be cut off.
+    constexpr int k_clients = 6;
+    std::vector<std::unique_ptr<blocked_call>> calls;
+    for (int i = 0; i < k_clients; ++i) {
+        const auto node = others[static_cast<std::size_t>(i) % others.size()];
+        calls.push_back(std::make_unique<blocked_call>(
+            c, node, std::vector<std::string>{"BLPOP", "jobs", "0"}));
+    }
+    BOOST_REQUIRE(
+        c.await([&] { return c.blocked(others[0]) + c.blocked(others[1]) == k_clients; }, 10s));
+    std::this_thread::sleep_for(300ms);  // the watches registered
+
+    c.isolate(leader);
+    auto w = c.client(others[1]);
+    std::set<std::string> pushed;
+    // Two pushes at once, during the election.
+    for (int i = 0; i < 2; ++i) {
+        const auto e = "job-" + std::to_string(i);
+        BOOST_REQUIRE(push(*w, {"RPUSH", "jobs", e}).rfind(':', 0) == 0);
+        pushed.insert(e);
+    }
+    BOOST_REQUIRE(c.await([&] { return c.leader_of(1) != 0; }, 20s));
+    // The rest under the new leader, spread out.
+    for (int i = 2; i < k_clients; ++i) {
+        const auto e = "job-" + std::to_string(i);
+        BOOST_REQUIRE(push(*w, {"RPUSH", "jobs", e}).rfind(':', 0) == 0);
+        pushed.insert(e);
+        std::this_thread::sleep_for(100ms);
+    }
+    std::set<std::string> served;
+    for (auto& call : calls) {
+        const auto r = call->get(30s);
+        // [jobs, job-N]
+        const auto at = r.find("job-");
+        BOOST_TEST_REQUIRE(at != std::string::npos, r);
+        served.insert(r.substr(at, r.find('\r', at) - at));
+    }
+    BOOST_TEST(served == pushed);
+    BOOST_TEST(w->call({"LLEN", "jobs"}) == ":0\r\n");
+}
+
+BOOST_AUTO_TEST_SUITE_END()

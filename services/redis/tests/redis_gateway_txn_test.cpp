@@ -41,6 +41,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -586,6 +587,48 @@ BOOST_AUTO_TEST_CASE(typed_commands_in_multi_and_across_groups, *boost::unit_tes
     // The commit's install record is never a client's command.
     BOOST_CHECK_EQUAL(r.call({"KYTHIRA.INSTALL", "a/x", "set", "0", "m"}),
                       "-NOPERM KYTHIRA.INSTALL is internal to the gateways\r\n");
+}
+
+/// Blocking list commands (redis-general-data-types task 24): inside MULTI
+/// they never block (Requirement 27.5), and a transaction's commit wakes a
+/// client blocked on another node as a plain push does.
+BOOST_AUTO_TEST_CASE(blocking_commands_in_multi_never_block_and_a_commit_wakes,
+                     *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._blocking = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"BLPOP", "a/q", "0"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"BLMOVE", "z/e", "a/d", "LEFT", "LEFT", "0"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "a/q", "1"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"BLPOP", "a/q", "0"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}),
+                      "*4\r\n*-1\r\n$-1\r\n:1\r\n*2\r\n" + bulk("a/q") + bulk("1"));
+
+    // With transactions a move crosses groups, and so does a blocked one.
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "z/src", "m"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"BLMOVE", "z/src", "a/dst", "LEFT", "LEFT", "0"}), bulk("m"));
+
+    auto waiter = std::async(std::launch::async, [&c] {
+        resp_client w(c.port(2));
+        if (w.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+            return std::string("auth failed");
+        }
+        return w.call({"BLPOP", "z/w", "10"});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{500});
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "z/w", "v"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "a/x", "1"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n:1\r\n+OK\r\n");
+    BOOST_REQUIRE(waiter.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+    BOOST_CHECK_EQUAL(waiter.get(), "*2\r\n" + bulk("z/w") + bulk("v"));
 }
 
 BOOST_AUTO_TEST_CASE(mset_keeps_values_immutable, *boost::unit_test::timeout(120)) {

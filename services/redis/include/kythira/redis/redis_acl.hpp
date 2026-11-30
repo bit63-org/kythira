@@ -255,7 +255,8 @@ enum class acl_decision : std::uint8_t {
         upper_name == "RENAMENX" || upper_name == "COPY" || upper_name == "HINCRBY" ||
         upper_name == "HINCRBYFLOAT" || upper_name == "SPOP" || upper_name == "LPOP" ||
         upper_name == "RPOP" || upper_name == "LMOVE" || upper_name == "RPOPLPUSH" ||
-        upper_name == "LMPOP") {
+        upper_name == "LMPOP" || upper_name == "BLPOP" || upper_name == "BRPOP" ||
+        upper_name == "BLMOVE" || upper_name == "BRPOPLPUSH" || upper_name == "BLMPOP") {
         return read | write;
     }
     const auto* info = find_redis_command(upper_name);

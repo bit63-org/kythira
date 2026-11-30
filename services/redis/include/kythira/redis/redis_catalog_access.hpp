@@ -30,9 +30,11 @@
 /// caller can say so, rather than the write blocking forever on it.
 ///
 /// `SINCE` waits on the replica's state machine for a short, bounded time
-/// rather than parking the connection, because the gateway has no parked
-/// replies before task 24; the cache instead refreshes on demand (a read
-/// older than its allowance asks again) and on a writer's `REFRESH`.
+/// rather than parking the connection as a blocking command does (task
+/// 24): its caller holds a thread for the whole internal exchange anyway,
+/// so parking would free only a worker on the replica. The cache instead
+/// refreshes on demand (a read older than its allowance asks again) and on
+/// a writer's `REFRESH`.
 
 #include <kythira/redis/redis_catalog.hpp>
 
