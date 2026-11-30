@@ -1,6 +1,6 @@
 # Implementation Plan — Multi-Raft message batching
 
-## Status: In progress (tasks 1-5 done, 2026-11-20)
+## Status: Complete (task 10 for the CoAP backends, 2026-11-30)
 
 Follow-up to `.kiro/specs/multi-raft/` design §2.3 and Phase 9. Clark gave
 the go to build it on 2026-11-20. Task 9's measurement decides whether
@@ -161,7 +161,27 @@ defaults to false and no binary turns it on.
     the only arm whose measured windows held no election. `--batching 0`
     turns it off.
 
-- [ ] 10. Other transports and serializers (optional)
+- [x] 10. Other transports and serializers (optional)
   - gRPC with protobuf, the CoAP backends, TCP RPC, Ion: each on its own,
     only if task 9 shows a benefit. Until then they fall back unchanged.
   - _Requirements: 5.3_
+  - Done for the CoAP backends, the only other transport a `multi_raft` host
+    runs on (`.kiro/specs/coap-transport-multi-raft/`); task 9 turned
+    batching on by default, which is the benefit this task waited for.
+    `POST /raft/append_entries_batch` on libcoap, libnyoci and cantcoap,
+    client and server, offered when every serializer in the registry encodes
+    a batch (JSON and CBOR). 4.04 and 5.01 become
+    `rpc_not_implemented_exception` and 4.13 `rpc_payload_too_large_exception`
+    in `coap_detail::map_extension_failure`, which all three backends call;
+    `coap_server_config::max_append_entries_batch_members` (256) is refused
+    with 4.13 before any member runs. A client under OSCORE does not send
+    batches (its future fails "not implemented" without sending, and the
+    batcher falls back): an OSCORE context vouches for one group's traffic,
+    and a batch spans groups. `coap_append_entries_batch_test` checks the
+    wire, the status mapping and three hosts committing over libcoap with
+    batching on (200 writes, about 680 AppendEntries in about 460 batches,
+    no fallbacks, locally); the libnyoci and cantcoap tests run the same wire
+    cases from `coap_append_entries_batch_cases.hpp`.
+  - Not done, and nothing waits on it: gRPC, TCP RPC, protobuf and Ion.
+    No `multi_raft` host runs on gRPC or TCP RPC, so a batch there would
+    have no sender; protobuf and Ion registries keep falling back.

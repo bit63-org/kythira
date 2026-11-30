@@ -388,6 +388,42 @@ public:
                                std::chrono::milliseconds timeout = std::chrono::milliseconds{5000})
         -> future_template<kythira::request_pre_vote_response<>>;
 
+    /// Batched AppendEntries (.kiro/specs/multi-raft-message-batching/): POST
+    /// /raft/append_entries_batch, satisfying
+    /// network_client_with_append_entries_batch. Offered only when every
+    /// serializer in the registry can encode a batch (JSON and CBOR can), so a
+    /// peer can never negotiate a media type the batch has no encoding in. A
+    /// peer without the resource (4.04) or without a handler (5.01) fails the
+    /// future with rpc_not_implemented_exception; a 4.13 (too many members, or
+    /// a body above the peer's `max_request_size`) fails it with
+    /// rpc_payload_too_large_exception. Under OSCORE the future fails with
+    /// rpc_not_implemented_exception without sending: an OSCORE context
+    /// vouches for one group's traffic, and a batch spans groups.
+    using append_entries_batch_request_type =
+        kythira::append_entries_batch_request<kythira::append_entries_request<NodeId>>;
+    using append_entries_batch_response_type =
+        kythira::append_entries_batch_response<kythira::append_entries_response<>>;
+    static constexpr bool k_batches_append_entries =
+        serializer_registry_type::template handles<append_entries_batch_request_type> &&
+        serializer_registry_type::template handles<append_entries_batch_response_type>;
+
+    auto send_append_entries_batch(
+        const NodeId& target, const append_entries_batch_request_type& request,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000})
+        -> future_template<append_entries_batch_response_type>
+    requires k_batches_append_entries
+    {
+        if (_oscore != nullptr) {
+            promise_template<append_entries_batch_response_type> promise;
+            auto future = promise.getFuture();
+            promise.setException(std::make_exception_ptr(
+                kythira::rpc_not_implemented_for(std::string{"append_entries_batch"}, target)));
+            return future;
+        }
+        return send_rpc<append_entries_batch_request_type, append_entries_batch_response_type>(
+            target, "/raft/append_entries_batch", request, timeout);
+    }
+
     // Multicast support. Resolves once `timeout` has elapsed with every
     // successful response that arrived in that window, one entry per
     // responding group member -- possibly none.
@@ -811,6 +847,30 @@ public:
                                                const kythira::request_pre_vote_request<NodeId>&)>
                                                handler) -> void;
 
+    /// Serves POST /raft/append_entries_batch whenever the registry can carry
+    /// a batch, so an unregistered handler answers 5.01 like the other
+    /// extensions; see the client's note. Not served under OSCORE (4.04 from
+    /// the protected dispatch), where the sender does not offer batches.
+    using append_entries_batch_request_type =
+        kythira::append_entries_batch_request<kythira::append_entries_request<NodeId>>;
+    using append_entries_batch_response_type =
+        kythira::append_entries_batch_response<kythira::append_entries_response<>>;
+    static constexpr bool k_batches_append_entries =
+        serializer_registry_type::template handles<append_entries_batch_request_type> &&
+        serializer_registry_type::template handles<append_entries_batch_response_type>;
+
+    auto register_append_entries_batch_handler(
+        std::function<append_entries_batch_response_type(const append_entries_batch_request_type&)>
+            handler) -> void
+    requires k_batches_append_entries
+    {
+        std::lock_guard lock(_mutex);
+        if (!handler) {
+            throw coap_transport_error("AppendEntries batch handler cannot be null");
+        }
+        _append_entries_batch_handler = std::move(handler);
+    }
+
     // Server lifecycle
     auto start() -> void;
     auto stop() -> void;
@@ -963,6 +1023,8 @@ private:
     std::function<kythira::request_pre_vote_response<>(
         const kythira::request_pre_vote_request<NodeId>&)>
         _request_pre_vote_handler;
+    std::function<append_entries_batch_response_type(const append_entries_batch_request_type&)>
+        _append_entries_batch_handler;
 
     // Synchronization
     mutable std::mutex _mutex;

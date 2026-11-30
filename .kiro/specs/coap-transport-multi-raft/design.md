@@ -89,6 +89,7 @@ The capability table, kept in this section and mirrored by the assertions:
 | log fetch | yes | yes | yes |
 | cluster join / leave | no | no | no |
 | timeout-now | yes | yes | yes |
+| batched AppendEntries (JSON or CBOR registry, not under OSCORE) | yes | yes | yes |
 
 The same rows live in `tests/coap_capability_table.hpp`, checked against each
 backend by its `coap_*_concept_conformance_test`, and as `static_assert`s at the
@@ -96,6 +97,12 @@ foot of each backend header. Change all three together.
 
 The pre-vote row was "no" until `.kiro/specs/http-coap-pre-vote-timeout-now/`;
 that spec explains why the gap was historical rather than deliberate.
+
+The batched AppendEntries row comes from `.kiro/specs/multi-raft-message-batching/`
+task 10: `/raft/append_entries_batch` on all three backends. A client under
+OSCORE does not send batches, because an OSCORE context vouches for one
+group's traffic (section 4) and a batch spans groups; its batcher falls back to
+lone messages.
 
 Absent extensions are not a defect: `node<Types>` detects them with
 `if constexpr` and does without. They are only a defect when undocumented.

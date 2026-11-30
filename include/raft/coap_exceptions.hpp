@@ -108,6 +108,12 @@ namespace coap_detail {
     if (resource_path == "/raft/timeout_now") {
         return "timeout_now";
     }
+    // Batched AppendEntries (.kiro/specs/multi-raft-message-batching/
+    // Requirement 4.1): a peer without it is older, and the batcher resends
+    // the members one by one.
+    if (resource_path == "/raft/append_entries_batch") {
+        return "append_entries_batch";
+    }
     return {};
 }
 
@@ -153,6 +159,41 @@ template<typename NodeId>
         // Not a CoAP status: passed through below.
     }
     return error;
+}
+
+/// Turns a 4.13 Request Entity Too Large on a batched AppendEntries into
+/// `rpc_payload_too_large_exception`: the peer has the resource but will not
+/// take this batch whole (too many members, or a body above its reassembly
+/// limit), so the batcher resends the members one by one and keeps batching
+/// to the peer (.kiro/specs/multi-raft-message-batching/ Requirement 5.4).
+/// Every other error, and a 4.13 on any other resource, passes through.
+[[nodiscard]] inline auto map_batch_too_large(std::exception_ptr error,
+                                              std::string_view resource_path)
+    -> std::exception_ptr {
+    constexpr std::uint8_t too_large = (4U << 5U) | 13U;  // 4.13
+    if (resource_path != "/raft/append_entries_batch" || !error) {
+        return error;
+    }
+    try {
+        std::rethrow_exception(error);
+    } catch (const coap_client_error& e) {
+        if (e.response_code() == too_large) {
+            return std::make_exception_ptr(kythira::rpc_payload_too_large_exception(
+                std::string{"CoAP 4.13 on "} + std::string{resource_path} + ": " + e.what()));
+        }
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+        // Not a CoAP status: passed through below.
+    }
+    return error;
+}
+
+/// Both mappings an extension RPC's failure goes through, in the order every
+/// backend applies them.
+template<typename NodeId>
+[[nodiscard]] auto map_extension_failure(std::exception_ptr error, std::string_view resource_path,
+                                         const NodeId& target) -> std::exception_ptr {
+    return map_batch_too_large(
+        map_extension_not_implemented(std::move(error), resource_path, target), resource_path);
 }
 
 }  // namespace coap_detail
