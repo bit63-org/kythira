@@ -14,13 +14,27 @@
 /// into a Beast response. Signed API calls, the signing certificates and
 /// the `SubscribeURL` links all arrive here; the front end's public route
 /// tells the unsigned ones apart.
+///
+/// A durable node's listener also serves its peers (`sns_forward.hpp`),
+/// once `set_internal` gives it the shared secret: forwarded commands at
+/// `/_kythira/sns/v1/propose` and publish log segments at
+/// `/_kythira/sns/v1/segment`. The HMAC is checked before the body is
+/// read; a node without the secret answers 404 there.
 
+#include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
 
 #include <raft/beast_https_server.hpp>
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace kythira::sns {
 
@@ -59,20 +73,94 @@ namespace listener_detail {
 
 }  // namespace listener_detail
 
+/// Proposes a forwarded command here; what it committed, or nullopt.
+using local_proposer =
+    std::function<std::optional<forward::committed>(const std::vector<std::byte>& command)>;
+
+/// A local segment's first bytes, or nullopt when it is not here.
+using segment_reader = std::function<std::optional<std::vector<std::byte>>(
+    const std::string& stream, std::uint64_t first_seq, std::uint64_t length)>;
+
 /// The handler of an SNS listener. `FrontEnd` is `front_end<A>`, which
 /// outlives the handler.
 template<typename FrontEnd> class sns_http_handler {
 public:
-    explicit sns_http_handler(FrontEnd& front_end) : _front_end(front_end) {}
+    using clock_fn = std::function<std::chrono::system_clock::time_point()>;
+
+    explicit sns_http_handler(
+        FrontEnd& front_end, clock_fn clock = [] { return std::chrono::system_clock::now(); })
+        : _front_end(front_end), _clock(std::move(clock)) {}
+
+    /// Serves the peer endpoints under `secret` (set before serving).
+    void set_internal(std::string secret, local_proposer propose, segment_reader segments) {
+        _secret = std::move(secret);
+        _propose = std::move(propose);
+        _segments = std::move(segments);
+    }
 
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
+        const std::string_view target = req.target();
+        if (target == forward::k_propose_path || target == forward::k_segment_path) {
+            return internal(req, target == forward::k_propose_path);
+        }
         return listener_detail::to_beast(
             _front_end.handle(listener_detail::to_front_end_request(req, ctx)), req.version());
     }
 
 private:
     FrontEnd& _front_end;
+    clock_fn _clock;
+    std::string _secret;
+    local_proposer _propose;
+    segment_reader _segments;
+
+    [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
+        -> https::response {
+        https::response out{static_cast<boost::beast::http::status>(status), version};
+        out.set(boost::beast::http::field::content_type, "application/octet-stream");
+        out.body() = std::move(body);
+        out.prepare_payload();
+        return out;
+    }
+
+    auto internal(const https::request& req, bool propose) -> https::response {
+        if (_secret.empty() || (propose ? !_propose : !_segments)) {
+            return plain(404, "", req.version());
+        }
+        if (req.method() != boost::beast::http::verb::post) {
+            return plain(405, "", req.version());
+        }
+        const auto header = req[forward::k_header];
+        if (!forward::verify(_secret, std::string_view(header.data(), header.size()), req.body(),
+                             _clock())) {
+            return plain(403, "", req.version());
+        }
+        if (propose) {
+            std::vector<std::byte> command;
+            command.reserve(req.body().size());
+            for (const char c : req.body()) {
+                command.push_back(static_cast<std::byte>(c));
+            }
+            const auto out = _propose(command);
+            return out ? plain(200, forward::encode_committed(*out), req.version())
+                       : plain(503, "", req.version());
+        }
+        const auto r = forward::decode_segment_request(req.body());
+        if (!r) {
+            return plain(400, "", req.version());
+        }
+        const auto bytes = _segments(r->_stream, r->_first_seq, r->_length);
+        if (!bytes) {
+            return plain(404, "", req.version());
+        }
+        std::string body;
+        body.reserve(bytes->size());
+        for (const auto b : *bytes) {
+            body.push_back(static_cast<char>(b));
+        }
+        return plain(200, std::move(body), req.version());
+    }
 };
 
 }  // namespace kythira::sns
