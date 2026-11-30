@@ -2926,6 +2926,27 @@ BOOST_AUTO_TEST_CASE(dump_restore_migrate_and_object, *boost::unit_test::timeout
     BOOST_CHECK_EQUAL(bulk_body(farm.call({"DUMP", "sccache/x"})).empty(), false);
 }
 
+// redis-migration-tooling task 2: KYTHIRA.MIGRATE controls over the job
+// store, and KYTHIRA.LOAD refused from clients. The import that creates
+// jobs (task 3) drives the rest.
+BOOST_AUTO_TEST_CASE(migration_job_controls, *boost::unit_test::timeout(120)) {
+    auto c = typed_cluster();
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "STATUS"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "STATUS", "nope"}),
+                      "-ERR no such migration job 'nope'\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "PAUSE", "nope"}),
+                      "-ERR no such migration job 'nope'\r\n");
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "BOGUS", "x"}).starts_with("-ERR unknown subcommand"));
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.LOAD", "R", "sccache/k", "0", "string", "1", "v"}),
+                      "-NOPERM KYTHIRA.LOAD is internal to the gateways\r\n");
+    BOOST_CHECK_EQUAL(r.call({"GET", "sccache/k"}), "$-1\r\n");
+    resp_client farm(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+    BOOST_CHECK(farm.call({"KYTHIRA.MIGRATE", "STATUS"}).starts_with("-NOPERM"));
+}
+
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
     if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
         return;

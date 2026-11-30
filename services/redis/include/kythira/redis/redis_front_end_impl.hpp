@@ -1393,6 +1393,14 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         audit(s, "KYTHIRA.INSTALL", "record-only command from a client");
         return s._writer.error("NOPERM KYTHIRA.INSTALL is internal to the gateways");
     }
+    if (upper == "KYTHIRA.LOAD") {
+        // The migration key writer's batch record (redis_load_exec.hpp).
+        audit(s, "KYTHIRA.LOAD", "record-only command from a client");
+        return s._writer.error("NOPERM KYTHIRA.LOAD is internal to the gateways");
+    }
+    if (upper == "KYTHIRA.MIGRATE") {
+        return handle_migration_job(s, cmd);
+    }
     if (upper == "KYTHIRA.FORMAT") {
         return handle_format(s, cmd);
     }
@@ -7099,6 +7107,120 @@ auto redis_front_end<Host, Logger, Metrics>::handle_slowlog(session& s, const re
     }
     return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
                            cmd._argv[1] + "'. Try SLOWLOG HELP.");
+}
+
+// ── migration jobs (redis-migration-tooling task 2) ─────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::migration_job_reply(session& s,
+                                                                 const redis_migration_job& j)
+    -> std::string {
+    auto& w = s._writer;
+    std::vector<std::pair<std::string, std::string>> m;
+    auto text = [&](std::string_view k, std::string_view v) {
+        m.emplace_back(std::string(k), w.bulk(v));
+    };
+    auto number = [&](std::string_view k, std::int64_t v) {
+        m.emplace_back(std::string(k), w.integer(v));
+    };
+    text("id", j._id);
+    text("kind", redis_migration_kind_name(j._kind));
+    text("state", redis_migration_state_name(j._state));
+    text("source", j._source);
+    text("destination", j._destination);
+    text("operator", j._operator);
+    number("created-ms", static_cast<std::int64_t>(j._created_ms));
+    number("updated-ms", static_cast<std::int64_t>(j._updated_ms));
+    number("pause-requested", j._pause_requested ? 1 : 0);
+    number("cancel-requested", j._cancel_requested ? 1 : 0);
+    text("error", j._error);
+    number("position", static_cast<std::int64_t>(j._position));
+    number("db", j._db);
+    text("last-key", j._last_key);
+    text("lease-owner", j._lease._owner);
+    number("lease-epoch", static_cast<std::int64_t>(j._lease._epoch));
+    std::vector<std::pair<std::string, std::string>> counts;
+    for (const auto& [k, v] : j._counts) {
+        counts.emplace_back(k, w.integer(static_cast<std::int64_t>(v)));
+    }
+    m.emplace_back("counts", w.map(counts));
+    std::vector<std::string> refusals;
+    for (const auto& r : j._refusals) {
+        refusals.push_back(w.bulk(r));
+    }
+    m.emplace_back("refusals", w.array(refusals));
+    std::vector<std::pair<std::string, std::string>> options;
+    for (const auto& [k, v] : j._options) {
+        options.emplace_back(k, w.bulk(v));
+    }
+    m.emplace_back("options", w.map(options));
+    return w.map(m);
+}
+
+/// `KYTHIRA.MIGRATE STATUS [job]`, `PAUSE job`, `RESUME job`, `CANCEL job`
+/// (Requirements 11.3, 12.2, 12.3). Admin only. Every change is logged and
+/// audited with the job, its endpoints (never credentials: a job holds a
+/// reference to them) and the operator.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
+                                                                  const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (a.size() < 2) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.migrate' command");
+    }
+    if (auto e = authorize(s, "KYTHIRA.MIGRATE", {})) {
+        return *e;
+    }
+    const auto sub = resp_to_upper(a[1]);
+    auto store = migration_store();
+    try {
+        if (sub == "STATUS" && a.size() <= 3) {
+            if (a.size() == 3) {
+                auto read = store->get(a[2]);
+                if (!read) {
+                    return s._writer.error("ERR no such migration job '" + a[2] + "'");
+                }
+                return migration_job_reply(s, read->_job);
+            }
+            std::vector<std::string> jobs;
+            for (const auto& r : store->list()) {
+                jobs.push_back(migration_job_reply(s, r._job));
+            }
+            return s._writer.array(jobs);
+        }
+        std::optional<redis_migration_control> op;
+        if (sub == "PAUSE") {
+            op = redis_migration_control::pause;
+        } else if (sub == "RESUME") {
+            op = redis_migration_control::resume;
+        } else if (sub == "CANCEL") {
+            op = redis_migration_control::cancel;
+        }
+        if (!op || a.size() != 3) {
+            return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
+                                   a[1] + "'. Try KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL.");
+        }
+        auto result = redis_migration_apply_control(*store, a[2], *op, now_ms());
+        if (!result._error.empty()) {
+            return s._writer.error(result._error);
+        }
+        const auto& j = *result._job;
+        const std::string what = resp_to_upper(sub) + " " + j._id + " -> " +
+                                 std::string(redis_migration_state_name(j._state)) +
+                                 (result._moved ? "" : " (requested of its worker)");
+        audit(s, "KYTHIRA.MIGRATE", what);
+        _logger.log(log_level::info, "redis migration: job state change",
+                    {{"job", j._id},
+                     {"kind", redis_migration_kind_name(j._kind)},
+                     {"source", j._source},
+                     {"destination", j._destination},
+                     {"operator", s._identity ? std::string_view(s._identity->_user) : "unknown"},
+                     {"change", what}});
+        return s._writer.simple_string("OK");
+    } catch (const std::exception& e) {
+        return s._writer.error(std::string("ERR migration job store: ") + e.what());
+    }
 }
 
 }  // namespace kythira
