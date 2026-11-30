@@ -31,6 +31,10 @@ holds the start-time check.
 | `include/kythira/metal/metal_roles.hpp` | `KYTHIRA_METAL_ROLES`, the per-layer plan and the start-time check | 1 |
 | `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens | 2 |
 | `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
+| `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
+| `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
+| `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
+| `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
 | `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
 | `include/kythira/metal/enrollment.hpp` | begin/finish enrollment and renewal, the PCR policy (image PCR 11, provisioning PCR 15, firmware PCRs pinned at first boot), CSR and key-binding checks, enrollment windows | 8 |
@@ -44,9 +48,10 @@ holds the start-time check.
 
 | From core | Used for |
 |---|---|
-| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`; later SigV4, the authorizer and the multi-raft host |
+| `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`, `raft/sigv4_verifier.hpp`, `raft/aws_request_authorizer.hpp`, `raft/static_key_authorizer.hpp`, `raft/module_interfaces.hpp` (`kms_endpoint`), `raft/mtls_https_client.hpp` (the CLI); later the multi-raft host |
 | `certificate_authority` | issuing host certificates (`enrollment_issuer.hpp`; linked by the tests that use it) |
-| `boost_json` | the enrollment messages |
+| `boost_json` | the enrollment messages and the admin API |
+| `OpenSSL::SSL`, `Threads::Threads` | the CLI's HTTPS client |
 | `OpenSSL::Crypto` | SigV4, TPM attestation, certificates |
 | `cmake/kythira_test_helpers.cmake` | `add_raft_completion_test`, `kythira_scale_test_timeouts()` |
 

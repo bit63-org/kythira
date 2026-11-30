@@ -40,10 +40,22 @@ is one PR unless noted.
     and every history append-only and replaying through the table.
   - _Requirements: 1.1-1.6_
 
-- [ ] 3. Admin API, action table and CLI
+- [x] 3. Admin API, action table and CLI
   - JSON over HTTPS, SigV4, `metal:` actions, client tokens, every call
     of Requirement 2.2 against the registry; `kythira-metal` CLI
   - BMC credentials encrypted with KMS, never returned or logged
+  - Done: `metal_actions.hpp` (operations, IAM action table, static-key
+    roles), `metal_api.hpp` (transport-free handler over
+    `registry_access`, `credential_sealer` / `kms_credential_sealer`),
+    `metal_signer.hpp`, and `cmd/kythira_metal`. AWS JSON 1.1 framing
+    (`X-Amz-Target: KythiraMetal_20261127.<Op>`) so any SigV4 client
+    works. The catalog (images, boot nodes, unclaimed reports) has calls
+    too. Provision, Reprovision, Drain and Deprovision set a host goal
+    in the registry (added here) that task 4's engine drives; Cordon,
+    Uncordon, DeclareHostLost and RetireHost are direct transitions.
+    OpenEnrollmentWindow commits the window to the host record. Client
+    tokens are scoped per caller (SHA-256 of ARN and token). Serving the
+    handler on the gateway's HTTPS listener joins metal_node with task 4.
   - _Requirements: 2.1-2.5_
 
 - [ ] 4. Workflow engine and simulated driver

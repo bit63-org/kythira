@@ -155,6 +155,23 @@ Decisions taken while building it:
 - A genuine quote with unexpected values fails with every mismatched PCR
   listed (Requirement 6.6); at renewal the caller cordons (Requirement 9.2).
 
+### Admin API framing
+
+The API (Requirement 2) is Kythira's own, framed as AWS JSON 1.1 so any
+SigV4 client and SDK can call it: `POST /`, `Content-Type:
+application/x-amz-json-1.1`, `X-Amz-Target: KythiraMetal_20261127.<Op>`,
+signed for the service `metal`. Errors are `{"__type", "message"}`.
+Host operations authorize `metal:<Op>` on
+`arn:<partition>:metal:<region>:<account>:host/<host_id>`; the rest on
+`*`. `ProvisionHost`, `ReprovisionHost`, `DrainHost` and
+`DeprovisionHost` commit a goal on the host record and answer at once;
+the workflow engine drives the host to it and clears it on arrival.
+`CordonHost`, `UncordonHost`, `DeclareHostLost` and `RetireHost` are
+single transitions. BMC credentials are sealed with KMS `Encrypt` under
+the encryption context `kythira:metal:purpose=bmc-credentials`, as the
+calling operator through the service `metal`, before the registration is
+proposed.
+
 ### Power drivers run on the boot node
 
 BMCs sit on the LAN, so the drivers run where the boot layer runs. The
