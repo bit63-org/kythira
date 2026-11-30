@@ -24,7 +24,15 @@
 // replica to apply it before answering. A replica restoring a snapshot
 // fetches the publish log segments it lacks from its peers the same way.
 //
-// Every node runs a delivery worker over its own replica, owner named by
+// Layers (KYTHIRA_SNS_ROLES, gateway,front_end,data by default): a node
+// with `data` holds the replica, delivers, and answers other layers'
+// commits and named reads (sns_data_access.hpp); a node with gateway and
+// front_end but no `data` serves the API through remote_topic_store over
+// SNS_DATA_ENDPOINTS (sns_remote_store.hpp); a node without `gateway`
+// serves no clients. Internal callers are held to their layer identities
+// over TLS (sns_layers.hpp).
+//
+// Every data node runs a delivery worker over its own replica, owner named by
 // its node id: the leases in the topic state give each delivery partition
 // one worker at a time, a worker's lease and cursor commits go to the
 // leader like any command, and a stopped node's partitions move to another
@@ -53,7 +61,10 @@
 #include <kythira/sns/sns_listener.hpp>
 #include <kythira/sns/sns_local_node.hpp>
 #include <kythira/sns/sns_node_options.hpp>
+#include <kythira/sns/sns_data_access.hpp>
+#include <kythira/sns/sns_layers.hpp>
 #include <kythira/sns/sns_raft_store.hpp>
+#include <kythira/sns/sns_remote_store.hpp>
 #include <kythira/sns/sns_service.hpp>
 #include <kythira/sns/sns_signing.hpp>
 #include <kythira/sns/sns_targets.hpp>
@@ -359,6 +370,18 @@ public:
                 return *refused;
             }
             read_cluster_options(env, std::get<service_node::node_config>(node));
+            if (!_opt.has(layers::role::data)) {
+                // A replica left behind would still count toward the
+                // group's quorum with nobody running it.
+                const auto raft_dir = _cluster_opt._data_dir / "raft";
+                std::error_code ec;
+                if (std::filesystem::is_directory(raft_dir, ec) &&
+                    !std::filesystem::is_empty(raft_dir, ec)) {
+                    return "this node holds a data replica in " + raft_dir.string() +
+                           ": move the data role off it and remove the directory before "
+                           "starting without the data role";
+                }
+            }
             if (_cluster_opt._voters.size() > 1 && _opt._forward_secret.empty()) {
                 return std::string(
                     "SNS_FORWARD_SECRET is required with more than one node: followers forward "
@@ -395,18 +418,28 @@ public:
 
     void register_groups(Host& host, const service_node::group_space& space) override {
         _self = host.node_id();
+        auto pc = internal_client_config();
+        pc.timeout = _cluster_opt._propose_timeout + std::chrono::seconds(2);
+        pc.max_body_bytes =
+            std::max<std::uint64_t>(_opt._max_body_bytes, k_max_segment_body) + std::uint64_t{1024};
+        _peers = std::make_unique<kythira::mtls::client>(pc);
+        if (!_opt.has(layers::role::data)) {
+            // No replica here: every commit and read goes to the data
+            // nodes' listeners.
+            _remote = std::make_unique<sns::remote_topic_store>(
+                _opt._data_endpoints,
+                [this](const std::string& url, std::string_view path, const std::string& body) {
+                    return peer_post(url, path, body);
+                });
+            return;
+        }
         for (const auto* sub : {"raft", "segments", "snapshots"}) {
             std::filesystem::create_directories(_cluster_opt._data_dir / sub);
         }
         kythira::record_segment_store_options so;
         so._data_dir = _cluster_opt._data_dir / "segments";
+        so._max_segment_bytes = k_max_segment_body;
         _segments = std::make_unique<kythira::record_segment_store>(so);
-
-        auto pc = internal_client_config();
-        pc.timeout = _cluster_opt._propose_timeout + std::chrono::seconds(2);
-        pc.max_body_bytes = std::max<std::uint64_t>(_opt._max_body_bytes, so._max_segment_bytes) +
-                            std::uint64_t{1024};
-        _peers = std::make_unique<kythira::mtls::client>(pc);
         // A restore needs the segments its snapshot names: from any peer
         // that has them, checked by size and digest.
         _fetch = [this](const kythira::record_segment_descriptor& d) {
@@ -437,6 +470,100 @@ public:
     }
 
     void start(service_node::module_registry& /*registry*/) override {
+        if (_raft) {
+            start_raft();
+        }
+        start_listener();
+    }
+
+    /// The listener stops first, then delivery releases its leases while
+    /// the group still runs, so another node takes the partitions at once.
+    void drain() override {
+        if (_server) {
+            _server->stop();
+        }
+        if (_runner) {
+            _runner->stop();
+        }
+    }
+
+    void stop() override {
+        drain();
+        _driving.store(false, std::memory_order_release);
+        if (_driver.joinable()) {
+            _driver.join();
+        }
+        if (_raft) {
+            _raft->stop();
+        }
+        // Everything that refers to the host goes before it.
+        _handler.store(nullptr, std::memory_order_release);
+        _server.reset();
+        _handler_owner.reset();
+        _front_end.reset();
+        _service.reset();
+        _runner.reset();
+        _worker.reset();
+        _keyring.reset();
+        _store.reset();
+        _remote.reset();
+        _raft.reset();
+        _peers.reset();
+        _segments.reset();
+        _started = false;
+    }
+
+    /// The API's port once started (tests pass port 0).
+    [[nodiscard]] auto api_port() const -> std::uint16_t { return _server ? _server->port() : 0; }
+
+    /// Whether this node leads the topic group now.
+    [[nodiscard]] auto leads() const -> bool { return _store && _store->leads(); }
+
+    [[nodiscard]] auto health() const -> service_node::module_health override {
+        if (!_started) {
+            return {false, "not started"};
+        }
+        return {true, ""};
+    }
+
+    [[nodiscard]] auto metrics() const -> std::vector<service_node::module_metric> override {
+        if (!_started) {
+            return {};
+        }
+        const auto t = _runner ? _runner->totals() : sns::delivery_stats{};
+        std::vector<service_node::module_metric> out{
+            {"requests", static_cast<double>(_requests.load()), {}},
+            {"peer_requests", static_cast<double>(_peer_requests.load()), {}},
+            {"delivered", static_cast<double>(t._delivered), {}},
+            {"delivery_retries", static_cast<double>(t._retried), {}},
+            {"dead_lettered", static_cast<double>(t._dead_lettered), {}},
+            {"dropped", static_cast<double>(t._dropped), {}},
+            {"leases_acquired", static_cast<double>(t._leases_acquired), {}},
+            {"leases_lost", static_cast<double>(t._leases_lost), {}},
+        };
+        if (_store) {
+            out.push_back(
+                {"proposals_forwarded", static_cast<double>(_store->forwarded_count()), {}});
+            out.push_back(
+                {"forward_failures", static_cast<double>(_store->forward_failures()), {}});
+            out.push_back({"raft_term_sum", service_node::raft_term_sum(*_raft), {}});
+        }
+        if (_remote) {
+            out.push_back({"remote_commits", static_cast<double>(_remote->commits()), {}});
+            out.push_back({"remote_failures", static_cast<double>(_remote->failures()), {}});
+        }
+        return out;
+    }
+
+private:
+    /// The largest segment the store writes, and so the largest body a peer
+    /// fetch answers.
+    static constexpr std::uint64_t k_max_segment_body = std::uint64_t{64} * 1024 * 1024;
+    /// How long a data node lets a remote read wait for its replica to
+    /// reach the index the caller has seen.
+    static constexpr std::chrono::milliseconds k_read_wait{2000};
+
+    void start_raft() {
         _raft->start();
         _driving = true;
         _driver = std::thread([this] {
@@ -449,7 +576,18 @@ public:
                 std::this_thread::sleep_for(_cluster_opt._tick_interval);
             }
         });
+    }
 
+    /// The topic state the handlers and delivery use: the replica here, or
+    /// the data nodes.
+    [[nodiscard]] auto topics() -> sns::topic_store& {
+        return _store ? static_cast<sns::topic_store&>(*_store) : *_remote;
+    }
+    [[nodiscard]] auto delivery() -> sns::delivery_state& {
+        return _store ? static_cast<sns::delivery_state&>(*_store) : *_remote;
+    }
+
+    void start_listener() {
         https::server_config hc;
         hc.bind_address = _opt._listen_host;
         hc.port = _opt._listen_port;
@@ -496,9 +634,17 @@ public:
         _delivery_config._partition = _opt._partition;
         _delivery_config._public_endpoint = endpoint;
         sns::use_keyring(_delivery_config, *_keyring);
-        _worker = std::make_unique<sns::delivery_worker>(*_store, _targets, _delivery_config);
+        const bool delivers = _opt.has(layers::role::data);
+        if (!delivers) {
+            // Delivery runs on the data nodes. This node's runner only sends
+            // Subscribe's confirmations, so its worker takes no partition and
+            // its rare idle passes cost one read each.
+            _delivery_config._owns = [](const sns::delivery_partition&) { return false; };
+        }
+        _worker = std::make_unique<sns::delivery_worker>(delivery(), _targets, _delivery_config);
         _runner = std::make_unique<sns::delivery_runner>(
-            *_worker, std::chrono::milliseconds(_opt._delivery_idle_ms));
+            *_worker, delivers ? std::chrono::milliseconds(_opt._delivery_idle_ms)
+                               : std::chrono::milliseconds(60'000));
 
         auto sc = _service_config;
         sc._on_confirmation_needed = [this](const sns::topic_record& t,
@@ -511,7 +657,7 @@ public:
                 }
             });
         };
-        _service = std::make_unique<sns::sns_service>(*_store, sc);
+        _service = std::make_unique<sns::sns_service>(topics(), sc);
 
         sns::front_end_config fc;
         fc._region = _opt._region;
@@ -523,95 +669,47 @@ public:
             {sns::certificate_route(*_keyring),
              sns::subscription_link_route(*_service, _opt._region, _opt._partition)}));
         _handler_owner = std::make_unique<handler_type>(*_front_end);
-        _handler_owner->set_internal(
-            _opt._forward_secret,
-            [this](const std::vector<std::byte>& command) {
+        if (_store) {
+            _handler_owner->set_internal(
+                _opt._forward_secret,
+                [this](const std::vector<std::byte>& command) {
+                    ++_peer_requests;
+                    return _store->propose_here(command);
+                },
+                [this](const std::string& stream, std::uint64_t first_seq, std::uint64_t length) {
+                    ++_peer_requests;
+                    return _segments->read_segment_bytes(stream, first_seq, length);
+                });
+            _handler_owner->set_query([this](std::string_view body) -> std::optional<std::string> {
                 ++_peer_requests;
-                return _store->propose_here(command);
-            },
-            [this](const std::string& stream, std::uint64_t first_seq, std::uint64_t length) {
-                ++_peer_requests;
-                return _segments->read_segment_bytes(stream, first_seq, length);
+                const auto* p = reinterpret_cast<const std::byte*>(body.data());
+                const auto q = sns::decode_read(std::span<const std::byte>(p, body.size()));
+                if (!_store->wait_applied(q._min_index, k_read_wait)) {
+                    return std::nullopt;
+                }
+                const auto out = sns::answer_read(*_store, *_store, q);
+                return std::string(reinterpret_cast<const char*>(out.data()), out.size());
             });
+        }
+        // The client API: on a node with the gateway role only; a data node
+        // apart serves its peers alone.
+        _handler_owner->set_client_api(_opt.has(layers::role::gateway));
+        // Over TLS with a peer CA, callers are held to their layer
+        // identities (Requirement 10.5); otherwise the HMAC alone.
+        if (!_opt._allow_plaintext && !_cluster_opt._peer_ca.empty()) {
+            _handler_owner->set_peer_check(sns::identity_peer_check(
+                sns::internal_route_guard(_opt._identity_cluster, _opt._forward_secret)));
+        }
         _handler.store(_handler_owner.get(), std::memory_order_release);
         _runner->start();
         _started = true;
         std::cout << "sns " << kythira::host_node_id_text(_self)
-                  << " ready: nodes=" << std::max<std::size_t>(1, _cluster_opt._voters.size())
+                  << " ready: roles=" << _opt._roles.to_string()
+                  << " nodes=" << std::max<std::size_t>(1, _cluster_opt._voters.size())
                   << " api=" << _server->port() << (_opt._allow_plaintext ? " (http)" : " (https)")
                   << " links on " << endpoint << std::endl;
     }
 
-    /// The listener stops first, then delivery releases its leases while
-    /// the group still runs, so another node takes the partitions at once.
-    void drain() override {
-        if (_server) {
-            _server->stop();
-        }
-        if (_runner) {
-            _runner->stop();
-        }
-    }
-
-    void stop() override {
-        drain();
-        _driving.store(false, std::memory_order_release);
-        if (_driver.joinable()) {
-            _driver.join();
-        }
-        if (_raft) {
-            _raft->stop();
-        }
-        // Everything that refers to the host goes before it.
-        _handler.store(nullptr, std::memory_order_release);
-        _server.reset();
-        _handler_owner.reset();
-        _front_end.reset();
-        _service.reset();
-        _runner.reset();
-        _worker.reset();
-        _keyring.reset();
-        _store.reset();
-        _raft.reset();
-        _peers.reset();
-        _segments.reset();
-        _started = false;
-    }
-
-    /// The API's port once started (tests pass port 0).
-    [[nodiscard]] auto api_port() const -> std::uint16_t { return _server ? _server->port() : 0; }
-
-    /// Whether this node leads the topic group now.
-    [[nodiscard]] auto leads() const -> bool { return _store && _store->leads(); }
-
-    [[nodiscard]] auto health() const -> service_node::module_health override {
-        if (!_started) {
-            return {false, "not started"};
-        }
-        return {true, ""};
-    }
-
-    [[nodiscard]] auto metrics() const -> std::vector<service_node::module_metric> override {
-        if (!_started) {
-            return {};
-        }
-        const auto t = _runner ? _runner->totals() : sns::delivery_stats{};
-        return {
-            {"requests", static_cast<double>(_requests.load()), {}},
-            {"peer_requests", static_cast<double>(_peer_requests.load()), {}},
-            {"proposals_forwarded", static_cast<double>(_store->forwarded_count()), {}},
-            {"forward_failures", static_cast<double>(_store->forward_failures()), {}},
-            {"delivered", static_cast<double>(t._delivered), {}},
-            {"delivery_retries", static_cast<double>(t._retried), {}},
-            {"dead_lettered", static_cast<double>(t._dead_lettered), {}},
-            {"dropped", static_cast<double>(t._dropped), {}},
-            {"leases_acquired", static_cast<double>(t._leases_acquired), {}},
-            {"leases_lost", static_cast<double>(t._leases_lost), {}},
-            {"raft_term_sum", service_node::raft_term_sum(*_raft), {}},
-        };
-    }
-
-private:
     bool _standalone;
     sns::sns_node_options _opt;
     cluster_options _cluster_opt;
@@ -627,6 +725,9 @@ private:
     std::unique_ptr<kythira::mtls::client> _peers;
     std::unique_ptr<raft_host> _raft;
     std::unique_ptr<store_type> _store;
+    /// The data layer over SNS_DATA_ENDPOINTS, on a node without the data
+    /// role.
+    std::unique_ptr<sns::remote_topic_store> _remote;
     std::unique_ptr<sns::signing_keyring> _keyring;
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;
@@ -660,8 +761,14 @@ private:
         _cluster_opt = cluster_options{};
         auto& c = _cluster_opt;
         c._data_dir = nc.data_dir / data_subdir();
-        for (const auto& p : nc.peers) {
-            c._voters.push_back(module_detail::peer_id("KYTHIRA_NODE_PEERS", p.id));
+        const bool data = _opt.has(layers::role::data);
+        if (data) {
+            // KYTHIRA_NODE_PEERS names the group's voters; a node without
+            // the data role holds no replica and reaches the voters through
+            // SNS_DATA_ENDPOINTS instead.
+            for (const auto& p : nc.peers) {
+                c._voters.push_back(module_detail::peer_id("KYTHIRA_NODE_PEERS", p.id));
+            }
         }
         if (const auto v = env("SNS_PEER_ENDPOINTS"); v && !v->empty()) {
             c._peer_endpoints = module_detail::parse_endpoints(*v);
@@ -685,7 +792,7 @@ private:
             }
         }
         c._peer_ca = env("SNS_PEER_CA").value_or("");
-        if (!_opt._allow_plaintext && c._voters.size() > 1 && c._peer_ca.empty()) {
+        if (!_opt._allow_plaintext && (c._voters.size() > 1 || !data) && c._peer_ca.empty()) {
             throw std::invalid_argument(
                 "SNS_PEER_CA (or KYTHIRA_NODE_TLS_CA) is required to call other nodes over TLS");
         }
@@ -748,20 +855,33 @@ private:
     auto forward(const kythira::host_node_id& leader, const std::vector<std::byte>& command)
         -> std::optional<sns::forward::committed> {
         const auto url = peer_url(leader);
-        if (!url || _opt._forward_secret.empty()) {
+        if (!url) {
             return std::nullopt;
         }
-        std::string body(command.size(), '\0');
-        std::memcpy(body.data(), command.data(), command.size());
+        const std::string body(reinterpret_cast<const char*>(command.data()), command.size());
+        const auto r = peer_post(*url, sns::forward::k_propose_path, body);
+        if (!r || r->_status != 200) {
+            return std::nullopt;
+        }
+        return sns::forward::decode_committed(r->_body);
+    }
+
+    /// One internal call to another node's listener, signed with the
+    /// forwarding secret; nullopt when it could not be made.
+    [[nodiscard]] auto peer_post(const std::string& url, std::string_view path,
+                                 const std::string& body) const -> std::optional<sns::peer_answer> {
+        if (_opt._forward_secret.empty() || !_peers) {
+            return std::nullopt;
+        }
         const auto signature =
             sns::forward::sign(_opt._forward_secret, body, std::chrono::system_clock::now());
-        const auto r = _peers->request("POST", *url, std::string(sns::forward::k_propose_path),
-                                       std::move(body), "application/octet-stream", "kythira-sns",
-                                       {{std::string(sns::forward::k_header), signature}});
-        if (!r || r->first != 200) {
+        auto r = _peers->request("POST", url, std::string(path), body, "application/octet-stream",
+                                 "kythira-sns", {{std::string(sns::forward::k_header), signature}});
+        if (!r) {
             return std::nullopt;
         }
-        return sns::forward::decode_committed(r->second);
+        return sns::peer_answer{._status = static_cast<unsigned>(r->first),
+                                ._body = std::move(r->second)};
     }
 
     /// The record segment store's fetch transport over the peers'
@@ -769,22 +889,14 @@ private:
     [[nodiscard]] auto segment_transport() const -> kythira::segment_store::fetch_transport {
         return [this](const std::string& peer, const std::string& stream, std::uint64_t first_seq,
                       std::uint64_t length) -> std::optional<std::vector<std::byte>> {
-            if (_opt._forward_secret.empty()) {
-                return std::nullopt;
-            }
-            auto body = sns::forward::encode_segment_request(
+            const auto body = sns::forward::encode_segment_request(
                 {._stream = stream, ._first_seq = first_seq, ._length = length});
-            const auto signature =
-                sns::forward::sign(_opt._forward_secret, body, std::chrono::system_clock::now());
-            const auto r =
-                _peers->request("POST", peer, std::string(sns::forward::k_segment_path),
-                                std::move(body), "application/octet-stream", "kythira-sns",
-                                {{std::string(sns::forward::k_header), signature}});
-            if (!r || r->first != 200) {
+            const auto r = peer_post(peer, sns::forward::k_segment_path, body);
+            if (!r || r->_status != 200) {
                 return std::nullopt;
             }
-            std::vector<std::byte> out(r->second.size());
-            std::memcpy(out.data(), r->second.data(), r->second.size());
+            std::vector<std::byte> out(r->_body.size());
+            std::memcpy(out.data(), r->_body.data(), r->_body.size());
             return out;
         };
     }

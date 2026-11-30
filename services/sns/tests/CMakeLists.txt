@@ -140,10 +140,17 @@ target_link_libraries(sns_node_test PRIVATE OpenSSL::SSL Threads::Threads)
 # forwarded answer, segment requests, the HMAC and its clock window).
 kythira_sns_test(sns_raft_store_test sns_raft_store_test.cpp)
 
+# Task 9, Requirement 10.2: a node without the data role. The remote store
+# commits and reads through three played data nodes (one down, one lagging,
+# the leader) over one real topic state; the whole API and a delivery
+# worker run on it, and every named read round-trips the wire.
+kythira_sns_test(sns_remote_store_test sns_remote_store_test.cpp)
+
 # Task 9: the module on multi_raft as whole in-process nodes over the Beast
 # Raft transport: restarts that replay the Raft log over the publish log,
 # three nodes answering and forwarding with one delivery per notification,
-# and the settings a cluster refuses. Built where the module is
+# an API node serving clients from three data nodes apart, and the
+# settings a cluster refuses. Built where the module is
 # (KYTHIRA_SNS_MODULE_AVAILABLE, services/sns/cmd); add_beast_test is
 # tests/'s helper. In the heavy_tu pool, like the module and sns_node: it
 # instantiates whole nodes, the shape that measured 10-12 GiB of compiler

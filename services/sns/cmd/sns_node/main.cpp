@@ -285,6 +285,12 @@ auto serve(char* program_name) -> int {
         return 2;
     }
     const auto opt = std::get<s::sns_node_options>(parsed);
+    if (!opt.has(kythira::layers::role::data) || !opt.has(kythira::layers::role::front_end)) {
+        std::cerr << "sns_node: KYTHIRA_SNS_ROLES other than every layer needs the durable "
+                     "module (KYTHIRA_NODE_DATA_DIR)"
+                  << std::endl;
+        return 2;
+    }
     try {
         az::static_key_authorizer auth(
             az::parse_static_keys(read_file(opt._static_keys_file, "SNS_STATIC_KEYS_FILE")),
