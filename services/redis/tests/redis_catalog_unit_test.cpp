@@ -1,0 +1,248 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The Redis catalog's records, snapshot and state machine
+// (.kiro/specs/redis-general-data-types/ task 23, design Component 15).
+
+#define BOOST_TEST_MODULE redis_catalog_unit_test
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/redis/redis_catalog.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace cat = kythira::redis_catalog;
+using namespace std::chrono_literals;
+
+namespace {
+
+auto bytes(const std::string& s) -> std::vector<std::byte> {
+    return cat::detail::to_bytes(s);
+}
+
+auto result_of(const std::vector<std::byte>& b) -> cat::apply_result {
+    auto r = cat::decode_apply_result(cat::detail::to_view(b));
+    BOOST_REQUIRE(r);
+    return *r;
+}
+
+auto sample_batch() -> cat::batch {
+    cat::batch b;
+    b._expect = 7;
+    b._ops.emplace_back(cat::put_op{cat::section::setting, "maxclients", "100"});
+    b._ops.emplace_back(cat::put_op{cat::section::user, std::string("a\0b", 3), "\xff\x00"});
+    b._ops.emplace_back(cat::delete_op{cat::section::library, "lib"});
+    b._ops.emplace_back(cat::clear_op{cat::section::keyspace});
+    return b;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(records)
+
+BOOST_AUTO_TEST_CASE(a_batch_round_trips) {
+    const auto b = sample_batch();
+    const auto back = cat::decode_batch(cat::encode(b));
+    BOOST_REQUIRE(back);
+    BOOST_TEST((*back == b));
+
+    const cat::batch empty;
+    const auto e = cat::decode_batch(cat::encode(empty));
+    BOOST_REQUIRE(e);
+    BOOST_TEST((*e == empty));
+}
+
+BOOST_AUTO_TEST_CASE(a_batch_with_truncation_trailing_bytes_or_unknown_parts_is_malformed) {
+    const auto wire = cat::encode(sample_batch());
+    for (std::size_t n = 0; n < wire.size(); ++n) {
+        BOOST_CHECK_MESSAGE(!cat::decode_batch(wire.substr(0, n)), "prefix " << n);
+    }
+    BOOST_CHECK(!cat::decode_batch(wire + "x"));
+    // Version 0, an unknown op kind, an unknown section.
+    BOOST_CHECK(!cat::decode_batch(std::string("\0\0\0", 3)));
+    BOOST_CHECK(!cat::decode_batch(std::string("\1\0\1\4\1", 5)));
+    BOOST_CHECK(!cat::decode_batch(std::string("\1\0\1\3\0", 5)));
+    BOOST_CHECK(!cat::decode_batch(std::string("\1\0\1\3\6", 5)));
+    BOOST_CHECK(cat::decode_batch(std::string("\1\0\1\3\4", 5)));
+}
+
+BOOST_AUTO_TEST_CASE(a_record_from_a_newer_build_stops_the_replica) {
+    auto wire = cat::encode(sample_batch());
+    wire[0] = '\2';
+    try {
+        (void)cat::decode_batch(wire);
+        BOOST_FAIL("expected redis_format_too_new");
+    } catch (const kythira::redis_format_too_new& e) {
+        BOOST_TEST(e.needed() == 5U);
+    }
+    BOOST_CHECK_THROW((void)cat::decode_state(std::string("\3\0\0", 3)),
+                      kythira::redis_format_too_new);
+}
+
+BOOST_AUTO_TEST_CASE(apply_results_round_trip) {
+    for (const auto s : {cat::apply_status::unchanged, cat::apply_status::changed,
+                         cat::apply_status::conflict, cat::apply_status::malformed}) {
+        const cat::apply_result r{s, 1234567};
+        const auto back = cat::decode_apply_result(cat::encode(r));
+        BOOST_REQUIRE(back);
+        BOOST_TEST((*back == r));
+    }
+    BOOST_CHECK(!cat::decode_apply_result(std::string("\4\0", 2)));
+    BOOST_CHECK(!cat::decode_apply_result(std::string("\1", 1)));
+    BOOST_CHECK(!cat::decode_apply_result(std::string("\1\0\0", 3)));
+}
+
+BOOST_AUTO_TEST_CASE(seeded_mutations_never_crash_the_decoders) {
+    std::mt19937_64 rng(23);
+    cat::state st;
+    st.apply(sample_batch());
+    st.apply(cat::batch{0, {cat::put_op{cat::section::library, "l", std::string(300, 'z')}}});
+    const std::vector<std::string> seeds{cat::encode(sample_batch()), cat::encode(st),
+                                         cat::encode(cat::apply_result{})};
+    for (int i = 0; i < 20000; ++i) {
+        auto w = seeds[i % seeds.size()];
+        const auto edits = 1 + (rng() % 4);
+        for (std::uint64_t e = 0; e < edits && !w.empty(); ++e) {
+            const auto at = rng() % w.size();
+            switch (rng() % 3) {
+                case 0:
+                    w[at] = static_cast<char>(rng());
+                    break;
+                case 1:
+                    w.erase(at, 1);
+                    break;
+                default:
+                    w.insert(at, 1, static_cast<char>(rng()));
+            }
+        }
+        try {
+            if (auto b = cat::decode_batch(w)) {
+                // Whatever decodes re-encodes to the same bytes.
+                BOOST_TEST(cat::encode(*b) == w);
+            }
+            if (auto s = cat::decode_state(w)) {
+                BOOST_TEST(cat::encode(*s) == w);
+            }
+        } catch (const kythira::redis_format_too_new&) {
+        }
+        (void)cat::decode_apply_result(w);
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(catalog_state)
+
+BOOST_AUTO_TEST_CASE(changes_bump_the_version_and_no_ops_do_not) {
+    cat::state st;
+    auto r = st.apply(cat::batch{0, {cat::put_op{cat::section::setting, "a", "1"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::changed, 1}));
+    r = st.apply(cat::batch{0, {cat::put_op{cat::section::setting, "a", "1"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::unchanged, 1}));
+    r = st.apply(cat::batch{0, {cat::delete_op{cat::section::setting, "missing"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::unchanged, 1}));
+    r = st.apply(cat::batch{0, {cat::put_op{cat::section::setting, "a", "2"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::changed, 2}));
+    BOOST_TEST(*st.get(cat::section::setting, "a") == "2");
+}
+
+BOOST_AUTO_TEST_CASE(a_batch_applies_all_or_nothing_under_its_expected_version) {
+    cat::state st;
+    st.apply(cat::batch{0, {cat::put_op{cat::section::user, "u", "x"}}});
+    auto r = st.apply(cat::batch{
+        5, {cat::put_op{cat::section::user, "v", "y"}, cat::delete_op{cat::section::user, "u"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::conflict, 1}));
+    BOOST_TEST(st.get(cat::section::user, "u").has_value());
+    BOOST_TEST(!st.get(cat::section::user, "v").has_value());
+    r = st.apply(cat::batch{
+        1, {cat::put_op{cat::section::user, "v", "y"}, cat::delete_op{cat::section::user, "u"}}});
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::changed, 2}));
+    BOOST_TEST(!st.get(cat::section::user, "u").has_value());
+    BOOST_TEST(*st.get(cat::section::user, "v") == "y");
+}
+
+BOOST_AUTO_TEST_CASE(sections_keep_their_names_apart_and_clear_only_their_own) {
+    cat::state st;
+    st.apply(cat::batch{
+        0,
+        {cat::put_op{cat::section::setting, "n", "s"}, cat::put_op{cat::section::user, "n", "u"},
+         cat::put_op{cat::section::user, "m", "u2"},
+         cat::put_op{cat::section::library, "n", "l"}}});
+    BOOST_TEST(*st.get(cat::section::user, "n") == "u");
+    const auto users = st.list(cat::section::user);
+    BOOST_REQUIRE_EQUAL(users.size(), 2U);
+    BOOST_TEST(users[0].first == "m");
+    BOOST_TEST(users[1].first == "n");
+    st.apply(cat::batch{0, {cat::clear_op{cat::section::user}}});
+    BOOST_TEST(st.list(cat::section::user).empty());
+    BOOST_TEST(*st.get(cat::section::setting, "n") == "s");
+    BOOST_TEST(*st.get(cat::section::library, "n") == "l");
+}
+
+BOOST_AUTO_TEST_CASE(a_snapshot_round_trips_and_refuses_disorder) {
+    cat::state st;
+    st.apply(sample_batch());
+    st.apply(cat::batch{0, {cat::put_op{cat::section::library, "z", "body"}}});
+    const auto back = cat::decode_state(cat::encode(st));
+    BOOST_REQUIRE(back);
+    BOOST_TEST((*back == st));
+    // Two entries swapped.
+    cat::state two;
+    two.apply(cat::batch{0,
+                         {cat::put_op{cat::section::setting, "a", ""},
+                          cat::put_op{cat::section::setting, "b", ""}}});
+    auto wire = cat::encode(two);
+    const auto a = wire.find('a');
+    const auto b = wire.find('b');
+    std::swap(wire[a], wire[b]);
+    BOOST_CHECK(!cat::decode_state(wire));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(machine)
+
+BOOST_AUTO_TEST_CASE(apply_answers_and_snapshots_restore) {
+    cat::state_machine<std::uint64_t> sm;
+    auto r = result_of(sm.apply(bytes(cat::encode(sample_batch())), 1));
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::conflict, 0}));
+    r = result_of(sm.apply(bytes(cat::encode(cat::batch{0, sample_batch()._ops})), 2));
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::changed, 1}));
+    r = result_of(sm.apply(bytes("\1garbage"), 3));
+    BOOST_TEST((r == cat::apply_result{cat::apply_status::malformed, 1}));
+    BOOST_TEST(sm.last_applied() == 3U);
+
+    cat::state_machine<std::uint64_t> other;
+    other.restore_from_snapshot(sm.get_state(), 3);
+    BOOST_TEST((other.snapshot() == sm.snapshot()));
+    other.restore_from_snapshot({}, 0);
+    BOOST_TEST(other.version() == 0U);
+    BOOST_CHECK_THROW(other.restore_from_snapshot(bytes("\1zz"), 4), std::invalid_argument);
+
+    auto newer = cat::encode(cat::batch{});
+    newer[0] = '\7';
+    BOOST_CHECK_THROW((void)sm.apply(bytes(newer), 4), kythira::redis_format_too_new);
+}
+
+BOOST_AUTO_TEST_CASE(wait_newer_wakes_on_a_change_and_times_out_otherwise) {
+    cat::state_machine<std::uint64_t> sm;
+    BOOST_CHECK(!sm.wait_newer(0, 20ms));
+    std::thread writer([&] {
+        std::this_thread::sleep_for(50ms);
+        (void)sm.apply(
+            bytes(cat::encode(cat::batch{0, {cat::put_op{cat::section::setting, "k", "v"}}})), 1);
+    });
+    const auto got = sm.wait_newer(0, 5s);
+    writer.join();
+    BOOST_REQUIRE(got);
+    BOOST_TEST(got->_version == 1U);
+    // Already newer: no wait.
+    BOOST_TEST(sm.wait_newer(0, 0ms).has_value());
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -26,6 +26,7 @@ set(_REDIS_GATEWAY_SOURCES
     run_cbor_node.cpp
     run_json.cpp
     membership_group_standalone.cpp
+    catalog_group_standalone.cpp
     layer_capacity_docker.cpp
 )
 
@@ -134,6 +135,7 @@ if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_FUTURE_BACKEND_AVAILABLE
         redis_module_memory.cpp
         redis_module_file.cpp
         membership_group_node.cpp
+        catalog_group_node.cpp
         layer_capacity_docker.cpp
     )
     _kythira_redis_gateway_settings(kythira_redis_module PUBLIC)

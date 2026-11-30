@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 1/57 tasks complete (phase 1: 1/23, phase 2: 0/14, phase 3: 0/20)
+## Status: 21/57 tasks complete (phase 1: 19/23, phase 2: 2/14, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -251,10 +251,15 @@ is extended as the rest land.
 
 ## Phase 2 — finishing tier 3, then tiers 4 to 6
 
-- [ ] 23. Catalog group
+- [x] 23. Catalog group
   - One Redis-module Raft group on data nodes, created by a format gate;
     versioned `KYTHIRA.DATA CATALOG SINCE` watch; cluster settings in it;
     catalog replica moves in the evacuation path
+  - Done: founded by `KYTHIRA.FORMAT UPGRADE 4` (level 4); `KYTHIRA.CATALOG`
+    for cluster settings; a write replies once every gateway has
+    refreshed to it. `SINCE` waits at most one second on the replica
+    rather than parking the connection (no parked replies before task 24);
+    caches refresh on demand and on a writer's `REFRESH`
   - _Requirements: 26.1, 26.4, 29.2, 32.1, 33.1_
 
 - [ ] 24. Blocking list commands

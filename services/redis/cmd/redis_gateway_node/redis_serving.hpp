@@ -22,6 +22,7 @@
 
 #include "config.hpp"
 #include "redis_layer_capacity.hpp"
+#include "redis_catalog_node.hpp"
 #include "redis_membership_group.hpp"
 #include "redis_serving_api.hpp"
 
@@ -373,6 +374,23 @@ public:
             const auto id = membership_group_id(space);
             _membership = make_membership_group<Host>(_opt, node, id, node.mux().view(id, id));
         }
+        // A data node of a store that can reach format level 4 builds the
+        // catalog group's host (task 23), with no group until the upgrade
+        // founds one or a peer's message brings it; the disk-backed build
+        // cache never passes a gate, so it has none.
+        if constexpr (!Storage::on_disk) {
+            if (_gateway_cfg->_layer_roles.has(kythira::layers::role::data)) {
+                const auto id = redis_catalog::catalog_group_id(space);
+                _catalog = make_catalog_group<Host>(
+                    _opt, node, id, node.mux().view(id, id), Storage::engine,
+                    [this](std::uint64_t group)
+                        -> std::optional<kythira::shard_descriptor<std::uint64_t, std::string,
+                                                                   kythira::host_node_id>> {
+                        auto* e = _evacuation_ptr.load(std::memory_order_acquire);
+                        return e == nullptr ? std::nullopt : e->lookup_descriptor(group);
+                    });
+            }
+        }
         _host = std::make_unique<host_type>(make_config(node, space));
         _host_ptr.store(_host.get(), std::memory_order_release);
 
@@ -444,6 +462,23 @@ public:
         }
 
         auto gateway_cfg = *_gateway_cfg;
+        if (_catalog) {
+            _catalog->start();
+            gateway_cfg._catalog = _catalog;
+        }
+        // A catalog write waits for every other gateway this node knows.
+        if (!gateway_cfg._catalog_peers) {
+            gateway_cfg._catalog_peers = [addresses = _addresses, self = _opt._node_id] {
+                std::vector<std::string> out;
+                const std::scoped_lock lock(addresses->_mu);
+                for (const auto& [id, gw] : addresses->_gateways) {
+                    if (id != self) {
+                        out.push_back(gw);
+                    }
+                }
+                return out;
+            };
+        }
         if (_membership) {
             _membership->start();
             // Every voter has one; only the group's leader acts on it.
@@ -558,6 +593,9 @@ public:
         if (_capacity) {
             _capacity->stop();  // it proposes to the group
         }
+        if (_catalog) {
+            _catalog->stop();  // the gateway and the evacuation call it
+        }
         if (_membership) {
             _membership->stop();
         }
@@ -595,9 +633,13 @@ private:
         config_type cfg{
             .node_id = _opt._node_id,
             .network_client = typename types::network_client_type{node.client()},
-            .network_server = _membership_voter
-                                  ? node.mux().view(space.first(), membership_group_id(space) - 1)
-                                  : node.server_for(space),
+            // The Redis groups' ids stop below the catalog's and the
+            // membership group's, when this node holds either.
+            .network_server =
+                _catalog
+                    ? node.mux().view(space.first(), redis_catalog::catalog_group_id(space) - 1)
+                : _membership_voter ? node.mux().view(space.first(), membership_group_id(space) - 1)
+                                    : node.server_for(space),
             .store_factory =
                 [this, log_options](const std::uint64_t& group) {
                     if constexpr (Storage::on_disk || Storage::engine) {
@@ -754,6 +796,7 @@ private:
             }
         };
         h._log = [this](const std::string& line) { _logger.log(kythira::log_level::info, line); };
+        h._catalog = _catalog;
         const auto replicas =
             _opt._replicas != 0 ? _opt._replicas : std::max<std::size_t>(_voters.size(), 1);
         _evacuation = std::make_unique<evacuation_type>(*_host, replicas, std::move(h));
@@ -1063,6 +1106,9 @@ private:
                 if (_membership) {
                     _membership->tick();
                 }
+                if (_catalog) {
+                    _catalog->tick();
+                }
                 if (report._policy_ran) {
                     if (_disk || _engine_refresh) {
                         // Fresh figures for the write gate and the budget
@@ -1133,6 +1179,9 @@ private:
     // Declared before the Redis host: destroyed after it, as the two share
     // the node's listener.
     std::unique_ptr<membership_group> _membership;
+    /// The catalog group's replica (task 23), on a data node; shared with
+    /// the gateway's configuration and the evacuation job.
+    std::shared_ptr<kythira::redis_catalog::catalog_group> _catalog;
     std::unique_ptr<layer_capacity_loop> _capacity;
     std::unique_ptr<host_type> _host;
     std::unique_ptr<gateway_type> _gateway;

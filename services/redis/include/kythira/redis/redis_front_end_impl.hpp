@@ -1341,6 +1341,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "KYTHIRA.FORMAT") {
         return handle_format(s, cmd);
     }
+    if (upper == "KYTHIRA.CATALOG") {
+        return handle_catalog(s, cmd);
+    }
     if (upper == "KYTHIRA.EXEC") {
         return handle_internal_exec(s, cmd);
     }
@@ -3334,6 +3337,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (const auto first = resp_to_upper(cmd._argv[1]); first == "PAGE" || first == "USAGE") {
         return handle_internal_page(s, cmd);
     }
+    // The catalog group's calls (task 23) answer before the data layer has
+    // loaded, and on nodes without it.
+    if (resp_to_upper(cmd._argv[1]) == "CATALOG") {
+        return handle_catalog_data(s, cmd);
+    }
     if (!_data.running()) {
         return s._writer.error("LOADING Kythira is loading the dataset in memory");
     }
@@ -4014,6 +4022,241 @@ auto redis_front_end<Host, Logger, Metrics>::format_status_text() -> std::string
     return w.bulk(out.str());
 }
 
+// ---- the catalog group (redis-general-data-types task 23) ----------------
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::catalog_data_endpoints() -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto add = [&](std::string ep) {
+        if (std::find(out.begin(), out.end(), ep) == out.end()) {
+            out.push_back(std::move(ep));
+        }
+    };
+    if (_config._layer_roles.has(layers::role::data)) {
+        std::set<node_id_type> nodes;
+        for (const auto& r : _data.all_routes()) {
+            nodes.insert(r.voters().begin(), r.voters().end());
+            nodes.insert(r.learners().begin(), r.learners().end());
+        }
+        // A replica founded on a node outside every group's voters.
+        if (_config._catalog) {
+            for (const auto& v : _config._catalog->voters()) {
+                if (auto id = node_id_traits<node_id_type>::from_text(v)) {
+                    nodes.insert(*id);
+                }
+            }
+        }
+        for (const auto& n : nodes) {
+            if (auto ep = forward_endpoint(n)) {
+                add(std::move(*ep));
+            }
+        }
+    }
+    for (const auto& ep : _config._data_nodes) {
+        add(ep);
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::catalog() -> redis_catalog::access& {
+    const std::scoped_lock lock(_catalog_mu);
+    if (!_catalog_access) {
+        redis_catalog::access::hooks h;
+        h._local = _config._catalog;
+        h._call = [this](const std::string& endpoint, const std::vector<std::string>& argv) {
+            return data_call(endpoint, argv);
+        };
+        h._data_nodes = [this] { return catalog_data_endpoints(); };
+        h._endpoint_of = [this](const std::string& text) -> std::optional<std::string> {
+            auto id = node_id_traits<node_id_type>::from_text(text);
+            return id ? forward_endpoint(*id) : std::nullopt;
+        };
+        h._peers = _config._catalog_peers ? _config._catalog_peers
+                                          : std::function<std::vector<std::string>()>{};
+        h._timeout = std::max(_config._command_timeout, std::chrono::milliseconds{500});
+        _catalog_access = std::make_unique<redis_catalog::access>(std::move(h));
+    }
+    return *_catalog_access;
+}
+
+/// `KYTHIRA.DATA CATALOG ...`: a peer's catalog call (redis_catalog_access.hpp).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_catalog_data(session& s,
+                                                                 const resp_command& cmd)
+    -> std::string {
+    if (!s._internal) {
+        audit(s, "KYTHIRA.DATA", "internal command from a client");
+        return s._writer.error("NOPERM KYTHIRA.DATA is internal to the gateways");
+    }
+    const std::vector<std::string> args(cmd._argv.begin() + 2, cmd._argv.end());
+    auto r = catalog().handle(args);
+    if (r.index() == 1) {
+        return s._writer.error(std::get<1>(r));
+    }
+    return s._writer.bulk(std::get<0>(r));
+}
+
+/// `KYTHIRA.CATALOG`: the cluster settings in the catalog group (design
+/// Component 15). Reads come from this node's replica or its cached copy;
+/// a write replies once every gateway and front end the node knows has the
+/// new version, and names any that did not confirm.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_catalog(session& s, const resp_command& cmd)
+    -> std::string {
+    if (auto e = authorize(s, "KYTHIRA.CATALOG", {})) {
+        return *e;
+    }
+    if (cmd._argv.size() < 2) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.catalog' command");
+    }
+    const auto sub = resp_to_upper(cmd._argv[1]);
+    const auto no_catalog = [&] {
+        return s._writer.error("ERR this cluster has no catalog yet (KYTHIRA.FORMAT UPGRADE " +
+                               std::to_string(redis_catalog::k_redis_catalog_level) + ")");
+    };
+    auto& cat = catalog();
+    if (sub == "STATUS" && cmd._argv.size() == 2) {
+        std::ostringstream out;
+        auto local = _config._catalog;
+        const bool held = local && local->held();
+        out << "replica:" << (held ? "yes" : "no") << "\r\n";
+        if (held) {
+            out << "group:" << local->group_id() << "\r\n"
+                << "leading:" << (local->leading() ? "yes" : "no") << "\r\n"
+                << "leader:" << local->leader().value_or("-") << "\r\n";
+            std::string voters;
+            for (const auto& v : local->voters()) {
+                voters += (voters.empty() ? "" : ",") + v;
+            }
+            out << "voters:" << voters << "\r\n";
+        }
+        const auto st = cat.read(_config._catalog_max_age);
+        out << "version:" << (st ? st->_version : 0) << "\r\n";
+        out << "settings:" << (st ? st->list(redis_catalog::section::setting).size() : 0) << "\r\n";
+        return s._writer.bulk(out.str());
+    }
+    if (sub == "VERSION" && cmd._argv.size() == 2) {
+        const auto st = cat.read(_config._catalog_max_age);
+        if (!st) {
+            return no_catalog();
+        }
+        return s._writer.integer(static_cast<std::int64_t>(st->_version));
+    }
+    if ((sub == "GET" && cmd._argv.size() == 3) || (sub == "LIST" && cmd._argv.size() == 2)) {
+        const auto st = cat.read(_config._catalog_max_age);
+        if (!st) {
+            return no_catalog();
+        }
+        if (sub == "GET") {
+            auto v = st->get(redis_catalog::section::setting, cmd._argv[2]);
+            return v ? s._writer.bulk(*v) : s._writer.null();
+        }
+        std::vector<std::string> parts;
+        for (const auto& [name, value] : st->list(redis_catalog::section::setting)) {
+            parts.push_back(s._writer.bulk(name));
+            parts.push_back(s._writer.bulk(value));
+        }
+        return s._writer.array(parts);
+    }
+    if ((sub == "SET" && cmd._argv.size() == 4) || (sub == "DEL" && cmd._argv.size() == 3)) {
+        if (cmd._argv[2].empty()) {
+            return s._writer.error("ERR a catalog setting needs a name");
+        }
+        redis_catalog::batch b;
+        if (sub == "SET") {
+            b._ops.emplace_back(
+                redis_catalog::put_op{redis_catalog::section::setting, cmd._argv[2], cmd._argv[3]});
+        } else {
+            b._ops.emplace_back(
+                redis_catalog::delete_op{redis_catalog::section::setting, cmd._argv[2]});
+        }
+        audit(s, "KYTHIRA.CATALOG", sub + " " + cmd._argv[2]);
+        auto r = cat.write(b);
+        if (r.index() == 1) {
+            return s._writer.error(std::get<1>(r));
+        }
+        const auto& out = std::get<0>(r);
+        if (!out._unconfirmed.empty()) {
+            std::string names;
+            for (const auto& n : out._unconfirmed) {
+                names += (names.empty() ? "" : ", ") + n;
+            }
+            _logger.log(log_level::warning,
+                        "redis catalog: a change applied but these nodes did not confirm it",
+                        {{"nodes", names}, {"version", std::to_string(out._result._version)}});
+            return s._writer.error("TRYAGAIN the change applied (catalog version " +
+                                   std::to_string(out._result._version) +
+                                   ") but these nodes did not confirm it: " + names);
+        }
+        if (sub == "SET") {
+            return s._writer.simple_string("OK");
+        }
+        return s._writer.integer(out._result._status == redis_catalog::apply_status::changed ? 1
+                                                                                             : 0);
+    }
+    return s._writer.error(
+        "ERR unknown subcommand or wrong number of arguments for 'KYTHIRA.CATALOG'. Try STATUS, "
+        "VERSION, GET <setting>, SET <setting> <value>, DEL <setting> or LIST");
+}
+
+/// `UPGRADE 4`'s founding step: the voters are up to five data nodes (an odd
+/// number, so a majority is a clear one), chosen here once and sent to every
+/// one of them, so every founding replica starts from one configuration.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::found_catalog(session& s)
+    -> std::optional<std::string> {
+    std::set<node_id_type> nodes;
+    for (const auto& r : _data.all_routes()) {
+        nodes.insert(r.voters().begin(), r.voters().end());
+    }
+    if (nodes.empty()) {
+        return s._writer.error("ERR KYTHIRA.FORMAT routing is still loading, retry");
+    }
+    auto& cat = catalog();
+    // An existing catalog (a repeated UPGRADE): nothing to found.
+    if (_config._catalog && _config._catalog->held()) {
+        return std::nullopt;
+    }
+    if (cat.read(std::chrono::milliseconds{0})) {
+        return std::nullopt;
+    }
+    std::vector<std::string> voters;
+    for (const auto& n : nodes) {
+        if (voters.size() == 5) {
+            break;
+        }
+        voters.push_back(node_id_traits<node_id_type>::to_text(n));
+    }
+    if (voters.size() % 2 == 0) {
+        voters.pop_back();
+    }
+    const auto self = node_id_traits<node_id_type>::to_text(_data.self());
+    const auto missed = cat.found(voters, self);
+    if (missed.size() * 2 >= voters.size()) {
+        std::string names;
+        for (const auto& m : missed) {
+            names += (names.empty() ? "" : ", ") + m;
+        }
+        return s._writer.error("ERR KYTHIRA.FORMAT could not found the catalog group: " + names +
+                               " did not take a replica (each needs the data layer and a build "
+                               "at level " +
+                               std::to_string(redis_catalog::k_redis_catalog_level) +
+                               "); the upgrade is idempotent, retry");
+    }
+    if (!missed.empty()) {
+        std::string names;
+        for (const auto& m : missed) {
+            names += (names.empty() ? "" : ", ") + m;
+        }
+        _logger.log(log_level::warning,
+                    "redis catalog: founded without some voters; they join when the leader "
+                    "reaches them",
+                    {{"missed", names}});
+    }
+    return std::nullopt;
+}
+
 /// `KYTHIRA.FORMAT STATUS`: this node's level and each local group's gate.
 /// `KYTHIRA.FORMAT LEVEL`: this node's level, as an integer (what peers ask).
 /// `KYTHIRA.FORMAT UPGRADE <level>`: see `format_upgrade`.
@@ -4125,6 +4368,13 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
         return s._writer.error("ERR KYTHIRA.FORMAT cannot reach level " + std::to_string(level) +
                                ": nodes below it: " + names);
     }
+    // 1b. Level 4 founds the catalog group (task 23) before any group is
+    // gated, so a refusal here leaves the cluster at its old level.
+    if (level >= redis_catalog::k_redis_catalog_level) {
+        if (auto refused = found_catalog(s)) {
+            return *refused;
+        }
+    }
     // 2. Gate every group.
     std::set<group_id_type> gated;
     const auto deadline = std::chrono::steady_clock::now() +
@@ -4222,6 +4472,19 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
         // they catch up.
         _logger.log(log_level::warning, "redis gateway: format gate not yet applied everywhere",
                     {{"level", std::to_string(level)}, {"nodes", std::to_string(waiting.size())}});
+    }
+    // 4. The cluster's level, as a catalog setting front ends can read
+    // (design Component 8 step 3), once the catalog exists.
+    if (level >= redis_catalog::k_redis_catalog_level) {
+        redis_catalog::batch b;
+        b._ops.emplace_back(redis_catalog::put_op{
+            redis_catalog::section::setting,
+            std::string(redis_catalog::k_catalog_format_level_setting), std::to_string(level)});
+        auto r = catalog().write(b);
+        if (r.index() == 1) {
+            return s._writer.error(std::get<1>(r) + " (every group is gated at level " +
+                                   std::to_string(level) + "; the upgrade is idempotent, retry)");
+        }
     }
     _logger.log(log_level::info, "redis gateway: format gate applied",
                 {{"level", std::to_string(level)}, {"groups", std::to_string(gated.size())}});

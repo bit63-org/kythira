@@ -54,6 +54,8 @@ kythira_redis_test(redis_list_exec_unit_test redis_list_exec_unit_test.cpp)
 kythira_redis_test(redis_txn_view_unit_test redis_txn_view_unit_test.cpp)
 kythira_redis_test(redis_scan_unit_test redis_scan_unit_test.cpp)
 kythira_redis_test(redis_admin_unit_test redis_admin_unit_test.cpp)
+# Task 23: the catalog group's records, snapshot and state machine.
+kythira_redis_test(redis_catalog_unit_test redis_catalog_unit_test.cpp)
 target_link_libraries(redis_format_gate_unit_test PRIVATE OpenSSL::Crypto)
 # Task 12: snapshot isolation over three hosts whose shards keep versions.
 kythira_redis_test(multi_raft_txn_snapshot_test multi_raft_txn_snapshot_test.cpp)
@@ -157,6 +159,12 @@ kythira_redis_test(redis_layer_migration_test redis_layer_migration_test.cpp)
 target_link_libraries(redis_layer_migration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_layer_migration_test PROPERTIES
     LABELS "multi-raft;redis" TIMEOUT 600)
+# Task 23: a cluster whose format upgrade founds the catalog group, which
+# every node reads and writes, survives its leader's loss and moves with
+# KYTHIRA.EVACUATE.
+kythira_redis_test(redis_catalog_test redis_catalog_test.cpp)
+target_link_libraries(redis_catalog_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(redis_catalog_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -239,7 +247,8 @@ foreach(_redis_gateway_heavy_test IN ITEMS
         redis_gateway_txn_test
         redis_gateway_snapshot_test
         redis_differential_replay_test
-        redis_layer_migration_test)
+        redis_layer_migration_test
+        redis_catalog_test)
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()

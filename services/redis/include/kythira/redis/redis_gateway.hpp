@@ -27,6 +27,7 @@
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
 #include <kythira/redis/redis_call_wire.hpp>
+#include <kythira/redis/redis_catalog_access.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -269,6 +270,19 @@ struct redis_gateway_config {
     /// gateway apart to a front end, a front end without data to a data
     /// node). `internal` is whether the caller is another node.
     std::function<redis_admin_answer(const std::vector<std::string>&, bool internal)> _evacuate;
+    /// This data node's replica of the catalog group (task 23, design
+    /// Component 15): set on a node with `data`, holding no group until
+    /// `KYTHIRA.FORMAT UPGRADE 4` founds it here or a peer's message brings
+    /// it. Unset, the node reads and writes the catalog through the data
+    /// nodes that hold it.
+    std::shared_ptr<redis_catalog::catalog_group> _catalog;
+    /// Every other gateway and front end (the `host:port` of each one's
+    /// gateway) that a catalog write waits for before it replies
+    /// (Requirements 29.2, 33.1). Unset: the data nodes this node knows.
+    std::function<std::vector<std::string>()> _catalog_peers;
+    /// How old a cached copy of the catalog may be before a read asks a
+    /// replica again.
+    std::chrono::milliseconds _catalog_max_age{250};
     /// The `SCAN` cursors this front end issued that are still open. A
     /// front end the layer membership group drains keeps answering their
     /// continuations until none is left or `_cursor_drain_bound` has passed
@@ -1089,6 +1103,21 @@ protected:
     auto format_refusal(session& s, const std::string& key, std::uint16_t level)
         -> std::optional<std::string>;
 
+    // ---- the catalog group (redis-general-data-types task 23) -----------
+
+    /// `KYTHIRA.CATALOG STATUS | VERSION | GET <setting> | SET <setting>
+    /// <value> | DEL <setting> | LIST`: the cluster settings in the catalog.
+    auto handle_catalog(session& s, const resp_command& cmd) -> std::string;
+    /// `KYTHIRA.DATA CATALOG ...` (internal): see redis_catalog_access.hpp.
+    auto handle_catalog_data(session& s, const resp_command& cmd) -> std::string;
+    /// This node's way to the catalog, made on first use.
+    auto catalog() -> redis_catalog::access&;
+    /// Founds the catalog on its voters during `UPGRADE 4`: an error line,
+    /// or nullopt once a majority holds a replica.
+    auto found_catalog(session& s) -> std::optional<std::string>;
+    /// The gateways of the data nodes this node knows.
+    auto catalog_data_endpoints() -> std::vector<std::string>;
+
     /// Send each shard leader the reads this node served for it and the
     /// cache hooks' advisory payload.
     auto send_advisories() -> void;
@@ -1206,6 +1235,10 @@ protected:
     };
     std::atomic<membership_mode> _membership_mode{membership_mode::config};
     std::atomic<layers::drain_state> _member_drain{layers::drain_state::serving};
+
+    /// The catalog (task 23): made on first use, under `_catalog_mu`.
+    std::mutex _catalog_mu;
+    std::unique_ptr<redis_catalog::access> _catalog_access;
 };
 
 /// The gateway layer over an in-process front end (see `redis_front_end`).

@@ -1329,4 +1329,323 @@ commands:
     task: 11
 
 # Commands removed after their id was issued: `- name: X` and `id: N` only.
+  - name: KYTHIRA.CATALOG
+    id: 119
+    group: kythira
+    since: 7.0.0
+    arity: -2
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 23
+  - name: BLPOP
+    id: 120
+    group: list
+    since: 2.0.0
+    arity: -3
+    flags: [write, blocking]
+    acl: [write, list, slow, blocking]
+    keys: [1, -2, 1]
+    path: W
+    status: planned
+    task: 24
+  - name: BRPOP
+    id: 121
+    group: list
+    since: 2.0.0
+    arity: -3
+    flags: [write, blocking]
+    acl: [write, list, slow, blocking]
+    keys: [1, -2, 1]
+    path: W
+    status: planned
+    task: 24
+  - name: BLMOVE
+    id: 122
+    group: list
+    since: 6.2.0
+    arity: 6
+    flags: [write, denyoom, blocking]
+    acl: [write, list, slow, blocking]
+    keys: [1, 2, 1]
+    path: M
+    status: planned
+    task: 24
+  - name: BRPOPLPUSH
+    id: 123
+    group: list
+    since: 2.2.0
+    arity: 4
+    flags: [write, denyoom, blocking]
+    acl: [write, list, slow, blocking]
+    keys: [1, 2, 1]
+    path: M
+    status: planned
+    task: 24
+  - name: BLMPOP
+    id: 124
+    group: list
+    since: 7.0.0
+    arity: -5
+    flags: [write, blocking, movablekeys]
+    acl: [write, list, slow, blocking]
+    keys: [0, 0, 0]
+    path: W
+    status: planned
+    task: 24
+  - name: EVAL
+    id: 125
+    group: scripting
+    since: 2.6.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 26
+  - name: EVALSHA
+    id: 126
+    group: scripting
+    since: 2.6.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 26
+  - name: EVAL_RO
+    id: 127
+    group: scripting
+    since: 7.0.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 26
+  - name: EVALSHA_RO
+    id: 128
+    group: scripting
+    since: 7.0.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 26
+  - name: SCRIPT
+    id: 129
+    group: scripting
+    since: 2.6.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: F
+    status: planned
+    task: 26
+  - name: FUNCTION
+    id: 130
+    group: scripting
+    since: 7.0.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: A
+    status: planned
+    task: 28
+  - name: FCALL
+    id: 131
+    group: scripting
+    since: 7.0.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 28
+  - name: FCALL_RO
+    id: 132
+    group: scripting
+    since: 7.0.0
+    arity: -3
+    flags: [noscript, stale, movablekeys]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: M
+    status: planned
+    task: 28
+  - name: SUBSCRIBE
+    id: 133
+    group: pubsub
+    since: 2.0.0
+    arity: -2
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 29
+  - name: UNSUBSCRIBE
+    id: 134
+    group: pubsub
+    since: 2.0.0
+    arity: -1
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 29
+  - name: PSUBSCRIBE
+    id: 135
+    group: pubsub
+    since: 2.0.0
+    arity: -2
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 29
+  - name: PUNSUBSCRIBE
+    id: 136
+    group: pubsub
+    since: 2.0.0
+    arity: -1
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 29
+  - name: PUBLISH
+    id: 137
+    group: pubsub
+    since: 2.0.0
+    arity: 3
+    flags: [loading, stale, fast]
+    acl: [fast]
+    keys: [0, 0, 0]
+    path: F
+    status: planned
+    task: 29
+  - name: PUBSUB
+    id: 138
+    group: pubsub
+    since: 2.8.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: F
+    status: planned
+    task: 29
+  - name: SSUBSCRIBE
+    id: 139
+    group: pubsub
+    since: 7.0.0
+    arity: -2
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [1, -1, 1]
+    path: L
+    status: planned
+    task: 30
+  - name: SUNSUBSCRIBE
+    id: 140
+    group: pubsub
+    since: 7.0.0
+    arity: -1
+    flags: [noscript, loading, stale]
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 30
+  - name: SPUBLISH
+    id: 141
+    group: pubsub
+    since: 7.0.0
+    arity: 3
+    flags: [loading, stale, fast]
+    acl: [fast]
+    keys: [1, 1, 1]
+    path: W
+    status: planned
+    task: 30
+  - name: ACL
+    id: 142
+    group: server
+    since: 6.0.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: A
+    status: planned
+    task: 31
+  - name: CLUSTER
+    id: 143
+    group: cluster
+    since: 3.0.0
+    arity: -2
+    flags: []
+    acl: [slow]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 32
+  - name: READONLY
+    id: 144
+    group: cluster
+    since: 3.0.0
+    arity: 1
+    flags: [loading, stale, fast]
+    acl: [fast, connection]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 32
+  - name: READWRITE
+    id: 145
+    group: cluster
+    since: 3.0.0
+    arity: 1
+    flags: [loading, stale, fast]
+    acl: [fast, connection]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 32
+  - name: ASKING
+    id: 146
+    group: cluster
+    since: 3.0.0
+    arity: 1
+    flags: [fast]
+    acl: [fast, connection]
+    keys: [0, 0, 0]
+    path: L
+    status: planned
+    task: 32
+  - name: KYTHIRA.KEYSPACE
+    id: 147
+    group: kythira
+    since: 7.0.0
+    arity: -2
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: planned
+    task: 33
 retired: []
