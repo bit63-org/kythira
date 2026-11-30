@@ -140,6 +140,23 @@ BOOST_AUTO_TEST_CASE(the_cursor_keeps_its_issuer_and_id) {
     BOOST_CHECK_EQUAL(redis_cursor_index(redis_cursor_make(2, ~std::uint64_t{0})), 2);
 }
 
+// A cursor round-trips through its decimal text whatever the index: one
+// past INT64_MAX (index 8192 and up) included.
+BOOST_AUTO_TEST_CASE(a_cursor_parses_back_from_its_text) {
+    for (const std::uint16_t index :
+         {std::uint16_t{1}, std::uint16_t{8191}, std::uint16_t{8192}, k_redis_cursor_max_index}) {
+        const auto c = redis_cursor_make(index, k_redis_cursor_id_mask);
+        const auto parsed = redis_cursor_parse(std::to_string(c));
+        BOOST_REQUIRE(parsed.has_value());
+        BOOST_CHECK_EQUAL(*parsed, c);
+    }
+    BOOST_CHECK_EQUAL(redis_cursor_parse("0").value_or(1), 0u);
+    BOOST_CHECK_EQUAL(redis_cursor_parse("18446744073709551615").value_or(0), ~std::uint64_t{0});
+    for (const auto* bad : {"", "x", "-1", "+1", " 1", "1 ", "12a", "18446744073709551616"}) {
+        BOOST_CHECK_MESSAGE(!redis_cursor_parse(bad).has_value(), bad);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(the_filter_compares_types_as_redis_7_2) {
     const redis_scan_filter any;
     BOOST_CHECK(any.keeps("k", redis_value_type::list));
