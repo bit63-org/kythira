@@ -22,10 +22,10 @@
 /// **`placement_mover`** is the leader's worker for the map. Each `run()`:
 ///
 /// 1. reads the map from the catalog (a leader read);
-/// 2. if this node was configured with a layout (`desired`) that differs
-///    from the catalog's and no move is under way, proposes it
-///    (`set_placement`, compared against the epoch just read), which starts
-///    a move;
+/// 2. if the catalog has never been given a map (epoch 0) and this node
+///    was configured with a layout (`initial`) that differs from the
+///    default, proposes it (`set_placement`, compared against the epoch
+///    just read), which starts a move;
 /// 3. runs one sweeper pass (`s3_sweeps.hpp`) pinned to the map it read, so
 ///    every live chunk is copied to the nodes of the current map, verified,
 ///    and its copies elsewhere are released;
@@ -46,12 +46,13 @@
 /// copy chunks back to nodes they were leaving; the next pass moves them
 /// again.
 ///
-/// A configured layout is the operator's intent, read from
-/// `KYTHIRA_S3_PLACEMENT` and the blob pool settings (`s3_node_config.hpp`);
-/// a node without one leaves the catalog alone. Only the metadata group's
-/// leader runs the mover, so two nodes configured differently do not take
-/// turns: whichever leads sets its layout, which is why every metadata node
-/// should be given the same settings.
+/// A configured layout (`KYTHIRA_S3_PLACEMENT` and the blob pool settings,
+/// `s3_node_config.hpp`) is a new cluster's first layout only. Once the
+/// catalog holds a map, it changes only through the `placement` admin call
+/// (`s3_migration.hpp`, task 19), which proposes the new map itself; the
+/// mover then carries out the move. Settings therefore never fight an
+/// operator's change, and metadata nodes configured differently cannot
+/// take turns setting their layouts as leadership moves.
 
 #include <kythira/s3/s3_index_state_machine.hpp>
 #include <kythira/s3/s3_metadata.hpp>
@@ -85,34 +86,48 @@ namespace detail {
 class placement_view {
 public:
     using fetch_fn = std::function<placement_state()>;
+    /// The owning group's metadata nodes now, for the co-located rule:
+    /// they change when a member joins or is evacuated (task 19).
+    using replicas_fn = std::function<std::vector<std::string>()>;
 
-    /// `fetch` reads the catalog; `replicas` are the owning group's
-    /// metadata nodes, for the co-located rule. `clock` (ms) is for tests.
-    placement_view(fetch_fn fetch, std::vector<std::string> replicas,
-                   std::uint64_t refresh_ms = 5000, std::function<std::uint64_t()> clock = {})
+    /// `fetch` reads the catalog; `replicas` names the owning group's
+    /// metadata nodes, read again with the catalog. `clock` (ms) is for
+    /// tests.
+    placement_view(fetch_fn fetch, replicas_fn replicas, std::uint64_t refresh_ms = 5000,
+                   std::function<std::uint64_t()> clock = {})
         : _fetch(std::move(fetch)),
-          _replicas(std::move(replicas)),
+          _replicas_now(std::move(replicas)),
           _refresh_ms(refresh_ms),
           _clock(std::move(clock)) {
-        if (!_fetch) {
-            throw std::invalid_argument("s3 placement view: needs a way to read the catalog");
+        if (!_fetch || !_replicas_now) {
+            throw std::invalid_argument(
+                "s3 placement view: needs a way to read the catalog and the replicas");
         }
     }
 
+    /// A fixed set of replicas.
+    placement_view(fetch_fn fetch, std::vector<std::string> replicas,
+                   std::uint64_t refresh_ms = 5000, std::function<std::uint64_t()> clock = {})
+        : placement_view(
+              std::move(fetch), [r = std::move(replicas)] { return r; }, refresh_ms,
+              std::move(clock)) {}
+
     /// The map, read again when the copy is `refresh_ms` old.
-    [[nodiscard]] auto state() -> placement_state { return get(false); }
+    [[nodiscard]] auto state() -> placement_state { return get(false).first; }
 
     /// The map, read now. Throws what the catalog read throws.
-    auto refresh() -> placement_state { return get(true); }
+    auto refresh() -> placement_state { return get(true).first; }
 
     /// Where a chunk is written: the current map.
     [[nodiscard]] auto write_placement(const chunk_sha& sha) -> chunk_placement {
-        return place(state().current, sha, _replicas);
+        const auto [st, replicas] = get(false);
+        return place(st.current, sha, replicas);
     }
 
     /// Where a read looks: the current map's nodes, then the old map's.
     [[nodiscard]] auto read_placement(const chunk_sha& sha) -> chunk_placement {
-        return read_nodes(state(), sha, _replicas);
+        const auto [st, replicas] = get(false);
+        return read_nodes(st, sha, replicas);
     }
 
     [[nodiscard]] auto writes() -> placement_fn {
@@ -122,9 +137,8 @@ public:
         return [this](const chunk_sha& sha) { return read_placement(sha); };
     }
 
-    [[nodiscard]] auto replicas() const noexcept -> const std::vector<std::string>& {
-        return _replicas;
-    }
+    /// The replicas as last read (what the co-located rule places on).
+    [[nodiscard]] auto replicas() -> std::vector<std::string> { return get(false).second; }
     [[nodiscard]] auto refresh_ms() const noexcept -> std::uint64_t { return _refresh_ms; }
 
 private:
@@ -132,12 +146,12 @@ private:
         return _clock ? _clock() : detail::system_ms();
     }
 
-    auto get(bool force) -> placement_state {
+    auto get(bool force) -> std::pair<placement_state, std::vector<std::string>> {
         std::unique_lock lock(_mutex);
         for (;;) {
             const bool fresh = _have && now() < _fetched_ms + _refresh_ms;
             if (_have && !force && (fresh || _fetching)) {
-                return _state;
+                return {_state, _replicas};
             }
             if (!_fetching) {
                 break;
@@ -147,10 +161,13 @@ private:
         _fetching = true;
         lock.unlock();
         std::optional<placement_state> got;
+        std::vector<std::string> replicas;
         std::exception_ptr failure;
         try {
             got = _fetch();
+            replicas = _replicas_now();
         } catch (...) {
+            got.reset();
             failure = std::current_exception();
         }
         lock.lock();
@@ -159,7 +176,7 @@ private:
         if (!got) {
             if (_have && !force) {
                 _fetched_ms = now();  // try again a refresh interval later
-                return _state;
+                return {_state, _replicas};
             }
             std::rethrow_exception(failure);
         }
@@ -167,27 +184,31 @@ private:
             _state = std::move(*got);
             _have = true;
         }
+        if (!replicas.empty()) {
+            _replicas = std::move(replicas);
+        }
         _fetched_ms = now();
-        return _state;
+        return {_state, _replicas};
     }
 
     fetch_fn _fetch;
-    std::vector<std::string> _replicas;
+    replicas_fn _replicas_now;
     std::uint64_t _refresh_ms;
     std::function<std::uint64_t()> _clock;
 
     std::mutex _mutex;
     std::condition_variable _done;
     placement_state _state;
+    std::vector<std::string> _replicas;
     bool _have = false;
     bool _fetching = false;
     std::uint64_t _fetched_ms = 0;
 };
 
 struct placement_mover_options {
-    /// The layout this node was configured with; none leaves the catalog's
-    /// map as it is.
-    std::optional<placement_map> desired;
+    /// The layout this node was configured with, proposed only while the
+    /// catalog has never been given a map; none leaves the catalog alone.
+    std::optional<placement_map> initial;
     /// How long after a map is set every view has seen it: at least the
     /// longest `placement_view` refresh interval, plus the clock allowance.
     std::uint64_t settle_ms = std::uint64_t{2} * 5000 + chunk_clock_skew_ms;
@@ -202,7 +223,7 @@ struct placement_move_report {
     /// The epoch after the run, and whether a move is still under way.
     std::uint64_t epoch = 0;
     bool moving = false;
-    /// This run proposed the configured layout (a move began).
+    /// This run proposed the configured first layout (a move began).
     bool proposed = false;
     /// This run ended the move.
     bool finished = false;
@@ -210,6 +231,10 @@ struct placement_move_report {
     bool releasing = false;
     /// Why a proposal was refused (another map, a move under way).
     std::string refused;
+    /// The map's rule and the replicas the pass placed co-located chunks
+    /// on, so a replica's evacuation can wait for its chunks (task 19).
+    placement_rule rule = placement_rule::co_located;
+    std::vector<std::string> replicas;
     sweep_report sweep;
 };
 
@@ -220,18 +245,19 @@ public:
     placement_mover(M& meta, chunk_sweeper<M>& sweeper, placement_view& view,
                     placement_mover_options options = {})
         : _meta(meta), _sweeper(sweeper), _view(view), _options(std::move(options)) {
-        if (_options.desired) {
-            validate(*_options.desired);
+        if (_options.initial) {
+            validate(*_options.initial);
         }
     }
 
     auto run() -> placement_move_report {
         placement_move_report r;
         auto st = _view.refresh();
-        if (_options.desired && !st.moving() && !same_layout(*_options.desired, st.current)) {
+        if (_options.initial && st.current.epoch == 0 && !st.moving() &&
+            !same_layout(*_options.initial, st.current)) {
             index_command c;
             c.op = index_command::kind::set_placement;
-            c.document = codec::encode_placement_map(*_options.desired);
+            c.document = codec::encode_placement_map(*_options.initial);
             c.change_seq = st.current.epoch;
             c.now_ms = now();
             const auto res = _meta.propose(c);
@@ -245,9 +271,12 @@ public:
         const auto start = now();
         const bool settled = !st.moving() || start >= st.set_ms + _options.settle_ms;
         r.releasing = settled;
-        // The pass keeps to the map read above, whatever a refresh brings.
-        const placement_fn pinned = [&st, this](const chunk_sha& sha) {
-            return place(st.current, sha, _view.replicas());
+        // The pass keeps to the map and replicas read above, whatever a
+        // refresh brings.
+        r.rule = st.current.rule;
+        r.replicas = _view.replicas();
+        const placement_fn pinned = [&st, &replicas = r.replicas](const chunk_sha& sha) {
+            return place(st.current, sha, replicas);
         };
         r.sweep = _sweeper.sweep(pinned, settled);
         const bool writes_done =

@@ -250,6 +250,19 @@ public:
 
     [[nodiscard]] auto group() const noexcept -> group_id_type { return _opts.group; }
 
+    /// The group's voters and learners as this node's replica sees them
+    /// (they change as members join and are evacuated, task 19); empty
+    /// before this node holds a replica.
+    [[nodiscard]] auto membership() const
+        -> std::pair<std::vector<node_id_type>, std::vector<node_id_type>> {
+        auto* n = _host->group_node(_opts.group);
+        if (n == nullptr) {
+            return {};
+        }
+        auto m = n->current_membership();
+        return {std::move(m.voters), std::move(m.learners)};
+    }
+
     [[nodiscard]] auto stats() const -> raft_metadata_stats {
         return {_forwarded.load(),       _barriers_forwarded.load(), _served.load(),
                 _barriers_served.load(), _segments_served.load(),    _unavailable.load()};
