@@ -55,9 +55,13 @@ on:
 permissions:
   contents: read
 
+# Only a newer run of the same PR cancels a run. Scheduled and dispatched
+# runs each get their own group: sharing `refs/heads/main` with
+# cancel-in-progress on, a dispatch on main would cancel the weekly run
+# mid-way, and the weekly run a dispatch.
 concurrency:
-  group: container-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: container-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Places the jobs below on bit63 or GitHub-hosted runners. Runs on the
