@@ -102,10 +102,22 @@ ordered sequence.
 ```
 leaf_i  = SHA-256(0x00 | frame_i bytes up to the batch trailer)
 node    = SHA-256(0x01 | left | right)
-root    = tree over up to 4,096 leaves (odd node promoted)
+root    = tree over up to 4,096 leaves (an odd level pairs its last node with itself)
 trailer = batch_root [32] | leaf_index u16 | depth u8 | rsvd u8 | proof [32 x depth]
-          | signature [64] over ("ak batch v1" | key_id | root)
+          | signature [64] over ("ak batch v1" | key_id u16 LE | root)
 ```
+
+An odd level pairs its last node with itself rather than promoting it,
+so every proof in a batch of `n` frames has exactly `ceil(log2(n))`
+hashes and the leaf index's bits alone say, level by level, whether the
+sibling is on the left or the right. A promoted node has no sibling at
+its level, and a verifier holding only the index and the depth could not
+tell which levels to skip without the batch size, which the trailer has
+no room for. The cost is that `[a, b, c]` and `[a, b, c, c]` share a
+root, which forges nothing: the extra leaf is a copy of a signed frame.
+The signed message is 45 bytes; antikythera's
+`src/proto/batch_signature.hpp` is the reference and vectors 100-101
+pin it (vectors 100-109 are reserved for this spec).
 
 The frame's own `version` field (or a new flag bit where the format has
 one) says which form it uses. The signer worker on each data-node leader
@@ -113,7 +125,7 @@ collects frames from that leader's groups, closes a batch at 4,096
 frames or 20 ms, makes one KMS `Sign` call over the root, and commits
 each frame with its trailer. Verifiers are antikythera's
 (`fleet-scale-networking`, and the codecs of `InstanceMetadata`,
-`VolumeLayout` and `MapEntry`); task 3 here adds the verifier to
+`VolumeLayout` and `MapEntry`); task 4 here adds the verifier to
 antikythera's `src/proto/` with vectors.
 
 ## Frame store
