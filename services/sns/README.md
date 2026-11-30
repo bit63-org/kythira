@@ -43,7 +43,10 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `doc/signatures.md` | what is signed, where certificates are served, rotation, and pointing validators at a Kythira host | 7 |
 | `include/kythira/sns/sns_archive.hpp` | FIFO `ArchivePolicy` retention and `ReplayPolicy` parsing, `ReplayStatus`; the trims and replays themselves are state machine commands the delivery worker sends | 8 |
 | `include/kythira/sns/sns_sse.hpp` | server-side encryption: sealing in the front end under `kms_key_provider` data keys, opening in delivery | 8 |
-| `cmd/sns_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the daemon serves the handlers | 1 |
+| `include/kythira/sns/sns_node_options.hpp`, `doc/configuration.md` | `sns_node`'s settings from its environment, checked before a port is bound | 9 |
+| `include/kythira/sns/sns_listener.hpp`, `sns_links.hpp` | the API on core's Beast server, and the unsigned `SubscribeURL` route | 9 |
+| `include/kythira/sns/sns_local_node.hpp` | one node with every layer in the process: the state behind one lock for the handlers and the delivery worker, and the delivery thread | 9 |
+| `cmd/sns_node/` | the daemon: one node, topics in memory, delivering to SQS, HTTP/HTTPS and SMTP with signed documents; `--self-test` checks the operation table | 1, 9 |
 
 ## Upgrading the model
 
