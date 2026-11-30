@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 2/16 tasks complete (phase A: 2/11, phase B: 0/5)
+## Status: 3/16 tasks complete (phase A: 3/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -34,10 +34,16 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     front end until the catalog group (`redis-general-data-types` task 23)
     lands; the catalog backing (its migration section) is a follow-up.
 
-- [ ] 3. RDB import
+- [x] 3. RDB import
   - `KYTHIRA.RDB IMPORT` with `DB`, `PREFIX`, `ON-CONFLICT`, `DRYRUN`;
     expired keys skipped; tests from Redis/Valkey `dump.rdb` files
   - _Requirements: 3.1-3.5_
+  - Done: `redis_rdb_import.hpp` (options, driver, resume by replay to
+    the checkpoint), `KYTHIRA.RDB IMPORT` (id 205) with `STRICT` and
+    `WAIT` as well, job workers on the front end (claimed from
+    `run_maintenance`, handed back on stop), `KYTHIRA_REDIS_MIGRATION_DIR`.
+    Tests import every reference and AWS backup file. Object-store sources
+    wait for credentials by reference (task 8).
 
 - [ ] 4. RDB export
   - `KYTHIRA.RDB EXPORT` at one timestamp (snapshot build) or per-group

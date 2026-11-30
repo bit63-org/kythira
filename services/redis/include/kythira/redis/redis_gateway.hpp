@@ -47,6 +47,7 @@
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
+#include <kythira/redis/redis_rdb_import.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 #include <raft/credential_verifier.hpp>
 #include <raft/future_default.hpp>
@@ -67,6 +68,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -174,6 +176,10 @@ struct redis_gateway_config {
     std::size_t _sweep_batch = 1024;
     bool _immutable_values = true;
     bool _forwarding = true;
+    /// The directory `KYTHIRA.RDB IMPORT` reads from and `EXPORT` writes to
+    /// (redis-migration-tooling tasks 3-4). Paths are taken relative to it
+    /// and may not leave it. Empty: both are refused.
+    std::string _migration_dir;
 
     /// Identity forwarded commands authenticate as on the peer gateway. A
     /// command arriving on a connection authenticated as this user is never
@@ -565,6 +571,10 @@ public:
         std::lock_guard lock(_migration_mutex);
         return _migration_jobs;
     }
+    /// Stop this front end's migration workers: each gives its job back
+    /// (pending, checkpoint kept) for the next worker. The gateway's
+    /// `stop()` calls it.
+    auto stop_migration_workers() -> void;
 
     redis_front_end(const redis_front_end&) = delete;
     auto operator=(const redis_front_end&) -> redis_front_end& = delete;
@@ -941,6 +951,19 @@ protected:
     auto handle_migration_job(session& s, const resp_command& cmd) -> std::string;
     /// A job record as `KYTHIRA.MIGRATE STATUS` answers it.
     auto migration_job_reply(session& s, const redis_migration_job& j) -> std::string;
+    /// `KYTHIRA.RDB IMPORT` (redis-migration-tooling task 3).
+    auto handle_rdb(session& s, const resp_command& cmd) -> std::string;
+    /// This front end as a job lease owner.
+    [[nodiscard]] auto migration_owner() const -> std::string;
+    /// `source` inside `_migration_dir`, or the error answer's text.
+    [[nodiscard]] auto migration_path(const std::string& source) const
+        -> std::variant<std::filesystem::path, std::string>;
+    /// Run a claimed job on a thread of its own.
+    auto start_migration_worker(redis_migration_job job) -> void;
+    auto run_rdb_import_job(redis_migration_job job) -> void;
+    /// Claim jobs nobody runs (pending, or a lease left to expire) and
+    /// reap finished workers; from `run_maintenance`, every few seconds.
+    auto run_migration_jobs() -> void;
     /// The `DUMP` body of `key`'s value, `nullopt` when it holds none; on a
     /// read failure `error` gets the encoded reply (and `forward_to` a
     /// leader to ask, when one is known).
@@ -1269,6 +1292,16 @@ protected:
     std::mutex _migration_mutex;
     std::shared_ptr<redis_migration_store> _migration_jobs =
         std::make_shared<redis_migration_memory_store>();
+    struct migration_worker {
+        std::thread _thread;
+        std::shared_ptr<std::atomic<bool>> _done;
+    };
+    std::mutex _migration_workers_mutex;
+    std::map<std::string, migration_worker> _migration_workers;
+    std::atomic<bool> _migration_stopping{false};
+    std::atomic<std::uint64_t> _migration_scan_ms{0};
+    /// A worker renews its lease well inside this.
+    static constexpr std::uint64_t k_migration_lease_ms = 30000;
     /// SCAN-family cursors this front end issued (task 12): a key walk's
     /// next key and end, or a collection walk's key and last element.
     struct scan_cursor {

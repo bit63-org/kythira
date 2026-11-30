@@ -151,6 +151,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change) |
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
+| `KYTHIRA_REDIS_MIGRATION_DIR` | (empty) | The directory `KYTHIRA.RDB IMPORT` reads RDB files from and `KYTHIRA.RDB EXPORT` writes them to; paths are relative to it and may not leave it. Empty refuses both |
 | `KYTHIRA_REDIS_FORWARDING` | `true` | Forward a command whose shard this node does not lead to the leader's gateway, one hop. Off, the client gets a retryable error instead |
 | `KYTHIRA_REDIS_INTERNAL_USER` | `kythira-internal` | The ACL user forwarded commands authenticate as on the peer |
 | `KYTHIRA_REDIS_INTERNAL_SECRET` | none | That user's secret. Empty disables forwarding. The daemon appends the user to the loaded ACL itself, so the file never carries it |
@@ -979,6 +980,43 @@ outside the operator's ACL scope) are refused by name and counted, and
 the job goes on unless it is strict. The checkpoint after each
 acknowledged batch is the earliest source position not yet written, so a
 restart rewrites a few keys at most and never skips one.
+
+### Importing an RDB file
+
+`KYTHIRA.RDB IMPORT` loads a `dump.rdb` (or an ElastiCache or MemoryDB
+backup exported to S3 and copied down) into the cluster as a job:
+
+    KYTHIRA.RDB IMPORT <file> [DB n|ALL] [PREFIX old new]
+                       [ON-CONFLICT replace|skip|fail] [DRYRUN] [STRICT] [WAIT]
+
+| Option | Effect |
+|---|---|
+| `<file>` | A path inside `KYTHIRA_REDIS_MIGRATION_DIR` on the gateway that runs the command (relative, or absolute under it; `file://` allowed). Paths outside it, including through `..` or links, are refused. Object-store URLs are refused until credentials by reference ship; copy the file down first |
+| `DB n` / `ALL` | Import only the file's database `n`, or every database (default). A key keeps its database number, and only database 0 exists until multiple databases ship, so keys of other databases are refused by name |
+| `PREFIX old new` | Rename keys starting with `old` (`PREFIX "" app:` prefixes every key) |
+| `ON-CONFLICT` | `replace` (default) overwrites a live key; `skip` leaves it and counts it; `fail` stops the job at the first one |
+| `DRYRUN` | Read and checksum the whole file, write nothing, and report counts per database and type (`keys.<db>:<type>`) and every key that would be refused |
+| `STRICT` | Stop at the first refused key instead of going on |
+| `WAIT` | Answer when the job ends, with its `KYTHIRA.MIGRATE STATUS` map; without it the answer is the job id |
+
+Every RDB version Redis 7.x-8.x and Valkey 7.2-9.x write is read (RDB 9-12
+and Valkey's 80), with every encoding of strings, lists, sets and hashes.
+Keys whose deadline has passed are skipped and counted, as Redis does when
+loading. Sorted sets, streams, module types and hashes with field
+expirations are refused by name (`refused.unsupported`) until Kythira holds
+them; function libraries and module `AUX` data are counted and left. Keys go
+through the key writer (above), so the cluster's size limits, immutable-value
+rule and the operator's ACL scopes apply.
+
+The job's counts move after every acknowledged batch, and the first 100
+refusals are named in its record when it ends. A job paused, cancelled, or
+handed back because its gateway stopped resumes from its checkpoint: the
+file is read again from the start without writing up to the checkpoint,
+then written from there, so the checksum still covers the whole file. The
+checksum is checked at the end of the file; a mismatch fails the job with
+the keys before it already written, so run `DRYRUN` first on a file you do
+not trust. Until the catalog group ships, a job lives on the gateway that
+started it, and resumes there.
 
 ## Iterating the keyspace
 

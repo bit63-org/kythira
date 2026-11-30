@@ -81,9 +81,11 @@ set_tests_properties(redis_golden_bytes_test PROPERTIES LABELS "unit;redis;cache
 # test mutates them (the sanitizer legs run it too). redis-general-data-types
 # task 43 adds the value codec's tests over the same goldens and Kythira's
 # own DUMP listings (kythira-<server>.keys, restore-checked in each server).
+# redis-migration-tooling task 3 imports every file through the key writer.
 set(KYTHIRA_REDIS_RDB_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/golden/rdb")
 foreach(_rdb_test IN ITEMS redis_rdb_file_unit_test redis_rdb_golden_test redis_rdb_file_fuzz_test
-        redis_rdb_value_unit_test redis_rdb_value_golden_test redis_rdb_value_fuzz_test)
+        redis_rdb_value_unit_test redis_rdb_value_golden_test redis_rdb_value_fuzz_test
+        redis_rdb_import_unit_test)
     kythira_redis_test(${_rdb_test} ${_rdb_test}.cpp)
     target_compile_definitions(${_rdb_test} PRIVATE
         KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
@@ -153,7 +155,8 @@ set_tests_properties(cache_disk_guard_unit_test PROPERTIES
     LABELS "unit;redis;cache" TIMEOUT 60)
 kythira_redis_test(redis_gateway_integration_test redis_gateway_integration_test.cpp)
 target_compile_definitions(redis_gateway_integration_test PRIVATE
-    KYTHIRA_REDIS_GOLDEN_DIR="${KYTHIRA_REDIS_GOLDEN_DIR}")
+    KYTHIRA_REDIS_GOLDEN_DIR="${KYTHIRA_REDIS_GOLDEN_DIR}"
+    KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
 target_link_libraries(redis_gateway_integration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_gateway_integration_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # redis-general-data-types task 19: moving a data node's replicas to
