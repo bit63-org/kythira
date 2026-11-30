@@ -81,9 +81,22 @@ a task that needs one first builds it to that spec's design.
     still readable
   - Each run needs Clark's go, reports cost, schedules deletion of every
     AWS key it made
+  - Status: the CI half is built. `kms_node_cluster_test` runs the CLI,
+    boto3 and Encryption SDK suites
+    (`aws_clients_work_with_every_layer_apart`) and replays the AWS
+    recording (`the_aws_recording_replays_with_every_layer_apart`) through
+    a lone gateway in front of two front ends and three data nodes. The
+    real-cloud bundle is not built.
   - _Requirements: 11.1, 11.4_
 
-- [ ] 8. Plaintext scan and documentation
+- [x] 8. Plaintext scan and documentation
   - Scan gateway and data-node directories; docs with the secrets-by-layer
     table and the runbook
+  - Built as `kms_node_cluster_test`'s
+    `no_plaintext_anywhere_and_no_pin_off_the_front_ends`: after a
+    workload through a lone gateway and with every member stopped, no
+    member's files hold a plaintext or data key (raw or base64), and the
+    gateway's and data nodes' files hold no HSM PIN. The harness's PIN is
+    a long, distinctive string, so the scan cannot match a port number.
+    The docs are `services/kms/doc/independent-layers.md`.
   - _Requirements: 11.5, 12.1_
