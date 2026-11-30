@@ -271,9 +271,25 @@ first builds it to that design). Each task is one PR unless noted.
     a fake host and the wire; `sns_module_test` runs whole in-process
     nodes: two restarts, three nodes answering, forwarding and confirming
     each other's links with one delivery per notification, and the
-    refused cluster settings. Still to do: topics spread over groups,
-    `KYTHIRA_SNS_ROLES` with remote and hybrid data access, delivery nodes apart with
-    `delivery_state` over the network and the AWS and SMTP credentials
+    refused cluster settings.
+  - Part done (November 30, 2026): `KYTHIRA_SNS_ROLES` with `gateway`,
+    `front_end` and `data`. A node without `data` reaches the topic
+    state through `remote_topic_store` (`sns_remote_store.hpp`): commits
+    to the data nodes' propose route (the leader commits), reads as named
+    reads (`sns_data_access.hpp`, `/_kythira/sns/v1/query`) carrying the
+    highest applied index it has seen, which a data node waits for or
+    refuses, so a client reads its own writes. With one group, local or
+    remote is per node rather than per call; hybrid routing follows once
+    topics spread over groups. Internal routes check layer identities
+    over TLS (`sns_layers.hpp`, Requirement 10.5) and the forward secret
+    otherwise. Delivery runs on data nodes for now. Tests:
+    `sns_remote_store_test` (the API and a delivery worker over played
+    data nodes, one down and one lagging; every read round-trips), the
+    listener's internal routes in `sns_node_test`, and
+    `sns_module_test`'s API node serving from three data nodes apart.
+    Still to do: topics spread over groups (and with them hybrid access),
+    the gateway's hand-off to front ends apart, delivery nodes apart
+    with `delivery_state` over the network and the AWS and SMTP credentials
     only there, delivery capacity through the membership group, the
     publish log on `segment_store` volumes, sealing and sharing the
     signing key, SSE key providers in the daemon, and the unsigned

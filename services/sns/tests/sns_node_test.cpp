@@ -427,9 +427,132 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
     BOOST_TEST(refusal(with({{"SNS_FORWARD_SECRET", "short"}})).starts_with("SNS_FORWARD_SECRET"));
 }
 
+BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
+    namespace L = kythira::layers;
+    auto o = std::get<sns::sns_node_options>(options(base()));
+    BOOST_TEST(o.has(L::role::gateway));
+    BOOST_TEST(o.has(L::role::front_end));
+    BOOST_TEST(o.has(L::role::data));
+    BOOST_TEST(o._identity_cluster == "default");
+
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "data"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"},
+                      {"SNS_IDENTITY_CLUSTER", "east-1"}})));
+    BOOST_TEST(o.has(L::role::data));
+    BOOST_TEST(!o.has(L::role::front_end));
+    BOOST_TEST(o._identity_cluster == "east-1");
+
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
+                      {"SNS_DATA_ENDPOINTS", "https://d1:9911,https://d2:9911"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(!o.has(L::role::data));
+    BOOST_TEST(
+        (o._data_endpoints == std::vector<std::string>{"https://d1:9911", "https://d2:9911"}));
+
+    BOOST_TEST(
+        refusal(with({{"KYTHIRA_SNS_ROLES", "data,cache"}})).starts_with("KYTHIRA_SNS_ROLES"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "data,segments"}}))
+                   .starts_with("KYTHIRA_SNS_ROLES: segments"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data"}}))
+                   .starts_with("KYTHIRA_SNS_ROLES: gateway and front_end"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_DATA_ENDPOINTS is required"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
+                             {"SNS_DATA_ENDPOINTS", "https://d1:9911"}}))
+                   .starts_with("SNS_FORWARD_SECRET is required without the data role"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
+                             {"SNS_DATA_ENDPOINTS", "https://d1:9911/"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_DATA_ENDPOINTS items"));
+    BOOST_TEST(
+        refusal(with({{"SNS_IDENTITY_CLUSTER", "a/b"}})).starts_with("SNS_IDENTITY_CLUSTER"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(listener)
+
+BOOST_FIXTURE_TEST_CASE(internal_routes_need_the_secret_and_their_handler, node) {
+    namespace bh = boost::beast::http;
+    const std::string secret = "forwarding-secret-0123";
+    const auto request = [](bh::verb verb, std::string_view target, std::string body,
+                            std::optional<std::string> signature) {
+        kythira::https::request r{verb, target, 11};
+        if (signature) {
+            r.set(std::string(sns::forward::k_header), *signature);
+        }
+        r.body() = std::move(body);
+        r.prepare_payload();
+        return r;
+    };
+    const auto signed_post = [&](std::string_view target, const std::string& body) {
+        return request(bh::verb::post, target, body,
+                       sns::forward::sign(secret, body, std::chrono::system_clock::now()));
+    };
+    const kythira::https::request_context ctx{};
+    const auto query = std::string(sns::data_wire::k_query_path);
+    const auto propose = std::string(sns::forward::k_propose_path);
+    const auto segment = std::string(sns::forward::k_segment_path);
+
+    // Nothing internal is served until the secret and a handler are set.
+    BOOST_TEST((*handler)(signed_post(query, "q"), ctx).result_int() == 404U);
+    handler->set_internal(
+        secret,
+        [](const std::vector<std::byte>& command) -> std::optional<sns::forward::committed> {
+            return sns::forward::committed{._applied_index = 5, ._result = command};
+        },
+        [](const std::string&, std::uint64_t,
+           std::uint64_t) -> std::optional<std::vector<std::byte>> { return std::nullopt; });
+    BOOST_TEST((*handler)(signed_post(query, "q"), ctx).result_int() == 404U);
+    handler->set_query([](std::string_view body) -> std::optional<std::string> {
+        if (body == "behind") {
+            return std::nullopt;
+        }
+        if (body == "garbage") {
+            throw sns::sns_codec_error("bad");
+        }
+        return "answer:" + std::string(body);
+    });
+
+    auto r = (*handler)(signed_post(query, "q"), ctx);
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(r.body() == "answer:q");
+    BOOST_TEST((*handler)(signed_post(query, "behind"), ctx).result_int() == 503U);
+    BOOST_TEST((*handler)(signed_post(query, "garbage"), ctx).result_int() == 400U);
+    BOOST_TEST((*handler)(request(bh::verb::post, query, "q", std::nullopt), ctx).result_int() ==
+               403U);
+    BOOST_TEST((*handler)(request(bh::verb::post, query, "q", "1:00"), ctx).result_int() == 403U);
+    BOOST_TEST((*handler)(request(bh::verb::get, query, "", std::nullopt), ctx).result_int() ==
+               405U);
+    r = (*handler)(signed_post(propose, "cmd"), ctx);
+    BOOST_TEST_REQUIRE(r.result_int() == 200U);
+    const auto committed = sns::forward::decode_committed(r.body());
+    BOOST_TEST_REQUIRE(committed.has_value());
+    BOOST_TEST(committed->_applied_index == 5U);
+    BOOST_TEST(committed->_result.size() == 3U);
+    BOOST_TEST((*handler)(signed_post(segment, "x"), ctx).result_int() == 400U);
+    BOOST_TEST((*handler)(signed_post(segment, sns::forward::encode_segment_request(
+                                                   {._stream = "t/1/0", ._length = 4})),
+                          ctx)
+                   .result_int() == 404U);
+
+    // A peer check (layer identities) replaces the HMAC and says why.
+    handler->set_peer_check(
+        [](const kythira::https::request&, const kythira::https::request_context&) -> std::string {
+            return "needs front_end,data";
+        });
+    r = (*handler)(signed_post(query, "q"), ctx);
+    BOOST_TEST(r.result_int() == 403U);
+    BOOST_TEST(r.body() == "needs front_end,data\n");
+
+    // A node that serves no clients answers only its internal routes.
+    handler->set_client_api(false);
+    BOOST_TEST((*handler)(request(bh::verb::post, "/", "Action=ListTopics", std::nullopt), ctx)
+                   .result_int() == 404U);
+}
 
 BOOST_FIXTURE_TEST_CASE(a_subscription_confirmed_by_its_link_gets_signed_notifications, node) {
     const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
