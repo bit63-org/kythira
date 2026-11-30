@@ -1,0 +1,89 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Cancel stale runs
+
+# Cancels runs whose result can no longer change a decision (Clark,
+# 2026-11-30): a run on a commit a newer push has replaced, a run another
+# run already covers at the same commit, a run of a closed PR, and a run of
+# a stacked PR that cannot merge until the PR below it lands. The rules,
+# and what is never cancelled (workflow_dispatch and schedule runs, the
+# cache prune), are in scripts/cancel_stale_runs.py.
+#
+# Concurrency groups already cancel the commonest case, a newer push to the
+# same PR, the moment the new run is created. This workflow catches what a
+# group cannot see: groups are per workflow and per PR number, so they miss
+# runs of a closed or recreated PR, stacked PRs, and the duplicate a
+# workflow_dispatch makes on a PR's head. It also cancels a superseded main
+# run, but only while main has a recent finished result, which a
+# concurrency flag cannot express.
+#
+# Triggers: every PR event that can make runs stale (a push, opening a
+# stacked PR, closing, a base change) so it acts within a minute, plus a
+# sweep every 15 minutes for whatever slips past (GitHub delays scheduled
+# runs under load, so this is a backstop, not the main path). It runs on
+# the self-hosted set: on the hosted queue it would wait hours behind the
+# very runs it exists to cancel.
+
+on:
+  pull_request:
+    branches: ['**']
+    types: [opened, synchronize, reopened, closed, edited]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Actually cancel (unchecked = report only)'
+        type: boolean
+        default: false
+
+permissions:
+  actions: write          # POST /actions/runs/{id}/cancel
+  contents: read
+  pull-requests: read     # open PRs' heads and bases
+
+# Each sweep reads the whole queue, so a newer one supersedes an older one.
+concurrency:
+  group: cancel-stale-runs
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: Cancel stale runs
+    # A fork PR's token is read-only and could cancel nothing.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Not self-hosted-baseline: that installs compilers and CLIs on a
+      # fresh ARC pod, minutes of work for a job that needs only Python's
+      # standard library and runs every few minutes.
+      - name: Python
+        run: |
+          command -v python3 >/dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq python3
+          }
+      - name: Decision logic passes its tests
+        run: python3 scripts/tests/test_cancel_stale_runs.py
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apply=--apply
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+             && [ "${{ inputs.apply }}" != "true" ]; then
+            apply=""
+            echo "::notice::dry run; re-dispatch with 'apply' checked to cancel"
+          fi
+          python3 scripts/cancel_stale_runs.py \
+            --repo "${{ github.repository }}" \
+            --default-branch "${{ github.event.repository.default_branch }}" \
+            --keep-workflow .github/workflows/cancel-stale-runs.yml \
+            --keep-workflow .github/workflows/prune-actions-caches.yml \
+            $apply
