@@ -83,6 +83,9 @@ builds it to that spec's design. Each task is one PR unless noted.
     cross-verification of signatures with exported public keys
   - Each run needs Clark's go, reports the HSM-hours billed, and deletes
     the cluster and its backups
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this spec
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 10.5_
 
 - [ ] 9. Documentation

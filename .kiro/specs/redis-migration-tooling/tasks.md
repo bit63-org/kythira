@@ -82,6 +82,9 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     into Kythira; Kythira exports restored into new caches; bulk copy
     both ways under writes with IAM auth; verification; cost report;
     cleanup on failure too
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this spec
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 14.1, 14.2_
 
 - [ ] 11. Phase A documentation

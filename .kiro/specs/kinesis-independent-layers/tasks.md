@@ -411,6 +411,9 @@ every role (7, 8, 10).
     and against the split layout with the observed results compared
   - Each run needs Clark's go in his own words, reports its cost and
     deletes the streams, tables and keys it made
+  - Spend planned (Clark, December 1, 2026): a cheap run, mostly API
+    calls, expected once the rest of this spec is done. Each run still
+    needs Clark's go
   - _Requirements: 15.8_
 
 - [ ] 17. Observability and documentation

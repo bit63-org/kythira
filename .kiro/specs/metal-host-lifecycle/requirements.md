@@ -302,8 +302,13 @@ it.
    replicas through the volume services' live moves, and at the deadline
    stop each remaining instance and leave it to start elsewhere. An
    instance with instance-store volumes SHALL be stopped with them lost
-   unless the operator converts them first (EC2 `convert-volume`, EC2
-   open question 5).
+   unless the operator converts them first (EC2 `convert-volume`), or
+   unless the drain was called with `convert_local_volumes`. That opt-in
+   SHALL convert each such volume before the deadline stop, SHALL fall
+   back to the default for an instance whose conversion fails or does
+   not finish, and SHALL be off by default (EC2 open question 5, decided
+   December 1, 2026). A drain SHALL report the instances whose local
+   volumes it did not convert.
 3. A `khold` drain SHALL call khold's `evacuate` and wait for every
    replica to move.
 4. An `s3_storage` drain SHALL ask S3 to re-place the host's blobs and

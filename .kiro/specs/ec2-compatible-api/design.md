@@ -532,3 +532,17 @@ billed as zero.
    volumes to network volumes automatically, so they can start
    elsewhere? Task 13a builds only the admin call; a drain policy would
    call the same workflow.
+
+   **Decided December 1, 2026 (Clark): not by default.** A conversion
+   copies whole volumes onto the storage fleet. In a drain of a full
+   compute server that is a large amount of traffic and network-volume
+   capacity, and the operator should choose to spend it. By default a
+   drain keeps EC2's instance-store semantics: the scheduled event warns,
+   and at the deadline the instance stops and its local volumes are lost
+   (`metal-host-lifecycle` Requirement 10.2). `DrainHost` gains an opt-in,
+   `convert_local_volumes`. With it, the drain starts `convert_volume`
+   (task 13a) for each local volume of an affected instance when the
+   event is published, and stops the instance at the deadline only once
+   its conversions are `completed`. A failed or unfinished conversion
+   falls back to the default for that instance. Either way, the drain
+   reports the instances whose local volumes it did not convert.
