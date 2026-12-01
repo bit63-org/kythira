@@ -39,6 +39,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <string>
@@ -398,5 +399,277 @@ BOOST_AUTO_TEST_CASE(a_consumer_beside_a_kms_without_a_front_end_refuses_to_star
             BOOST_TEST(log.find(message) != std::string::npos, log);
             BOOST_TEST(log.find("KYTHIRA_KMS_ROLES") != std::string::npos);
         }
+    }
+}
+
+namespace {
+
+/// KYTHIRA_KMS_AWS_INTEROP_KEY_ARN: a real AWS KMS key, set only by
+/// kms-module.yml's dispatch-only layers-on-aws job (on Clark's go).
+auto aws_interop_key() -> std::string {
+    const char* v =
+        std::getenv("KYTHIRA_KMS_AWS_INTEROP_KEY_ARN");  // NOLINT(concurrency-mt-unsafe)
+    return v != nullptr ? std::string(v) : std::string();
+}
+
+auto env_of(const char* name) -> std::string {
+    const char* v = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+    return v != nullptr ? std::string(v) : std::string();
+}
+
+/// The region of a KMS key ARN (arn:<partition>:kms:<region>:<account>:
+/// key/<id>); empty for anything else.
+auto region_of(const std::string& arn) -> std::string {
+    std::vector<std::string> parts;
+    std::size_t from = 0;
+    for (std::size_t colon = 0; (colon = arn.find(':', from)) != std::string::npos;
+         from = colon + 1) {
+        parts.push_back(arn.substr(from, colon - from));
+    }
+    parts.push_back(arn.substr(from));
+    return parts.size() == 6 && parts[0] == "arn" && parts[2] == "kms" ? parts[3] : "";
+}
+
+/// The test runs only against real AWS: Kinesis and DynamoDB refuse a KMS
+/// endpoint while both the aws and kythira providers are in use, so the
+/// aws provider cannot be pointed at anything but AWS.
+struct with_an_aws_key {
+    auto operator()(boost::unit_test::test_unit_id /*unused*/) const
+        -> boost::test_tools::assertion_result {
+        boost::test_tools::assertion_result r(!aws_interop_key().empty());
+        r.message() << "KYTHIRA_KMS_AWS_INTEROP_KEY_ARN is unset: this case calls real AWS KMS";
+        return r;
+    }
+};
+
+/// The stream and table the provider moves keep, on member 5.
+constexpr std::string_view k_moves = "provider-moves";
+
+auto stream_name() -> std::string {
+    return R"("StreamName":")" + std::string(k_moves) + R"(")";
+}
+
+/// Starts (or re-keys) the stream's encryption under `key`.
+void encrypt_stream(consumers_cluster& c, const std::string& key) {
+    const auto r = until(
+        [&] {
+            return c.kinesis(
+                k_co_located, "StartStreamEncryption",
+                "{" + stream_name() + R"(,"EncryptionType":"KMS","KeyId":")" + key + R"("})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(r), "StartStreamEncryption under " << key << ": " << r.raw);
+}
+
+void put_record(consumers_cluster& c, const std::string& data) {
+    const auto r = until(
+        [&] {
+            return c.kinesis(
+                k_co_located, "PutRecord",
+                "{" + stream_name() + R"(,"PartitionKey":"pk","Data":")" + data + R"("})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(r), "PutRecord " << data << ": " << r.raw);
+    BOOST_TEST(r.str("EncryptionType") == "KMS");
+}
+
+/// Every record on the stream's one shard, oldest first, once all `want`
+/// read back (or 60 s pass).
+auto records(consumers_cluster& c, const std::vector<std::string>& want)
+    -> std::vector<std::string> {
+    std::vector<std::string> got;
+    until(
+        [&] {
+            got.clear();
+            const auto it = c.kinesis(k_co_located, "GetShardIterator",
+                                      "{" + stream_name() +
+                                          R"(,"ShardId":"shardId-000000000000",)"
+                                          R"("ShardIteratorType":"TRIM_HORIZON"})");
+            if (!ok(it)) {
+                return it;
+            }
+            auto read = c.kinesis(k_co_located, "GetRecords",
+                                  R"({"ShardIterator":")" + it.str("ShardIterator") + R"("})");
+            if (ok(read)) {
+                for (const auto& r : read.body.at("Records").as_array()) {
+                    got.emplace_back(r.as_object().at("Data").as_string());
+                }
+            }
+            return read;
+        },
+        [&](const answer& a) { return ok(a) && got == want; });
+    return got;
+}
+
+auto table_named() -> std::string {
+    return R"("TableName":")" + std::string(k_moves) + R"(")";
+}
+
+/// Waits for the table to be ACTIVE and its description to name `key`.
+void await_table_key(consumers_cluster& c, const std::string& key) {
+    const auto d =
+        until([&] { return c.dynamodb(k_co_located, "DescribeTable", "{" + table_named() + "}"); },
+              [&](const answer& a) {
+                  return ok(a) && a.raw.find(R"("TableStatus":"ACTIVE")") != std::string::npos &&
+                         a.raw.find(key) != std::string::npos;
+              });
+    BOOST_REQUIRE_MESSAGE(ok(d) && d.raw.find(key) != std::string::npos,
+                          "table not ACTIVE under " << key << ": " << d.raw);
+}
+
+void put_item(consumers_cluster& c, const std::string& pk, const std::string& v) {
+    const auto r = until(
+        [&] {
+            return c.dynamodb(k_co_located, "PutItem",
+                              "{" + table_named() + R"(,"Item":{"pk":{"S":")" + pk +
+                                  R"("},"v":{"S":")" + v + R"("}}})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(r), "PutItem " << pk << ": " << r.raw);
+}
+
+/// Whether item `pk` reads back holding `v` (retried for up to 60 s).
+auto item_reads(consumers_cluster& c, const std::string& pk, const std::string& v) -> bool {
+    const auto r = until(
+        [&] {
+            return c.dynamodb(k_co_located, "GetItem",
+                              "{" + table_named() + R"(,"Key":{"pk":{"S":")" + pk +
+                                  R"("}},"ConsistentRead":true})");
+        },
+        [&](const answer& a) { return ok(a) && a.raw.find(v) != std::string::npos; });
+    return ok(r) && r.raw.find(v) != std::string::npos;
+}
+
+/// Restarts member 5 wrapping new keys with `current`, still opening keys
+/// wrapped by `previous`.
+void move_providers(consumers_cluster& c, const std::string& current, const std::string& previous) {
+    c.stop(k_co_located);
+    auto& env = c.spec(k_co_located).env;
+    for (const auto& e :
+         {"KINESIS_KMS=" + current, "KINESIS_KMS_PREVIOUS=" + previous,
+          "KYTHIRA_DYNAMODB_KMS=" + current, "KYTHIRA_DYNAMODB_KMS_PREVIOUS=" + previous}) {
+        env.push_back(e);  // a later entry replaces an earlier one
+    }
+    c.start(k_co_located);
+    c.wait_serving(k_co_located);
+}
+
+}  // namespace
+
+// Task 7, Requirement 11.4 (the real-cloud half): Kinesis and DynamoDB on
+// a split layout (member 5's KMS front end over the data nodes' catalog)
+// move from the kythira provider to the aws provider and back, and data
+// written under each stays readable after every move: records sealed and
+// a table key wrapped under a Kythira key, then re-keyed under the AWS
+// key, then under the Kythira key again. Real AWS only (see
+// with_an_aws_key); kms-module.yml's layers-on-aws job runs it.
+BOOST_FIXTURE_TEST_CASE(consumers_move_between_the_kythira_and_aws_providers, consumers_cluster,
+                        *boost::unit_test::precondition(with_an_aws_key()) *
+                            boost::unit_test::timeout(900)) {
+    const auto aws_key = aws_interop_key();
+    const auto region = region_of(aws_key);
+    BOOST_REQUIRE_MESSAGE(aws_key.starts_with("arn:") && !region.empty(),
+                          "KYTHIRA_KMS_AWS_INTEROP_KEY_ARN is not a KMS key ARN: " << aws_key);
+    // Tables must outlive the restarts below: DynamoDB in kythira_node
+    // keeps them in memory unless told otherwise.
+    spec(k_co_located).env.emplace_back("KYTHIRA_DYNAMODB_ENGINE=rocksdb");
+    // The aws provider's settings, unused until KINESIS_KMS names it. The
+    // kythira provider here is member 5's own front end, in process, so it
+    // needs no credentials and these reach only AWS.
+    for (const auto& e : {"KINESIS_KMS_REGION=" + region, "KYTHIRA_DYNAMODB_KMS_REGION=" + region,
+                          "KYTHIRA_DYNAMODB_KMS_OWNED_KEY=" + aws_key,
+                          "AWS_ACCESS_KEY_ID=" + env_of("AWS_ACCESS_KEY_ID"),
+                          "AWS_SECRET_ACCESS_KEY=" + env_of("AWS_SECRET_ACCESS_KEY"),
+                          "AWS_SESSION_TOKEN=" + env_of("AWS_SESSION_TOKEN")}) {
+        spec(k_co_located).env.push_back(e);
+    }
+
+    stop(k_co_located);
+    start(k_co_located);
+    wait_serving(k_co_located);
+
+    const auto made = call(k_remote_front_end, "CreateKey", R"({"Description":"provider moves"})");
+    BOOST_REQUIRE_MESSAGE(made.status == 200, made.status << " " << made.raw);
+    const std::string kythira_key(made.body.at("KeyMetadata").as_object().at("Arn").as_string());
+
+    // Under the kythira provider: a stream and a table under the Kythira key.
+    const auto created = until(
+        [&] {
+            return kinesis(k_co_located, "CreateStream",
+                           "{" + stream_name() + R"(,"ShardCount":1})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(created), "CreateStream: " << created.raw);
+    const auto active = until(
+        [&] { return kinesis(k_co_located, "DescribeStreamSummary", "{" + stream_name() + "}"); },
+        [](const answer& a) {
+            return ok(a) && a.raw.find(R"("StreamStatus":"ACTIVE")") != std::string::npos;
+        });
+    BOOST_REQUIRE_MESSAGE(ok(active), "stream not ACTIVE: " << active.raw);
+    encrypt_stream(*this, kythira_key);
+    put_record(*this, "cjE=");
+    const auto table = until(
+        [&] {
+            return dynamodb(
+                k_co_located, "CreateTable",
+                "{" + table_named() +
+                    R"(,"BillingMode":"PAY_PER_REQUEST",)"
+                    R"("KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],)"
+                    R"("AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],)"
+                    R"("SSESpecification":{"Enabled":true,"SSEType":"KMS","KMSMasterKeyId":")" +
+                    kythira_key + R"("}})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(table), "CreateTable: " << table.raw);
+    await_table_key(*this, kythira_key);
+    put_item(*this, "a", "under-kythira");
+
+    // To aws: the old record and item still open through the kythira
+    // provider; re-keyed, new writes are under the AWS key.
+    move_providers(*this, "aws", "kythira");
+    BOOST_TEST(records(*this, {"cjE="}) == std::vector<std::string>{"cjE="});
+    BOOST_TEST(item_reads(*this, "a", "under-kythira"));
+    encrypt_stream(*this, aws_key);
+    put_record(*this, "cjI=");
+    const auto rekeyed = until(
+        [&] {
+            return dynamodb(k_co_located, "UpdateTable",
+                            "{" + table_named() +
+                                R"(,"SSESpecification":{"Enabled":true,"SSEType":"KMS",)"
+                                R"("KMSMasterKeyId":")" +
+                                aws_key + R"("}})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(rekeyed), "UpdateTable to the AWS key: " << rekeyed.raw);
+    await_table_key(*this, aws_key);
+    put_item(*this, "b", "under-aws");
+    BOOST_TEST(records(*this, {"cjE=", "cjI="}) == (std::vector<std::string>{"cjE=", "cjI="}));
+    BOOST_TEST(item_reads(*this, "a", "under-kythira"));
+    BOOST_TEST(item_reads(*this, "b", "under-aws"));
+
+    // And back: everything written under either provider still opens.
+    move_providers(*this, "kythira", "aws");
+    BOOST_TEST(records(*this, {"cjE=", "cjI="}) == (std::vector<std::string>{"cjE=", "cjI="}));
+    BOOST_TEST(item_reads(*this, "a", "under-kythira"));
+    BOOST_TEST(item_reads(*this, "b", "under-aws"));
+    encrypt_stream(*this, kythira_key);
+    put_record(*this, "cjM=");
+    const auto back = until(
+        [&] {
+            return dynamodb(k_co_located, "UpdateTable",
+                            "{" + table_named() +
+                                R"(,"SSESpecification":{"Enabled":true,"SSEType":"KMS",)"
+                                R"("KMSMasterKeyId":")" +
+                                kythira_key + R"("}})");
+        },
+        ok);
+    BOOST_REQUIRE_MESSAGE(ok(back), "UpdateTable back to the Kythira key: " << back.raw);
+    await_table_key(*this, kythira_key);
+    put_item(*this, "c", "back-under-kythira");
+    BOOST_TEST(records(*this, {"cjE=", "cjI=", "cjM="}) ==
+               (std::vector<std::string>{"cjE=", "cjI=", "cjM="}));
+    for (const auto& [pk, v] : std::vector<std::pair<std::string, std::string>>{
+             {"a", "under-kythira"}, {"b", "under-aws"}, {"c", "back-under-kythira"}}) {
+        BOOST_TEST(item_reads(*this, pk, v), pk);
     }
 }
