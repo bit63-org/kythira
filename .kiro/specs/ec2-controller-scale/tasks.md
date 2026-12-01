@@ -60,7 +60,8 @@ edge groups; 15 closes.
 
 - [ ] 9. Capacity index and sampled placement: bucket updates from server
   groups, index groups per cell and family, bucket walk with constraint
-  filters, `k`-sample choice, retry and widen, rebuild after loss;
+  filters, `k`-sample choice, account-spread ranking with `k_spread`
+  extra samples, retry and widen, rebuild after loss;
   property test against a full scan; 2,000 placements/s in the harness.
   _Requirements: 6.1-6.5_
 

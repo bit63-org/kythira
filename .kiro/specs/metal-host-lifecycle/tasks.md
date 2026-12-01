@@ -20,10 +20,11 @@ is one PR unless noted.
   - _Requirements: 15.1_
 
 - [ ] 2. Host registry state machine
-  - Host, image, boot-node and unclaimed records; allowed transitions;
-    `host_id` allocator that never reuses; event history; tombstones
+  - Host, rack, image, boot-node and unclaimed records; allowed
+    transitions; `host_id` allocator that never reuses; event history;
+    tombstones
   - Property tests over every transition with leader changes
-  - _Requirements: 1.1-1.6_
+  - _Requirements: 1.1-1.7_
 
 - [ ] 3. Admin API, action table and CLI
   - JSON over HTTPS, SigV4, `metal:` actions, client tokens, every call
