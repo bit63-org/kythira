@@ -276,6 +276,41 @@ grants and roughly one more bundle.
 Applying this bundle to the live CI role, and the first real runs, need
 Clark's go-ahead (spec task 7).
 
+## The `kms-layers` bundle
+
+Grants what `kms-module.yml`'s `layers-on-aws` job needs
+(`.kiro/specs/kms-independent-layers/` task 7): use of one AWS KMS key,
+which an AWS Encryption SDK keyring shares with a Kythira key, and which
+Kinesis and DynamoDB's `aws` provider wraps their data keys under while
+they move between the `kythira` and `aws` providers.
+
+```sh
+scripts/ci-cloud-credentials/aws/provision-oidc-role.sh \
+    --github-org <org> --github-repo <repo> \
+    --bundles <every bundle the role already has>,kms-layers
+# The key, made once by an administrator, never by CI:
+aws kms create-key --description "kythira kms layers bundle" \
+    --tags TagKey=kythira:purpose,TagValue=kms-layers-bundle \
+    --query KeyMetadata.Arn --output text
+gh variable set AWS_KMS_LAYERS_KEY_ARN --body <that ARN>
+gh variable set REAL_CLOUD_TESTS_AWS_KMS_LAYERS_ENABLED --body true
+```
+
+The bundle runs only from a `workflow_dispatch` of `kms-module.yml` with
+that variable `true`, never on a pull request, a push or a schedule, and
+each run needs Clark's go.
+
+| `Sid` | Resource | Why |
+|---|---|---|
+| `KmsLayersTaggedKeyOnly` | this account's keys, conditioned on `aws:ResourceTag/kythira:purpose` | `GenerateDataKey`, `Encrypt` and `Decrypt` for the Encryption SDK and the `aws` provider, and `DescribeKey`, on the key the administrator tagged and nothing else. |
+
+Not granted, on purpose: `kms:CreateKey`, `kms:TagResource` and
+`kms:ScheduleKeyDeletion`. Tags given in `CreateKey` need
+`kms:TagResource`, and a `TagResource` grant would let CI tag any key in
+the account into the condition above and then use it, or with
+`ScheduleKeyDeletion` delete it. So a run creates no AWS key and has none
+to schedule for deletion; the standing key costs $1 a month.
+
 ## Instance actions are tag-scoped
 
 No bundle lets CI stop, start, terminate or retag an EC2 instance it did not
@@ -377,6 +412,7 @@ prefers spot pricing where available):
 | `ec2-quorum-manager` (10 cases, 3-9 node clusters + bastion, ~157 min total) | ≈ $0.10 - $0.30 |
 | `asg-quorum-manager` (one to three `t3.micro`s per case, every ASG at desired capacity 0 between cases) | ≈ cents; not yet measured |
 | `acm-pca` (two short-lived CAs for ~10 min plus 4 certificates; runs on both matrix legs) | ≈ $0.25 per leg; not yet measured |
+| `kms-layers` (a few dozen AWS KMS requests at $0.03 per 10,000; plus the standing key's $1 a month) | ≈ under a cent per run; the job's summary counts the Encryption SDK's requests |
 | `aws-ec2-launch-options` job, on `ec2-quorum-manager` (6 cases, a few instances each for minutes; `c5.large`/`c6g.medium` for the cluster placement group, else `t3.micro`/`t4g.micro`) | ≈ cents; not yet measured |
 
 IAM itself (roles, policies, instance profiles, the OIDC provider) carries
