@@ -1429,6 +1429,42 @@ commands:
     status: shipped
     task: 0
 
+  - name: REPLICAOF
+    id: 206
+    group: server
+    since: 5.0.0
+    arity: -3
+    flags: [admin, noscript, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 0
+
+  - name: SLAVEOF
+    id: 207
+    group: server
+    since: 1.0.0
+    arity: -3
+    flags: [admin, noscript, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 0
+
+  - name: ROLE
+    id: 208
+    group: server
+    since: 2.8.12
+    arity: 1
+    flags: [noscript, loading, stale, fast]
+    acl: [admin, fast, dangerous]
+    keys: [0, 0, 0]
+    path: L
+    status: shipped
+    task: 0
+
 # Commands removed after their id was issued: `- name: X` and `id: N` only.
   - name: KYTHIRA.CATALOG
     id: 119

@@ -1368,6 +1368,63 @@ Valkey 7.3 writes RDB 11), and `80` or `11` for Valkey 9 (ElastiCache's
 Valkey 9.1 writes 80). Restoring into the managed services from Kythira
 exports is exercised by the real-cloud bundle (task 10), not by CI.
 
+### Replicating from a Redis primary
+
+`REPLICAOF host port` (or `SLAVEOF`) makes the cluster a replica of a
+self-managed Redis or Valkey primary, as `redis-server` does:
+
+    REPLICAOF host port [USER name] [PASSWORD secret]
+              [TLS [CACERT file] [CERT file KEY file]]
+    REPLICAOF NO ONE
+
+Redis reads the primary's credentials from `masteruser`/`masterauth` and
+TLS from `tls-replication`; Kythira takes them on the command until
+credentials by reference arrive (redis-migration-tooling task 8). The
+password is held in memory for the job's life and never written to its
+record; certificate files come from the migration directory. The managed
+services (ElastiCache, MemoryDB) refuse `PSYNC`; use an RDB file or bulk
+copy for them.
+
+- The front end runs it as a migration job (`replicate-in`, visible in
+  `KYTHIRA.MIGRATE STATUS`): it sends `PING`, `AUTH`, `REPLCONF
+  listening-port`, `REPLCONF capa eof capa psync2` and `PSYNC ? -1`, loads
+  the snapshot through the RDB importer (both the `$<length>` and the
+  disk-less `$EOF:` framings), then applies the command stream as the
+  operator who ran `REPLICAOF`. Keys the snapshot does not hold are left
+  as they were: run `FLUSHALL` first for an exact copy.
+- `SELECT` follows the stream; only database 0 exists, so commands for
+  other databases are counted (`commands-other-db`) and left. A
+  `MULTI`/`EXEC` block applies as one transaction with transactions on;
+  with them off it applies command by command when one group holds every
+  key, and a block spanning groups fails the job with `CROSSSLOT` (the
+  cluster stays read-only until `REPLICAOF NO ONE`). A command Kythira
+  refuses (a sorted set, a stream, a module type) is counted as
+  `commands-failed` and named in the job's refusals, as a Redis replica
+  logs and skips such errors.
+- The worker sends `REPLCONF ACK <offset>` every second and answers
+  `REPLCONF GETACK`, so the primary's `INFO replication` and `WAIT` see
+  Kythira's applied offset. The offset and replication id are recorded in
+  the job every second; a lost link is retried with backoff (half a
+  second doubling to thirty) and resumes with `PSYNC <replid> <offset+1>`,
+  falling back to a full sync when the primary no longer holds that
+  offset.
+- While the job is active the front end refuses client writes with
+  `-READONLY You can't write against a read only replica.` and does not
+  sweep expired keys (reads still hide them; the primary's `DEL`s remove
+  them). `INFO replication` and `ROLE` report `slave`, the primary, the
+  link state, `master_last_io_seconds_ago` and the offset, with
+  `kythira_replication_*` fields for the job, its command count and its
+  full and partial syncs.
+- `REPLICAOF NO ONE` stops the worker after the command it is applying,
+  ends the job as `done`, restarts sweeps and makes the cluster writable.
+  `REPLICAOF` of another primary does the same first.
+
+Until the catalog group holds migration jobs, the replica state is the
+front end's that ran `REPLICAOF`: other front ends stay writable and keep
+sweeping, so point clients at that gateway (or keep them away) while
+replicating, and a gateway restart needs `REPLICAOF` again. A source Redis
+Cluster (one stream per primary) is a follow-up.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with

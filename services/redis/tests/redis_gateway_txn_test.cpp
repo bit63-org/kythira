@@ -29,6 +29,7 @@
 #include <raft/persistence.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <kythira/redis/redis_rdb_file.hpp>
 #include <raft/txn_state_machine.hpp>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
@@ -1057,6 +1058,83 @@ BOOST_AUTO_TEST_CASE(txn_resp_replies_match_the_golden_file, *boost::unit_test::
     record(farm, "farm", {"EXEC"});
 
     kythira::testing::golden::check_golden("txn_resp_replies.txt", out);
+}
+
+// redis-migration-tooling task 5: a primary's MULTI block across groups
+// replicates as one transaction when transactions are on.
+BOOST_AUTO_TEST_CASE(replicated_multi_spans_groups, *boost::unit_test::timeout(180)) {
+    using tcp = boost::asio::ip::tcp;
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+
+    // The primary: answer the handshake, send an empty snapshot, then the
+    // block, and read acknowledgements until one covers it.
+    boost::asio::io_context io;
+    tcp::acceptor acceptor(io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    BOOST_CHECK_EQUAL(
+        r.call({"REPLICAOF", "127.0.0.1", std::to_string(acceptor.local_endpoint().port())}),
+        "+OK\r\n");
+    tcp::socket sock(io);
+    acceptor.accept(sock);
+    kythira::resp_parser parser;
+    std::vector<std::vector<std::string>> pending;
+    const auto next = [&] {
+        while (pending.empty()) {
+            std::array<char, 4096> chunk{};
+            const auto n = sock.read_some(boost::asio::buffer(chunk));
+            for (auto& cmd : parser.consume(std::string_view(chunk.data(), n))) {
+                pending.push_back(std::move(cmd._argv));
+            }
+        }
+        auto out = std::move(pending.front());
+        pending.erase(pending.begin());
+        return out;
+    };
+    const auto send = [&](const std::string& bytes) {
+        boost::asio::write(sock, boost::asio::buffer(bytes));
+    };
+    for (;;) {
+        const auto argv = next();
+        if (argv.front() == "PSYNC") {
+            break;
+        }
+        send(argv.front() == "PING" ? "+PONG\r\n" : "+OK\r\n");
+    }
+    kythira::rdb_string_sink snapshot;
+    {
+        kythira::rdb_writer w(snapshot, kythira::rdb_format{kythira::rdb_magic::redis, 11});
+        w.finish();
+    }
+    send("+FULLRESYNC " + std::string(40, 'a') + " 0\r\n$" + std::to_string(snapshot.str().size()) +
+         "\r\n" + snapshot.str());
+    const auto encode = [](const std::vector<std::string>& argv) {
+        std::string out = "*" + std::to_string(argv.size()) + "\r\n";
+        for (const auto& a : argv) {
+            out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+        }
+        return out;
+    };
+    const auto block = encode({"MULTI"}) + encode({"SET", "a/x", "1"}) + encode({"INCR", "z/n"}) +
+                       encode({"RPUSH", "a/l", "v"}) + encode({"EXEC"});
+    send(block);
+    for (;;) {
+        const auto argv = next();
+        if (argv.size() == 3 && argv[0] == "REPLCONF" && argv[1] == "ACK" &&
+            std::stoll(argv[2]) >= static_cast<std::int64_t>(block.size())) {
+            break;
+        }
+    }
+    BOOST_CHECK_EQUAL(r.call({"GET", "a/x"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "z/n"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"LLEN", "a/l"}), ":1\r\n");
+    BOOST_CHECK(starts_with(r.call({"SET", "a/y", "1"}), "-READONLY"));
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "a/y", "1"}), "+OK\r\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

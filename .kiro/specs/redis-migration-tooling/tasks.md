@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 4/16 tasks complete (phase A: 4/11, phase B: 0/5)
+## Status: 5/16 tasks complete (phase A: 5/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -58,12 +58,25 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     Valkey 7.2-9.0 (`--load-check`, every version each server reads). S3
     bucket policies in `doc/redis-gateway.md`.
 
-- [ ] 5. Inbound replication
+- [x] 5. Inbound replication
   - `REPLICAOF`/`SLAVEOF`, `psync_client`, full sync through the key
     writer, command stream, `MULTI` blocks, offsets in the catalog and
     resume, read-only mode and paused sweeps, `INFO replication`, `ROLE`,
     `REPLICAOF NO ONE`; cluster-mode sources
   - _Requirements: 5.1-5.6_
+  - Done: `redis_psync.hpp` (`redis_psync_client`, both snapshot
+    framings, stream offsets, `REPLICAOF` parser, `INFO replication`),
+    `REPLICAOF`/`SLAVEOF`/`ROLE` (ids 206-208) and the `replicate-in` job
+    in the front end; unit tests against a scripted primary, gateway tests
+    against a scripted primary and (`KYTHIRA_REDIS_SERVER`) a real one, and
+    a cross-group `MULTI` as one transaction in the transaction suite. On
+    2026-12-01 the real-server case passed against Redis 7.0, Redis 8.4
+    and Valkey 9.0 (disk-less full sync, stream, partial resync after the
+    primary dropped the link). Follow-ups: the offsets and the read-only
+    flag live in the job store and the front end that ran `REPLICAOF`
+    until the catalog backing of task 2 lands (then every gateway turns
+    read-only and stops sweeping); credentials by reference (task 8);
+    cluster-mode sources (one stream per primary).
 
 - [ ] 6. Change feed and outbound replication
   - Effects ring on data leaders (rebuilt on leader change), zero cost
