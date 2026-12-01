@@ -40,6 +40,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <poll.h>
 #include <sys/socket.h>
 #include <utility>
 #include <vector>
@@ -157,6 +158,29 @@ public:
                 _plain->async_read_some(into, done);
             }
         });
+    }
+
+    /// Whether a read would find bytes within `timeout`, without consuming
+    /// any and without failing the link when none come: a long-lived
+    /// stream (inbound replication) waits in short slices so it can send
+    /// between reads. True also for a failed link, so the read reports it.
+    /// TLS bytes already taken off the socket count; a few still in Asio's
+    /// own input buffer may wait for the next bytes on the socket.
+    [[nodiscard]] auto wait_readable(std::chrono::milliseconds timeout) -> bool {
+        if (!_healthy) {
+            return true;
+        }
+        if (_tls) {
+            SSL* ssl = _tls->native_handle();
+            if (SSL_has_pending(ssl) == 1 || BIO_ctrl_pending(SSL_get_rbio(ssl)) > 0) {
+                return true;
+            }
+        }
+        pollfd p{};
+        p.fd = lowest().native_handle();
+        p.events = POLLIN;
+        const auto ms = static_cast<int>(std::clamp<std::int64_t>(timeout.count(), 0, 60000));
+        return ::poll(&p, 1, ms) != 0;
     }
 
     [[nodiscard]] auto is_tls() const noexcept -> bool { return _tls.has_value(); }

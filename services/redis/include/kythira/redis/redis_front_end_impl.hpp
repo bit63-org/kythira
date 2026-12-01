@@ -57,6 +57,52 @@ inline auto parse_listen(const std::string& spec) -> std::pair<std::string, std:
     return {host, static_cast<std::uint16_t>(port)};
 }
 
+/// The front end's TCP/TLS link as inbound replication's byte stream
+/// (redis_psync.hpp). A read may wait a minute: a primary pings its
+/// replicas every ten seconds, so a silent minute is a dead link.
+class forward_psync_link final : public redis_psync_link {
+public:
+    explicit forward_psync_link(redis_forward_link& link) : _link(link) {}
+
+    void write(std::string_view bytes) override {
+        _link.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+        _link.write(boost::asio::buffer(bytes.data(), bytes.size()));
+    }
+
+    auto read_some(std::span<char> out) -> std::size_t override {
+        _link.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{60});
+        return _link.read_some(boost::asio::buffer(out.data(), out.size()));
+    }
+
+    auto wait_readable(std::chrono::milliseconds timeout) -> bool override {
+        return _link.wait_readable(timeout);
+    }
+
+private:
+    redis_forward_link& _link;
+};
+
+/// A TLS client context for an outside primary: its certificate must chain
+/// to `CACERT` (or the system's roots) and name the host dialled.
+inline auto replica_tls_context(const redis_replicaof_options& o)
+    -> std::shared_ptr<boost::asio::ssl::context> {
+    namespace ssl = boost::asio::ssl;
+    auto ctx = std::make_shared<ssl::context>(ssl::context::tls_client);
+    ctx->set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
+                     ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
+    ctx->set_verify_mode(ssl::verify_peer);
+    if (o._ca_file.empty()) {
+        ctx->set_default_verify_paths();
+    } else {
+        ctx->load_verify_file(o._ca_file);
+    }
+    if (!o._cert_file.empty()) {
+        ctx->use_certificate_chain_file(o._cert_file);
+        ctx->use_private_key_file(o._key_file, ssl::context::pem);
+    }
+    return ctx;
+}
+
 inline auto to_bytes(std::string_view s) -> std::vector<std::byte> {
     std::vector<std::byte> out(s.size());
     if (!s.empty()) {
@@ -1068,6 +1114,16 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_data(s, cmd);
     }
 
+    // Inbound replication (task 5, Requirement 5.4): a client's write is
+    // refused, even one queued in MULTI, as a Redis replica refuses it.
+    // The stream's own session and peer gateways' internal ones pass.
+    if (_read_only_replica.load(std::memory_order_relaxed) && !s._replication && !s._internal) {
+        if (const auto* info = find_redis_command(upper);
+            info != nullptr && (info->flags & redis_command_flag::write) != 0U) {
+            return s._writer.error("READONLY You can't write against a read only replica.");
+        }
+    }
+
     if (s._txn_view != nullptr) {
         // EXEC evaluating its queue: every write is an `exec` record the
         // view takes, so the plain SET/SETEX/DEL paths and the
@@ -1403,6 +1459,12 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     }
     if (upper == "KYTHIRA.RDB") {
         return handle_rdb(s, cmd);
+    }
+    if (upper == "REPLICAOF" || upper == "SLAVEOF") {
+        return handle_replicaof(s, cmd);
+    }
+    if (upper == "ROLE") {
+        return handle_role(s, cmd);
     }
     if (upper == "KYTHIRA.FORMAT") {
         return handle_format(s, cmd);
@@ -1907,6 +1969,22 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
                 << "kythira_advisory_failures:" << _stats._advisory_failures.load() << "\r\n"
                 << "kythira_advisories_received:" << _stats._advisories_received.load() << "\r\n"
                 << "kythira_touches_dropped:" << _stats._touches_dropped.load() << "\r\n";
+        }
+    }
+    if (wanted("replication", true)) {
+        section("Replication");
+        std::optional<redis_replica_status> replica;
+        {
+            std::lock_guard lock(_replica_mutex);
+            replica = _replica;
+        }
+        if (replica) {
+            out << redis_replica_info(*replica, now_ms());
+        } else {
+            out << "role:master\r\n"
+                << "connected_slaves:0\r\n"
+                << "master_replid:" << std::string(40, '0') << "\r\n"
+                << "master_repl_offset:0\r\n";
         }
     }
     if (wanted("commandstats", false)) {
@@ -3622,7 +3700,14 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         }
 
         // Expiry: a bounded batch per tick, never the whole backlog at once.
+        // A replica leaves expired keys to its primary's DELs (task 5,
+        // Requirement 5.4); reads hide them meanwhile.
+        const bool replica = _read_only_replica.load(std::memory_order_relaxed);
         auto expired = node->with_state_machine([&](auto& sm) {
+            using entries = decltype(redis_gateway_detail::kv_of(sm).collect_expired(now, 0));
+            if (replica) {
+                return entries{};
+            }
             auto out = redis_gateway_detail::kv_of(sm).collect_expired(now, _config._sweep_batch);
             if constexpr (k_transactional) {
                 // A key a transaction holds is the transaction's to finish;
@@ -7392,6 +7477,8 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
                 run_rdb_import_job(std::move(job));
             } else if (job._kind == redis_migration_kind::rdb_export) {
                 run_rdb_export_job(std::move(job));
+            } else if (job._kind == redis_migration_kind::replicate_in) {
+                run_replicate_in_job(std::move(job));
             }
         } catch (const std::exception& e) {
             _logger.log(log_level::error, "redis migration: worker failed",
@@ -7446,7 +7533,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
         for (const auto& r : store->list()) {
             const auto& j = r._job;
             if (busy.contains(j._id) || (j._kind != redis_migration_kind::rdb_import &&
-                                         j._kind != redis_migration_kind::rdb_export)) {
+                                         j._kind != redis_migration_kind::rdb_export &&
+                                         j._kind != redis_migration_kind::replicate_in)) {
                 continue;
             }
             const bool orphaned = j._state == redis_migration_state::running &&
@@ -7454,11 +7542,20 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
             if (j._state != redis_migration_state::pending && !orphaned) {
                 continue;
             }
-            // A file job runs where its file is.
-            const auto& file =
-                j._kind == redis_migration_kind::rdb_export ? j._destination : j._source;
-            if (!std::holds_alternative<std::filesystem::path>(migration_path(file))) {
-                continue;
+            if (j._kind == redis_migration_kind::replicate_in) {
+                // Replication runs where its credentials are (task 8 moves
+                // them to a reference any worker can use).
+                std::lock_guard lock(_replica_mutex);
+                if (!_replica_credentials.contains(j._id) || _replica_stops.contains(j._id)) {
+                    continue;
+                }
+            } else {
+                // A file job runs where its file is.
+                const auto& file =
+                    j._kind == redis_migration_kind::rdb_export ? j._destination : j._source;
+                if (!std::holds_alternative<std::filesystem::path>(migration_path(file))) {
+                    continue;
+                }
             }
             if (auto claimed = redis_migration_claim(*store, j._id, migration_owner(), now,
                                                      k_migration_lease_ms)) {
@@ -7935,6 +8032,717 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_export_job(redis_migration_
                      {"refused", std::to_string(refused)},
                      {"error", error}});
         finish(error.empty() ? std::nullopt : std::optional<std::string>(error));
+    }
+}
+
+// ── Inbound replication (redis-migration-tooling task 5) ────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_role(session& s, const resp_command& cmd)
+    -> std::string {
+    if (cmd._argv.size() != 1) {
+        return s._writer.error("ERR wrong number of arguments for 'role' command");
+    }
+    if (auto e = authorize(s, "ROLE", {})) {
+        return *e;
+    }
+    std::optional<redis_replica_status> replica;
+    {
+        std::lock_guard lock(_replica_mutex);
+        replica = _replica;
+    }
+    const auto& w = s._writer;
+    if (!replica) {
+        return w.array({w.bulk("master"), w.integer(0), w.array({})});
+    }
+    return w.array({w.bulk("slave"), w.bulk(replica->_host), w.integer(replica->_port),
+                    w.bulk(replica->_state), w.integer(replica->_offset)});
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_replication(session& s, const std::string& why)
+    -> void {
+    std::string id;
+    {
+        std::lock_guard lock(_replica_mutex);
+        if (!_replica) {
+            _read_only_replica.store(false);
+            return;
+        }
+        id = _replica->_job;
+        _replica_stops.insert(id);
+    }
+    // The worker stops after the command it is applying (it looks between
+    // commands, and every second while it waits for one).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{90};
+    for (;;) {
+        bool running = false;
+        {
+            std::lock_guard lock(_migration_workers_mutex);
+            auto it = _migration_workers.find(id);
+            running = it != _migration_workers.end() && !it->second._done->load();
+        }
+        if (!running || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    // A job no worker runs (pending, paused) ends here.
+    auto store = migration_store();
+    try {
+        if (auto read = store->get(id); read && !redis_migration_finished(read->_job._state)) {
+            (void)redis_migration_apply_control(*store, id, redis_migration_control::cancel,
+                                                now_ms());
+        }
+    } catch (const std::exception& e) {
+        _logger.log(log_level::warning, "redis replication: could not end the job",
+                    {{"job", id}, {"error", e.what()}});
+    }
+    {
+        std::lock_guard lock(_replica_mutex);
+        if (_replica && _replica->_job == id) {
+            _replica.reset();
+        }
+        _replica_credentials.erase(id);
+        _replica_stops.erase(id);
+    }
+    _read_only_replica.store(false);
+    audit(s, "REPLICAOF", why + ": replication job " + id + " stopped");
+    _logger.log(log_level::info, "redis replication: stopped", {{"job", id}, {"why", why}});
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_replicaof(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto name = resp_to_upper(cmd._argv[0]);
+    if (auto e = authorize(s, name, {})) {
+        return *e;
+    }
+    if constexpr (k_string_only_store) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        auto parsed = parse_redis_replicaof(cmd._argv);
+        if (const auto* err = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*err);
+        }
+        auto& c = std::get<redis_replicaof_command>(parsed);
+        if (c._no_one) {
+            stop_replication(s, name + " NO ONE");
+            return s._writer.simple_string("OK");
+        }
+        auto& o = c._options;
+        if (is_own_endpoint(o._host, o._port)) {
+            return s._writer.error(
+                "ERR " + name +
+                " a gateway of this Kythira cluster is pointless: the keyspace is shared");
+        }
+        auto store = migration_store();
+        {
+            std::lock_guard lock(_replica_mutex);
+            if (_replica && _replica->_host == o._host && _replica->_port == o._port &&
+                !_replica_stops.contains(_replica->_job)) {
+                auto read = store->get(_replica->_job);
+                if (read && !redis_migration_finished(read->_job._state)) {
+                    return s._writer.simple_string("OK Already connected to specified master");
+                }
+            }
+        }
+        // Certificate files come from the migration directory, like files.
+        for (auto* file : {&o._ca_file, &o._cert_file, &o._key_file}) {
+            if (file->empty()) {
+                continue;
+            }
+            auto path = migration_path(*file);
+            if (const auto* err = std::get_if<std::string>(&path)) {
+                return s._writer.error(*err);
+            }
+            *file = std::get<std::filesystem::path>(path).string();
+        }
+        if (o._tls) {
+            try {
+                (void)redis_gateway_detail::replica_tls_context(o);
+            } catch (const std::exception& e) {
+                return s._writer.error(std::string("ERR TLS: ") + e.what());
+            }
+        }
+        // One primary at a time: replicating from another ends the first.
+        stop_replication(s, name + " " + o._host + ":" + std::to_string(o._port));
+
+        redis_migration_job job;
+        const auto now = now_ms();
+        {
+            static std::atomic<std::uint64_t> serial{0};
+            std::ostringstream id;
+            id << "replicate-in-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU)
+               << "-" << serial.fetch_add(1);
+            job._id = id.str();
+        }
+        job._kind = redis_migration_kind::replicate_in;
+        job._source = o._host + ":" + std::to_string(o._port);
+        job._destination = "this cluster";
+        job._operator = s._identity ? s._identity->_user : std::string{};
+        if (o._user) {
+            job._options["user"] = *o._user;
+        }
+        if (o._tls) {
+            job._options["tls"] = "1";
+        }
+        {
+            std::lock_guard lock(_replica_mutex);
+            _replica_credentials[job._id] = o;
+            redis_replica_status r;
+            r._host = o._host;
+            r._port = o._port;
+            r._job = job._id;
+            r._down_since_ms = now;
+            _replica = std::move(r);
+        }
+        _read_only_replica.store(true);
+        try {
+            if (!redis_migration_create(*store, job, now)) {
+                stop_replication(s, "job id taken");
+                return s._writer.error("ERR migration job id taken, retry");
+            }
+            auto claimed = redis_migration_claim(*store, job._id, migration_owner(), now,
+                                                 k_migration_lease_ms);
+            if (!claimed) {
+                stop_replication(s, "job not claimed");
+                return s._writer.error("ERR could not claim the new migration job");
+            }
+            audit(s, name, job._source + " as job " + job._id);
+            _logger.log(log_level::info, "redis migration: job created",
+                        {{"job", job._id},
+                         {"kind", redis_migration_kind_name(job._kind)},
+                         {"source", job._source},
+                         {"destination", job._destination},
+                         {"operator", job._operator}});
+            start_migration_worker(std::move(*claimed));
+        } catch (const std::exception& e) {
+            stop_replication(s, "job store failed");
+            return s._writer.error(std::string("ERR migration job store: ") + e.what());
+        }
+        return s._writer.simple_string("OK");
+    }
+}
+
+/// One inbound replication job. It connects, authenticates and asks for the
+/// stream after its recorded offset (a full sync the first time, or when
+/// the primary no longer holds that offset), loads a snapshot through the
+/// key writer, then applies the stream command by command as the job's
+/// operator, acknowledging the offset every second. A lost link is retried
+/// with backoff, resuming with PSYNC; the offset and replication id are
+/// recorded under the job's lease every second.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migration_job job) -> void {
+    if constexpr (k_string_only_store) {
+        return;
+    } else {
+        auto store = migration_store();
+        const auto epoch = job._lease._epoch;
+        const auto finish = [&](std::optional<std::string> error) {
+            try {
+                redis_migration_finish(*store, job._id, epoch, now_ms(), std::move(error));
+            } catch (const redis_migration_lease_lost&) {
+            }
+        };
+        const auto status = [&](auto&& change) {
+            std::lock_guard lock(_replica_mutex);
+            if (_replica && _replica->_job == job._id) {
+                change(*_replica);
+            }
+        };
+        // The cluster stays read-only after a failure, until REPLICAOF NO
+        // ONE: writes there would fork it from its primary.
+        const auto epilogue = [&] {
+            std::optional<redis_migration_state> state;
+            try {
+                if (auto read = store->get(job._id)) {
+                    state = read->_job._state;
+                }
+            } catch (const std::exception&) {
+            }
+            std::lock_guard lock(_replica_mutex);
+            if (!state || !redis_migration_finished(*state)) {
+                return;
+            }
+            _replica_credentials.erase(job._id);
+            if (*state == redis_migration_state::failed) {
+                if (_replica && _replica->_job == job._id) {
+                    _replica->_link_up = false;
+                    _replica->_state = "connect";
+                }
+                return;
+            }
+            if (_replica && _replica->_job == job._id) {
+                _replica.reset();
+                _read_only_replica.store(false);
+            }
+        };
+        auto identity = _acl.identity_of(job._operator);
+        redis_replicaof_options opt;
+        bool have_credentials = false;
+        {
+            std::lock_guard lock(_replica_mutex);
+            if (auto it = _replica_credentials.find(job._id); it != _replica_credentials.end()) {
+                opt = it->second;
+                have_credentials = true;
+            }
+        }
+        if (!identity || !have_credentials) {
+            finish(!identity ? "the operator '" + job._operator + "' no longer exists"
+                             : std::string("the primary's credentials are gone; REPLICAOF again"));
+            epilogue();
+            return;
+        }
+        std::shared_ptr<boost::asio::ssl::context> tls;
+        if (opt._tls) {
+            try {
+                tls = redis_gateway_detail::replica_tls_context(opt);
+            } catch (const std::exception& e) {
+                finish(std::string("TLS: ") + e.what());
+                epilogue();
+                return;
+            }
+        }
+        std::uint16_t listening_port = 0;
+        try {
+            if (!_config._listen.empty()) {
+                listening_port = redis_gateway_detail::parse_listen(_config._listen).second;
+            }
+        } catch (const std::exception&) {
+        }
+
+        session rs;
+        rs._identity = identity;
+        rs._source = "replication:" + job._id;
+        rs._replication = true;
+
+        std::string replid;
+        if (auto it = job._options.find("master-replid"); it != job._options.end()) {
+            replid = it->second;
+        }
+        std::int64_t applied = replid.empty() ? -1 : static_cast<std::int64_t>(job._position);
+        auto counts = job._counts;
+        auto refusals = job._refusals;
+        constexpr std::size_t k_refusals_kept = 100;
+        status([&](redis_replica_status& r) {
+            r._replid = replid;
+            r._offset = applied;
+            r._commands = counts["commands-applied"];
+            r._full_syncs = counts["full-syncs"];
+            r._partial_syncs = counts["partial-syncs"];
+        });
+
+        enum class stop_reason : std::uint8_t {
+            signalled,
+            stopping,
+            no_one
+        };
+        struct stop_now {
+            stop_reason _why;
+        };
+        struct job_failure {
+            std::string _what;
+        };
+        std::uint64_t last_record = 0;
+        const auto record = [&](bool force) {
+            const auto now = now_ms();
+            if (!force && now < last_record + 1000) {
+                return;
+            }
+            last_record = now;
+            const auto signal = redis_migration_record(
+                *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
+                    j._position = applied < 0 ? 0 : static_cast<std::uint64_t>(applied);
+                    if (replid.empty()) {
+                        j._options.erase("master-replid");
+                    } else {
+                        j._options["master-replid"] = replid;
+                    }
+                    j._counts = counts;
+                    j._refusals = refusals;
+                });
+            if (signal != redis_migration_signal::carry_on) {
+                throw stop_now{stop_reason::signalled};
+            }
+        };
+        const auto check_stop = [&] {
+            if (_migration_stopping.load() || !_running.load()) {
+                throw stop_now{stop_reason::stopping};
+            }
+            std::lock_guard lock(_replica_mutex);
+            if (_replica_stops.contains(job._id)) {
+                throw stop_now{stop_reason::no_one};
+            }
+        };
+        const auto refuse = [&](const std::vector<std::string>& argv, std::string_view why) {
+            ++counts["commands-failed"];
+            if (refusals.size() < k_refusals_kept) {
+                refusals.push_back("0 " + (argv.size() > 1 ? argv[1] : std::string("-")) +
+                                   " error " + argv[0] + ": " + std::string(why));
+            }
+        };
+        const auto error_text = [](const std::string& reply) {
+            return reply.size() >= 3 ? reply.substr(1, reply.size() - 3) : reply;
+        };
+        const auto retryable = [](const std::string& reply) {
+            return reply.starts_with('-') &&
+                   (reply.find("retry") != std::string::npos || reply.starts_with("-TRYAGAIN") ||
+                    reply.starts_with("-LOADING") || reply.starts_with("-CLUSTERDOWN"));
+        };
+        // One command as the operator, retried while the cluster says so
+        // (a leader moving, a group splitting).
+        const auto run_one = [&](const std::vector<std::string>& argv) {
+            resp_command c;
+            c._argv = argv;
+            const auto upper = resp_to_upper(argv[0]);
+            std::string reply;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds{50 << std::min(attempt, 5)});
+                }
+                reply = execute_command(rs, upper, c);
+                if (!retryable(reply)) {
+                    break;
+                }
+            }
+            return reply;
+        };
+        const auto apply = [&](const std::vector<std::string>& argv) {
+            const auto reply = run_one(argv);
+            if (reply.starts_with('-')) {
+                refuse(argv, error_text(reply));
+            } else {
+                ++counts["commands-applied"];
+            }
+        };
+        // The keys a command names, from the registry's key positions.
+        const auto keys_of = [](const std::vector<std::string>& argv) {
+            std::vector<std::string> keys;
+            const auto* info = find_redis_command(resp_to_upper(argv[0]));
+            if (info == nullptr || info->first_key <= 0) {
+                return keys;
+            }
+            const auto argc = static_cast<int>(argv.size());
+            const int last = info->last_key < 0 ? argc + info->last_key : info->last_key;
+            const int step = std::max<int>(info->step, 1);
+            for (int i = info->first_key; i <= last && i < argc; i += step) {
+                keys.push_back(argv[static_cast<std::size_t>(i)]);
+            }
+            return keys;
+        };
+        // A MULTI block: one transaction when transactions are on;
+        // otherwise its commands one by one, which keeps the block whole
+        // only when one group holds every key (Requirement 5.2).
+        const auto apply_block = [&](const std::vector<std::vector<std::string>>& block) {
+            if (block.empty()) {
+                return;
+            }
+            if (!_config._transactions) {
+                std::set<group_id_type> groups;
+                for (const auto& argv : block) {
+                    for (const auto& key : keys_of(argv)) {
+                        if (auto desc = _data.route(key)) {
+                            groups.insert(desc->group_id());
+                        }
+                    }
+                }
+                if (groups.size() > 1) {
+                    throw job_failure{"CROSSSLOT the primary's MULTI block at offset " +
+                                      std::to_string(applied) +
+                                      " spans several Kythira groups and transactions are off"};
+                }
+                for (const auto& argv : block) {
+                    apply(argv);
+                }
+                return;
+            }
+            std::string reply;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds{50 << std::min(attempt, 5)});
+                }
+                resp_command multi;
+                multi._argv = {"MULTI"};
+                (void)execute_command(rs, "MULTI", multi);
+                for (const auto& argv : block) {
+                    resp_command c;
+                    c._argv = argv;
+                    (void)execute_command(rs, resp_to_upper(argv[0]), c);
+                }
+                resp_command exec;
+                exec._argv = {"EXEC"};
+                reply = execute_command(rs, "EXEC", exec);
+                if (!retryable(reply)) {
+                    break;
+                }
+            }
+            auto tree = parse_resp2_reply(reply);
+            if (!tree || tree->_kind != redis_reply_kind::array) {
+                const auto why = tree ? tree->_text : std::string("unreadable EXEC reply");
+                for (const auto& argv : block) {
+                    refuse(argv, why);
+                }
+                return;
+            }
+            for (std::size_t i = 0; i < block.size(); ++i) {
+                if (i < tree->_elements.size() && tree->_elements[i].is_error()) {
+                    refuse(block[i], tree->_elements[i]._text);
+                } else {
+                    ++counts["commands-applied"];
+                }
+            }
+        };
+
+        std::uint64_t backoff_ms = 0;
+        int failed_syncs = 0;
+        try {
+            for (;;) {
+                check_stop();
+                record(false);
+                std::string link_error;
+                try {
+                    status([&](redis_replica_status& r) { r._state = "connecting"; });
+                    redis_forward_link link(tls);
+                    link.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+                    link.connect(opt._host, opt._port);
+                    redis_gateway_detail::forward_psync_link stream(link);
+                    redis_psync_client client(stream);
+                    const auto start = client.handshake(opt, listening_port, replid, applied);
+                    if (start._full) {
+                        status([&](redis_replica_status& r) { r._state = "sync"; });
+                        // A crash while the snapshot loads must sync again.
+                        replid.clear();
+                        applied = -1;
+                        ++counts["full-syncs"];
+                        record(true);
+                        redis_rdb_import_options iopt;
+                        iopt._source = job._source;
+                        migration_sink sink(*this, rs);
+                        redis_key_writer_options w;
+                        w._max_value_bytes = _config._max_value_bytes;
+                        w._max_collection_elements = _config._max_collection_elements;
+                        w._max_collection_bytes = _config._max_collection_bytes;
+                        if constexpr (k_transactional) {
+                            w._transactional = _config._transactions;
+                        }
+                        const auto base = counts;
+                        const auto merge = [&](const redis_key_writer_counts& c) {
+                            counts = base;
+                            for (const auto& [k, v] : redis_rdb_import_counts(c, 0, 0, 0)) {
+                                counts["sync." + k] = v;
+                            }
+                        };
+                        auto result = redis_rdb_import(
+                            client.rdb(), sink, iopt, w, 0, [this] { return now_ms(); },
+                            [&](const redis_key_writer_checkpoint&,
+                                const redis_key_writer_counts& c) {
+                                check_stop();
+                                merge(c);
+                                record(false);
+                            },
+                            [&] {
+                                check_stop();
+                                record(false);
+                            });
+                        merge(result._counts);
+                        for (const auto& r : result._refusals) {
+                            if (refusals.size() >= k_refusals_kept) {
+                                break;
+                            }
+                            refusals.push_back(redis_refusal_line(r));
+                        }
+                        if (!result._error.empty()) {
+                            if (++failed_syncs >= 5) {
+                                throw job_failure{"full sync: " + result._error};
+                            }
+                            throw redis_psync_error("full sync: " + result._error, true);
+                        }
+                        client.finish_rdb();
+                        failed_syncs = 0;
+                        replid = start._replid;
+                        applied = start._offset;
+                        record(true);
+                    } else {
+                        ++counts["partial-syncs"];
+                        replid = start._replid;
+                    }
+                    backoff_ms = 0;
+                    status([&](redis_replica_status& r) {
+                        r._state = "connected";
+                        r._link_up = true;
+                        r._replid = replid;
+                        r._offset = applied;
+                        r._last_io_ms = now_ms();
+                        r._last_error.clear();
+                        r._full_syncs = counts["full-syncs"];
+                        r._partial_syncs = counts["partial-syncs"];
+                    });
+                    _logger.log(log_level::info, "redis replication: streaming",
+                                {{"job", job._id},
+                                 {"primary", job._source},
+                                 {"full", start._full ? "yes" : "no"},
+                                 {"offset", std::to_string(applied)}});
+                    // The stream. Offsets move once a command is applied; a
+                    // MULTI block's move at its EXEC, so a link lost inside
+                    // a block resumes before it.
+                    std::int64_t db = 0;
+                    bool in_multi = false;
+                    std::vector<std::vector<std::string>> block;
+                    std::int64_t block_bytes = 0;
+                    auto last_ack = std::chrono::steady_clock::now();
+                    client.ack(applied);
+                    for (;;) {
+                        check_stop();
+                        const auto since = std::chrono::steady_clock::now() - last_ack;
+                        const auto wait = since >= std::chrono::seconds{1}
+                                              ? std::chrono::milliseconds{0}
+                                              : std::chrono::ceil<std::chrono::milliseconds>(
+                                                    std::chrono::seconds{1} - since);
+                        auto cmd = client.next(wait);
+                        if (std::chrono::steady_clock::now() - last_ack >=
+                            std::chrono::seconds{1}) {
+                            client.ack(applied);
+                            last_ack = std::chrono::steady_clock::now();
+                            record(false);
+                            status([&](redis_replica_status& r) {
+                                r._offset = applied;
+                                r._commands = counts["commands-applied"];
+                            });
+                        }
+                        if (!cmd) {
+                            continue;
+                        }
+                        const auto bytes = static_cast<std::int64_t>(cmd->_bytes);
+                        auto& argv = cmd->_argv;
+                        switch (redis_psync_classify(argv)) {
+                            case redis_psync_action::skip:
+                                (in_multi ? block_bytes : applied) += bytes;
+                                break;
+                            case redis_psync_action::getack:
+                                client.ack(applied);
+                                last_ack = std::chrono::steady_clock::now();
+                                (in_multi ? block_bytes : applied) += bytes;
+                                break;
+                            case redis_psync_action::select:
+                                db = 0;
+                                if (argv.size() == 2) {
+                                    (void)std::from_chars(argv[1].data(),
+                                                          argv[1].data() + argv[1].size(), db);
+                                }
+                                (in_multi ? block_bytes : applied) += bytes;
+                                break;
+                            case redis_psync_action::multi:
+                                in_multi = true;
+                                block.clear();
+                                block_bytes = bytes;
+                                break;
+                            case redis_psync_action::exec:
+                                if (in_multi) {
+                                    if (db == 0) {
+                                        apply_block(block);
+                                    } else {
+                                        counts["commands-other-db"] += block.size();
+                                    }
+                                    ++counts["transactions"];
+                                    applied += block_bytes;
+                                    in_multi = false;
+                                    block.clear();
+                                    block_bytes = 0;
+                                }
+                                applied += bytes;
+                                break;
+                            case redis_psync_action::apply:
+                                if (in_multi) {
+                                    block.push_back(std::move(argv));
+                                    block_bytes += bytes;
+                                    break;
+                                }
+                                if (db == 0) {
+                                    apply(argv);
+                                } else {
+                                    ++counts["commands-other-db"];
+                                }
+                                applied += bytes;
+                                break;
+                        }
+                        status([&](redis_replica_status& r) {
+                            r._last_io_ms = now_ms();
+                            r._offset = applied;
+                        });
+                    }
+                } catch (const redis_psync_error& e) {
+                    if (!e.retry()) {
+                        throw job_failure{e.what()};
+                    }
+                    link_error = e.what();
+                } catch (const stop_now&) {
+                    throw;
+                } catch (const job_failure&) {
+                    throw;
+                } catch (const redis_migration_lease_lost&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    link_error = e.what();
+                }
+                const auto now = now_ms();
+                status([&](redis_replica_status& r) {
+                    if (r._link_up || r._down_since_ms == 0) {
+                        r._down_since_ms = now;
+                    }
+                    r._link_up = false;
+                    r._state = "connect";
+                    r._last_error = link_error;
+                    r._offset = applied;
+                });
+                _logger.log(log_level::warning, "redis replication: link down",
+                            {{"job", job._id},
+                             {"primary", job._source},
+                             {"error", link_error},
+                             {"offset", std::to_string(applied)}});
+                // Back off, half a second doubling to half a minute, still
+                // renewing the lease and answering a stop.
+                backoff_ms = std::clamp<std::uint64_t>(backoff_ms * 2, 500, 30000);
+                const auto until =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds{backoff_ms};
+                while (std::chrono::steady_clock::now() < until) {
+                    check_stop();
+                    record(false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                }
+            }
+        } catch (const stop_now& stop) {
+            if (stop._why == stop_reason::stopping) {
+                redis_migration_release(*store, job._id, epoch, now_ms());
+                return;
+            }
+            if (stop._why == stop_reason::no_one) {
+                try {
+                    record(true);
+                } catch (const stop_now&) {
+                } catch (const redis_migration_lease_lost&) {
+                }
+                finish(std::nullopt);
+            }
+            _logger.log(log_level::info, "redis replication: ended",
+                        {{"job", job._id}, {"offset", std::to_string(applied)}});
+        } catch (const job_failure& f) {
+            try {
+                record(true);
+            } catch (const stop_now&) {
+            } catch (const redis_migration_lease_lost&) {
+            }
+            status([&](redis_replica_status& r) { r._last_error = f._what; });
+            _logger.log(log_level::error, "redis replication: failed",
+                        {{"job", job._id}, {"error", f._what}});
+            finish(f._what);
+        } catch (const redis_migration_lease_lost&) {
+            _logger.log(log_level::warning, "redis migration: lease lost", {{"job", job._id}});
+            return;
+        }
+        epilogue();
     }
 }
 

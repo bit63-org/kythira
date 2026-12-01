@@ -73,12 +73,14 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -87,6 +89,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -3233,6 +3236,304 @@ BOOST_AUTO_TEST_CASE(rdb_export_round_trip, *boost::unit_test::timeout(240)) {
         fs::copy(dir / "out", keep,
                  fs::copy_options::overwrite_existing | fs::copy_options::recursive);
     }
+}
+
+// redis-migration-tooling task 5: inbound replication (REPLICAOF).
+namespace {
+/// A scripted Redis primary: it answers a replica's handshake, then sends
+/// whatever the test gives it, and reads the replica's acknowledgements.
+class fake_primary {
+public:
+    using tcp = boost::asio::ip::tcp;
+
+    fake_primary() : _acceptor(_io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)) {}
+
+    [[nodiscard]] auto port() const -> std::uint16_t { return _acceptor.local_endpoint().port(); }
+
+    /// Take the replica's next connection and answer up to its PSYNC,
+    /// which is returned unanswered.
+    auto accept() -> std::vector<std::string> {
+        _sock.emplace(_io);
+        _acceptor.accept(*_sock);
+        _parser = kythira::resp_parser{};
+        _pending.clear();
+        for (;;) {
+            auto argv = read_command();
+            const auto name = kythira::resp_to_upper(argv.front());
+            if (name == "PSYNC") {
+                return argv;
+            }
+            send(name == "PING" ? "+PONG\r\n" : "+OK\r\n");
+        }
+    }
+
+    void send(const std::string& bytes) { boost::asio::write(*_sock, boost::asio::buffer(bytes)); }
+
+    /// The replica's next command.
+    auto read_command() -> std::vector<std::string> {
+        while (_pending.empty()) {
+            std::array<char, 4096> chunk{};
+            const auto n = _sock->read_some(boost::asio::buffer(chunk));
+            for (auto& c : _parser.consume(std::string_view(chunk.data(), n))) {
+                _pending.push_back(std::move(c._argv));
+            }
+        }
+        auto out = std::move(_pending.front());
+        _pending.erase(_pending.begin());
+        return out;
+    }
+
+    /// The first `REPLCONF ACK` at or past `offset`.
+    auto wait_ack(std::int64_t offset) -> std::int64_t {
+        for (;;) {
+            auto argv = read_command();
+            if (argv.size() == 3 && kythira::resp_iequals(argv[0], "REPLCONF") &&
+                kythira::resp_iequals(argv[1], "ACK") && std::stoll(argv[2]) >= offset) {
+                return std::stoll(argv[2]);
+            }
+        }
+    }
+
+    void drop() {
+        boost::system::error_code ec;
+        (void)_sock->shutdown(tcp::socket::shutdown_both, ec);
+        (void)_sock->close(ec);
+    }
+
+private:
+    boost::asio::io_context _io;
+    tcp::acceptor _acceptor;
+    std::optional<tcp::socket> _sock;
+    kythira::resp_parser _parser;
+    std::vector<std::vector<std::string>> _pending;
+};
+
+auto info_field(const std::string& info, std::string_view name) -> std::string {
+    const auto at = info.find("\n" + std::string(name) + ":");
+    if (at == std::string::npos) {
+        return {};
+    }
+    const auto from = at + name.size() + 2;
+    return info.substr(from, info.find('\r', from) - from);
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(replicate_in_from_a_primary, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    redis_gateway_config cfg;
+    auto c = typed_cluster(cfg);
+    const auto node = c->leader_of(k_sccache_group);
+    resp_client r(c->port(node));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto info = [&] { return bulk_body(r.call({"INFO", "replication"})); };
+    const auto status = [&](const std::string& id) {
+        auto tree = kythira::parse_resp2_reply(r.call({"KYTHIRA.MIGRATE", "STATUS", id}));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "h"}),
+                      "-ERR wrong number of arguments for 'replicaof' command\r\n");
+    BOOST_CHECK_EQUAL(r.call({"ROLE"}), "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(info_field(info(), "role"), "master");
+    BOOST_CHECK(r.call({"REPLICAOF", "127.0.0.1", std::to_string(c->port(node))})
+                    .starts_with("-ERR REPLICAOF a gateway of this Kythira cluster"));
+    // A key the primary does not hold stays: a full sync replaces keys, it
+    // does not empty the cluster first.
+    BOOST_CHECK_EQUAL(r.call({"SET", "local:keep", "1"}), "+OK\r\n");
+
+    fake_primary p;
+    BOOST_CHECK_EQUAL(r.call({"SLAVEOF", "127.0.0.1", std::to_string(p.port())}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "127.0.0.1", std::to_string(p.port())}),
+                      "+OK Already connected to specified master\r\n");
+    const std::vector<std::string> first_psync{"PSYNC", "?", "-1"};
+    BOOST_CHECK(p.accept() == first_psync);
+    std::ifstream in(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-8.4.rdb",
+                     std::ios::binary);
+    const std::string rdb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string replid = "1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c";
+    p.send("+FULLRESYNC " + replid + " 100\r\n\n$" + std::to_string(rdb.size()) + "\r\n" + rdb);
+    BOOST_CHECK_EQUAL(p.wait_ack(100), 100);
+
+    // Client writes are refused; reads work.
+    BOOST_CHECK_EQUAL(r.call({"SET", "x", "1"}),
+                      "-READONLY You can't write against a read only replica.\r\n");
+    BOOST_CHECK_EQUAL(r.call({"GET", "local:keep"}), bulk("1"));
+
+    const auto e = resp_client::encode;
+    const auto getack = e({"REPLCONF", "GETACK", "*"});
+    const auto stream = e({"SELECT", "0"}) + e({"SET", "rep:a", "1"}) + e({"MULTI"}) +
+                        e({"SET", "rep:b", "2"}) + e({"INCR", "rep:n"}) + e({"EXEC"}) +
+                        e({"SELECT", "3"}) + e({"SET", "rep:other", "1"}) + e({"SELECT", "0"}) +
+                        e({"DEL", "s:short"}) + e({"PING"}) + getack;
+    p.send(stream);
+    const auto offset = 100 + static_cast<std::int64_t>(stream.size());
+    // GETACK is answered with the offset before it.
+    BOOST_CHECK_EQUAL(p.wait_ack(offset - static_cast<std::int64_t>(getack.size())),
+                      offset - static_cast<std::int64_t>(getack.size()));
+    BOOST_CHECK_EQUAL(p.wait_ack(offset), offset);
+    BOOST_CHECK_EQUAL(r.call({"GET", "rep:a"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "rep:b"}), bulk("2"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "rep:n"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "rep:other"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "s:short"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "local:keep"}), ":1\r\n");
+
+    auto text = info();
+    BOOST_CHECK_EQUAL(info_field(text, "role"), "slave");
+    BOOST_CHECK_EQUAL(info_field(text, "master_port"), std::to_string(p.port()));
+    BOOST_CHECK_EQUAL(info_field(text, "master_link_status"), "up");
+    BOOST_CHECK_EQUAL(info_field(text, "master_replid"), replid);
+    BOOST_CHECK_EQUAL(info_field(text, "slave_repl_offset"), std::to_string(offset));
+    BOOST_CHECK(r.call({"ROLE"}).starts_with("*5\r\n$5\r\nslave\r\n$9\r\n127.0.0.1\r\n"));
+    const auto job = info_field(text, "kythira_replication_job");
+    BOOST_CHECK(job.starts_with("replicate-in-"));
+
+    // A lost link resumes with PSYNC after the last applied byte.
+    p.drop();
+    const std::vector<std::string> resume{"PSYNC", replid, std::to_string(offset + 1)};
+    BOOST_CHECK(p.accept() == resume);
+    const auto more = e({"SET", "rep:c", "3"});
+    p.send("+CONTINUE\r\n" + more);
+    const auto offset2 = offset + static_cast<std::int64_t>(more.size());
+    BOOST_CHECK_EQUAL(p.wait_ack(offset2), offset2);
+    BOOST_CHECK_EQUAL(r.call({"GET", "rep:c"}), bulk("3"));
+
+    auto st = status(job);
+    BOOST_CHECK_EQUAL(status_field(st, "kind")->_text, "replicate-in");
+    BOOST_CHECK_EQUAL(status_field(st, "state")->_text, "running");
+    BOOST_CHECK_EQUAL(status_count(st, "full-syncs"), 1);
+    BOOST_CHECK_EQUAL(status_count(st, "partial-syncs"), 1);
+    BOOST_CHECK_EQUAL(status_count(st, "transactions"), 1);
+    BOOST_CHECK_EQUAL(status_count(st, "commands-other-db"), 1);
+    BOOST_CHECK_GE(status_count(st, "commands-applied"), 5);
+    BOOST_CHECK_GT(status_count(st, "sync.keys-written"), 10);
+
+    if (!cfg._transactions) {
+        // A block across groups cannot apply whole without transactions:
+        // the job fails and the cluster stays read-only until NO ONE.
+        p.send(e({"MULTI"}) + e({"SET", "a:x", "1"}) + e({"SET", "z:y", "1"}) + e({"EXEC"}));
+        for (int i = 0; i < 500 && status_field(status(job), "state")->_text != "failed"; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        st = status(job);
+        BOOST_CHECK_EQUAL(status_field(st, "state")->_text, "failed");
+        BOOST_CHECK(status_field(st, "error")->_text.starts_with("CROSSSLOT"));
+        BOOST_CHECK_EQUAL(r.call({"EXISTS", "a:x"}), ":0\r\n");
+        BOOST_CHECK(r.call({"SET", "x", "1"}).starts_with("-READONLY"));
+        BOOST_CHECK_EQUAL(info_field(info(), "master_link_status"), "down");
+    }
+
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "x", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"ROLE"}), "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
+    BOOST_CHECK_EQUAL(info_field(info(), "role"), "master");
+    if (cfg._transactions) {
+        BOOST_CHECK_EQUAL(status_field(status(job), "state")->_text, "done");
+    }
+}
+
+// The same against a real redis-server when KYTHIRA_REDIS_SERVER names one
+// (a disk-less sync, Redis's default, and a partial resync after the
+// primary drops the link).
+BOOST_AUTO_TEST_CASE(replicate_in_from_redis_server, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    const char* bin = std::getenv("KYTHIRA_REDIS_SERVER");
+    if (bin == nullptr || *bin == '\0') {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
+        return;
+    }
+    const auto port = kythira::testing::free_port();
+    const auto pid = ::fork();
+    BOOST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        const auto p = std::to_string(port);
+        ::execlp(bin, bin, "--port", p.c_str(), "--bind", "127.0.0.1", "--save", "", "--appendonly",
+                 "no", "--repl-diskless-sync-delay", "0", static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    struct reaper {
+        pid_t _pid;
+        ~reaper() {
+            ::kill(_pid, SIGTERM);
+            int st = 0;
+            ::waitpid(_pid, &st, 0);
+        }
+    } guard{pid};
+    std::unique_ptr<resp_client> src;
+    for (int i = 0; i < 200 && !src; ++i) {
+        try {
+            src = std::make_unique<resp_client>(port);
+        } catch (const std::exception&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+    }
+    BOOST_REQUIRE(src);
+    BOOST_CHECK_EQUAL(src->call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"HSET", "h", "f", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src->call({"RPUSH", "l", "x", "y"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src->call({"ZADD", "z", "1", "m"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SET", "ttl", "v", "PX", "100000000"}), "+OK\r\n");
+
+    auto c = typed_cluster();
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto wait_for = [&](const std::vector<std::string>& argv, const std::string& want) {
+        std::string got;
+        for (int i = 0; i < 1000; ++i) {
+            got = r.call(argv);
+            if (got == want) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        return got;
+    };
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "127.0.0.1", std::to_string(port)}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(wait_for({"GET", "s"}, bulk("1")), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"HGET", "h", "f"}), bulk("v"));
+    BOOST_CHECK_EQUAL(r.call({"SCARD", "set"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"LRANGE", "l", "0", "-1"}), "*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "z"}), ":0\r\n");  // sorted sets wait for Kythira
+    BOOST_CHECK(r.call({"PTTL", "ttl"}) != ":-1\r\n");
+
+    // The stream: a transaction (its keys in one group, since transactions
+    // are off here), a delete, an expiry, a hash field.
+    BOOST_CHECK_EQUAL(src->call({"MULTI"}), "+OK\r\n");
+    (void)src->call({"INCR", "n"});
+    (void)src->call({"RPUSH", "q", "w"});
+    BOOST_CHECK(src->call({"EXEC"}).starts_with("*2"));
+    BOOST_CHECK_EQUAL(src->call({"DEL", "set"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"EXPIRE", "s", "1000"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"HSET", "h", "g", "w"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(wait_for({"HGET", "h", "g"}, bulk("w")), bulk("w"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "n"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"LRANGE", "q", "0", "-1"}), "*1\r\n$1\r\nw\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "set"}), ":0\r\n");
+    const auto ttl = r.call({"TTL", "s"});
+    BOOST_CHECK(ttl == ":1000\r\n" || ttl == ":999\r\n");
+
+    // The primary drops its replica; it comes back with a partial resync.
+    BOOST_CHECK(src->call({"CLIENT", "KILL", "TYPE", "replica"}).starts_with(":"));
+    BOOST_CHECK_EQUAL(src->call({"SET", "after", "kill"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(wait_for({"GET", "after"}, bulk("kill")), bulk("kill"));
+    const auto text = bulk_body(r.call({"INFO", "replication"}));
+    BOOST_CHECK_EQUAL(info_field(text, "kythira_replication_full_syncs"), "1");
+    BOOST_CHECK_EQUAL(info_field(text, "kythira_replication_partial_syncs"), "1");
+    // Kythira's acknowledged offset is the primary's.
+    const auto src_info = bulk_body(src->call({"INFO", "replication"}));
+    BOOST_CHECK_EQUAL(info_field(src_info, "connected_slaves"), "1");
+
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "s", "mine"}), "+OK\r\n");
 }
 
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
