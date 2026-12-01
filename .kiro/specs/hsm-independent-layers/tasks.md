@@ -95,6 +95,9 @@ builds it to that spec's design. Each task is one PR unless noted.
     the `cloudhsm-interop` policy bundle. Checked locally with SoftHSM2
     standing in for CloudHSM; not yet run against CloudHSM (needs Clark's
     go and the bundle on the CI role)
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this spec
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 10.5_
 
 - [x] 9. Documentation
