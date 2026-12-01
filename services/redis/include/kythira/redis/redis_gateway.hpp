@@ -47,6 +47,7 @@
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
+#include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
 #include <kythira/redis/resp_protocol.hpp>
@@ -675,6 +676,9 @@ protected:
         /// a transaction (task 11): the transaction's view. Reads come from
         /// it and `exec` records apply to it, nothing is proposed.
         redis_txn_view* _txn_view = nullptr;
+        /// The inbound replication stream's session (task 5): its writes
+        /// pass the read-only mode that refuses clients'.
+        bool _replication = false;
     };
 
     /// The migration key writer's sink (redis_key_writer.hpp,
@@ -965,6 +969,17 @@ protected:
     /// `KYTHIRA.RDB EXPORT` (task 4): create the job.
     auto rdb_export_command(session& s, const resp_command& cmd) -> std::string;
     auto run_rdb_export_job(redis_migration_job job) -> void;
+    /// `REPLICAOF`/`SLAVEOF` (task 5): start or stop inbound replication.
+    auto handle_replicaof(session& s, const resp_command& cmd) -> std::string;
+    /// `ROLE`: `master`, or this cluster as a primary's replica.
+    auto handle_role(session& s, const resp_command& cmd) -> std::string;
+    /// One inbound replication job: sync, then apply the stream until
+    /// `REPLICAOF NO ONE`, a pause or a cancel.
+    auto run_replicate_in_job(redis_migration_job job) -> void;
+    /// End the active inbound replication: the worker stops after the
+    /// command it is applying, or the job is cancelled when no worker runs
+    /// it. Answers once the cluster is writable again.
+    auto stop_replication(session& s, const std::string& why) -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -1306,6 +1321,17 @@ protected:
     std::atomic<std::uint64_t> _migration_scan_ms{0};
     /// A worker renews its lease well inside this.
     static constexpr std::uint64_t k_migration_lease_ms = 30000;
+    /// Inbound replication (task 5). While a job is active the front end
+    /// refuses client writes (`-READONLY`) and does not sweep expired keys:
+    /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and
+    /// `INFO replication` report; `_replica_credentials` holds the
+    /// primary's password for the job's life, never in its record.
+    std::atomic<bool> _read_only_replica{false};
+    mutable std::mutex _replica_mutex;
+    /// Jobs `REPLICAOF NO ONE` (or another primary) asked to stop.
+    std::set<std::string> _replica_stops;
+    std::optional<redis_replica_status> _replica;
+    std::map<std::string, redis_replicaof_options> _replica_credentials;
     /// SCAN-family cursors this front end issued (task 12): a key walk's
     /// next key and end, or a collection walk's key and last element.
     struct scan_cursor {
