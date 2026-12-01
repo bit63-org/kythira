@@ -286,7 +286,8 @@ BOOST_AUTO_TEST_CASE(roles_are_category_sets, *boost::unit_test::timeout(30)) {
     const auto rw_rules = only_user("admin * +@all -@admin -@dangerous");
     for (const auto& c : k_redis_commands) {
         if (c.status != redis_command_status::shipped || c.name == "KYTHIRA.ADVISE" ||
-            c.name == "KYTHIRA.INSTALL" || c.name == "KYTHIRA.TXN") {
+            c.name == "KYTHIRA.INSTALL" || c.name == "KYTHIRA.TXN" || c.name == "EVAL" ||
+            c.name == "EVALSHA" || c.name == "SCRIPT") {
             continue;
         }
         BOOST_TEST_CONTEXT(c.name) {
@@ -297,6 +298,18 @@ BOOST_AUTO_TEST_CASE(roles_are_category_sets, *boost::unit_test::timeout(30)) {
             BOOST_CHECK(redis_acl::command_allowed(ad, c.name));
         }
     }
+    // A script may write, and SCRIPT changes the cache every client shares,
+    // so they are in the read_write set although their categories
+    // (@scripting @slow) name no write; the _RO forms stay in read_only.
+    for (const auto* name : {"EVAL", "EVALSHA", "SCRIPT"}) {
+        BOOST_TEST_CONTEXT(name) {
+            BOOST_CHECK(!redis_acl::command_allowed(ro, name));
+            BOOST_CHECK(redis_acl::command_allowed(rw, name));
+            BOOST_CHECK(redis_acl::command_allowed(ad, name));
+        }
+    }
+    BOOST_CHECK(redis_acl::command_allowed(ro, "EVAL_RO"));
+    BOOST_CHECK(redis_acl::command_allowed(ro, "EVALSHA_RO"));
     // The internal hop is in the read_write set whatever its categories.
     BOOST_CHECK(redis_acl::command_allowed(rw, "KYTHIRA.TXN"));
     BOOST_CHECK(!redis_acl::command_allowed(ro, "KYTHIRA.TXN"));

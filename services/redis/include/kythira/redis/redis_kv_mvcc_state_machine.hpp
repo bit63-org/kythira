@@ -531,6 +531,11 @@ private:
         if (const auto* exec = std::get_if<redis_kv_exec_command>(&record)) {
             return apply_exec(*exec, ts);
         }
+        if (const auto* script = std::get_if<redis_kv_script_command>(&record)) {
+            const auto t = advance_command_time(script->_now_ms);
+            store_ops ops{*this, ts};
+            return encode_redis_reply(apply_redis_script(ops, *script, t));
+        }
         if (const auto* range = std::get_if<redis_kv_range_delete_command>(&record)) {
             // A tombstone at `ts` for each key: a snapshot below it still
             // reads the keys.
@@ -544,26 +549,29 @@ private:
     /// An `exec` record committed at `ts`: each key reads its version at or
     /// below `ts` (its own earlier writes in this record included, since they
     /// are versions at `ts`) and writes a version at `ts`.
+    /// The store the appliers and the script runner write through, at `ts`.
+    struct store_ops {
+        redis_kv_mvcc_state_machine& _sm;
+        std::uint64_t _ts;
+        [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
+            return _sm.read_at(key, _ts);
+        }
+        auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
+            -> void {
+            auto entry = std::make_shared<redis_kv_value_entry>();
+            entry->_value = std::move(value);
+            entry->_expire_at_ms = expire_at_ms;
+            _sm.put_version(key, _ts, std::move(entry));
+        }
+        auto put_entry(const key_type& key, entry_handle entry) -> void {
+            _sm.put_version(key, _ts, std::move(entry));
+        }
+        auto erase(const key_type& key) -> bool { return _sm.delete_at(key, _ts); }
+    };
+
     auto apply_exec(const redis_kv_exec_command& c, std::uint64_t ts) -> std::vector<std::byte> {
         const auto t = advance_command_time(c._now_ms);
-        struct store_ops {
-            redis_kv_mvcc_state_machine& _sm;
-            std::uint64_t _ts;
-            [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
-                return _sm.read_at(key, _ts);
-            }
-            auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
-                -> void {
-                auto entry = std::make_shared<redis_kv_value_entry>();
-                entry->_value = std::move(value);
-                entry->_expire_at_ms = expire_at_ms;
-                _sm.put_version(key, _ts, std::move(entry));
-            }
-            auto put_entry(const key_type& key, entry_handle entry) -> void {
-                _sm.put_version(key, _ts, std::move(entry));
-            }
-            auto erase(const key_type& key) -> bool { return _sm.delete_at(key, _ts); }
-        } ops{*this, ts};
+        store_ops ops{*this, ts};
         auto reply = apply_redis_exec(ops, c, t);
         if (!reply) {
             throw redis_unknown_command_id(c._command_id);

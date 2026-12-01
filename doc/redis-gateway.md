@@ -210,7 +210,11 @@ user <name> <secret-record|nopass|disabled> <role> [rule or scope ...] [cert=<su
   `read_only` is `+@all -@write -@admin -@dangerous` (the reads, the
   connection commands, `COMMAND`, `MULTI`/`EXEC`), `read_write` is
   `+@all -@admin -@dangerous` (adds `SET`, `DEL` and every write) and
-  `admin` is `+@all` (adds `INFO` and `KYTHIRA.FORMAT`). `ro` and `rw` are
+  `admin` is `+@all` (adds `INFO` and `KYTHIRA.FORMAT`). One exception:
+  `EVAL`, `EVALSHA` and `SCRIPT` are in `read_write`, not `read_only`,
+  although their categories (`@scripting @slow`) name no write, because a
+  script may write and `SCRIPT` changes the cache every client shares;
+  `EVAL_RO` and `EVALSHA_RO` stay in `read_only`. `ro` and `rw` are
   accepted abbreviations. A command's categories are the ones `COMMAND
   INFO` reports.
 - Rules after the role edit that set, left to right, the later rule
@@ -1178,6 +1182,62 @@ Asking for a level the build does not offer is an error, at startup for
 `KYTHIRA_REDIS_TXN_ISOLATION` and from `KYTHIRA.ISOLATION` for a connection.
 It is never silently downgraded.
 
+## Scripts
+
+A daemon built with `CONFIG_REDIS_GATEWAY_SCRIPTING=y` (the default) and
+the `lua51` port accepts `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` and
+`SCRIPT LOAD|EXISTS|FLUSH|KILL|HELP`. A build without either answers them
+as unknown, and the disk-backed cache (`KYTHIRA_CACHE_PERSISTENCE=file`)
+refuses every script, since it holds only strings. Scripts run in a Lua
+5.1 sandbox with Redis's library set
+(`redis.*`, `cjson`, `cmsgpack`, `bit`, `struct`); `os`, `io`, `require`
+and the rest of the host are absent.
+
+Where a script runs:
+
+- **A script that may write, with keys.** Every declared key must route to
+  one group, else `CROSSSLOT`. The script is logged as one `script` record
+  that carries the body itself (never only its SHA, so no replica needs a
+  script cache), its keys and arguments, the time and a random seed, and
+  the limits, and every replica runs it inside `apply()`. It is atomic and
+  replicas cannot diverge. Logging one needs format level 5 (`KYTHIRA.FORMAT
+  UPGRADE 5`); before that the answer is `-ERR this cluster has not enabled
+  scripts yet (KYTHIRA.FORMAT UPGRADE 5)`.
+- **A read-only script** (`EVAL_RO`, `EVALSHA_RO`, or the `no-writes`
+  shebang flag) runs on the front end and reads each key from the group's
+  current state as it calls it. Unlike Redis, two reads in one read-only
+  script are not one snapshot when another client writes between them.
+- **A script without keys** runs on the front end and may not touch data.
+- **Inside `MULTI`** a script queues like any command and runs against the
+  transaction's view at `EXEC`.
+
+What differs from standalone Redis:
+
+- **Declared keys only.** A `redis.call` on a key not in `KEYS` fails with
+  `ERR Script attempted to access a non local key in a cluster node script`
+  even when that key lives in the same group, as in Redis Cluster.
+- **Random commands are refused.** `SPOP`, `SRANDMEMBER` and `HRANDFIELD`
+  would differ between replicas; so are the scans (`HSCAN`, `SSCAN`),
+  `MEMORY`, admin and fan-out commands, and every command Redis marks
+  `noscript`. Blocking commands run once and never wait.
+- **Errors keep writes; limits do not.** A script that raises an error
+  keeps the writes it made before it, as Redis does. One stopped by its
+  instruction budget (500 million instructions) or memory cap (64 MiB)
+  keeps none, since every replica stops it at the same instruction. On the
+  front end a script also has a 5 second wall-clock limit; a logged script
+  has none, because replicas must agree, and `SCRIPT KILL` answers
+  `NOTBUSY`.
+- **The `EVALSHA` cache is per front end.** `SCRIPT LOAD` on one node does
+  not load the script on another, so a client that may reach several nodes
+  falls back to `EVAL` on `NOSCRIPT`, which every Redis client library does.
+- **Shebang flags.** `no-writes`, `allow-oom`, `allow-stale` and
+  `allow-cross-slot-keys` are accepted (cross-slot keys still must share a
+  group); `no-cluster` is refused.
+
+`INFO` reports `number_of_cached_scripts` and `used_memory_scripts_eval`,
+and counters `kythira_scripts_logged`, `kythira_scripts_local` and
+`kythira_script_cache_misses`.
+
 ## Serializer
 
 `KYTHIRA_WIRE_SERIALIZER` defaults to `cbor` and should stay there for this
@@ -1210,7 +1270,9 @@ which cluster-aware tools take as a promise that `CLUSTER` commands work.
 The commands of `.kiro/specs/redis-general-data-types/` write a newer log
 and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
-records, level 3 adds the typed-value records. Each node reports its level
+records, level 3 adds the typed-value records, level 4 the catalog group
+and level 5 the `script` record (a build without Lua stops at 4, and
+`UPGRADE 5` names it as below the level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health
 metric, and to `KYTHIRA.FORMAT LEVEL`. A node whose store does not read the
 newer formats (the disk-backed cache, and the multi-version store until its

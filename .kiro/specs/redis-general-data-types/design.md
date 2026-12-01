@@ -480,15 +480,24 @@ landed during the gap is not missed.
   golden. The sandbox itself is `kythira/redis/lua_sandbox.hpp`: one
   fresh interpreter per run, Valkey's global allow list minus
   `loadstring`/`load`, read-only globals and libraries, bytecode refused.
-- **Single-shard** (`script` record `0x0C`): the front end resolves
-  `EVALSHA`/`FCALL` to the body, checks all declared keys route to one
-  group, and proposes the body, keys, args, `now_ms` and a seed derived from
-  the entry. `apply()` runs the script in a fresh sandbox with
-  `redis.call` bound to the state machine's own command evaluator (the
-  same code `exec` uses), writes buffered in an overlay and committed only
-  on success. Budget: `lua_sethook` count hook every 1000 instructions
-  against a fixed instruction budget, and a counting allocator with a
-  fixed cap; both deterministic.
+- **Single-shard** (`script` record, opcode `0x0C` under version byte
+  `0x05`, so it needs format level 5 and a build without Lua stops at
+  level 4): the front end resolves `EVALSHA`/`FCALL` to the body, checks
+  all declared keys route to one group, and proposes the body, keys, args,
+  `now_ms`, a seed the front end draws, the policy bits, the instruction
+  budget, the memory cap and the value and collection limits, so every
+  replica runs with the same inputs whatever its own configuration.
+  `apply()` runs the script in a fresh sandbox with `redis.call` bound to
+  the state machine's own command evaluator (the same code `exec` uses:
+  argv is normalized into an `exec` record as the front end would),
+  writes buffered in an overlay. As in Redis, the writes are committed
+  when the script returns or raises an error, and discarded only when a
+  budget stops it. Budget: `lua_sethook` count hook every 1000
+  instructions against a fixed instruction budget, and a counting
+  allocator with a fixed cap; both deterministic. Read-only and keyless
+  scripts run on the front end, read-only ones reading each key from the
+  group's current state as they call it, and a script inside `MULTI` runs
+  against the transaction's view.
 - **Cross-shard**: the front end opens a transaction, runs the script with
   `redis.call` bound to a transactional context: reads go through prepare
   (locks), writes are buffered as intents; at script end the coordinator

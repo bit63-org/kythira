@@ -485,8 +485,11 @@ BOOST_AUTO_TEST_CASE(nothing_runs_until_the_upgrade_founds_it, *boost::unit_test
     BOOST_REQUIRE_EQUAL(farm.call({"AUTH", "farm", "farm-secret"}), "+OK\r\n");
     BOOST_TEST(farm.call({"KYTHIRA.CATALOG", "LIST"}).rfind("-NOPERM", 0) == 0);
     BOOST_TEST(farm.call({"KYTHIRA.DATA", "CATALOG", "SINCE", "0"}).rfind("-NOPERM", 0) == 0);
-    // A level this build does not have.
-    BOOST_TEST(ops->call({"KYTHIRA.FORMAT", "UPGRADE", "5"}).rfind("-ERR", 0) == 0);
+    // A level this build does not have (5 is the scripts level in a build
+    // with Lua).
+    BOOST_TEST(
+        ops->call({"KYTHIRA.FORMAT", "UPGRADE", std::to_string(kythira::k_redis_format_level + 1)})
+            .rfind("-ERR", 0) == 0);
 }
 
 BOOST_AUTO_TEST_CASE(the_upgrade_founds_it_and_every_node_sees_a_write_before_it_replies,
