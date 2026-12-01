@@ -785,6 +785,9 @@ builds it to that design). Each task is one PR unless noted.
     the role's setup)
   - Each run needs Clark's go, reports cost, deletes buckets, queues and
     schedules key deletion
+  - Spend planned (Clark, December 1, 2026): a cheap run, mostly API
+    calls, expected once the rest of this spec is done. Each run still
+    needs Clark's go
   - _Requirements: 17.5_
 
 - [x] 23. Measurement and documentation
@@ -812,3 +815,34 @@ builds it to that design). Each task is one PR unless noted.
   - Migration tests bare metal ↔ service VM (with metal-host-lifecycle
     task 20)
   - _Requirements: 19.1-19.5_
+
+### Phase 5: operations added to S3 after the spec
+
+Clark decided the three open questions task 1 left on December 1, 2026.
+Object annotations (`Put/Get/Delete/ListObjectAnnotations`) stay
+unsupported and out of scope: they would add up to 1,000 payloads of up to
+1 MiB beside every object or version, a second per-object storage surface,
+for a feature with little client use so far. `doc/unsupported.md` says so.
+
+- [ ] 25. `UpdateObjectEncryption`
+  - Change an existing object's encryption in place: SSE-S3 to SSE-KMS,
+    a different KMS key, or on to a bucket key. Rewrap the object's data
+    key under the new provider or key; the sealed chunks are not rewritten,
+    since each object's chunks are already sealed under their own data key
+    (task 11). SSE-C objects and objects without encryption are refused as
+    S3 refuses them; a version-specific call changes that version only
+  - Tests: every allowed and refused transition; a read after the change
+    with the old key revoked; concurrent reads during the change
+  - _Requirements: 2.1, 11.1-11.3_
+
+- [ ] 26. Bucket ABAC
+  - `PutBucketAbac` / `GetBucketAbac`; with ABAC on, bucket tags feed the
+    authorizer's `aws:ResourceTag/*` conditions, and tagging moves to
+    `TagResource` / `UntagResource` / `ListTagsForResource` as S3 does
+    (`PutBucketTagging` / `DeleteBucketTagging` refused). Those three are
+    S3 Control operations, outside the pinned `s3` model, so this task
+    also places them on the S3 Control surface it adds
+  - Tests: policy conditions on bucket tags allowing and denying each
+    action; tag changes taking effect on the next request; the refused
+    legacy tagging calls
+  - _Requirements: 2.1, 5_
