@@ -933,8 +933,13 @@ Differences from Redis:
   non-blocking forms: one transaction where transactions are on,
   `-CROSSSLOT` elsewhere, answered before any wait.
 - A gateway without a front end (`KYTHIRA_REDIS_ROLES` without
-  `front_end`) answers them with an error for now; its connections cannot
-  be parked at the front end it calls.
+  `front_end`) parks the client itself and has no watches: it tries at its
+  front end every 100 ms, reading the lists' lengths and popping only when
+  one is not empty, so a client there may wait up to that long after a
+  push, and its clients are served in arrival order per gateway. A front
+  end without the data layer watches keys at the data nodes' leaders like
+  a co-located one, at its advertised address. A key whose watch cannot be
+  registered is tried the same way until it can.
 
 `INFO clients` reports `blocked_clients`, and `INFO stats` the totals
 `kythira_blocked_total`, `kythira_block_timeouts`,

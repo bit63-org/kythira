@@ -191,7 +191,7 @@ auto starts_with(const std::string& s, std::string_view prefix) -> bool {
 
 class cluster {
 public:
-    explicit cluster(redis_gateway_config base = {}) {
+    explicit cluster(redis_gateway_config base = {}) : _base(base) {
         _acl.reload(acl_text());
         const std::vector<node_id_t> voters{1, 2, 3};
         for (node_id_t id = 1; id <= k_node_count; ++id) {
@@ -308,6 +308,8 @@ public:
         cfg._insecure_plaintext = true;
         cfg._transactions = true;
         cfg._layer_roles = {kythira::layers::role::gateway, kythira::layers::role::front_end};
+        cfg._blocking = _base._blocking;
+        cfg._immutable_values = _base._immutable_values;
         for (node_id_t n = 1; n <= k_node_count; ++n) {
             cfg._data_nodes.push_back("127.0.0.1:" + std::to_string(port(n)));
         }
@@ -332,6 +334,8 @@ public:
         cfg._command_timeout = std::chrono::milliseconds{5000};
         cfg._insecure_plaintext = true;
         cfg._layer_roles = {kythira::layers::role::gateway};
+        cfg._blocking = _base._blocking;
+        cfg._immutable_values = _base._immutable_values;
         for (node_id_t n = 1; n <= k_node_count; ++n) {
             cfg._front_ends.push_back("127.0.0.1:" + std::to_string(port(n)));
         }
@@ -376,6 +380,8 @@ private:
     std::vector<std::unique_ptr<gateway_type>> _front_ends;
     std::vector<std::thread> _drivers;
     std::atomic<bool> _running{false};
+    /// What the nodes apart take from the cluster's configuration.
+    redis_gateway_config _base;
 };
 
 /// Plant a prepared intent on `key` (its own primary) with the given TTL
@@ -629,6 +635,53 @@ BOOST_AUTO_TEST_CASE(blocking_commands_in_multi_never_block_and_a_commit_wakes,
     BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n:1\r\n+OK\r\n");
     BOOST_REQUIRE(waiter.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
     BOOST_CHECK_EQUAL(waiter.get(), "*2\r\n" + bulk("z/w") + bulk("v"));
+}
+
+/// Blocking list commands on the layers apart (task 24b): a gateway
+/// without a front end parks the client itself and tries at its front end,
+/// and a front end without the data layer watches keys at the data nodes'
+/// leaders like a co-located one.
+BOOST_AUTO_TEST_CASE(blocking_commands_on_layers_apart, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._blocking = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    auto& fe = c.add_front_end();
+    auto& gw = c.add_gateway({fe.port()});
+    const auto blocked = [](std::uint16_t port, std::vector<std::string> argv) {
+        return std::async(std::launch::async, [port, argv = std::move(argv)] {
+            resp_client w(port);
+            if (w.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+                return std::string("auth failed");
+            }
+            return w.call(argv);
+        });
+    };
+    for (const auto port : {gw.port(), fe.port()}) {
+        const auto key = "a/w" + std::to_string(port);
+        auto waiter = blocked(port, {"BLPOP", key, "10"});
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        BOOST_CHECK(waiter.wait_for(std::chrono::seconds{0}) != std::future_status::ready);
+        BOOST_CHECK_EQUAL(r.call({"RPUSH", key, "v1", "v2"}), ":2\r\n");
+        BOOST_REQUIRE(waiter.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+        BOOST_CHECK_EQUAL(waiter.get(), "*2\r\n" + bulk(key) + bulk("v1"));
+        BOOST_CHECK_EQUAL(r.call({"LRANGE", key, "0", "-1"}), "*1\r\n" + bulk("v2"));
+    }
+    resp_client g(gw.port());
+    BOOST_REQUIRE_EQUAL(g.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(g.call({"BRPOP", "z/none", "0.2"}), "*-1\r\n");
+    BOOST_CHECK_EQUAL(g.call({"SET", "z/s", "v"}), "+OK\r\n");
+    BOOST_CHECK(starts_with(g.call({"BLPOP", "z/s", "0"}), "-WRONGTYPE"));
+    // Inside MULTI it is queued at the front end and does not block.
+    BOOST_CHECK_EQUAL(g.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(g.call({"BLPOP", "z/none", "0"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(g.call({"EXEC"}), "*1\r\n*-1\r\n");
+    // The front end without data took its wake from the leader.
+    BOOST_CHECK_GE(fe.stats()._block_wakes_received.load(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(mset_keeps_values_immutable, *boost::unit_test::timeout(120)) {
