@@ -527,3 +527,44 @@ BOOST_FIXTURE_TEST_CASE(no_plaintext_anywhere_and_no_pin_off_the_front_ends, gat
     }
     BOOST_TEST(described, "no data node keeps the key's description: the scan read nothing");
 }
+
+// Task 7, Requirement 11.4 (the real-cloud half): an AWS Encryption SDK
+// multi-keyring of a Kythira key (through the lone gateway) and an AWS KMS
+// key, each generating the data key in turn, every message decrypting
+// through either key alone (clients/kms_aws_interop.py).
+//
+// With KYTHIRA_KMS_AWS_INTEROP_KEY_ARN naming a real AWS KMS key, and AWS
+// credentials in the environment, the AWS side is real AWS: that spends
+// money, and only kms-module.yml's dispatch-only layers-on-aws job sets
+// it, on Clark's go. Without it the "AWS" side is a second Kythira key
+// reached through its own botocore session, a dry run that keeps the
+// script working on every pull request at no cost.
+BOOST_FIXTURE_TEST_CASE(the_encryption_sdk_mixes_a_kythira_and_an_aws_key, gateway_cluster) {
+    BOOST_REQUIRE_EQUAL(call(k_gateway, "ListKeys", "{}").status, 200);
+    const char* real =
+        std::getenv("KYTHIRA_KMS_AWS_INTEROP_KEY_ARN");  // NOLINT(concurrency-mt-unsafe)
+    std::string aws_side;
+    if (real != nullptr && *real != '\0') {
+        aws_side = " --aws-key " + std::string(real);
+        BOOST_TEST_MESSAGE("against real AWS KMS: " << real);
+    } else {
+        const auto k = call(k_gateway, "CreateKey", R"({"Description":"stands in for AWS"})");
+        BOOST_REQUIRE_MESSAGE(k.status == 200, k.status << " " << k.str("__type"));
+        aws_side = " --aws-key " +
+                   std::string(k.body.at("KeyMetadata").as_object().at("Arn").as_string()) +
+                   " --aws-endpoint " + api_url(k_gateway) + " --aws-ca " + ca_path() +
+                   " --aws-access-key-id " + std::string(k_akid) + " --aws-secret-access-key " +
+                   std::string(k_secret);
+    }
+    // The Kythira credentials go by names of their own, so the AWS side
+    // keeps the runner's AWS_* credentials and never sees these.
+    const auto out = dir() / "interop.log";
+    const auto command = std::string("KYTHIRA_KMS_ACCESS_KEY_ID=") + std::string(k_akid) +
+                         " KYTHIRA_KMS_SECRET_ACCESS_KEY=" + std::string(k_secret) + " " +
+                         KYTHIRA_PYTHON3 + " " + KMS_AWS_INTEROP_SCRIPT + " --endpoint " +
+                         api_url(k_gateway) + " --ca " + ca_path() + aws_side + " >" +
+                         out.string() + " 2>&1";
+    const int rc = std::system(command.c_str());  // NOLINT(concurrency-mt-unsafe)
+    BOOST_TEST_MESSAGE(slurp(out));
+    BOOST_TEST(rc == 0, "the Encryption SDK interop failed:\n" << slurp(out));
+}
