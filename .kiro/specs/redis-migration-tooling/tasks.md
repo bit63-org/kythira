@@ -90,6 +90,15 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     discovery, type-specific fallback with temp-name rename, keyspace
     notification catch-up or second pass (M5), rate limits
   - _Requirements: 7.1-7.5_
+  - In progress: `FROM` is done. `redis_bulk_copy.hpp` (option parser,
+    pipelined client, key slots and `CLUSTER SLOTS`, redirects,
+    notification flags, fallback reads, pacer) and the `copy-in` job in
+    the front end; unit tests, and gateway tests copying from another
+    Kythira cluster and (`KYTHIRA_REDIS_SERVER`) from a real server and a
+    three-primary Redis Cluster. On 2026-12-01 those passed against Redis
+    7.0, Redis 8.4 and Valkey 9.0. The fallback needs no temporary name:
+    the key writer installs each value in one write. Left: `TO`
+    (copy-out).
 
 - [ ] 8. Stand-alone tool, migration role, verification, credentials
   - `kythira-redis-migrate import|export|copy|verify` with local
