@@ -1,0 +1,18 @@
+[
+  {
+    "Sid": "KmsLayersTaggedKeyOnly",
+    "Effect": "Allow",
+    "Action": [
+      "kms:DescribeKey",
+      "kms:Encrypt",
+      "kms:Decrypt",
+      "kms:GenerateDataKey"
+    ],
+    "Resource": "arn:aws:kms:*:{{ACCOUNT_ID}}:key/*",
+    "Condition": {
+      "StringEquals": {
+        "aws:ResourceTag/kythira:purpose": "kms-layers-bundle"
+      }
+    }
+  }
+]

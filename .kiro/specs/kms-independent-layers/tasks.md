@@ -86,7 +86,24 @@ a task that needs one first builds it to that spec's design.
     (`aws_clients_work_with_every_layer_apart`) and replays the AWS
     recording (`the_aws_recording_replays_with_every_layer_apart`) through
     a lone gateway in front of two front ends and three data nodes. The
-    real-cloud bundle is not built.
+    real-cloud bundle is built and has never run: `kms-module.yml`'s
+    `layers-on-aws` job (dispatch only, with
+    `REAL_CLOUD_TESTS_AWS_KMS_LAYERS_ENABLED`) runs
+    `the_encryption_sdk_mixes_a_kythira_and_an_aws_key`
+    (`clients/kms_aws_interop.py`, a multi-keyring of a Kythira key and
+    the AWS key, each generating in turn, every message decrypting
+    through either alone) and
+    `consumers_move_between_the_kythira_and_aws_providers` (Kinesis and
+    DynamoDB beside a front end over the data nodes' catalog, moving to
+    `aws` and back with every record and item still readable). The
+    interop case runs on every pull request as a dry run, a second
+    Kythira key standing in for AWS; the provider moves can only run
+    against AWS, since Kinesis and DynamoDB refuse a KMS endpoint while
+    both providers are in use. The AWS key is a standing, tagged key
+    (`scripts/ci-cloud-credentials/aws/README.md`, `kms-layers`), so a
+    run creates no key and has none to schedule for deletion; the job's
+    summary reports the requests it made. The box stays open until the
+    first run passes, on Clark's go.
   - _Requirements: 11.1, 11.4_
 
 - [x] 8. Plaintext scan and documentation
