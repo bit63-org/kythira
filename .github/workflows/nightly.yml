@@ -165,12 +165,19 @@ jobs:
             arch: x86_64
             triplet: x64-linux
             link_jobs: ''
+            compile_jobs: ''
           - os: ubuntu-24.04-arm
             arch: aarch64
             triplet: arm64-linux
             # Same cap as ci.yml's arm64 legs: an uncapped mold link wave ran
             # the arm runner out of memory (PR #744).
             link_jobs: '2'
+            # And the compile wave: g++-14 at -j4 lost this runner (exit 143,
+            # "The runner has received a shutdown signal") 18-37 minutes into
+            # Build on 2026-11-29 and 2026-11-30, the last line each time a
+            # Release redis_gateway_node serving-stack TU. ci.yml's g++ arm64
+            # legs hit the same wall at -j3 and compile two at a time.
+            compile_jobs: '2'
     # Scheduled and dispatched runs are on main, so they get the read-write
     # build-cache key (build-cache-write's deployment branches are main only)
     # and leave warm vcpkg packages and sccache objects behind. A pull request
@@ -202,6 +209,24 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+
+      # The hosted arm runner has 4 vCPUs and 16 GiB with 3 GiB of swap.
+      # Swap turns a Release TU's memory peak into a slower stretch of build
+      # instead of a runner the platform reclaims with no log, the same
+      # headroom ci.yml adds on its hosted legs. Self-hosted runners size
+      # their own memory.
+      - name: Add swap headroom
+        if: runner.environment == 'github-hosted'
+        run: |
+          free -h
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          sudo sysctl vm.swappiness=80
+          free -h; df -h /
 
       - name: Install system dependencies
         run: |
@@ -318,8 +343,15 @@ jobs:
 
       - name: Build release targets
         run: |
+          set -euo pipefail
+          # Memory, swap and the largest live compiler every 30 s, so a
+          # surviving runner shows how close it came (ci.yml's Build).
+          scripts/sample-build-memory.sh 30 &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          jobs='${{ matrix.compile_jobs }}'
           # shellcheck disable=SC2086 # RELEASE_TARGETS is a word list
-          cmake --build build -j"$(nproc)" --target $RELEASE_TARGETS
+          cmake --build build -j"${jobs:-$(nproc)}" --target $RELEASE_TARGETS
 
       - name: sccache statistics
         if: always() && steps.sccache.outputs.launcher == 'sccache'
