@@ -342,7 +342,12 @@ before and after.
     `.kiro/specs/object-store-segment-size-sweep/` task 5, which swept 64 KiB
     to 8 MiB on every provider and kept 1 MiB as the measured default.
 
-- [ ] 11. (Optional, pending open question 2) `raft_object_backup relayout`
+- [x] 11. (Optional, pending open question 2) `raft_object_backup relayout`
+  - **Closed, not built** (December 1, 2026): open question 2 was decided
+    forward-only, so no relayout verb is written. A node that has to go
+    back restores a pre-upgrade backup; Requirements 3.5 and 11.3's
+    refusal to load a newer layout in place is the whole downgrade
+    story. The plan below is kept as the record of what was weighed
   - Offline, against a stopped node's prefix: combined → separate (PUT
     `voted_for` legacy value, then PUT decimal `term` — commit point) and
     segmented → per_entry (for each segment `[f..l]`, highest first: PUT
