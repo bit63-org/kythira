@@ -1,12 +1,14 @@
 # Implementation Plan — Cloud Object Persistence
 
-## Status: every task done except 15, which is terminal but left `[~]`
+## Status: complete
 
-**Last Updated**: October 2, 2026. Tasks 0-14 and 16-19 are `[x]`. Task 19
-closed on August 23, 2026, when OCI passed 3/3 dispatched least-privilege CI
-runs (Finding 27), so all five providers are green in CI. Task 15 stays `[~]`
-because 15.1 (LocalStack) and 15.2 (Azurite) are blocked upstream rather than
-refused. The status paragraphs below are kept as they were written during the
+**Last Updated**: December 1, 2026. Every task is `[x]`. Task 19 closed on
+August 23, 2026, when OCI passed 3/3 dispatched least-privilege CI runs
+(Finding 27), so all five providers are green in CI. Task 15 was left `[~]`
+until December 1, 2026, because 15.1 (LocalStack) and 15.2 (Azurite) were
+blocked upstream rather than refused. Clark closed it then: no LocalStack
+licence, and Azurite is not waited on (task 15's header). The status
+paragraphs below are kept as they were written during the
 August 15-19 build-out; where they list work as remaining, task 19's header
 and Finding 27 supersede them.
 
@@ -1392,12 +1394,17 @@ Reference implementations to study before starting, in this order:
       under `.kiro/specs/object-backup-s3-endpoint/`.
       - _Requirements: 10.6, 16.4_
 
-- [~] 15. **Per-provider emulator / mock tiers** — **every sub-item is
+- [x] 15. **Per-provider emulator / mock tiers** — **every sub-item is
       terminal; two tiers were built and three deliberately were not**,
-      August 19, 2026. Left `[~]` rather than `[x]` because 15.1 and 15.2 are
-      *blocked*, not refused: each unblocks on an external change (a
-      LocalStack licence; documented Azurite OAuth acceptance criteria) and
-      neither needs new thinking to resume.
+      August 19, 2026. Left `[~]` rather than `[x]` until December 1, 2026,
+      because 15.1 and 15.2 were *blocked*, not refused: each unblocked on an
+      external change (a LocalStack licence; documented Azurite OAuth
+      acceptance criteria). **Closed December 1, 2026 (Clark):** no
+      LocalStack licence is bought (15.1), and 15.2 stays refused until
+      Azurite documents its OAuth acceptance criteria. Neither is waited on.
+      The real-cloud tier is the S3 evidence, and kythira's own S3 service
+      (`.kiro/specs/s3-compatible-storage/`) gives a local S3 to test
+      against. Reopen 15.2 if Azurite's OAuth is ever documented.
 
   **The verify clause below — "the same conformance suite is green against
   all five substrates" — is superseded by the sub-item decisions and cannot
@@ -1412,14 +1419,15 @@ Reference implementations to study before starting, in this order:
   not paying for itself, and all three providers' evidence is the real tier
   instead.
 
-  - [~] 15.1 **S3 → LocalStack: BLOCKED upstream**, August 19, 2026.
+  - [x] 15.1 **S3 → LocalStack: BLOCKED upstream**, August 19, 2026;
+        **declined December 1, 2026**: no `localstack-pro` licence.
         LocalStack's community S3 image was **discontinued with v2026.03 on
         23 March 2026** (`localstack/localstack:s3-latest` now prints that and
         exits; `:latest` exits 55 demanding a licence). The replacement is
         `localstack-pro`, which is paid. This is a product change, not a
         technical obstacle — **a licence unblocks it immediately**, and the
         harness would be the same shape as 15.4's. See Finding 22.
-  - [~] 15.2 **Azure Blob → Azurite: refused on the same grounds as 0.7**,
+  - [x] 15.2 **Azure Blob → Azurite: refused on the same grounds as 0.7**,
         August 19, 2026. Azurite authenticates with **SharedKey**;
         `azure_blob_client` speaks **AAD bearer tokens only**, because task 0.6
         decided against a storage SDK precisely on the basis that the credential
@@ -1433,7 +1441,7 @@ Reference implementations to study before starting, in this order:
         reason. `azure_client_config` already accepts an injected
         `TokenCredential`, so this becomes cheap the day Azurite's OAuth
         requirements are documented. See Finding 22.
-  - [~] 15.3 **GCS → task 0.7 decided NO**, August 19, 2026, on exactly the
+  - [x] 15.3 **GCS → task 0.7 decided NO**, August 19, 2026, on exactly the
         deciding factor this bullet names. `fake-gcs-server` clears 2 of the 6
         bars Finding 12 recorded. The disqualifying one: a stale
         `ifGenerationMatch` on **DELETE** returns 200 and **deletes the object**,

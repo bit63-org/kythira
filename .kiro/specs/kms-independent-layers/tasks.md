@@ -20,6 +20,13 @@ a task that needs one first builds it to that spec's design.
   - `KYTHIRA_KMS_ROLES`, validation, no HSM client without `front_end`;
     remote catalog access with consistent reads; bounded-staleness switch
   - _Requirements: 1.1-1.3, 2.1-2.4, 4.1-4.3_
+  - Requirement 4.2's bounded-staleness switch was not built (1fd8275),
+    and Clark declined it on December 1, 2026. 4.2 is a MAY with the
+    switch off by default. Without it, a disabled key, revoked grant or
+    narrowed policy takes effect on a split front end exactly as on a
+    co-located node, which is Requirement 4's purpose. Every operation
+    does the consistent read of 4.1. Revisit only if a measurement shows
+    catalog reads limiting front-end throughput.
 
 - [x] 4. Gateway apart from the front end; throttling share
   - Authenticated-call handoff, trusted-service envelopes passed through,
