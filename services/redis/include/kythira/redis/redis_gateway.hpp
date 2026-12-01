@@ -54,6 +54,7 @@
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
+#include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
@@ -1221,6 +1222,11 @@ protected:
     /// command it is applying, or the job is cancelled when no worker runs
     /// it. Answers once the cluster is writable again.
     auto stop_replication(session& s, const std::string& why) -> void;
+    /// `KYTHIRA.MIGRATE FROM` (task 7): create the bulk copy job.
+    auto copy_from_command(session& s, const resp_command& cmd) -> std::string;
+    /// One bulk copy into the cluster: SCAN + PTTL + DUMP on the source,
+    /// the key writer here, then the final pass.
+    auto run_copy_in_job(redis_migration_job job) -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -1861,14 +1867,15 @@ protected:
     /// Inbound replication (task 5). While a job is active the front end
     /// refuses client writes (`-READONLY`) and does not sweep expired keys:
     /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and
-    /// `INFO replication` report; `_replica_credentials` holds the
-    /// primary's password for the job's life, never in its record.
+    /// `INFO replication` report; `_migration_credentials` holds a
+    /// replication or copy job's source credentials for the job's life,
+    /// never in its record.
     std::atomic<bool> _read_only_replica{false};
     mutable std::mutex _replica_mutex;
     /// Jobs `REPLICAOF NO ONE` (or another primary) asked to stop.
     std::set<std::string> _replica_stops;
     std::optional<redis_replica_status> _replica;
-    std::map<std::string, redis_replicaof_options> _replica_credentials;
+    std::map<std::string, redis_replicaof_options> _migration_credentials;
     /// SCAN-family cursors this front end issued (task 12): a key walk's
     /// next key and end, or a collection walk's key and last element.
     struct scan_cursor {
