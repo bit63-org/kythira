@@ -807,6 +807,14 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
 
     // Before the first connection: commands read the front-end directory.
     start_membership();
+    this->_self_address = [this] { return self_member().address; };
+    if (this->remote_front_ends()) {
+        this->_block_call = [this](session& s, const std::vector<std::string>& argv) {
+            resp_command c;
+            c._argv = argv;
+            return call_front_end(s, resp_to_upper(argv[0]), c);
+        };
+    }
     this->start_blocking();
     for (const auto& acceptor : _acceptors) {
         accept_loop(acceptor, false);
@@ -1106,6 +1114,14 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         return finish(s._writer.error("NOPERM KYTHIRA.MEMBERS is internal to the layers"));
     }
     if (this->remote_front_ends()) {
+        // A blocking command parks here, at the connection's gateway, and
+        // tries at the front end until it is served (task 24b); inside
+        // MULTI it is queued at the front end like any command.
+        if (const auto* info = find_redis_command(upper);
+            info != nullptr && !s._in_multi &&
+            redis_blocking::is_blocking(static_cast<redis_command_id>(info->id))) {
+            return finish(this->handle_blocking(s, static_cast<redis_command_id>(info->id), cmd));
+        }
         return finish(call_front_end(s, upper, cmd));
     }
     return finish(this->execute_command(s, upper, cmd));

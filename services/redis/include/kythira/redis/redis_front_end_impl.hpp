@@ -6944,7 +6944,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_blocking(session& s, redis_c
             return *e;
         }
     }
-    auto [result, reply] = block_attempt(s, r);
+    auto [result, reply] = block_attempt(s, r, false);
     using redis_blocking::attempt_result;
     if (result == attempt_result::served || result == attempt_result::final_error) {
         return reply;
@@ -6957,11 +6957,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_blocking(session& s, redis_c
         return r._null_array ? s._writer.null_array() : s._writer.null();
     }
     if (!s._can_block) {
-        // A KYTHIRA.CALL from a gateway without a front end: that gateway
-        // owns the connection, and parking it there is task 24b.
+        // A KYTHIRA.CALL: the gateway that owns the connection parks it
+        // and calls with the non-blocking forms (task 24b); only a gateway
+        // from before that sends the blocking command itself.
         return s._writer.error(
-            "ERR blocking commands need a front end on the client's gateway "
-            "(KYTHIRA_REDIS_ROLES with front_end)");
+            "ERR blocking commands are parked at the client's gateway, which "
+            "must be upgraded to send them");
     }
     auto client = std::make_shared<blocked_client>();
     client->_session = &s;
@@ -6972,18 +6973,42 @@ auto redis_front_end<Host, Logger, Metrics>::handle_blocking(session& s, redis_c
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
-                                                           const redis_blocking::request& r)
+                                                           const redis_blocking::request& r,
+                                                           bool probe)
     -> std::pair<redis_blocking::attempt_result, std::string> {
     using redis_blocking::attempt_result;
-    std::optional<std::string> transient;
-    for (const auto& argv : r._attempts) {
+    // One command, here or at the connection's front end (task 24b).
+    const auto run = [&](const std::vector<std::string>& argv) -> std::string {
+        if (_block_call) {
+            return _block_call(s, argv);
+        }
         const auto* info = find_redis_command(argv[0]);
         if (info == nullptr) {
-            return {attempt_result::final_error, s._writer.error("ERR internal error")};
+            return s._writer.error("ERR internal error");
         }
         resp_command c;
         c._argv = argv;
-        auto reply = handle_collection(s, *info, c);
+        return handle_collection(s, *info, c);
+    };
+    std::optional<std::string> transient;
+    for (const auto& argv : r._attempts) {
+        // A pop is a log entry even when the list is empty; a length is a
+        // read. After the first try (whose pop reports every argument and
+        // CROSSSLOT error), pop only when some key may hold an element; an
+        // error such as WRONGTYPE is the pop's to report.
+        std::vector<std::string> lists;
+        if (!probe) {
+        } else if (argv[0] == "LMPOP") {
+            lists = r._keys;
+        } else if (argv.size() > 1) {
+            lists.push_back(argv[1]);
+        }
+        if (!lists.empty() && std::ranges::all_of(lists, [&](const std::string& k) {
+                return run({"LLEN", k}) == ":0\r\n";
+            })) {
+            continue;
+        }
+        auto reply = run(argv);
         switch (redis_blocking::classify(reply)) {
             case attempt_result::empty:
                 continue;
@@ -7122,7 +7147,13 @@ auto redis_front_end<Host, Logger, Metrics>::block_endpoint() -> std::optional<s
     if (!_config._advertise_address.empty()) {
         return _config._advertise_address;
     }
-    return _data.address_of(_data.self());
+    if (auto a = _data.address_of(_data.self())) {
+        return a;
+    }
+    if (_self_address) {
+        return _self_address();
+    }
+    return std::nullopt;
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -7214,7 +7245,7 @@ auto redis_front_end<Host, Logger, Metrics>::serve_blocked(std::uint64_t id)
     if (c->_gone.load()) {
         return std::nullopt;
     }
-    auto [result, reply] = block_attempt(*c->_session, c->_request);
+    auto [result, reply] = block_attempt(*c->_session, c->_request, true);
     using redis_blocking::attempt_result;
     if (result == attempt_result::empty) {
         return false;
@@ -7271,7 +7302,8 @@ auto redis_front_end<Host, Logger, Metrics>::blocking_loop() -> void {
         // The watches to (re)register: a key nobody had registered, whose
         // group has a new leader, or whose renewal is due. The leader is
         // read outside the lock.
-        const auto keys = _waiters.keys();
+        // A gateway without a front end watches nothing (task 24b).
+        const auto keys = _block_call ? std::vector<std::string>{} : _waiters.keys();
         std::erase_if(_watch_regs, [&](const auto& r) {
             return !std::binary_search(keys.begin(), keys.end(), r.first);
         });
@@ -7349,6 +7381,25 @@ auto redis_front_end<Host, Logger, Metrics>::blocking_loop() -> void {
         for (auto& key : unregistered) {
             _watch_regs.erase(key);
             _watch_failed[key] = now;
+        }
+        // Clients nothing will wake: those of a gateway without a front
+        // end, and those on a key whose watch is not registered. Tried
+        // every poll interval.
+        if (now - _block_polled >= _config._block_poll_interval) {
+            _block_polled = now;
+            if (_block_call) {
+                for (auto id : _waiters.ids()) {
+                    _block_retry.try_emplace(id, now);
+                }
+            } else {
+                for (const auto& key : keys) {
+                    if (!_watch_regs.contains(key)) {
+                        for (auto id : _waiters.on_key(key)) {
+                            _block_retry.try_emplace(id, now);
+                        }
+                    }
+                }
+            }
         }
         woken.insert(woken.end(), self_woken.begin(), self_woken.end());
         // Woken keys first, each key's clients oldest first; a pop that
