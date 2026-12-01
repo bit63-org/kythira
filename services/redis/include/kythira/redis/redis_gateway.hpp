@@ -1227,6 +1227,7 @@ protected:
     /// One bulk copy into the cluster: SCAN + PTTL + DUMP on the source,
     /// the key writer here, then the final pass.
     auto run_copy_in_job(redis_migration_job job) -> void;
+    auto run_copy_out_job(redis_migration_job job) -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
