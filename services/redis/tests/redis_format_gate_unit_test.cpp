@@ -58,15 +58,23 @@ BOOST_AUTO_TEST_CASE(record_levels_follow_the_version_byte) {
     BOOST_CHECK_EQUAL(redis_record_level({}), 0U);
     BOOST_CHECK_EQUAL(redis_record_level(set_record("k")), k_redis_base_format_level);
     BOOST_CHECK_EQUAL(redis_record_level(gate(3)), 3U);
-    const std::vector<std::byte> future{std::byte{0x04}, std::byte{0x08}};
-    BOOST_CHECK_EQUAL(redis_record_level(future), 4U);
+    const std::vector<std::byte> script{std::byte{0x05}, std::byte{0x0C}};
+    BOOST_CHECK_EQUAL(redis_record_level(script), 5U);
+    // A build without Lua stops at level 4, so the script record is too new.
+    if (k_redis_has_scripting) {
+        BOOST_CHECK_NO_THROW(require_redis_record_level(script));
+    } else {
+        BOOST_CHECK_THROW(require_redis_record_level(script), redis_format_too_new);
+    }
+    const std::vector<std::byte> future{std::byte{0x06}, std::byte{0x08}};
+    BOOST_CHECK_EQUAL(redis_record_level(future), 6U);
     BOOST_CHECK_NO_THROW(require_redis_record_level(gate(3)));
     BOOST_CHECK_THROW(require_redis_record_level(future), redis_format_too_new);
     try {
         require_redis_record_level(future);
     } catch (const redis_format_too_new& e) {
-        BOOST_CHECK_EQUAL(e.needed(), 4U);
-        BOOST_CHECK(std::string(e.what()).find("needs Redis format level 4") != std::string::npos);
+        BOOST_CHECK_EQUAL(e.needed(), 6U);
+        BOOST_CHECK(std::string(e.what()).find("needs Redis format level 6") != std::string::npos);
     }
 }
 

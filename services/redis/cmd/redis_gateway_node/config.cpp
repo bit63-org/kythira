@@ -582,6 +582,11 @@ auto from_env() -> node_options {
 #if defined(KYTHIRA_REDIS_GATEWAY_BLOCKING)
     g._blocking = true;
 #endif
+    // Scripts (task 26): accepted where the build has them. A logged
+    // script still waits for the cluster's format level 5.
+#if defined(KYTHIRA_REDIS_GATEWAY_SCRIPTING)
+    g._scripting = true;
+#endif
     {
         auto level = get_opt("KYTHIRA_REDIS_TXN_ISOLATION", "read_committed");
         auto parsed = parse_txn_isolation(level);

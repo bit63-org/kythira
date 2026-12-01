@@ -1300,6 +1300,19 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         info != nullptr && redis_blocking::is_blocking(static_cast<redis_command_id>(info->id))) {
         return handle_blocking(s, static_cast<redis_command_id>(info->id), cmd);
     }
+    if (const auto* info = find_redis_command(upper); info != nullptr) {
+        switch (static_cast<redis_command_id>(info->id)) {
+            case redis_command_id::eval:
+            case redis_command_id::evalsha:
+            case redis_command_id::eval_ro:
+            case redis_command_id::evalsha_ro:
+                return handle_eval(s, static_cast<redis_command_id>(info->id), cmd);
+            case redis_command_id::script:
+                return handle_script(s, cmd);
+            default:
+                break;
+        }
+    }
     if (const auto* info = find_redis_command(upper);
         info != nullptr &&
         (info->group == "hash" || info->group == "set" || info->group == "list") &&
@@ -1826,6 +1839,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     if (wanted("memory", true)) {
         section("Memory");
         out << "used_memory_dataset:" << bytes << "\r\n";
+        std::lock_guard lock(_scripts_mu);
+        out << "number_of_cached_scripts:" << _scripts.size() << "\r\n"
+            << "used_memory_scripts_eval:" << _scripts_bytes << "\r\n";
     }
     if (wanted("stats", true)) {
         section("Stats");
@@ -1851,7 +1867,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_blocked_total:" << _stats._blocked_total.load() << "\r\n"
             << "kythira_block_timeouts:" << _stats._block_timeouts.load() << "\r\n"
             << "kythira_block_wakes_sent:" << _stats._block_wakes_sent.load() << "\r\n"
-            << "kythira_block_wakes_received:" << _stats._block_wakes_received.load() << "\r\n";
+            << "kythira_block_wakes_received:" << _stats._block_wakes_received.load() << "\r\n"
+            << "kythira_scripts_logged:" << _stats._scripts_logged.load() << "\r\n"
+            << "kythira_scripts_local:" << _stats._scripts_local.load() << "\r\n"
+            << "kythira_script_cache_misses:" << _stats._script_cache_misses.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -2875,14 +2894,21 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
     const bool keyed_group =
         info != nullptr && (info->group == "string" || info->group == "generic" ||
                             info->group == "hash" || info->group == "set" || info->group == "list");
+    // A script runs against the transaction's view at EXEC (task 26).
+    const bool script = info != nullptr && _config._scripting && k_redis_has_scripting &&
+                        !k_string_only_store &&
+                        (info->id == static_cast<std::uint16_t>(redis_command_id::eval) ||
+                         info->id == static_cast<std::uint16_t>(redis_command_id::evalsha) ||
+                         info->id == static_cast<std::uint16_t>(redis_command_id::eval_ro) ||
+                         info->id == static_cast<std::uint16_t>(redis_command_id::evalsha_ro));
     const bool queueable =
-        keyed_group && info->status == redis_command_status::shipped &&
-        (info->flags & redis_command_flag::no_multi) == 0 &&
-        // A blocking command runs without blocking at EXEC (task 24,
-        // Requirement 27.5), where the build accepts it at all.
-        ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking) &&
-        (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0) &&
-        !k_string_only_store;
+        script || (keyed_group && info->status == redis_command_status::shipped &&
+                   (info->flags & redis_command_flag::no_multi) == 0 &&
+                   // A blocking command runs without blocking at EXEC (task 24,
+                   // Requirement 27.5), where the build accepts it at all.
+                   ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking) &&
+                   (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0) &&
+                   !k_string_only_store);
     if (!queueable) {
         return refuse(s._writer.error("ERR " + std::string(upper) +
                                       " is not supported inside MULTI on this gateway"));
@@ -4692,6 +4718,27 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_exec(session& s,
         return s._writer.error("ERR unknown command id " + a[1]);
     }
     std::vector<std::string> args(a.begin() + 4, a.end());
+    if (command == redis_command_id::eval) {
+        // A script's hop to its group's leader (task 26): the body as the
+        // client sent it, then numkeys, keys and arguments; the sender's
+        // mutable bits stand for the client's identity.
+        if (args.size() < 2) {
+            return s._writer.error("ERR syntax error");
+        }
+        const auto n = redis_string_detail::parse_u64(args[1]);
+        if (!n || *n == 0 || *n > args.size() - 2 || *n != a[2].size()) {
+            return s._writer.error("ERR syntax error");
+        }
+        auto parsed = parse_redis_script_shebang(args[0]);
+        if (const auto* e = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*e);
+        }
+        const auto split = args.begin() + 2 + static_cast<std::ptrdiff_t>(*n);
+        const std::vector<std::string> keys(args.begin() + 2, split);
+        const std::vector<std::string> script_args(split, args.end());
+        return run_script(s, args[0], std::get<redis_script_shebang>(parsed), keys, script_args,
+                          false, a[2]);
+    }
     const auto keys = redis_exec_keys(command, args);
     if (keys.empty()) {
         return s._writer.error("ERR syntax error");
@@ -7431,6 +7478,398 @@ auto redis_front_end<Host, Logger, Metrics>::blocking_loop() -> void {
             (void)serve_blocked(id);
         }
         lock.lock();
+    }
+}
+
+// ── scripts (redis-general-data-types task 26) ──────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::unknown_command(session& s, const resp_command& cmd)
+    -> std::string {
+    std::string args;
+    for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
+        args += "'" + cmd._argv[i].substr(0, 32) + "' ";
+    }
+    return s._writer.error("ERR unknown command '" + cmd._argv[0] +
+                           "', with args beginning with: " + args);
+}
+
+namespace redis_gateway_detail {
+inline auto lower_text(std::string_view v) -> std::string {
+    std::string out(v);
+    for (auto& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+/// A seed for `math.random`: any value will do, as long as every replica of
+/// a logged script gets the same one, which the record carries.
+inline auto script_seed() -> std::uint64_t {
+    thread_local std::mt19937_64 engine{std::random_device{}()};
+    return engine();
+}
+}  // namespace redis_gateway_detail
+
+/// `EVAL script numkeys key... arg...` and its forms (Requirement 28.1).
+/// The body is cached by SHA-1 for `EVALSHA` (28.6); a `#!lua` line's
+/// flags are Redis 7's; the keys need read and write access, or read only
+/// for a read-only script.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_eval(session& s, redis_command_id id,
+                                                         const resp_command& cmd) -> std::string {
+    if constexpr (k_string_only_store || !k_redis_has_scripting) {
+        return unknown_command(s, cmd);
+    } else {
+        if (!_config._scripting) {
+            return unknown_command(s, cmd);
+        }
+        const auto& a = cmd._argv;
+        const auto upper = resp_to_upper(a[0]);
+        if (a.size() < 3) {
+            return s._writer.error("ERR wrong number of arguments for '" +
+                                   redis_gateway_detail::lower_text(a[0]) + "' command");
+        }
+        const bool by_sha = id == redis_command_id::evalsha || id == redis_command_id::evalsha_ro;
+        const bool ro_command =
+            id == redis_command_id::eval_ro || id == redis_command_id::evalsha_ro;
+        std::string body;
+        if (by_sha) {
+            std::lock_guard lock(_scripts_mu);
+            auto it = _scripts.find(redis_gateway_detail::lower_text(a[1]));
+            if (it == _scripts.end()) {
+                ++_stats._script_cache_misses;
+                return s._writer.error(std::string(k_redis_noscript));
+            }
+            body = it->second;
+        } else {
+            body = a[1];
+        }
+        const auto n = redis_string_detail::parse_int64(a[2]);
+        if (!n) {
+            return s._writer.error("ERR value is not an integer or out of range");
+        }
+        if (*n < 0) {
+            return s._writer.error("ERR Number of keys can't be negative");
+        }
+        if (static_cast<std::uint64_t>(*n) > a.size() - 3) {
+            return s._writer.error("ERR Number of keys can't be greater than number of args");
+        }
+        auto parsed = parse_redis_script_shebang(body);
+        if (const auto* e = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*e);
+        }
+        const auto& shebang = std::get<redis_script_shebang>(parsed);
+        if (shebang._no_cluster) {
+            return s._writer.error("ERR Can not run script on cluster, 'no-cluster' flag is set.");
+        }
+        if (ro_command && shebang._present && !shebang._no_writes) {
+            return s._writer.error(
+                "ERR Can not execute a script with write flag using *_ro command.");
+        }
+        if (!by_sha) {
+            auto sha = redis_script_sha1(body);
+            std::lock_guard lock(_scripts_mu);
+            if (_scripts.try_emplace(std::move(sha), body).second) {
+                _scripts_bytes += body.size();
+            }
+        }
+        const bool read_only = ro_command || shebang._no_writes;
+        const auto split = a.begin() + 3 + static_cast<std::ptrdiff_t>(*n);
+        const std::vector<std::string> keys(a.begin() + 3, split);
+        const std::vector<std::string> args(split, a.end());
+        {
+            std::vector<std::string_view> views(keys.begin(), keys.end());
+            if (auto e = authorize(s, upper, views,
+                                   read_only ? redis_key_access::read
+                                             : redis_key_access::read | redis_key_access::write)) {
+                return *e;
+            }
+        }
+        return run_script(s, body, shebang, keys, args, read_only, std::nullopt);
+    }
+}
+
+/// `SCRIPT LOAD|EXISTS|FLUSH|KILL|HELP` on this front end's cache.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_script(session& s, const resp_command& cmd)
+    -> std::string {
+    if constexpr (k_string_only_store || !k_redis_has_scripting) {
+        return unknown_command(s, cmd);
+    } else {
+        if (!_config._scripting) {
+            return unknown_command(s, cmd);
+        }
+        const auto& a = cmd._argv;
+        if (a.size() < 2) {
+            return s._writer.error("ERR wrong number of arguments for 'script' command");
+        }
+        if (auto e = authorize(s, "SCRIPT", {})) {
+            return *e;
+        }
+        const auto sub = resp_to_upper(a[1]);
+        const auto wrong = [&] {
+            return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
+                                   redis_gateway_detail::lower_text(a[1]) + "'. Try SCRIPT HELP.");
+        };
+        if (sub == "LOAD") {
+            if (a.size() != 3) {
+                return wrong();
+            }
+            auto parsed = parse_redis_script_shebang(a[2]);
+            if (const auto* e = std::get_if<std::string>(&parsed)) {
+                return s._writer.error(*e);
+            }
+            auto sha = redis_script_sha1(a[2]);
+            std::lock_guard lock(_scripts_mu);
+            if (_scripts.try_emplace(sha, a[2]).second) {
+                _scripts_bytes += a[2].size();
+            }
+            return s._writer.bulk(sha);
+        }
+        if (sub == "EXISTS") {
+            if (a.size() < 3) {
+                return wrong();
+            }
+            std::vector<std::string> out;
+            std::lock_guard lock(_scripts_mu);
+            for (std::size_t i = 2; i < a.size(); ++i) {
+                out.push_back(s._writer.integer(
+                    _scripts.contains(redis_gateway_detail::lower_text(a[i])) ? 1 : 0));
+            }
+            return s._writer.array(out);
+        }
+        if (sub == "FLUSH") {
+            if (a.size() > 3 || (a.size() == 3 && resp_to_upper(a[2]) != "ASYNC" &&
+                                 resp_to_upper(a[2]) != "SYNC")) {
+                return s._writer.error("ERR SCRIPT FLUSH only support SYNC|ASYNC option");
+            }
+            std::lock_guard lock(_scripts_mu);
+            _scripts.clear();
+            _scripts_bytes = 0;
+            return s._writer.simple_string("OK");
+        }
+        if (sub == "KILL") {
+            if (a.size() != 2) {
+                return wrong();
+            }
+            // A logged script runs inside apply() and cannot be stopped; a
+            // front-end script ends at its wall-time limit.
+            return s._writer.error("NOTBUSY No scripts in execution right now.");
+        }
+        if (sub == "HELP") {
+            std::vector<std::string> lines;
+            constexpr const char* k_exists_help =
+                "    Return information about the existence of the scripts in the script cache.";
+            for (const auto* l : {"SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                                  "EXISTS <sha1> [<sha1> ...]", k_exists_help, "FLUSH [ASYNC|SYNC]",
+                                  "    Flush the Lua scripts cache.", "KILL",
+                                  "    Kill the currently executing Lua script.", "LOAD <script>",
+                                  "    Load a script into the scripts cache without executing it.",
+                                  "HELP", "    Print this help."}) {
+                lines.push_back(s._writer.simple_string(l));
+            }
+            return s._writer.array(lines);
+        }
+        return s._writer.error("ERR unknown subcommand '" + a[1].substr(0, 128) +
+                               "'. Try SCRIPT HELP.");
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+template<typename Store>
+auto redis_front_end<Host, Logger, Metrics>::script_here(
+    session& s, Store& store, const std::string& body, const std::vector<std::string>& keys,
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
+    -> std::string {
+    // The sandbox's types exist only in a build with Lua, so the body is
+    // left out by the preprocessor, not by `if constexpr`.
+#if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
+    if constexpr (k_string_only_store) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        redis_script_env env;
+        env._keys = keys;
+        env._now_ms = now_ms();
+        env._immutable_rule = _config._immutable_values;
+        env._mutable_keys = redis_mutable_bitmap(mutable_bits);
+        env._max_value_bytes = _config._max_value_bytes;
+        env._max_collection_bytes = _config._max_collection_bytes;
+        env._max_collection_elements = _config._max_collection_elements;
+        env._read_only = read_only;
+        lua_sandbox_config config;
+        config.mode = lua_script_mode::front_end;
+        config.limits.instruction_budget = _config._script_instruction_budget;
+        config.limits.memory_cap = static_cast<std::size_t>(_config._script_memory_cap);
+        config.limits.wall_time = _config._script_time_limit;
+        config.redis_version = _config._redis_compat_version;
+        const lua_script_call call{body, keys, args, redis_gateway_detail::script_seed()};
+        // Writes (inside MULTI) reach the view only if the run keeps them.
+        redis_script_overlay<Store> overlay(store);
+        lua_script_result result;
+        try {
+            result = run_redis_script(overlay, env, config, call);
+        } catch (const std::exception& e) {
+            return s._writer.error(std::string("ERR script failed reading its keys: ") + e.what() +
+                                   ", retry");
+        }
+        if (redis_script_keeps_writes(result.status)) {
+            overlay.commit();
+        }
+        ++_stats._scripts_local;
+        emit("redis.scripts_local", "EVAL");
+        return render_redis_reply(lua_reply_to_redis(result.reply), s._writer.version());
+    }
+#else
+    (void)store;
+    (void)body;
+    (void)keys;
+    (void)args;
+    (void)read_only;
+    (void)mutable_bits;
+    return s._writer.error(std::string(k_redis_string_only_store_error));
+#endif
+}
+
+/// Where a script runs (design Component 13): inside `MULTI`, against the
+/// transaction; without keys, or read-only, here (Requirement 28.7: a
+/// read-only script reads each declared key at the connection's
+/// consistency and writes no entry); otherwise as one `script` entry in the
+/// log of the group every key routes to (28.3).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_script(
+    session& s, const std::string& body, const redis_script_shebang& shebang,
+    const std::vector<std::string>& keys, const std::vector<std::string>& args, bool read_only,
+    const std::optional<std::string>& mutable_bits) -> std::string {
+    if constexpr (k_string_only_store || !k_redis_has_scripting) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        std::string bits;
+        if (mutable_bits) {
+            bits = *mutable_bits;
+        } else {
+            for (const auto& k : keys) {
+                bits += s._identity && redis_acl::key_is_mutable(*s._identity, k) ? '1' : '0';
+            }
+        }
+        if (s._txn_view != nullptr) {
+            return script_here(s, *s._txn_view, shebang._body, keys, args, read_only, bits);
+        }
+        if (keys.empty()) {
+            redis_script_snapshot<entry_type> none;
+            return script_here(s, none, shebang._body, keys, args, read_only, bits);
+        }
+        // Every key in one group, or the script cannot run in one entry
+        // (cross-shard scripts are task 27).
+        std::optional<group_id_type> group;
+        for (const auto& k : keys) {
+            auto desc = _data.route(k);
+            if (!desc) {
+                return s._writer.error("ERR no shard owns this key");
+            }
+            if (group && *group != desc->group_id()) {
+                return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+            }
+            group = desc->group_id();
+        }
+        const auto& key = keys.front();
+        if (read_only) {
+            redis_script_snapshot<entry_type> snapshot;
+            for (const auto& k : keys) {
+                auto r = read_local(s, k);
+                if (!r._error.empty()) {
+                    if (r._forward_to) {
+                        resp_command hop;
+                        hop._argv = {"EVAL_RO", body, std::to_string(keys.size())};
+                        hop._argv.insert(hop._argv.end(), keys.begin(), keys.end());
+                        hop._argv.insert(hop._argv.end(), args.begin(), args.end());
+                        if (auto reply = forward(s, hop, *r._forward_to)) {
+                            return *reply;
+                        }
+                    }
+                    return r._error;
+                }
+                snapshot.add(k, r._entry);
+            }
+            return script_here(s, snapshot, shebang._body, keys, args, true, bits);
+        }
+        // The hop to a leader elsewhere carries the body and the bits.
+        resp_command hop;
+        hop._argv = {"KYTHIRA.EXEC", std::to_string(static_cast<unsigned>(redis_command_id::eval)),
+                     bits,           "0",
+                     body,           std::to_string(keys.size())};
+        hop._argv.insert(hop._argv.end(), keys.begin(), keys.end());
+        hop._argv.insert(hop._argv.end(), args.begin(), args.end());
+        std::string error;
+        std::optional<node_id_type> forward_to;
+        if (!_data.remote_for(key)) {
+            auto* node = locate(key, error, forward_to);
+            if (node != nullptr && !node->is_leader()) {
+                forward_to = node->known_leader();
+                error = s._writer.error("ERR shard has no reachable leader, retry");
+                node = nullptr;
+            }
+            if (node == nullptr) {
+                if (forward_to) {
+                    if (auto reply = forward(s, hop, *forward_to)) {
+                        return *reply;
+                    }
+                }
+                return error;
+            }
+        }
+        if (auto have = group_format_level(key); have && *have < k_redis_scripts_level) {
+            return s._writer.error(std::string(k_redis_scripts_gate_error));
+        }
+        redis_kv_script_command record;
+        record._key = key;
+        record._now_ms = now_ms();
+        record._seed = redis_gateway_detail::script_seed();
+        record._policy = _config._immutable_values ? redis_kv_exec_policy::immutable_rule : 0;
+        record._instruction_budget = _config._script_instruction_budget;
+        record._memory_cap = _config._script_memory_cap;
+        record._max_value_bytes = _config._max_value_bytes;
+        record._max_collection_bytes = _config._max_collection_bytes;
+        record._max_collection_elements = _config._max_collection_elements;
+        record._body = shebang._body;
+        record._keys = keys;
+        record._args = args;
+        if (_config._immutable_values) {
+            record._mutable_keys = redis_mutable_bitmap(bits);
+        }
+        const auto encoded = encode_redis_kv_command(record);
+        std::vector<std::byte> result;
+        for (int replans = 0;; ++replans) {
+            bool moved = false;
+            if (submit(s, key, encoded, error, forward_to, &result,
+                       keys.size() > 1 ? &keys : nullptr, &moved)) {
+                break;
+            }
+            if (moved && replans < 3) {
+                continue;
+            }
+            if (forward_to) {
+                if (auto reply = forward(s, hop, *forward_to)) {
+                    return *reply;
+                }
+            }
+            return error;
+        }
+        if (result.size() == 1 &&
+            result[0] == static_cast<std::byte>(redis_v3_apply_status::refused_before_gate)) {
+            return s._writer.error(std::string(k_redis_scripts_gate_error));
+        }
+        redis_reply reply;
+        try {
+            reply = decode_redis_reply(result);
+        } catch (const redis_reply_error& e) {
+            _logger.log(log_level::error, "redis gateway: undecodable script reply",
+                        {{"error", e.what()}});
+            return s._writer.error("ERR internal error decoding the reply");
+        }
+        ++_stats._scripts_logged;
+        emit("redis.scripts_logged", "EVAL");
+        return render_redis_reply(reply, s._writer.version());
     }
 }
 

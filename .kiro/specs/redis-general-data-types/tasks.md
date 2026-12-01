@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 23/58 tasks complete (phase 1: 19/23, phase 2: 4/15, phase 3: 0/20)
+## Status: 24/58 tasks complete (phase 1: 19/23, phase 2: 5/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -303,7 +303,7 @@ is extended as the rest land.
     and arm64 CI
   - _Requirements: 30.1-30.5, 37.2_
 
-- [ ] 26. Single-shard scripts
+- [x] 26. Single-shard scripts
   - `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT
     LOAD|EXISTS|FLUSH`; declared-key rule; `script` record with body and
     seed; `redis.call` on the shared command evaluator; buffered writes;

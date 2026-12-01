@@ -30,6 +30,7 @@
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
+#include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_range_delete.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_set_exec.hpp>
@@ -222,6 +223,9 @@ public:
             }
             if (const auto* exec = std::get_if<redis_kv_exec_command>(&record)) {
                 return apply_exec(*exec);
+            }
+            if (const auto* script = std::get_if<redis_kv_script_command>(&record)) {
+                return apply_script(*script);
             }
             if (const auto* range = std::get_if<redis_kv_range_delete_command>(&record)) {
                 return apply_redis_range_delete(
@@ -629,26 +633,36 @@ private:
 
     /// An `exec` record at its command time; the reply, encoded, is the
     /// apply result the front end renders (design Component 2).
+    /// The store the appliers and the script runner write through.
+    struct store_ops {
+        redis_kv_state_machine& _sm;
+        [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
+            auto it = _sm._store.find(key);
+            return it == _sm._store.end() ? nullptr : it->second;
+        }
+        auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
+            -> void {
+            auto entry = std::make_shared<redis_kv_value_entry>();
+            entry->_value = std::move(value);
+            entry->_expire_at_ms = expire_at_ms;
+            _sm.insert_or_replace(key, std::move(entry));
+        }
+        auto put_entry(const key_type& key, entry_handle entry) -> void {
+            _sm.insert_or_replace(key, std::move(entry));
+        }
+        auto erase(const key_type& key) -> bool { return _sm.erase(key); }
+    };
+
+    /// A `script` record at its command time (task 26).
+    auto apply_script(const redis_kv_script_command& c) -> std::vector<std::byte> {
+        const auto t = advance_command_time(c._now_ms);
+        store_ops ops{*this};
+        return encode_redis_reply(apply_redis_script(ops, c, t));
+    }
+
     auto apply_exec(const redis_kv_exec_command& c) -> std::vector<std::byte> {
         const auto t = advance_command_time(c._now_ms);
-        struct store_ops {
-            redis_kv_state_machine& _sm;
-            [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
-                auto it = _sm._store.find(key);
-                return it == _sm._store.end() ? nullptr : it->second;
-            }
-            auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
-                -> void {
-                auto entry = std::make_shared<redis_kv_value_entry>();
-                entry->_value = std::move(value);
-                entry->_expire_at_ms = expire_at_ms;
-                _sm.insert_or_replace(key, std::move(entry));
-            }
-            auto put_entry(const key_type& key, entry_handle entry) -> void {
-                _sm.insert_or_replace(key, std::move(entry));
-            }
-            auto erase(const key_type& key) -> bool { return _sm.erase(key); }
-        } ops{*this};
+        store_ops ops{*this};
         auto reply = apply_redis_exec(ops, c, t);
         if (!reply) {
             throw redis_unknown_command_id(c._command_id);
