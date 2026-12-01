@@ -220,6 +220,10 @@ is one PR unless noted.
 - [x] 11. Joining services and drains
   - EC2: placement exclusion for non-`in_service` hosts, scheduled
     events with deadlines, stop at the deadline (EC2 module change)
+  - `DrainHost`'s opt-in `convert_local_volumes`: EC2 `convert_volume`
+    (EC2 task 13a) for each local volume before the deadline stop, with
+    a per-instance fallback to the default and a report of the instances
+    not converted (EC2 open question 5)
   - khold `evacuate` and S3 re-placement asks with polling; refusals
     and forced drains
   - A storage `vm_host` with a service layout drained as a `vm_host` and
