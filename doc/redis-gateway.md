@@ -1137,6 +1137,71 @@ sweeping, so point clients at that gateway (or keep them away) while
 replicating, and a gateway restart needs `REPLICAOF` again. A source Redis
 Cluster (one stream per primary) is a follow-up.
 
+### Copying keys in from a server
+
+`KYTHIRA.MIGRATE FROM` copies another Redis-protocol server's keys into
+the cluster while it keeps serving, for sources that refuse replication
+(ElastiCache, MemoryDB, proxies) or when a replica is not wanted:
+
+    KYTHIRA.MIGRATE FROM host:port [USER name] [PASSWORD secret]
+                    [TLS [CACERT file] [CERT file KEY file]]
+                    [DB n] [MATCH pattern] [COUNT n]
+                    [RATE keys-per-second] [BYTES bytes-per-second]
+                    [ON-CONFLICT replace|skip|fail] [PREFIX old new]
+                    [NOTIFY auto|enable|off] [THRESHOLD n] [WAIT]
+
+It answers the job's id (`copy-in-...`), or with `WAIT` the finished job,
+as `KYTHIRA.RDB IMPORT` does; `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL`
+work on it. The password is held in memory for the job's life and never
+written to its record, so a paused job resumes only on the front end that
+started it (credentials by reference arrive with task 8).
+
+- **Discovery.** `CLUSTER SLOTS` finds a cluster-mode source's primaries,
+  and each is walked in turn; any other answer means one server. A
+  cluster-mode source has only database 0, so `DB` with one fails the job.
+- **The walk.** Each primary is read with `SCAN` (`MATCH`, `COUNT` keys a
+  page, default 1000), and each page's keys with one pipeline of `PTTL`
+  and `DUMP`; `-MOVED` and `-ASK` are followed, `-BUSY` and `-LOADING`
+  wait and ask again. The payload goes through the value codec and the
+  key writer, which installs each value whole, with the time it had left.
+  The job records the cursor after every page, so a lost link (retried up
+  to ten times with backoff) or a resumed job carries on from the last
+  page; a source that has forgotten the cursor starts that primary again.
+- **Type by type.** A source that refuses `DUMP` (a renamed command, an
+  ACL, a proxy), or a payload version Kythira does not read, is read with
+  `TYPE`, `PTTL` and `GET`, `HGETALL`, `SMEMBERS` or `LRANGE` instead
+  (`keys-fallback`). Since the key writer installs a value in one write,
+  no reader sees a half-built collection, so the temporary name and
+  `RENAME` the design describes are not needed. A sorted set, stream or
+  module value is refused by name (`refused.unsupported`).
+- **The final pass.** Keys written during the walk may be missed or
+  stale. When the source publishes keyspace notifications
+  (`notify-keyspace-events` holds `K` and `A`, or every class `A` stands
+  for), the copier subscribes to `__keyspace@<db>__:*` on every primary
+  before the first `SCAN`, then copies the keys that changed again, and
+  deletes here the ones gone there, until `THRESHOLD` or fewer remain
+  (`keys-recopied`, `keys-deleted`, `catch-up-rounds`,
+  `keys-changed-left`). `NOTIFY enable` turns them on with `CONFIG SET`
+  for the copy and restores the old setting however the job ends.
+  Otherwise (`NOTIFY off`, the setting off under `NOTIFY auto`, or a
+  source that refuses `CONFIG`, as ElastiCache and MemoryDB do: set
+  `notify-keyspace-events` to `KEA` in the parameter group) it walks the
+  source a second time, and the job's `final-pass` option says that writes
+  during that pass, and keys deleted since the first, need a cut-over with
+  writes stopped. A job that resumed after an interruption takes the
+  second pass too, since changes while no worker ran went unseen.
+- **Pacing.** `RATE` and `BYTES` bound the keys and payload bytes read a
+  second, so a production source is not overloaded.
+- **Conflicts and names.** `ON-CONFLICT` and `PREFIX` work as for
+  `KYTHIRA.RDB IMPORT`. The final pass deletes only under `ON-CONFLICT
+  replace`; with `skip` or `fail` a key gone from the source is kept
+  (`keys-gone-kept`), since it may not be one the copy wrote.
+- **Counts.** Beside the key writer's counts the job reports `keys-read`,
+  `bytes-read`, `pages` and `second-pass-pages`. The keys land in database
+  0 whatever `DB` reads.
+
+Copying out (`KYTHIRA.MIGRATE TO`) is task 7's second half.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with

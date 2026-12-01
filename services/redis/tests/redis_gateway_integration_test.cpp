@@ -3437,6 +3437,73 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_a_primary, *boost::unit_test::timeout(240
     }
 }
 
+namespace {
+/// A redis-server (or valkey-server) that KYTHIRA_REDIS_SERVER names, on a
+/// free port without persistence; nullopt when the variable is unset.
+class redis_server_process {
+public:
+    static auto start(const std::vector<std::string>& extra = {})
+        -> std::unique_ptr<redis_server_process> {
+        const char* bin = std::getenv("KYTHIRA_REDIS_SERVER");
+        if (bin == nullptr || *bin == '\0') {
+            return nullptr;
+        }
+        auto p = std::unique_ptr<redis_server_process>(new redis_server_process());
+        p->_port = kythira::testing::free_port();
+        p->_pid = ::fork();
+        BOOST_REQUIRE(p->_pid >= 0);
+        if (p->_pid == 0) {
+            std::vector<std::string> args{bin,
+                                          "--port",
+                                          std::to_string(p->_port),
+                                          "--bind",
+                                          "127.0.0.1",
+                                          "--save",
+                                          "",
+                                          "--appendonly",
+                                          "no",
+                                          "--repl-diskless-sync-delay",
+                                          "0"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            std::vector<char*> argv;
+            for (auto& a : args) {
+                argv.push_back(a.data());
+            }
+            argv.push_back(nullptr);
+            ::execvp(bin, argv.data());
+            ::_exit(127);
+        }
+        for (int i = 0; i < 200 && !p->_client; ++i) {
+            try {
+                p->_client = std::make_unique<resp_client>(p->_port);
+            } catch (const std::exception&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+        BOOST_REQUIRE(p->_client);
+        return p;
+    }
+    redis_server_process(const redis_server_process&) = delete;
+    auto operator=(const redis_server_process&) -> redis_server_process& = delete;
+    redis_server_process(redis_server_process&&) = delete;
+    auto operator=(redis_server_process&&) -> redis_server_process& = delete;
+    ~redis_server_process() {
+        _client.reset();
+        ::kill(_pid, SIGTERM);
+        int st = 0;
+        ::waitpid(_pid, &st, 0);
+    }
+    [[nodiscard]] auto port() const -> std::uint16_t { return _port; }
+    [[nodiscard]] auto client() -> std::unique_ptr<resp_client>& { return _client; }
+
+private:
+    redis_server_process() = default;
+    std::uint16_t _port = 0;
+    pid_t _pid = -1;
+    std::unique_ptr<resp_client> _client;
+};
+}  // namespace
+
 // The same against a real redis-server when KYTHIRA_REDIS_SERVER names one
 // (a disk-less sync, Redis's default, and a partial resync after the
 // primary drops the link).
@@ -3445,37 +3512,13 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_redis_server, *boost::unit_test::timeout(
                   gateway_type::k_string_only_store) {
         return;
     }
-    const char* bin = std::getenv("KYTHIRA_REDIS_SERVER");
-    if (bin == nullptr || *bin == '\0') {
+    auto server = redis_server_process::start();
+    if (!server) {
         BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
         return;
     }
-    const auto port = kythira::testing::free_port();
-    const auto pid = ::fork();
-    BOOST_REQUIRE(pid >= 0);
-    if (pid == 0) {
-        const auto p = std::to_string(port);
-        ::execlp(bin, bin, "--port", p.c_str(), "--bind", "127.0.0.1", "--save", "", "--appendonly",
-                 "no", "--repl-diskless-sync-delay", "0", static_cast<char*>(nullptr));
-        ::_exit(127);
-    }
-    struct reaper {
-        pid_t _pid;
-        ~reaper() {
-            ::kill(_pid, SIGTERM);
-            int st = 0;
-            ::waitpid(_pid, &st, 0);
-        }
-    } guard{pid};
-    std::unique_ptr<resp_client> src;
-    for (int i = 0; i < 200 && !src; ++i) {
-        try {
-            src = std::make_unique<resp_client>(port);
-        } catch (const std::exception&) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{25});
-        }
-    }
-    BOOST_REQUIRE(src);
+    const auto port = server->port();
+    auto& src = server->client();
     BOOST_CHECK_EQUAL(src->call({"SET", "s", "1"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(src->call({"HSET", "h", "f", "v"}), ":1\r\n");
     BOOST_CHECK_EQUAL(src->call({"SADD", "set", "a", "b"}), ":2\r\n");
@@ -3534,6 +3577,354 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_redis_server, *boost::unit_test::timeout(
 
     BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(r.call({"SET", "s", "mine"}), "+OK\r\n");
+}
+
+// redis-migration-tooling task 7: KYTHIRA.MIGRATE FROM copies a server's
+// keys in with SCAN and DUMP. The source here is another Kythira cluster:
+// it has no CONFIG and no keyspace notifications, so the final pass is a
+// second full walk.
+BOOST_AUTO_TEST_CASE(copy_in_from_another_cluster, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto from = typed_cluster();
+    const auto from_port = std::to_string(from->port(1));
+    resp_client src(from->port(1));
+    BOOST_REQUIRE_EQUAL(src.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src.call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src.call({"HSET", "h", "f", "v", "g", "w"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src.call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src.call({"RPUSH", "l", "x", "y", "x"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(src.call({"SET", "ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src.call({"SET", "mine", "theirs"}), "+OK\r\n");
+    for (int i = 0; i < 25; ++i) {
+        BOOST_CHECK_EQUAL(src.call({"SET", "k:" + std::to_string(i), std::to_string(i)}),
+                          "+OK\r\n");
+    }
+    constexpr std::int64_t k_keys = 31;
+
+    auto c = typed_cluster();
+    const auto own = std::to_string(c->port(c->leader_of(k_sccache_group)));
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    const auto option = [](const kythira::redis_reply& j, std::string_view name) {
+        auto o = status_field(j, "options");
+        auto v = o ? status_field(*o, name) : std::nullopt;
+        return v ? v->_text : std::string();
+    };
+
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + own})
+                    .starts_with("-ERR KYTHIRA.MIGRATE FROM a gateway of this Kythira cluster"));
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "COUNT", "0"}),
+                      "-ERR COUNT must be 1 to 100000\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "FROM", "nowhere"}),
+                      "-ERR the source must be host:port\r\n");
+    BOOST_CHECK_EQUAL(
+        r.call({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "TLS", "CACERT", "../ca.pem"}),
+        "-ERR KYTHIRA.RDB needs a migration directory "
+        "(KYTHIRA_REDIS_MIGRATION_DIR)\r\n");
+    resp_client farm(c->port(1));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+    BOOST_CHECK(
+        farm.call({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port}).starts_with("-NOPERM"));
+
+    // A wrong password fails the job, and says why; no password at all
+    // fails at the first command the source refuses.
+    auto denied = status({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "USER", "ops",
+                          "PASSWORD", "wrong", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(denied, "state")->_text, "failed");
+    BOOST_CHECK(status_field(denied, "error")->_text.starts_with("the source refused AUTH"));
+    auto anonymous = status({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(anonymous, "state")->_text, "failed");
+    BOOST_CHECK(status_field(anonymous, "error")->_text.find("NOAUTH") != std::string::npos);
+    // The source's password is never written to the job.
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "STATUS"}).find("wrong") == std::string::npos);
+
+    // The copy: four keys a page, then a second walk.
+    BOOST_CHECK_EQUAL(r.call({"SET", "mine", "ours"}), "+OK\r\n");
+    auto done = status({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "USER", "ops",
+                        "PASSWORD", "ops-secret", "COUNT", "4", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(done, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_field(done, "kind")->_text, "copy-in");
+    BOOST_CHECK_EQUAL(status_field(done, "source")->_text, "127.0.0.1:" + from_port);
+    BOOST_CHECK_EQUAL(status_count(done, "keys-written"), 2 * k_keys);
+    BOOST_CHECK_EQUAL(status_count(done, "keys-read"), 2 * k_keys);
+    BOOST_CHECK_EQUAL(status_count(done, "keys-refused"), 0);
+    BOOST_CHECK(status_count(done, "pages") >= 1);
+    BOOST_CHECK(status_count(done, "second-pass-pages") >= 1);
+    BOOST_CHECK(status_count(done, "bytes-read") > 0);
+    BOOST_CHECK_EQUAL(option(done, "user"), "ops");
+    BOOST_CHECK_EQUAL(option(done, "phase"), "done");
+    const auto final_pass = option(done, "final-pass");
+    BOOST_TEST_MESSAGE("final pass: " << final_pass);
+    BOOST_CHECK(final_pass.starts_with("second full pass: the source refuses CONFIG GET"));
+    BOOST_CHECK(final_pass.find("cut-over") != std::string::npos);
+    BOOST_CHECK_EQUAL(r.call({"GET", "s"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "mine"}), bulk("theirs"));
+    BOOST_CHECK_EQUAL(r.call({"HGET", "h", "g"}), bulk("w"));
+    BOOST_CHECK_EQUAL(r.call({"SISMEMBER", "set", "b"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"LRANGE", "l", "0", "-1"}),
+                      "*3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nx\r\n");
+    BOOST_CHECK_EQUAL(r.call({"GET", "k:24"}), bulk("24"));
+    const auto pttl = std::stoll(r.call({"PTTL", "ttl"}).substr(1));
+    BOOST_CHECK(pttl > 0 && pttl <= 100000000);
+    BOOST_CHECK_EQUAL(r.call({"PTTL", "s"}), ":-1\r\n");
+
+    // MATCH, PREFIX and ON-CONFLICT skip; NOTIFY off says so.
+    BOOST_CHECK_EQUAL(r.call({"SET", "copied:12", "ours"}), "+OK\r\n");
+    auto some = status({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "USER", "ops",
+                        "PASSWORD", "ops-secret", "MATCH", "k:1*", "PREFIX",
+                        "k:", "copied:", "ON-CONFLICT", "skip", "NOTIFY", "off", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(some, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(some, "keys-written"), 10);  // k:1, k:10-k:19 less k:12
+    BOOST_CHECK_EQUAL(status_count(some, "keys-skipped-existing"), 12);
+    BOOST_CHECK(option(some, "final-pass").starts_with("second full pass: NOTIFY off; writes"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "copied:1"}), bulk("1"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "copied:12"}), bulk("ours"));
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "copied:2"}), ":0\r\n");
+
+    // RATE paces the reads; CANCEL stops the job.
+    const auto id =
+        bulk_body(r.call({"KYTHIRA.MIGRATE", "FROM", "127.0.0.1:" + from_port, "USER", "ops",
+                          "PASSWORD", "ops-secret", "COUNT", "1", "RATE", "4", "NOTIFY", "off"}));
+    BOOST_REQUIRE(id.starts_with("copy-in-"));
+    std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+    auto running = status({"KYTHIRA.MIGRATE", "STATUS", id});
+    BOOST_CHECK_EQUAL(status_field(running, "state")->_text, "running");
+    BOOST_CHECK(status_count(running, "keys-read") <= 12);
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "CANCEL", id}), "+OK\r\n");
+    kythira::redis_reply cancelled;
+    for (int i = 0; i < 250; ++i) {
+        cancelled = status({"KYTHIRA.MIGRATE", "STATUS", id});
+        if (status_field(cancelled, "state")->_text == "cancelled") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK_EQUAL(status_field(cancelled, "state")->_text, "cancelled");
+    BOOST_CHECK(status_count(cancelled, "keys-read") < k_keys);
+}
+
+// The same from a real redis-server when KYTHIRA_REDIS_SERVER names one:
+// keyspace notifications turned on for the copy (and back off after), the
+// keys changed and deleted during the walk copied again or deleted here,
+// a type Kythira does not hold refused by name, and a user that may not
+// DUMP read type by type.
+BOOST_AUTO_TEST_CASE(copy_in_from_redis_server, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto server = redis_server_process::start();
+    if (!server) {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
+        return;
+    }
+    const auto from = "127.0.0.1:" + std::to_string(server->port());
+    auto& src = server->client();
+    BOOST_CHECK_EQUAL(src->call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"HSET", "h", "f", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src->call({"RPUSH", "l", "x", "y"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(src->call({"ZADD", "z", "1", "m"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SET", "ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    for (int i = 0; i < 40; ++i) {
+        BOOST_CHECK_EQUAL(src->call({"SET", "n:" + std::to_string(i), "v"}), "+OK\r\n");
+    }
+    BOOST_CHECK_EQUAL(src->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                      "*2\r\n$22\r\nnotify-keyspace-events\r\n$0\r\n\r\n");
+
+    auto c = typed_cluster();
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    const auto option = [](const kythira::redis_reply& j, std::string_view name) {
+        auto o = status_field(j, "options");
+        auto v = o ? status_field(*o, name) : std::nullopt;
+        return v ? v->_text : std::string();
+    };
+    const auto wait_done = [&](const std::string& id) {
+        kythira::redis_reply j;
+        for (int i = 0; i < 1500; ++i) {
+            j = status({"KYTHIRA.MIGRATE", "STATUS", id});
+            if (status_field(j, "state")->_text != "running") {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        return j;
+    };
+
+    // Notifications are off: NOTIFY auto walks twice and says how to turn
+    // them on.
+    auto plain = status({"KYTHIRA.MIGRATE", "FROM", from, "MATCH", "s", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(plain, "state")->_text, "done");
+    BOOST_CHECK(option(plain, "final-pass")
+                    .starts_with("second full pass: notify-keyspace-events is ''; NOTIFY enable"));
+
+    // NOTIFY enable, paced so the walk takes a few seconds; the source
+    // changes under it once the subscription is up.
+    const auto id = bulk_body(
+        r.call({"KYTHIRA.MIGRATE", "FROM", from, "COUNT", "2", "RATE", "15", "NOTIFY", "enable"}));
+    BOOST_REQUIRE(id.starts_with("copy-in-"));
+    for (int i = 0; i < 500; ++i) {
+        if (option(status({"KYTHIRA.MIGRATE", "STATUS", id}), "final-pass") ==
+            "keyspace notifications") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    BOOST_CHECK(src->call({"CONFIG", "GET", "notify-keyspace-events"}).find("K") !=
+                std::string::npos);
+    BOOST_CHECK_EQUAL(src->call({"SET", "n:39", "changed"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"DEL", "n:38"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SET", "late", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"HSET", "h", "g", "w"}), ":1\r\n");
+    auto done = wait_done(id);
+    BOOST_REQUIRE_EQUAL(status_field(done, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(option(done, "final-pass"), "keyspace notifications");
+    BOOST_CHECK(status_count(done, "keys-recopied") >= 4);
+    BOOST_CHECK(status_count(done, "keys-deleted") >= 1);
+    BOOST_CHECK(status_count(done, "catch-up-rounds") >= 1);
+    BOOST_CHECK_EQUAL(status_count(done, "keys-changed-left"), 0);
+    BOOST_CHECK_EQUAL(status_count(done, "refused.unsupported"), 1);
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "STATUS", id}).find("z") != std::string::npos);
+    BOOST_CHECK_EQUAL(r.call({"GET", "n:39"}), bulk("changed"));
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "n:38"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"GET", "late"}), bulk("v"));
+    BOOST_CHECK_EQUAL(r.call({"HGET", "h", "g"}), bulk("w"));
+    BOOST_CHECK_EQUAL(r.call({"EXISTS", "z"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"LRANGE", "l", "0", "-1"}), "*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+    BOOST_CHECK(r.call({"PTTL", "ttl"}) != ":-1\r\n");
+    // The source's setting is as it was.
+    BOOST_CHECK_EQUAL(src->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                      "*2\r\n$22\r\nnotify-keyspace-events\r\n$0\r\n\r\n");
+
+    // A user that may not DUMP: read type by type.
+    BOOST_CHECK_EQUAL(
+        src->call({"ACL", "SETUSER", "nodump", "on", ">pw", "~*", "&*", "+@all", "-dump"}),
+        "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SET", "s", "2"}), "+OK\r\n");
+    auto typed = status({"KYTHIRA.MIGRATE", "FROM", from, "USER", "nodump", "PASSWORD", "pw",
+                         "NOTIFY", "off", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(typed, "state")->_text, "done");
+    BOOST_CHECK(status_count(typed, "keys-fallback") >= 40);
+    BOOST_CHECK_EQUAL(status_count(typed, "refused.unsupported"), 2);  // z, once a pass
+    BOOST_CHECK_EQUAL(r.call({"GET", "s"}), bulk("2"));
+    BOOST_CHECK_EQUAL(r.call({"HGET", "h", "f"}), bulk("v"));
+    BOOST_CHECK_EQUAL(r.call({"SCARD", "set"}), ":2\r\n");
+
+    // DB picks the source's database; the keys land in database 0 here.
+    BOOST_CHECK_EQUAL(src->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SET", "indb2", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(src->call({"SELECT", "0"}), "+OK\r\n");
+    auto db2 = status({"KYTHIRA.MIGRATE", "FROM", from, "DB", "2", "NOTIFY", "enable", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(db2, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(db2, "keys-written"), 1);
+    BOOST_CHECK_EQUAL(option(db2, "final-pass"), "keyspace notifications");
+    BOOST_CHECK_EQUAL(r.call({"GET", "indb2"}), bulk("v"));
+}
+
+// A cluster-mode source (three primaries, when KYTHIRA_REDIS_SERVER names a
+// server): CLUSTER SLOTS finds every primary, each is walked and
+// subscribed to, and DB is refused.
+BOOST_AUTO_TEST_CASE(copy_in_from_redis_cluster, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    std::vector<std::unique_ptr<redis_server_process>> nodes;
+    std::vector<std::string> buses;
+    for (int i = 0; i < 3; ++i) {
+        const auto bus = buses.emplace_back(std::to_string(kythira::testing::free_port()));
+        auto n = redis_server_process::start(
+            {"--cluster-enabled", "yes", "--cluster-port", bus, "--cluster-config-file",
+             "kythira-copy-nodes-" + bus + ".conf", "--dir", "/tmp"});
+        if (!n) {
+            BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
+            return;
+        }
+        nodes.push_back(std::move(n));
+    }
+    const std::array<std::pair<int, int>, 3> ranges{{{0, 5460}, {5461, 10922}, {10923, 16383}}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        BOOST_REQUIRE_EQUAL(
+            nodes[i]->client()->call({"CLUSTER", "ADDSLOTSRANGE", std::to_string(ranges[i].first),
+                                      std::to_string(ranges[i].second)}),
+            "+OK\r\n");
+    }
+    for (std::size_t i = 1; i < 3; ++i) {
+        BOOST_REQUIRE_EQUAL(nodes[0]->client()->call({"CLUSTER", "MEET", "127.0.0.1",
+                                                      std::to_string(nodes[i]->port()), buses[i]}),
+                            "+OK\r\n");
+    }
+    const auto shard_of = [&](const std::string& key) -> resp_client& {
+        const auto slot = kythira::redis_key_slot(key);
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (slot >= ranges[i].first && slot <= ranges[i].second) {
+                return *nodes[i]->client();
+            }
+        }
+        return *nodes[0]->client();
+    };
+    for (int t = 0; t < 1000; ++t) {
+        bool ok = true;
+        for (auto& n : nodes) {
+            ok = ok && n->client()->call({"CLUSTER", "INFO"}).find("cluster_state:ok") !=
+                           std::string::npos;
+            ok = ok && n->client()->call({"CLUSTER", "SLOTS"}).starts_with("*3");
+        }
+        if (ok) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    constexpr int k_keys = 60;
+    for (int i = 0; i < k_keys; ++i) {
+        const auto key = "c:" + std::to_string(i);
+        BOOST_CHECK_EQUAL(shard_of(key).call({"SET", key, std::to_string(i)}), "+OK\r\n");
+    }
+    BOOST_CHECK_EQUAL(shard_of("{c}l").call({"RPUSH", "{c}l", "a", "b"}), ":2\r\n");
+
+    auto c = typed_cluster();
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    const auto from = "127.0.0.1:" + std::to_string(nodes[1]->port());
+    auto db1 = status({"KYTHIRA.MIGRATE", "FROM", from, "DB", "1", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(db1, "state")->_text, "failed");
+    BOOST_CHECK_EQUAL(status_field(db1, "error")->_text,
+                      "a cluster-mode source has only database 0");
+
+    auto done = status({"KYTHIRA.MIGRATE", "FROM", from, "COUNT", "7", "NOTIFY", "enable", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(done, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(done, "keys-written"), k_keys + 1);
+    BOOST_CHECK(status_count(done, "pages") >= 3);
+    auto options = status_field(done, "options");
+    BOOST_REQUIRE(options);
+    BOOST_CHECK_EQUAL(status_field(*options, "final-pass")->_text, "keyspace notifications");
+    for (int i = 0; i < k_keys; ++i) {
+        BOOST_CHECK_EQUAL(r.call({"GET", "c:" + std::to_string(i)}), bulk(std::to_string(i)));
+    }
+    BOOST_CHECK_EQUAL(r.call({"LLEN", "{c}l"}), ":2\r\n");
+    for (auto& n : nodes) {
+        BOOST_CHECK_EQUAL(n->client()->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                          "*2\r\n$22\r\nnotify-keyspace-events\r\n$0\r\n\r\n");
+    }
 }
 
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
