@@ -1488,7 +1488,46 @@ started it (credentials by reference arrive with task 8).
   `bytes-read`, `pages` and `second-pass-pages`. The keys land in database
   0 whatever `DB` reads.
 
-Copying out (`KYTHIRA.MIGRATE TO`) is task 7's second half.
+### Copying keys out to a server
+
+`KYTHIRA.MIGRATE TO` copies the cluster's keys to another Redis-protocol
+server, the reverse of `FROM` (a way back out, or a feed for a cache that
+stays on Redis):
+
+    KYTHIRA.MIGRATE TO host:port [USER name] [PASSWORD secret]
+                  [TLS [CACERT file] [CERT file KEY file]]
+                  [DB n] [MATCH pattern] [COUNT n]
+                  [RATE keys-per-second] [BYTES bytes-per-second]
+                  [ON-CONFLICT replace|skip|fail] [PREFIX old new] [WAIT]
+
+- The job (`copy-out-...`) walks the keyspace with this front end's own
+  `SCAN` and reads each key with `DUMP` and `PTTL` as the operator, so the
+  operator's ACL limits what leaves. Each page goes to the target in one
+  pipeline of `RESTORE key ttl payload [REPLACE]` per primary: a
+  cluster-mode target's primaries come from `CLUSTER SLOTS` and each key
+  goes to its slot's (`MOVED` and `ASK` are followed); `DB` selects the
+  target database of a standalone server.
+- The payload goes out in RDB 11 (Redis 7.2 and later, every Valkey). A
+  target that says the version is too new gets RDB 10 (Redis 7.0), then 9
+  (Redis 6.x), for the rest of the job (`payload-version`).
+- A target that refuses `RESTORE` (an ACL without `@dangerous`, a renamed
+  command, a proxy) is written type by type: `SET`, `HSET`, `SADD` or
+  `RPUSH` under a temporary name (the key with a `.kythira-copy-<tag>`
+  suffix; for a cluster-mode target one in the key's slot), `PEXPIRE`,
+  then `RENAME` into place, so readers never see a half-built collection
+  (`keys-fallback`, option `writes` `by-type`). Hash field expiries are
+  not carried that way. A key whose braces leave no same-slot temporary
+  name is written in place.
+- `ON-CONFLICT replace` sends `REPLACE`; `skip` leaves the target's key
+  (`keys-skipped-existing`); `fail` fails the job at the first one.
+  A write the target refuses (its ACL, its limits) is named in the job's
+  refusals and the copy goes on.
+- The cluster publishes no keyspace notifications, so the final pass is
+  always a second walk, and `final-pass` says that writes during it, and
+  keys deleted here since the first, need a cut-over with writes stopped.
+  A resumed job continues from its last page (`RESTORE ... REPLACE` makes
+  resending a page harmless); a walk the cluster has forgotten starts
+  again (`walks-restarted`).
 
 ## Iterating the keyspace
 
