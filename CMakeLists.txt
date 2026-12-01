@@ -2754,8 +2754,15 @@ if(KYTHIRA_TIDY_SHARD_COUNT GREATER 1)
     endif()
     if(Python3_EXECUTABLE)
         # The same -j the static-analysis target passes run-clang-tidy below.
+        # CMAKE_BUILD_PARALLEL_LEVEL is usually an environment variable (the
+        # bit63 runner pods set it to their 4-CPU quota), not a cache
+        # variable; without the ENV check every shard ran 48 clang-tidy
+        # processes in a 4-CPU pod, and a few shards at once took ~211 GiB
+        # and drove reliant into a host-wide OOM.
         if(CMAKE_BUILD_PARALLEL_LEVEL)
             set(_tidy_plan_jobs ${CMAKE_BUILD_PARALLEL_LEVEL})
+        elseif(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL})
+            set(_tidy_plan_jobs $ENV{CMAKE_BUILD_PARALLEL_LEVEL})
         else()
             cmake_host_system_information(RESULT _tidy_plan_jobs QUERY NUMBER_OF_LOGICAL_CORES)
         endif()
@@ -2838,6 +2845,8 @@ else()
         # Parallel path via run-clang-tidy
         if(CMAKE_BUILD_PARALLEL_LEVEL)
             set(_TIDY_JOBS ${CMAKE_BUILD_PARALLEL_LEVEL})
+        elseif(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL})
+            set(_TIDY_JOBS $ENV{CMAKE_BUILD_PARALLEL_LEVEL})
         else()
             cmake_host_system_information(RESULT _TIDY_JOBS QUERY NUMBER_OF_LOGICAL_CORES)
         endif()
@@ -2905,6 +2914,8 @@ else()
         endif()
         if(CMAKE_BUILD_PARALLEL_LEVEL)
             set(_tidy_cache_jobs ${CMAKE_BUILD_PARALLEL_LEVEL})
+        elseif(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL})
+            set(_tidy_cache_jobs $ENV{CMAKE_BUILD_PARALLEL_LEVEL})
         else()
             cmake_host_system_information(RESULT _tidy_cache_jobs QUERY NUMBER_OF_LOGICAL_CORES)
         endif()
