@@ -295,6 +295,9 @@ if(KYTHIRA_KMS_NODE_DAEMON)
             # Task 18: the AWS client suites (clients/requirements.txt).
             KYTHIRA_PYTHON3="${Python3_EXECUTABLE}"
             KMS_CLIENTS_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/clients/kms_clients.py"
+            # kms-independent-layers task 7: a Kythira key and an AWS key
+            # in one Encryption SDK keyring.
+            KMS_AWS_INTEROP_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/clients/kms_aws_interop.py"
             KMS_DIFFERENTIAL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/differential"
             KYTHIRA_SOFTHSM2_LIBRARY="${KYTHIRA_KMS_SOFTHSM2_LIBRARY}"
             KYTHIRA_SOFTHSM2_UTIL="${KYTHIRA_KMS_SOFTHSM2_UTIL}")
