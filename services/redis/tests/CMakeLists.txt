@@ -105,7 +105,7 @@ set_tests_properties(redis_golden_bytes_test PROPERTIES LABELS "unit;redis;cache
 set(KYTHIRA_REDIS_RDB_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/golden/rdb")
 foreach(_rdb_test IN ITEMS redis_rdb_file_unit_test redis_rdb_golden_test redis_rdb_file_fuzz_test
         redis_rdb_value_unit_test redis_rdb_value_golden_test redis_rdb_value_fuzz_test
-        redis_rdb_import_unit_test)
+        redis_rdb_import_unit_test redis_psync_unit_test)
     kythira_redis_test(${_rdb_test} ${_rdb_test}.cpp)
     target_compile_definitions(${_rdb_test} PRIVATE
         KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
@@ -181,6 +181,13 @@ target_compile_definitions(redis_gateway_integration_test PRIVATE
     KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
 target_link_libraries(redis_gateway_integration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_gateway_integration_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+# redis-migration-tooling task 5: replicate_in_from_redis_server replicates
+# from a real redis-server when one is installed (skipped otherwise).
+find_program(KYTHIRA_REDIS_SERVER_BIN NAMES redis-server valkey-server)
+if(KYTHIRA_REDIS_SERVER_BIN)
+    set_property(TEST redis_gateway_integration_test APPEND PROPERTY
+        ENVIRONMENT "KYTHIRA_REDIS_SERVER=${KYTHIRA_REDIS_SERVER_BIN}")
+endif()
 # redis-general-data-types task 19: moving a data node's replicas to
 # other data nodes (KYTHIRA.EVACUATE) and back, under writes.
 kythira_redis_test(redis_layer_migration_test redis_layer_migration_test.cpp)

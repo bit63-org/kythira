@@ -573,6 +573,10 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"DUMP", "task 43; payload encodings differ by design, checked by the RDB goldens"},
         {"RESTORE", "task 43; takes DUMP payloads, checked by the RDB goldens"},
         {"MIGRATE", "task 43; needs a second server, checked by the gateway tests"},
+        // Migration task 5: they change the whole cluster's role.
+        {"REPLICAOF", "migration task 5; makes the cluster a replica, checked by the PSYNC tests"},
+        {"SLAVEOF", "migration task 5; alias of REPLICAOF, checked by the PSYNC tests"},
+        {"ROLE", "migration task 5; describes the whole server's replication role"},
     };
     return table;
 }
