@@ -128,6 +128,10 @@ without knowing cells exist.
    `spread` and `partition` MAY span cells.
 4. The router's choice SHALL be idempotent with the request's
    ClientToken, so a retry goes to the same cell.
+5. Among cells that fit, the router SHALL order candidates by the fewest
+   of the account's live instances in the cell first (ec2-compatible-api
+   Requirement 7a, read from the account's footprint), then by its
+   capacity score; the cell then spreads over spines, racks and hosts.
 
 ### Requirement 4: VPCs across cells
 

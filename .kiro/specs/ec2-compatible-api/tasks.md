@@ -101,9 +101,16 @@ is one PR unless noted.
     compensation in reverse; cross-group steps as tier-1 transactions
   - Server reservations and the first placement policy; `MinCount` /
     `MaxCount`; `InsufficientInstanceCapacity`
+  - Failure-domain path (cell, spine, rack) on the server record with
+    defaults for missing levels; account footprint groups fed by
+    reservation and release deltas, rebuilt after loss; spread ranking
+    (cell, spine, rack, host, then free cores) with in-call placements
+    counted; per-cluster widest-level setting; defaulted-level metric
+  - Tests: spread across one call and across separate calls, full-fleet
+    placement unchanged, missing levels, footprint loss and rebuild
   - Property tests: every workflow finishes or compensates under leader
     changes, fleet reconnects and failed commands at every step
-  - _Requirements: 7.1, 7.2, 16.4_
+  - _Requirements: 7.1, 7.2, 7a.1-7a.8, 16.4_
 
 - [x] 8. KMS recipient decrypt
   - In `services/kms/`: the Kythira extension of `Decrypt`'s `Recipient`

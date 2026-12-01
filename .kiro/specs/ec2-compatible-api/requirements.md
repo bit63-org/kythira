@@ -299,6 +299,65 @@ link.
    at least instance type (stopped instances only), user data,
    `DisableApiTermination`, `DisableApiStop` and
    `InstanceInitiatedShutdownBehavior`.
+9. Placement SHALL spread each account's instances across failure
+   domains on a best-effort basis, as EC2's default placement does,
+   counting every live instance the account has, whenever and by
+   whichever call it was launched (Requirement 7a).
+
+### Requirement 7a: Best-effort spread of an account's instances
+
+**User Story:** As a Kythira user, I want my instances kept apart, from
+the widest failure domain down to the host, where there is room and
+without asking for it, so that one failure takes out as few of them as
+possible.
+
+#### Acceptance Criteria
+
+1. Every server SHALL have a failure-domain path, in increasing scope:
+   host, rack, network spine, cell, availability zone, region. The region
+   and zone are fixed by the endpoint and subnet the request names, so
+   placement SHALL never choose between them. The rack and spine SHALL
+   come from the metal host and rack records (metal-host-lifecycle
+   Requirement 1.7) and the cell from the server record (fleet-cells
+   Requirement 1.1; cell 0 when there are no cells), copied to the server
+   record when the server joins EC2 and kept current when the operator
+   changes them.
+2. A level the operator has not recorded SHALL default to the level below
+   it (a host with no rack is a rack of its own; a rack with no spine is
+   a spine of its own), and every defaulted server SHALL be counted in an
+   operator metric.
+3. The controller SHALL keep, per account, the number of the account's
+   live instances in each cell, spine, rack and host (its footprint). An
+   instance SHALL count from the reservation that places it until its
+   host releases it: `pending`, `running`, `stopping` and
+   `shutting-down` instances count, and so does a `stopped` instance
+   that a local volume pins to its server; other `stopped` and all
+   `terminated` instances do not.
+4. Among the servers that can take an instance, placement SHALL prefer,
+   in order: the fewest of the account's instances in the server's cell,
+   then in its spine, then in its rack, then on the host, then the
+   existing policy (most free whole cores). Within one `RunInstances`
+   call, instances already placed by the call SHALL count before the
+   footprint records them.
+5. The spread SHALL be a preference, never a constraint: it SHALL NOT
+   cause `InsufficientInstanceCapacity`, refuse a launch or
+   `StartInstances`, or move a running instance. Local-volume pins and
+   every admission check SHALL win over it.
+6. The footprint SHALL be derived state: updated from committed
+   reservations and releases, rebuilt from the server groups after a loss,
+   and never consulted to decide whether capacity exists. A stale
+   footprint SHALL only weaken the spread.
+7. The spread SHALL be on by default. A per-cluster setting SHALL name
+   the widest level it spreads across (default `cell`; `host` keeps only
+   host spread; `off` turns it off). Callers SHALL see no new parameter
+   or field: placement groups and dedicated hosts stay refused
+   (Requirement 14), and `DescribeInstances` keeps EC2's placement shape.
+8. Tests SHALL show, on a fleet with room, that an account's instances
+   launched by one call and by many separate calls fill distinct cells,
+   then spines, then racks, then hosts before any is used twice; that a
+   full fleet still places every instance capacity allows; that missing
+   levels default as in 7a.2; and that a footprint lost and rebuilt
+   gives the same choices.
 
 ### Requirement 8: Images
 

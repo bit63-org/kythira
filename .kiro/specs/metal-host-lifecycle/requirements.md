@@ -89,8 +89,9 @@ nothing joins or leaves the fleet unrecorded.
 #### Acceptance Criteria
 
 1. The data layer SHALL keep one record per host: `host_id`, class,
-   role, kind, the expected identity (TPM endorsement key hash, MAC
-   addresses, serial number), power driver and its encrypted credentials,
+   role, kind, its rack (Requirement 1.7), the expected identity
+   (TPM endorsement key hash, MAC addresses, serial number), power driver
+   and its encrypted credentials,
    state, the image it should boot, its certificate's serial, and an
    append-only event history.
 2. A host SHALL be in exactly one of these states: `registered`,
@@ -112,6 +113,11 @@ nothing joins or leaves the fleet unrecorded.
    boot node resumes a step without repeating its effect.
 6. A retired host's record SHALL be kept as a tombstone with its history;
    registering the same machine again SHALL create a new `host_id`.
+7. The data layer SHALL keep one record per rack, naming the network
+   spine its top-of-rack switches uplink to, and a host SHALL name its
+   rack. These are the host's failure-domain levels below the cell; EC2
+   uses them to spread placement (ec2-compatible-api Requirement 7a).
+   Both are optional, set and changed by the operator, never inferred.
 
 ### Requirement 2: Admin API and authorization
 
@@ -124,7 +130,8 @@ every lifecycle step, so that scripts and people use the same path.
    SigV4, authorized through `iam-compatible-auth` with the action prefix
    `metal:`. No AWS API manages a provider's own hosts, so none is
    emulated.
-2. The API SHALL offer `RegisterHost`, `UpdateHost`, `DescribeHosts`,
+2. The API SHALL offer `RegisterRack`, `UpdateRack`, `DescribeRacks`,
+   `RegisterHost`, `UpdateHost`, `DescribeHosts`,
    `DescribeHostEvents`, `OpenEnrollmentWindow`, `ProvisionHost`,
    `ReprovisionHost`, `CordonHost`, `UncordonHost`, `DrainHost`,
    `DeprovisionHost` (drain, wipe and retire), `DeclareHostLost` and
@@ -265,8 +272,9 @@ the service that uses it, and nothing else.
 #### Acceptance Criteria
 
 1. Entering `in_service` SHALL hand the host to its role's service: an
-   EC2 server record for `vm_host`, a khold node for `khold`, an S3 blob
-   store for `s3_storage`.
+   EC2 server record for `vm_host` (carrying the host's rack and spine,
+   kept current when the operator changes either), a khold node for
+   `khold`, an S3 blob store for `s3_storage`.
 2. EC2 SHALL place instances only on hosts the metal registry reports
    `in_service`; a `cordoned` or later host SHALL be excluded from
    placement while its existing instances keep running.

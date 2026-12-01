@@ -107,6 +107,46 @@ pin the server; otherwise most free whole cores with a free blk function
 per network attachment and a free NIC function per interface; an
 opted-in multicast subnet's flood-list cap is an admission check.
 
+### Placement spreads each account down the failure-domain path
+
+EC2 tries to spread all of an account's instances across hardware
+without being asked, across calls as well as within one; Kythira does
+the same (Requirement 7a). A server's failure-domain path is
+
+```
+region > availability zone > cell > network spine > rack > host
+```
+
+Region and zone come with the request (one endpoint, one zone per
+subnet), so placement spreads only over the four inner levels. Each
+server record carries `(cell, spine, rack)`; metal owns rack records
+with their spine, so moving a rack to another spine is one update.
+
+The footprint is kept in footprint groups `f/<hash(account)>`: per
+account, live instances per cell, spine, rack and host. Server groups
+emit a footprint delta after each committed reservation or release, as
+they emit capacity-index updates; the footprint is never written inside
+the launch's tier-1 transaction, so a large account does not turn its
+footprint group into a hot spot on the launch path.
+
+Placement filters servers by capacity and admission checks as before,
+then ranks the survivors by `(account instances in the cell, in the
+spine, in the rack, on the host, -free whole cores)`, lowest first. With
+cells, the cell router applies the first key when it orders candidate
+cells and the cell applies the rest (fleet-cells Requirement 3). A
+`RunInstances` call adds its own placements to the footprint it read,
+so a burst spreads even before the deltas land. The footprint can lag
+the server groups by a few hundred milliseconds; a stale count can put
+two instances in one rack, which is the cost of keeping it off the
+commit path. Capacity always wins: when only one rack has room, every
+instance goes there.
+
+Widest first is deliberate: a spine or cell failure takes out more
+instances than a rack, and a rack more than a host. It packs less
+tightly than "most free whole cores" alone and spreads a VPC over more
+cells, so the per-cluster setting can narrow the widest level or turn
+the spread off.
+
 ### The volume master runs on the volume group's leader
 
 Antikythera specifies the volume master by code (`ak_hold_master`:
@@ -295,6 +335,7 @@ counters in the catalog too; running out is an error, never a wrap.
 | network | VPCs, subnets, ENIs, address pools, security groups, mapping, policy and peer-set versions | `n/<vni>` |
 | server | server records, reservations, inventory, report windows, outbox, sequence numbers, metering readings | `s/<server_id>` hash |
 | image | images, launch permissions | `a/<id>` hash |
+| footprint | per account, live instances per cell, spine, rack and host (derived) | `f/<hash(account)>` |
 
 Groups split and merge as elsewhere in Kythira; the volume group of a
 lineage never splits it.
@@ -472,7 +513,7 @@ billed as zero.
 | Catalog and allocators | `ec2_catalog.hpp` | IDs, VNIs, MACs, ClientTokens, instance types |
 | State machines | `ec2_instance_state_machine.hpp`, `ec2_volume_state_machine.hpp`, `ec2_network_state_machine.hpp`, `ec2_server_state_machine.hpp`, `ec2_image_state_machine.hpp` | one per group kind |
 | Workflows | `ec2_workflows.hpp` | steps, compensation, worker |
-| Placement | `ec2_placement.hpp` | reservations, policy |
+| Placement | `ec2_placement.hpp` | reservations, policy, account footprint and spread ranking |
 | Volume master adapter | `ec2_volume_master.hpp` | `ak_hold_master` over committed state |
 | Signing | `ec2_signer.hpp` | KMS / HSM, key table, rotation |
 | Fleet | `ec2_fleet.hpp` | link server, outbox streams, report submit, lease relay |

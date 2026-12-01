@@ -39,8 +39,8 @@ for live update; 16-17 for lifecycle; 18 closes.
   _Requirements: 5.3-5.5, 6.1-6.4_
 
 - [ ] 5. Cell router: `CellSummary` publishing, scoring, ordered
-  candidates with hand-back, ClientToken binding, placement-group rules.
-  _Requirements: 3.1-3.4_
+  candidates with hand-back, ClientToken binding, placement-group rules,
+  account spread across cells first. _Requirements: 3.1-3.5_
 
 - [ ] 6. Two-level placement: router then the cell's capacity index; an
   instance's volumes placed in its cell. _Requirements: 1.3, 3.2_

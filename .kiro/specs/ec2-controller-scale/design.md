@@ -204,7 +204,14 @@ free_band  = floor(log2(free whole cores + 1)) and
   the request's constraints, samples `k` servers from the first bucket
   that has any, applies per-candidate checks (local volume pins,
   multicast flood-list cap, spread), takes the best by the existing
-  "most free whole cores" rule, and reserves in that server's group.
+  ranking (the account's instances in the spine, then the rack, then on
+  the host, then most free whole cores; ec2-compatible-api Requirement
+  7a), and reserves in that server's group. The `failure_domain` in the
+  bucket key is the server's spine, so the walk can go straight to
+  buckets in spines where the account has fewest instances. When every
+  sampled candidate's rack already holds the account, placement samples
+  up to `k_spread` (default 8) servers in total before accepting the
+  best seen.
   A reservation that fails (stale index) retries with a new sample, at
   most 8 times, then widens the band.
 - After an index group loss the index is rebuilt by scanning the cell's

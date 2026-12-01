@@ -200,6 +200,7 @@ element and its storage roles (`server-provisioning`).
 | Prefix | Contents | Group |
 |---|---|---|
 | `h/<host_id>` | host record, workflow step, event history | hash of `host_id` |
+| `r/<rack_id>` | rack: name, network spine | catalog |
 | `i/<image_id>` | image: role, S3 location, digest, expected PCR 11 | catalog |
 | `b/<boot_node_id>` | boot node identity, assigned hosts, last seen | catalog |
 | `u/<mac>` | unclaimed discovery reports, expiring after 7 days | catalog |

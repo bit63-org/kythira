@@ -201,7 +201,11 @@ thousand servers and at a million.
    group as today; a lost race SHALL retry with another sample.
 3. Placement constraints (spread across failure domains, local volumes
    pinning a server, the multicast flood-list cap, device functions)
-   SHALL be expressible as bucket filters or per-candidate checks.
+   SHALL be expressible as bucket filters or per-candidate checks, and
+   the account spread of ec2-compatible-api Requirement 7a SHALL be a
+   per-candidate ranking that keeps its order (spine, rack, host, then
+   free cores; the cell is chosen first, by the cell router). The
+   failure domain in a bucket key SHALL be the server's spine.
 4. Placement SHALL sustain 2,000 placements a second per cell with a p99
    under 50 ms in the scale harness (Requirement 11).
 5. The index SHALL be derived state: rebuilt from server groups after a

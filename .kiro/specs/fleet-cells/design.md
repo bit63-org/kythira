@@ -92,9 +92,11 @@ CellSummary { cell_id, as_of, per (instance_family, failure_domain):
 
 `RunInstances` asks the router for an ordered list of candidate cells:
 filter by the subnet (every cell can host every subnet; a subnet is
-zone-wide), placement-group constraints and family, score by free
-capacity weighted against recent reservations (so two front ends do not
-pile onto the same cell), and try the first. The cell answers placed or
+zone-wide), placement-group constraints and family, order by the
+account's instances in each cell (from its footprint, ec2-compatible-api
+Requirement 7a) and then by free capacity weighted against recent
+reservations (so two front ends do not pile onto the same cell), and try
+the first. The cell answers placed or
 "no room", and the router tries the next. The chosen cell is written to
 the ClientToken record, so a retry goes back to it.
 
