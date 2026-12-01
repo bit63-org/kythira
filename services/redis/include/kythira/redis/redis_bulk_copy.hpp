@@ -36,12 +36,19 @@
 ///
 /// `RATE` and `BYTES` (Requirement 7.5) pace the reads so a production
 /// source is not overloaded; `-BUSY` and `-LOADING` back off.
+///
+/// `KYTHIRA.MIGRATE TO host:port ...` (the same options but `NOTIFY` and
+/// `THRESHOLD`) is the reverse: this cluster's keys go out with pipelined
+/// `RESTORE` to each target primary by slot, or type by type under a
+/// temporary name (`redis_copy_temp_key`) renamed into place when the
+/// target refuses `RESTORE`; the final pass is always a second walk.
 
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_reply.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -101,6 +108,7 @@ struct redis_copy_options {
     redis_copy_notify _notify = redis_copy_notify::automatic;
     std::size_t _threshold = 0;
     bool _wait = false;
+    bool _out = false;  ///< `TO`: this cluster is the source
 };
 
 [[nodiscard]] inline auto redis_copy_notify_name(redis_copy_notify n) -> std::string_view {
@@ -129,16 +137,23 @@ struct redis_copy_options {
     return std::nullopt;
 }
 
-/// Parse `KYTHIRA.MIGRATE FROM ...` (`argv[1]` is `FROM`).
+/// Parse `KYTHIRA.MIGRATE FROM ...` or `KYTHIRA.MIGRATE TO ...` (`argv[1]`
+/// is `FROM` or `TO`). `TO` takes neither `NOTIFY` nor `THRESHOLD`: the
+/// final pass of a copy out is always a second walk (this cluster
+/// publishes no keyspace notifications).
 [[nodiscard]] inline auto parse_redis_copy_from(const std::vector<std::string>& argv)
     -> std::variant<redis_copy_options, std::string> {
-    if (argv.size() < 3) {
-        return std::string("ERR wrong number of arguments for 'kythira.migrate|from' command");
-    }
     redis_copy_options o;
+    o._out = argv.size() > 1 && resp_iequals(argv[1], "TO");
+    if (argv.size() < 3) {
+        return std::string(o._out ? "ERR wrong number of arguments for 'kythira.migrate|to' command"
+                                  : "ERR wrong number of arguments for 'kythira.migrate|from' "
+                                    "command");
+    }
     auto ep = redis_parse_endpoint(argv[2]);
     if (!ep) {
-        return std::string("ERR the source must be host:port");
+        return std::string(o._out ? "ERR the target must be host:port"
+                                  : "ERR the source must be host:port");
     }
     o._endpoint._host = ep->first;
     o._endpoint._port = ep->second;
@@ -200,6 +215,8 @@ struct redis_copy_options {
         } else if (opt == "PREFIX" && i + 2 < argv.size()) {
             o._prefix = std::make_pair(argv[i + 1], argv[i + 2]);
             i += 2;
+        } else if ((opt == "NOTIFY" || opt == "THRESHOLD") && o._out) {
+            return std::string("ERR NOTIFY and THRESHOLD are for KYTHIRA.MIGRATE FROM");
         } else if (opt == "NOTIFY" && has_next) {
             auto n = parse_redis_copy_notify(argv[++i]);
             if (!n) {
@@ -530,6 +547,71 @@ struct redis_redirect {
         return rdb_value::make_set(std::move(items));
     }
     return rdb_value::make_list(std::move(items));
+}
+
+/// Whether a `RESTORE` refusal says the payload's RDB version is newer than
+/// the target reads (Redis and Valkey: `DUMP payload version or checksum
+/// are wrong`; older Redis: `Bad data format`).
+[[nodiscard]] inline auto redis_restore_version_refused(std::string_view error) noexcept -> bool {
+    return error.find("payload version") != std::string_view::npos ||
+           error.find("Bad data format") != std::string_view::npos;
+}
+
+/// A temporary name for building `key` type by type: the key with a
+/// suffix (so ACL key patterns that allow the key mostly allow it too), or
+/// for a cluster-mode target one in the same slot so the final `RENAME` is
+/// legal there; nullopt when no such name exists (a key whose braces make
+/// every suffix change its slot).
+[[nodiscard]] inline auto redis_copy_temp_key(const std::string& key, std::string_view tag,
+                                              bool cluster) -> std::optional<std::string> {
+    const std::string suffix = std::string(".kythira-copy-") + std::string(tag);
+    if (!cluster) {
+        return key + suffix;
+    }
+    const auto slot = redis_key_slot(key);
+    for (auto candidate : {key + suffix, "{" + key + "}" + suffix}) {
+        if (redis_key_slot(candidate) == slot) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The writes that build `value` under `name` type by type, at most `chunk`
+/// elements a command (hash field expiries are not carried: `HPEXPIREAT`
+/// is Redis 7.4 and later).
+[[nodiscard]] inline auto redis_copy_fallback_writes(const std::string& name,
+                                                     const rdb_value& value, std::size_t chunk)
+    -> std::vector<std::vector<std::string>> {
+    chunk = std::max<std::size_t>(chunk, 1);
+    std::vector<std::vector<std::string>> out;
+    switch (value._kind) {
+        case rdb_value_kind::string:
+            out.push_back({"SET", name, value._string});
+            break;
+        case rdb_value_kind::hash:
+            for (std::size_t i = 0; i < value._fields.size(); i += chunk) {
+                std::vector<std::string> c{"HSET", name};
+                for (std::size_t j = i; j < std::min(value._fields.size(), i + chunk); ++j) {
+                    c.push_back(value._fields[j]._field);
+                    c.push_back(value._fields[j]._value);
+                }
+                out.push_back(std::move(c));
+            }
+            break;
+        case rdb_value_kind::set:
+        case rdb_value_kind::list:
+            for (std::size_t i = 0; i < value._elements.size(); i += chunk) {
+                std::vector<std::string> c{value._kind == rdb_value_kind::set ? "SADD" : "RPUSH",
+                                           name};
+                c.insert(c.end(), value._elements.begin() + static_cast<std::ptrdiff_t>(i),
+                         value._elements.begin() + static_cast<std::ptrdiff_t>(std::min(
+                                                       value._elements.size(), i + chunk)));
+                out.push_back(std::move(c));
+            }
+            break;
+    }
+    return out;
 }
 
 /// Paces work to `per_second` units: `wait_ms(done)` is how long to sleep

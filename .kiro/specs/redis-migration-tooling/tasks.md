@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 5/16 tasks complete (phase A: 5/11, phase B: 0/5)
+## Status: 6/16 tasks complete (phase A: 6/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -85,20 +85,25 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     external replicas
   - _Requirements: 6.1-6.7_
 
-- [ ] 7. Bulk copy
+- [x] 7. Bulk copy
   - `KYTHIRA.MIGRATE FROM|TO`, `SCAN`+`DUMP`/`RESTORE`, cluster-mode
     discovery, type-specific fallback with temp-name rename, keyspace
     notification catch-up or second pass (M5), rate limits
   - _Requirements: 7.1-7.5_
-  - In progress: `FROM` is done. `redis_bulk_copy.hpp` (option parser,
-    pipelined client, key slots and `CLUSTER SLOTS`, redirects,
-    notification flags, fallback reads, pacer) and the `copy-in` job in
-    the front end; unit tests, and gateway tests copying from another
-    Kythira cluster and (`KYTHIRA_REDIS_SERVER`) from a real server and a
-    three-primary Redis Cluster. On 2026-12-01 those passed against Redis
-    7.0, Redis 8.4 and Valkey 9.0. The fallback needs no temporary name:
-    the key writer installs each value in one write. Left: `TO`
-    (copy-out).
+  - Done: `redis_bulk_copy.hpp` (option parser, pipelined client, key
+    slots and `CLUSTER SLOTS`, redirects, notification flags, fallback
+    reads and writes, temporary names, pacer), the `copy-in` job
+    (`FROM`: notification catch-up or second walk) and the `copy-out`
+    job (`TO`: `RESTORE` by slot, payload stepped down to RDB 10/9,
+    type-by-type writes renamed into place, always a second walk since
+    Kythira publishes no keyspace notifications); unit tests, and gateway
+    tests against another Kythira cluster and (`KYTHIRA_REDIS_SERVER`) a
+    real server and a three-primary Redis Cluster in both directions. On
+    2026-12-01 those passed against Redis 7.0, Redis 8.4 and Valkey 9.0.
+    The `FROM` fallback needs no temporary name: the key writer installs
+    each value in one write. Sorted sets and streams wait for Kythira to
+    hold them. Follow-ups: credentials by reference (task 8) so a copy
+    resumes on any front end.
 
 - [ ] 8. Stand-alone tool, migration role, verification, credentials
   - `kythira-redis-migrate import|export|copy|verify` with local

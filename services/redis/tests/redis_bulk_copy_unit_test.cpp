@@ -340,3 +340,60 @@ BOOST_AUTO_TEST_CASE(pipelined_client_over_any_split) {
         }
     }
 }
+
+BOOST_AUTO_TEST_CASE(options_for_a_copy_out) {
+    auto to =
+        parse_redis_copy_from({"KYTHIRA.MIGRATE", "TO", "target:6379", "MATCH", "a*", "WAIT"});
+    BOOST_REQUIRE(std::holds_alternative<redis_copy_options>(to));
+    BOOST_TEST(std::get<redis_copy_options>(to)._out);
+    BOOST_TEST(!std::get<redis_copy_options>(parse({"h:1"}))._out);
+    BOOST_TEST(error_of(parse_redis_copy_from({"KYTHIRA.MIGRATE", "to"})) ==
+               "ERR wrong number of arguments for 'kythira.migrate|to' command");
+    BOOST_TEST(error_of(parse_redis_copy_from({"KYTHIRA.MIGRATE", "TO", "x"})) ==
+               "ERR the target must be host:port");
+    for (const char* opt : {"NOTIFY", "THRESHOLD"}) {
+        BOOST_TEST(error_of(parse_redis_copy_from({"KYTHIRA.MIGRATE", "TO", "h:1", opt, "1"})) ==
+                   "ERR NOTIFY and THRESHOLD are for KYTHIRA.MIGRATE FROM");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(restore_version_refusals) {
+    BOOST_TEST(redis_restore_version_refused("ERR DUMP payload version or checksum are wrong"));
+    BOOST_TEST(redis_restore_version_refused("ERR Bad data format"));
+    BOOST_TEST(!redis_restore_version_refused("BUSYKEY Target key name already exists."));
+    BOOST_TEST(!redis_restore_version_refused("NOPERM this user has no permissions"));
+}
+
+BOOST_AUTO_TEST_CASE(temporary_names_keep_the_slot) {
+    for (const std::string key : {"plain", "{user1}.cart", "a{b"}) {
+        BOOST_TEST_CONTEXT(key) {
+            auto t = redis_copy_temp_key(key, "abc", true);
+            BOOST_REQUIRE(t);
+            BOOST_TEST(*t != key);
+            BOOST_TEST(t->find("kythira-copy-abc") != std::string::npos);
+            BOOST_TEST(redis_key_slot(*t) == redis_key_slot(key));
+        }
+    }
+    BOOST_TEST(*redis_copy_temp_key("plain", "t", true) == "{plain}.kythira-copy-t");
+    BOOST_TEST(*redis_copy_temp_key("{u}k", "t", true) == "{u}k.kythira-copy-t");
+    // A standalone target has no slots: the key with a suffix.
+    BOOST_TEST(*redis_copy_temp_key("x}y", "t", false) == "x}y.kythira-copy-t");
+    // Braces that make every suffix move the key: no temporary name.
+    for (const char* key : {"", "x}y", "{}tail", "a{}b}"}) {
+        BOOST_TEST_INFO(key);
+        BOOST_TEST(!redis_copy_temp_key(key, "t", true));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(type_by_type_writes) {
+    using cmds = std::vector<std::vector<std::string>>;
+    BOOST_TEST((redis_copy_fallback_writes("k", rdb_value::make_string("v"), 2) ==
+                cmds{{"SET", "k", "v"}}));
+    BOOST_TEST((redis_copy_fallback_writes("k", rdb_value::make_list({"a", "b", "c"}), 2) ==
+                cmds{{"RPUSH", "k", "a", "b"}, {"RPUSH", "k", "c"}}));
+    BOOST_TEST((redis_copy_fallback_writes("k", rdb_value::make_set({"a"}), 0) ==
+                cmds{{"SADD", "k", "a"}}));
+    BOOST_TEST((redis_copy_fallback_writes(
+                    "k", rdb_value::make_hash({{"f", "1", 0}, {"g", "2", 0}, {"h", "3", 0}}), 2) ==
+                cmds{{"HSET", "k", "f", "1", "g", "2"}, {"HSET", "k", "h", "3"}}));
+}

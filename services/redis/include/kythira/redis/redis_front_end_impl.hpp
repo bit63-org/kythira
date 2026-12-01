@@ -7262,7 +7262,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
         return *e;
     }
     const auto sub = resp_to_upper(a[1]);
-    if (sub == "FROM") {
+    if (sub == "FROM" || sub == "TO") {
         return copy_from_command(s, cmd);
     }
     auto store = migration_store();
@@ -7292,7 +7292,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
         if (!op || a.size() != 3) {
             return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
                                    a[1] +
-                                   "'. Try KYTHIRA.MIGRATE FROM|STATUS|PAUSE|RESUME|CANCEL.");
+                                   "'. Try KYTHIRA.MIGRATE FROM|TO|STATUS|PAUSE|RESUME|CANCEL.");
         }
         auto result = redis_migration_apply_control(*store, a[2], *op, now_ms());
         if (!result._error.empty()) {
@@ -7485,6 +7485,8 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
                 run_replicate_in_job(std::move(job));
             } else if (job._kind == redis_migration_kind::copy_in) {
                 run_copy_in_job(std::move(job));
+            } else if (job._kind == redis_migration_kind::copy_out) {
+                run_copy_out_job(std::move(job));
             }
         } catch (const std::exception& e) {
             _logger.log(log_level::error, "redis migration: worker failed",
@@ -7541,7 +7543,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
             if (busy.contains(j._id) || (j._kind != redis_migration_kind::rdb_import &&
                                          j._kind != redis_migration_kind::rdb_export &&
                                          j._kind != redis_migration_kind::replicate_in &&
-                                         j._kind != redis_migration_kind::copy_in)) {
+                                         j._kind != redis_migration_kind::copy_in &&
+                                         j._kind != redis_migration_kind::copy_out)) {
                 continue;
             }
             const bool orphaned = j._state == redis_migration_state::running &&
@@ -7550,7 +7553,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                 continue;
             }
             if (j._kind == redis_migration_kind::replicate_in ||
-                j._kind == redis_migration_kind::copy_in) {
+                j._kind == redis_migration_kind::copy_in ||
+                j._kind == redis_migration_kind::copy_out) {
                 // Replication and copies run where their credentials are
                 // (task 8 moves them to a reference any worker can use).
                 std::lock_guard lock(_replica_mutex);
@@ -8770,9 +8774,9 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
         auto o = std::get<redis_copy_options>(std::move(parsed));
         auto& e = o._endpoint;
         if (is_own_endpoint(e._host, e._port)) {
-            return s._writer.error(
-                "ERR KYTHIRA.MIGRATE FROM a gateway of this Kythira cluster is pointless: the "
-                "keyspace is shared");
+            return s._writer.error(std::string("ERR KYTHIRA.MIGRATE ") + (o._out ? "TO" : "FROM") +
+                                   " a gateway of this Kythira cluster is pointless: the "
+                                   "keyspace is shared");
         }
         for (auto* file : {&e._ca_file, &e._cert_file, &e._key_file}) {
             if (file->empty()) {
@@ -8796,20 +8800,23 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
         {
             static std::atomic<std::uint64_t> serial{0};
             std::ostringstream id;
-            id << "copy-in-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU) << "-"
-               << serial.fetch_add(1);
+            id << (o._out ? "copy-out-" : "copy-in-") << now << "-" << std::hex
+               << (std::random_device{}() & 0xffffU) << "-" << serial.fetch_add(1);
             job._id = id.str();
         }
-        job._kind = redis_migration_kind::copy_in;
+        const auto endpoint = e._host + ":" + std::to_string(e._port);
+        job._kind = o._out ? redis_migration_kind::copy_out : redis_migration_kind::copy_in;
         job._db = o._db;
-        job._source = e._host + ":" + std::to_string(e._port);
-        job._destination = "this cluster";
+        job._source = o._out ? "this cluster" : endpoint;
+        job._destination = o._out ? endpoint : "this cluster";
         job._operator = s._identity ? s._identity->_user : std::string{};
         job._options["db"] = std::to_string(o._db);
         job._options["count"] = std::to_string(o._count);
         job._options["on-conflict"] = std::string(redis_on_conflict_name(o._on_conflict));
-        job._options["notify"] = std::string(redis_copy_notify_name(o._notify));
-        job._options["threshold"] = std::to_string(o._threshold);
+        if (!o._out) {
+            job._options["notify"] = std::string(redis_copy_notify_name(o._notify));
+            job._options["threshold"] = std::to_string(o._threshold);
+        }
         if (!o._match.empty()) {
             job._options["match"] = o._match;
         }
@@ -8849,7 +8856,9 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
                 forget();
                 return s._writer.error("ERR could not claim the new migration job");
             }
-            audit(s, "KYTHIRA.MIGRATE", "FROM " + job._source + " as job " + job._id);
+            audit(
+                s, "KYTHIRA.MIGRATE",
+                (o._out ? "TO " + job._destination : "FROM " + job._source) + " as job " + job._id);
             _logger.log(log_level::info, "redis migration: job created",
                         {{"job", job._id},
                          {"kind", redis_migration_kind_name(job._kind)},
@@ -9580,6 +9589,516 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                      {"written", std::to_string(writer.counts()._written)},
                      {"refused", std::to_string(writer.counts()._refused)},
                      {"final-pass", final_pass}});
+        finish(std::nullopt);
+    }
+}
+
+/// One copy out of the cluster (`KYTHIRA.MIGRATE TO`). The keyspace is
+/// walked with this front end's own `SCAN`, each page's keys read with
+/// `DUMP` and `PTTL` as the operator, and written to the target's primary
+/// for each key's slot with one pipeline of `RESTORE key ttl payload
+/// [REPLACE]` per shard. The payload goes out in RDB 11 and steps down to
+/// 10 and 9 when the target says the version is too new (Redis 7.0, 6.x);
+/// a target that refuses `RESTORE` altogether is written type by type under
+/// a temporary name in the same slot and renamed into place. This cluster
+/// publishes no keyspace notifications, so the final pass is a second walk,
+/// and the job says writes during it need a cut-over with writes stopped.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_job job) -> void {
+    if constexpr (k_string_only_store) {
+        return;
+    } else {
+        auto store = migration_store();
+        const auto epoch = job._lease._epoch;
+        const auto forget_credentials = [&] {
+            std::lock_guard lock(_replica_mutex);
+            _migration_credentials.erase(job._id);
+        };
+        const auto finish = [&](std::optional<std::string> error) {
+            try {
+                redis_migration_finish(*store, job._id, epoch, now_ms(), std::move(error));
+            } catch (const redis_migration_lease_lost&) {
+            }
+            forget_credentials();
+        };
+        auto identity = _acl.identity_of(job._operator);
+        redis_replicaof_options endpoint;
+        bool have_credentials = false;
+        {
+            std::lock_guard lock(_replica_mutex);
+            if (auto it = _migration_credentials.find(job._id);
+                it != _migration_credentials.end()) {
+                endpoint = it->second;
+                have_credentials = true;
+            }
+        }
+        if (!identity || !have_credentials) {
+            finish(!identity ? "the operator '" + job._operator + "' no longer exists"
+                             : std::string("the target's credentials are gone; copy again"));
+            return;
+        }
+        const auto option = [&](const std::string& k, const std::string& dflt) {
+            auto it = job._options.find(k);
+            return it == job._options.end() ? dflt : it->second;
+        };
+        const auto number = [&](const std::string& k) -> std::uint64_t {
+            const auto v = option(k, "0");
+            std::uint64_t n = 0;
+            (void)std::from_chars(v.data(), v.data() + v.size(), n);
+            return n;
+        };
+        const auto db = static_cast<std::int64_t>(number("db"));
+        const auto count = std::max<std::uint64_t>(number("count"), 1);
+        const auto match = option("match", "");
+        const auto on_conflict = parse_redis_on_conflict(option("on-conflict", "replace"))
+                                     .value_or(redis_on_conflict::replace);
+        std::optional<std::pair<std::string, std::string>> prefix;
+        if (job._options.contains("prefix-old")) {
+            prefix = std::make_pair(job._options["prefix-old"], job._options["prefix-new"]);
+        }
+        std::shared_ptr<boost::asio::ssl::context> tls;
+        if (endpoint._tls) {
+            try {
+                tls = redis_gateway_detail::replica_tls_context(endpoint);
+            } catch (const std::exception& e) {
+                finish(std::string("TLS: ") + e.what());
+                return;
+            }
+        }
+        session rs;
+        rs._identity = identity;
+        rs._source = "migration:" + job._id;
+        // A command on this cluster as the operator, its reply parsed.
+        const auto local = [&](std::vector<std::string> argv) -> redis_reply {
+            resp_command cmd;
+            const auto upper = resp_to_upper(argv[0]);
+            cmd._argv = std::move(argv);
+            auto parsed = parse_resp2_reply(execute_command(rs, upper, cmd));
+            return parsed ? std::move(*parsed) : redis_reply::error("ERR unreadable reply");
+        };
+
+        struct remote {
+            std::unique_ptr<redis_forward_link> _link;
+            std::unique_ptr<redis_gateway_detail::forward_psync_link> _io;
+            std::unique_ptr<redis_remote_client> _client;
+        };
+        struct stop_now {
+            bool _release = false;
+            bool _cancelled = false;
+        };
+        struct job_failure {
+            std::string _what;
+        };
+        bool cluster = false;
+        bool discovered = false;
+        const auto connect = [&](const std::string& host, std::uint16_t port) {
+            remote r;
+            r._link = std::make_unique<redis_forward_link>(tls);
+            r._link->set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+            r._link->connect(host, port);
+            r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
+            r._client = std::make_unique<redis_remote_client>(*r._io);
+            if (endpoint._password) {
+                auto reply = endpoint._user
+                                 ? r._client->call({"AUTH", *endpoint._user, *endpoint._password})
+                                 : r._client->call({"AUTH", *endpoint._password});
+                if (reply.is_error()) {
+                    throw job_failure{"the target refused AUTH: " + reply._text};
+                }
+            }
+            if (db != 0 && discovered && !cluster) {
+                if (auto reply = r._client->call({"SELECT", std::to_string(db)});
+                    reply.is_error()) {
+                    throw job_failure{"the target refused SELECT " + std::to_string(db) + ": " +
+                                      reply._text};
+                }
+            }
+            return r;
+        };
+        std::map<std::pair<std::string, std::uint16_t>, remote> pool;
+        const auto conn = [&](const std::string& host, std::uint16_t port) -> redis_remote_client& {
+            auto it = pool.find({host, port});
+            if (it == pool.end()) {
+                it = pool.emplace(std::make_pair(host, port), connect(host, port)).first;
+            }
+            return *it->second._client;
+        };
+
+        std::string phase = option("phase", "scan");
+        std::uint64_t cursor = job._position;
+        auto counts = job._counts;
+        auto refusals = job._refusals;
+        int version = static_cast<int>(number("payload-version"));
+        if (version < 9 || version > 11) {
+            version = 11;
+        }
+        bool by_type = option("writes", "") == "by-type";
+        const std::string final_pass =
+            "second full pass: this cluster publishes no keyspace notifications; writes during "
+            "it, and keys deleted here since the first, need a cut-over with writes stopped";
+        std::uint64_t last_record = 0;
+        const auto refuse = [&](const std::string& key, std::string_view reason,
+                                const std::string& detail) {
+            ++counts["keys-refused"];
+            ++counts["refused." + std::string(reason)];
+            if (refusals.size() < 100) {
+                const auto line = "0 " + key + " " + std::string(reason) + " " + detail;
+                if (std::ranges::find(refusals, line) == refusals.end()) {
+                    refusals.push_back(line);
+                }
+            }
+        };
+        const auto record = [&](bool force) {
+            const auto now = now_ms();
+            if (_migration_stopping.load() || !_running.load()) {
+                throw stop_now{true};
+            }
+            if (!force && now < last_record + 1000) {
+                return;
+            }
+            last_record = now;
+            const auto signal = redis_migration_record(
+                *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
+                    j._position = cursor;
+                    j._options["phase"] = phase;
+                    j._options["final-pass"] = final_pass;
+                    j._options["payload-version"] = std::to_string(version);
+                    if (by_type) {
+                        j._options["writes"] = "by-type";
+                    }
+                    j._counts = counts;
+                    j._refusals = refusals;
+                });
+            if (signal != redis_migration_signal::carry_on) {
+                throw stop_now{false, signal == redis_migration_signal::cancel};
+            }
+        };
+        const auto pause_for = [&](std::uint64_t ms) {
+            const auto until = now_ms() + ms;
+            while (now_ms() < until) {
+                record(false);
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds{std::min<std::uint64_t>(50, until - now_ms())});
+            }
+        };
+        const redis_copy_pacer key_pacer(number("rate"), now_ms());
+        const redis_copy_pacer byte_pacer(number("bytes"), now_ms());
+        const auto key_base = counts["keys-read"];
+        const auto byte_base = counts["bytes-read"];
+        const auto pace = [&] {
+            const auto now = now_ms();
+            const auto wait = std::max(key_pacer.wait_ms(counts["keys-read"] - key_base, now),
+                                       byte_pacer.wait_ms(counts["bytes-read"] - byte_base, now));
+            if (wait > 0) {
+                pause_for(wait);
+            }
+        };
+
+        std::vector<redis_cluster_shard> shards;
+        // One key read here, ready to go out.
+        struct item {
+            std::string _key;  ///< the target's name for it
+            rdb_value _value;
+            std::int64_t _ttl = 0;  ///< RESTORE's relative TTL: 0 is none
+        };
+        // A reply to a write that tells how the key fared; true when done.
+        const auto settle = [&](const item& it, const redis_reply& r) {
+            if (!r.is_error()) {
+                ++counts["keys-written"];
+                return true;
+            }
+            if (r._text.starts_with("BUSYKEY")) {
+                if (on_conflict == redis_on_conflict::fail) {
+                    throw job_failure{"the target already holds '" + it._key +
+                                      "' (ON-CONFLICT fail)"};
+                }
+                ++counts["keys-skipped-existing"];
+                return true;
+            }
+            return false;
+        };
+        const std::string tag = job._id.substr(job._id.rfind('-') + 1);
+        // Type by type under a temporary name in the key's slot, renamed
+        // into place.
+        const auto write_by_type = [&](redis_remote_client& c, const item& it) {
+            auto temp = redis_copy_temp_key(it._key, tag, cluster);
+            const auto& name = temp ? *temp : it._key;
+            std::vector<std::vector<std::string>> cmds{{"DEL", name}};
+            if (!temp) {
+                if (on_conflict != redis_on_conflict::replace) {
+                    cmds.clear();
+                    auto exists = c.call({"EXISTS", it._key});
+                    if (exists._integer != 0) {
+                        settle(it, redis_reply::error("BUSYKEY"));
+                        return;
+                    }
+                }
+            }
+            for (auto& w : redis_copy_fallback_writes(name, it._value, 1000)) {
+                cmds.push_back(std::move(w));
+            }
+            if (it._ttl > 0) {
+                cmds.push_back({"PEXPIRE", name, std::to_string(it._ttl)});
+            }
+            if (temp) {
+                cmds.push_back({on_conflict == redis_on_conflict::replace ? "RENAME" : "RENAMENX",
+                                *temp, it._key});
+            }
+            const auto replies = c.pipeline(cmds);
+            for (std::size_t i = 0; i < replies.size(); ++i) {
+                if (replies[i].is_error()) {
+                    if (temp) {
+                        (void)c.call({"DEL", *temp});
+                    }
+                    refuse(it._key, "error",
+                           "the target answered " + cmds[i][0] + " with " + replies[i]._text);
+                    return;
+                }
+            }
+            ++counts["keys-fallback"];
+            if (temp && on_conflict != redis_on_conflict::replace && replies.back()._integer == 0) {
+                (void)c.call({"DEL", *temp});
+                settle(it, redis_reply::error("BUSYKEY"));
+                return;
+            }
+            ++counts["keys-written"];
+        };
+        std::function<void(redis_remote_client&, std::vector<item>&, int)> send;
+        send = [&](redis_remote_client& c, std::vector<item>& items, int depth) {
+            if (items.empty()) {
+                return;
+            }
+            if (by_type) {
+                for (const auto& it : items) {
+                    write_by_type(c, it);
+                }
+                return;
+            }
+            std::vector<std::vector<std::string>> cmds;
+            cmds.reserve(items.size());
+            const int sent_version = version;
+            for (const auto& it : items) {
+                std::vector<std::string> cmd{
+                    "RESTORE", it._key, std::to_string(it._ttl),
+                    rdb_dump_value(it._value, rdb_format{rdb_magic::redis, version})};
+                if (on_conflict == redis_on_conflict::replace) {
+                    cmd.emplace_back("REPLACE");
+                }
+                counts["bytes-written"] += cmd[3].size();
+                cmds.push_back(std::move(cmd));
+            }
+            const auto replies = c.pipeline(cmds);
+            std::vector<item> again;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto& r = replies[i];
+                if (settle(items[i], r)) {
+                    continue;
+                }
+                if (auto to = redis_parse_redirect(r); to && depth < 3) {
+                    auto& there = conn(to->_host, to->_port);
+                    if (to->_ask) {
+                        (void)there.call({"ASKING"});
+                    }
+                    std::vector<item> one{items[i]};
+                    send(there, one, depth + 1);
+                    continue;
+                }
+                if (r._text.starts_with("BUSY") || r._text.starts_with("LOADING") ||
+                    r._text.starts_with("TRYAGAIN")) {
+                    pause_for(500);
+                    std::vector<item> one{items[i]};
+                    send(c, one, depth);
+                    continue;
+                }
+                if (redis_restore_version_refused(r._text) && sent_version > 9) {
+                    // An older target: a lower payload version for the rest
+                    // (one step for the whole batch that was refused).
+                    if (version == sent_version) {
+                        --version;
+                        _logger.log(log_level::info,
+                                    "redis migration: the target wants an older payload",
+                                    {{"job", job._id}, {"version", std::to_string(version)}});
+                    }
+                    again.push_back(items[i]);
+                    continue;
+                }
+                // RESTORE refused outright (a renamed command, an ACL, a
+                // proxy, no version it reads): type by type from here on.
+                if (!by_type) {
+                    by_type = true;
+                    _logger.log(log_level::warning,
+                                "redis migration: the target refuses RESTORE; writing type by type",
+                                {{"job", job._id}, {"error", r._text}});
+                }
+                again.push_back(items[i]);
+            }
+            send(c, again, depth);
+        };
+        // A page of this cluster's keys, read and sent.
+        const auto copy_page = [&](const std::vector<std::string>& keys) {
+            std::map<std::size_t, std::vector<item>> by_shard;
+            for (const auto& key : keys) {
+                auto pttl = local({"PTTL", key});
+                auto dump = local({"DUMP", key});
+                ++counts["keys-read"];
+                if (pttl.is_error() || dump.is_error()) {
+                    refuse(key, "error",
+                           "reading it here: " + (pttl.is_error() ? pttl._text : dump._text));
+                    continue;
+                }
+                if (pttl._integer == -2 || dump._kind == redis_reply_kind::null) {
+                    continue;  // gone since the SCAN
+                }
+                counts["bytes-read"] += dump._text.size();
+                item it;
+                it._key = key;
+                if (prefix && it._key.starts_with(prefix->first)) {
+                    it._key = prefix->second + it._key.substr(prefix->first.size());
+                }
+                try {
+                    it._value = rdb_restore_value(dump._text);
+                } catch (const rdb_error& e) {
+                    refuse(key, "error", std::string("decoding its DUMP: ") + e.what());
+                    continue;
+                }
+                it._ttl = pttl._integer > 0 ? pttl._integer : 0;
+                std::size_t at = 0;
+                if (cluster) {
+                    at = redis_shard_of(shards, redis_key_slot(it._key)).value_or(0);
+                }
+                by_shard[at].push_back(std::move(it));
+            }
+            for (auto& [at, items] : by_shard) {
+                send(conn(shards[at]._host, shards[at]._port), items, 0);
+            }
+        };
+        const auto walk = [&](bool second) {
+            for (;;) {
+                std::vector<std::string> scan{"SCAN", std::to_string(cursor)};
+                if (!match.empty()) {
+                    scan.insert(scan.end(), {"MATCH", match});
+                }
+                scan.insert(scan.end(), {"COUNT", std::to_string(count)});
+                auto page = local(scan);
+                if (page.is_error() && cursor != 0 &&
+                    page._text.find("invalid cursor") != std::string::npos) {
+                    // The walk was forgotten (a restart, idling): again.
+                    cursor = 0;
+                    ++counts["walks-restarted"];
+                    continue;
+                }
+                if (page.is_error() || page._elements.size() != 2) {
+                    throw job_failure{"SCAN here answered " +
+                                      (page.is_error() ? page._text : std::string("a non-page"))};
+                }
+                std::vector<std::string> keys;
+                for (auto& k : page._elements[1]._elements) {
+                    keys.push_back(std::move(k._text));
+                }
+                copy_page(keys);
+                const auto& next = page._elements[0]._text;
+                std::uint64_t n = 0;
+                (void)std::from_chars(next.data(), next.data() + next.size(), n);
+                cursor = n;
+                ++counts[second ? "second-pass-pages" : "pages"];
+                record(true);
+                pace();
+                if (cursor == 0) {
+                    break;
+                }
+            }
+        };
+
+        int failures = 0;
+        try {
+            for (;;) {
+                try {
+                    pool.clear();
+                    discovered = false;
+                    {
+                        auto& seed = conn(endpoint._host, endpoint._port);
+                        auto slots = seed.call({"CLUSTER", "SLOTS"});
+                        shards.clear();
+                        if (!slots.is_error()) {
+                            shards = redis_cluster_shards(slots, endpoint._host);
+                        }
+                        cluster = !shards.empty();
+                        discovered = true;
+                        if (!cluster) {
+                            shards.push_back({endpoint._host, endpoint._port, {}});
+                            if (db != 0) {
+                                if (auto r = seed.call({"SELECT", std::to_string(db)});
+                                    r.is_error()) {
+                                    throw job_failure{"the target refused SELECT " +
+                                                      std::to_string(db) + ": " + r._text};
+                                }
+                            }
+                        } else if (db != 0) {
+                            throw job_failure{"a cluster-mode target has only database 0"};
+                        }
+                    }
+                    record(true);
+                    if (phase == "scan") {
+                        walk(false);
+                        phase = "second-pass";
+                        cursor = 0;
+                        record(true);
+                    }
+                    if (phase == "second-pass") {
+                        walk(true);
+                        phase = "done";
+                        record(true);
+                    }
+                    break;
+                } catch (const redis_psync_error& e) {
+                    if (!e.retry() || ++failures > 10) {
+                        throw job_failure{e.what()};
+                    }
+                    _logger.log(log_level::warning, "redis migration: target link failed",
+                                {{"job", job._id}, {"error", e.what()}});
+                } catch (const stop_now&) {
+                    throw;
+                } catch (const job_failure&) {
+                    throw;
+                } catch (const redis_migration_lease_lost&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    if (++failures > 10) {
+                        throw job_failure{e.what()};
+                    }
+                    _logger.log(log_level::warning, "redis migration: target link failed",
+                                {{"job", job._id}, {"error", e.what()}});
+                }
+                // The page being sent when the link failed goes again
+                // (RESTORE ... REPLACE is idempotent).
+                pause_for(std::min<std::uint64_t>(500U << std::min(failures, 6), 30000));
+            }
+        } catch (const stop_now& stop) {
+            if (stop._release) {
+                redis_migration_release(*store, job._id, epoch, now_ms());
+            }
+            if (stop._cancelled) {
+                forget_credentials();
+            }
+            return;
+        } catch (const job_failure& f) {
+            try {
+                record(true);
+            } catch (const std::exception&) {
+            } catch (const stop_now&) {
+            }
+            finish(f._what);
+            return;
+        } catch (const redis_migration_lease_lost&) {
+            _logger.log(log_level::warning, "redis migration: lease lost", {{"job", job._id}});
+            return;
+        }
+        emit("redis.migration_keys_written", "copy-out",
+             static_cast<std::int64_t>(counts["keys-written"]));
+        _logger.log(log_level::info, "redis migration: copy out ended",
+                    {{"job", job._id},
+                     {"written", std::to_string(counts["keys-written"])},
+                     {"refused", std::to_string(counts["keys-refused"])}});
         finish(std::nullopt);
     }
 }
