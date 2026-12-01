@@ -959,5 +959,11 @@ case does (Finding 19).
    segment write path.
 2. **Downgrade.** Is the optional offline `relayout` verb wanted, or is
    "forward-only, restore from a pre-upgrade backup" an acceptable policy?
+
+   **Decided December 1, 2026 (Clark): forward-only.** Restore from a
+   pre-upgrade backup. The verb was optional, nobody has needed a
+   downgrade, and its crash-injection tests at every request boundary
+   would cost more than the backup path that already exists. Task 11 is
+   closed without being built.
 3. **Real-cloud runs** (Requirement 16) need approval; they reuse the existing
    per-provider CI bundles and buckets and add a few hundred requests per run.
