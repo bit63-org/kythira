@@ -317,6 +317,9 @@ is one PR unless noted.
   - Real-cloud bundle (dispatch-only, repo-variable switch): the client
     and Terraform suites against EC2 and Kythira compared
   - Each run needs Clark's go, reports cost, deletes what it made
+  - Spend planned (Clark, December 1, 2026): a cheap run, mostly API
+    calls, expected once the rest of this spec is done. Each run still
+    needs Clark's go
   - _Requirements: 17.5_
 
 - [ ] 20. End to end on antikythera

@@ -202,6 +202,9 @@ first builds it to that design). Each task is one PR unless noted.
     field by field; a real SNS topic to a Kythira queue through the SQS
     bridge; SDK validators checking Kythira signatures
   - Each run needs Clark's go, reports cost, deletes what it made
+  - Spend planned (Clark, December 1, 2026): a cheap run, mostly API
+    calls, expected once the rest of this spec is done. Each run still
+    needs Clark's go
   - _Requirements: 12.4_
 
 - [ ] 13. Measurement and documentation

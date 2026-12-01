@@ -239,6 +239,9 @@ is extended as the rest land.
     Kythira compared; ElastiCache IAM auth tokens against `auth=iam`
     users; cost report; delete everything, including on failure
   - Each real-cloud run needs Clark's go in his own words
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this phase
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 25.1-25.3_
 
 - [ ] 22. Phase 1 documentation and default
@@ -341,6 +344,9 @@ is extended as the rest land.
     with ACL users; cluster client suites, the same Lua and function
     libraries and pub/sub fan-out against both, compared; Clark's go each
     run
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this phase
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 26.3, 36.1, 36.2_
 
 - [ ] 36. Phase 2 documentation
@@ -459,6 +465,9 @@ is extended as the rest land.
     Bloom included)
   - Real-cloud bundle: phase 3 commands in the client-suite comparison
     against ElastiCache and MemoryDB; Clark's go each run
+  - Spend deferred (Clark, December 1, 2026): billed by the hour while
+    provisioned, so not scheduled until every other task in this phase
+    is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 49.3, 49.4_
 
 - [ ] 56. Phase 3 documentation
