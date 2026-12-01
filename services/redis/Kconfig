@@ -92,3 +92,18 @@ config REDIS_GATEWAY_BLOCKING
 	  leader. Nothing changes on disk or in the log; off, the commands
 	  answer as unknown. See .kiro/specs/redis-general-data-types/
 	  task 24 and doc/redis-gateway.md.
+
+config REDIS_GATEWAY_SCRIPTING
+	bool "Lua scripts in redis_gateway_node (EVAL, EVALSHA, SCRIPT, ...)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Accepts EVAL, EVALSHA, EVAL_RO, EVALSHA_RO and SCRIPT. A script
+	  whose keys all route to one group runs inside that group's
+	  apply() on every replica, as one `script` log entry that carries
+	  the body (format level 5: run KYTHIRA.FORMAT UPGRADE 5 first);
+	  read-only scripts and scripts without keys run on the front end.
+	  Needs the lua51 overlay port (a default vcpkg dependency); a
+	  build without it, or with this off, answers the commands as
+	  unknown. See .kiro/specs/redis-general-data-types/ task 26 and
+	  doc/redis-gateway.md.

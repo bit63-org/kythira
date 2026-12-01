@@ -67,7 +67,24 @@
 ///     remove_members (0x0B)  key is the collection; u32 BE n, then
 ///                            n x { u32 BE len, member }
 ///
-/// Opcode 0x0C (`script`) is reserved for phase 2 and refused until then.
+/// Format version 0x05 (task 26, Requirement 28.3) carries a single-shard
+/// script: version byte 5 is the format level the record needs, so a build
+/// that reads only level 4 halts on it with "run a newer build" instead of
+/// misreading it. Level 4 (the catalog group) added no data record, so no
+/// record carries version byte 4. The same header again, then:
+///
+///     script         (0x0C)  key is the first declared key (routing);
+///                            u64 BE now_ms; u64 BE seed; u8 policy bits
+///                            (as `exec`); u64 BE instruction budget; u64 BE
+///                            memory cap; u64 BE max value bytes; u64 BE
+///                            max collection bytes; u64 BE max collection
+///                            elements; u32 BE body len, body; u32 BE nkeys,
+///                            then nkeys x { u32 BE len, key }; u32 BE nargs,
+///                            then nargs x { u32 BE len, arg }; u32 BE
+///                            mutable-key bitmap length, bitmap
+///
+/// The record carries everything the run depends on, the limits included,
+/// so a replica's own configuration can never make it apply differently.
 ///
 /// Big-endian throughout matches `default_shard_key_codec` so the byte order
 /// in a log dump is the byte order in a shard-map dump.
@@ -93,6 +110,8 @@ inline constexpr std::uint8_t redis_kv_format_version_2 = 0x02;
 /// The version byte of the records the general data types add
 /// (`exec`, `range_delete`, `format_gate`, `remove_members`).
 inline constexpr std::uint8_t redis_kv_format_version_3 = 0x03;
+/// The version byte of a `script` record (format level 5).
+inline constexpr std::uint8_t redis_kv_format_version_5 = 0x05;
 
 /// A SHA-256, as the chunk store names chunks.
 using redis_kv_sha256 = std::array<std::byte, 32>;
@@ -109,7 +128,7 @@ enum class redis_kv_opcode : std::uint8_t {
     range_delete = 0x09,
     format_gate = 0x0A,
     remove_members = 0x0B,
-    /// Reserved for phase 2 scripts; no record uses it yet.
+    /// A single-shard script (version 0x05).
     script = 0x0C,
 };
 
@@ -271,9 +290,35 @@ struct redis_kv_remove_members_command {
     auto operator==(const redis_kv_remove_members_command&) const -> bool = default;
 };
 
+/// One single-shard script run (task 26): the body itself, never only its
+/// SHA, so a replica never needs a script cache (Requirement 28.3), with its
+/// `KEYS`, `ARGV`, the command time, the `math.random` seed and every limit
+/// the run depends on.
+struct redis_kv_script_command {
+    /// Routing only: the first declared key.
+    std::string _key;
+    std::uint64_t _now_ms = 0;
+    std::uint64_t _seed = 0;
+    std::uint8_t _policy = 0;
+    std::uint64_t _instruction_budget = 0;
+    std::uint64_t _memory_cap = 0;
+    std::uint64_t _max_value_bytes = 0;
+    std::uint64_t _max_collection_bytes = 0;
+    std::uint64_t _max_collection_elements = 0;
+    std::string _body;
+    std::vector<std::string> _keys;
+    std::vector<std::string> _args;
+    /// One bit per declared key, least significant bit first, as `exec`.
+    std::vector<std::byte> _mutable_keys;
+
+    auto operator==(const redis_kv_script_command&) const -> bool = default;
+};
+
+/// The records a group applies only past a format gate: the format-0x03
+/// records, and the format-0x05 `script`.
 using redis_kv_v3_command =
     std::variant<redis_kv_exec_command, redis_kv_range_delete_command, redis_kv_format_gate_command,
-                 redis_kv_remove_members_command>;
+                 redis_kv_remove_members_command, redis_kv_script_command>;
 
 using redis_kv_command =
     std::variant<redis_kv_set_command, redis_kv_del_command, redis_kv_sweep_command,
@@ -376,7 +421,8 @@ inline auto put_header(std::vector<std::byte>& out, redis_kv_opcode op, std::str
         throw redis_kv_codec_error("key too long to encode");
     }
     const auto code = static_cast<std::uint8_t>(op);
-    out.push_back(static_cast<std::byte>(code >= 0x08   ? redis_kv_format_version_3
+    out.push_back(static_cast<std::byte>(code >= 0x0C   ? redis_kv_format_version_5
+                                         : code >= 0x08 ? redis_kv_format_version_3
                                          : code >= 0x05 ? redis_kv_format_version_2
                                                         : redis_kv_format_version));
     out.push_back(static_cast<std::byte>(op));
@@ -730,31 +776,81 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
     return out;
 }
 
+[[nodiscard]] inline auto encode_redis_kv_command(const redis_kv_script_command& c)
+    -> std::vector<std::byte> {
+    using namespace redis_kv_detail;
+    if ((c._policy & ~redis_kv_exec_policy::known_bits) != 0) {
+        throw redis_kv_codec_error("script record with unknown policy bits");
+    }
+    if (c._keys.size() > 0xFFFFFFFFu || c._args.size() > 0xFFFFFFFFu ||
+        c._mutable_keys.size() > 0xFFFFFFFFu) {
+        throw redis_kv_codec_error("script record too large to encode");
+    }
+    std::vector<std::byte> out;
+    std::size_t size = 2 + 4 + c._key.size() + 8 + 8 + 1 + 5 * 8 + 4 + c._body.size() + 4 + 4 + 4 +
+                       c._mutable_keys.size();
+    for (const auto& k : c._keys) {
+        size += 4 + k.size();
+    }
+    for (const auto& a : c._args) {
+        size += 4 + a.size();
+    }
+    out.reserve(size);
+    put_header(out, redis_kv_opcode::script, c._key);
+    put_u64(out, c._now_ms);
+    put_u64(out, c._seed);
+    out.push_back(static_cast<std::byte>(c._policy));
+    put_u64(out, c._instruction_budget);
+    put_u64(out, c._memory_cap);
+    put_u64(out, c._max_value_bytes);
+    put_u64(out, c._max_collection_bytes);
+    put_u64(out, c._max_collection_elements);
+    put_lp_string(out, c._body);
+    put_u32(out, static_cast<std::uint32_t>(c._keys.size()));
+    for (const auto& k : c._keys) {
+        put_lp_string(out, k);
+    }
+    put_u32(out, static_cast<std::uint32_t>(c._args.size()));
+    for (const auto& a : c._args) {
+        put_lp_string(out, a);
+    }
+    put_u32(out, static_cast<std::uint32_t>(c._mutable_keys.size()));
+    put_bytes(out, c._mutable_keys);
+    return out;
+}
+
 [[nodiscard]] inline auto encode_redis_kv_command(const redis_kv_v3_command& c)
     -> std::vector<std::byte> {
     return std::visit([](const auto& v) { return encode_redis_kv_command(v); }, c);
 }
 
-/// True when `data` is a format-0x03 record (by its version byte alone).
+/// True when `data` is a record only a gated group applies, format 0x03 or
+/// 0x05 (by its version byte alone).
 [[nodiscard]] inline auto is_redis_kv_v3_record(std::span<const std::byte> data) noexcept -> bool {
-    return !data.empty() && static_cast<std::uint8_t>(data[0]) == redis_kv_format_version_3;
+    return !data.empty() && (static_cast<std::uint8_t>(data[0]) == redis_kv_format_version_3 ||
+                             static_cast<std::uint8_t>(data[0]) == redis_kv_format_version_5);
 }
 
-/// Decode one format-0x03 record, with the same strictness as
+/// Decode one format-0x03 or 0x05 record, with the same strictness as
 /// `decode_redis_kv_command`: truncation, trailing bytes, another version,
-/// an opcode outside 0x08-0x0B (including the reserved `script`) and unknown
-/// policy bits are all errors.
+/// an opcode its version does not carry (0x08-0x0B under 0x03, 0x0C under
+/// 0x05) and unknown policy bits are all errors.
 [[nodiscard]] inline auto decode_redis_kv_v3_command(std::span<const std::byte> data)
     -> redis_kv_v3_command {
     using namespace redis_kv_detail;
     reader in(data);
     const auto version = in.u8();
-    if (version != redis_kv_format_version_3) {
+    if (version != redis_kv_format_version_3 && version != redis_kv_format_version_5) {
         throw redis_kv_codec_error("not a format 0x03 redis kv record (version " +
                                    std::to_string(version) + ")");
     }
     const auto op = in.u8();
     auto key = in.string(in.u32());
+    if ((version == redis_kv_format_version_5) !=
+        (static_cast<redis_kv_opcode>(op) == redis_kv_opcode::script)) {
+        throw redis_kv_codec_error("redis kv opcode " + std::to_string(op) +
+                                   " under format version " + std::to_string(version));
+    }
 
     redis_kv_v3_command result;
     switch (static_cast<redis_kv_opcode>(op)) {
@@ -793,6 +889,28 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
             result = std::move(c);
             break;
         }
+        case redis_kv_opcode::script: {
+            redis_kv_script_command c;
+            c._key = std::move(key);
+            c._now_ms = in.u64();
+            c._seed = in.u64();
+            c._policy = in.u8();
+            if ((c._policy & ~redis_kv_exec_policy::known_bits) != 0) {
+                throw redis_kv_codec_error("script record with unknown policy bits");
+            }
+            c._instruction_budget = in.u64();
+            c._memory_cap = in.u64();
+            c._max_value_bytes = in.u64();
+            c._max_collection_bytes = in.u64();
+            c._max_collection_elements = in.u64();
+            c._body = in.string(in.u32());
+            c._keys = read_lp_strings(in, "script key");
+            c._args = read_lp_strings(in, "script argument");
+            const auto bitmap = in.bytes(in.u32());
+            c._mutable_keys.assign(bitmap.begin(), bitmap.end());
+            result = std::move(c);
+            break;
+        }
         default:
             throw redis_kv_codec_error("redis kv opcode " + std::to_string(op) +
                                        " under format version 3");
@@ -815,13 +933,13 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
         reader in(data);
         const auto version = in.u8();
         if (version != redis_kv_format_version && version != redis_kv_format_version_2 &&
-            version != redis_kv_format_version_3) {
+            version != redis_kv_format_version_3 && version != redis_kv_format_version_5) {
             return {};
         }
         auto op = static_cast<redis_kv_opcode>(in.u8());
         auto key = in.string(in.u32());
-        if (version == redis_kv_format_version_3) {
-            // Every 0x03 record routes by its header key.
+        if (version >= redis_kv_format_version_3) {
+            // Every 0x03 and 0x05 record routes by its header key.
             return key;
         }
         if (op == redis_kv_opcode::set || op == redis_kv_opcode::del ||
@@ -890,6 +1008,10 @@ struct redis_kv_partitioner {
         }
     } else if (version == redis_kv_format_version_3) {
         if (op < 0x08 || op > 0x0B) {
+            return std::nullopt;
+        }
+    } else if (version == redis_kv_format_version_5) {
+        if (op != 0x0C) {
             return std::nullopt;
         }
     } else {

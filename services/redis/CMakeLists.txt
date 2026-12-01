@@ -25,8 +25,16 @@ target_link_libraries(kythira_redis INTERFACE kythira_core_headers kythira_build
 # without vcpkg has no lua51 and simply leaves the sandbox and its tests
 # out; KYTHIRA_REDIS_LUA_SANDBOX records which, and the CI jobs that must
 # have it assert it with scripts/check-build-config.py.
+#
+# With lua51 the whole module is built with scripts (task 26): every target
+# that uses kythira_redis gets lua51 and KYTHIRA_REDIS_SCRIPTING, so all of a
+# binary's translation units agree on the format level it reads (level 5,
+# the `script` record, needs the sandbox to apply). Without it the level
+# stays 4 and the scripting commands answer as unknown.
 find_package(lua51 5.1.5 CONFIG QUIET)
 if(lua51_FOUND)
+    target_link_libraries(kythira_redis INTERFACE lua51::lua51)
+    target_compile_definitions(kythira_redis INTERFACE KYTHIRA_REDIS_SCRIPTING=1)
     add_library(kythira_redis_lua INTERFACE)
     target_link_libraries(kythira_redis_lua INTERFACE kythira_redis lua51::lua51 OpenSSL::Crypto)
     set(KYTHIRA_REDIS_LUA_SANDBOX ON CACHE INTERNAL "lua51 found: the Redis Lua sandbox is built")

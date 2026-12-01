@@ -933,6 +933,11 @@ private:
         if (const auto* exec = std::get_if<redis_kv_exec_command>(&record)) {
             return apply_exec(*exec);
         }
+        if (const auto* script = std::get_if<redis_kv_script_command>(&record)) {
+            const auto t = advance_command_time(script->_now_ms);
+            store_ops ops{*this};
+            return encode_redis_reply(apply_redis_script(ops, *script, t));
+        }
         if (const auto* range = std::get_if<redis_kv_range_delete_command>(&record)) {
             return apply_redis_range_delete(
                 *range, [this](const auto& lo, const auto& hi, auto&& f) { scan_keys(lo, hi, f); },
@@ -943,25 +948,28 @@ private:
         return redis_v3_apply_result(redis_v3_apply_status::unchanged);
     }
 
+    /// The store the appliers and the script runner write through.
+    struct store_ops {
+        persistent_kv_state_machine& _sm;
+        [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
+            return _sm.load(key).entry;
+        }
+        auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
+            -> void {
+            auto entry = std::make_shared<redis_kv_value_entry>();
+            entry->_value = std::move(value);
+            entry->_expire_at_ms = expire_at_ms;
+            _sm.store(key, std::move(entry));
+        }
+        auto put_entry(const key_type& key, entry_handle entry) -> void {
+            _sm.store(key, std::move(entry));
+        }
+        auto erase(const key_type& key) -> bool { return _sm.erase(key); }
+    };
+
     auto apply_exec(const redis_kv_exec_command& c) -> std::vector<std::byte> {
         const auto t = advance_command_time(c._now_ms);
-        struct store_ops {
-            persistent_kv_state_machine& _sm;
-            [[nodiscard]] auto find(const key_type& key) const -> entry_handle {
-                return _sm.load(key).entry;
-            }
-            auto put(const key_type& key, std::vector<std::byte> value, std::uint64_t expire_at_ms)
-                -> void {
-                auto entry = std::make_shared<redis_kv_value_entry>();
-                entry->_value = std::move(value);
-                entry->_expire_at_ms = expire_at_ms;
-                _sm.store(key, std::move(entry));
-            }
-            auto put_entry(const key_type& key, entry_handle entry) -> void {
-                _sm.store(key, std::move(entry));
-            }
-            auto erase(const key_type& key) -> bool { return _sm.erase(key); }
-        } ops{*this};
+        store_ops ops{*this};
         auto reply = apply_redis_exec(ops, c, t);
         if (!reply) {
             throw redis_unknown_command_id(c._command_id);

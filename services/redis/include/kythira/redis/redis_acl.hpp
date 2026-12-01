@@ -223,6 +223,11 @@ enum class acl_decision : std::uint8_t {
     if (upper_name == "KYTHIRA.ADVISE" || upper_name == "KYTHIRA.INSTALL") {
         return std::nullopt;
     }
+    // A script may write (task 26); its `_RO` forms may not. `SCRIPT`
+    // changes the front end's cache, which every client shares.
+    if (upper_name == "EVAL" || upper_name == "EVALSHA" || upper_name == "SCRIPT") {
+        return redis_role::read_write;
+    }
     const auto* info = find_redis_command(upper_name);
     if (info == nullptr || info->status != redis_command_status::shipped) {
         return std::nullopt;

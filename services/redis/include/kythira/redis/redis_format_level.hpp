@@ -10,7 +10,8 @@
 ///
 /// A binary's format level is the newest log and snapshot format it reads:
 /// level 2 is records `0x01`-`0x07`, level 3 adds the format-`0x03` records
-/// (`exec`, `range_delete`, `format_gate`, `remove_members`). A group writes
+/// (`exec`, `range_delete`, `format_gate`, `remove_members`), level 4 the
+/// catalog group and level 5 the format-`0x05` `script` record. A group writes
 /// the newer formats only after a `format_gate{level}` entry has applied on
 /// it, and `KYTHIRA.FORMAT UPGRADE` proposes that gate only once every node
 /// reports a level at least as high, so no replica is ever handed an entry it
@@ -41,17 +42,31 @@
 
 namespace kythira {
 
+/// The level single-shard scripts need (the `script` record, task 26).
+inline constexpr std::uint16_t k_redis_scripts_level = 5;
+
+/// Whether this build applies `script` records: it needs the Lua sandbox,
+/// which the build defines KYTHIRA_REDIS_SCRIPTING for module-wide
+/// (services/redis/CMakeLists.txt), so every translation unit of a binary
+/// agrees.
+#if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
+inline constexpr bool k_redis_has_scripting = true;
+#else
+inline constexpr bool k_redis_has_scripting = false;
+#endif
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
-/// data group's records.
-inline constexpr std::uint16_t k_redis_format_level = 4;
+/// data group's records. Level 5 (task 26) adds the `script` record, so a
+/// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
+/// it, and a script record reaching it halts the group as too new.
+inline constexpr std::uint16_t k_redis_format_level = k_redis_has_scripting ? 5 : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
-/// A record's version byte is the level it needs, and level 4 (the catalog
-/// group) added no data record, so a `0x04` record would come from a build
-/// that gave level 4 one this build does not have: it is refused as too new,
-/// like any record above this build's level.
-inline constexpr std::uint16_t k_redis_newest_record_version = 3;
+/// A record's version byte is the level it needs. Level 4 (the catalog
+/// group) added no data record, so no record carries version byte 4; one
+/// that did fails to decode.
+inline constexpr std::uint16_t k_redis_newest_record_version = k_redis_has_scripting ? 5 : 3;
 
 /// The level the format-`0x03` records and the typed-value commands need.
 inline constexpr std::uint16_t k_redis_typed_values_level = 3;
@@ -64,6 +79,10 @@ inline constexpr std::uint16_t k_redis_base_format_level = 2;
 /// not reached (Requirement 14.3).
 inline constexpr std::string_view k_redis_format_gate_error =
     "ERR this cluster has not enabled typed values yet (KYTHIRA.FORMAT)";
+
+/// The same for a script that would be logged before the scripts gate.
+inline constexpr std::string_view k_redis_scripts_gate_error =
+    "ERR this cluster has not enabled scripts yet (KYTHIRA.FORMAT UPGRADE 5)";
 
 /// The reply on a store that holds only strings, the disk-backed build
 /// cache (`KYTHIRA_CACHE_PERSISTENCE=file`), to every command that needs
@@ -154,6 +173,10 @@ auto apply_redis_v3_common(SM& sm, const redis_kv_v3_command& record)
         return redis_v3_apply_status::changed;
     }
     if (sm.format_level() < k_redis_typed_values_level) {
+        return redis_v3_apply_status::refused_before_gate;
+    }
+    if (std::holds_alternative<redis_kv_script_command>(record) &&
+        sm.format_level() < k_redis_scripts_level) {
         return redis_v3_apply_status::refused_before_gate;
     }
     return std::nullopt;
