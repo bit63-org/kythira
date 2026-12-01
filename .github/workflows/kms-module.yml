@@ -494,3 +494,172 @@ jobs:
         run: >-
           ctest --test-dir build --output-on-failure --no-tests=error
           -R '^(kythira_node_(kms_test|kms_kinesis_test|kms_consumers_test|offers_kms)|kms_node_(self_test|help|refuses_other_services|needs_kms|cluster_test|migration_test))$'
+
+  # .kiro/specs/kms-independent-layers/ task 7, the real-cloud bundle
+  # (Requirement 11.4), against real AWS KMS:
+  #   - an AWS Encryption SDK multi-keyring of a Kythira key (through a lone
+  #     gateway, every layer apart) and the AWS key, each generating the
+  #     data key in turn and every message decrypting through either key
+  #     alone (kms_node_cluster_test's
+  #     the_encryption_sdk_mixes_a_kythira_and_an_aws_key);
+  #   - Kinesis and DynamoDB on a split layout moving from the kythira
+  #     provider to aws and back, everything written under either still
+  #     readable (kythira_node_kms_consumers_test's
+  #     consumers_move_between_the_kythira_and_aws_providers).
+  # It spends money, so only a manual dispatch with the repository variable
+  # REAL_CLOUD_TESTS_AWS_KMS_LAYERS_ENABLED set runs it, never a pull
+  # request, a push or a schedule, and each run needs Clark's go. It makes
+  # no AWS key: AWS_KMS_LAYERS_KEY_ARN is a standing key an administrator
+  # made and tagged (scripts/ci-cloud-credentials/aws/README.md's
+  # "kms-layers" bundle), so the run has nothing to schedule for deletion.
+  # It builds on a GitHub-hosted runner of its own: the tests run kms_node
+  # and kythira_node from the paths they were built at, so they cannot be
+  # handed over from the node job.
+  layers-on-aws:
+    name: KMS layers against real AWS (dispatch only)
+    if: github.event_name == 'workflow_dispatch' && vars.REAL_CLOUD_TESTS_AWS_KMS_LAYERS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: real-cloud-tests
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Fail closed if the role or the KMS key variable is unset
+        if: ${{ vars.AWS_CI_ROLE_ARN == '' || vars.AWS_KMS_LAYERS_KEY_ARN == '' }}
+        run: |
+          echo "::error::the kms-layers bundle needs the AWS_CI_ROLE_ARN and AWS_KMS_LAYERS_KEY_ARN repository variables; see scripts/ci-cloud-credentials/aws/README.md" >&2
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 clang-18 cmake ninja-build libfiu-dev softhsm2 \
+                 autoconf autoconf-archive automake libtool mold; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Install kconfiglib
+        run: pip3 install --user -r scripts/kconfig/requirements.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      # The node job's tree, read only: a dispatch run never writes caches.
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-rocksdb-clang++-18-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          export CC=clang-18 CXX=clang++-18
+          export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state"
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc --x-feature=rocksdb
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+
+      - name: Configure (module on, ci_dynamodb_defconfig, strict)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DKYTHIRA_KCONFIG=configs/ci_dynamodb_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=none \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/x64-linux
+
+      - name: Build kms_node, kythira_node and the two tests
+        run: |
+          cmake --build build -j"$(nproc)" --target kms_node kythira_node \
+            kms_node_cluster_test kythira_node_kms_consumers_test
+
+      - name: Install the AWS client suites
+        run: pip3 install --user -r services/kms/tests/clients/requirements.txt
+
+      # After the build, so the role's one-hour session is spent on the
+      # tests alone.
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-ci-kms-layers
+          aws-region: ${{ vars.AWS_REAL_CLOUD_TESTS_REGION || 'us-east-1' }}
+
+      - name: A Kythira key and the AWS key in one Encryption SDK keyring
+        working-directory: build/tests
+        env:
+          KYTHIRA_KMS_AWS_INTEROP_KEY_ARN: ${{ vars.AWS_KMS_LAYERS_KEY_ARN }}
+        run: |
+          set -o pipefail
+          ./kms_node_cluster_test --run_test=the_encryption_sdk_mixes_a_kythira_and_an_aws_key \
+            --log_level=message 2>&1 | tee "$RUNNER_TEMP/interop.log"
+          # Without the key the case is a dry run against Kythira alone.
+          if ! grep -q "AWS KMS requests:" "$RUNNER_TEMP/interop.log"; then
+            echo "::error::the interop case did not reach AWS KMS: is KYTHIRA_KMS_AWS_INTEROP_KEY_ARN set?" >&2
+            exit 1
+          fi
+
+      - name: Kinesis and DynamoDB between the kythira and aws providers
+        if: ${{ !cancelled() }}
+        working-directory: build/tests
+        env:
+          KYTHIRA_KMS_AWS_INTEROP_KEY_ARN: ${{ vars.AWS_KMS_LAYERS_KEY_ARN }}
+        run: |
+          set -o pipefail
+          ./kythira_node_kms_consumers_test \
+            --run_test=consumers_move_between_the_kythira_and_aws_providers \
+            --log_level=test_suite 2>&1 | tee "$RUNNER_TEMP/providers.log"
+          # A skipped case would pass without touching AWS. --run_test
+          # reports the other cases as skipped too, so look for this one
+          # having run.
+          if ! grep -q 'Leaving test case "consumers_move_between_the_kythira_and_aws_providers"' \
+               "$RUNNER_TEMP/providers.log"; then
+            echo "::error::the provider-move case was skipped: is KYTHIRA_KMS_AWS_INTEROP_KEY_ARN set?" >&2
+            exit 1
+          fi
+
+      # What the run cost: AWS KMS requests only (it creates no AWS
+      # resource), plus the standing key's $1 a month.
+      - name: Report the cost
+        if: always()
+        run: |
+          {
+            echo "## KMS layers against real AWS"
+            echo
+            echo "No AWS resource was created; the run used the standing key \`AWS_KMS_LAYERS_KEY_ARN\` (\$1 a month)."
+            echo
+            echo "- Encryption SDK interop: $(grep -h 'AWS KMS requests:' "$RUNNER_TEMP/interop.log" || echo 'no count (did it run?)')"
+            echo "- Kinesis and DynamoDB provider moves: one GenerateDataKey or Decrypt per data key opened under the AWS key, a few dozen requests at \$0.03 per 10,000"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kms-layers-on-aws
+          path: |
+            ${{ runner.temp }}/interop.log
+            ${{ runner.temp }}/providers.log
+          if-no-files-found: ignore
+          retention-days: 30
