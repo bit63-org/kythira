@@ -65,6 +65,7 @@
 #include <kythira/dynamodb/table_api.hpp>
 
 #include <raft/aws_json_protocol.hpp>
+#include <raft/beast_deadline.hpp>
 #include <raft/sigv4_verifier.hpp>
 
 #include <boost/asio/connect.hpp>
@@ -700,17 +701,23 @@ namespace kinesis_destination_detail {
         req.set(http::field::user_agent, user_agent);
         req.body() = body;
         req.prepare_payload();
+        // Every step runs under cfg.timeout (beast_deadline.hpp): blocking
+        // Beast calls ignore expires_after, so an endpoint that stopped
+        // answering held the destination's publisher, and every change
+        // queued behind it, for the kernel's SYN retries or forever.
+        using kythira::beast_deadline::run;
+        using kythira::beast_deadline::run_or_throw;
         boost::asio::io_context ioc;
-        boost::asio::ip::tcp::resolver resolver(ioc);
         beast::flat_buffer buffer;
         http::response_parser<http::string_body> parser;
         parser.body_limit(std::uint64_t{8} << 20U);
         if (!cfg.tls) {
             beast::tcp_stream stream(ioc);
             stream.expires_after(cfg.timeout);
-            stream.connect(resolver.resolve(hp->first, hp->second));
-            http::write(stream, req);
-            http::read(stream, buffer, parser);
+            kythira::beast_deadline::dial_or_throw(ioc, stream, hp->first, hp->second, cfg.timeout);
+            run_or_throw(ioc, [&](auto h) { http::async_write(stream, req, std::move(h)); });
+            run_or_throw(ioc,
+                         [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
             beast::error_code ec;
             (void)stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
         } else {
@@ -726,14 +733,18 @@ namespace kinesis_destination_detail {
                 return std::nullopt;
             }
             stream.set_verify_callback(ssl::host_name_verification(hp->first));
-            beast::get_lowest_layer(stream).expires_after(cfg.timeout);
-            beast::get_lowest_layer(stream).connect(resolver.resolve(hp->first, hp->second));
-            stream.handshake(ssl::stream_base::client);
-            http::write(stream, req);
-            http::read(stream, buffer, parser);
-            // The answer is read; a missing close_notify costs nothing here.
-            beast::error_code ec;
-            (void)stream.shutdown(ec);
+            auto& lowest = beast::get_lowest_layer(stream);
+            lowest.expires_after(cfg.timeout);
+            kythira::beast_deadline::dial_or_throw(ioc, lowest, hp->first, hp->second, cfg.timeout);
+            run_or_throw(ioc, [&](auto h) {
+                stream.async_handshake(ssl::stream_base::client, std::move(h));
+            });
+            run_or_throw(ioc, [&](auto h) { http::async_write(stream, req, std::move(h)); });
+            run_or_throw(ioc,
+                         [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
+            // The answer is read; a missing close_notify costs nothing here,
+            // and the close never outlasts the deadline.
+            (void)run(ioc, [&](auto h) { stream.async_shutdown(std::move(h)); });
         }
         return kinesis_http_answer{static_cast<int>(parser.get().result_int()),
                                    parser.get().body()};
