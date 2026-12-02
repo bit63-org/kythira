@@ -15,6 +15,7 @@
 // URI SAN is on the node's --admin-uri-san list. A follower's 307 to the
 // leader is followed, and a 503 (no leader yet) is retried for --wait-secs.
 
+#include <raft/beast_deadline.hpp>
 #include <raft/private_file.hpp>
 
 #include <boost/asio.hpp>
@@ -46,7 +47,12 @@ namespace ssl = boost::asio::ssl;
 
 constexpr const char* k_usage =
     "Usage: kythira-iam [--endpoint <https://host:port>] [--cert <path>] [--key <path>]\n"
-    "                   [--ca <path>] [--wait-secs <n>] <command> [options]\n"
+    "                   [--ca <path>] [--wait-secs <n>] [--timeout-secs <n>]\n"
+    "                   <command> [options]\n"
+    "\n"
+    "--wait-secs (default 30) is how long to keep retrying while the node is\n"
+    "unreachable or has no leader; --timeout-secs (default 30) bounds each\n"
+    "request, from the dial to the last byte of the answer.\n"
     "\n"
     "Commands:\n"
     "  create-account --root-key-file <path> [--alias <alias>] [--account-id <12 digits>]\n"
@@ -103,6 +109,7 @@ struct connection_options {
     std::string key;
     std::string ca;
     int wait_secs = 30;
+    int timeout_secs = 30;  // one request, dial to last byte
 };
 
 struct result {
@@ -126,10 +133,18 @@ auto send_once(const connection_options& o, const url& u, http::verb method,
         throw std::runtime_error("cannot set the TLS server name");
     }
     stream.set_verify_callback(ssl::host_name_verification(u.host));
-    asio::ip::tcp::resolver resolver(ioc);
-    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(30));
-    beast::get_lowest_layer(stream).connect(resolver.resolve(u.host, u.port));
-    stream.handshake(ssl::stream_base::client);
+    // Every step runs under --timeout-secs (beast_deadline.hpp): a
+    // blocking Beast call ignores expires_after, so a server that accepted
+    // but never answered held the command forever, and a dial to an
+    // address nothing answers waited out the kernel's SYN retries.
+    using kythira::beast_deadline::run;
+    using kythira::beast_deadline::run_or_throw;
+    const std::chrono::seconds timeout{o.timeout_secs};
+    auto& lowest = beast::get_lowest_layer(stream);
+    lowest.expires_after(timeout);
+    kythira::beast_deadline::dial_or_throw(ioc, lowest, u.host, u.port, timeout);
+    run_or_throw(ioc,
+                 [&](auto h) { stream.async_handshake(ssl::stream_base::client, std::move(h)); });
     http::request<http::string_body> req{method, u.path, 11};
     req.set(http::field::host, u.host);
     req.set(http::field::user_agent, "kythira-iam");
@@ -138,14 +153,16 @@ auto send_once(const connection_options& o, const url& u, http::verb method,
         req.body() = body;
     }
     req.prepare_payload();
-    http::write(stream, req);
+    run_or_throw(ioc, [&](auto h) { http::async_write(stream, req, std::move(h)); });
     beast::flat_buffer buf;
-    http::response<http::string_body> res;
-    http::read(stream, buf, res);
-    beast::error_code ignored;
-    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(2));
-    (void)stream.shutdown(ignored);  // the server may close first
-    return res;
+    // Read through an explicit parser and release it: async_read on a bare
+    // message moves the message into a parser and back, which
+    // clang-analyzer's Move check reads as a use after move.
+    http::response_parser<http::string_body> parser;
+    run_or_throw(ioc, [&](auto h) { http::async_read(stream, buf, parser, std::move(h)); });
+    lowest.expires_after(std::chrono::seconds(2));
+    (void)run(ioc, [&](auto h) { stream.async_shutdown(std::move(h)); });  // may close first
+    return parser.release();
 }
 
 /// Sends `body` to `path` on the endpoint, following a follower's redirect
@@ -403,6 +420,11 @@ int main(int argc, char** argv) {
                 o.ca = value();
             } else if (arg == "--wait-secs") {
                 o.wait_secs = std::stoi(value());
+            } else if (arg == "--timeout-secs") {
+                o.timeout_secs = std::stoi(value());
+                if (o.timeout_secs < 1) {
+                    throw std::invalid_argument("--timeout-secs must be at least 1");
+                }
             } else if (arg == "-h" || arg == "--help") {
                 std::cout << k_usage;
                 return 0;
