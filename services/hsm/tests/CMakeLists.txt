@@ -115,6 +115,7 @@ set_tests_properties(hsm_peer_test PROPERTIES
 # keep their deadline on every step: a dial nothing answers and a peer that
 # never answers both end at the deadline, not at the kernel's SYN retries.
 kythira_hsm_test(hsm_peer_deadline_test hsm_peer_deadline_test.cpp)
+target_link_libraries(hsm_peer_deadline_test PRIVATE kythira_test_support)
 set_tests_properties(hsm_peer_deadline_test PROPERTIES
     LABELS "unit;hsm;hsm-module" TIMEOUT 60)
 kythira_hsm_test(hsm_admin_test hsm_admin_test.cpp)

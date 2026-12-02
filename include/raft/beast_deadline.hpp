@@ -17,11 +17,23 @@
 /// stream's deadline then cancels the step, which answers
 /// `beast::error::timeout`.
 
+#include <raft/bounded_resolver.hpp>
+
+#include <boost/asio/connect.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core/error.hpp>
+#include <boost/beast/core/tcp_stream.hpp>
+#include <boost/system/system_error.hpp>
 
+#include <sys/socket.h>
+
+#include <chrono>
+#include <cstring>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace kythira::beast_deadline {
 
@@ -37,6 +49,68 @@ template<typename Start>
     ioc.restart();
     ioc.run();
     return result;
+}
+
+/// `ec` as an exception, without the Beast source location Boost attaches
+/// to it (an operator reading "cannot reach ...: The socket was closed due
+/// to a timeout" needs no header path and template signature after it).
+[[noreturn]] inline void throw_error(const boost::beast::error_code& ec) {
+    throw boost::system::system_error(boost::system::error_code(ec.value(), ec.category()));
+}
+
+/// The same for clients that report failures by exception: throws
+/// `boost::system::system_error` with the operation's error, as the
+/// blocking Beast call it replaces would have, but never past the
+/// stream's deadline.
+template<typename Start> void run_or_throw(boost::asio::io_context& ioc, Start&& start) {
+    if (const auto ec = run(ioc, std::forward<Start>(start))) {
+        throw_error(ec);
+    }
+}
+
+/// Connects `stream` (whose deadline the caller has set) to `host:service`.
+/// The name goes through the bounded resolver (bounded_resolver.hpp), never
+/// Asio's resolver, which is a bare getaddrinfo() with no timeout of its
+/// own; the dial runs under the stream's deadline; and a failed dial tells
+/// the resolver the address may have gone stale, so a peer that moved is
+/// looked up again rather than dialled at its old address. Answers
+/// `host_not_found` when no address came within `resolve_timeout`.
+[[nodiscard]] inline auto dial(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
+                               const std::string& host, const std::string& service,
+                               std::chrono::milliseconds resolve_timeout)
+    -> boost::beast::error_code {
+    const auto dialled_at = std::chrono::steady_clock::now();
+    const auto addresses = net_resolve::resolve(host, service, SOCK_STREAM, resolve_timeout);
+    std::vector<boost::asio::ip::tcp::endpoint> endpoints;
+    if (addresses) {
+        endpoints.reserve(addresses->size());
+        for (const auto& a : *addresses) {
+            boost::asio::ip::tcp::endpoint ep;
+            if (a.len > ep.capacity()) {
+                continue;
+            }
+            std::memcpy(ep.data(), &a.addr, a.len);
+            ep.resize(a.len);
+            endpoints.push_back(ep);
+        }
+    }
+    if (endpoints.empty()) {
+        return boost::asio::error::host_not_found;
+    }
+    const auto ec = run(ioc, [&](auto h) { stream.async_connect(endpoints, std::move(h)); });
+    if (ec) {
+        net_resolve::mark_unreachable(host, service, SOCK_STREAM, dialled_at);
+    }
+    return ec;
+}
+
+/// `dial`, throwing `boost::system::system_error` on failure.
+inline void dial_or_throw(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
+                          const std::string& host, const std::string& service,
+                          std::chrono::milliseconds resolve_timeout) {
+    if (const auto ec = dial(ioc, stream, host, service, resolve_timeout)) {
+        throw_error(ec);
+    }
 }
 
 }  // namespace kythira::beast_deadline
