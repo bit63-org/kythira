@@ -61,6 +61,13 @@ set_tests_properties(ledger_verifier_test PROPERTIES LABELS "unit;ledger" TIMEOU
 kythira_ledger_test(ledger_api_test ledger_api_test.cpp)
 set_tests_properties(ledger_api_test PROPERTIES LABELS "unit;ledger" TIMEOUT 120)
 
+# The client's transport keeps its deadline on every step
+# (beast_deadline.hpp): a dial nothing answers and a replica that never
+# answers both end at the deadline, not at the kernel's SYN retries.
+kythira_ledger_test(ledger_client_deadline_test ledger_client_deadline_test.cpp)
+target_link_libraries(ledger_client_deadline_test PRIVATE kythira_test_support OpenSSL::SSL)
+set_tests_properties(ledger_client_deadline_test PROPERTIES LABELS "unit;ledger;https" TIMEOUT 60)
+
 # Task 7: the API over HTTPS with mTLS and the C++ client, against
 # certificates from the test CA (certificate_authority, which needs OpenSSL
 # and a future backend; the Ion job has both).
