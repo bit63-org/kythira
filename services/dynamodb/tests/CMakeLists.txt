@@ -298,6 +298,13 @@ set_tests_properties(dynamodb_strong_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 120)
 # Kinesis streaming destinations (task 17): the four actions, the
 # publisher's record format, order and resends, and the SigV4 sink.
+# The forward link and the Kinesis destination's POST keep their deadline
+# on every step (beast_deadline.hpp): a dial nothing answers and a peer that
+# never answers both end at the deadline, not at the kernel's SYN retries.
+kythira_dynamodb_test(dynamodb_peer_deadline_test dynamodb_peer_deadline_test.cpp)
+target_link_libraries(dynamodb_peer_deadline_test PRIVATE kythira_test_support Threads::Threads)
+set_tests_properties(dynamodb_peer_deadline_test PROPERTIES
+    LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
 kythira_dynamodb_test(dynamodb_kinesis_destination_test dynamodb_kinesis_destination_test.cpp)
 set_tests_properties(dynamodb_kinesis_destination_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 120)
