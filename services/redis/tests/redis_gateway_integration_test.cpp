@@ -799,23 +799,57 @@ public:
     }
 
     /// Split `group` at `at` from its leader; the child's id, or nothing.
+    /// On a loaded runner the split can commit after the call has given
+    /// up, or the leader's routes can learn the child a moment after the
+    /// call returns, so the child is looked for a while either way. A
+    /// child missed here leaves the case unable to merge it back.
     auto split(group_id_type group, const std::string& at) -> std::optional<group_id_type> {
         const auto leader = leader_of(group);
-        if (leader == 0 ||
-            !settle(host(leader).split_shard(group, {at}, std::chrono::seconds{5}))) {
+        if (leader == 0) {
             return std::nullopt;
         }
-        const auto d = host(leader).resolve(at);
-        if (!d || d->_group_id == group) {
-            return std::nullopt;
+        const bool done = settle(host(leader).split_shard(group, {at}, std::chrono::seconds{5}));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{done ? 5 : 2};
+        for (;;) {
+            const auto d = host(leader).resolve(at);
+            if (d && d->_group_id != group) {
+                return d->_group_id;
+            }
+            if (std::chrono::steady_clock::now() >= until) {
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
-        return d->_group_id;
     }
-    /// Merge `source` into `target` from the source's leader.
+    /// Merge `source` into `target` from the source's leader. As with a
+    /// split, the merge can land after the call has given up (a leader
+    /// move racing the merge's last step), so a source that has left every
+    /// node counts as merged; retrying it would only find no leader.
     auto merge(group_id_type source, group_id_type target) -> bool {
         const auto leader = leader_of(source);
-        return leader != 0 &&
-               settle(host(leader).merge_shards(source, target, std::chrono::seconds{5}));
+        if (leader != 0 &&
+            settle(host(leader).merge_shards(source, target, std::chrono::seconds{5}))) {
+            return true;
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        for (;;) {
+            if (gone(source)) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= until) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    }
+    /// Whether no node hosts `group` any more.
+    auto gone(group_id_type group) -> bool {
+        for (node_id_t n = 1; n <= k_node_count; ++n) {
+            if (host(n).group_node(group) != nullptr) {
+                return false;
+            }
+        }
+        return true;
     }
     /// Hand `group`'s leadership to another live node.
     auto move_leader(group_id_type group) -> bool {
