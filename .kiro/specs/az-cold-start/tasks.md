@@ -53,13 +53,13 @@ noted.
   - Sim case: all replicas and the initiator lose power, controller absent
   - _Requirements: 2.5, 6.4_
 
-- [ ] 8. Bootstrap intermediate and identity certificates
+- [x] 8. Bootstrap intermediate and identity certificates
   - CA bootstrap intermediate (5 years), 400-day identity certificates
     restricted to the bootstrap tier's Raft, unseal and CA traffic;
     ordinary intermediate rotation; offline root procedure documented
   - _Requirements: 3.4, 9.4_
 
-- [ ] 9. HSM node unseal from instance secrets
+- [x] 9. HSM node unseal from instance secrets
   - Shares delivered as instance secrets; operator unseal kept as
     break-glass; test with every pinned HSM replica restarted at once
   - _Requirements: 3.3, 9.5_
@@ -80,6 +80,9 @@ noted.
     rate-limited silence rules; events and metrics. Shared by the EC2
     controller, khold controller library and metal
   - _Requirements: 6.2, 6.3, 7.1-7.5_
+  - Core `raft::recovery_mode` is done (#1018). Still open: holding one
+    in the EC2 controller, the khold controller library and the metal
+    registry, which waits for those services to reach main
 
 - [ ] 13. Customer instance restart after a cold start
   - Restart waves per cell, priority order, instance-store rules,
@@ -105,6 +108,6 @@ noted.
   - Scheduled workflow; phase durations against Requirement 3.6
   - _Requirements: 3.6, 14.3_
 
-- [ ] 18. Runbook and real-hardware drill procedure
+- [x] 18. Runbook and real-hardware drill procedure
   - `doc/runbooks/az-cold-start.md`; the drill runs only on Clark's go
   - _Requirements: 14.4, 14.6_
