@@ -493,6 +493,11 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _scripts_logged{0};
     std::atomic<std::uint64_t> _scripts_local{0};
     std::atomic<std::uint64_t> _script_cache_misses{0};
+    /// Cross-shard scripts (task 27): runs, and re-runs after a conflict.
+    std::atomic<std::uint64_t> _scripts_cross_shard{0};
+    std::atomic<std::uint64_t> _script_retries{0};
+    /// Front-end scripts stopped by `SCRIPT KILL`.
+    std::atomic<std::uint64_t> _scripts_killed{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -1214,7 +1219,7 @@ protected:
 
     /// `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`.
     auto handle_eval(session& s, redis_command_id id, const resp_command& cmd) -> std::string;
-    /// `SCRIPT LOAD|EXISTS|FLUSH|HELP`.
+    /// `SCRIPT LOAD|EXISTS|FLUSH|KILL|HELP`.
     auto handle_script(session& s, const resp_command& cmd) -> std::string;
     /// Runs `body` (as the client sent it, shebang included) with `keys` and
     /// `args`: in the log of the keys' group, or here when it writes
@@ -1228,6 +1233,28 @@ protected:
     auto script_here(session& s, Store& store, const std::string& body,
                      const std::vector<std::string>& keys, const std::vector<std::string>& args,
                      bool read_only, const std::string& mutable_bits) -> std::string;
+    /// What one front-end run of a script did: `_reply` is the rendered
+    /// answer, and `_kept` says its writes reached the store (it returned
+    /// or raised an error; a limit or `SCRIPT KILL` keeps none).
+    struct script_run {
+        std::string _reply;
+        bool _kept = false;
+    };
+    /// Runs a script once on this node against `store`, registered for
+    /// `SCRIPT KILL` while it runs. Throws what the store throws.
+    template<typename Store>
+    auto script_attempt(session& s, Store& store, const std::string& body,
+                        const std::vector<std::string>& keys, const std::vector<std::string>& args,
+                        bool read_only, const std::string& mutable_bits) -> script_run;
+    /// A script whose keys route to several groups (task 27, Requirement
+    /// 28.4-28.5): run once here inside a multi-Raft transaction, its reads
+    /// through the transaction and its writes buffered, then committed;
+    /// re-run from the start after a conflict. `-CROSSSLOT` without
+    /// transactions.
+    auto cross_shard_script(session& s, const std::string& body,
+                            const std::vector<std::string>& keys,
+                            const std::vector<std::string>& args, bool read_only,
+                            const std::string& mutable_bits) -> std::string;
     /// The answer to a command this build or configuration does not have.
     auto unknown_command(session& s, const resp_command& cmd) -> std::string;
 
@@ -1386,6 +1413,9 @@ protected:
     std::mutex _scripts_mu;
     std::unordered_map<std::string, std::string> _scripts;
     std::size_t _scripts_bytes = 0;
+    /// The kill flags of the front-end scripts running now, for `SCRIPT
+    /// KILL` (Requirement 30.5), under `_scripts_mu`.
+    std::vector<std::shared_ptr<std::atomic<bool>>> _running_scripts;
 };
 
 /// The gateway layer over an in-process front end (see `redis_front_end`).

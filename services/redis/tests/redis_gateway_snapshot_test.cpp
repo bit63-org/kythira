@@ -235,6 +235,7 @@ public:
             cfg._transactions = true;
             cfg._txn_isolation = kythira::txn_isolation::snapshot;
             cfg._immutable_values = !gc._mutable_values;
+            cfg._scripting = true;
             auto resolver = [this](const node_id_t& to) -> std::optional<std::string> {
                 if (to < 1 || to > _gateways.size() || !_gateways[to - 1]) {
                     return std::nullopt;
@@ -639,6 +640,61 @@ BOOST_AUTO_TEST_CASE(hash_bank_keeps_its_total, *boost::unit_test::timeout(300))
     BOOST_REQUIRE_EQUAL(check.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(
         sum_of(check.call({"HGETALL", keys[0]})) + sum_of(check.call({"HGETALL", keys[1]})), total);
+}
+
+/// Cross-shard scripts never lose an update (task 27, Requirement 28.5):
+/// each run reads two counters in different groups and writes each plus
+/// one. Under serializable a run whose reads changed before its commit
+/// aborts and re-runs from the start, so every counter ends at exactly
+/// the number of runs that answered.
+BOOST_AUTO_TEST_CASE(cross_shard_scripts_never_lose_an_update, *boost::unit_test::timeout(300)) {
+    cluster c(gc_tuning{._mutable_values = true});
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    {
+        resp_client seed(c.port(1));
+        BOOST_REQUIRE_EQUAL(seed.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(seed.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    }
+    const std::string script =
+        "local a = tonumber(redis.call('GET', KEYS[1]) or '0') "
+        "local b = tonumber(redis.call('GET', KEYS[2]) or '0') "
+        "redis.call('SET', KEYS[1], a + 1) "
+        "redis.call('SET', KEYS[2], b + 1) "
+        "return a + 1";
+    constexpr int k_runs = 15;
+    std::atomic<int> done{0};
+    std::atomic<int> refused{0};
+    std::vector<std::thread> workers;
+    for (node_id_t id = 1; id <= k_node_count; ++id) {
+        workers.emplace_back([&, id] {
+            resp_client w(c.port(id));
+            if (w.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+                return;
+            }
+            for (int i = 0; i < k_runs; ++i) {
+                for (int attempt = 0; attempt < 50; ++attempt) {
+                    const auto reply = w.call({"EVAL", script, "2", "a/count", "z/count"});
+                    if (reply.starts_with(":")) {
+                        ++done;
+                        break;
+                    }
+                    ++refused;
+                }
+            }
+        });
+    }
+    for (auto& t : workers) {
+        t.join();
+    }
+    BOOST_TEST_MESSAGE("done " << done.load() << ", refused " << refused.load());
+    const auto expected = std::to_string(k_runs * static_cast<int>(k_node_count));
+    BOOST_CHECK_EQUAL(done.load(), k_runs * static_cast<int>(k_node_count));
+    resp_client check(c.port(2));
+    BOOST_REQUIRE_EQUAL(check.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(check.call({"GET", "a/count"}),
+                      "$" + std::to_string(expected.size()) + "\r\n" + expected + "\r\n");
+    BOOST_CHECK_EQUAL(check.call({"GET", "z/count"}),
+                      "$" + std::to_string(expected.size()) + "\r\n" + expected + "\r\n");
 }
 
 /// Write skew over hashes (redis-general-data-types task 11): two doctors,
