@@ -513,3 +513,85 @@ BOOST_AUTO_TEST_CASE(front_end_kill_flag, *boost::unit_test::timeout(60)) {
     const auto r2 = kythira::run_lua_script(rep, call, handler, &kill);
     BOOST_CHECK(r2.status == lua_script_status::instruction_budget);
 }
+
+// ---------------------------------------------------------------------------
+// Function libraries (task 28, Requirement 29).
+
+namespace {
+
+auto load_library(std::string_view code) -> lua_script_result {
+    recorded_calls calls;
+    const auto handler = make_handler(calls);
+    lua_script_call call{code, {}, {}, 0};
+    call.load_library = true;
+    return kythira::run_lua_script(front_end(), call, handler);
+}
+
+auto call_function(std::string_view code, std::string_view function, std::vector<std::string> keys,
+                   std::vector<std::string> args, recorded_calls& calls) -> lua_script_result {
+    const auto handler = make_handler(calls);
+    lua_script_call call{code, keys, args, 0};
+    call.function = function;
+    return kythira::run_lua_script(lua_sandbox_config{}, call, handler);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_library_reports_what_it_registers, *boost::unit_test::timeout(30)) {
+    const auto r = load_library(
+        "local function get(keys, args) return redis.call('GET', keys[1]) end\n"
+        "redis.register_function('get_it', get)\n"
+        "redis.register_function{function_name='ro', callback=get,\n"
+        "  flags={'no-writes', 'allow-stale'}, description='reads'}\n");
+    BOOST_REQUIRE(r.status == lua_script_status::ok);
+    BOOST_REQUIRE_EQUAL(r.functions.size(), 2U);
+    BOOST_CHECK_EQUAL(r.functions[0].name, "get_it");
+    BOOST_CHECK_EQUAL(r.functions[0].flags, 0);
+    BOOST_CHECK_EQUAL(r.functions[1].name, "ro");
+    BOOST_CHECK_EQUAL(r.functions[1].flags, kythira::lua_function_flag::no_writes |
+                                                kythira::lua_function_flag::allow_stale);
+}
+
+BOOST_AUTO_TEST_CASE(a_bad_library_is_refused, *boost::unit_test::timeout(30)) {
+    BOOST_CHECK(contains(error_text(load_library("local x = 1")), "No functions registered"));
+    BOOST_CHECK(contains(error_text(load_library("redis.register_function('a', function() end)\n"
+                                                 "redis.register_function('a', function() end)")),
+                         "Function already exists in the library"));
+    BOOST_CHECK(contains(error_text(load_library("redis.register_function('a-b', function() end)")),
+                         "Function names can only contain"));
+    BOOST_CHECK(contains(error_text(load_library(
+                             "redis.register_function{function_name='a', callback=function() end,"
+                             " flags={'bogus'}}")),
+                         "unknown flag given"));
+    BOOST_CHECK(contains(error_text(load_library(
+                             "redis.register_function{function_name='a', callback=function() end,"
+                             " other=1}")),
+                         "unknown argument given"));
+    // Loading reaches no data.
+    BOOST_CHECK(contains(error_text(load_library("redis.call('GET', 'k')\n"
+                                                 "redis.register_function('a', function() end)")),
+                         "not allowed while a function library loads"));
+}
+
+BOOST_AUTO_TEST_CASE(a_function_runs_with_keys_and_args, *boost::unit_test::timeout(30)) {
+    const std::string code =
+        "redis.register_function('setget', function(keys, args)\n"
+        "  redis.call('SET', keys[1], args[1])\n"
+        "  return redis.call('GET', keys[1]) .. '/' .. #keys .. '/' .. args[2]\n"
+        "end)\n"
+        "redis.register_function('nokeys', function(keys, args) return #keys end)\n";
+    recorded_calls calls;
+    const auto r = call_function(code, "setget", {"k"}, {"v", "x"}, calls);
+    BOOST_CHECK_EQUAL(ok_bulk(r), "value/1/x");
+    BOOST_REQUIRE_EQUAL(calls.argv.size(), 2U);
+    BOOST_CHECK(calls.argv[0] == (std::vector<std::string>{"SET", "k", "v"}));
+    recorded_calls none;
+    BOOST_CHECK_EQUAL(ok_integer(call_function(code, "nokeys", {}, {}, none)), 0);
+    BOOST_CHECK(
+        contains(error_text(call_function(code, "missing", {}, {}, none)), "Function not found"));
+    // No KEYS or ARGV globals in a function.
+    const std::string globals =
+        "redis.register_function('g', function(keys, args) return KEYS end)\n";
+    BOOST_CHECK(contains(error_text(call_function(globals, "g", {"k"}, {}, none)),
+                         "nonexistent global variable 'KEYS'"));
+}

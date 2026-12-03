@@ -81,7 +81,9 @@
 ///                            elements; u32 BE body len, body; u32 BE nkeys,
 ///                            then nkeys x { u32 BE len, key }; u32 BE nargs,
 ///                            then nargs x { u32 BE len, arg }; u32 BE
-///                            mutable-key bitmap length, bitmap
+///                            mutable-key bitmap length, bitmap; u32 BE
+///                            function name len, name (`FCALL`, task 28;
+///                            empty for `EVAL`, when the body is a script)
 ///
 /// The record carries everything the run depends on, the limits included,
 /// so a replica's own configuration can never make it apply differently.
@@ -310,6 +312,9 @@ struct redis_kv_script_command {
     std::vector<std::string> _args;
     /// One bit per declared key, least significant bit first, as `exec`.
     std::vector<std::byte> _mutable_keys;
+    /// `FCALL` (task 28): the function `_body`, a library's code, registers
+    /// and the run calls. Empty for `EVAL`.
+    std::string _function;
 
     auto operator==(const redis_kv_script_command&) const -> bool = default;
 };
@@ -788,7 +793,7 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
     }
     std::vector<std::byte> out;
     std::size_t size = 2 + 4 + c._key.size() + 8 + 8 + 1 + 5 * 8 + 4 + c._body.size() + 4 + 4 + 4 +
-                       c._mutable_keys.size();
+                       c._mutable_keys.size() + 4 + c._function.size();
     for (const auto& k : c._keys) {
         size += 4 + k.size();
     }
@@ -816,6 +821,7 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
     }
     put_u32(out, static_cast<std::uint32_t>(c._mutable_keys.size()));
     put_bytes(out, c._mutable_keys);
+    put_lp_string(out, c._function);
     return out;
 }
 
@@ -908,6 +914,7 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
             c._args = read_lp_strings(in, "script argument");
             const auto bitmap = in.bytes(in.u32());
             c._mutable_keys.assign(bitmap.begin(), bitmap.end());
+            c._function = in.string(in.u32());
             result = std::move(c);
             break;
         }

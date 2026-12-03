@@ -1257,8 +1257,44 @@ What differs from standalone Redis:
 `INFO` reports `number_of_cached_scripts` and `used_memory_scripts_eval`,
 and counters `kythira_scripts_logged`, `kythira_scripts_local`,
 `kythira_scripts_cross_shard`, `kythira_script_retries` (cross-shard re-runs
-after a conflict), `kythira_scripts_killed` and
-`kythira_script_cache_misses`.
+after a conflict), `kythira_scripts_killed`,
+`kythira_script_cache_misses` and `kythira_functions_called`.
+
+### Functions
+
+The same build accepts `FUNCTION LOAD [REPLACE]|DELETE|LIST|FLUSH|DUMP|
+RESTORE|STATS|KILL|HELP`, `FCALL` and `FCALL_RO`. A library is Lua code
+that starts with `#!lua name=<library>` and calls
+`redis.register_function` (either form, with the `no-writes`,
+`allow-oom`, `allow-stale`, `no-cluster` and `allow-cross-slot-keys`
+flags). Libraries need the catalog group (`KYTHIRA.FORMAT UPGRADE 4`);
+calling one that writes is a logged script and needs level 5.
+
+- **One library set for the whole cluster.** Unlike the `EVALSHA` cache,
+  libraries live in the catalog, so `FUNCTION LOAD` on any node makes the
+  function callable on every node, and the command replies only once
+  every node has the new catalog version. If a node does not confirm, the
+  answer is `TRYAGAIN` naming it; the change has still applied.
+- **`FCALL` runs like `EVAL`.** A function's keys decide where it runs,
+  exactly as for a script: logged in its group's log when its keys are in
+  one group, once on the front end inside a transaction when they span
+  groups, on the front end when it is read-only (`FCALL_RO`, or the
+  `no-writes` flag) or keyless. The logged entry carries the library's
+  code and the function's name, so replicas never consult the catalog
+  while applying it. `FCALL_RO` of a function without `no-writes`
+  answers `ERR Can not execute a script with write flag using *_ro
+  command.` and a `no-cluster` function is refused, as in Redis Cluster.
+- **`redis.call` while loading.** A library's top level may only register
+  functions; calling `redis.call` there fails the load.
+- **`FUNCTION KILL`** stops what `SCRIPT KILL` stops: every script or
+  function running on that front end.
+- **`FUNCTION DUMP` is Kythira's format.** The payload holds the library
+  codes and a checksum, not Redis's RDB encoding, so a dump restores into
+  Kythira only. `FUNCTION RESTORE` takes `APPEND` (the default),
+  `REPLACE` or `FLUSH`, and refuses a payload whose checksum is wrong.
+- **ACL.** `FUNCTION` and `FCALL` need a `read_write` role, since a
+  function may write and `FUNCTION` changes what every client shares;
+  `FCALL_RO` is allowed to `read_only`.
 
 ## Serializer
 
