@@ -1587,11 +1587,11 @@ commands:
     group: server
     since: 6.0.0
     arity: -2
-    flags: []
-    acl: [slow]
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
     keys: [0, 0, 0]
     path: A
-    status: planned
+    status: shipped
     task: 31
   - name: CLUSTER
     id: 143
