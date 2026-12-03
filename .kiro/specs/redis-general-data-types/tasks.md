@@ -374,10 +374,10 @@ is extended as the rest land.
     the key left); promote-before-command for reads and writes; the
     catalog plan (founding, switching, copying, paused), `MIGRATE`,
     `STATUS`, `ABORT`; per-node copier; cut-over retiring the source's
-    groups; in-process tests both directions and abort/resume.
-    Remaining: a split cluster (front ends without data refuse a
-    migration, since their route cache holds one keyspace), a test under
-    a concurrent workload, and SCAN/KEYS across both keyspaces mid-copy
+    groups; in-process tests both directions, abort/resume and under a
+    concurrent increment workload. Remaining: a split cluster (front ends
+    without data refuse a migration, since their route cache holds one
+    keyspace) and SCAN/KEYS across both keyspaces mid-copy
   - _Requirements: 34.6, 35.3_
 
 - [ ] 34. Phase 2 layer migration path tests

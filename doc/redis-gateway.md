@@ -1821,7 +1821,12 @@ How it runs:
    target as the active keyspace and every node destroys the source's
    groups.
 
-Each catalog step returns only after every gateway confirmed it. If one
+A gateway switching hosts first waits for the commands running on the
+old one, and no key moves until every gateway has switched: meanwhile a
+command waits (up to its timeout) instead of moving keys. A command
+forwarded to another node's gateway carries the keyspace it ran in, and
+is answered `TRYAGAIN` there if that gateway has not switched the same
+way. Each catalog step returns only after every gateway confirmed it. If one
 did not, `MIGRATE` answers `TRYAGAIN`; running it again continues from
 the recorded step.
 
