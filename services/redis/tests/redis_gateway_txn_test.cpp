@@ -660,9 +660,104 @@ BOOST_AUTO_TEST_CASE(a_script_inside_multi_joins_the_transaction, *boost::unit_t
     BOOST_CHECK_EQUAL(r.call({"GET", "z/s"}), "+QUEUED\r\n");
     BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n" + bulk("v") + bulk("v"));
     BOOST_CHECK_EQUAL(r.call({"GET", "a/s"}), bulk("v"));
-    // Outside MULTI the same keys are in two groups.
-    BOOST_CHECK_EQUAL(r.call({"EVAL", "return 1", "2", "a/s", "z/s"}),
-                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+}
+
+/// Cross-shard scripts (task 27): keys in two groups run once on the front
+/// end inside a transaction, the reply sent after the commit.
+BOOST_AUTO_TEST_CASE(a_script_across_groups_commits_as_one_transaction,
+                     *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._scripting = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+
+    // Both writes, and the script sees its own first write.
+    const std::string both =
+        "redis.call('SET', KEYS[1], ARGV[1]) "
+        "redis.call('RPUSH', KEYS[2], ARGV[1], 'w') "
+        "return {redis.call('GET', KEYS[1]), redis.call('LLEN', KEYS[2])}";
+    BOOST_CHECK_EQUAL(r.call({"EVAL", both, "2", "a/x", "z/x", "v"}),
+                      "*2\r\n" + bulk("v") + ":2\r\n");
+    resp_client other(c.port(3));
+    BOOST_REQUIRE_EQUAL(other.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(other.call({"GET", "a/x"}), bulk("v"));
+    BOOST_CHECK_EQUAL(other.call({"LLEN", "z/x"}), ":2\r\n");
+
+    // An error after a write keeps the write, as in Redis.
+    BOOST_CHECK_EQUAL(r.call({"SET", "z/n", "text"}), "+OK\r\n");
+    const std::string keeps =
+        "redis.call('SET', KEYS[1], 'kept') "
+        "return redis.call('INCR', KEYS[2])";
+    const auto failed = r.call({"EVAL", keeps, "2", "a/k", "z/n"});
+    BOOST_CHECK_MESSAGE(failed.starts_with("-ERR value is not an integer"), failed);
+    BOOST_CHECK_EQUAL(other.call({"GET", "a/k"}), bulk("kept"));
+
+    // Read-only across groups reads both; it may not write.
+    BOOST_CHECK_EQUAL(
+        r.call({"EVAL_RO", "return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}", "2",
+                "a/x", "z/n"}),
+        "*2\r\n" + bulk("v") + bulk("text"));
+    const auto ro =
+        r.call({"EVAL_RO", "return redis.call('SET', KEYS[1], 'x')", "2", "a/x", "z/n"});
+    BOOST_CHECK_MESSAGE(ro.starts_with("-"), ro);
+    BOOST_CHECK_EQUAL(other.call({"GET", "a/x"}), bulk("v"));
+
+    // An undeclared key is refused across groups too.
+    const auto undeclared =
+        r.call({"EVAL", "return redis.call('GET', 'm/elsewhere')", "2", "a/x", "z/x"});
+    BOOST_CHECK_MESSAGE(undeclared.find("non local key") != std::string::npos, undeclared);
+
+    const auto info = r.call({"INFO"});
+    BOOST_CHECK_MESSAGE(info.find("kythira_scripts_cross_shard:") != std::string::npos &&
+                            info.find("kythira_scripts_cross_shard:0\r\n") == std::string::npos,
+                        info);
+}
+
+/// SCRIPT KILL stops a script running on this front end (Requirement
+/// 30.5); with none running it answers NOTBUSY.
+BOOST_AUTO_TEST_CASE(script_kill_stops_a_front_end_script, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._scripting = true;
+    cfg._script_time_limit = std::chrono::milliseconds{60000};
+    cfg._script_instruction_budget = std::uint64_t{1} << 62;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client killer(c.port(1));
+    BOOST_REQUIRE_EQUAL(killer.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(killer.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(killer.call({"SCRIPT", "KILL"}),
+                      "-NOTBUSY No scripts in execution right now.\r\n");
+
+    std::string looped;
+    std::thread runner([&] {
+        resp_client busy(c.port(1));
+        if (busy.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+            return;
+        }
+        // Across groups, writing first: the kill leaves no write.
+        looped = busy.call({"EVAL", "redis.call('SET', KEYS[1], 'never') while true do end", "2",
+                            "a/busy", "z/busy"});
+    });
+    std::string answer;
+    for (int i = 0; i < 200; ++i) {
+        answer = killer.call({"SCRIPT", "KILL"});
+        if (answer == "+OK\r\n") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    runner.join();
+    BOOST_CHECK_EQUAL(answer, "+OK\r\n");
+    BOOST_CHECK_MESSAGE(looped.find("Script killed by user with SCRIPT KILL") != std::string::npos,
+                        looped);
+    BOOST_CHECK_EQUAL(killer.call({"EXISTS", "a/busy"}), ":0\r\n");
+    const auto info = killer.call({"INFO"});
+    BOOST_CHECK_MESSAGE(info.find("kythira_scripts_killed:1\r\n") != std::string::npos, info);
 }
 
 /// Blocking list commands on the layers apart (task 24b): a gateway
