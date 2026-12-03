@@ -153,6 +153,8 @@ The Redis front end:
 | `KYTHIRA_REDIS_TLS_CERT` / `_TLS_KEY` / `_TLS_CA` | none | PEM server certificate, key and (for client certificates) the CA to verify them against |
 | `KYTHIRA_REDIS_REQUIRE_CLIENT_CERT` | `false` | Refuse TLS clients without a certificate |
 | `KYTHIRA_REDIS_ACL_FILE` | required unless anonymous | The ACL file; format below. A file that fails to parse stops the daemon before it binds a port |
+| `KYTHIRA_REDIS_ACL_MODE` | `file` | `file`: the ACL file is the table and `ACL SETUSER`/`DELUSER` are refused. `catalog`: the replicated ACL, users kept in the catalog group (level 4) and changed with `ACL`; the file is imported once. Needs a build with `CONFIG_REDIS_GATEWAY_REPLICATED_ACL` (default on); see *The replicated ACL* |
+| `KYTHIRA_REDIS_ACL_ALLOW_SHA256` | `false` | Accept Redis's `ACL SETUSER ... #<sha256>` secrets. Off, they are refused: a bare digest is far weaker than the PBKDF2 records |
 | `KYTHIRA_REDIS_ALLOW_ANONYMOUS` | `false` | Run with no ACL at all. Every connection is an admin. The daemon warns at every start |
 | `KYTHIRA_REDIS_READ_CONSISTENCY` | `leader` | `leader` (reads go to the shard leader), `any_replica` (any local replica answers, may lag) or `linearizable` (a read goes through the log) |
 | `KYTHIRA_REDIS_MAX_VALUE_BYTES` | `8388608` | Largest value a `SET` may carry; larger is refused |
@@ -366,6 +368,66 @@ write is fine; the `SET` is parsed after `AUTH` has run. A client that stops
 reading its replies stops having its commands executed once
 `_max_output_buffer_bytes` (32 MiB; 64 KiB before `AUTH`) of replies are
 waiting for it, and the idle timeout eventually closes it.
+
+### The replicated ACL
+
+With `KYTHIRA_REDIS_ACL_MODE=catalog` the users live in the catalog group
+(see *The catalog group*, which `KYTHIRA.FORMAT UPGRADE 4` creates) and the
+`ACL` command changes them on every gateway at once:
+
+- **First start.** When the catalog has never imported an ACL, the first
+  gateway to see it writes the ACL file's users into it, then records the
+  import (the catalog setting `kythira-acl-imported`). From then on the
+  file is not read again; a changed file changes nothing, and the gateway
+  logs a warning saying so. Deleting every user later does not bring the
+  file back on a restart. Until the catalog exists the file is the table,
+  as in file mode.
+- **Changes.** `ACL SETUSER`, `DELUSER` and `LOAD` reply once every gateway
+  the node knows has installed the new table; a gateway that did not
+  confirm is named in a `-TRYAGAIN` reply (the change still applied). A
+  connection already logged in sees the change at its next command: a user
+  deleted or switched `off` gets `-NOAUTH` and must log in again, any
+  other change takes effect for it at once.
+- **Secrets.** `>password` is hashed with PBKDF2 on the gateway that runs
+  `SETUSER` (`redis_acl_default_iterations`), so the plaintext never enters
+  the log or the catalog; `<password` removes it, `resetpass` drops all.
+  Redis's `#<sha256>` is refused unless `KYTHIRA_REDIS_ACL_ALLOW_SHA256` is
+  on, and is then stored as `sha256$<hex>`; `!<hash>` removes it. A user
+  holds one secret: a second `>` replaces the first.
+- **Rules.** Redis's: `on`/`off`, `~pattern`, `%R~`/`%W~`, `allkeys`,
+  `resetkeys`, `&pattern`, `allchannels`, `resetchannels`, `+@cat`, `-@cat`,
+  `+cmd`, `-cmd`, `allcommands`, `nocommands`, `nopass`, `reset`. Kythira's
+  are prefixed `kythira:` so Redis's own parser would refuse them rather
+  than misread them: `kythira:role=read_only|read_write|admin` (the
+  starting command set), `kythira:auth=password|iam|both`,
+  `kythira:cert=<subject>`, `kythira:resetcerts`,
+  `kythira:mutable~<prefix>` and `kythira:resetmutable`. Key patterns are
+  prefixes as in the file (`~app:*`); selectors (`(...)`), subcommand rules
+  (`+config|get`) and other glob characters are refused. A user switched
+  `on` needs a password or a `kythira:cert=` subject (or `kythira:auth=iam`):
+  Kythira has no passwordless login. A new user starts `off`, `read_only`,
+  with no keys and `-@all`, as in Redis.
+- **Reading.** `ACL USERS`, `LIST` (the file format), `GETUSER` (Redis's
+  map: flags, passwords as their stored records, commands, keys,
+  channels), `DRYRUN <user> <command> [args]`, `CAT [category]`. `WHOAMI`,
+  `GENPASS [bits]`, `CAT` and `HELP` need no admin role; the rest do.
+- **ACL LOG.** Each gateway keeps its last 128 refusals (command, key,
+  channel and failed `AUTH`), fed by the audit stream; a repeat of the same
+  refusal within 60 seconds raises the entry's count. `ACL LOG RESET`
+  clears it. The log is per gateway, as Redis's is per server.
+- **The internal user** (`KYTHIRA_REDIS_INTERNAL_USER`) is each node's own,
+  made from its secret: it never enters the catalog, `ACL` does not list
+  it, and `SETUSER`/`DELUSER` refuse it.
+
+**Moving between the modes.** File to catalog: set
+`KYTHIRA_REDIS_ACL_MODE=catalog` on every gateway and restart them; the
+first start imports the file. Catalog to file: `ACL SAVE` writes the
+catalog's users to the gateway's `KYTHIRA_REDIS_ACL_FILE` (written whole,
+then renamed into place), copy that file to every node, set
+`KYTHIRA_REDIS_ACL_MODE=file` and restart. In file mode `ACL LOAD` reads
+the node's own file again, as Redis does, and the changes that need the
+catalog answer `-ERR ACL SETUSER needs the replicated ACL`. In catalog
+mode `ACL LOAD` replaces the catalog's users with the file's.
 
 ### IAM authentication
 

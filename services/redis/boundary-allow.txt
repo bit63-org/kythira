@@ -24,6 +24,7 @@ tests/redis_catalog_test.cpp                 multi_raft_impl.hpp               s
 tests/redis_blocking_test.cpp                multi_raft_impl.hpp               stands up in-process hosts
 tests/redis_script_test.cpp                  multi_raft_impl.hpp               stands up in-process hosts
 tests/redis_pubsub_test.cpp                  multi_raft_impl.hpp               stands up in-process hosts
+tests/redis_acl_replicated_test.cpp          multi_raft_impl.hpp               stands up in-process hosts
 tests/redis_gateway_snapshot_test.cpp        multi_raft_impl.hpp               stands up in-process hosts
 tests/redis_gateway_txn_test.cpp             multi_raft_impl.hpp               stands up in-process hosts
 tests/differential/redis_differential_replay_test.cpp  multi_raft_impl.hpp  stands up in-process hosts

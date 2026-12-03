@@ -609,6 +609,28 @@ settings. Front ends and gateways watch it through a versioned
 `KYTHIRA.DATA CATALOG SINCE <version>` long poll. The file-based ACL
 loader becomes the bootstrap importer.
 
+As built (task 31): users are the catalog's `user` section, one record per
+user holding its ACL file line (`redis_acl_admin::user_line`, which
+`redis_acl::parse` reads back), so the stored form and the file form are
+the same text and `ACL SAVE`/`LOAD` are a join and a split. `ACL SETUSER`
+reads the user's line, applies the rules (`redis_acl_admin::setuser`,
+hashing `>password` with PBKDF2 there), checks that the whole table still
+parses, and writes it with the catalog's compare-and-set version,
+retrying on a conflict; the catalog write already waits for every peer's
+`KYTHIRA.DATA CATALOG REFRESH`, whose handler installs the new table
+before answering, so the reply follows every node's install. Installing
+bumps a generation counter; a session whose generation is older re-reads
+its identity at its next command, so `off` and `DELUSER` reach
+connections already logged in. The import marker is the setting
+`kythira-acl-imported`, written in the same batch as the file's users
+(with the version expected, so two nodes starting at once import once);
+the internal user is never stored, each node adding its own from the
+secret. `off` is stored as the word `kythira:off`, keeping the secret. The
+`ACL LOG` is a per-front-end ring of 128 entries fed where `audit()` and
+`authorize()` refuse. Tested on a co-located cluster (each node its own
+table) in both directions; the split-cluster case reuses the same catalog
+refresh path the split catalog tests (task 23) already cover.
+
 ### Component 16: Slot keyspace and the Cluster protocol compatibility mode
 
 The Cluster protocol exists for clients that will not connect without it
