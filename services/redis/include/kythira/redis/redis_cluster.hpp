@@ -23,10 +23,13 @@
 /// between the first `{` and the next `}` when that is not empty.
 
 #include <kythira/redis/redis_command_types.hpp>
+#include <kythira/redis/redis_key_order.hpp>
 
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -38,44 +41,6 @@
 #include <vector>
 
 namespace kythira::redis_cluster {
-
-/// Slots in a Redis cluster.
-inline constexpr std::uint16_t k_slots = 16384;
-
-/// CRC16/XMODEM, the checksum Redis Cluster hashes keys with.
-[[nodiscard]] constexpr auto crc16(std::string_view bytes) noexcept -> std::uint16_t {
-    std::uint16_t crc = 0;
-    for (const char c : bytes) {
-        crc = static_cast<std::uint16_t>(
-            crc ^ (static_cast<std::uint16_t>(static_cast<unsigned char>(c)) << 8U));
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc & 0x8000U) != 0 ? static_cast<std::uint16_t>((crc << 1U) ^ 0x1021U)
-                                       : static_cast<std::uint16_t>(crc << 1U);
-        }
-    }
-    return crc;
-}
-
-/// The part of `key` that is hashed: the bytes between the first `{` and
-/// the first `}` after it when there is at least one, else the whole key.
-[[nodiscard]] constexpr auto hashtag(std::string_view key) noexcept -> std::string_view {
-    const auto open = key.find('{');
-    if (open == std::string_view::npos) {
-        return key;
-    }
-    const auto close = key.find('}', open + 1);
-    if (close == std::string_view::npos || close == open + 1) {
-        return key;
-    }
-    return key.substr(open + 1, close - open - 1);
-}
-
-/// `CLUSTER KEYSLOT`.
-[[nodiscard]] constexpr auto key_slot(std::string_view key) noexcept -> std::uint16_t {
-    return static_cast<std::uint16_t>(crc16(hashtag(key)) % k_slots);
-}
-
-static_assert(crc16("123456789") == 0x31C3);  // the XMODEM check value
 
 /// The slot every key of `keys` hashes to, or nothing when they differ
 /// (Redis's `-CROSSSLOT`). Empty `keys` hash to no slot and agree.
@@ -230,7 +195,40 @@ struct shard {
     return host.find(':') != std::string::npos ? "[" + host + "]" : host;
 }
 
-/// `CLUSTER NODES`: one line per node, `myself` on `self_id`'s.
+/// The slot ranges `shards` give each primary, by its id, in the order
+/// each primary first appears: a node of `CLUSTER NODES` or a shard of
+/// `CLUSTER SHARDS` (a gateway may lead several groups' ranges).
+struct primary_ranges {
+    std::string _id;
+    endpoint _endpoint;
+    std::vector<std::pair<std::uint16_t, std::uint16_t>> _ranges;
+    std::vector<std::pair<std::string, endpoint>> _replicas;
+};
+
+[[nodiscard]] inline auto by_primary(const std::vector<shard>& shards)
+    -> std::vector<primary_ranges> {
+    std::vector<primary_ranges> out;
+    for (const auto& s : shards) {
+        auto it = std::find_if(out.begin(), out.end(),
+                               [&](const primary_ranges& p) { return p._id == s._primary_id; });
+        if (it == out.end()) {
+            out.push_back(primary_ranges{s._primary_id, s._primary, {}, {}});
+            it = std::prev(out.end());
+        }
+        it->_ranges.emplace_back(s._first, s._last);
+        for (const auto& r : s._replicas) {
+            if (std::none_of(it->_replicas.begin(), it->_replicas.end(),
+                             [&](const auto& have) { return have.first == r.first; })) {
+                it->_replicas.push_back(r);
+            }
+        }
+    }
+    return out;
+}
+
+/// `CLUSTER NODES`: one line per node, `myself` on `self_id`'s. A node
+/// that leads any range is a master listing every range it leads; a node
+/// that only follows is a replica of the first primary it follows.
 [[nodiscard]] inline auto nodes_text(const std::vector<shard>& shards, std::string_view self_id)
     -> std::string {
     std::string out;
@@ -244,13 +242,23 @@ struct shard {
         out += slots;
         out += "\n";
     };
-    for (const auto& s : shards) {
-        const auto slots = s._first == s._last
-                               ? " " + std::to_string(s._first)
-                               : " " + std::to_string(s._first) + "-" + std::to_string(s._last);
-        line(s._primary_id, s._primary, true, {}, slots);
-        for (const auto& [id, e] : s._replicas) {
-            line(id, e, false, s._primary_id, {});
+    const auto primaries = by_primary(shards);
+    std::vector<std::string> written;
+    for (const auto& p : primaries) {
+        std::string slots;
+        for (const auto& [first, last] : p._ranges) {
+            slots += first == last ? " " + std::to_string(first)
+                                   : " " + std::to_string(first) + "-" + std::to_string(last);
+        }
+        line(p._id, p._endpoint, true, {}, slots);
+        written.push_back(p._id);
+    }
+    for (const auto& p : primaries) {
+        for (const auto& [id, e] : p._replicas) {
+            if (std::find(written.begin(), written.end(), id) == written.end()) {
+                line(id, e, false, p._id, {});
+                written.push_back(id);
+            }
         }
     }
     return out;
@@ -258,9 +266,17 @@ struct shard {
 
 /// `CLUSTER INFO` for a healthy cluster of `shards`.
 [[nodiscard]] inline auto info_text(const std::vector<shard>& shards) -> std::string {
-    std::size_t nodes = 0;
+    std::vector<std::string> nodes;
+    const auto add = [&](const std::string& id) {
+        if (std::find(nodes.begin(), nodes.end(), id) == nodes.end()) {
+            nodes.push_back(id);
+        }
+    };
     for (const auto& s : shards) {
-        nodes += 1 + s._replicas.size();
+        add(s._primary_id);
+        for (const auto& r : s._replicas) {
+            add(r.first);
+        }
     }
     return "cluster_state:ok\r\n"
            "cluster_slots_assigned:16384\r\n"
@@ -268,10 +284,10 @@ struct shard {
            "cluster_slots_pfail:0\r\n"
            "cluster_slots_fail:0\r\n"
            "cluster_known_nodes:" +
-           std::to_string(nodes) +
+           std::to_string(nodes.size()) +
            "\r\n"
            "cluster_size:" +
-           std::to_string(shards.size()) +
+           std::to_string(by_primary(shards).size()) +
            "\r\n"
            "cluster_current_epoch:1\r\n"
            "cluster_my_epoch:1\r\n"

@@ -70,6 +70,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -269,6 +270,23 @@ inline auto node_text(const kythira::host_node_id& id) -> std::string {
     return out.str();
 }
 
+/// The first local group id of the slot key space's initial tiling: its
+/// own sub-range of the module's ids (Requirement 34.1), so its groups are
+/// never mistaken for the ordered key space's, which count up from 1.
+inline constexpr std::uint64_t k_slot_keyspace_first_group = (std::uint64_t{1} << 40U) + 1;
+
+/// A state machine of `SM` for `keyspace`: the KV machine itself, or the
+/// transaction layer around one, whose partitioner slices its key maps by
+/// the same positions.
+template<typename SM> auto make_state_machine(kythira::redis_keyspace keyspace) -> SM {
+    if constexpr (std::is_constructible_v<SM, kythira::redis_keyspace>) {
+        return SM(keyspace);
+    } else {
+        return SM(typename SM::inner_type(keyspace),
+                  kythira::redis_kv_partitioner{._keyspace = keyspace});
+    }
+}
+
 /// The oracle's group id in `space`. The initial tiling counts up from 1;
 /// the oracle keeps the stand-alone id's low 56 bits, so a stand-alone
 /// node's ids are exactly what they always were.
@@ -413,7 +431,9 @@ public:
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
         std::optional<std::string> start;
-        std::uint64_t group = 1;
+        std::uint64_t group = _opt._gateway._keyspace == kythira::redis_keyspace::ordered
+                                  ? 1
+                                  : k_slot_keyspace_first_group;
         for (std::size_t i = 0; i <= cuts.size(); ++i) {
             std::optional<std::string> end =
                 i < cuts.size() ? std::optional<std::string>{cuts[i]} : std::nullopt;
@@ -723,7 +743,23 @@ private:
         cfg.hibernation = kythira::hibernation_mode::off;
         cfg.executor_stripes = _opt._executor_stripes;
         cfg.policy_interval = _opt._policy_interval;
-        cfg.partitioner = kythira::make_partitioner<std::string>(kythira::redis_kv_partitioner{});
+        const auto keyspace = _opt._gateway._keyspace;
+        cfg.partitioner = kythira::make_partitioner<std::string>(
+            kythira::redis_kv_partitioner{._keyspace = keyspace});
+        if (keyspace != kythira::redis_keyspace::ordered) {
+            // Task 32's slot key space: the host routes each key by its
+            // slot, and each state machine keeps its keys in that order so
+            // a split at a slot boundary cuts its map where the range is
+            // cut (config.cpp allows it on the in-memory store only).
+            cfg.routing_key = [keyspace](const std::string& key) {
+                return kythira::redis_routing_key(keyspace, key);
+            };
+            if constexpr (!Storage::on_disk && !Storage::engine) {
+                cfg.state_machine_factory = [keyspace](const std::uint64_t&) {
+                    return make_state_machine<typename types::state_machine_type>(keyspace);
+                };
+            }
+        }
         // A group adding this node as a learner (an evacuation's target, task
         // 19) is created from the descriptor a peer holds, which lists this
         // node once the change has started.

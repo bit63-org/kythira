@@ -24,8 +24,10 @@
 /// `redis_routing_bound` is a position in routing order (a split point, a
 /// SCAN cursor) compared against stored keys without building their
 /// routing keys.
-
-#include <kythira/redis/redis_cluster.hpp>
+///
+/// The slot of a key is Redis's: `CRC16(hashtag(key)) mod 16384`, CRC16 the
+/// XMODEM variant (polynomial 0x1021, initial 0), and the hashtag the bytes
+/// between the first `{` and the next `}` when that is not empty.
 
 #include <algorithm>
 #include <array>
@@ -33,6 +35,49 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
+
+namespace kythira::redis_cluster {
+
+/// Slots in a Redis cluster.
+inline constexpr std::uint16_t k_slots = 16384;
+
+/// CRC16/XMODEM, the checksum Redis Cluster hashes keys with.
+[[nodiscard]] constexpr auto crc16(std::string_view bytes) noexcept -> std::uint16_t {
+    std::uint16_t crc = 0;
+    for (const char c : bytes) {
+        crc = static_cast<std::uint16_t>(
+            crc ^ (static_cast<std::uint16_t>(static_cast<unsigned char>(c)) << 8U));
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000U) != 0 ? static_cast<std::uint16_t>((crc << 1U) ^ 0x1021U)
+                                       : static_cast<std::uint16_t>(crc << 1U);
+        }
+    }
+    return crc;
+}
+
+/// The part of `key` that is hashed: the bytes between the first `{` and
+/// the first `}` after it when there is at least one, else the whole key.
+[[nodiscard]] constexpr auto hashtag(std::string_view key) noexcept -> std::string_view {
+    const auto open = key.find('{');
+    if (open == std::string_view::npos) {
+        return key;
+    }
+    const auto close = key.find('}', open + 1);
+    if (close == std::string_view::npos || close == open + 1) {
+        return key;
+    }
+    return key.substr(open + 1, close - open - 1);
+}
+
+/// `CLUSTER KEYSLOT`.
+[[nodiscard]] constexpr auto key_slot(std::string_view key) noexcept -> std::uint16_t {
+    return static_cast<std::uint16_t>(crc16(hashtag(key)) % k_slots);
+}
+
+static_assert(crc16("123456789") == 0x31C3);  // the XMODEM check value
+
+}  // namespace kythira::redis_cluster
 
 namespace kythira {
 
@@ -75,6 +120,48 @@ enum class redis_keyspace : std::uint8_t {
     const auto slot = static_cast<unsigned>(static_cast<unsigned char>(routing_key[0])) << 8U |
                       static_cast<unsigned char>(routing_key[1]);
     return slot < redis_cluster::k_slots;
+}
+
+/// The slot of a slot-boundary routing key (or of the empty position,
+/// slot 0): the slot a group whose range starts at `position` begins with.
+[[nodiscard]] inline auto redis_slot_of_position(std::string_view position) -> std::uint16_t {
+    if (position.empty()) {
+        return 0;
+    }
+    const auto hi = static_cast<unsigned>(static_cast<unsigned char>(position[0])) << 8U;
+    const auto lo = position.size() > 1 ? static_cast<unsigned char>(position[1]) : 0U;
+    return static_cast<std::uint16_t>(std::min<unsigned>(hi | lo, redis_cluster::k_slots - 1));
+}
+
+/// A short key that hashes to `slot`: what names a slot key space group
+/// in a record that must carry "a key inside the group" (a format gate, a
+/// range delete), since a routing position is not itself a key there. The
+/// table is the decimal numbers' first hit on each slot, built once.
+[[nodiscard]] inline auto redis_slot_locator(std::uint16_t slot) -> const std::string& {
+    static const auto table = [] {
+        std::vector<std::string> t(redis_cluster::k_slots);
+        std::size_t filled = 0;
+        for (std::uint64_t i = 0; filled < t.size(); ++i) {
+            auto k = std::to_string(i);
+            auto& cell = t[redis_cluster::key_slot(k)];
+            if (cell.empty()) {
+                cell = std::move(k);
+                ++filled;
+            }
+        }
+        return t;
+    }();
+    return table[slot % redis_cluster::k_slots];
+}
+
+/// A key whose routing key lies in the range starting at `position`: the
+/// position itself in the ordered key space, the slot's locator otherwise.
+[[nodiscard]] inline auto redis_key_at(redis_keyspace ks, std::string_view position)
+    -> std::string {
+    if (ks == redis_keyspace::ordered) {
+        return std::string(position);
+    }
+    return redis_slot_locator(redis_slot_of_position(position));
 }
 
 /// A position in routing order: a split point or a SCAN cursor.

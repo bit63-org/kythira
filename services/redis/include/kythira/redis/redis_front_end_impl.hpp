@@ -275,7 +275,7 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
                                                         Metrics& metrics,
                                                         redis_gateway_config config,
                                                         endpoint_resolver resolver)
-    : _data(host),
+    : _data(host, config._keyspace),
       _acl(acl),
       _logger(logger),
       _metrics(metrics),
@@ -4632,7 +4632,7 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
                 continue;
             }
             any_new = true;
-            const std::string key = r.range()._start.value_or(std::string{});
+            const std::string key = _data.key_in(r);
             const auto entry = encode_redis_kv_command(redis_kv_format_gate_command{key, level});
             std::optional<node_id_type> to;
             while (std::chrono::steady_clock::now() < deadline) {
@@ -6274,10 +6274,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
             return redis_gateway_detail::scan_reply(s._writer, 0, {});
         }
         state._user = identity._user;
-        state._from = prefix;
-        if (!prefix.empty()) {
-            state._to = redis_prefix_successor(prefix);
-        }
+        std::tie(state._from, state._to) = _data.prefix_positions(prefix);
     } else {
         if (redis_cursor_index(*cursor) != cursor_index_of(_data.self())) {
             return forward_cursor(s, *cursor, cmd);
@@ -6466,9 +6463,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_keys(session& s, const resp_
     }
     redis_scan_filter filter{cmd._argv[1], {}};
     const auto prefix = redis_glob_literal_prefix(filter._pattern);
-    std::string from = prefix;
-    const std::optional<std::string> to =
-        prefix.empty() ? std::nullopt : redis_prefix_successor(prefix);
+    auto [from, to] = _data.prefix_positions(prefix);
     std::vector<std::string> keys;
     for (;;) {
         std::string error;
@@ -6591,7 +6586,8 @@ inline auto printable_bytes(std::string_view bytes) -> std::string {
 }  // namespace redis_gateway_detail
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const std::string& lo,
+auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const std::string& at,
+                                                               const std::string& lo,
                                                                const std::optional<std::string>& hi,
                                                                std::string& error)
     -> std::optional<range_delete_result> {
@@ -6601,7 +6597,7 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const
     } else {
         const auto max_keys = std::max<std::uint32_t>(_config._range_delete_keys, 1);
         std::optional<node_id_type> forward_to;
-        auto* node = locate(lo, error, forward_to);
+        auto* node = locate(at, error, forward_to);
         if (node != nullptr && !node->is_leader()) {
             forward_to = node->known_leader();
             error = s._writer.error("ERR shard has no reachable leader, retry");
@@ -6611,8 +6607,11 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const
             if (!forward_to || s._internal) {
                 return std::nullopt;
             }
-            auto reply = forward_argv({"KYTHIRA.RANGEDEL", lo, hi ? "1" : "0", hi.value_or("")},
-                                      *forward_to, "KYTHIRA.RANGEDEL");
+            std::vector<std::string> argv{"KYTHIRA.RANGEDEL", lo, hi ? "1" : "0", hi.value_or("")};
+            if (at != lo) {
+                argv.push_back(at);
+            }
+            auto reply = forward_argv(argv, *forward_to, "KYTHIRA.RANGEDEL");
             if (!reply) {
                 return std::nullopt;
             }
@@ -6638,14 +6637,14 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_page(session& s, const
         if (node == nullptr) {
             return via_peer();
         }
-        if (auto refused = format_refusal(s, lo, k_redis_typed_values_level)) {
+        if (auto refused = format_refusal(s, at, k_redis_typed_values_level)) {
             error = *refused;
             return std::nullopt;
         }
         const auto record = encode_redis_kv_command(
-            redis_kv_range_delete_command{lo, lo, hi.value_or(std::string{}), max_keys});
+            redis_kv_range_delete_command{at, lo, hi.value_or(std::string{}), max_keys});
         std::vector<std::byte> result;
-        if (!submit(s, lo, record, error, forward_to, &result)) {
+        if (!submit(s, at, record, error, forward_to, &result)) {
             return via_peer();
         }
         if (result.size() == 1 &&
@@ -6685,6 +6684,9 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete(session& s, const std:
                                                           const std::optional<std::string>& hi,
                                                           std::uint64_t& deleted,
                                                           std::string& error) -> bool {
+    if (_data.keyspace() != redis_keyspace::ordered) {
+        return range_delete_slots(s, lo, hi, deleted, error);
+    }
     const auto max_keys = std::max<std::uint32_t>(_config._range_delete_keys, 1);
     std::string from = lo;
     const auto end_of =
@@ -6712,7 +6714,7 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete(session& s, const std:
             return false;
         }
         const auto bound = earlier(hi, *end);
-        auto page = range_delete_page(s, from, bound, error);
+        auto page = range_delete_page(s, from, from, bound, error);
         if (!page) {
             return false;
         }
@@ -6729,6 +6731,48 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete(session& s, const std:
             return true;
         }
         from = *next;
+    }
+}
+
+/// The slot key space keeps a group's keys in routing order, so the keys
+/// of `[lo, hi)` are spread over every slot: each group is asked in turn,
+/// in routing order, by a key of its first slot, and its state machine
+/// walks its whole store for them (`scan_user_range`). A full entry may
+/// have left more, so the same entry goes again until a short one; then
+/// the walk moves to the group owning the position where this one ends
+/// now, so a split that landed meanwhile sends it on to the new child
+/// rather than past it (the left part was emptied before the cut).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::range_delete_slots(
+    session& s, const std::string& lo, const std::optional<std::string>& hi, std::uint64_t& deleted,
+    std::string& error) -> bool {
+    const auto max_keys = std::max<std::uint32_t>(_config._range_delete_keys, 1);
+    std::string position;
+    for (;;) {
+        auto route = _data.route_at(position);
+        if (!route) {
+            error = s._writer.error("ERR no shard owns this key");
+            return false;
+        }
+        const auto at = _data.key_in(*route);
+        for (;;) {
+            auto page = range_delete_page(s, at, lo, hi, error);
+            if (!page) {
+                return false;
+            }
+            deleted += page->_count;
+            emit("redis.prefix_delete_keys", "KYTHIRA.DELPREFIX",
+                 static_cast<std::int64_t>(page->_count));
+            if (page->_count < max_keys) {
+                break;
+            }
+        }
+        const auto now = _data.route_at(position);
+        const auto end = now ? now->range()._end : route->range()._end;
+        if (!end || *end <= position) {
+            return true;
+        }
+        position = *end;
     }
 }
 
@@ -6790,12 +6834,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_rangedel(session& s
         return s._writer.error("NOPERM KYTHIRA.RANGEDEL is internal to the gateways");
     }
     const auto& a = cmd._argv;
-    if (a.size() != 4 || (a[2] != "0" && a[2] != "1")) {
+    if ((a.size() != 4 && a.size() != 5) || (a[2] != "0" && a[2] != "1")) {
         return s._writer.error("ERR syntax error");
     }
     const std::optional<std::string> hi = a[2] == "1" ? std::optional(a[3]) : std::nullopt;
     std::string error;
-    auto page = range_delete_page(s, a[1], hi, error);
+    auto page = range_delete_page(s, a.size() == 5 ? a[4] : a[1], a[1], hi, error);
     if (!page) {
         return error.empty() ? s._writer.error("ERR shard has no reachable leader, retry") : error;
     }
@@ -6916,6 +6960,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_usage(session& s, const resp
         } else {
             return s._writer.error("ERR syntax error");
         }
+    }
+    if (!prefix.empty() && _data.keyspace() != redis_keyspace::ordered) {
+        // A prefix's keys are spread over every slot, and a usage page
+        // sums the keys it walks: there is no prefix range to walk.
+        return s._writer.error("ERR KYTHIRA.USAGE with a prefix needs the ordered keyspace");
     }
     std::string from = prefix;
     const std::optional<std::string> to =
