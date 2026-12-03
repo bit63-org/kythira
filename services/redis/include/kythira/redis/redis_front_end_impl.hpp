@@ -9,6 +9,7 @@
 
 #include <raft/asio_listeners.hpp>
 #include <kythira/redis/redis_gateway.hpp>
+#include <kythira/redis/redis_txn_keyspace.hpp>
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -2449,9 +2450,58 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_at(const std::string& key,
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::attach_keyspace(Host& host, redis_keyspace keyspace)
+    -> void {
+    if (keyspace == _data.keyspace()) {
+        throw std::invalid_argument("redis gateway: the other keyspace's host must differ");
+    }
+    _other_data = std::make_unique<redis_data_access<Host>>(host, keyspace);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::data_of(redis_keyspace ks) noexcept
+    -> redis_data_access<Host>* {
+    if (ks == _data.keyspace()) {
+        return &_data;
+    }
+    if (_other_data && _other_data->keyspace() == ks) {
+        return _other_data.get();
+    }
+    return nullptr;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::send_foreign_txn(
+    redis_keyspace from, const std::vector<std::string>& keys,
+    const std::vector<std::byte>& envelope, std::chrono::milliseconds timeout)
+    -> std::vector<std::byte> {
+    namespace tk = redis_txn_keyspace;
+    if (keys.empty()) {
+        throw std::invalid_argument("redis gateway: a transaction op names no key");
+    }
+    const auto ks = tk::owner(keys.front(), from).first;
+    auto* d = data_of(ks);
+    if (d == nullptr || ks == from) {
+        throw std::runtime_error("redis gateway: no host here serves that keyspace");
+    }
+    std::vector<std::string> bare;
+    bare.reserve(keys.size());
+    for (const auto& k : keys) {
+        bare.push_back(tk::owner(k, from).second);
+    }
+    const auto applied =
+        txn_send_to(*d, ks, bare, tk::envelope_bytes_for(envelope, from, ks), timeout);
+    return tk::result_bytes_for(applied, ks, from);
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_leader_of(const std::string& key)
     -> std::optional<node_id_type> {
-    return _data.leader_of(key);
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
+    if (auto* d = data_of(ks)) {
+        return d->leader_of(bare);
+    }
+    return std::nullopt;
 }
 
 /// Local leader first; otherwise the leader's gateway over the forward link,
@@ -2462,6 +2512,22 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::string>& keys,
                                                       const std::vector<std::byte>& envelope,
                                                       std::chrono::milliseconds timeout)
+    -> std::vector<std::byte> {
+    if (keys.empty()) {
+        throw std::invalid_argument("redis gateway: a transaction op names no key");
+    }
+    if (redis_txn_keyspace::is_foreign(keys.front())) {
+        return send_foreign_txn(_data.keyspace(), keys, envelope, timeout);
+    }
+    return txn_send_to(_data, std::nullopt, keys, envelope, timeout);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::txn_send_to(redis_data_access<Host>& d,
+                                                         std::optional<redis_keyspace> ks,
+                                                         const std::vector<std::string>& keys,
+                                                         const std::vector<std::byte>& envelope,
+                                                         std::chrono::milliseconds timeout)
     -> std::vector<std::byte> {
     if constexpr (!k_transactional) {
         throw std::logic_error("redis gateway: transactions need a transactional host");
@@ -2482,7 +2548,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
             }
             std::optional<node_id_type> hint;
             try {
-                auto f = _data.propose_txn(keys, envelope, left());
+                auto f = d.propose_txn(keys, envelope, left());
                 if (!f.wait(left())) {
                     throw std::runtime_error("redis gateway: transaction op timed out");
                 }
@@ -2494,10 +2560,14 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
             } catch (const unknown_shard_exception<group_id_type>&) {
                 // No replica here: ask whoever the routing row names.
             }
-            auto to = hint ? hint : txn_leader_of(keys.front());
-            if (to && *to != _data.self()) {
-                std::vector<std::string> argv{"KYTHIRA.TXN", "SEND",
-                                              redis_gateway_detail::to_string(envelope)};
+            auto to = hint ? hint : d.leader_of(keys.front());
+            if (to && *to != d.self()) {
+                std::vector<std::string> argv{"KYTHIRA.TXN", "SEND"};
+                if (ks) {
+                    argv[1] = "SENDTO";
+                    argv.emplace_back(redis_keyspace_name(*ks));
+                }
+                argv.push_back(redis_gateway_detail::to_string(envelope));
                 argv.insert(argv.end(), keys.begin(), keys.end());
                 if (auto reply = forward_argv(argv, *to, "KYTHIRA.TXN")) {
                     auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
@@ -2528,14 +2598,31 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_read_local(const std::string& key)
     -> std::optional<redis_gateway_detail::txn_typed_read> {
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
+    auto* d = data_of(ks);
+    if (d == nullptr) {
+        return std::nullopt;
+    }
+    auto out = txn_read_local_on(*d, bare);
+    if (out && d != &_data && out->_read._intent) {
+        out->_read._intent->_primary =
+            redis_txn_keyspace::relative(out->_read._intent->_primary, ks, _data.keyspace());
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::txn_read_local_on(redis_data_access<Host>& d,
+                                                               const std::string& key)
+    -> std::optional<redis_gateway_detail::txn_typed_read> {
     if constexpr (!k_transactional) {
         return std::nullopt;
     } else {
-        auto desc = _data.route(key);
+        auto desc = d.route(key);
         if (!desc) {
             return std::nullopt;
         }
-        auto* node = _data.local_replica(desc->group_id());
+        auto* node = d.local_replica(desc->group_id());
         if (node == nullptr || !node->is_leader()) {
             return std::nullopt;
         }
@@ -2579,11 +2666,24 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read(const std::string& key,
             return std::move(*local);
         }
         if (auto to = txn_leader_of(key); to && *to != _data.self()) {
-            if (auto reply = forward_argv({"KYTHIRA.TXN", "READ", key}, *to, "KYTHIRA.TXN")) {
+            // A key of the other keyspace is read there in that host's own
+            // frame, and its intent's primary named back in this one.
+            const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
+            const bool other = ks != _data.keyspace();
+            auto reply = other ? forward_argv({"KYTHIRA.TXN", "READFROM",
+                                               std::string(redis_keyspace_name(ks)), bare},
+                                              *to, "KYTHIRA.TXN")
+                               : forward_argv({"KYTHIRA.TXN", "READ", key}, *to, "KYTHIRA.TXN");
+            if (reply) {
                 auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
                 using kind = redis_gateway_detail::peer_reply::kind;
                 if (parsed._kind == kind::bulk) {
-                    return redis_gateway_detail::decode_txn_read(parsed._body);
+                    auto read = redis_gateway_detail::decode_txn_read(parsed._body);
+                    if (other && read._read._intent) {
+                        read._read._intent->_primary = redis_txn_keyspace::relative(
+                            read._read._intent->_primary, ks, _data.keyspace());
+                    }
+                    return read;
                 }
                 if (parsed._kind != kind::error ||
                     parsed._body.find("retry") == std::string::npos) {
@@ -3368,14 +3468,42 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
                                        std::to_string(e.safe_point()));
             }
         }
-        if (sub == "SEND") {
-            if (cmd._argv.size() < 4) {
+        if (sub == "READFROM") {
+            // Task 33: `READFROM <keyspace> <key>`, the key in that host's
+            // own frame, on this replica only.
+            const auto ks =
+                cmd._argv.size() == 4 ? parse_redis_keyspace(cmd._argv[2]) : std::nullopt;
+            auto* d = ks ? data_of(*ks) : nullptr;
+            if (d == nullptr) {
+                return s._writer.error("ERR wrong arguments for 'kythira.txn readfrom'");
+            }
+            auto local = txn_read_local_on(*d, cmd._argv[3]);
+            if (!local) {
+                return s._writer.error("ERR shard has no reachable leader, retry");
+            }
+            return s._writer.bulk(
+                redis_gateway_detail::encode_txn_read(local->_read, local->_entry.get()));
+        }
+        if (sub == "SEND" || sub == "SENDTO") {
+            // `SEND <envelope> <key>...`, or task 33's `SENDTO <keyspace>
+            // <envelope> <key>...` for the other keyspace's host, the
+            // envelope and keys in that host's own frame.
+            const bool to = sub == "SENDTO";
+            const std::size_t at = to ? 3 : 2;
+            if (cmd._argv.size() < at + 2) {
                 return s._writer.error("ERR wrong number of arguments for 'kythira.txn' command");
             }
-            std::vector<std::string> keys(cmd._argv.begin() + 3, cmd._argv.end());
+            const auto ks =
+                to ? parse_redis_keyspace(cmd._argv[2]) : std::optional(_data.keyspace());
+            auto* d = ks ? data_of(*ks) : nullptr;
+            if (d == nullptr) {
+                return s._writer.error("ERR no host here serves that keyspace, retry");
+            }
+            std::vector<std::string> keys(cmd._argv.begin() + static_cast<std::ptrdiff_t>(at + 1),
+                                          cmd._argv.end());
             try {
-                auto f = _data.propose_txn(keys, redis_gateway_detail::to_bytes(cmd._argv[2]),
-                                           _config._command_timeout);
+                auto f = d->propose_txn(keys, redis_gateway_detail::to_bytes(cmd._argv[at]),
+                                        _config._command_timeout);
                 if (!f.wait(_config._command_timeout)) {
                     return s._writer.error("ERR timeout submitting to shard, retry");
                 }

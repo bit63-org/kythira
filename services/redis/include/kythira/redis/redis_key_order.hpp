@@ -33,6 +33,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +87,23 @@ enum class redis_keyspace : std::uint8_t {
     ordered = 0,
     slot = 1,
 };
+
+/// The keyspace's name in settings and messages: `ordered` or `slot`.
+[[nodiscard]] constexpr auto redis_keyspace_name(redis_keyspace ks) noexcept -> std::string_view {
+    return ks == redis_keyspace::slot ? "slot" : "ordered";
+}
+
+/// The keyspace `name` names, if any.
+[[nodiscard]] constexpr auto parse_redis_keyspace(std::string_view name) noexcept
+    -> std::optional<redis_keyspace> {
+    if (name == "ordered") {
+        return redis_keyspace::ordered;
+    }
+    if (name == "slot") {
+        return redis_keyspace::slot;
+    }
+    return std::nullopt;
+}
 
 /// The routing key of `key` in `ks`: the key itself, or its slot as two
 /// bytes big-endian followed by the key.
