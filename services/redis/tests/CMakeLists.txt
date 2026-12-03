@@ -82,6 +82,8 @@ kythira_redis_test(redis_cluster_unit_test redis_cluster_unit_test.cpp)
 # Task 32: the slot key space's routing keys, and the state machines
 # kept in routing order.
 kythira_redis_test(redis_key_order_unit_test redis_key_order_unit_test.cpp)
+# Task 33: transaction keys that name a key space.
+kythira_redis_test(redis_txn_keyspace_unit_test redis_txn_keyspace_unit_test.cpp)
 # redis-gateway-module task 1: the log-entry and snapshot bytes of every
 # state machine the daemon can be built with, against golden/redis/.
 # The RESP-reply goldens live in the integration and txn tests below.
