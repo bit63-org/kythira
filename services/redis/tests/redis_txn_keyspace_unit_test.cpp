@@ -9,7 +9,11 @@
 #define BOOST_TEST_MODULE redis_txn_keyspace_unit_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/redis/redis_kv_commands.hpp>
+#include <kythira/redis/redis_kv_state_machine.hpp>
 #include <kythira/redis/redis_txn_keyspace.hpp>
+
+#include <raft/txn_state_machine.hpp>
 
 #include <string>
 #include <variant>
@@ -102,4 +106,49 @@ BOOST_AUTO_TEST_CASE(envelopes_and_results_change_frame, *boost::unit_test::time
     BOOST_CHECK_EQUAL(seen._holder->_primary, "k");
     txn_result<std::string> ok;
     BOOST_CHECK(tk::result_for(ok, ordered, slot) == ok);
+}
+
+// The source half of a move: `MOVEOUT` deletes the key, and the store
+// refuses it at prepare once the key has left, so a second move of the
+// same key aborts instead of installing a stale copy.
+BOOST_AUTO_TEST_CASE(a_move_out_of_a_key_that_left_is_refused, *boost::unit_test::timeout(30)) {
+    using inner_type = redis_kv_state_machine<std::uint64_t>;
+    using sm_type = transactional_state_machine<inner_type, std::string, redis_kv_partitioner>;
+    sm_type sm;
+    std::uint64_t index = 0;
+    const auto run = [&](const txn_envelope<std::string>& env) {
+        return decode_txn_result<std::string>(sm.apply(encode_txn_envelope(env), ++index));
+    };
+    const auto one_phase = [&](std::uint64_t n, std::vector<std::byte> command) {
+        txn_one_phase<std::string> op;
+        op._txn = txn_id{n, 1};
+        op._writes = {txn_write<std::string>{"k", std::move(command)}};
+        return run(txn_envelope<std::string>{op});
+    };
+    // Past the typed-values gate, as a migration's source must be.
+    BOOST_CHECK(one_phase(1, encode_redis_kv_command(
+                                 redis_kv_format_gate_command{"k", k_redis_typed_values_level}))
+                    ._status == txn_result_status::ok);
+    BOOST_CHECK(one_phase(2, encode_redis_kv_command(redis_kv_set_command{"k", bytes_of("v"), 0}))
+                    ._status == txn_result_status::ok);
+
+    const auto out = make_redis_move_out_record("k", 1);
+    BOOST_CHECK(redis_move_out_key(out) == std::optional<std::string>("k"));
+    BOOST_CHECK(!redis_move_out_key(encode_redis_kv_command(redis_kv_del_command{"k"})));
+    BOOST_CHECK(sm.inner().validate("k", out)._ok);
+    BOOST_CHECK(one_phase(3, out)._status == txn_result_status::ok);
+    BOOST_CHECK(!sm.inner().validate("k", out)._ok);
+
+    txn_prepare<std::string> late;
+    late._txn = txn_id{4, 1};
+    late._primary = "k";
+    late._is_primary = true;
+    late._writes = {txn_write<std::string>{"k", out}};
+    BOOST_CHECK(run(txn_envelope<std::string>{late})._status ==
+                txn_result_status::validation_failed);
+    // An ordinary delete of an absent key still prepares.
+    late._txn = txn_id{5, 1};
+    late._writes = {
+        txn_write<std::string>{"k", encode_redis_kv_command(redis_kv_del_command{"k"})}};
+    BOOST_CHECK(run(txn_envelope<std::string>{late})._status == txn_result_status::ok);
 }

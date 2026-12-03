@@ -4164,6 +4164,14 @@ auto multi_raft<Types, Key, GroupId>::set_txn_forwarder(txn_forwarder forwarder)
 }
 
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
+auto multi_raft<Types, Key, GroupId>::set_foreign_txn(std::function<bool(const Key&)> is_foreign,
+                                                      txn_forwarder send) -> void {
+    std::lock_guard lock(_resolver_mutex);
+    _is_foreign_key = std::move(is_foreign);
+    _foreign_txn_send = std::move(send);
+}
+
+template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::create_oracle_group(const std::vector<node_id_type>& voters)
     -> void
 requires is_transactional_state_machine_v<typename Types::state_machine_type>
@@ -4573,10 +4581,18 @@ auto multi_raft<Types, Key, GroupId>::send_txn_op(const std::vector<Key>& keys,
     const auto timeout = std::max(_cfg.resolver_interval, std::chrono::milliseconds{1000});
     // A primary in the other host (a cross-host transaction): its host
     // answers, through the caller's hook.
-    if (_cfg.is_foreign_key && _cfg.foreign_txn_send && !keys.empty() &&
-        std::all_of(keys.begin(), keys.end(),
-                    [this](const Key& k) { return _cfg.is_foreign_key(k); })) {
-        return _cfg.foreign_txn_send(keys, envelope, timeout);
+    {
+        std::function<bool(const Key&)> is_foreign;
+        txn_forwarder send;
+        {
+            std::lock_guard lock(_resolver_mutex);
+            is_foreign = _is_foreign_key;
+            send = _foreign_txn_send;
+        }
+        if (is_foreign && send && !keys.empty() &&
+            std::all_of(keys.begin(), keys.end(), is_foreign)) {
+            return send(keys, envelope, timeout);
+        }
     }
     std::exception_ptr refused;
     try {

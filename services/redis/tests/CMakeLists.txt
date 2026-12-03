@@ -220,6 +220,9 @@ set_tests_properties(redis_acl_replicated_test PROPERTIES LABELS "multi-raft;red
 kythira_redis_test(redis_cluster_mode_test redis_cluster_mode_test.cpp)
 target_link_libraries(redis_cluster_mode_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_cluster_mode_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+kythira_redis_test(redis_keyspace_migration_test redis_keyspace_migration_test.cpp)
+target_link_libraries(redis_keyspace_migration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(redis_keyspace_migration_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -311,7 +314,8 @@ foreach(_redis_gateway_heavy_test IN ITEMS
         redis_blocking_test
         redis_pubsub_test
         redis_acl_replicated_test
-        redis_cluster_mode_test)
+        redis_cluster_mode_test
+        redis_keyspace_migration_test)
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()
