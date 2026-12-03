@@ -533,6 +533,7 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"KYTHIRA.USAGE", "Kythira only"},
         {"KYTHIRA.INSTALL", "Kythira only, internal"},
         {"KYTHIRA.CATALOG", "Kythira only; cluster-wide settings, not keyed data"},
+        {"KYTHIRA.KEYSPACE", "Kythira only; moves the cluster between keyspaces"},
         // Phase 2 commands (tasks 24, 26, 28 and 29) shipped after this phase 1
         // generator; their own suites compare them with Redis.
         {"BLPOP", "phase 2 blocking pop; timing-dependent, checked by the blocking tests"},

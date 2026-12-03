@@ -32,6 +32,7 @@
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_key_order.hpp>
+#include <kythira/redis/redis_keyspace_move.hpp>
 #include <kythira/redis/redis_range_delete.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_set_exec.hpp>
@@ -43,6 +44,7 @@
 #include <kythira/redis/redis_value.hpp>
 #include <raft/shard_types.hpp>
 #include <raft/splittable_state_machine.hpp>
+#include <raft/txn_state_machine.hpp>
 #include <raft/types.hpp>
 
 #include <algorithm>
@@ -282,6 +284,17 @@ public:
             _expiring += entry->_expire_at_ms != 0 ? 1 : 0;
         }
         _last_applied_index = index;
+    }
+
+    /// The transaction layer's check of a write at prepare
+    /// (`txn_validating_state_machine`): a keyspace migration's `MOVEOUT`
+    /// of a key no longer here is refused, which aborts the move (task 33,
+    /// redis_keyspace_move.hpp). Every other write passes.
+    [[nodiscard]] auto validate(const key_type& key, const std::vector<std::byte>& command) const
+        -> txn_validation {
+        return txn_validation{._ok = redis_move_out_valid(key, command, [this](const key_type& k) {
+                                  return _store.contains(k);
+                              })};
     }
 
     /// The reply to a read of `key` at the serving node's time `now_ms`
