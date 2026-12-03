@@ -9,6 +9,9 @@
 
 #include <raft/asio_listeners.hpp>
 #include <kythira/redis/redis_gateway.hpp>
+#include <kythira/redis/redis_cluster.hpp>
+#include <kythira/redis/redis_keyspace_move.hpp>
+#include <kythira/redis/redis_keyspace_plan.hpp>
 #include <kythira/redis/redis_txn_keyspace.hpp>
 
 #include <openssl/ssl.h>
@@ -282,13 +285,14 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
       _metrics(metrics),
       _config(std::move(config)),
       _resolver(std::move(resolver)) {
+    _serving.store(&_data, std::memory_order_release);
     // A front end without the data layer reaches it over KYTHIRA.DATA on
     // the forward link (task 16). Its host holds no groups, so every call
     // goes remote; a node with `data` never attaches one.
     if (!_config._layer_roles.has(layers::role::data) && !_config._data_nodes.empty()) {
         typename decltype(_data)::remote_type::options opts;
         opts.timeout = _config._command_timeout;
-        _data.attach_remote(
+        data().attach_remote(
             _config._data_nodes,
             [this](const std::string& address, const std::vector<std::string>& argv) {
                 return data_call(address, argv);
@@ -631,7 +635,7 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, const std::string& key)
     -> void {
-    if (auto* node = _data.local_replica(group); node != nullptr && !node->is_leader()) {
+    if (auto* node = data().local_replica(group); node != nullptr && !node->is_leader()) {
         // A follower keeps no LRU of its own; the read is queued for the
         // leader's (Requirement 6.2), and only when something will send it.
         if (!_cache_hooks._advisory) {
@@ -659,14 +663,14 @@ auto redis_front_end<Host, Logger, Metrics>::touch_lru(group_id_type group, cons
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::note_access(const std::string& key) -> void {
-    if (auto desc = _data.route(key)) {
+    if (auto desc = data().route(key)) {
         touch_lru(desc->group_id(), key);
     }
 }
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::note_removed(const std::string& key) -> void {
-    if (auto desc = _data.route(key)) {
+    if (auto desc = data().route(key)) {
         forget_lru(desc->group_id(), key);
     }
 }
@@ -698,7 +702,7 @@ auto redis_front_end<Host, Logger, Metrics>::locate(const std::string& key,
                                                     std::optional<node_id_type>& forward_to)
     -> group_node_type* {
     redis_data_status status{};
-    auto* node = _data.replica_for(key, status, forward_to);
+    auto* node = data().replica_for(key, status, forward_to);
     if (node == nullptr) {
         error_reply = data_error(status);
     }
@@ -737,15 +741,15 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
     for (int attempt = 0; !failure; ++attempt) {
         try {
             auto future = keys != nullptr
-                              ? _data.propose_keys(*keys, command, _config._command_timeout)
-                              : _data.propose(key, command, _config._command_timeout);
+                              ? data().propose_keys(*keys, command, _config._command_timeout)
+                              : data().propose(key, command, _config._command_timeout);
             if (!future.wait(_config._command_timeout)) {
                 error_reply = s._writer.error("ERR timeout submitting to shard, retry");
                 return false;
             }
             auto applied = std::move(future).get();
             // Keyspace notifications (task 30): one flag check when off.
-            if (_notify_flags.load(std::memory_order_relaxed) != 0 && !_data.remote_for(key)) {
+            if (_notify_flags.load(std::memory_order_relaxed) != 0 && !data().remote_for(key)) {
                 notify_committed(command, applied);
             }
             if (result != nullptr) {
@@ -753,7 +757,7 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
             }
             // A write committed here, so this node led the group: wake the
             // front ends watching its keys (task 24).
-            if (_watched_keys.load(std::memory_order_relaxed) != 0 && !_data.remote_for(key)) {
+            if (_watched_keys.load(std::memory_order_relaxed) != 0 && !data().remote_for(key)) {
                 note_written(keys != nullptr ? *keys : std::vector<std::string>{key});
             }
             return true;
@@ -780,7 +784,7 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
     } catch (const shard_epoch_mismatch_exception<group_id_type, std::string, node_id_type>& e) {
         // A key of a multi-key entry is no longer in the group it was
         // planned for; take the routes the refusal carried.
-        (void)_data.learn_routes(e.current_descriptors());
+        (void)data().learn_routes(e.current_descriptors());
         if (moved != nullptr) {
             *moved = true;
         }
@@ -806,7 +810,7 @@ auto redis_front_end<Host, Logger, Metrics>::read_local(session& s, const std::s
             return r;
         }
     }
-    if (_data.remote_for(key)) {
+    if (data().remote_for(key)) {
         // No replica here: the data node runs the barrier and the lookup,
         // and answers with the entry's bytes (KYTHIRA.DATA READ).
         auto mode = redis_data_wire::read_mode::leader;
@@ -815,7 +819,7 @@ auto redis_front_end<Host, Logger, Metrics>::read_local(session& s, const std::s
         } else if (_config._read_consistency == redis_read_consistency::linearizable) {
             mode = redis_data_wire::read_mode::linearizable;
         }
-        auto outcome = _data.read_remote(key, mode, _config._command_timeout);
+        auto outcome = data().read_remote(key, mode, _config._command_timeout);
         if (outcome._status != redis_data_status::ok) {
             r._error = data_error(outcome._status);
             return r;
@@ -825,8 +829,8 @@ auto redis_front_end<Host, Logger, Metrics>::read_local(session& s, const std::s
         return r;
     }
     auto read = [&](auto&& barrier) {
-        return _data.read(key, _config._read_consistency == redis_read_consistency::any_replica,
-                          std::forward<decltype(barrier)>(barrier));
+        return data().read(key, _config._read_consistency == redis_read_consistency::any_replica,
+                           std::forward<decltype(barrier)>(barrier));
     };
     auto outcome = _config._read_consistency == redis_read_consistency::linearizable
                        // A committed no-op proves this leader's applied state includes
@@ -862,7 +866,7 @@ auto redis_front_end<Host, Logger, Metrics>::forward_endpoint(const node_id_type
         }
     }
     // A front end without data knows the data nodes from their routes.
-    return _data.address_of(to);
+    return data().address_of(to);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -961,7 +965,7 @@ auto redis_front_end<Host, Logger, Metrics>::forward(session& s, const resp_comm
     // A front end without data never hands a whole command to another
     // node: it reaches the data layer only through KYTHIRA.DATA and
     // KYTHIRA.TXN (task 16), so the command logic stays on the front end.
-    if (!_config._forwarding || s._internal || _data.remote() != nullptr) {
+    if (!_config._forwarding || s._internal || data().remote() != nullptr) {
         return std::nullopt;
     }
     auto reply = forward_argv(cmd._argv, to, resp_to_upper(cmd._argv[0]));
@@ -1473,6 +1477,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "KYTHIRA.CATALOG") {
         return handle_catalog(s, cmd);
     }
+    if (upper == "KYTHIRA.KEYSPACE") {
+        return handle_keyspace(s, cmd);
+    }
     if (upper == "CONFIG") {
         return handle_config(s, cmd);
     }
@@ -1525,7 +1532,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_get(session& s, const resp_c
     }
     ++_stats._hits;
     emit("redis.hits", "GET");
-    if (auto desc = _data.route(key)) {
+    if (auto desc = data().route(key)) {
         touch_lru(desc->group_id(), key);
     }
     return s._writer.bulk(bytes->view());
@@ -1705,7 +1712,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_set(session& s, const resp_c
     std::optional<node_id_type> forward_to;
     // No replica here (a front end without data, task 16): the checks below
     // read the data node's leader, and the entry goes over KYTHIRA.DATA.
-    const bool remote = _data.remote_for(key);
+    const bool remote = data().remote_for(key);
     group_node_type* node = nullptr;
     if (!remote) {
         node = locate(key, error, forward_to);
@@ -1739,8 +1746,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_set(session& s, const resp_c
         // Checked against a caught-up leader's state only; see read_local().
         std::optional<entry_handle> looked_up;
         if (remote) {
-            auto outcome = _data.read_remote(key, redis_data_wire::read_mode::leader,
-                                             _config._command_timeout);
+            auto outcome = data().read_remote(key, redis_data_wire::read_mode::leader,
+                                              _config._command_timeout);
             if (outcome._status != redis_data_status::ok) {
                 return data_error(outcome._status);
             }
@@ -1784,7 +1791,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_set(session& s, const resp_c
     ++_stats._writes;
     emit("redis.writes", name);
     emit("redis.bytes_written", name, static_cast<std::int64_t>(value.size()));
-    if (auto desc = _data.route(key)) {
+    if (auto desc = data().route(key)) {
         touch_lru(desc->group_id(), key);
     }
     return s._writer.simple_string("OK");
@@ -1800,10 +1807,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_del(session& s, const resp_c
     std::string error;
     std::optional<node_id_type> forward_to;
     std::optional<entry_handle> looked_up;
-    if (_data.remote_for(key)) {
+    if (data().remote_for(key)) {
         // From the leader on the data node, which has caught up, as below.
         auto outcome =
-            _data.read_remote(key, redis_data_wire::read_mode::leader, _config._command_timeout);
+            data().read_remote(key, redis_data_wire::read_mode::leader, _config._command_timeout);
         if (outcome._status != redis_data_status::ok) {
             return data_error(outcome._status);
         }
@@ -1847,7 +1854,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_del(session& s, const resp_c
     }
     ++_stats._deletes;
     emit("redis.deletes", "DEL");
-    if (auto desc = _data.route(key)) {
+    if (auto desc = data().route(key)) {
         forget_lru(desc->group_id(), key);
     }
     return s._writer.integer(live ? 1 : 0);
@@ -1885,8 +1892,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     std::size_t bytes = 0;
     std::size_t shards = 0;
     std::size_t led = 0;
-    for (const auto& g : _data.local_groups()) {
-        if (auto* node = _data.local_replica(g)) {
+    for (const auto& g : data().local_groups()) {
+        if (auto* node = data().local_replica(g)) {
             ++shards;
             if (node->is_leader()) {
                 ++led;
@@ -2203,7 +2210,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_client::resolve(const std::string& key)
     -> std::optional<group_id_type> {
-    if (auto desc = _front_end._data.route(key)) {
+    // A key of the other keyspace resolves in its own host, whose group ids
+    // are disjoint from this one's, so the coordinator never puts keys of
+    // both hosts in one participant.
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, _frame);
+    auto* d = _front_end.data_of(ks);
+    if (d == nullptr) {
+        return std::nullopt;
+    }
+    if (auto desc = d->route(bare)) {
         return desc->group_id();
     }
     return std::nullopt;
@@ -2216,7 +2231,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_client::send(
     promise_default<std::vector<std::byte>> promise;
     auto result = promise.getFuture();
     try {
-        promise.setValue(_front_end.txn_send(keys, envelope, timeout));
+        promise.setValue(_front_end.txn_send(_frame, keys, envelope, timeout));
     } catch (...) {
         promise.setException(std::current_exception());
     }
@@ -2228,7 +2243,14 @@ auto redis_front_end<Host, Logger, Metrics>::txn_client::refresh(std::exception_
     try {
         std::rethrow_exception(std::move(error));
     } catch (const shard_epoch_mismatch_exception<group_id_type, std::string, node_id_type>& e) {
-        std::ignore = _front_end._data.learn_routes(e.current_descriptors());
+        // The descriptors are of the host the op went to; the other host
+        // (task 33) ignores rows for groups it does not route.
+        for (auto* d : {_front_end.data_of(redis_keyspace::ordered),
+                        _front_end.data_of(redis_keyspace::slot)}) {
+            if (d != nullptr) {
+                std::ignore = d->learn_routes(e.current_descriptors());
+            }
+        }
         return true;
     } catch (const redis_gateway_detail::txn_moved_error&) {
         // The peer's host knows the new tiling and this one will learn it
@@ -2244,7 +2266,7 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_client::read(const std::string& key,
                                                               std::chrono::milliseconds timeout)
     -> txn_read_result<std::string> {
-    return keep(key, _front_end.txn_read(key, timeout));
+    return keep(key, _front_end.txn_read(_frame, key, timeout));
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2264,7 +2286,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_client::entry_of(const std::str
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_client::now_ms() const -> std::uint64_t {
-    return _front_end._data.txn_now_ms();
+    return _front_end.data().txn_now_ms();
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2301,7 +2323,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_allocate_timestamps(
     std::string last = "no reachable timestamp oracle";
     for (;;) {
         std::optional<node_id_type> hint;
-        if (auto* remote = _data.remote(); remote != nullptr) {
+        if (auto* remote = data().remote(); remote != nullptr) {
             // A front end without data holds no replica of the oracle group,
             // and the group has no key to route by: ask the data nodes in
             // turn, and the oracle's leader answers (task 16).
@@ -2318,14 +2340,14 @@ auto redis_front_end<Host, Logger, Metrics>::txn_allocate_timestamps(
             }
         } else {
             try {
-                return _data.allocate_timestamps(n, left()).get();
+                return data().allocate_timestamps(n, left()).get();
             } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
                 hint = e.leader_hint();
             } catch (const timestamp_oracle_unavailable_exception& e) {
                 last = e.what();
             }
         }
-        if (hint && *hint != _data.self()) {
+        if (hint && *hint != data().self()) {
             if (auto reply =
                     forward_argv({"KYTHIRA.TXN", "TS", std::to_string(n)}, *hint, "KYTHIRA.TXN")) {
                 auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
@@ -2356,12 +2378,12 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_at_local(const std::string
     if constexpr (!k_snapshot) {
         return std::nullopt;
     } else {
-        auto desc = _data.route(key);
+        auto desc = data().route(key);
         if (!desc) {
             return std::nullopt;
         }
         const auto group = desc->group_id();
-        if (auto* node = _data.local_replica(group); node == nullptr || !node->is_leader()) {
+        if (auto* node = data().local_replica(group); node == nullptr || !node->is_leader()) {
             return std::nullopt;
         }
         try {
@@ -2369,8 +2391,8 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_at_local(const std::string
             // when this returns, so a commit at or below `ts` shows as a
             // version or as its intent (Requirement 8.5). Through the host,
             // which holds the group alive for the round.
-            (void)_data.read_barrier(key, timeout).get();
-            auto looked = _data.with_local_state_machine(
+            (void)data().read_barrier(key, timeout).get();
+            auto looked = data().with_local_state_machine(
                 group,
                 [&](state_machine_type& sm, const auto& d)
                     -> std::optional<
@@ -2421,7 +2443,7 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_at(const std::string& key,
         if (auto local = txn_read_at_local(key, ts, left())) {
             return std::move(*local);
         }
-        if (auto to = txn_leader_of(key); to && *to != _data.self()) {
+        if (auto to = txn_leader_of(data().keyspace(), key); to && *to != data().self()) {
             if (auto reply = forward_argv({"KYTHIRA.TXN", "READAT", std::to_string(ts), key}, *to,
                                           "KYTHIRA.TXN")) {
                 auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
@@ -2456,6 +2478,21 @@ auto redis_front_end<Host, Logger, Metrics>::attach_keyspace(Host& host, redis_k
         throw std::invalid_argument("redis gateway: the other keyspace's host must differ");
     }
     _other_data = std::make_unique<redis_data_access<Host>>(host, keyspace);
+    if constexpr (k_transactional) {
+        // Each host's resolver names keys in its own frame; a primary of
+        // the other host, or a shard led elsewhere, goes through txn_send.
+        for (auto* d : {&_data, _other_data.get()}) {
+            const auto frame = d->keyspace();
+            const auto send = [this, frame](const std::vector<std::string>& keys,
+                                            const std::vector<std::byte>& envelope,
+                                            std::chrono::milliseconds timeout) {
+                return txn_send(frame, keys, envelope, timeout);
+            };
+            d->host().set_foreign_txn(
+                [](const std::string& key) { return redis_txn_keyspace::is_foreign(key); }, send);
+            d->host().set_txn_forwarder(send);
+        }
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2471,33 +2508,133 @@ auto redis_front_end<Host, Logger, Metrics>::data_of(redis_keyspace ks) noexcept
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::send_foreign_txn(
-    redis_keyspace from, const std::vector<std::string>& keys,
-    const std::vector<std::byte>& envelope, std::chrono::milliseconds timeout)
-    -> std::vector<std::byte> {
-    namespace tk = redis_txn_keyspace;
-    if (keys.empty()) {
-        throw std::invalid_argument("redis gateway: a transaction op names no key");
-    }
-    const auto ks = tk::owner(keys.front(), from).first;
-    auto* d = data_of(ks);
-    if (d == nullptr || ks == from) {
-        throw std::runtime_error("redis gateway: no host here serves that keyspace");
-    }
-    std::vector<std::string> bare;
-    bare.reserve(keys.size());
-    for (const auto& k : keys) {
-        bare.push_back(tk::owner(k, from).second);
-    }
-    const auto applied =
-        txn_send_to(*d, ks, bare, tk::envelope_bytes_for(envelope, from, ks), timeout);
-    return tk::result_bytes_for(applied, ks, from);
+auto redis_front_end<Host, Logger, Metrics>::moving_from() const noexcept
+    -> std::optional<redis_keyspace> {
+    const auto v = _move_source.load(std::memory_order_acquire);
+    return v < 0 ? std::nullopt : std::optional(static_cast<redis_keyspace>(v));
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::txn_leader_of(const std::string& key)
+auto redis_front_end<Host, Logger, Metrics>::serve_keyspace(redis_keyspace serving,
+                                                            std::optional<redis_keyspace> source)
+    -> void {
+    auto* d = data_of(serving);
+    if (d == nullptr || (source && (*source == serving || data_of(*source) == nullptr))) {
+        throw std::invalid_argument("redis gateway: this node has no host for that keyspace");
+    }
+    // The source first: a command that sees the new host also moves keys.
+    _move_source.store(source ? static_cast<int>(*source) : -1, std::memory_order_release);
+    _serving.store(d, std::memory_order_release);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::move_key(const std::string& key) -> bool {
+    if constexpr (!k_transactional) {
+        (void)key;
+        return false;
+    } else {
+        namespace tk = redis_txn_keyspace;
+        // A few tries: two movers of one key conflict, and the loser finds
+        // the key gone when it reads again.
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            const auto source = moving_from();
+            txn_client client(*this);
+            if (!source || *source == client.frame()) {
+                return false;
+            }
+            txn_options o;
+            o.isolation = txn_isolation::read_committed;
+            o.lock_ttl = _config._txn_lock_ttl;
+            if (_config._command_timeout.count() > 0) {
+                o.timeout = _config._command_timeout;
+            }
+            o.max_retries = _config._txn_max_retries;
+            coordinator_type coordinator(client);
+            coordinator.begin(o);
+            const auto from = tk::foreign(*source, key);
+            auto value = coordinator.get(from);
+            if (!value) {
+                coordinator.rollback();
+                return false;
+            }
+            auto entry = client.entry_of(from);
+            if (!entry) {
+                // A shard that answered without the typed extension: a
+                // string whose deadline it did not say.
+                auto e = std::make_shared<redis_kv_value_entry>();
+                e->_value = std::move(*value);
+                entry = std::move(e);
+            }
+            const auto now = now_ms();
+            coordinator.put(key, redis_txn_write_record(key, entry, now));
+            coordinator.put(from, make_redis_move_out_record(key, now));
+            const auto outcome = coordinator.commit();
+            if (outcome._kind == txn_outcome_kind::committed) {
+                ++_stats._keyspace_moves;
+                emit("redis.keyspace.moves", "move");
+                return true;
+            }
+            if (outcome._kind == txn_outcome_kind::aborted &&
+                outcome._reason == txn_abort_reason::validation_failed) {
+                return false;  // another mover took it first
+            }
+            if (outcome._kind == txn_outcome_kind::unknown) {
+                throw std::runtime_error("the move's outcome is unknown");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5 * (attempt + 1)});
+        }
+        throw std::runtime_error("the move kept conflicting");
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::promote_keys(session& s, std::string_view upper,
+                                                          const resp_command& cmd)
+    -> std::optional<std::string> {
+    if (!moving_from() || s._internal) {
+        return std::nullopt;
+    }
+    std::vector<std::string> keys;
+    const auto collect = [&keys](std::string_view name, const resp_command& c) {
+        const auto* info = find_redis_command(name);
+        if (info == nullptr || info->status != redis_command_status::shipped) {
+            return;
+        }
+        for (const auto k : redis_cluster::command_keys(*info, c._argv)) {
+            keys.emplace_back(k);
+        }
+    };
+    if (upper == "EXEC") {
+        for (const auto& q : s._queued) {
+            if (!q._argv.empty()) {
+                collect(resp_to_upper(q._argv[0]), q);
+            }
+        }
+    } else if (upper == "FLUSHDB" || upper == "FLUSHALL" || upper == "KYTHIRA.DELPREFIX") {
+        // These walk one host; until the move finishes the keys are in two.
+        return s._writer.error(
+            "TRYAGAIN a keyspace migration is moving keys; retry when it has finished");
+    } else if (!s._in_multi) {
+        collect(upper, cmd);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    for (const auto& k : keys) {
+        try {
+            std::ignore = move_key(k);
+        } catch (const std::exception& e) {
+            return s._writer.error(std::string("TRYAGAIN moving the key between keyspaces: ") +
+                                   e.what());
+        }
+    }
+    return std::nullopt;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::txn_leader_of(redis_keyspace frame,
+                                                           const std::string& key)
     -> std::optional<node_id_type> {
-    const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, frame);
     if (auto* d = data_of(ks)) {
         return d->leader_of(bare);
     }
@@ -2509,17 +2646,34 @@ auto redis_front_end<Host, Logger, Metrics>::txn_leader_of(const std::string& ke
 /// that answers with the retry error (it lost leadership on the way) is
 /// asked again after a pause, until the timeout.
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::string>& keys,
+auto redis_front_end<Host, Logger, Metrics>::txn_send(redis_keyspace frame,
+                                                      const std::vector<std::string>& keys,
                                                       const std::vector<std::byte>& envelope,
                                                       std::chrono::milliseconds timeout)
     -> std::vector<std::byte> {
+    namespace tk = redis_txn_keyspace;
     if (keys.empty()) {
         throw std::invalid_argument("redis gateway: a transaction op names no key");
     }
-    if (redis_txn_keyspace::is_foreign(keys.front())) {
-        return send_foreign_txn(_data.keyspace(), keys, envelope, timeout);
+    const auto ks = tk::owner(keys.front(), frame).first;
+    auto* d = data_of(ks);
+    if (d == nullptr) {
+        throw std::runtime_error("redis gateway: no host here serves that keyspace");
     }
-    return txn_send_to(_data, std::nullopt, keys, envelope, timeout);
+    // With two hosts a peer is told which one, since its serving host may
+    // not be this one's during a migration's switch.
+    const auto named = _other_data ? std::optional(ks) : std::nullopt;
+    if (ks == frame) {
+        return txn_send_to(*d, named, keys, envelope, timeout);
+    }
+    std::vector<std::string> bare;
+    bare.reserve(keys.size());
+    for (const auto& k : keys) {
+        bare.push_back(tk::owner(k, frame).second);
+    }
+    const auto applied =
+        txn_send_to(*d, named, bare, tk::envelope_bytes_for(envelope, frame, ks), timeout);
+    return tk::result_bytes_for(applied, ks, frame);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2596,17 +2750,18 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send_to(redis_data_access<Host>
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::txn_read_local(const std::string& key)
+auto redis_front_end<Host, Logger, Metrics>::txn_read_local(redis_keyspace frame,
+                                                            const std::string& key)
     -> std::optional<redis_gateway_detail::txn_typed_read> {
-    const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, frame);
     auto* d = data_of(ks);
     if (d == nullptr) {
         return std::nullopt;
     }
     auto out = txn_read_local_on(*d, bare);
-    if (out && d != &_data && out->_read._intent) {
+    if (out && ks != frame && out->_read._intent) {
         out->_read._intent->_primary =
-            redis_txn_keyspace::relative(out->_read._intent->_primary, ks, _data.keyspace());
+            redis_txn_keyspace::relative(out->_read._intent->_primary, ks, frame);
     }
     return out;
 }
@@ -2656,21 +2811,22 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_local_on(redis_data_access
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::txn_read(const std::string& key,
+auto redis_front_end<Host, Logger, Metrics>::txn_read(redis_keyspace frame, const std::string& key,
                                                       std::chrono::milliseconds timeout)
     -> redis_gateway_detail::txn_typed_read {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::string last = "no reachable leader for the key's shard";
+    // With two hosts the peer is told which one, in that host's own frame,
+    // and the intent's primary is named back in this one.
+    const auto [ks, bare] = redis_txn_keyspace::owner(key, frame);
+    const bool named = _other_data != nullptr;
     for (;;) {
-        if (auto local = txn_read_local(key)) {
+        if (auto local = txn_read_local(frame, key)) {
             return std::move(*local);
         }
-        if (auto to = txn_leader_of(key); to && *to != _data.self()) {
-            // A key of the other keyspace is read there in that host's own
-            // frame, and its intent's primary named back in this one.
-            const auto [ks, bare] = redis_txn_keyspace::owner(key, _data.keyspace());
-            const bool other = ks != _data.keyspace();
-            auto reply = other ? forward_argv({"KYTHIRA.TXN", "READFROM",
+        auto* d = data_of(ks);
+        if (auto to = txn_leader_of(frame, key); to && d != nullptr && *to != d->self()) {
+            auto reply = named ? forward_argv({"KYTHIRA.TXN", "READFROM",
                                                std::string(redis_keyspace_name(ks)), bare},
                                               *to, "KYTHIRA.TXN")
                                : forward_argv({"KYTHIRA.TXN", "READ", key}, *to, "KYTHIRA.TXN");
@@ -2679,9 +2835,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read(const std::string& key,
                 using kind = redis_gateway_detail::peer_reply::kind;
                 if (parsed._kind == kind::bulk) {
                     auto read = redis_gateway_detail::decode_txn_read(parsed._body);
-                    if (other && read._read._intent) {
-                        read._read._intent->_primary = redis_txn_keyspace::relative(
-                            read._read._intent->_primary, ks, _data.keyspace());
+                    if (ks != frame && read._read._intent) {
+                        read._read._intent->_primary =
+                            redis_txn_keyspace::relative(read._read._intent->_primary, ks, frame);
                     }
                     return read;
                 }
@@ -3101,7 +3257,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_multi_del(session& s, const 
             _stats._deletes += present.size();
             emit("redis.deletes", "DEL", static_cast<std::int64_t>(present.size()));
             for (const auto& key : present) {
-                if (auto desc = _data.route(key)) {
+                if (auto desc = data().route(key)) {
                     forget_lru(desc->group_id(), key);
                 }
             }
@@ -3266,7 +3422,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_exec(session& s) -> std::str
                 } else {
                     ++_stats._deletes;
                 }
-                if (auto desc = _data.route(key)) {
+                if (auto desc = data().route(key)) {
                     if (entry) {
                         touch_lru(desc->group_id(), key);
                     } else {
@@ -3421,7 +3577,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
             if (cmd._argv.size() != 3) {
                 return s._writer.error("ERR wrong number of arguments for 'kythira.txn' command");
             }
-            auto local = txn_read_local(cmd._argv[2]);
+            auto local = txn_read_local(data().keyspace(), cmd._argv[2]);
             if (!local) {
                 return s._writer.error("ERR shard has no reachable leader, retry");
             }
@@ -3438,7 +3594,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
                 return s._writer.error("ERR wrong arguments for 'kythira.txn ts'");
             }
             try {
-                auto range = _data.allocate_timestamps(n, _config._command_timeout).get();
+                auto range = data().allocate_timestamps(n, _config._command_timeout).get();
                 return s._writer.bulk(redis_gateway_detail::encode_timestamp_range(range));
             } catch (const shard_not_leader_exception<group_id_type, node_id_type>&) {
                 return s._writer.error("ERR not the timestamp oracle's leader, retry");
@@ -3494,7 +3650,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
                 return s._writer.error("ERR wrong number of arguments for 'kythira.txn' command");
             }
             const auto ks =
-                to ? parse_redis_keyspace(cmd._argv[2]) : std::optional(_data.keyspace());
+                to ? parse_redis_keyspace(cmd._argv[2]) : std::optional(data().keyspace());
             auto* d = ks ? data_of(*ks) : nullptr;
             if (d == nullptr) {
                 return s._writer.error("ERR no host here serves that keyspace, retry");
@@ -3653,7 +3809,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (resp_to_upper(cmd._argv[1]) == "CATALOG") {
         return handle_catalog_data(s, cmd);
     }
-    if (!_data.running()) {
+    if (!data().running()) {
         return s._writer.error("LOADING Kythira is loading the dataset in memory");
     }
     const auto sub = resp_to_upper(cmd._argv[1]);
@@ -3668,15 +3824,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
             return s._writer.error("ERR wrong number of arguments for 'kythira.data' command");
         }
         if (sub == "ROUTE") {
-            return s._writer.bulk(
-                redis_data_wire::encode_routes(data_routes_payload(_data.route_row(cmd._argv[2]))));
+            return s._writer.bulk(redis_data_wire::encode_routes(
+                data_routes_payload(data().route_row(cmd._argv[2]))));
         }
         auto range = redis_data_wire::decode_range(cmd._argv[2]);
         if (!range) {
             return s._writer.error("ERR malformed range for 'kythira.data routes'");
         }
         return s._writer.bulk(
-            redis_data_wire::encode_routes(data_routes_payload(_data.routes(*range))));
+            redis_data_wire::encode_routes(data_routes_payload(data().routes(*range))));
     }
     if (sub == "PROPOSE") {
         if (cmd._argv.size() != 6) {
@@ -3745,11 +3901,11 @@ auto redis_front_end<Host, Logger, Metrics>::data_propose(const resp_command& cm
     // ask again, after the caller's pause.
     auto again = [this] {
         return redis_data_wire::encode_propose_not_leader(
-            std::optional<node_id_type>{_data.self()});
+            std::optional<node_id_type>{data().self()});
     };
     try {
-        auto f = _data.propose_to(group_id, epoch, redis_gateway_detail::to_bytes(cmd._argv[5]),
-                                  _config._command_timeout);
+        auto f = data().propose_to(group_id, epoch, redis_gateway_detail::to_bytes(cmd._argv[5]),
+                                   _config._command_timeout);
         if (!f.wait(_config._command_timeout)) {
             return redis_data_wire::encode_propose_status(propose_status::timeout);
         }
@@ -3764,7 +3920,7 @@ auto redis_front_end<Host, Logger, Metrics>::data_propose(const resp_command& cm
         return redis_data_wire::encode_propose_stale(data_routes_payload(e.current_descriptors()));
     } catch (const cross_shard_command_exception<group_id_type, std::string>& e) {
         // The entry's key left the group (a split the caller has not seen).
-        auto routes = _data.route_row(e.key());
+        auto routes = data().route_row(e.key());
         if (routes.empty()) {
             return redis_data_wire::encode_propose_status(propose_status::unrouted);
         }
@@ -3798,7 +3954,7 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::data_read(redis_data_wire::read_mode mode,
                                                        const std::string& key) -> std::string {
     using redis_data_wire::read_status;
-    auto& local = _data.local();
+    auto& local = data().local();
     auto read = [&](auto&& barrier) {
         return local.read(key, mode == redis_data_wire::read_mode::any_replica,
                           std::forward<decltype(barrier)>(barrier));
@@ -3860,6 +4016,525 @@ auto redis_front_end<Host, Logger, Metrics>::data_read(redis_data_wire::read_mod
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// keyspace migration (.kiro/specs/redis-general-data-types/ task 33)
+// ─────────────────────────────────────────────────────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::keyspace_sync(bool force) -> void {
+    namespace kp = redis_keyspace_plan;
+    if (!_other_data || !_config._catalog) {
+        return;
+    }
+    auto& cat = catalog();
+    const auto version = cat.version();
+    std::lock_guard lock(_keyspace_mu);
+    if (version == 0 || (!force && version == _keyspace_seen)) {
+        return;
+    }
+    const auto st = cat.read(_config._catalog_max_age);
+    if (!st) {
+        return;
+    }
+    const auto plan = kp::read_plan(
+        [&st](const char* name) { return st->get(redis_catalog::section::keyspace, name); },
+        _data.keyspace());
+    // This node's replicas of the target's groups, before anything is
+    // served there.
+    if (plan._target) {
+        auto& host = data_of(*plan._target)->host();
+        const auto self = node_id_traits<node_id_type>::to_text(_data.self());
+        for (const auto& g : plan._groups) {
+            if (std::find(g._voters.begin(), g._voters.end(), self) == g._voters.end() ||
+                host.has_group(g._id)) {
+                continue;
+            }
+            typename Host::descriptor_type d;
+            d._group_id = g._id;
+            d._range = shard_range<std::string>{._start = g._start, ._end = g._end};
+            for (const auto& v : g._voters) {
+                if (auto id = node_id_traits<node_id_type>::from_text(v)) {
+                    d._voters.push_back(*id);
+                }
+            }
+            try {
+                host.create_group(d);
+                _logger.log(log_level::info, "redis keyspace: founded a target group",
+                            {{"group", std::to_string(g._id)},
+                             {"keyspace", std::string(redis_keyspace_name(*plan._target))}});
+            } catch (const std::exception& e) {
+                _logger.log(log_level::warning, "redis keyspace: could not found a target group",
+                            {{"group", std::to_string(g._id)}, {"error", e.what()}});
+                return;  // retried on the next pass
+            }
+        }
+    }
+    // A cut-over's emptied groups, on whichever host is not serving.
+    if (!plan._target) {
+        for (auto* d : {&_data, _other_data.get()}) {
+            if (d->keyspace() == plan._active) {
+                continue;
+            }
+            for (const auto id : plan._retired) {
+                if (d->host().has_group(id)) {
+                    std::ignore = d->host().destroy_group(id, tombstone_reason::admin);
+                }
+            }
+        }
+    }
+    serve_keyspace(plan.serving(), plan.source());
+    _keyspace_copying.store(plan._target && plan._phase == kp::phase::copying,
+                            std::memory_order_release);
+    _keyspace_seen = st->_version;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_copier() -> std::size_t {
+    const auto source = moving_from();
+    if (!source || !_keyspace_copying.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    auto* d = data_of(*source);
+    if (d == nullptr || !d->running()) {
+        return 0;
+    }
+    std::size_t moved = 0;
+    const auto now = now_ms();
+    for (const auto& group : d->local_groups()) {
+        auto* node = d->local_replica(group);
+        auto desc = d->local_route(group);
+        if (node == nullptr || !node->is_leader() || !desc) {
+            continue;
+        }
+        // The first keys left: those moved are gone, so each pass starts
+        // again at the front.
+        std::vector<std::pair<std::string, std::uint64_t>> keys;
+        node->with_state_machine([&](auto& sm) {
+            redis_gateway_detail::kv_of(sm).scan_keys(
+                "", std::nullopt, [&](const std::string& key, std::uint64_t expire, auto) {
+                    keys.emplace_back(key, expire);
+                    return keys.size() < _config._sweep_batch;
+                });
+        });
+        redis_kv_sweep_command sweep;
+        for (const auto& [key, expire] : keys) {
+            if (expire != 0 && expire <= now) {
+                sweep._entries.push_back({key, expire});
+                continue;
+            }
+            try {
+                moved += move_key(key) ? 1 : 0;
+            } catch (const std::exception& e) {
+                _logger.log(log_level::debug, "redis keyspace: a move did not commit",
+                            {{"error", e.what()}});
+            }
+        }
+        if (!sweep._entries.empty()) {
+            try {
+                auto f = d->propose_to(group, desc->epoch(), encode_redis_kv_command(sweep),
+                                       _config._command_timeout);
+                if (f.wait(_config._command_timeout)) {
+                    (void)std::move(f).get();
+                }
+            } catch (const std::exception& e) {
+                _logger.log(log_level::debug, "redis keyspace: source sweep failed",
+                            {{"error", e.what()}});
+            }
+        }
+    }
+    const auto at = std::chrono::steady_clock::now();
+    if (at - _keyspace_checked >= std::chrono::seconds{1}) {
+        _keyspace_checked = at;
+        maybe_cut_over();
+    }
+    return moved;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::keyspace_keys(redis_keyspace ks)
+    -> std::optional<std::uint64_t> {
+    auto* d = data_of(ks);
+    if (d == nullptr) {
+        return std::nullopt;
+    }
+    std::uint64_t total = 0;
+    for (const auto& r : d->all_routes()) {
+        if (d->local_replica(r.group_id()) != nullptr) {
+            total += d->with_local_state_machine(r.group_id(), [](auto& sm, const auto&) {
+                          return static_cast<std::uint64_t>(
+                              redis_gateway_detail::kv_of(sm).approximate_key_count());
+                      }).value_or(0);
+            continue;
+        }
+        const auto to = d->leader_of(d->key_in(r));
+        if (!to || *to == d->self()) {
+            return std::nullopt;
+        }
+        auto reply =
+            call_peer(*to, {"KYTHIRA.KEYSPACE", "COUNT", std::string(redis_keyspace_name(ks)),
+                            std::to_string(r.group_id())});
+        if (!reply || reply->empty() || reply->front() != ':') {
+            return std::nullopt;
+        }
+        try {
+            total += std::stoull(reply->substr(1));
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+    return total;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::maybe_cut_over() -> void {
+    namespace kp = redis_keyspace_plan;
+    const auto source = moving_from();
+    if (!source) {
+        return;
+    }
+    const auto left = keyspace_keys(*source);
+    if (!left || *left != 0) {
+        return;
+    }
+    auto& cat = catalog();
+    const auto st = cat.read(std::chrono::milliseconds{0});
+    if (!st) {
+        return;
+    }
+    const auto plan = kp::read_plan(
+        [&st](const char* name) { return st->get(redis_catalog::section::keyspace, name); },
+        _data.keyspace());
+    if (!plan._target || plan._phase != kp::phase::copying || plan._active != *source) {
+        return;
+    }
+    std::vector<std::uint64_t> retired;
+    for (const auto& r : data_of(*source)->all_routes()) {
+        retired.push_back(r.group_id());
+    }
+    redis_catalog::batch b;
+    b._expect = st->_version;
+    using redis_catalog::delete_op;
+    using redis_catalog::put_op;
+    constexpr auto sec = redis_catalog::section::keyspace;
+    b._ops.emplace_back(put_op{sec, "active", std::string(redis_keyspace_name(*plan._target))});
+    b._ops.emplace_back(put_op{sec, "retired", kp::encode_ids(retired)});
+    b._ops.emplace_back(delete_op{sec, "target"});
+    b._ops.emplace_back(delete_op{sec, "state"});
+    b._ops.emplace_back(delete_op{sec, "groups"});
+    _logger.log(log_level::info, "redis keyspace: the source is empty; cutting over",
+                {{"from", std::string(redis_keyspace_name(*source))},
+                 {"to", std::string(redis_keyspace_name(*plan._target))}});
+    if (auto e = keyspace_write(b)) {
+        _logger.log(log_level::warning, "redis keyspace: cut-over not confirmed", {{"error", *e}});
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::keyspace_write(const redis_catalog::batch& b)
+    -> std::optional<std::string> {
+    auto r = catalog().write(b);
+    if (r.index() == 1) {
+        return std::get<1>(r);
+    }
+    const auto& out = std::get<0>(r);
+    keyspace_sync(true);
+    if (out._result._status == redis_catalog::apply_status::conflict) {
+        return std::string("the catalog moved on meanwhile; retry");
+    }
+    if (!out._unconfirmed.empty()) {
+        std::string names;
+        for (const auto& n : out._unconfirmed) {
+            names += (names.empty() ? "" : ", ") + n;
+        }
+        return "these nodes did not confirm the change: " + names;
+    }
+    return std::nullopt;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_keyspace(session& s, const resp_command& cmd)
+    -> std::string {
+    namespace kp = redis_keyspace_plan;
+    const auto& a = cmd._argv;
+    const auto sub = a.size() > 1 ? resp_to_upper(a[1]) : std::string();
+    // The gateways' own calls.
+    if (sub == "COUNT" || sub == "GATE") {
+        if (!s._internal) {
+            audit(s, "KYTHIRA.KEYSPACE", "internal subcommand from a client");
+            return s._writer.error("NOPERM KYTHIRA.KEYSPACE " + sub + " is internal");
+        }
+        const auto ks = a.size() > 2 ? parse_redis_keyspace(a[2]) : std::nullopt;
+        auto* d = ks ? data_of(*ks) : nullptr;
+        if (d == nullptr) {
+            return s._writer.error("ERR no host here serves that keyspace");
+        }
+        if (sub == "COUNT" && a.size() == 4) {
+            const auto group = redis_keyspace_plan::detail::parse_u64(a[3]);
+            if (!group || d->local_replica(*group) == nullptr) {
+                return s._writer.error("ERR no replica of that group here, retry");
+            }
+            const auto n = d->with_local_state_machine(*group, [](auto& sm, const auto&) {
+                return redis_gateway_detail::kv_of(sm).approximate_key_count();
+            });
+            if (!n) {
+                return s._writer.error("ERR no replica of that group here, retry");
+            }
+            return s._writer.integer(static_cast<std::int64_t>(*n));
+        }
+        if (sub == "GATE" && a.size() == 5) {
+            const auto level = redis_keyspace_plan::detail::parse_u64(a[3]);
+            if (!level || *level > k_node_format_level) {
+                return s._writer.error("ERR bad level");
+            }
+            try {
+                auto f = d->propose(a[4],
+                                    encode_redis_kv_command(redis_kv_format_gate_command{
+                                        a[4], static_cast<std::uint16_t>(*level)}),
+                                    _config._command_timeout);
+                if (f.wait(_config._command_timeout)) {
+                    (void)std::move(f).get();
+                    return s._writer.simple_string("OK");
+                }
+            } catch (const std::exception&) {
+            }
+            return s._writer.error("ERR not gated here, retry");
+        }
+        return s._writer.error("ERR wrong number of arguments for 'kythira.keyspace'");
+    }
+    if (auto e = authorize(s, "KYTHIRA.KEYSPACE", {})) {
+        return *e;
+    }
+    auto& cat = catalog();
+    const auto st = cat.read(std::chrono::milliseconds{0});
+    const auto plan = st ? kp::read_plan(
+                               [&st](const char* name) {
+                                   return st->get(redis_catalog::section::keyspace, name);
+                               },
+                               _data.keyspace())
+                         : kp::plan{._active = _data.keyspace()};
+    if (sub == "STATUS" && a.size() == 2) {
+        std::ostringstream out;
+        out << "active:" << redis_keyspace_name(plan._active) << "\r\n"
+            << "serving:" << redis_keyspace_name(data().keyspace()) << "\r\n"
+            << "target:" << (plan._target ? redis_keyspace_name(*plan._target) : "-") << "\r\n"
+            << "state:" << (plan._target ? kp::phase_name(plan._phase) : "idle") << "\r\n"
+            << "generation:" << plan._generation << "\r\n"
+            << "hosts:" << (_other_data ? 2 : 1) << "\r\n";
+        if (const auto source = plan.source()) {
+            const auto left = keyspace_keys(*source);
+            out << "source_keys:" << (left ? std::to_string(*left) : std::string("unknown"))
+                << "\r\n";
+        }
+        out << "moves:" << _stats._keyspace_moves.load() << "\r\n";
+        return s._writer.bulk(out.str());
+    }
+    if (sub == "ABORT" && a.size() == 2) {
+        if (!st || !plan._target) {
+            return s._writer.error("ERR no keyspace migration is running");
+        }
+        redis_catalog::batch b;
+        b._expect = st->_version;
+        constexpr auto sec = redis_catalog::section::keyspace;
+        if (plan._phase == kp::phase::founding) {
+            // Nothing serves the target yet: forget it, and retire its
+            // groups so every node destroys its replicas.
+            auto retired = plan._retired;
+            for (const auto& g : plan._groups) {
+                retired.push_back(g._id);
+            }
+            b._ops.emplace_back(redis_catalog::put_op{sec, "retired", kp::encode_ids(retired)});
+            b._ops.emplace_back(redis_catalog::delete_op{sec, "target"});
+            b._ops.emplace_back(redis_catalog::delete_op{sec, "state"});
+            b._ops.emplace_back(redis_catalog::delete_op{sec, "groups"});
+        } else {
+            b._ops.emplace_back(redis_catalog::put_op{
+                sec, "state", std::string(kp::phase_name(kp::phase::paused))});
+        }
+        audit(s, "KYTHIRA.KEYSPACE", "ABORT");
+        if (auto e = keyspace_write(b)) {
+            return s._writer.error("TRYAGAIN " + *e);
+        }
+        return s._writer.simple_string("OK");
+    }
+    if (sub != "MIGRATE" || a.size() < 4 || resp_to_upper(a[2]) != "TO" ||
+        (a.size() != 4 && a.size() != 6)) {
+        return s._writer.error(
+            "ERR unknown subcommand or wrong number of arguments for 'KYTHIRA.KEYSPACE'. Try "
+            "MIGRATE TO <ordered|slot> [GROUPS n], STATUS or ABORT");
+    }
+    const auto target = parse_redis_keyspace(redis_acl_admin::lower(a[3]));
+    if (!target) {
+        return s._writer.error("ERR the keyspace is ordered or slot");
+    }
+    std::size_t groups = 0;
+    if (a.size() == 6) {
+        const auto n = redis_keyspace_plan::detail::parse_u64(a[5]);
+        if (resp_to_upper(a[4]) != "GROUPS" || !n || *n == 0 || *n > redis_cluster::k_slots) {
+            return s._writer.error("ERR GROUPS takes a count from 1 to 16384");
+        }
+        if (*target == redis_keyspace::ordered && *n != 1) {
+            return s._writer.error(
+                "ERR the ordered keyspace starts as one group (its cuts depend on the keys); "
+                "it splits as it grows");
+        }
+        groups = static_cast<std::size_t>(*n);
+    }
+    // What a move needs: both hosts here, transactions, and the typed
+    // records (MOVEOUT, KYTHIRA.INSTALL) every group applies.
+    if (!_other_data) {
+        return s._writer.error(
+            "ERR this node runs one keyspace's host; a migration needs a build with both "
+            "(CONFIG_REDIS_GATEWAY_CLUSTER=y, in-memory store, data role)");
+    }
+    if constexpr (!k_transactional) {
+        return s._writer.error(
+            "ERR a keyspace migration moves keys in transactions; this build "
+            "has none");
+    } else {
+        if (!_config._transactions) {
+            return s._writer.error(
+                "ERR a keyspace migration moves keys in transactions; start the nodes with "
+                "transactions on (KYTHIRA_REDIS_TRANSACTIONS=on)");
+        }
+        if (!st) {
+            return s._writer.error("ERR this cluster has no catalog yet (KYTHIRA.FORMAT UPGRADE " +
+                                   std::to_string(redis_catalog::k_redis_catalog_level) + ")");
+        }
+        const auto level_text = st->get(redis_catalog::section::setting,
+                                        std::string(redis_catalog::k_catalog_format_level_setting));
+        const auto level =
+            level_text ? redis_keyspace_plan::detail::parse_u64(*level_text) : std::nullopt;
+        if (!level || *level < k_redis_typed_values_level) {
+            return s._writer.error("ERR a keyspace migration needs format level " +
+                                   std::to_string(k_redis_typed_values_level) +
+                                   " or above (KYTHIRA.FORMAT UPGRADE)");
+        }
+        if (plan._target && *plan._target != *target) {
+            return s._writer.error(std::string("ERR a migration to the ") +
+                                   std::string(redis_keyspace_name(*plan._target)) +
+                                   " keyspace is running; ABORT it, or let it finish");
+        }
+        if (!plan._target && plan._active == *target) {
+            return s._writer.error(std::string("ERR the cluster already serves the ") +
+                                   std::string(redis_keyspace_name(*target)) + " keyspace");
+        }
+        audit(s, "KYTHIRA.KEYSPACE", "MIGRATE TO " + std::string(redis_keyspace_name(*target)));
+        constexpr auto sec = redis_catalog::section::keyspace;
+        auto current = plan;
+        auto version = st->_version;
+        // 1. Found the target's groups (a fresh generation of ids).
+        if (!current._target) {
+            auto* src = data_of(current._active);
+            const auto routes = src->all_routes();
+            if (routes.empty()) {
+                return s._writer.error("ERR the source keyspace has no groups here yet, retry");
+            }
+            std::vector<std::string> voters;
+            for (const auto& v : routes.front().voters()) {
+                voters.push_back(node_id_traits<node_id_type>::to_text(v));
+            }
+            if (groups == 0) {
+                groups = *target == redis_keyspace::ordered ? 1 : routes.size();
+            }
+            const auto cuts = *target == redis_keyspace::slot ? kp::slot_cuts(groups)
+                                                              : std::vector<std::string>{};
+            const auto generation = current._generation + 1;
+            std::vector<kp::group> founded;
+            std::optional<std::string> start;
+            for (std::size_t i = 0; i <= cuts.size(); ++i) {
+                kp::group g;
+                const auto local = kp::local_group_id(*target, generation, i);
+                g._id = _config._keyspace_group_id ? _config._keyspace_group_id(local) : local;
+                g._start = start;
+                g._end = i < cuts.size() ? std::optional(cuts[i]) : std::nullopt;
+                g._voters = voters;
+                start = g._end;
+                founded.push_back(std::move(g));
+            }
+            redis_catalog::batch b;
+            b._expect = version;
+            b._ops.emplace_back(
+                redis_catalog::put_op{sec, "target", std::string(redis_keyspace_name(*target))});
+            b._ops.emplace_back(redis_catalog::put_op{
+                sec, "state", std::string(kp::phase_name(kp::phase::founding))});
+            b._ops.emplace_back(redis_catalog::put_op{sec, "groups", kp::encode_groups(founded)});
+            b._ops.emplace_back(
+                redis_catalog::put_op{sec, "generation", std::to_string(generation)});
+            if (auto e = keyspace_write(b)) {
+                return s._writer.error("TRYAGAIN founding the target's groups: " + *e +
+                                       "; MIGRATE again to go on");
+            }
+            current._target = target;
+            current._phase = kp::phase::founding;
+            current._groups = std::move(founded);
+            current._generation = generation;
+            version = cat.version();
+        }
+        // 2. Each target group elected and gated at the cluster's level.
+        if (current._phase == kp::phase::founding) {
+            auto* d = data_of(*target);
+            const auto deadline =
+                std::chrono::steady_clock::now() +
+                std::max(_config._command_timeout * 5, std::chrono::milliseconds{5000});
+            for (const auto& g : current._groups) {
+                const auto key = d->key_in(typename Host::descriptor_type{
+                    ._group_id = g._id,
+                    ._range = shard_range<std::string>{._start = g._start, ._end = g._end}});
+                const auto entry = encode_redis_kv_command(
+                    redis_kv_format_gate_command{key, static_cast<std::uint16_t>(*level)});
+                bool gated = false;
+                while (!gated && std::chrono::steady_clock::now() < deadline) {
+                    try {
+                        auto f = d->propose(key, entry, _config._command_timeout);
+                        if (f.wait(_config._command_timeout)) {
+                            (void)std::move(f).get();
+                            gated = true;
+                            break;
+                        }
+                    } catch (const std::exception&) {
+                    }
+                    if (const auto to = d->leader_of(key); to && *to != d->self()) {
+                        auto reply = call_peer(*to, {"KYTHIRA.KEYSPACE", "GATE",
+                                                     std::string(redis_keyspace_name(*target)),
+                                                     std::to_string(*level), key});
+                        gated = reply && reply->rfind("+OK", 0) == 0;
+                    }
+                    if (!gated) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                    }
+                }
+                if (!gated) {
+                    return s._writer.error("TRYAGAIN target group " + std::to_string(g._id) +
+                                           " has no leader yet; MIGRATE again to go on");
+                }
+            }
+            redis_catalog::batch b;
+            b._expect = version;
+            b._ops.emplace_back(redis_catalog::put_op{
+                sec, "state", std::string(kp::phase_name(kp::phase::switching))});
+            if (auto e = keyspace_write(b)) {
+                return s._writer.error("TRYAGAIN switching to the target: " + *e +
+                                       "; MIGRATE again to go on");
+            }
+            current._phase = kp::phase::switching;
+            version = cat.version();
+        }
+        // 3. Every node runs commands on the target (each confirmed the
+        // switch), so nothing writes the source any more: copy.
+        if (current._phase != kp::phase::copying) {
+            redis_catalog::batch b;
+            b._expect = version;
+            b._ops.emplace_back(redis_catalog::put_op{
+                sec, "state", std::string(kp::phase_name(kp::phase::copying))});
+            if (auto e = keyspace_write(b)) {
+                return s._writer.error("TRYAGAIN starting the copier: " + *e +
+                                       "; MIGRATE again to go on");
+            }
+        }
+        return s._writer.simple_string("OK");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // maintenance: expiry sweep and eviction
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -3867,20 +4542,21 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
     acl_sync(false);
     acl_watch_file();
-    if (!_data.running()) {
+    keyspace_sync(false);
+    if (!data().running()) {
         return 0;
     }
-    std::size_t proposals = 0;
+    std::size_t proposals = run_copier();
     const auto now = now_ms();
-    for (const auto& group : _data.local_groups()) {
-        auto* node = _data.local_replica(group);
+    for (const auto& group : data().local_groups()) {
+        auto* node = data().local_replica(group);
         if (node == nullptr || !node->is_leader()) {
             // Followers keep no LRU: theirs would be stale on promotion anyway.
             std::lock_guard<std::mutex> lock(_lru_mutex);
             _lru.erase(group);
             continue;
         }
-        auto desc = _data.local_route(group);
+        auto desc = data().local_route(group);
         if (!desc) {
             continue;
         }
@@ -3901,8 +4577,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
             sweep._entries = std::move(expired);
             auto count = sweep._entries.size();
             try {
-                auto f = _data.propose_to(group, desc->epoch(), encode_redis_kv_command(sweep),
-                                          _config._command_timeout);
+                auto f = data().propose_to(group, desc->epoch(), encode_redis_kv_command(sweep),
+                                           _config._command_timeout);
                 if (f.wait(_config._command_timeout)) {
                     (void)std::move(f).get();
                     _stats._expirations += count;
@@ -4019,7 +4695,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
             auto count = victims.size();
             const bool notify = _notify_flags.load(std::memory_order_relaxed) != 0;
             auto named = notify ? victims : std::vector<std::string>{};
-            auto f = _data.propose_to(
+            auto f = data().propose_to(
                 group, desc->epoch(),
                 encode_redis_kv_command(redis_kv_evict_command{std::move(victims)}),
                 _config._command_timeout);
@@ -4047,7 +4723,7 @@ auto redis_front_end<Host, Logger, Metrics>::space_refusal(const std::string& ke
     if (!_cache_hooks._write_refusal) {
         return std::nullopt;
     }
-    auto desc = _data.route(key);
+    auto desc = data().route(key);
     if (!desc) {
         return std::nullopt;
     }
@@ -4068,13 +4744,13 @@ auto redis_front_end<Host, Logger, Metrics>::send_advisories() -> void {
         std::lock_guard<std::mutex> lock(_lru_mutex);
         queued.swap(_remote_touches);
     }
-    for (const auto& group : _data.local_groups()) {
-        auto* node = _data.local_replica(group);
+    for (const auto& group : data().local_groups()) {
+        auto* node = data().local_replica(group);
         if (node == nullptr || node->is_leader()) {
             continue;
         }
         auto leader = node->known_leader();
-        if (!leader || *leader == _data.self()) {
+        if (!leader || *leader == data().self()) {
             continue;
         }
         auto& batch = batches[*leader];
@@ -4156,7 +4832,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_advise(session& s, const res
         } catch (const std::exception&) {
             continue;
         }
-        auto* node = _data.local_replica(group);
+        auto* node = data().local_replica(group);
         if (node == nullptr || !node->is_leader()) {
             continue;
         }
@@ -4278,7 +4954,7 @@ auto redis_front_end<Host, Logger, Metrics>::group_format_level(const std::strin
     } else {
         redis_data_status status{};
         std::optional<node_id_type> leader;
-        auto* node = _data.replica_for(key, status, leader);
+        auto* node = data().replica_for(key, status, leader);
         if (node == nullptr) {
             return std::nullopt;
         }
@@ -4340,8 +5016,8 @@ auto redis_front_end<Host, Logger, Metrics>::format_status_text() -> std::string
     std::ostringstream out;
     out << "node_level:" << reported_format_level() << "\r\n"
         << "binary_level:" << k_redis_format_level << "\r\n";
-    for (const auto& g : _data.local_groups()) {
-        auto* node = _data.local_replica(g);
+    for (const auto& g : data().local_groups()) {
+        auto* node = data().local_replica(g);
         if (node == nullptr) {
             continue;
         }
@@ -4369,7 +5045,7 @@ auto redis_front_end<Host, Logger, Metrics>::catalog_data_endpoints() -> std::ve
     };
     if (_config._layer_roles.has(layers::role::data)) {
         std::set<node_id_type> nodes;
-        for (const auto& r : _data.all_routes()) {
+        for (const auto& r : data().all_routes()) {
             nodes.insert(r.voters().begin(), r.voters().end());
             nodes.insert(r.learners().begin(), r.learners().end());
         }
@@ -4433,6 +5109,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_catalog_data(session& s,
         // Never the import here: it writes, and the writer is waiting.
         acl_sync(false, false);
         refresh_notify_flags(false);
+        keyspace_sync(false);
     }
     if (r.index() == 1) {
         return s._writer.error(std::get<1>(r));
@@ -4550,7 +5227,7 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::found_catalog(session& s)
     -> std::optional<std::string> {
     std::set<node_id_type> nodes;
-    for (const auto& r : _data.all_routes()) {
+    for (const auto& r : data().all_routes()) {
         nodes.insert(r.voters().begin(), r.voters().end());
     }
     if (nodes.empty()) {
@@ -4574,7 +5251,7 @@ auto redis_front_end<Host, Logger, Metrics>::found_catalog(session& s)
     if (voters.size() % 2 == 0) {
         voters.pop_back();
     }
-    const auto self = node_id_traits<node_id_type>::to_text(_data.self());
+    const auto self = node_id_traits<node_id_type>::to_text(data().self());
     const auto missed = cat.found(voters, self);
     if (missed.size() * 2 >= voters.size()) {
         std::string names;
@@ -4652,7 +5329,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_format(session& s, const res
         const auto entry =
             encode_redis_kv_command(redis_kv_format_gate_command{cmd._argv[3], *level});
         try {
-            auto future = _data.propose(cmd._argv[3], entry, _config._command_timeout);
+            auto future = data().propose(cmd._argv[3], entry, _config._command_timeout);
             if (!future.wait(_config._command_timeout)) {
                 return s._writer.error("ERR timeout proposing the format gate");
             }
@@ -4682,12 +5359,12 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
                                std::to_string(k_redis_typed_values_level) + " and " +
                                std::to_string(k_redis_format_level));
     }
-    auto routes = _data.all_routes();
+    auto routes = data().all_routes();
     if (routes.empty()) {
         return s._writer.error("ERR KYTHIRA.FORMAT routing is still loading, retry");
     }
     // 1. Every node with a replica of any group, and this one.
-    std::set<node_id_type> nodes{_data.self()};
+    std::set<node_id_type> nodes{data().self()};
     for (const auto& r : routes) {
         nodes.insert(r.voters().begin(), r.voters().end());
         nodes.insert(r.learners().begin(), r.learners().end());
@@ -4695,7 +5372,7 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
     std::vector<std::string> behind;
     for (const auto& n : nodes) {
         const auto have =
-            n == _data.self() ? std::optional(reported_format_level()) : peer_format_level(n);
+            n == data().self() ? std::optional(reported_format_level()) : peer_format_level(n);
         if (!have) {
             behind.push_back(redis_gateway_detail::describe_id(n) + " (no answer)");
         } else if (*have < level) {
@@ -4724,7 +5401,7 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
                           std::max(_config._command_timeout * 4, std::chrono::milliseconds{1000});
     for (int pass = 0; pass < 8; ++pass) {
         if (pass > 0) {
-            routes = _data.all_routes();
+            routes = data().all_routes();
         }
         bool any_new = false;
         for (const auto& r : routes) {
@@ -4732,12 +5409,12 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
                 continue;
             }
             any_new = true;
-            const std::string key = _data.key_in(r);
+            const std::string key = data().key_in(r);
             const auto entry = encode_redis_kv_command(redis_kv_format_gate_command{key, level});
             std::optional<node_id_type> to;
             while (std::chrono::steady_clock::now() < deadline) {
                 try {
-                    auto future = _data.propose(key, entry, _config._command_timeout);
+                    auto future = data().propose(key, entry, _config._command_timeout);
                     if (future.wait(_config._command_timeout)) {
                         (void)std::move(future).get();
                         gated.insert(r.group_id());
@@ -4749,9 +5426,9 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
                     to.reset();
                 }
                 if (!to) {
-                    to = _data.leader_of(key);
+                    to = data().leader_of(key);
                 }
-                if (to && *to != _data.self()) {
+                if (to && *to != data().self()) {
                     auto reply =
                         call_peer(*to, {"KYTHIRA.FORMAT", "GATE", std::to_string(level), key});
                     if (reply && reply->rfind("+OK", 0) == 0) {
@@ -4795,7 +5472,7 @@ auto redis_front_end<Host, Logger, Metrics>::format_upgrade(session& s, std::uin
     while (!waiting.empty() && std::chrono::steady_clock::now() < deadline) {
         for (auto it = waiting.begin(); it != waiting.end();) {
             std::optional<std::string> status;
-            if (*it == _data.self()) {
+            if (*it == data().self()) {
                 status = format_status_text();
             } else {
                 status = call_peer(*it, {"KYTHIRA.FORMAT", "STATUS"});
@@ -4866,7 +5543,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
         std::optional<group_id_type> group;
         bool split = false;
         for (const auto& k : keys) {
-            auto desc = _data.route(k);
+            auto desc = data().route(k);
             if (!desc) {
                 return s._writer.error("ERR no shard owns this key");
             }
@@ -4884,7 +5561,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
     // No replica here (a front end without data, task 16): the record goes
     // to the data node over KYTHIRA.DATA PROPOSE, where apply() refuses it
     // before the gate as it would locally.
-    const bool remote = _data.remote_for(key);
+    const bool remote = data().remote_for(key);
     if (!remote) {
         auto* node = locate(key, error, forward_to);
         if (node != nullptr && !node->is_leader()) {
@@ -4952,7 +5629,7 @@ auto redis_front_end<Host, Logger, Metrics>::propose_exec(
     } else {
         ++_stats._writes;
         emit("redis.writes", name);
-        if (auto desc = _data.route(key)) {
+        if (auto desc = data().route(key)) {
             if (id == redis_command_id::getdel) {
                 forget_lru(desc->group_id(), key);
             } else {
@@ -5420,7 +6097,7 @@ auto redis_front_end<Host, Logger, Metrics>::cross_group_exec(session& s, redis_
             }
             ++_stats._writes;
             for (const auto& [key, entry] : view.writes()) {
-                if (auto desc = _data.route(key)) {
+                if (auto desc = data().route(key)) {
                     if (entry) {
                         touch_lru(desc->group_id(), key);
                     } else {
@@ -5520,7 +6197,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_key_read(session& s, std::st
         }
         touched += present ? 1 : 0;
         if (present && upper == "TOUCH") {
-            if (auto desc = _data.route(key)) {
+            if (auto desc = data().route(key)) {
                 touch_lru(desc->group_id(), key);
             }
         }
@@ -6047,10 +6724,10 @@ auto redis_front_end<Host, Logger, Metrics>::cursor_index_of(const node_id_type&
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::node_of_cursor_index(std::uint16_t index)
     -> std::optional<node_id_type> {
-    if (cursor_index_of(_data.self()) == index) {
-        return _data.self();
+    if (cursor_index_of(data().self()) == index) {
+        return data().self();
     }
-    for (const auto& r : _data.all_routes()) {
+    for (const auto& r : data().all_routes()) {
         for (const auto& n : r.voters()) {
             if (cursor_index_of(n) == index) {
                 return n;
@@ -6086,7 +6763,7 @@ auto redis_front_end<Host, Logger, Metrics>::keep_cursor(scan_cursor c, std::uin
         }
         _cursors.erase(oldest);
     }
-    return redis_cursor_make(cursor_index_of(_data.self()), id);
+    return redis_cursor_make(cursor_index_of(data().self()), id);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -6126,7 +6803,7 @@ auto redis_front_end<Host, Logger, Metrics>::forward_cursor(session& s, std::uin
         return invalid;  // one hop: the issuer never forwards again
     }
     const auto node = node_of_cursor_index(redis_cursor_index(cursor));
-    if (!node || *node == _data.self()) {
+    if (!node || *node == data().self()) {
         return invalid;
     }
     std::vector<std::string> argv{"KYTHIRA.CURSOR", s._identity->_user};
@@ -6153,11 +6830,11 @@ auto redis_front_end<Host, Logger, Metrics>::fetch_page(session& s, const std::s
     const auto deadline = std::chrono::steady_clock::now() + _config._command_timeout;
     std::string last = "no reachable leader for the key's shard";
     for (;;) {
-        auto outcome = _data.page(from, to, count, skip, any_replica, now_ms(), keep);
+        auto outcome = data().page(from, to, count, skip, any_replica, now_ms(), keep);
         if (outcome._status == redis_data_status::ok) {
             return std::move(outcome._page);
         }
-        if (outcome._leader && *outcome._leader != _data.self()) {
+        if (outcome._leader && *outcome._leader != data().self()) {
             auto reply = forward_argv({"KYTHIRA.DATA", "PAGE", from, to ? "1" : "0",
                                        to.value_or(""), std::to_string(count), std::to_string(skip),
                                        filter._pattern, filter._type, identity._user},
@@ -6219,7 +6896,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_page(session& s,
         return redis_gateway_detail::scan_verdict(*identity, filter, key, type);
     };
     const std::optional<std::string> to = a[3] == "1" ? std::optional(a[4]) : std::nullopt;
-    auto outcome = _data.page(
+    auto outcome = data().page(
         a[2], to, static_cast<std::size_t>(*count), static_cast<std::size_t>(*skip),
         _config._read_consistency == redis_read_consistency::any_replica, now_ms(), keep);
     if (outcome._status != redis_data_status::ok) {
@@ -6343,9 +7020,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
             return redis_gateway_detail::scan_reply(s._writer, 0, {});
         }
         state._user = identity._user;
-        std::tie(state._from, state._to) = _data.prefix_positions(prefix);
+        std::tie(state._from, state._to) = data().prefix_positions(prefix);
     } else {
-        if (redis_cursor_index(*cursor) != cursor_index_of(_data.self())) {
+        if (redis_cursor_index(*cursor) != cursor_index_of(data().self())) {
             return forward_cursor(s, *cursor, cmd);
         }
         auto found = find_cursor(*cursor, identity._user);
@@ -6415,7 +7092,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_member_scan(session& s, std:
         const auto& user = s._identity->_user;
         scan_cursor state;
         if (*cursor != 0) {
-            if (redis_cursor_index(*cursor) != cursor_index_of(_data.self())) {
+            if (redis_cursor_index(*cursor) != cursor_index_of(data().self())) {
                 return forward_cursor(s, *cursor, cmd);
             }
             auto found = find_cursor(*cursor, user);
@@ -6532,7 +7209,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_keys(session& s, const resp_
     }
     redis_scan_filter filter{cmd._argv[1], {}};
     const auto prefix = redis_glob_literal_prefix(filter._pattern);
-    auto [from, to] = _data.prefix_positions(prefix);
+    auto [from, to] = data().prefix_positions(prefix);
     std::vector<std::string> keys;
     for (;;) {
         std::string error;
@@ -6582,7 +7259,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_randomkey(session& s) -> std
     std::vector<candidate> groups;
     std::uint64_t total = 0;
     const redis_scan_filter all;
-    for (const auto& r : _data.all_routes()) {
+    for (const auto& r : data().all_routes()) {
         candidate c{r.range()._start.value_or(std::string{}), 0};
         std::string error;
         auto page = fetch_page(s, c._from, std::nullopt, 0, 0, all, error);
@@ -6753,14 +7430,14 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete(session& s, const std:
                                                           const std::optional<std::string>& hi,
                                                           std::uint64_t& deleted,
                                                           std::string& error) -> bool {
-    if (_data.keyspace() != redis_keyspace::ordered) {
+    if (data().keyspace() != redis_keyspace::ordered) {
         return range_delete_slots(s, lo, hi, deleted, error);
     }
     const auto max_keys = std::max<std::uint32_t>(_config._range_delete_keys, 1);
     std::string from = lo;
     const auto end_of =
         [this](const std::string& key) -> std::optional<std::optional<std::string>> {
-        auto desc = _data.route(key);
+        auto desc = data().route(key);
         if (!desc) {
             return std::nullopt;
         }
@@ -6818,12 +7495,12 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_slots(
     const auto max_keys = std::max<std::uint32_t>(_config._range_delete_keys, 1);
     std::string position;
     for (;;) {
-        auto route = _data.route_at(position);
+        auto route = data().route_at(position);
         if (!route) {
             error = s._writer.error("ERR no shard owns this key");
             return false;
         }
-        const auto at = _data.key_in(*route);
+        const auto at = data().key_in(*route);
         for (;;) {
             auto page = range_delete_page(s, at, lo, hi, error);
             if (!page) {
@@ -6836,7 +7513,7 @@ auto redis_front_end<Host, Logger, Metrics>::range_delete_slots(
                 break;
             }
         }
-        const auto now = _data.route_at(position);
+        const auto now = data().route_at(position);
         const auto end = now ? now->range()._end : route->range()._end;
         if (!end || *end <= position) {
             return true;
@@ -6930,12 +7607,12 @@ auto redis_front_end<Host, Logger, Metrics>::fetch_usage(session& s, const std::
     const auto deadline = std::chrono::steady_clock::now() + _config._command_timeout;
     std::string last = "no reachable leader for the key's shard";
     for (;;) {
-        auto outcome = _data.usage(from, to, k_usage_page_keys, any_replica, now_ms(), depth, delim,
-                                   k_usage_max_buckets, keep);
+        auto outcome = data().usage(from, to, k_usage_page_keys, any_replica, now_ms(), depth,
+                                    delim, k_usage_max_buckets, keep);
         if (outcome._status == redis_data_status::ok) {
             return std::move(outcome._page);
         }
-        if (outcome._leader && *outcome._leader != _data.self() && !s._internal) {
+        if (outcome._leader && *outcome._leader != data().self() && !s._internal) {
             auto reply =
                 forward_argv({"KYTHIRA.DATA", "USAGE", from, to ? "1" : "0", to.value_or(""),
                               std::to_string(depth), delim, identity._user, "0"},
@@ -6987,9 +7664,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_usage(session& s,
     };
     const std::optional<std::string> to = a[3] == "1" ? std::optional(a[4]) : std::nullopt;
     auto outcome =
-        _data.usage(a[2], to, k_usage_page_keys,
-                    _config._read_consistency == redis_read_consistency::any_replica, now_ms(),
-                    static_cast<std::size_t>(*depth), a[6], k_usage_max_buckets, keep);
+        data().usage(a[2], to, k_usage_page_keys,
+                     _config._read_consistency == redis_read_consistency::any_replica, now_ms(),
+                     static_cast<std::size_t>(*depth), a[6], k_usage_max_buckets, keep);
     if (outcome._status != redis_data_status::ok) {
         return s._writer.error("ERR shard has no reachable leader, retry");
     }
@@ -7030,7 +7707,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_usage(session& s, const resp
             return s._writer.error("ERR syntax error");
         }
     }
-    if (!prefix.empty() && _data.keyspace() != redis_keyspace::ordered) {
+    if (!prefix.empty() && data().keyspace() != redis_keyspace::ordered) {
         // A prefix's keys are spread over every slot, and a usage page
         // sums the keys it walks: there is no prefix range to walk.
         return s._writer.error("ERR KYTHIRA.USAGE with a prefix needs the ordered keyspace");
@@ -7487,7 +8164,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_block_data(session& s, const
     const auto& key = cmd._argv[2];
     redis_data_status status{};
     std::optional<node_id_type> leader;
-    auto* node = _data.local().replica_for(key, status, leader);
+    auto* node = data().local().replica_for(key, status, leader);
     if (node == nullptr || !node->is_leader()) {
         return s._writer.error("ERR not the leader of the key's group, retry");
     }
@@ -7543,14 +8220,14 @@ auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vecto
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::block_endpoint() -> std::optional<std::string> {
     if (_resolver) {
-        if (auto e = _resolver(_data.self())) {
+        if (auto e = _resolver(data().self())) {
             return e;
         }
     }
     if (!_config._advertise_address.empty()) {
         return _config._advertise_address;
     }
-    if (auto a = _data.address_of(_data.self())) {
+    if (auto a = data().address_of(data().self())) {
         return a;
     }
     if (_self_address) {
@@ -7608,10 +8285,10 @@ auto redis_front_end<Host, Logger, Metrics>::send_watch(const std::string& key,
         return false;
     }
     const auto lease = _config._block_watch_lease;
-    if (leader == _data.self() && !_data.remote_for(key)) {
+    if (leader == data().self() && !data().remote_for(key)) {
         redis_data_status status{};
         std::optional<node_id_type> hint;
-        auto* node = _data.local().replica_for(key, status, hint);
+        auto* node = data().local().replica_for(key, status, hint);
         if (node == nullptr || !node->is_leader()) {
             return false;
         }
@@ -7750,7 +8427,7 @@ auto redis_front_end<Host, Logger, Metrics>::blocking_loop() -> void {
         std::vector<std::pair<std::string, watch_registration>> registered;
         std::vector<std::string> unregistered;
         for (const auto& key : keys) {
-            const auto leader = _data.leader_of(key);
+            const auto leader = data().leader_of(key);
             if (!leader) {
                 unregistered.push_back(key);
                 continue;
@@ -8215,7 +8892,7 @@ auto redis_front_end<Host, Logger, Metrics>::cross_shard_script(
                     } else {
                         ++_stats._deletes;
                     }
-                    if (auto desc = _data.route(key)) {
+                    if (auto desc = data().route(key)) {
                         if (entry) {
                             touch_lru(desc->group_id(), key);
                         } else {
@@ -8265,7 +8942,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
         // run here inside a transaction (task 27).
         std::optional<group_id_type> group;
         for (const auto& k : keys) {
-            auto desc = _data.route(k);
+            auto desc = data().route(k);
             if (!desc) {
                 return s._writer.error("ERR no shard owns this key");
             }
@@ -8316,7 +8993,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
         hop._argv.insert(hop._argv.end(), args.begin(), args.end());
         std::string error;
         std::optional<node_id_type> forward_to;
-        if (!_data.remote_for(key)) {
+        if (!data().remote_for(key)) {
             auto* node = locate(key, error, forward_to);
             if (node != nullptr && !node->is_leader()) {
                 forward_to = node->known_leader();
@@ -9143,12 +9820,12 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_peers() -> std::vector<std::
         }
     }
     std::set<node_id_type> nodes;
-    for (const auto& r : _data.all_routes()) {
+    for (const auto& r : data().all_routes()) {
         nodes.insert(r.voters().begin(), r.voters().end());
         nodes.insert(r.learners().begin(), r.learners().end());
     }
     for (const auto& n : nodes) {
-        if (n == _data.self()) {
+        if (n == data().self()) {
             continue;
         }
         if (auto e = forward_endpoint(n)) {
@@ -9323,9 +10000,9 @@ auto redis_front_end<Host, Logger, Metrics>::shard_subscription(session& s, bool
         if (a.size() < 2) {
             return s._writer.error("ERR wrong number of arguments for 'ssubscribe' command");
         }
-        const auto group = _data.group_of(redis_notify::shard_route(a[1]));
+        const auto group = data().group_of(redis_notify::shard_route(a[1]));
         for (std::size_t i = 1; i < a.size(); ++i) {
-            if (_data.group_of(redis_notify::shard_route(a[i])) != group) {
+            if (data().group_of(redis_notify::shard_route(a[i])) != group) {
                 return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
             }
             if (!redis_acl::channel_permitted(id, a[i])) {
@@ -9371,15 +10048,15 @@ auto redis_front_end<Host, Logger, Metrics>::spublish(session& s, const std::str
         if (attempt != 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
-        const auto leader = _data.leader_of(redis_notify::shard_route(channel));
+        const auto leader = data().leader_of(redis_notify::shard_route(channel));
         if (!leader) {
             continue;
         }
-        if (*leader == _data.self() && !_data.remote_for(redis_notify::shard_route(channel))) {
+        if (*leader == data().self() && !data().remote_for(redis_notify::shard_route(channel))) {
             redis_data_status status{};
             std::optional<node_id_type> hint;
             auto* node =
-                _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
+                data().local().replica_for(redis_notify::shard_route(channel), status, hint);
             if (node == nullptr || !node->is_leader()) {
                 continue;
             }
@@ -9441,7 +10118,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_shard_data(session& s, const
     const auto& channel = cmd._argv[2];
     redis_data_status status{};
     std::optional<node_id_type> hint;
-    auto* node = _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
+    auto* node = data().local().replica_for(redis_notify::shard_route(channel), status, hint);
     if (node == nullptr || !node->is_leader()) {
         return s._writer.error("ERR not the leader of the channel's group, retry");
     }
@@ -9475,16 +10152,16 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::shard_register(const std::string& channel,
                                                             std::size_t count) -> bool {
     const auto endpoint = block_endpoint();
-    const auto leader = _data.leader_of(redis_notify::shard_route(channel));
+    const auto leader = data().leader_of(redis_notify::shard_route(channel));
     if (!endpoint || !leader) {
         return false;
     }
     const auto lease = _config._shard_subscription_lease;
     bool ok = false;
-    if (*leader == _data.self() && !_data.remote_for(redis_notify::shard_route(channel))) {
+    if (*leader == data().self() && !data().remote_for(redis_notify::shard_route(channel))) {
         redis_data_status status{};
         std::optional<node_id_type> hint;
-        auto* node = _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
+        auto* node = data().local().replica_for(redis_notify::shard_route(channel), status, hint);
         if (node != nullptr && node->is_leader()) {
             std::lock_guard lock(_shard_mu);
             _shard_table.put(channel, *endpoint, count,
@@ -9526,7 +10203,7 @@ auto redis_front_end<Host, Logger, Metrics>::shard_renew() -> void {
         for (const auto& [channel, count] : interest) {
             auto it = _shard_regs.find(channel);
             if (it == _shard_regs.end() || it->second._count != count ||
-                _data.leader_of(redis_notify::shard_route(channel)) !=
+                data().leader_of(redis_notify::shard_route(channel)) !=
                     std::optional(it->second._leader) ||
                 now - it->second._renewed > _config._shard_subscription_lease / 3) {
                 sends.emplace_back(channel, count);
@@ -9700,7 +10377,7 @@ auto redis_front_end<Host, Logger, Metrics>::notify_committed(const std::vector<
     for (const auto& key : maybe) {
         redis_data_status status{};
         std::optional<node_id_type> hint;
-        auto* node = _data.local().replica_for(key, status, hint);
+        auto* node = data().local().replica_for(key, status, hint);
         if (node == nullptr) {
             continue;
         }
@@ -9719,7 +10396,7 @@ auto redis_front_end<Host, Logger, Metrics>::notify_gone(const group_id_type& gr
                                                          const std::vector<std::string>& keys,
                                                          std::uint32_t cls, std::string_view name)
     -> void {
-    auto* node = _data.local_replica(group);
+    auto* node = data().local_replica(group);
     if (node == nullptr || !_pubsub_outbox) {
         return;
     }

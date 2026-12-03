@@ -730,11 +730,15 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
             }
             // The host's resolver reaches a primary this host does not lead
             // through the same forward link the coordinator uses.
-            _data.host().set_txn_forwarder([this](const std::vector<std::string>& keys,
-                                                  const std::vector<std::byte>& envelope,
-                                                  std::chrono::milliseconds timeout) {
-                return txn_send(keys, envelope, timeout);
-            });
+            // (attach_keyspace already set both hosts' forwarders.)
+            if (!this->_other_data) {
+                _data.host().set_txn_forwarder(
+                    [this, frame = _data.keyspace()](const std::vector<std::string>& keys,
+                                                     const std::vector<std::byte>& envelope,
+                                                     std::chrono::milliseconds timeout) {
+                        return txn_send(frame, keys, envelope, timeout);
+                    });
+            }
             if constexpr (k_snapshot) {
                 // Under mvcc::on every plain write needs a commit timestamp;
                 // a host that does not lead the oracle asks its leader's
@@ -896,8 +900,12 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
     this->stop_blocking();
     this->stop_pubsub();
     if constexpr (k_transactional) {
-        if (_config._transactions) {
-            _data.host().set_txn_forwarder({});
+        // Both hosts' hooks, so neither resolver calls a stopped gateway.
+        _data.host().set_txn_forwarder({});
+        _data.host().set_foreign_txn({}, {});
+        if (this->_other_data) {
+            this->_other_data->host().set_txn_forwarder({});
+            this->_other_data->host().set_foreign_txn({}, {});
         }
     }
     boost::system::error_code ec;
@@ -1216,6 +1224,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
             return finish(this->handle_blocking(s, static_cast<redis_command_id>(info->id), cmd));
         }
         return finish(call_front_end(s, upper, cmd));
+    }
+    if (auto refused = this->promote_keys(s, upper, cmd)) {
+        return finish(std::move(*refused));
     }
     return finish(this->execute_command(s, upper, cmd));
 }
@@ -2273,7 +2284,7 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_topology()
                                        ._port = _tls_port != 0 ? _tls_port : _port};
     };
     const auto self_endpoint = endpoint_of(text);
-    if (this->_data.keyspace() == redis_keyspace::ordered) {
+    if (this->data().keyspace() == redis_keyspace::ordered) {
         redis_cluster::shard s;
         s._primary_id = id;
         s._primary = self_endpoint;
@@ -2315,7 +2326,7 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_topology()
         return out.str();
     };
     std::vector<redis_cluster::shard> shards;
-    for (const auto& r : this->_data.routes(shard_range<std::string>{})) {
+    for (const auto& r : this->data().routes(shard_range<std::string>{})) {
         redis_cluster::shard sh;
         sh._first = redis_slot_of_position(r._range._start.value_or(std::string{}));
         sh._last = r._range._end
@@ -2385,7 +2396,7 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
     -> std::optional<std::string> {
     const bool asking = std::exchange(s._cluster_asking, false);
     if (!_config._cluster_compat_mode || !_config._cluster_redirects || s._internal ||
-        s._in_multi || asking || this->_data.keyspace() == redis_keyspace::ordered) {
+        s._in_multi || asking || this->data().keyspace() == redis_keyspace::ordered) {
         return std::nullopt;
     }
     const auto* info = find_redis_command(upper);
@@ -2398,17 +2409,17 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
         return std::nullopt;
     }
     const std::string key(keys.front());
-    const auto route = this->_data.route(key);
+    const auto route = this->data().route(key);
     if (!route) {
         return std::nullopt;
     }
-    const auto self = this->_data.self();
+    const auto self = this->data().self();
     const auto& voters = route->voters();
     if (s._cluster_readonly && (info->flags & redis_command_flag::readonly) != 0 &&
         std::find(voters.begin(), voters.end(), self) != voters.end()) {
         return std::nullopt;
     }
-    const auto leader = this->_data.leader_of(key);
+    const auto leader = this->data().leader_of(key);
     if (!leader || *leader == self) {
         return std::nullopt;
     }
@@ -2540,7 +2551,7 @@ auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::strin
             slot < 0 || slot >= redis_cluster::k_slots) {
             return s._writer.error("ERR Invalid slot");
         }
-        if (this->_data.keyspace() == redis_keyspace::ordered) {
+        if (this->data().keyspace() == redis_keyspace::ordered) {
             // The ordered keyspace keeps a slot's keys spread over every
             // group; counting them is a full scan, which a client's routine
             // call must not start. The slot keyspace answers from one group.

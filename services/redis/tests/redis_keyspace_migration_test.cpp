@@ -1,0 +1,579 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+/// The keyspace migration on a running cluster (.kiro/specs/
+/// redis-general-data-types/ task 33, Requirement 34.4): every node runs
+/// the ordered and the slot keyspace's hosts, `KYTHIRA.KEYSPACE MIGRATE`
+/// founds the target's groups and switches commands to it, each key moves
+/// in one transaction (by a command touching it, or by the copier), the
+/// cut-over retires the source's groups, and the same procedure runs back.
+
+#define BOOST_TEST_MODULE redis_keyspace_migration_test
+#include <boost/test/unit_test.hpp>
+
+#include "multi_raft_test_fabric.hpp"
+
+#include <raft/console_logger.hpp>
+#include <raft/future_default.hpp>
+#include <raft/metrics.hpp>
+#include <raft/multi_raft_impl.hpp>
+#include <raft/persistence.hpp>
+#include <raft/txn_state_machine.hpp>
+
+#include <kythira/redis/redis_catalog_group.hpp>
+#include <kythira/redis/redis_gateway_impl.hpp>
+#include <kythira/redis/redis_kv_state_machine.hpp>
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <folly/init/Init.h>
+#endif
+
+#include <boost/asio.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+namespace {
+struct folly_init_fixture {
+    folly_init_fixture() {
+        int argc = 1;
+        char* argv_data[] = {const_cast<char*>("redis_keyspace_migration_test"), nullptr};
+        char** argv = argv_data;
+        _init = std::make_unique<folly::Init>(&argc, &argv);
+    }
+    std::unique_ptr<folly::Init> _init;
+};
+}  // namespace
+BOOST_GLOBAL_FIXTURE(folly_init_fixture);
+#endif
+
+using namespace std::chrono_literals;
+namespace {
+
+using kythira::testing::fabric_client;
+using kythira::testing::fabric_server;
+using kythira::testing::message_fabric;
+
+using key_type = std::string;
+using group_id_type = std::uint64_t;
+using node_id_t = std::uint64_t;
+
+using kv_type = kythira::redis_kv_state_machine<std::uint64_t>;
+using txn_sm_type =
+    kythira::transactional_state_machine<kv_type, key_type, kythira::redis_kv_partitioner>;
+
+struct host_types {
+    using future_type = kythira::future_default<std::vector<std::byte>>;
+    using promise_type = kythira::promise_default<std::vector<std::byte>>;
+    using try_type = kythira::try_default<std::vector<std::byte>>;
+    using node_id_type = std::uint64_t;
+    using term_id_type = std::uint64_t;
+    using log_index_type = std::uint64_t;
+    using group_id_type = std::uint64_t;
+    using serialized_data_type = std::vector<std::byte>;
+    using serializer_type = kythira::json_rpc_serializer<serialized_data_type>;
+    using network_client_type = fabric_client;
+    using network_server_type = fabric_server;
+    using persistence_engine_type =
+        kythira::memory_persistence_engine<node_id_type, term_id_type, log_index_type>;
+    using logger_type = kythira::console_logger;
+    using metrics_type = kythira::noop_metrics;
+    using membership_manager_type = kythira::default_membership_manager<node_id_type>;
+    using state_machine_type = txn_sm_type;
+    using configuration_type = kythira::raft_configuration;
+    using log_entry_type = kythira::log_entry<term_id_type, log_index_type>;
+    using cluster_configuration_type = kythira::cluster_configuration<node_id_type>;
+    using snapshot_type = kythira::snapshot<node_id_type, term_id_type, log_index_type>;
+    using request_vote_request_type =
+        kythira::request_vote_request<node_id_type, term_id_type, log_index_type, group_id_type>;
+    using request_vote_response_type = kythira::request_vote_response<term_id_type, group_id_type>;
+    using append_entries_request_type =
+        kythira::append_entries_request<node_id_type, term_id_type, log_index_type, log_entry_type,
+                                        group_id_type>;
+    using append_entries_response_type =
+        kythira::append_entries_response<term_id_type, log_index_type, group_id_type>;
+    using install_snapshot_request_type =
+        kythira::install_snapshot_request<node_id_type, term_id_type, log_index_type,
+                                          group_id_type>;
+    using install_snapshot_response_type =
+        kythira::install_snapshot_response<term_id_type, group_id_type>;
+};
+
+using host_type = kythira::multi_raft<host_types, key_type, group_id_type>;
+using config_type = kythira::multi_raft_config<host_types, key_type, group_id_type>;
+using descriptor_type = kythira::shard_descriptor<group_id_type, key_type, node_id_t>;
+using gateway_type =
+    kythira::redis_gateway<host_type, kythira::console_logger, kythira::noop_metrics>;
+
+namespace cat = kythira::redis_catalog;
+using catalog_types =
+    cat::group_types<node_id_t, fabric_client, fabric_server, host_types::persistence_engine_type>;
+using catalog_type = cat::catalog_group_impl<catalog_types>;
+constexpr group_id_type k_catalog_group = 999;
+
+constexpr std::uint32_t k_kdf_iters = 1000;
+constexpr node_id_t k_nodes = 3;
+using ks = kythira::redis_keyspace;
+
+auto user_line(const std::string& name, const std::string& rest) -> std::string {
+    return "user " + name + " " + kythira::redis_acl::hash_secret(name + "-secret", k_kdf_iters) +
+           " " + rest + "\n";
+}
+
+auto acl_text() -> std::string {
+    return user_line("ops", "admin * allchannels") + user_line("farm", "read_write * allchannels") +
+           "user kythira-internal " +
+           kythira::redis_acl::hash_secret("internal-secret", k_kdf_iters) + " read_write *\n";
+}
+
+auto encode(const std::vector<std::string>& argv) -> std::string {
+    std::string out = "*" + std::to_string(argv.size()) + "\r\n";
+    for (const auto& a : argv) {
+        out += "$" + std::to_string(a.size()) + "\r\n" + a + "\r\n";
+    }
+    return out;
+}
+
+class resp_client {
+public:
+    explicit resp_client(std::uint16_t port) : _socket(_io) {
+        _socket.connect({boost::asio::ip::make_address("127.0.0.1"), port});
+        _socket.non_blocking(true);
+    }
+
+    auto send(const std::vector<std::string>& argv) -> void {
+        _socket.non_blocking(false);
+        boost::asio::write(_socket, boost::asio::buffer(encode(argv)));
+        _socket.non_blocking(true);
+    }
+
+    /// The next reply or push, or nullopt after `wait`; throws once the
+    /// server has closed the connection.
+    auto read(std::chrono::milliseconds wait = 5s) -> std::optional<std::string> {
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        std::size_t len = 0;
+        while ((len = kythira::resp_reply_length(_buffer)) == 0) {
+            std::array<char, 65536> chunk{};
+            boost::system::error_code ec;
+            const auto n = _socket.read_some(boost::asio::buffer(chunk), ec);
+            if (ec == boost::asio::error::would_block) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return std::nullopt;
+                }
+                std::this_thread::sleep_for(5ms);
+                continue;
+            }
+            if (ec) {
+                throw std::runtime_error("connection closed: " + ec.message());
+            }
+            _buffer.append(chunk.data(), n);
+        }
+        auto reply = _buffer.substr(0, len);
+        _buffer.erase(0, len);
+        return reply;
+    }
+
+    auto call(const std::vector<std::string>& argv) -> std::string {
+        send(argv);
+        auto r = read(10s);
+        if (!r) {
+            throw std::runtime_error("no reply to " + argv.front());
+        }
+        return *r;
+    }
+
+    /// Whether the server closes the connection within `wait`.
+    auto closed_within(std::chrono::milliseconds wait) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + wait;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                (void)read(100ms);
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    boost::asio::io_context _io;
+    boost::asio::ip::tcp::socket _socket;
+    std::string _buffer;
+};
+
+auto bulk(const std::string& s) -> std::string {
+    return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n";
+}
+
+auto arr(std::initializer_list<std::string> elems) -> std::string {
+    std::string out = "*" + std::to_string(elems.size()) + "\r\n";
+    for (const auto& e : elems) {
+        out += e;
+    }
+    return out;
+}
+
+auto has(const std::string& text, const std::string& part) -> bool {
+    return text.find(part) != std::string::npos;
+}
+
+/// Three data nodes, each with an ordered host (groups 1 and 2, cut at
+/// "m") and an empty slot host on a fabric of its own, a catalog replica,
+/// and a co-located gateway with transactions on that started in the
+/// ordered keyspace.
+class cluster {
+public:
+    cluster() {
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            _acls.push_back(std::make_unique<kythira::redis_acl>());
+            _acls.back()->reload(acl_text());
+            _ordered.push_back(std::make_unique<host_type>(make_config(id, ks::ordered)));
+            _slot.push_back(std::make_unique<host_type>(make_config(id, ks::slot)));
+            for (const auto& d : founding_groups()) {
+                _ordered.back()->create_group(d);
+            }
+        }
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            _ordered[id - 1]->start();
+            _slot[id - 1]->start();
+            cat::group_options o;
+            o._election_timeout_min = 300ms;
+            o._election_timeout_max = 600ms;
+            o._heartbeat_interval = 50ms;
+            o._log_level = kythira::log_level::warning;
+            _catalogs.push_back(std::make_shared<catalog_type>(
+                id, k_catalog_group, fabric_client{_catalog_fabric, id},
+                fabric_server{_catalog_fabric, id},
+                [](std::uint64_t) { return host_types::persistence_engine_type{}; },
+                [](std::uint64_t) -> std::optional<descriptor_type> { return std::nullopt; }, o));
+            _catalogs.back()->start();
+        }
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            kythira::redis_gateway_config cfg;
+            cfg._listen = "127.0.0.1:0";
+            cfg._internal_secret = "internal-secret";
+            cfg._io_threads = 1;
+            cfg._worker_threads = 4;
+            cfg._command_timeout = 3000ms;
+            cfg._allow_plaintext_forwarding = true;
+            cfg._immutable_values = false;
+            cfg._transactions = true;
+            cfg._keyspace = ks::ordered;
+            cfg._catalog = _catalogs[id - 1];
+            cfg._catalog_peers = [this, id] {
+                std::vector<std::string> out;
+                for (node_id_t other = 1; other <= k_nodes; ++other) {
+                    if (other != id) {
+                        out.push_back("127.0.0.1:" + std::to_string(port(other)));
+                    }
+                }
+                return out;
+            };
+            _gateways.push_back(std::make_unique<gateway_type>(
+                *_ordered[id - 1], *_acls[id - 1], _logger, _metrics, cfg,
+                [this](const node_id_t& to) -> std::optional<std::string> {
+                    if (to < 1 || to > _gateways.size() || !_gateways[to - 1]) {
+                        return std::nullopt;
+                    }
+                    return "127.0.0.1:" + std::to_string(_gateways[to - 1]->port());
+                }));
+            _gateways.back()->attach_keyspace(*_slot[id - 1], ks::slot);
+        }
+        for (auto& g : _gateways) {
+            g->start();
+        }
+        _running = true;
+        for (std::size_t i = 0; i < k_nodes; ++i) {
+            _drivers.emplace_back(
+                [this, o = _ordered[i].get(), s = _slot[i].get(), c = _catalogs[i].get()] {
+                    while (_running.load()) {
+                        o->tick();
+                        s->tick();
+                        c->tick();
+                        std::this_thread::sleep_for(5ms);
+                    }
+                });
+        }
+        BOOST_REQUIRE(
+            await([&] { return leader_of(ks::ordered, 1) && leader_of(ks::ordered, 2); }, 20s));
+        auto ops = client(1, "ops");
+        std::string r;
+        for (int attempt = 0; attempt < 50 && r != "+OK\r\n"; ++attempt) {
+            r = ops->call({"KYTHIRA.FORMAT", "UPGRADE",
+                           std::to_string(kythira::redis_catalog::k_redis_catalog_level)});
+            if (r != "+OK\r\n") {
+                std::this_thread::sleep_for(100ms);
+            }
+        }
+        BOOST_REQUIRE_EQUAL(r, "+OK\r\n");
+    }
+
+    ~cluster() {
+        _running = false;
+        for (auto& t : _drivers) {
+            t.join();
+        }
+        for (auto& g : _gateways) {
+            g->stop();
+        }
+        for (auto& c : _catalogs) {
+            c->stop();
+        }
+        for (std::size_t i = 0; i < k_nodes; ++i) {
+            _ordered[i]->stop();
+            _slot[i]->stop();
+        }
+    }
+
+    cluster(const cluster&) = delete;
+    auto operator=(const cluster&) -> cluster& = delete;
+
+    [[nodiscard]] auto port(node_id_t id) -> std::uint16_t { return _gateways.at(id - 1)->port(); }
+    [[nodiscard]] auto host(ks k, node_id_t id) -> host_type& {
+        return k == ks::ordered ? *_ordered.at(id - 1) : *_slot.at(id - 1);
+    }
+    [[nodiscard]] auto gateway(node_id_t id) -> gateway_type& { return *_gateways.at(id - 1); }
+
+    [[nodiscard]] auto leader_of(ks k, group_id_type g) -> node_id_t {
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            auto* n = host(k, id).group_node(g);
+            if (n != nullptr && n->is_leader()) {
+                return id;
+            }
+        }
+        return 0;
+    }
+
+    auto await(const std::function<bool()>& f, std::chrono::milliseconds budget) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (f()) {
+                return true;
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+        return f();
+    }
+
+    auto client(node_id_t id, const std::string& user = "farm") -> std::unique_ptr<resp_client> {
+        auto c = std::make_unique<resp_client>(port(id));
+        BOOST_REQUIRE_EQUAL(c->call({"AUTH", user, user + "-secret"}), "+OK\r\n");
+        return c;
+    }
+
+    /// Each gateway's maintenance pass: the copier, then the cut-over check.
+    void maintain() {
+        for (auto& g : _gateways) {
+            (void)g->run_maintenance();
+        }
+    }
+
+    /// Runs the copiers until `STATUS` on node 1 reports `active:<k>` with
+    /// no migration left.
+    auto finish(ks k) -> bool {
+        auto ops = client(1, "ops");
+        const std::string want =
+            std::string("active:") + std::string(kythira::redis_keyspace_name(k));
+        return await(
+            [&] {
+                maintain();
+                const auto st = ops->call({"KYTHIRA.KEYSPACE", "STATUS"});
+                return has(st, want) && has(st, "state:idle");
+            },
+            60s);
+    }
+
+    /// Keys the given host's local replicas hold, over every group.
+    auto keys_in(ks k, node_id_t id) -> std::size_t {
+        std::size_t n = 0;
+        for (const auto g : host(k, id).group_ids()) {
+            n +=
+                host(k, id)
+                    .with_group_state_machine(
+                        g, [](auto& sm, const auto&) { return sm.inner().approximate_key_count(); })
+                    .value_or(0);
+        }
+        return n;
+    }
+
+private:
+    static auto founding_groups() -> std::vector<descriptor_type> {
+        const std::vector<node_id_t> voters{1, 2, 3};
+        return {
+            descriptor_type{._group_id = 1,
+                            ._range = kythira::shard_range<key_type>{._start = std::nullopt,
+                                                                     ._end = key_type{"m"}},
+                            ._epoch = kythira::shard_epoch{},
+                            ._voters = voters},
+            descriptor_type{._group_id = 2,
+                            ._range = kythira::shard_range<key_type>{._start = key_type{"m"},
+                                                                     ._end = std::nullopt},
+                            ._epoch = kythira::shard_epoch{},
+                            ._voters = voters},
+        };
+    }
+
+    auto make_config(node_id_t id, ks k) -> config_type {
+        auto& fabric = k == ks::ordered ? _ordered_fabric : _slot_fabric;
+        config_type cfg{
+            .node_id = id,
+            .network_client = fabric_client{fabric, id},
+            .network_server = fabric_server{fabric, id},
+            .store_factory =
+                [](const group_id_type&) { return host_types::persistence_engine_type{}; },
+        };
+        cfg.config._election_timeout_min = 300ms;
+        cfg.config._election_timeout_max = 600ms;
+        cfg.config._heartbeat_interval = 50ms;
+        cfg.hibernation = kythira::hibernation_mode::off;
+        cfg.executor_stripes = 2;
+        cfg.automatic_split_merge_enabled = false;
+        cfg.resolver_interval = 200ms;
+        cfg.partitioner =
+            kythira::make_partitioner<key_type>(kythira::redis_kv_partitioner{._keyspace = k});
+        if (k != ks::ordered) {
+            cfg.routing_key = [k](const key_type& key) {
+                return kythira::redis_routing_key(k, key);
+            };
+            cfg.state_machine_factory = [k](const group_id_type&) {
+                return txn_sm_type(kv_type(k), kythira::redis_kv_partitioner{._keyspace = k});
+            };
+        }
+        cfg.logger_factory = [](const group_id_type&) {
+            return kythira::console_logger{kythira::log_level::warning};
+        };
+        return cfg;
+    }
+
+    message_fabric _ordered_fabric{8};
+    message_fabric _slot_fabric{8};
+    message_fabric _catalog_fabric{4};
+    std::vector<std::shared_ptr<catalog_type>> _catalogs;
+    std::vector<std::unique_ptr<kythira::redis_acl>> _acls;
+    kythira::console_logger _logger{kythira::log_level::warning};
+    kythira::noop_metrics _metrics;
+    std::vector<std::unique_ptr<host_type>> _ordered;
+    std::vector<std::unique_ptr<host_type>> _slot;
+    std::vector<std::unique_ptr<gateway_type>> _gateways;
+    std::vector<std::thread> _drivers;
+    std::atomic<bool> _running{false};
+};
+
+/// What each test writes, and checks after every step.
+void write_data(resp_client& c, int n) {
+    for (int i = 0; i < n; ++i) {
+        BOOST_REQUIRE_EQUAL(c.call({"SET", "k" + std::to_string(i), "v" + std::to_string(i)}),
+                            "+OK\r\n");
+    }
+    BOOST_REQUIRE_EQUAL(c.call({"HSET", "h", "f1", "a", "f2", "b"}), ":2\r\n");
+    BOOST_REQUIRE_EQUAL(c.call({"RPUSH", "l", "x", "y", "z"}), ":3\r\n");
+    BOOST_REQUIRE_EQUAL(c.call({"SET", "ttl", "t", "EX", "1000"}), "+OK\r\n");
+}
+
+void check_data(resp_client& c, int n) {
+    for (int i = 0; i < n; ++i) {
+        const auto v = "v" + std::to_string(i);
+        BOOST_CHECK_EQUAL(c.call({"GET", "k" + std::to_string(i)}),
+                          "$" + std::to_string(v.size()) + "\r\n" + v + "\r\n");
+    }
+    BOOST_CHECK_EQUAL(c.call({"HGET", "h", "f2"}), "$1\r\nb\r\n");
+    BOOST_CHECK_EQUAL(c.call({"LRANGE", "l", "0", "-1"}),
+                      "*3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nz\r\n");
+    const auto ttl = c.call({"TTL", "ttl"});
+    BOOST_CHECK(ttl.starts_with(":9") || ttl.starts_with(":1000"));
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_cluster_migrates_to_the_slot_keyspace_and_back,
+                     *boost::unit_test::timeout(300)) {
+    cluster c;
+    auto farm = c.client(1);
+    auto ops = c.client(2, "ops");
+    constexpr int n = 40;
+    write_data(*farm, n);
+
+    BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "STATUS"}), "active:ordered"));
+    BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}), "already serves"));
+    BOOST_CHECK(has(farm->call({"KYTHIRA.KEYSPACE", "STATUS"}), "NOPERM"));
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot", "GROUPS", "2"}),
+                        "+OK\r\n");
+    const auto st = ops->call({"KYTHIRA.KEYSPACE", "STATUS"});
+    BOOST_CHECK(has(st, "state:copying"));
+    BOOST_CHECK(has(st, "serving:slot"));
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        BOOST_CHECK(c.gateway(id).serving_keyspace() == ks::slot);
+        BOOST_CHECK_EQUAL(c.host(ks::slot, id).group_count(), 2u);
+    }
+
+    // Before any copier ran: a read moves its key, a write lands in the
+    // target, and every key still reads as written.
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k1"}), "$2\r\nv1\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"SET", "new", "n"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"INCR", "counter"}), ":1\r\n");
+    BOOST_CHECK(has(ops->call({"FLUSHALL"}), "TRYAGAIN"));
+    check_data(*farm, n);
+    BOOST_CHECK_GE(c.keys_in(ks::slot, 1), 4u);
+
+    BOOST_REQUIRE(c.finish(ks::slot));
+    check_data(*farm, n);
+    BOOST_CHECK_EQUAL(farm->call({"GET", "new"}), "$1\r\nn\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"INCR", "counter"}), ":2\r\n");
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        BOOST_CHECK(c.await([&] { return c.host(ks::ordered, id).group_count() == 0; }, 10s));
+        BOOST_CHECK(c.gateway(id).serving_keyspace() == ks::slot);
+        BOOST_CHECK(!c.gateway(id).moving_from());
+    }
+    BOOST_CHECK_EQUAL(c.keys_in(ks::slot, 2), static_cast<std::size_t>(n + 5));
+
+    // And back.
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}), "+OK\r\n");
+    BOOST_REQUIRE(c.finish(ks::ordered));
+    check_data(*farm, n);
+    BOOST_CHECK_EQUAL(farm->call({"INCR", "counter"}), ":3\r\n");
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        BOOST_CHECK(c.await([&] { return c.host(ks::slot, id).group_count() == 0; }, 10s));
+        BOOST_CHECK(c.gateway(id).serving_keyspace() == ks::ordered);
+    }
+    BOOST_CHECK_EQUAL(c.keys_in(ks::ordered, 3), static_cast<std::size_t>(n + 5));
+}
+
+// ABORT pauses the copier; both keyspaces keep serving, and a later
+// MIGRATE to the same target finishes the job.
+BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
+                     *boost::unit_test::timeout(300)) {
+    cluster c;
+    auto farm = c.client(3);
+    auto ops = c.client(1, "ops");
+    constexpr int n = 20;
+    write_data(*farm, n);
+    BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "no keyspace migration"));
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "+OK\r\n");
+    BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "STATUS"}), "state:paused"));
+    BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}),
+                    "migration to the slot keyspace is running"));
+    // Paused: a few keys move by use, the rest stay in the source.
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k3"}), "$2\r\nv3\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"SET", "k4", "w"}), "+OK\r\n");
+    c.maintain();
+    c.maintain();
+    BOOST_CHECK_GT(c.keys_in(ks::ordered, 1), 10u);
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
+
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
+    BOOST_REQUIRE(c.finish(ks::slot));
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"HGET", "h", "f1"}), "$1\r\na\r\n");
+}
