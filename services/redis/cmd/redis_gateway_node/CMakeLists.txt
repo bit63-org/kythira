@@ -75,8 +75,9 @@ endfunction()
 # adds a multi-versioned KV and a timestamp oracle group (task 14), each
 # off unless Kconfig turns it on explicitly; CONFIG_REDIS_GATEWAY_BLOCKING
 # (on by default) accepts the blocking list commands (redis-general-data-
-# types task 24) and CONFIG_REDIS_GATEWAY_SCRIPTING (on by default) the
-# scripting commands (task 26); IAM and the engine stack as above.
+# types task 24), CONFIG_REDIS_GATEWAY_SCRIPTING (on by default) the
+# scripting commands (task 26) and CONFIG_REDIS_GATEWAY_PUBSUB (on by
+# default) pub/sub (task 29); IAM and the engine stack as above.
 function(_kythira_redis_gateway_kconfig target scope)
     if(KCONFIG_REDIS_GATEWAY_TRANSACTIONS)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_TRANSACTIONS)
@@ -89,6 +90,9 @@ function(_kythira_redis_gateway_kconfig target scope)
     endif()
     if(KCONFIG_REDIS_GATEWAY_SCRIPTING)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_SCRIPTING)
+    endif()
+    if(KCONFIG_REDIS_GATEWAY_PUBSUB)
+        target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_PUBSUB)
     endif()
     if(_REDIS_GATEWAY_IAM)
         target_sources(${target} PRIVATE iam_auth.cpp)
