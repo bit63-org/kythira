@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 22/58 tasks complete (phase 1: 19/23, phase 2: 3/15, phase 3: 0/20)
+## Status: 23/58 tasks complete (phase 1: 19/23, phase 2: 4/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -278,15 +278,23 @@ is extended as the rest land.
     `CONFIG_REDIS_GATEWAY_BLOCKING` defaults to on (no format changes).
     `redis_blocking_unit_test`, `redis_blocking_test` (cross-node wake,
     FIFO, timeouts, disconnect, leader cut off with six clients blocked),
-    and a MULTI/commit case in `redis_gateway_txn_test`. A gateway without
-    a front end refuses them: task 24b.
+    and a MULTI/commit case in `redis_gateway_txn_test`.
 
-- [ ] 24b. Blocking through a gateway without a front end
+- [x] 24b. Blocking through a gateway without a front end
   - A gateway that calls front ends (`KYTHIRA_REDIS_ROLES` without
     `front_end`) parks the client itself and keeps one call per blocked
     client open at its pinned front end, or polls it; layer migration
     tests cover a client blocked while its front end moves
   - _Requirements: 27.1-27.4, 20_
+  - Done: it polls. The gateway parks the client and its blocking thread
+    tries the non-blocking forms through `KYTHIRA.CALL` every
+    `_block_poll_interval` (100 ms), reading `LLEN` first so an empty list
+    costs a read, not a log entry; the pinned front end may change between
+    tries, so a front end's loss is just the next try going elsewhere. A
+    front end without data registers watches at its advertised address.
+    Every retry (not the first try) now reads lengths before popping, and a
+    key whose watch cannot be registered is polled the same way. Test:
+    `redis_gateway_txn_test` `blocking_commands_on_layers_apart`.
 
 - [x] 25. Lua 5.1 overlay and sandbox
   - `vcpkg-overlays/lua51/` with deterministic number formatting, Redis's
