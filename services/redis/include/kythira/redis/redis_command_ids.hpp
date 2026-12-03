@@ -170,9 +170,10 @@ enum class redis_command_id : std::uint16_t {
     readwrite = 145,
     asking = 146,
     kythira_keyspace = 147,
+    config = 148,
 };
 
-inline constexpr std::array<redis_command_info, 147> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 148> k_redis_commands{{
     {"ACL", 142, -2, 0U, redis_acl_category::slow, 0, 0, 0, redis_command_path::admin, redis_command_status::planned, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::planned, "cluster", "3.0.0", 32, ""},
@@ -185,6 +186,7 @@ inline constexpr std::array<redis_command_info, 147> k_redis_commands{{
     {"CLIENT", 14, -2, 0U, redis_acl_category::slow | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "connection", "2.4.0", 0, ""},
     {"CLUSTER", 143, -2, 0U, redis_acl_category::slow, 0, 0, 0, redis_command_path::local, redis_command_status::planned, "cluster", "3.0.0", 32, ""},
     {"COMMAND", 17, -1, redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::slow | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "server", "2.8.13", 0, "nondeterministic_output_order"},
+    {"CONFIG", 148, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "2.0.0", 30, ""},
     {"COPY", 57, -3, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow, 1, 2, 1, redis_command_path::multi_key, redis_command_status::shipped, "generic", "6.2.0", 6, ""},
     {"DBSIZE", 19, 1, redis_command_flag::readonly | redis_command_flag::fast, redis_acl_category::keyspace | redis_acl_category::read | redis_acl_category::fast, 0, 0, 0, redis_command_path::fan_out, redis_command_status::shipped, "server", "1.0.0", 0, "request_policy:all_shards response_policy:agg_sum"},
     {"DECR", 32, 2, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "1.0.0", 3, ""},

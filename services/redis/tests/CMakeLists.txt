@@ -73,6 +73,8 @@ kythira_redis_test(multi_raft_txn_write_skew_test multi_raft_txn_write_skew_test
 kythira_redis_test(redis_acl_unit_test redis_acl_unit_test.cpp)
 # Task 29: the gateway's pub/sub tables, encodings and outbound queue.
 kythira_redis_test(redis_pubsub_unit_test redis_pubsub_unit_test.cpp)
+# Task 30: notify-keyspace-events flags and the events each record raises.
+kythira_redis_test(redis_notify_unit_test redis_notify_unit_test.cpp)
 # redis-gateway-module task 1: the log-entry and snapshot bytes of every
 # state machine the daemon can be built with, against golden/redis/.
 # The RESP-reply goldens live in the integration and txn tests below.
@@ -191,6 +193,8 @@ if(TARGET kythira_redis_lua)
 endif()
 # Task 29: classic pub/sub across three gateways, RESP2 subscriber mode and
 # RESP3 pushes, channel ACLs and revocation, slow-subscriber disconnects.
+# Task 30: sharded channels through the leader, and keyspace notifications
+# with CONFIG SET in the catalog.
 kythira_redis_test(redis_pubsub_test redis_pubsub_test.cpp)
 target_link_libraries(redis_pubsub_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_pubsub_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)

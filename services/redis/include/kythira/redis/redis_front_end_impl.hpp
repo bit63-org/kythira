@@ -687,6 +687,10 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
                 return false;
             }
             auto applied = std::move(future).get();
+            // Keyspace notifications (task 30): one flag check when off.
+            if (_notify_flags.load(std::memory_order_relaxed) != 0 && !_data.remote_for(key)) {
+                notify_committed(command, applied);
+            }
             if (result != nullptr) {
                 *result = std::move(applied);
             }
@@ -1378,6 +1382,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "KYTHIRA.CATALOG") {
         return handle_catalog(s, cmd);
     }
+    if (upper == "CONFIG") {
+        return handle_config(s, cmd);
+    }
     if (upper == "KYTHIRA.EXEC") {
         return handle_internal_exec(s, cmd);
     }
@@ -1896,7 +1903,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "\r\n"
             << "kythira_pubsub_slow_disconnects:" << _stats._pubsub_slow_disconnects.load()
             << "\r\n"
-            << "kythira_pubsub_revoked:" << _stats._pubsub_revoked.load() << "\r\n";
+            << "kythira_pubsub_revoked:" << _stats._pubsub_revoked.load() << "\r\n"
+            << "kythira_notify_events:" << _stats._notify_events.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -3541,6 +3549,9 @@ auto redis_front_end<Host, Logger, Metrics>::data_propose(const resp_command& cm
         }
         const auto result = std::move(f).get();
         note_written_entry(redis_gateway_detail::to_bytes(cmd._argv[5]));
+        if (_notify_flags.load(std::memory_order_relaxed) != 0) {
+            notify_committed(redis_gateway_detail::to_bytes(cmd._argv[5]), result);
+        }
         return redis_data_wire::encode_propose_ok(
             std::string_view(reinterpret_cast<const char*>(result.data()), result.size()));
     } catch (const shard_epoch_mismatch_exception<group_id_type, std::string, node_id_type>& e) {
@@ -3692,6 +3703,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
                     for (const auto& e : sweep._entries) {
                         forget_lru(group, e._key);
                     }
+                    if (_notify_flags.load(std::memory_order_relaxed) != 0) {
+                        std::vector<std::string> keys;
+                        for (const auto& e : sweep._entries) {
+                            keys.push_back(e._key);
+                        }
+                        notify_gone(group, keys, redis_notify::expired, "expired");
+                    }
                 }
             } catch (const std::exception& e) {
                 _logger.log(log_level::debug, "redis gateway: sweep proposal failed",
@@ -3791,12 +3809,17 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         }
         try {
             auto count = victims.size();
+            const bool notify = _notify_flags.load(std::memory_order_relaxed) != 0;
+            auto named = notify ? victims : std::vector<std::string>{};
             auto f = _data.propose_to(
                 group, desc->epoch(),
                 encode_redis_kv_command(redis_kv_evict_command{std::move(victims)}),
                 _config._command_timeout);
             if (f.wait(_config._command_timeout)) {
                 (void)std::move(f).get();
+                if (notify) {
+                    notify_gone(group, named, redis_notify::evicted, "evicted");
+                }
                 _stats._evictions += count;
                 emit("redis.evictions", "evict", static_cast<std::int64_t>(count));
                 ++proposals;
@@ -8924,6 +8947,7 @@ auto redis_front_end<Host, Logger, Metrics>::start_pubsub() -> void {
         _pubsub_origin = o.str();
     }
     _pubsub_acl_seen = _acl.snapshot();
+    refresh_notify_flags(true);
     _pubsub_thread = std::thread([this] { pubsub_loop(); });
 }
 
@@ -8973,6 +8997,7 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
         auto batch = _pubsub_outbox->take(k_wait);
         pubsub_revocation_sweep();
         shard_renew();
+        refresh_notify_flags(false);
         if (batch.empty() || !can_call_peers()) {
             continue;
         }
@@ -9067,9 +9092,9 @@ auto redis_front_end<Host, Logger, Metrics>::shard_subscription(session& s, bool
         if (a.size() < 2) {
             return s._writer.error("ERR wrong number of arguments for 'ssubscribe' command");
         }
-        const auto group = _data.group_of(a[1]);
+        const auto group = _data.group_of(redis_notify::shard_route(a[1]));
         for (std::size_t i = 1; i < a.size(); ++i) {
-            if (_data.group_of(a[i]) != group) {
+            if (_data.group_of(redis_notify::shard_route(a[i])) != group) {
                 return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
             }
             if (!redis_acl::channel_permitted(id, a[i])) {
@@ -9115,14 +9140,15 @@ auto redis_front_end<Host, Logger, Metrics>::spublish(session& s, const std::str
         if (attempt != 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
-        const auto leader = _data.leader_of(channel);
+        const auto leader = _data.leader_of(redis_notify::shard_route(channel));
         if (!leader) {
             continue;
         }
-        if (*leader == _data.self() && !_data.remote_for(channel)) {
+        if (*leader == _data.self() && !_data.remote_for(redis_notify::shard_route(channel))) {
             redis_data_status status{};
             std::optional<node_id_type> hint;
-            auto* node = _data.local().replica_for(channel, status, hint);
+            auto* node =
+                _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
             if (node == nullptr || !node->is_leader()) {
                 continue;
             }
@@ -9184,7 +9210,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_shard_data(session& s, const
     const auto& channel = cmd._argv[2];
     redis_data_status status{};
     std::optional<node_id_type> hint;
-    auto* node = _data.local().replica_for(channel, status, hint);
+    auto* node = _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
     if (node == nullptr || !node->is_leader()) {
         return s._writer.error("ERR not the leader of the channel's group, retry");
     }
@@ -9218,16 +9244,16 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::shard_register(const std::string& channel,
                                                             std::size_t count) -> bool {
     const auto endpoint = block_endpoint();
-    const auto leader = _data.leader_of(channel);
+    const auto leader = _data.leader_of(redis_notify::shard_route(channel));
     if (!endpoint || !leader) {
         return false;
     }
     const auto lease = _config._shard_subscription_lease;
     bool ok = false;
-    if (*leader == _data.self() && !_data.remote_for(channel)) {
+    if (*leader == _data.self() && !_data.remote_for(redis_notify::shard_route(channel))) {
         redis_data_status status{};
         std::optional<node_id_type> hint;
-        auto* node = _data.local().replica_for(channel, status, hint);
+        auto* node = _data.local().replica_for(redis_notify::shard_route(channel), status, hint);
         if (node != nullptr && node->is_leader()) {
             std::lock_guard lock(_shard_mu);
             _shard_table.put(channel, *endpoint, count,
@@ -9269,7 +9295,8 @@ auto redis_front_end<Host, Logger, Metrics>::shard_renew() -> void {
         for (const auto& [channel, count] : interest) {
             auto it = _shard_regs.find(channel);
             if (it == _shard_regs.end() || it->second._count != count ||
-                _data.leader_of(channel) != std::optional(it->second._leader) ||
+                _data.leader_of(redis_notify::shard_route(channel)) !=
+                    std::optional(it->second._leader) ||
                 now - it->second._renewed > _config._shard_subscription_lease / 3) {
                 sends.emplace_back(channel, count);
             }
@@ -9282,6 +9309,225 @@ auto redis_front_end<Host, Logger, Metrics>::shard_renew() -> void {
     }
     for (const auto& [channel, count] : sends) {
         (void)shard_register(channel, count);
+    }
+}
+
+// ---- keyspace notifications (task 30) ------------------------------------------
+
+/// `CONFIG GET|SET|HELP`. Only `notify-keyspace-events` exists yet (the
+/// rest of Redis's parameter table is task 45); its value is the catalog
+/// group's setting, so every node agrees, and before the catalog holds it
+/// the daemon's `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_config(session& s, const resp_command& cmd)
+    -> std::string {
+    if (auto e = authorize(s, "CONFIG", {})) {
+        return *e;
+    }
+    const auto& a = cmd._argv;
+    if (a.size() < 2) {
+        return s._writer.error("ERR wrong number of arguments for 'config' command");
+    }
+    const auto sub = resp_to_upper(a[1]);
+    if (sub == "HELP" && a.size() == 2) {
+        std::vector<std::string> lines;
+        for (const char* line :
+             {"CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "GET <pattern>",
+              "    Return parameters matching the glob-like <pattern> and their", "    values.",
+              "SET <directive> <value>", "    Set the configuration <directive> to <value>.",
+              "HELP", "    Print this help."}) {
+            lines.push_back(s._writer.simple_string(line));
+        }
+        return s._writer.array(lines);
+    }
+    if (sub == "GET") {
+        if (a.size() < 3) {
+            return s._writer.error("ERR wrong number of arguments for 'config|get' command");
+        }
+        const std::string name(redis_notify::k_setting);
+        bool matched = false;
+        for (std::size_t i = 2; i < a.size() && !matched; ++i) {
+            matched = redis_glob_match(a[i], name, true);
+        }
+        if (!matched) {
+            return s._writer.version() >= 3 ? s._writer.map({}) : s._writer.array({});
+        }
+        refresh_notify_flags(true);
+        const auto value = redis_notify::format_flags(_notify_text_flags.load());
+        if (s._writer.version() >= 3) {
+            return s._writer.map({{s._writer.bulk(name), s._writer.bulk(value)}});
+        }
+        return s._writer.array({s._writer.bulk(name), s._writer.bulk(value)});
+    }
+    if (sub == "SET") {
+        if (a.size() < 4 || a.size() % 2 != 0) {
+            return s._writer.error("ERR wrong number of arguments for 'config|set' command");
+        }
+        std::optional<std::uint32_t> flags;
+        for (std::size_t i = 2; i < a.size(); i += 2) {
+            if (resp_to_upper(a[i]) != resp_to_upper(std::string(redis_notify::k_setting))) {
+                return s._writer.error(
+                    "ERR Unknown option or number of arguments for CONFIG SET - '" + a[i] + "'");
+            }
+            flags = redis_notify::parse_flags(a[i + 1]);
+            if (!flags) {
+                return s._writer.error(
+                    "ERR CONFIG SET failed (possibly related to argument "
+                    "'notify-keyspace-events') - Invalid argument");
+            }
+        }
+        redis_catalog::batch b;
+        b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::setting,
+                                                  std::string(redis_notify::k_setting),
+                                                  redis_notify::format_flags(*flags)});
+        audit(s, "CONFIG", "SET notify-keyspace-events " + redis_notify::format_flags(*flags));
+        auto r = catalog().write(b);
+        if (r.index() == 1) {
+            return s._writer.error(std::get<1>(r));
+        }
+        if (!std::get<0>(r)._unconfirmed.empty()) {
+            std::string names;
+            for (const auto& n : std::get<0>(r)._unconfirmed) {
+                names += (names.empty() ? "" : ", ") + n;
+            }
+            refresh_notify_flags(true);
+            return s._writer.error(
+                "TRYAGAIN the setting applied but these nodes did not confirm it: " + names);
+        }
+        refresh_notify_flags(true);
+        return s._writer.simple_string("OK");
+    }
+    return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try CONFIG HELP.");
+}
+
+/// Reads the flags again when the catalog moved on (or `force`): the
+/// catalog's setting, else the configured default.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::refresh_notify_flags(bool force) -> void {
+    auto& cat = catalog();
+    const auto version = cat.version();
+    std::lock_guard lock(_notify_mu);
+    if (!force && version == _notify_catalog_seen) {
+        return;
+    }
+    _notify_catalog_seen = version;
+    std::optional<std::string> text;
+    if (version != 0) {
+        if (const auto st = cat.read(_config._catalog_max_age)) {
+            text = st->get(redis_catalog::section::setting, std::string(redis_notify::k_setting));
+        }
+    }
+    if (!text) {
+        text = _config._notify_keyspace_events;
+    }
+    const auto flags = redis_notify::parse_flags(*text).value_or(0);
+    // Stored only when something can be emitted, so the write path's
+    // single check stays false for settings such as "K" alone.
+    _notify_flags = redis_notify::active(flags) ? flags : 0;
+    _notify_text_flags = flags;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::notify_committed(const std::vector<std::byte>& entry,
+                                                              const std::vector<std::byte>& result)
+    -> void {
+    if (!_pubsub_outbox) {
+        return;
+    }
+    std::vector<redis_notify::event> events;
+    std::vector<std::string> maybe;
+    try {
+        if (is_redis_kv_v3_record(entry)) {
+            if (peek_redis_kv_opcode(entry) != redis_kv_opcode::exec) {
+                return;
+            }
+            const auto record = decode_redis_kv_v3_command(entry);
+            const auto* exec = std::get_if<redis_kv_exec_command>(&record);
+            if (exec == nullptr) {
+                return;
+            }
+            const auto reply = decode_redis_reply(result);
+            const auto id = static_cast<redis_command_id>(exec->_command_id);
+            events = redis_notify::events_of(id, exec->_args, exec->_now_ms, reply);
+            maybe = redis_notify::may_empty(id, exec->_args, reply);
+        } else {
+            const auto decoded = decode_redis_kv_command(entry);
+            if (const auto* set = std::get_if<redis_kv_set_command>(&decoded)) {
+                events.push_back({redis_notify::string, "set", set->_key});
+                if (set->_expire_at_ms != 0) {
+                    events.push_back({redis_notify::generic, "expire", set->_key});
+                }
+            } else if (const auto* del = std::get_if<redis_kv_del_command>(&decoded)) {
+                if (!result.empty() && result[0] == std::byte{1}) {
+                    events.push_back({redis_notify::generic, "del", del->_key});
+                }
+            }
+        }
+    } catch (const std::exception&) {
+        return;  // a record that names no key, or a reply of another shape
+    }
+    for (const auto& key : maybe) {
+        redis_data_status status{};
+        std::optional<node_id_type> hint;
+        auto* node = _data.local().replica_for(key, status, hint);
+        if (node == nullptr) {
+            continue;
+        }
+        const bool present = node->with_state_machine([&key](auto& sm) {
+            return static_cast<bool>(redis_gateway_detail::kv_of(sm).lookup(key));
+        });
+        if (!present) {
+            events.push_back({redis_notify::generic, "del", key});
+        }
+    }
+    notify_publish(events);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::notify_gone(const group_id_type& group,
+                                                         const std::vector<std::string>& keys,
+                                                         std::uint32_t cls, std::string_view name)
+    -> void {
+    auto* node = _data.local_replica(group);
+    if (node == nullptr || !_pubsub_outbox) {
+        return;
+    }
+    std::vector<redis_notify::event> events;
+    node->with_state_machine([&](auto& sm) {
+        auto& kv = redis_gateway_detail::kv_of(sm);
+        for (const auto& key : keys) {
+            if (!kv.lookup(key)) {
+                events.push_back({cls, std::string(name), key});
+            }
+        }
+    });
+    notify_publish(events);
+}
+
+/// Publishes events as Redis does: `__keyspace@0__:<key>` with the event's
+/// name and `__keyevent@0__:<event>` with the key, as classic messages to
+/// every gateway, and the keyspace channel also to the gateways registered
+/// with this leader for it as a shard channel.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::notify_publish(
+    const std::vector<redis_notify::event>& events) -> void {
+    const auto flags = _notify_flags.load(std::memory_order_relaxed);
+    for (const auto& e : events) {
+        if ((flags & e._class) == 0) {
+            continue;
+        }
+        if ((flags & redis_notify::keyspace) != 0) {
+            const auto channel = redis_notify::keyspace_channel(e._key);
+            (void)_pubsub.publish(channel, e._name);
+            (void)_pubsub_outbox->put(channel, e._name);
+            (void)shard_fan_out(channel, e._name);
+        }
+        if ((flags & redis_notify::keyevent) != 0) {
+            const auto channel = redis_notify::keyevent_channel(e._name);
+            (void)_pubsub.publish(channel, e._key);
+            (void)_pubsub_outbox->put(channel, e._key);
+        }
+        ++_stats._notify_events;
     }
 }
 

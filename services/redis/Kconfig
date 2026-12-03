@@ -135,5 +135,7 @@ config REDIS_GATEWAY_PUBSUB
 	  message to every other gateway it knows, at most once and never
 	  through Raft. Channels need ACL permission (allchannels or
 	  &pattern). Nothing changes on disk or in the log; off, the
-	  commands answer as unknown. See .kiro/specs/
-	  redis-general-data-types/ task 29 and doc/redis-gateway.md.
+	  commands answer as unknown. Also carries the sharded SSUBSCRIBE,
+	  SUNSUBSCRIBE and SPUBLISH, and keyspace notifications
+	  (notify-keyspace-events). See .kiro/specs/
+	  redis-general-data-types/ tasks 29-30 and doc/redis-gateway.md.
