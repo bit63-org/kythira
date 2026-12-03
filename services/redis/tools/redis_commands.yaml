@@ -1634,7 +1634,7 @@ commands:
     acl: [slow]
     keys: [0, 0, 0]
     path: L
-    status: planned
+    status: shipped
     task: 32
   - name: READONLY
     id: 144
@@ -1645,7 +1645,7 @@ commands:
     acl: [fast, connection]
     keys: [0, 0, 0]
     path: L
-    status: planned
+    status: shipped
     task: 32
   - name: READWRITE
     id: 145
@@ -1656,7 +1656,7 @@ commands:
     acl: [fast, connection]
     keys: [0, 0, 0]
     path: L
-    status: planned
+    status: shipped
     task: 32
   - name: ASKING
     id: 146
@@ -1667,7 +1667,7 @@ commands:
     acl: [fast, connection]
     keys: [0, 0, 0]
     path: L
-    status: planned
+    status: shipped
     task: 32
   - name: KYTHIRA.KEYSPACE
     id: 147

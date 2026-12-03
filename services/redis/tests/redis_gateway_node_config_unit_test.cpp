@@ -1100,3 +1100,45 @@ BOOST_AUTO_TEST_CASE(dropping_the_data_role_can_discard_replicas_on_request) {
     // A memory store keeps no directory and so never holds anything here.
     BOOST_TEST(!settle_held_replicas(options_for("gateway", {})));
 }
+
+// Task 32: the Cluster protocol compatibility mode's settings.
+BOOST_AUTO_TEST_CASE(cluster_mode_settings_parse) {
+    const auto clear = [] {
+        for (const char* v : {"KYTHIRA_REDIS_CLUSTER_MODE", "KYTHIRA_REDIS_CLUSTER_ANNOUNCE",
+                              "KYTHIRA_REDIS_CLUSTER_CROSS_SLOT"}) {
+            ::unsetenv(v);
+        }
+    };
+    {
+        const gateway_env env;
+        clear();
+        ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+        const auto o = from_env();
+        BOOST_TEST(!o._gateway._cluster_compat_mode);
+        BOOST_TEST(o._gateway._cluster_announce.empty());
+        BOOST_TEST(!o._gateway._cluster_cross_slot);
+        ::setenv("KYTHIRA_REDIS_CLUSTER_ANNOUNCE", "cache.example:7000", 1);
+        BOOST_TEST(from_env()._gateway._cluster_announce == "cache.example:7000");
+        for (const char* bad : {"cache.example", "cache.example:0", "::1:7000"}) {
+            ::setenv("KYTHIRA_REDIS_CLUSTER_ANNOUNCE", bad, 1);
+            BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        }
+        ::unsetenv("KYTHIRA_REDIS_CLUSTER_ANNOUNCE");
+        ::setenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT", "sometimes", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        // allow needs transactions, which would run what it lets through.
+        ::setenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT", "allow", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+#if defined(KYTHIRA_REDIS_GATEWAY_CLUSTER)
+        ::unsetenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT");
+        ::setenv("KYTHIRA_REDIS_CLUSTER_MODE", "on", 1);
+        BOOST_TEST(from_env()._gateway._cluster_compat_mode);
+#else
+        // A build without the mode refuses to start in it.
+        ::unsetenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT");
+        ::setenv("KYTHIRA_REDIS_CLUSTER_MODE", "on", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+#endif
+        clear();
+    }
+}

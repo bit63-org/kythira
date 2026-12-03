@@ -33,6 +33,7 @@
 #include <kythira/redis/redis_blocking.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_catalog_access.hpp>
+#include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -387,10 +388,13 @@ struct redis_gateway_config {
     /// `HELLO`'s `version` and `INFO`'s `redis_version:`: a plain
     /// `major.minor.patch`, checked at `start()`.
     std::string _redis_compat_version{k_redis_compat_version};
-    /// The Redis Cluster protocol compatibility mode (Requirement 34, phase
-    /// 2). Until it is on, `HELLO` and `INFO` report `standalone`, because
-    /// cluster-aware tools treat `cluster` as a promise that `CLUSTER`
-    /// commands work.
+    /// The Redis Cluster protocol compatibility mode (Requirement 34, task
+    /// 32, `KYTHIRA_REDIS_CLUSTER_MODE=on`, `CONFIG_REDIS_GATEWAY_CLUSTER`):
+    /// `CLUSTER`, `READONLY`, `READWRITE` and `ASKING` answer, multi-key
+    /// commands keep to one hash slot, and `HELLO` and `INFO` report
+    /// `cluster`. Off, the commands answer Redis's "cluster support
+    /// disabled" and the mode is `standalone`, because cluster-aware tools
+    /// treat `cluster` as a promise that `CLUSTER` commands work.
     bool _cluster_compat_mode = false;
     /// The phase 1 data types (redis-general-data-types Requirement 37.1,
     /// `CONFIG_REDIS_GATEWAY_DATA_TYPES`). Off, every command a phase 1
@@ -459,6 +463,14 @@ struct redis_gateway_config {
     bool _acl_allow_sha256 = false;
     /// PBKDF2 iterations for a secret `ACL SETUSER` hashes.
     std::uint32_t _acl_hash_iterations = redis_acl_default_iterations;
+    /// The address `CLUSTER SLOTS` names for this gateway
+    /// (`KYTHIRA_REDIS_CLUSTER_ANNOUNCE`, `host:port`); empty is the
+    /// address the gateway announces to the other layers.
+    std::string _cluster_announce;
+    /// `KYTHIRA_REDIS_CLUSTER_CROSS_SLOT=allow`: multi-key commands may
+    /// span slots, as they span groups outside cluster mode (needs
+    /// transactions); otherwise they answer `-CROSSSLOT`, as Redis does.
+    bool _cluster_cross_slot = false;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -723,6 +735,10 @@ protected:
         std::uint64_t _acl_generation = 0;
         /// Authenticated as `_internal_user`: never forward again.
         bool _internal = false;
+        /// `READONLY` (task 32): the client accepts replica reads. Kept for
+        /// `CLIENT INFO`'s flags; reads still follow
+        /// `KYTHIRA_REDIS_READ_CONSISTENCY`.
+        bool _cluster_readonly = false;
         std::string _source;
         /// Remote IPv4 address or IPv6 /64 — the AUTH rate-limit key
         /// (redis_auth_limiter::rate_key). `_source` keeps the port for logs,
@@ -747,6 +763,8 @@ protected:
         std::optional<txn_isolation> _isolation;
         /// Inside `MULTI`: commands queued for `EXEC`.
         bool _in_multi = false;
+        /// Cluster mode: the slot the commands queued in this MULTI use.
+        std::optional<std::uint16_t> _multi_slot;
         /// A command was refused while queuing, so `EXEC` aborts (Redis's
         /// EXECABORT).
         bool _multi_failed = false;
@@ -1328,6 +1346,10 @@ protected:
     /// The replicated ACL (task 31): `ACL`, installing the catalog's users
     /// when its version moves, and the first start's import of the file.
     auto handle_acl(session& s, const resp_command& cmd) -> std::string;
+    /// `-CROSSSLOT` for a command whose keys, or whose MULTI's keys, span
+    /// hash slots in cluster mode (task 32); nothing otherwise.
+    auto cluster_slot_refusal(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::optional<std::string>;
     auto acl_sync(bool force, bool may_import = true) -> void;
     /// Applies `edit` to the catalog's user lines (name -> line) and writes
     /// the result, retrying a conflicting write; an error line or empty.
@@ -1705,6 +1727,12 @@ private:
         -> std::string;
     auto handle_hello(session& s, const resp_command& cmd) -> std::string;
     auto handle_client(session& s, const resp_command& cmd) -> std::string;
+    /// `CLUSTER`, `READONLY`, `READWRITE` and `ASKING` (task 32), answered
+    /// by the gateway the client reached, which names itself.
+    auto handle_cluster(session& s, std::string_view upper, const resp_command& cmd) -> std::string;
+    /// The topology `CLUSTER SLOTS|SHARDS|NODES` describe, and this
+    /// gateway's node id.
+    auto cluster_topology() const -> std::pair<std::vector<redis_cluster::shard>, std::string>;
     /// The internal user's AUTH: only between co-located nodes, unless the
     /// node runs insecure plaintext (Requirement 19.3).
     auto internal_auth_refusal(const session& s) -> std::optional<std::string>;

@@ -637,6 +637,21 @@ The Cluster protocol exists for clients that will not connect without it
 and for optional client-side routing; Kythira's scaling does not depend on
 it (Requirement 34).
 
+As built (task 32, first half): the protocol over the ordered keyspace.
+The gateway the client reached answers `CLUSTER` itself (it is the one
+that knows its own address, so a split layout's front end is not asked)
+as a one-node cluster owning slots 0-16383, naming its advertised address
+or `KYTHIRA_REDIS_CLUSTER_ANNOUNCE`; node ids are SHA-1 of the member id.
+This is correct rather than a stopgap: any gateway answers any key, so
+"everything to the gateway you reached" is a true topology, and a client
+seeded with a load balancer's address spreads over all gateways. The
+one-slot rule is checked once per command at the front end's dispatch
+(`cluster_slot_refusal`, keys from the registry's key triple or a
+movable command's `numkeys`), and again in `authorize()` for the keys a
+script's `redis.call` names; a session remembers its MULTI's slot. What
+follows (the slot keyspace, per-range topology, `-MOVED`, `-ASK`) is the
+second half.
+
 A second multi-Raft host of the Redis module (its own sub-range of the
 module's group ids), whose routing key is `u16 BE slot || key`. Its
 split policy rounds every cut down to a slot boundary. The front end
