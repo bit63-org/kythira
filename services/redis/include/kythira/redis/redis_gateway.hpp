@@ -482,6 +482,11 @@ struct redis_gateway_config {
     /// gateway, so a cluster client learns to skip the forwarding hop.
     /// Off, every gateway serves every key, as outside cluster mode.
     bool _cluster_redirects = false;
+    /// A key space's own group number as this node's host names it (task
+    /// 33: `KYTHIRA.KEYSPACE MIGRATE` founds the target's groups). The
+    /// daemon maps it into the Redis module's group space; unset, the
+    /// numbers are the ids.
+    std::function<std::uint64_t(std::uint64_t)> _keyspace_group_id;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -543,6 +548,9 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _txn_unknown{0};
     /// Plain writes that met a transaction's lock and resolved it.
     std::atomic<std::uint64_t> _txn_lock_resolves{0};
+    /// Keys moved between keyspaces by this front end (task 33): by a
+    /// command touching them, and by the copier.
+    std::atomic<std::uint64_t> _keyspace_moves{0};
     /// Blocking list commands (task 24): clients parked now and ever, those
     /// whose timeout answered them, and wakes this front end received from
     /// group leaders and sent as one.
@@ -702,15 +710,30 @@ public:
     auto set_cache_hooks(cache_hooks hooks) -> void { _cache_hooks = std::move(hooks); }
 
     /// Gives this front end the other keyspace's host on this node (task
-    /// 33). Call before `start()`; `keyspace` differs from the active one.
+    /// 33). Call before `start()`; `keyspace` differs from the node's own.
+    /// Both hosts' resolvers then reach a primary in the other host, and
+    /// any shard leader elsewhere, through this front end.
     auto attach_keyspace(Host& host, redis_keyspace keyspace) -> void;
-    /// A transaction message of host `from`'s frame, sent to the shard of
-    /// the other keyspace that owns `keys`: the hook a host's resolver uses
-    /// for a primary in the other host (`multi_raft_config::
-    /// foreign_txn_send`). The encoded result, in `from`'s frame.
-    auto send_foreign_txn(redis_keyspace from, const std::vector<std::string>& keys,
-                          const std::vector<std::byte>& envelope, std::chrono::milliseconds timeout)
-        -> std::vector<std::byte>;
+
+    /// The keyspace commands run on, and the one keys still move out of
+    /// while a migration copies (task 33).
+    [[nodiscard]] auto serving_keyspace() const noexcept -> redis_keyspace {
+        return data().keyspace();
+    }
+    [[nodiscard]] auto moving_from() const noexcept -> std::optional<redis_keyspace>;
+    /// Run commands on `serving`'s host from now on; with `source` set,
+    /// move each key out of it before a command touches the key.
+    /// @throws std::invalid_argument when this node has no host for either.
+    auto serve_keyspace(redis_keyspace serving, std::optional<redis_keyspace> source) -> void;
+    /// Moves `key` from the source keyspace to the serving one in one
+    /// transaction, if it is still in the source. True when it moved.
+    /// @throws std::runtime_error when the move could not commit.
+    auto move_key(const std::string& key) -> bool;
+    /// Follows the catalog's keyspace plan (redis_keyspace_plan.hpp) when
+    /// it moved on, or `force`: founds this node's replicas of the target's
+    /// groups, switches the serving host, destroys retired groups. Only a
+    /// node with both hosts follows it.
+    auto keyspace_sync(bool force) -> void;
 
     /// A read or write of `key` that reached its shard without this gateway
     /// (the cache HTTP front end): it moves the key in the least-recently-
@@ -847,7 +870,10 @@ protected:
         using group_id_type = typename Host::group_id_type;
         using send_future = future_default<std::vector<std::byte>>;
 
-        explicit txn_client(redis_front_end& front_end) : _front_end(front_end) {}
+        /// The transaction names keys relative to the keyspace serving when
+        /// it begins, for its whole life (task 33).
+        explicit txn_client(redis_front_end& front_end)
+            : _front_end(front_end), _frame(front_end.data().keyspace()) {}
 
         [[nodiscard]] auto resolve(const std::string& key) -> std::optional<group_id_type>;
         [[nodiscard]] auto send(const std::vector<std::string>& keys,
@@ -857,6 +883,7 @@ protected:
         [[nodiscard]] auto read(const std::string& key, std::chrono::milliseconds timeout)
             -> txn_read_result<std::string>;
         [[nodiscard]] auto now_ms() const -> std::uint64_t;
+        [[nodiscard]] auto frame() const noexcept -> redis_keyspace { return _frame; }
         /// Tier 2 (task 14): the oracle, and a read at a timestamp, through
         /// this gateway or the leader's over `KYTHIRA.TXN TS` / `READAT`.
         [[nodiscard]] auto allocate_timestamps(std::size_t n, std::chrono::milliseconds timeout)
@@ -878,6 +905,7 @@ protected:
             -> txn_read_result<std::string>;
 
         redis_front_end& _front_end;
+        redis_keyspace _frame;
         std::map<std::string, std::shared_ptr<const redis_kv_value_entry>> _entries;
     };
     friend class txn_client;
@@ -889,6 +917,12 @@ protected:
     /// command name in upper case. Returns the encoded reply.
     auto execute_command(session& s, std::string_view upper, const resp_command& cmd)
         -> std::string;
+    /// Before a client's command runs while keys move (task 33): each key
+    /// it names (for `EXEC`, each queued command's) is moved into the
+    /// serving keyspace first, so the command itself is an ordinary one on
+    /// that host. A refusal reply, or nullopt to go on.
+    auto promote_keys(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::optional<std::string>;
     auto handle_get(session& s, const resp_command& cmd) -> std::string;
     auto handle_exists(session& s, const resp_command& cmd) -> std::string;
     auto handle_strlen(session& s, const resp_command& cmd) -> std::string;
@@ -1175,28 +1209,39 @@ protected:
     [[nodiscard]] auto set_command(const std::string& key, std::string_view value,
                                    std::uint64_t expire_at_ms) const -> std::vector<std::byte>;
     /// Send one envelope to the shard owning `keys`; the encoded result.
-    /// Keys and envelope name keys relative to the active keyspace
+    /// Keys and envelope name keys relative to keyspace `frame`
     /// (redis_txn_keyspace.hpp): one naming the other keyspace goes to its
-    /// host, translated into that host's own frame and back.
-    auto txn_send(const std::vector<std::string>& keys, const std::vector<std::byte>& envelope,
-                  std::chrono::milliseconds timeout) -> std::vector<std::byte>;
+    /// host, translated into that host's own frame and back. A transaction
+    /// keeps the frame it began in (`txn_client`), so a keyspace migration
+    /// switching the serving host mid-transaction moves none of its keys.
+    auto txn_send(redis_keyspace frame, const std::vector<std::string>& keys,
+                  const std::vector<std::byte>& envelope, std::chrono::milliseconds timeout)
+        -> std::vector<std::byte>;
     /// `txn_send` on host `d`, whose own frame `keys` and `envelope` are
     /// in; a peer is asked for keyspace `ks` (`KYTHIRA.TXN SENDTO`) when
-    /// it is set, else for its active one.
+    /// it is set, else for its serving one.
     auto txn_send_to(redis_data_access<Host>& d, std::optional<redis_keyspace> ks,
                      const std::vector<std::string>& keys, const std::vector<std::byte>& envelope,
                      std::chrono::milliseconds timeout) -> std::vector<std::byte>;
     /// The read and, for a live key, its entry (task 11).
-    auto txn_read(const std::string& key, std::chrono::milliseconds timeout)
+    auto txn_read(redis_keyspace frame, const std::string& key, std::chrono::milliseconds timeout)
         -> redis_gateway_detail::txn_typed_read;
     /// The read on this replica, or nullopt when it does not lead the shard.
-    auto txn_read_local(const std::string& key)
+    auto txn_read_local(redis_keyspace frame, const std::string& key)
         -> std::optional<redis_gateway_detail::txn_typed_read>;
     /// The read of bare `key` on host `d`'s replica here.
     auto txn_read_local_on(redis_data_access<Host>& d, const std::string& key)
         -> std::optional<redis_gateway_detail::txn_typed_read>;
-    /// The host serving keyspace `ks` on this node, or null.
+    /// The host of keyspace `ks` on this node, or null.
     [[nodiscard]] auto data_of(redis_keyspace ks) noexcept -> redis_data_access<Host>*;
+    /// The host commands run on: the node's own until a keyspace migration
+    /// switches it to the target's (task 33).
+    [[nodiscard]] auto data() noexcept -> redis_data_access<Host>& {
+        return *_serving.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] auto data() const noexcept -> const redis_data_access<Host>& {
+        return *_serving.load(std::memory_order_acquire);
+    }
     /// `n` timestamps from the host's oracle, or from the oracle leader's
     /// gateway over `KYTHIRA.TXN TS` (tier 2).
     auto txn_allocate_timestamps(std::size_t n, std::chrono::milliseconds timeout)
@@ -1212,7 +1257,7 @@ protected:
                            std::chrono::milliseconds timeout)
         -> std::optional<redis_gateway_detail::txn_typed_read>;
     /// Who to ask about `key`'s shard when this replica does not lead it.
-    auto txn_leader_of(const std::string& key) -> std::optional<node_id_type>;
+    auto txn_leader_of(redis_keyspace frame, const std::string& key) -> std::optional<node_id_type>;
     /// A plain write met `holder`'s lock: finish that transaction if its
     /// time is up. True when the key may now be free.
     auto resolve_lock(const std::string& key, const txn_id& holder, const std::string& primary)
@@ -1310,6 +1355,22 @@ protected:
     /// `KYTHIRA.CATALOG STATUS | VERSION | GET <setting> | SET <setting>
     /// <value> | DEL <setting> | LIST`: the cluster settings in the catalog.
     auto handle_catalog(session& s, const resp_command& cmd) -> std::string;
+    /// `KYTHIRA.KEYSPACE MIGRATE TO KEYSPACE [GROUPS n] | STATUS | ABORT`, and
+    /// the gateways' own `COUNT KEYSPACE <group>` (task 33).
+    auto handle_keyspace(session& s, const resp_command& cmd) -> std::string;
+    /// One copier pass (task 33): each source group this node leads moves
+    /// up to a sweep batch of its keys into the target, and drops the ones
+    /// that expired. Then, at most once a second, the cut-over check.
+    auto run_copier() -> std::size_t;
+    /// The keys left in `ks`'s groups, from local replicas (a lagging one
+    /// holds at least as many, since the source only loses keys) or the
+    /// leaders' gateways; nullopt when some group could not be counted.
+    auto keyspace_keys(redis_keyspace ks) -> std::optional<std::uint64_t>;
+    /// Records the cut-over when the source holds no keys.
+    auto maybe_cut_over() -> void;
+    /// Writes `b` to the catalog and follows it here; an error text when the
+    /// write failed or some node did not confirm it.
+    auto keyspace_write(const redis_catalog::batch& b) -> std::optional<std::string>;
     /// `KYTHIRA.DATA CATALOG ...` (internal): see redis_catalog_access.hpp.
     auto handle_catalog_data(session& s, const resp_command& cmd) -> std::string;
     /// This node's way to the catalog, made on first use.
@@ -1538,6 +1599,16 @@ protected:
     /// migration has both: reached for keys a transaction names as that
     /// keyspace's. Null otherwise.
     std::unique_ptr<redis_data_access<Host>> _other_data;
+    /// `data()`: `_data` or `*_other_data`.
+    std::atomic<redis_data_access<Host>*> _serving{nullptr};
+    /// The keyspace keys move out of (`redis_keyspace` as an int), or -1.
+    std::atomic<int> _move_source{-1};
+    /// The catalog version `keyspace_sync` last followed, and whether the
+    /// plan's copier runs (`copying`).
+    std::mutex _keyspace_mu;
+    std::uint64_t _keyspace_seen = 0;
+    std::atomic<bool> _keyspace_copying{false};
+    std::chrono::steady_clock::time_point _keyspace_checked{};
     redis_acl& _acl;
     Logger& _logger;
     Metrics& _metrics;
