@@ -652,6 +652,26 @@ script's `redis.call` names; a session remembers its MULTI's slot. What
 follows (the slot keyspace, per-range topology, `-MOVED`, `-ASK`) is the
 second half.
 
+As built (task 32, second half): the slot keyspace keeps every key as the
+client wrote it everywhere above the shard map. `multi_raft_config`
+gains `routing_key`, a key's shard-map position, applied only where a key
+meets the map (resolve, routing, transaction-key admission, the
+partitioner's range check, the load sampler and buckets). Commands,
+transaction envelopes and intents, the `KYTHIRA.DATA` wire and replies
+are unchanged. Each state machine orders its map by `redis_key_order`
+(slot, then bytes), so a split at a slot boundary cuts the map where the
+range is cut, and the transaction layer slices its maps by the
+partitioner's `position_of`. Scans walk positions (a page's `_last` is a
+position). A range delete visits every group by a locator key of its
+first slot and repeats until short, since a byte range is spread over
+every slot. `CLUSTER SLOTS` maps each group to its leader's gateway,
+taken from the membership directory, else the forwarding endpoint.
+`-MOVED` comes from the gateway the client reached
+(`KYTHIRA_REDIS_CLUSTER_REDIRECTS`). The slot keyspace's initial groups
+use local ids from 2^40+1. Only the in-memory store, on data-role nodes,
+supports it. `-ASK` is not built: a gateway serves a moving range
+itself.
+
 A second multi-Raft host of the Redis module (its own sub-range of the
 module's group ids), whose routing key is `u16 BE slot || key`. Its
 split policy rounds every cut down to a slot boundary. The front end
