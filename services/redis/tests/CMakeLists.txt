@@ -79,6 +79,9 @@ kythira_redis_test(redis_notify_unit_test redis_notify_unit_test.cpp)
 kythira_redis_test(redis_acl_admin_unit_test redis_acl_admin_unit_test.cpp)
 # Task 32: hash slots, node ids, command keys and the topology text.
 kythira_redis_test(redis_cluster_unit_test redis_cluster_unit_test.cpp)
+# Task 32: the slot key space's routing keys, and the state machines
+# kept in routing order.
+kythira_redis_test(redis_key_order_unit_test redis_key_order_unit_test.cpp)
 # redis-gateway-module task 1: the log-entry and snapshot bytes of every
 # state machine the daemon can be built with, against golden/redis/.
 # The RESP-reply goldens live in the integration and txn tests below.
@@ -102,6 +105,7 @@ endforeach()
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)
+target_link_libraries(redis_key_order_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 1: the generated command registry, its
 # agreement with the commands the gateway accepts, and its append-only ids;
 # and the header's freshness against tools/redis_commands.yaml.
