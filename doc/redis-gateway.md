@@ -1634,9 +1634,14 @@ the recorded step.
   moves the keys it names) until a later `MIGRATE` to the same target
   finishes. `MIGRATE` to the other keyspace is refused until then.
 - While keys move, `FLUSHDB`, `FLUSHALL` and `KYTHIRA.DELPREFIX` answer
-  `TRYAGAIN`, because they walk one keyspace. `SCAN`, `KEYS`, `DBSIZE` and
-  `RANDOMKEY` see the target only, so they miss keys not yet moved until
-  the copier finishes.
+  `TRYAGAIN`, because they walk one keyspace.
+- `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY` and `INFO keyspace` read both
+  keyspaces while keys move: the source first, then the target. A key
+  that moves during a `SCAN` walk lands in the part not yet walked, so
+  every key present for the whole walk is returned at least once, as
+  Redis promises. `KEYS` lists a key once. `DBSIZE` may count a key that
+  moves between the two reads twice, or not at all. A `SCAN` cursor that
+  outlives a cut-over carries on in the new keyspace and may repeat keys.
 - A restarted node serves the keyspace it was started with until it has
   read the catalog. After a cut-over, set `KYTHIRA_REDIS_KEYSPACE` to the
   new keyspace on each node.

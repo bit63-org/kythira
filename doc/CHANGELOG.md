@@ -15,7 +15,8 @@ current list of outstanding work, see [TODO.md](TODO.md).
   groups it leads. When the source is empty the catalog records the cut-
   over and every node destroys the source's groups. `STATUS` reports the
   state and the keys left; `ABORT` pauses the copier, and a later
-  `MIGRATE` to the same target finishes the job.
+  `MIGRATE` to the same target finishes the job. `SCAN`, `KEYS`, `DBSIZE`,
+  `RANDOMKEY` and `INFO keyspace` read both keyspaces while keys move.
 - **Redis slot keyspace.** `KYTHIRA_REDIS_KEYSPACE=slot` routes keys by
   Redis hash slot (`u16 BE slot || key`), so each group owns a slot range,
   `{tag}` keys share a group, and splits cut only at slot boundaries.

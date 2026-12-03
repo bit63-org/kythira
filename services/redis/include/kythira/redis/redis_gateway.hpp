@@ -929,8 +929,9 @@ protected:
     /// `KEYS pattern` (admin, bounded) and `RANDOMKEY`.
     auto handle_keys(session& s, const resp_command& cmd) -> std::string;
     auto handle_randomkey(session& s) -> std::string;
-    /// `KYTHIRA.DATA PAGE from has_to to count skip pattern type user`:
-    /// a page of the group owning `from` on this node (internal only).
+    /// `KYTHIRA.DATA PAGE from has_to to count skip pattern type user
+    /// [keyspace]`: a page of the group owning `from` on this node
+    /// (internal only); `keyspace` picks the host when the node runs both.
     auto handle_internal_page(session& s, const resp_command& cmd) -> std::string;
     /// `KYTHIRA.CURSOR user command...`: a SCAN-family call forwarded to
     /// the front end that issued its cursor (internal only, one hop).
@@ -939,7 +940,20 @@ protected:
     /// it; `error` holds the reply when none answered.
     auto fetch_page(session& s, const std::string& from, const std::optional<std::string>& to,
                     std::size_t count, std::size_t skip, const redis_scan_filter& filter,
-                    std::string& error) -> std::optional<redis_scan_page>;
+                    std::string& error, std::optional<redis_keyspace> keyspace = std::nullopt)
+        -> std::optional<redis_scan_page>;
+    /// The keyspaces a walk of the whole keyspace reads, in order: the one
+    /// a migration moves keys out of, then the one commands run on. A key
+    /// moving mid-walk goes to the second, which the walk has not reached,
+    /// so a key present throughout is seen at least once (task 33).
+    [[nodiscard]] auto walked_keyspaces() const -> std::vector<redis_keyspace> {
+        const auto serving = serving_keyspace();
+        const auto source = moving_from();
+        if (source && *source != serving) {
+            return {*source, serving};
+        }
+        return {serving};
+    }
     /// The 14-bit index this front end puts in its cursors, and the node a
     /// cursor's index names (Requirement 7.5).
     [[nodiscard]] auto cursor_index_of(const node_id_type& node) const -> std::uint16_t;
@@ -1649,6 +1663,10 @@ protected:
         std::optional<std::string> _to;
         redis_scan_filter _filter;
         std::chrono::steady_clock::time_point _touched;
+        /// A key walk's keyspace, and the keyspaces it has finished (one
+        /// bit each), while a migration has the walk read two (task 33).
+        redis_keyspace _keyspace = redis_keyspace::ordered;
+        std::uint8_t _walked = 0;
     };
     std::mutex _cursor_mutex;
     std::map<std::uint64_t, scan_cursor> _cursors;
