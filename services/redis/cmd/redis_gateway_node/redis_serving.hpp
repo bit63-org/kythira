@@ -409,7 +409,37 @@ public:
                     });
             }
         }
-        _host = std::make_unique<host_type>(make_config(node, space));
+        // The Redis groups' ids stop below the catalog's and the
+        // membership group's, when this node holds either.
+        const auto top = _catalog            ? redis_catalog::catalog_group_id(space) - 1
+                         : _membership_voter ? membership_group_id(space) - 1
+                                             : space.last();
+        const auto home = _opt._gateway._keyspace;
+        if (both_keyspaces()) {
+            // Task 33: the other keyspace's host beside this one, each on
+            // its half of the group space (the slot keyspace's ids start at
+            // local 2^40), so a keyspace migration can move keys between
+            // them. The idle one holds no group until a migration founds
+            // one.
+            const auto split = space.to_host(std::uint64_t{1} << 40U);
+            const auto other = home == kythira::redis_keyspace::ordered
+                                   ? kythira::redis_keyspace::slot
+                                   : kythira::redis_keyspace::ordered;
+            const auto view = [&](kythira::redis_keyspace ks) {
+                return ks == kythira::redis_keyspace::ordered
+                           ? node.mux().view(space.first(), split - 1)
+                           : node.mux().view(split, top);
+            };
+            _host = std::make_unique<host_type>(make_config(node, space, home, view(home)));
+            _other_host = std::make_unique<host_type>(make_config(node, space, other, view(other)));
+            _other_keyspace = other;
+            _keyspace_group_id = [space](std::uint64_t local) { return space.to_host(local); };
+        } else {
+            _host = std::make_unique<host_type>(
+                make_config(node, space, home,
+                            _catalog || _membership_voter ? node.mux().view(space.first(), top)
+                                                          : node.server_for(space)));
+        }
         _host_ptr.store(_host.get(), std::memory_order_release);
 
         // A front end without the data layer (redis-general-data-types task
@@ -463,6 +493,9 @@ public:
         // the node-wide counts are complete and any chunk they do not name is
         // an orphan (Requirement 2.6).
         _host->start();
+        if (_other_host) {
+            _other_host->start();
+        }
         if constexpr (Storage::on_disk) {
             const auto removed = _disk->_refs->collect_orphans();
             _disk->_orphans_collected += removed;
@@ -525,6 +558,9 @@ public:
                 return e->handle(args, internal);
             };
         }
+        if (_other_host) {
+            gateway_cfg._keyspace_group_id = _keyspace_group_id;
+        }
         _gateway = std::make_unique<gateway_type>(
             *_host, *_acl, _logger, _metrics, gateway_cfg,
             [addresses = _addresses](const node_id_type& id) -> std::optional<std::string> {
@@ -535,6 +571,9 @@ public:
                 }
                 return it->second;
             });
+        if (_other_host) {
+            _gateway->attach_keyspace(*_other_host, _other_keyspace);
+        }
         if (data) {
             make_evacuation();
         }
@@ -619,11 +658,15 @@ public:
         if (_membership) {
             _membership->stop();
         }
+        if (_other_host) {
+            _other_host->stop();
+        }
         if (_host) {
             _host->stop();
         }
         _host_ptr.store(nullptr, std::memory_order_release);
         _evacuation.reset();
+        _other_host.reset();
         _host.reset();
         _gateway.reset();
         _started = false;
@@ -641,7 +684,24 @@ public:
     }
 
 private:
-    auto make_config(Host& node, const service_node::group_space& space) -> config_type {
+    /// Whether this node runs both keyspaces' hosts (task 33): a data node
+    /// of the cluster build on the in-memory store with transactions on,
+    /// which a keyspace migration needs. Not with snapshot isolation, whose
+    /// oracle group sits at the top of the space the slot host takes.
+    [[nodiscard]] auto both_keyspaces() const -> bool {
+#if defined(KYTHIRA_REDIS_GATEWAY_CLUSTER) && defined(KYTHIRA_REDIS_GATEWAY_TRANSACTIONS) && \
+    !defined(KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION)
+        if constexpr (!Storage::on_disk && !Storage::engine) {
+            return _gateway_cfg->_transactions &&
+                   _gateway_cfg->_layer_roles.has(kythira::layers::role::data);
+        }
+#endif
+        return false;
+    }
+
+    template<typename Server>
+    auto make_config(Host& node, const service_node::group_space& space,
+                     kythira::redis_keyspace keyspace, Server server) -> config_type {
         // Sealed at rest when KYTHIRA_RAFT_LOG_KMS says so
         // (.kiro/specs/raft-log-encryption/), one key ring per data dir.
         // A cache keeps its Raft state in memory and has nothing to seal.
@@ -653,13 +713,7 @@ private:
         config_type cfg{
             .node_id = _opt._node_id,
             .network_client = typename types::network_client_type{node.client()},
-            // The Redis groups' ids stop below the catalog's and the
-            // membership group's, when this node holds either.
-            .network_server =
-                _catalog
-                    ? node.mux().view(space.first(), redis_catalog::catalog_group_id(space) - 1)
-                : _membership_voter ? node.mux().view(space.first(), membership_group_id(space) - 1)
-                                    : node.server_for(space),
+            .network_server = std::move(server),
             .store_factory =
                 [this, log_options](const std::uint64_t& group) {
                     if constexpr (Storage::on_disk || Storage::engine) {
@@ -743,7 +797,6 @@ private:
         cfg.hibernation = kythira::hibernation_mode::off;
         cfg.executor_stripes = _opt._executor_stripes;
         cfg.policy_interval = _opt._policy_interval;
-        const auto keyspace = _opt._gateway._keyspace;
         cfg.partitioner = kythira::make_partitioner<std::string>(
             kythira::redis_kv_partitioner{._keyspace = keyspace});
         if (keyspace != kythira::redis_keyspace::ordered) {
@@ -1139,6 +1192,9 @@ private:
         _driver = std::thread([this] {
             while (_driving.load(std::memory_order_acquire)) {
                 auto report = _host->tick();
+                if (_other_host) {
+                    std::ignore = _other_host->tick();
+                }
                 if (_membership) {
                     _membership->tick();
                 }
@@ -1220,6 +1276,10 @@ private:
     std::shared_ptr<kythira::redis_catalog::catalog_group> _catalog;
     std::unique_ptr<layer_capacity_loop> _capacity;
     std::unique_ptr<host_type> _host;
+    /// The other keyspace's host (task 33), when `both_keyspaces()`.
+    std::unique_ptr<host_type> _other_host;
+    kythira::redis_keyspace _other_keyspace = kythira::redis_keyspace::slot;
+    std::function<std::uint64_t(std::uint64_t)> _keyspace_group_id;
     std::unique_ptr<gateway_type> _gateway;
     std::unique_ptr<front_end_type> _front_end;
     /// Task 19: whether this data node joined rather than founded, the
