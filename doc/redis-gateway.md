@@ -164,6 +164,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_LOG_COMMANDS` | `false` | Log every command (keys, never values or secrets) at debug |
 | `KYTHIRA_REDIS_COMPAT_VERSION` | `7.0.0` | The Redis compatibility level reported as `HELLO`'s `version` and `INFO`'s `redis_version`; see *Server identity*. Must be a plain `major.minor.patch`, or the node refuses to start |
 | `KYTHIRA_REDIS_TRANSACTIONS` | `off` | Run `MSET`, multi-key `DEL`, `MGET` and `MULTI`/`EXEC`/`DISCARD` as cross-shard transactions; see *Transactions*. Refused at startup by a build without `CONFIG_REDIS_GATEWAY_TRANSACTIONS=y`, and with `KYTHIRA_CACHE_PERSISTENCE=file` (allowed with `memory` and `engine`) |
+| `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS` | empty (off) | `notify-keyspace-events` in Redis's letters (`KEA`, `Ex`, ...) until `CONFIG SET` stores one in the catalog; see *Keyspace notifications*. A letter Redis does not know is refused at startup |
 | `KYTHIRA_REDIS_TXN_ISOLATION` | `read_committed` | Each connection's isolation until it sends `KYTHIRA.ISOLATION`. A level the build cannot give refuses to start |
 | `KYTHIRA_REDIS_TXN_MAX_RETRIES` | `2` | Automatic retries of a transaction that met another one's lock, each under a fresh transaction id |
 | `KYTHIRA_REDIS_TXN_LOCK_TTL_MS` | `3000` | How long a prepared write stays locked without its coordinator's heartbeat before any party may abort the transaction |
@@ -1378,11 +1379,52 @@ range holds it, and that group's leader carries its messages:
   apply to shard channels exactly as to classic ones, including the
   revocation sweep.
 
+### Keyspace notifications
+
+`CONFIG SET notify-keyspace-events <flags>` turns on Redis's keyspace
+events, with Redis's letters (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`,
+`e`, `t`, `m`, `d`, `n`, `A`), and `CONFIG GET notify-keyspace-events`
+answers them in Redis's order. `CONFIG` has no other parameter yet; any
+other name is refused as unknown, and `CONFIG` needs the admin role.
+
+- **One setting for the cluster.** The value lives in the catalog group,
+  so `CONFIG SET` needs a cluster at format level 4 or above and replies
+  once every node has the new catalog version; each node starts or stops
+  emitting within a quarter of a second of that. Before the catalog holds
+  a value, each node uses `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`.
+- **The leader emits.** The node leading a key's group raises the key's
+  events once the write has committed there, from the log record and its
+  reply; followers never do. Expired (`x`) events come from the leader's
+  expiry sweep and evicted (`e`) events from its eviction pass. A pop,
+  `LREM`, `LTRIM`, `HDEL`, `SREM`, `SPOP` or `SMOVE` that empties its key
+  adds `del`, as in Redis.
+- **Where they go.** `__keyspace@0__:<key>` (payload: the event) and
+  `__keyevent@0__:<event>` (payload: the key) are published as classic
+  messages, so `SUBSCRIBE` and `PSUBSCRIBE` receive them on any gateway,
+  through the same broadcast as `PUBLISH`. A client that `SSUBSCRIBE`s to
+  `__keyspace@0__:<key>` registers with that key's leader (the channel
+  routes by its key) and receives the key's events directly, with no
+  broadcast.
+- **At most once.** Events raised between an old leader's last send and a
+  new leader's first are lost on a leadership change, as Redis loses them
+  on failover, and they share the 64 MiB outbound bound with `PUBLISH`.
+- **Off costs one check.** With the setting empty, or with no class or no
+  `K`/`E`, the write path checks one flag and does nothing else.
+- **Not yet emitted.** Writes made by scripts and functions, by
+  cross-shard transactions (`MULTI`/`EXEC` and `MSET` with
+  `KYTHIRA_REDIS_TRANSACTIONS=on`), `KYTHIRA.DELPREFIX` and `FLUSHALL`
+  raise no events. `m` (key miss) and `n` (new key) are accepted and
+  shown but never emitted, since the leader does not see reads or the
+  key's state before a write. A multi-key `DEL` that removed only some of
+  its keys raises `del` for every key it named, and an `S*STORE` that
+  stores nothing raises `del` even when the destination did not exist.
+
 `INFO` reports `pubsub_channels` and `pubsub_patterns` (this gateway's),
 and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
 `kythira_pubsub_forward_failures` (message batches sent to other gateways),
 `kythira_pubsub_received`, `kythira_pubsub_dropped`,
-`kythira_pubsub_slow_disconnects` and `kythira_pubsub_revoked`.
+`kythira_pubsub_slow_disconnects`, `kythira_pubsub_revoked` and
+`kythira_notify_events` (keyspace events this node raised).
 
 ## Serializer
 

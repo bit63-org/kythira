@@ -24,6 +24,7 @@
 /// Definitions live in redis_gateway_impl.hpp, this tree's convention.
 
 #include <kythira/redis/redis_acl.hpp>
+#include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_pubsub.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
@@ -435,6 +436,9 @@ struct redis_gateway_config {
     /// How long a channel's group leader keeps a gateway's shard
     /// subscription (task 30); the gateway renews every third of it.
     std::chrono::milliseconds _shard_subscription_lease{30000};
+    /// `notify-keyspace-events` until the catalog holds the setting
+    /// (`KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`, task 30); empty is off.
+    std::string _notify_keyspace_events;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -524,6 +528,8 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _pubsub_forward_failures{0};
     std::atomic<std::uint64_t> _pubsub_slow_disconnects{0};
     std::atomic<std::uint64_t> _pubsub_revoked{0};
+    /// Keyspace notification events published (task 30).
+    std::atomic<std::uint64_t> _notify_events{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -1269,6 +1275,26 @@ protected:
     auto handle_shard_data(session& s, const resp_command& cmd) -> std::string;
     auto shard_register(const std::string& channel, std::size_t count) -> bool;
     auto shard_renew() -> void;
+    /// Keyspace notifications (task 30): `CONFIG GET|SET`, the flags from
+    /// the catalog, and the events of a write this node's leader committed.
+    auto handle_config(session& s, const resp_command& cmd) -> std::string;
+    auto refresh_notify_flags(bool force) -> void;
+    /// `entry` committed on this node's leader replica and `apply()`
+    /// answered `result`. One flag check when notifications are off.
+    auto notify_committed(const std::vector<std::byte>& entry, const std::vector<std::byte>& result)
+        -> void;
+    /// `name` (`expired`, `evicted`) for each key of `keys` gone from
+    /// `group` on this replica.
+    auto notify_gone(const group_id_type& group, const std::vector<std::string>& keys,
+                     std::uint32_t cls, std::string_view name) -> void;
+    auto notify_publish(const std::vector<redis_notify::event>& events) -> void;
+    /// The flags when something can be emitted, else 0 (the write path's
+    /// one check); `_notify_text_flags` is the setting as `CONFIG GET`
+    /// shows it.
+    std::atomic<std::uint32_t> _notify_flags{0};
+    std::atomic<std::uint32_t> _notify_text_flags{0};
+    std::uint64_t _notify_catalog_seen = 0;
+    std::mutex _notify_mu;
     struct shard_registration {
         node_id_type _leader{};
         redis_pubsub::shard_table::clock::time_point _renewed{};

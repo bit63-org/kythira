@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 27/58 tasks complete (phase 1: 19/23, phase 2: 8/15, phase 3: 0/20)
+## Status: 28/58 tasks complete (phase 1: 19/23, phase 2: 9/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -329,12 +329,12 @@ is extended as the rest land.
     output-buffer bounds; behind `CONFIG_REDIS_GATEWAY_PUBSUB`
   - _Requirements: 31.1-31.3, 31.5, 31.6_
 
-- [ ] 30. Sharded pub/sub and keyspace notifications
+- [x] 30. Sharded pub/sub and keyspace notifications
   - `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` via leader fan-out;
     `notify-keyspace-events` in the catalog; leader-only emission
     including sweep and eviction events; zero cost when off
-  - Sharded half done: `SSUBSCRIBE`/`SUNSUBSCRIBE`/`SPUBLISH` and `PUBSUB
-    SHARDCHANNELS|SHARDNUMSUB` (31.4); keyspace notifications remain
+  - `CONFIG GET|SET` ships with `notify-keyspace-events` only; script and
+    cross-shard transaction writes and the `m`/`n` classes do not emit yet
   - _Requirements: 31.4, 32.1-32.4_
 
 - [ ] 31. Replicated ACL
