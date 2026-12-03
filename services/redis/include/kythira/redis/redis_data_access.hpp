@@ -247,7 +247,8 @@ public:
     /// The full routing row (descriptor) that owns `key`, as `routes` gives
     /// it; empty when no group owns it.
     [[nodiscard]] auto route_row(const std::string& key) const {
-        return routes(shard_range<std::string>{key, key + std::string(1, '\0')});
+        const auto position = position_of(key);
+        return routes(shard_range<std::string>{position, position + std::string(1, '\0')});
     }
 
     // ── proposals (KYTHIRA.DATA PROPOSE, KYTHIRA.TXN) ───────────────────────
