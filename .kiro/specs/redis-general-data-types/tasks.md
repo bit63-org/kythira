@@ -403,6 +403,12 @@ is extended as the rest land.
 - [ ] 36. Phase 2 documentation
   - Scripting, pub/sub, notifications, ACL and cluster chapters; phase 2
     Kconfig defaults once each acceptance task merges
+  - Built: the chapters came with tasks 23-33; this adds the phase 2
+    index in doc/redis-gateway.md's introduction (option, how each is
+    turned on, chapter) and redis-layers.md's "Phase 2 features across
+    the layers" (which layer runs each part, Requirement 26.2). The
+    Kconfig symbols already default to y. Remaining: revisit the
+    defaults once tasks 34-35 (the acceptance tasks) merge
   - _Requirements: 26.1, 37.1, 37.4_
 
 ## Phase 3 — the rest of Redis
