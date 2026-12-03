@@ -969,7 +969,17 @@ auto redis_front_end<Host, Logger, Metrics>::forward(session& s, const resp_comm
     if (!_config._forwarding || s._internal || data().remote() != nullptr) {
         return std::nullopt;
     }
-    auto reply = forward_argv(cmd._argv, to, resp_to_upper(cmd._argv[0]));
+    std::optional<std::string> reply;
+    if (_other_data) {
+        // Two hosts here (task 33): the peer runs it on this one's serving
+        // host, or answers the retry error while the gateways switch.
+        std::vector<std::string> argv{"KYTHIRA.ON",
+                                      std::string(redis_keyspace_name(data().keyspace()))};
+        argv.insert(argv.end(), cmd._argv.begin(), cmd._argv.end());
+        reply = forward_argv(argv, to, resp_to_upper(cmd._argv[0]));
+    } else {
+        reply = forward_argv(cmd._argv, to, resp_to_upper(cmd._argv[0]));
+    }
     // The internal hop speaks RESP2; a RESP3 client expects `_` for every
     // null, nested ones included. Shapes RESP2 flattens (maps, sets) are
     // restored by the handlers that know them.
@@ -2534,8 +2544,23 @@ auto redis_front_end<Host, Logger, Metrics>::serve_keyspace(redis_keyspace servi
     if (d == nullptr || (source && (*source == serving || data_of(*source) == nullptr))) {
         throw std::invalid_argument("redis gateway: this node has no host for that keyspace");
     }
+    const auto src = source ? static_cast<int>(*source) : -1;
+    if (d == _serving.load(std::memory_order_acquire)) {
+        _move_source.store(src, std::memory_order_release);
+        return;
+    }
+    // A new serving host: wait for the commands running on the old one,
+    // which hold `_serving_mu` shared, so none of them writes the source
+    // after this node confirms the switch. Bounded, so a stuck command
+    // cannot hold a catalog write up for ever.
+    std::unique_lock lock(_serving_mu, std::defer_lock);
+    if (!lock.try_lock_for(
+            std::max(_config._command_timeout * 2, std::chrono::milliseconds{1000}))) {
+        _logger.log(log_level::warning,
+                    "redis keyspace: commands on the old host did not finish; switching anyway");
+    }
     // The source first: a command that sees the new host also moves keys.
-    _move_source.store(source ? static_cast<int>(*source) : -1, std::memory_order_release);
+    _move_source.store(src, std::memory_order_release);
     _serving.store(d, std::memory_order_release);
 }
 
@@ -2551,7 +2576,8 @@ auto redis_front_end<Host, Logger, Metrics>::move_key(const std::string& key) ->
         for (int attempt = 0; attempt < 5; ++attempt) {
             const auto source = moving_from();
             txn_client client(*this);
-            if (!source || *source == client.frame()) {
+            if (!source || *source == client.frame() ||
+                !_keyspace_moves_allowed.load(std::memory_order_acquire)) {
                 return false;
             }
             txn_options o;
@@ -2604,6 +2630,20 @@ auto redis_front_end<Host, Logger, Metrics>::promote_keys(session& s, std::strin
                                                           const resp_command& cmd)
     -> std::optional<std::string> {
     if (!moving_from() || s._internal) {
+        return std::nullopt;
+    }
+    // Switching: some gateway may still write the source, so no key moves
+    // yet; a command waits until every gateway has switched (copying).
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::max(_config._command_timeout, std::chrono::milliseconds{500});
+    while (moving_from() && !_keyspace_moves_allowed.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return s._writer.error(
+                "TRYAGAIN the gateways are switching keyspaces; retry in a moment");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    if (!moving_from()) {
         return std::nullopt;
     }
     std::vector<std::string> keys;
@@ -4106,6 +4146,11 @@ auto redis_front_end<Host, Logger, Metrics>::keyspace_sync(bool force) -> void {
             }
         }
     }
+    // Moves start only once every gateway has switched (copying), so no
+    // gateway still writes a key in the source when it moves.
+    _keyspace_moves_allowed.store(
+        plan._target && (plan._phase == kp::phase::copying || plan._phase == kp::phase::paused),
+        std::memory_order_release);
     serve_keyspace(plan.serving(), plan.source());
     _keyspace_copying.store(plan._target && plan._phase == kp::phase::copying,
                             std::memory_order_release);
