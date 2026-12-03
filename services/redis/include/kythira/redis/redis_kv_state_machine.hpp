@@ -31,6 +31,7 @@
 #include <kythira/redis/redis_hash_exec.hpp>
 #include <kythira/redis/redis_exec_appliers.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
+#include <kythira/redis/redis_key_order.hpp>
 #include <kythira/redis/redis_range_delete.hpp>
 #include <kythira/redis/redis_list_exec.hpp>
 #include <kythira/redis/redis_set_exec.hpp>
@@ -206,6 +207,15 @@ public:
     using entry_handle = std::shared_ptr<const redis_kv_value_entry>;
 
     redis_kv_state_machine() = default;
+    /// A group of `ks` (task 32): the slot key space keeps its map in
+    /// routing order so splits at routing keys cut it where the shard range
+    /// is cut. Replies still name keys as clients wrote them.
+    explicit redis_kv_state_machine(redis_keyspace ks) : _store(redis_key_order{ks}) {}
+
+    /// The key space this group belongs to.
+    [[nodiscard]] auto keyspace() const noexcept -> redis_keyspace {
+        return _store.key_comp()._keyspace;
+    }
 
     // ---- kythira::state_machine -------------------------------------------
 
@@ -230,7 +240,9 @@ public:
             if (const auto* range = std::get_if<redis_kv_range_delete_command>(&record)) {
                 return apply_redis_range_delete(
                     *range,
-                    [this](const auto& lo, const auto& hi, auto&& f) { scan_keys(lo, hi, f); },
+                    [this](const auto& lo, const auto& hi, auto&& f) {
+                        scan_user_range(lo, hi, f);
+                    },
                     [this](const key_type& key) { return erase(key); });
             }
             // remove_members is not proposed (sets use exec records).
@@ -258,7 +270,7 @@ public:
 
     auto restore_from_snapshot(const std::vector<std::byte>& snapshot_data, LogIndex index)
         -> void {
-        store_type incoming;
+        store_type incoming(_store.key_comp());
         std::size_t bytes = 0;
         const auto head = deserialize_store(snapshot_data, incoming, bytes);
         _format_level = head._format_level;
@@ -346,13 +358,26 @@ public:
         if (stride == 0) {
             return out;
         }
+        const bool slots = keyspace() == redis_keyspace::slot;
+        // A slot group cuts only at slot boundaries (Requirement 34.2): a
+        // chosen key's slot, never the first key's (an empty left child).
+        const auto first_slot = slots ? redis_cluster::key_slot(_store.begin()->first) : 0;
         std::size_t index = 0;
         std::size_t taken = 0;
         for (const auto& [key, entry] : _store) {
             ++index;
             if (taken < wanted && index % stride == 0 && index < _store.size()) {
-                out.push_back(key);
-                ++taken;
+                if (!slots) {
+                    out.push_back(key);
+                    ++taken;
+                    continue;
+                }
+                const auto slot = redis_cluster::key_slot(key);
+                auto cut = redis_slot_boundary(slot);
+                if (slot != first_slot && (out.empty() || out.back() != cut)) {
+                    out.push_back(std::move(cut));
+                    ++taken;
+                }
             }
         }
         return out;
@@ -364,7 +389,8 @@ public:
     /// neighbour a cut would be wrong. The concept requires the veto to exist
     /// because other state machines need it; this one has nothing to protect.
     [[nodiscard]] auto can_split_at([[maybe_unused]] const key_type& key) const -> bool {
-        return true;
+        // The slot key space keeps each slot in one group (Requirement 34.2).
+        return keyspace() == redis_keyspace::ordered || redis_is_slot_boundary(key);
     }
 
     /// Cut the store at `keys`, returning `keys.size() + 1` blobs in key
@@ -382,7 +408,7 @@ public:
         for (const auto& cut : cuts) {
             auto begin = it;
             std::size_t n = 0;
-            while (it != _store.end() && it->first < cut) {
+            while (it != _store.end() && _store.key_comp().before(it->first, cut)) {
                 ++it;
                 ++n;
             }
@@ -404,7 +430,7 @@ public:
     /// gate runs backwards across a merge.
     auto absorb(const std::vector<std::byte>& other_state,
                 [[maybe_unused]] const shard_range<key_type>& range) -> void {
-        store_type incoming;
+        store_type incoming(_store.key_comp());
         std::size_t bytes = 0;
         const auto head = deserialize_store(other_state, incoming, bytes);
         enable_format(head._format_level);
@@ -452,11 +478,14 @@ public:
     /// Keys in `[from, to)` (`to` empty: no bound) in key order, for the
     /// SCAN family (task 12): `f(key, expire_at_ms, type)` returns whether
     /// to go on. Expired keys are visited too; the caller skips them.
+    /// `from` and `to` are routing keys (the key itself in the ordered key
+    /// space), as SCAN cursors and shard ranges are.
     template<typename F>
     auto scan_keys(std::string_view from, const std::optional<std::string>& to, F&& f) const
         -> void {
-        for (auto it = _store.lower_bound(from); it != _store.end(); ++it) {
-            if (to && it->first >= *to) {
+        const auto& order = _store.key_comp();
+        for (auto it = _store.lower_bound(redis_routing_bound{from}); it != _store.end(); ++it) {
+            if (to && !order.before(it->first, *to)) {
                 return;
             }
             if (!f(it->first, it->second->_expire_at_ms, redis_entry_type(*it->second))) {
@@ -465,9 +494,31 @@ public:
         }
     }
 
+    /// Keys in the byte range `[from, to)` of the keys themselves: a range
+    /// delete's prefix. In the slot key space such a range is spread over
+    /// the whole map, so it is a filtered walk there, in routing order: a
+    /// bounded delete's last key is then no cursor, and its caller repeats
+    /// the same range until nothing is left (the deleted keys are gone).
+    template<typename F>
+    auto scan_user_range(std::string_view from, const std::optional<std::string>& to, F&& f) const
+        -> void {
+        if (keyspace() == redis_keyspace::ordered) {
+            scan_keys(from, to, std::forward<F>(f));
+            return;
+        }
+        for (const auto& [key, entry] : _store) {
+            if (key < from || (to && key >= *to)) {
+                continue;
+            }
+            if (!f(key, entry->_expire_at_ms, redis_entry_type(*entry))) {
+                return;
+            }
+        }
+    }
+
     // ---- codec, public so tests can check the split/absorb law -------------
 
-    using store_type = std::map<key_type, entry_handle, std::less<>>;
+    using store_type = std::map<key_type, entry_handle, redis_key_order>;
 
     /// The `KRV3` snapshot marker (Requirement 14.2).
     /// Opens the collections section of a state blob (task 7).
