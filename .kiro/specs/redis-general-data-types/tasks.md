@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 26/58 tasks complete (phase 1: 19/23, phase 2: 7/15, phase 3: 0/20)
+## Status: 27/58 tasks complete (phase 1: 19/23, phase 2: 8/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -322,7 +322,7 @@ is extended as the rest land.
     `allow-cross-slot-keys` selecting the cross-shard path
   - _Requirements: 29.1-29.4_
 
-- [ ] 29. Pub/sub
+- [x] 29. Pub/sub
   - `SUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`, `PUBSUB …`, RESP2 subscriber
     mode and RESP3 push; interest tables through the layer membership
     group or broadcast; channel ACLs and disconnect on revocation;

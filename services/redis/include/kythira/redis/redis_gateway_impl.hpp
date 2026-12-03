@@ -65,13 +65,28 @@ public:
         _session._conn_id = gw._next_conn_id.fetch_add(1);
         _session._can_block = true;
         if (gw._config._allow_anonymous && gw._acl.empty()) {
-            _session._identity = redis_identity{"anonymous", redis_role::admin, {""}};
+            _session._identity = redis_anonymous_identity();
         }
         _authenticated.store(_session._identity.has_value());
     }
 
     auto start() -> void {
         auto self = this->shared_from_this();
+        // Pub/sub (task 29): set once, before the first command can run.
+        if (_gw._config._pubsub) {
+            std::weak_ptr<connection> weak = self;
+            _session._subscriber = std::make_shared<redis_pubsub::subscriber>(
+                _session._conn_id,
+                [weak](std::string bytes) {
+                    auto c = weak.lock();
+                    return c && c->push(std::move(bytes));
+                },
+                [weak] {
+                    if (auto c = weak.lock()) {
+                        c->close();
+                    }
+                });
+        }
         boost::asio::post(_strand, [self] {
             if (self->_ssl) {
                 self->do_handshake();
@@ -89,6 +104,34 @@ public:
     }
 
     [[nodiscard]] auto source() const -> const std::string& { return _session._source; }
+
+    /// A pub/sub message from any thread (task 29). Past the output buffer
+    /// limit the subscriber is too slow: it is disconnected, as Redis's
+    /// pubsub output-buffer class does (Requirement 31.6).
+    auto push(std::string bytes) -> bool {
+        bool over = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_closed) {
+                return false;
+            }
+            over =
+                _out.size() + _writing_bytes + bytes.size() > _gw._config._max_output_buffer_bytes;
+            if (!over) {
+                _out += bytes;
+            }
+        }
+        if (over) {
+            ++_gw._stats._pubsub_slow_disconnects;
+            _gw._logger.log(log_level::warning,
+                            "redis pub/sub: disconnecting a subscriber past its output buffer",
+                            {{"source", _session._source}});
+            close();
+            return false;
+        }
+        flush();
+        return true;
+    }
 
     /// Nothing received is left to run or to send: no queued command, no
     /// worker on it, no reply bytes waiting. drain() waits for this.
@@ -590,6 +633,7 @@ private:
             _gw._inflight_bytes.fetch_sub(dropped);
         }
         --_gw._stats._connections_current;
+        _gw.pubsub_forget(_session._subscriber);
         _gw.unregister_connection(this);
     }
 
@@ -816,6 +860,20 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
         };
     }
     this->start_blocking();
+    if (!_config._pubsub_peers) {
+        // The membership group's gateways, when there is one.
+        _config._pubsub_peers = [this] {
+            std::vector<std::string> out;
+            std::lock_guard<std::mutex> lock(_members_mutex);
+            for (const auto& m : _members_cache) {
+                if (m.roles.has(layers::role::gateway) && !m.address.empty()) {
+                    out.push_back(m.address);
+                }
+            }
+            return out;
+        };
+    }
+    this->start_pubsub();
     for (const auto& acceptor : _acceptors) {
         accept_loop(acceptor, false);
     }
@@ -835,6 +893,7 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
     stop_membership();
     // Before the connections close: no parked client is resumed after.
     this->stop_blocking();
+    this->stop_pubsub();
     if constexpr (k_transactional) {
         if (_config._transactions) {
             _data.host().set_txn_forwarder({});
@@ -1031,6 +1090,8 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         return finish(s._writer.simple_string("OK"));
     }
     if (upper == "RESET") {
+        // Leaves every subscription, as Redis's RESET does (task 29).
+        this->pubsub_forget(s._subscriber);
         s._in_multi = false;
         s._multi_failed = false;
         s._queued.clear();
@@ -1042,15 +1103,22 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         s._writer.set_version(2);
         s._client_name.clear();
         if (_config._allow_anonymous && _acl.empty()) {
-            s._identity = redis_identity{"anonymous", redis_role::admin, {""}};
+            s._identity = redis_anonymous_identity();
         }
         return finish(s._writer.simple_string("RESET"));
+    }
+    if (auto refused = this->subscribed_refusal(s, upper, cmd)) {
+        return finish(std::move(*refused));
     }
     if (upper == "AUTH") {
         return finish(handle_auth(s, cmd));
     }
     if (upper == "HELLO") {
-        return finish(handle_hello(s, cmd));
+        auto reply = handle_hello(s, cmd);
+        if (s._subscriber) {
+            s._subscriber->set_protocol(s._writer.version());
+        }
+        return finish(std::move(reply));
     }
     if (s._expires && std::chrono::system_clock::now() >= *s._expires) {
         // The credential a verifier accepted has lapsed. The idle timer
@@ -1083,6 +1151,11 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         if (upper == "KYTHIRA.MEMBERS") {
             return finish(handle_members(s, cmd));
         }
+        // Another gateway's PUBLISH (task 29) reaches every gateway,
+        // including one without a front end.
+        if (upper == "KYTHIRA.PUBLISH") {
+            return finish(this->handle_internal_publish(s, cmd));
+        }
         // A catalog writer's REFRESH (task 23) reaches every gateway,
         // including one without a front end, which keeps its own copy.
         if (upper == "KYTHIRA.DATA" && cmd._argv.size() >= 2 &&
@@ -1112,6 +1185,15 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     if (upper == "KYTHIRA.MEMBERS") {
         audit(s, upper, "internal command from a client");
         return finish(s._writer.error("NOPERM KYTHIRA.MEMBERS is internal to the layers"));
+    }
+    if (upper == "KYTHIRA.PUBLISH") {
+        return finish(this->handle_internal_publish(s, cmd));  // refused: not a peer
+    }
+    // Pub/sub lives at the connection's gateway (task 29, Requirement
+    // 31.3), whichever layer runs the front end.
+    if (upper == "SUBSCRIBE" || upper == "UNSUBSCRIBE" || upper == "PSUBSCRIBE" ||
+        upper == "PUNSUBSCRIBE" || upper == "PUBLISH" || upper == "PUBSUB") {
+        return finish(this->handle_pubsub(s, upper, cmd));
     }
     if (this->remote_front_ends()) {
         // A blocking command parks here, at the connection's gateway, and
