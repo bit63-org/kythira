@@ -574,6 +574,25 @@ landed during the gap is not missed.
   a leader change it observes, retries failed registrations and withdraws
   channels no longer held. A gateway's `SSUBSCRIBE` naming channels of
   two groups is refused with `CROSSSLOT`.
+- As built (task 30, notifications): the setting is the catalog's
+  `notify-keyspace-events` entry, written by `CONFIG SET` (shipped with
+  this one parameter; the parameter table is task 45) and read by each
+  front end's pub/sub sender thread whenever the catalog version moves,
+  into one atomic flag word the write path checks. Emission is not in the
+  state machine's apply loop: the front end that committed a write on its
+  group's leader (`submit`, and `KYTHIRA.DATA PROPOSE` on a data node)
+  derives the events from the log record and the reply `apply()`
+  returned (`redis_notify.hpp`), the same point the blocking commands use
+  to wake watchers, so followers never emit and apply stays free of
+  front-end state. A `del` after an emptying pop is decided by a lookup on
+  the leader's replica, and the sweep and eviction passes name the keys
+  that are gone after their entry commits. Keyspace channels go both as
+  classic messages (the broadcast path, so `SUBSCRIBE`/`PSUBSCRIBE`
+  clients see them, as Redis clients expect) and through the leader's
+  shard table; `__keyspace@<db>__:<key>` routes as `<key>` for
+  `SSUBSCRIBE`, so a shard subscriber of one key's events gets them with
+  no broadcast. Keyevent channels are classic only. Script and
+  cross-shard transaction writes, `m` and `n` are not emitted yet.
 - Keyspace notifications: when enabled (setting in the catalog group,
   read into each data node), the leader's apply loop enqueues events after
   applying each entry, and a sender thread publishes them as sharded
