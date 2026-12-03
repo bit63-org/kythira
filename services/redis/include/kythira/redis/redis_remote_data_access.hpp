@@ -159,6 +159,23 @@ public:
         }
         return targets.front();
     }
+    /// Every node to try for `key`'s group, in order: the leader hint, the
+    /// voters, suspects last. A caller making its own hops (a transaction
+    /// message over KYTHIRA.TXN) walks them, since the refusal it gets
+    /// names no leader.
+    [[nodiscard]] auto targets_of(const std::string& key) -> std::vector<NodeId> {
+        if (!route(key)) {
+            return {};
+        }
+        return _cache.write_targets(at(key));
+    }
+    /// Records that `node` led `key`'s group when it last answered, so the
+    /// next call tries it first.
+    void led_by(const std::string& key, const NodeId& node) {
+        if (auto r = route(key); r && r->_leader_hint != std::optional<NodeId>(node)) {
+            _cache.on_not_leader(r->_group_id, node);
+        }
+    }
     [[nodiscard]] auto cache() noexcept -> cache_type& { return _cache; }
 
     // ── proposals (KYTHIRA.DATA PROPOSE) ────────────────────────────────────
