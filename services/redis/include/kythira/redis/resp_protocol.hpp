@@ -402,6 +402,18 @@ public:
         return out;
     }
 
+    /// An out-of-band message (pub/sub): a RESP3 push (`>`), which a
+    /// RESP3 client tells apart from replies; RESP2 has no push type, so a
+    /// subscriber there gets an array, as from Redis.
+    [[nodiscard]] auto push(const std::vector<std::string>& encoded_elements) const -> std::string {
+        std::string out =
+            (_version >= 3 ? ">" : "*") + std::to_string(encoded_elements.size()) + "\r\n";
+        for (const auto& e : encoded_elements) {
+            out += e;
+        }
+        return out;
+    }
+
     /// Emit a map of bulk keys to already-encoded values. RESP3 uses `%`;
     /// RESP2 clients get a flat array of alternating key/value, which is how
     /// Redis itself downgrades HELLO's reply.

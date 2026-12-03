@@ -1879,7 +1879,19 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_scripts_cross_shard:" << _stats._scripts_cross_shard.load() << "\r\n"
             << "kythira_script_retries:" << _stats._script_retries.load() << "\r\n"
             << "kythira_scripts_killed:" << _stats._scripts_killed.load() << "\r\n"
-            << "kythira_functions_called:" << _stats._functions_called.load() << "\r\n";
+            << "kythira_functions_called:" << _stats._functions_called.load() << "\r\n"
+            << "pubsub_channels:" << _pubsub.channel_count() << "\r\n"
+            << "pubsub_patterns:" << _pubsub.numpat() << "\r\n"
+            << "kythira_pubsub_published:" << _stats._pubsub_published.load() << "\r\n"
+            << "kythira_pubsub_forwarded:" << _stats._pubsub_forwarded.load() << "\r\n"
+            << "kythira_pubsub_received:" << _stats._pubsub_received.load() << "\r\n"
+            << "kythira_pubsub_forward_failures:" << _stats._pubsub_forward_failures.load()
+            << "\r\n"
+            << "kythira_pubsub_dropped:" << (_pubsub_outbox ? _pubsub_outbox->dropped() : 0)
+            << "\r\n"
+            << "kythira_pubsub_slow_disconnects:" << _stats._pubsub_slow_disconnects.load()
+            << "\r\n"
+            << "kythira_pubsub_revoked:" << _stats._pubsub_revoked.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -1973,10 +1985,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             "write",       "readonly",   "denyoom",      "admin",   "noscript",
             "loading",     "stale",      "skip_slowlog", "fast",    "no_auth",
             "movablekeys", "allow_busy", "no_multi",     "blocking"};
-        static constexpr std::array<std::string_view, 14> category_names = {
-            "@keyspace", "@read",      "@write",      "@set",        "@list",
-            "@hash",     "@string",    "@admin",      "@fast",       "@slow",
-            "@blocking", "@dangerous", "@connection", "@transaction"};
+        static constexpr std::array<std::string_view, 15> category_names = {
+            "@keyspace", "@read",      "@write",      "@set",         "@list",
+            "@hash",     "@string",    "@admin",      "@fast",        "@slow",
+            "@blocking", "@dangerous", "@connection", "@transaction", "@pubsub"};
         std::vector<std::string> flags;
         for (std::size_t i = 0; i < flag_names.size(); ++i) {
             if ((c.flags & (1U << i)) != 0U) {
@@ -3331,7 +3343,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_call(session& s, const resp_
     // gateway only vouches for who authenticated.
     c._identity = _acl.identity_of(state->user);
     if (!c._identity && _acl.empty() && _config._allow_anonymous && state->user == "anonymous") {
-        c._identity = redis_identity{"anonymous", redis_role::admin, {""}};
+        c._identity = redis_anonymous_identity();
     }
     if (!c._identity || state->user == _config._internal_user) {
         audit(s, "KYTHIRA.CALL", "unknown or disabled user '" + state->user + "'");
@@ -8574,6 +8586,356 @@ auto redis_front_end<Host, Logger, Metrics>::run_function(
     }
     ++_stats._functions_called;
     return run_script(s, {}, shebang, keys, args, read_only, mutable_bits, registered);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// pub/sub (redis-general-data-types task 29, Requirement 31)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A RESP2 connection with subscriptions takes only the subscription
+/// commands, `PING`, `QUIT` and `RESET`, as in Redis; its `PING` answers
+/// in the message shape. RESP3 has pushes, so it is not restricted.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::subscribed_refusal(session& s, std::string_view upper,
+                                                                const resp_command& cmd)
+    -> std::optional<std::string> {
+    if (!s._subscriber || s._writer.version() >= 3 || _pubsub.count(s._subscriber) == 0) {
+        return std::nullopt;
+    }
+    if (upper == "PING") {
+        if (cmd._argv.size() > 2) {
+            return s._writer.error("ERR wrong number of arguments for 'ping' command");
+        }
+        return s._writer.array(
+            {s._writer.bulk("pong"), s._writer.bulk(cmd._argv.size() == 2 ? cmd._argv[1] : "")});
+    }
+    if (redis_pubsub::allowed_while_subscribed(upper)) {
+        return std::nullopt;
+    }
+    return s._writer.error("ERR Can't execute '" + redis_gateway_detail::lower_text(cmd._argv[0]) +
+                           "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are "
+                           "allowed in this context");
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_pubsub(session& s, std::string_view upper,
+                                                           const resp_command& cmd) -> std::string {
+    const auto& a = cmd._argv;
+    const auto wrong_args = [&] {
+        return s._writer.error("ERR wrong number of arguments for '" +
+                               redis_gateway_detail::lower_text(a[0]) + "' command");
+    };
+    if (!_config._pubsub) {
+        return unknown_command(s, cmd);
+    }
+    if (s._in_multi) {
+        // Not queued: a subscription changes the connection, not data, and
+        // a PUBLISH at EXEC would need EXEC to fan out. Refused, and the
+        // transaction aborts as for any command refused while queuing.
+        s._multi_failed = true;
+        return s._writer.error("ERR Command not allowed inside a transaction");
+    }
+    if (auto e = authorize(s, upper, {})) {
+        return *e;
+    }
+    const auto noperm = [&] {
+        audit(s, upper, "channel denied");
+        return s._writer.error(
+            "NOPERM this user has no permissions to access one of the channels used as "
+            "arguments");
+    };
+    const auto& id = *s._identity;
+    if (upper == "PUBLISH") {
+        if (a.size() != 3) {
+            return wrong_args();
+        }
+        if (!redis_acl::channel_permitted(id, a[1])) {
+            return noperm();
+        }
+        ++_stats._pubsub_published;
+        const auto receivers = _pubsub.publish(a[1], a[2]);
+        // The other gateways, at most once and without waiting: the reply
+        // counts this gateway's receivers, as a Redis Cluster node's does.
+        if (_pubsub_outbox) {
+            (void)_pubsub_outbox->put(a[1], a[2]);
+        }
+        return s._writer.integer(static_cast<std::int64_t>(receivers));
+    }
+    if (upper == "PUBSUB") {
+        if (a.size() < 2) {
+            return wrong_args();
+        }
+        const auto sub = resp_to_upper(a[1]);
+        if (sub == "HELP" && a.size() == 2) {
+            std::vector<std::string> lines;
+            const std::string shard_help =
+                "    Return the currently active shard level channels matching a <pattern> "
+                "(default: '*').";
+            for (const auto* l :
+                 {"PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                  "CHANNELS [<pattern>]",
+                  "    Return the currently active channels matching a <pattern> (default: '*').",
+                  "NUMPAT", "    Return number of subscriptions to patterns.",
+                  "NUMSUB [<channel> ...]",
+                  "    Return the number of subscribers for the specified channels, excluding",
+                  "    pattern subscriptions(default: no channels).", "SHARDCHANNELS [<pattern>]",
+                  shard_help.c_str(), "SHARDNUMSUB [<shardchannel> ...]",
+                  "    Return the number of subscribers for the specified shard level channel(s)",
+                  "HELP", "    Print this help."}) {
+                lines.push_back(s._writer.simple_string(l));
+            }
+            return s._writer.array(lines);
+        }
+        if ((sub == "CHANNELS" || sub == "SHARDCHANNELS") && a.size() <= 3) {
+            // Sharded channels arrive with task 30; none exist yet.
+            if (sub == "SHARDCHANNELS") {
+                return s._writer.array({});
+            }
+            std::vector<std::string> out;
+            for (const auto& c : _pubsub.active_channels(
+                     a.size() == 3 ? std::optional<std::string_view>(a[2]) : std::nullopt)) {
+                out.push_back(s._writer.bulk(c));
+            }
+            return s._writer.array(out);
+        }
+        if (sub == "NUMSUB" || sub == "SHARDNUMSUB") {
+            std::vector<std::pair<std::string, std::string>> out;
+            for (std::size_t i = 2; i < a.size(); ++i) {
+                const auto n = sub == "NUMSUB" ? _pubsub.numsub(a[i]) : 0;
+                out.emplace_back(a[i], s._writer.integer(static_cast<std::int64_t>(n)));
+            }
+            return s._writer.map(out);
+        }
+        if (sub == "NUMPAT" && a.size() == 2) {
+            return s._writer.integer(static_cast<std::int64_t>(_pubsub.numpat()));
+        }
+        return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
+                               redis_gateway_detail::lower_text(a[1]) + "'. Try PUBSUB HELP.");
+    }
+    if (!s._subscriber) {
+        return s._writer.error("ERR " + std::string(upper) +
+                               " needs a client connection to deliver messages to");
+    }
+    const bool pattern = upper == "PSUBSCRIBE" || upper == "PUNSUBSCRIBE";
+    const bool subscribing = upper == "SUBSCRIBE" || upper == "PSUBSCRIBE";
+    const auto proto = s._writer.version();
+    s._subscriber->set_protocol(proto);
+    s._subscriber->set_user(id._user);
+    std::string reply;
+    if (subscribing) {
+        if (a.size() < 2) {
+            return wrong_args();
+        }
+        // All or nothing, as Redis checks every channel before any.
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            if (pattern ? !redis_acl::pattern_permitted(id, a[i])
+                        : !redis_acl::channel_permitted(id, a[i])) {
+                return noperm();
+            }
+        }
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            const auto n = pattern ? _pubsub.psubscribe(s._subscriber, a[i])
+                                   : _pubsub.subscribe(s._subscriber, a[i]);
+            reply +=
+                redis_pubsub::confirmation(proto, pattern ? "psubscribe" : "subscribe", a[i], n);
+        }
+        return reply;
+    }
+    const char* kind = pattern ? "punsubscribe" : "unsubscribe";
+    std::vector<std::string> names(a.begin() + 1, a.end());
+    if (names.empty()) {
+        names = pattern ? _pubsub.patterns_of(s._subscriber) : _pubsub.channels_of(s._subscriber);
+        if (names.empty()) {
+            return redis_pubsub::confirmation(proto, kind, std::nullopt,
+                                              _pubsub.count(s._subscriber));
+        }
+    }
+    for (const auto& name : names) {
+        const auto n = pattern ? _pubsub.punsubscribe(s._subscriber, name)
+                               : _pubsub.unsubscribe(s._subscriber, name);
+        reply += redis_pubsub::confirmation(proto, kind, name, n);
+    }
+    return reply;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_internal_publish(session& s,
+                                                                     const resp_command& cmd)
+    -> std::string {
+    if (!s._internal) {
+        audit(s, "KYTHIRA.PUBLISH", "internal command from a client");
+        return s._writer.error("NOPERM KYTHIRA.PUBLISH is internal to the gateways");
+    }
+    // KYTHIRA.PUBLISH <origin> <channel> <message> [<channel> <message> ...]
+    const auto& a = cmd._argv;
+    if (a.size() < 4 || a.size() % 2 != 0) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.publish' command");
+    }
+    // This gateway under another of its addresses: its subscribers have
+    // the messages already.
+    if (a[1] == _pubsub_origin) {
+        return s._writer.integer(0);
+    }
+    ++_stats._pubsub_received;
+    std::size_t receivers = 0;
+    if (_config._pubsub) {
+        for (std::size_t i = 2; i + 1 < a.size(); i += 2) {
+            receivers += _pubsub.publish(a[i], a[i + 1]);
+        }
+    }
+    return s._writer.integer(static_cast<std::int64_t>(receivers));
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::pubsub_forget(
+    const std::shared_ptr<redis_pubsub::subscriber>& sub) -> void {
+    if (sub) {
+        _pubsub.remove(sub);
+    }
+}
+
+/// Every other gateway this node knows (31.3, broadcast form): the
+/// configured or catalog peers, the membership group's gateways the
+/// gateway adds, and the gateways of the nodes holding its groups.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::pubsub_peers() -> std::vector<std::string> {
+    std::set<std::string> out;
+    if (_config._catalog_peers) {
+        for (auto& e : _config._catalog_peers()) {
+            out.insert(std::move(e));
+        }
+    }
+    if (_config._pubsub_peers) {
+        for (auto& e : _config._pubsub_peers()) {
+            out.insert(std::move(e));
+        }
+    }
+    std::set<node_id_type> nodes;
+    for (const auto& r : _data.all_routes()) {
+        nodes.insert(r.voters().begin(), r.voters().end());
+        nodes.insert(r.learners().begin(), r.learners().end());
+    }
+    for (const auto& n : nodes) {
+        if (n == _data.self()) {
+            continue;
+        }
+        if (auto e = forward_endpoint(n)) {
+            out.insert(std::move(*e));
+        }
+    }
+    if (auto self = block_endpoint()) {
+        out.erase(*self);
+    }
+    if (_self_address) {
+        out.erase(_self_address());
+    }
+    return {out.begin(), out.end()};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_pubsub() -> void {
+    if (!_config._pubsub || _pubsub_thread.joinable()) {
+        return;
+    }
+    _pubsub_outbox = std::make_unique<redis_pubsub::outbox>(_config._pubsub_outbox_bytes);
+    {
+        std::random_device rd;
+        std::ostringstream o;
+        o << std::hex << ((std::uint64_t{rd()} << 32U) | rd());
+        _pubsub_origin = o.str();
+    }
+    _pubsub_acl_seen = _acl.snapshot();
+    _pubsub_thread = std::thread([this] { pubsub_loop(); });
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_pubsub() -> void {
+    if (_pubsub_outbox) {
+        _pubsub_outbox->close();
+    }
+    if (_pubsub_thread.joinable()) {
+        _pubsub_thread.join();
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
+    // A batch goes out as one KYTHIRA.PUBLISH per peer, bounded so the
+    // command stays well inside a peer's parser limits.
+    constexpr std::size_t k_batch_messages = 512;
+    constexpr std::size_t k_batch_bytes = 1U << 20U;
+    constexpr std::chrono::milliseconds k_wait{250};
+    constexpr std::chrono::milliseconds k_send_budget{500};
+    while (!_pubsub_outbox->closed()) {
+        auto batch = _pubsub_outbox->take(k_wait);
+        pubsub_revocation_sweep();
+        if (batch.empty() || !can_call_peers()) {
+            continue;
+        }
+        const auto peers = pubsub_peers();
+        if (peers.empty()) {
+            continue;
+        }
+        std::size_t at = 0;
+        while (at < batch.size()) {
+            std::vector<std::string> argv{"KYTHIRA.PUBLISH", _pubsub_origin};
+            std::size_t bytes = 0;
+            for (std::size_t n = 0;
+                 at < batch.size() && n < k_batch_messages && (n == 0 || bytes < k_batch_bytes);
+                 ++n, ++at) {
+                bytes += batch[at].first.size() + batch[at].second.size();
+                argv.push_back(std::move(batch[at].first));
+                argv.push_back(std::move(batch[at].second));
+            }
+            for (const auto& peer : peers) {
+                const auto r = exchange(argv, peer, k_send_budget);
+                if (r._kind == exchange_result::kind::answered && !r._reply.starts_with('-')) {
+                    ++_stats._pubsub_forwarded;
+                } else {
+                    ++_stats._pubsub_forward_failures;
+                }
+            }
+        }
+    }
+}
+
+/// Redis 7 disconnects a subscriber once the ACL no longer lets it reach a
+/// channel it is subscribed to (31.5). Checked whenever the ACL table
+/// changes, against the user's identity in the new table.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::pubsub_revocation_sweep() -> void {
+    auto table = _acl.snapshot();
+    if (table == _pubsub_acl_seen) {
+        return;
+    }
+    _pubsub_acl_seen = table;
+    if (_acl.empty() && _config._allow_anonymous) {
+        return;
+    }
+    for (const auto& sub : _pubsub.subscribers()) {
+        const auto id = _acl.identity_of(sub->user());
+        bool keep = id.has_value();
+        if (keep && !_pubsub.channels_of(sub).empty()) {
+            keep = redis_acl::command_allowed(*id, "SUBSCRIBE");
+            for (const auto& c : _pubsub.channels_of(sub)) {
+                keep = keep && redis_acl::channel_permitted(*id, c);
+            }
+        }
+        if (keep && !_pubsub.patterns_of(sub).empty()) {
+            keep = redis_acl::command_allowed(*id, "PSUBSCRIBE");
+            for (const auto& p : _pubsub.patterns_of(sub)) {
+                keep = keep && redis_acl::pattern_permitted(*id, p);
+            }
+        }
+        if (!keep) {
+            ++_stats._pubsub_revoked;
+            _logger.log(log_level::info,
+                        "redis pub/sub: disconnecting a subscriber the ACL no longer permits",
+                        {{"user", sub->user()}});
+            _pubsub.remove(sub);
+            sub->disconnect();
+        }
+    }
 }
 
 }  // namespace kythira

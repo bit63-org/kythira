@@ -237,6 +237,10 @@ user <name> <secret-record|nopass|disabled> <role> [rule or scope ...] [cert=<su
   scope is granted, never assumed.
 - `mutable~prefix` names keys the immutable-value rule lets this user
   change (see *Strings*). It grants no access by itself.
+- Pub/sub channels: `allchannels` grants every channel, `&pattern` the
+  channels matching a glob, and `resetchannels` drops the grants before it.
+  With none of them a user reaches no channel, Redis 7's default (see
+  *Pub/sub*). `@pubsub` names the pub/sub commands in `+`/`-` rules.
 - `cert=<subject>` maps an mTLS client certificate's subject to this user,
   so it is authenticated on connect without an `AUTH`.
 - `auth=` says how `AUTH` authenticates the user: `password` (the default)
@@ -266,8 +270,11 @@ applies. So upgrade every gateway before adding `-` rules or narrowing a
 user with `%R~`/`%W~`, or meanwhile give the user the narrower role. The
 original line format reads exactly as before, except that a bare prefix
 beginning with `+`, `-`, `~` or `%`, or spelled `allkeys`, `allcommands`,
-`nocommands` or `mutable~...`, is now syntax: write such a prefix as
-`~<prefix>`. `services/redis/tests/golden/redis/acl_permissions.txt` pins
+`nocommands`, `mutable~...`, `allchannels`, `resetchannels` or
+`&...`, is now syntax: write such a prefix as `~<prefix>`. A gateway built
+before channel grants reads `allchannels` and `&pattern` as key prefixes
+(granting keys that start with those words) and serves no pub/sub anyway,
+so upgrade every gateway before adding them. `services/redis/tests/golden/redis/acl_permissions.txt` pins
 what the original lines grant.
 
 Example, the shape of a build farm:
@@ -1295,6 +1302,56 @@ calling one that writes is a logged script and needs level 5.
 - **ACL.** `FUNCTION` and `FCALL` need a `read_write` role, since a
   function may write and `FUNCTION` changes what every client shares;
   `FCALL_RO` is allowed to `read_only`.
+
+## Pub/sub
+
+A daemon built with `CONFIG_REDIS_GATEWAY_PUBSUB=y` (the default) accepts
+`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH` and
+`PUBSUB CHANNELS|NUMSUB|NUMPAT|SHARDCHANNELS|SHARDNUMSUB|HELP`. Off, they
+answer as unknown. Nothing goes through Raft and nothing changes on disk or
+in the log.
+
+- **Subscriptions live on the gateway holding the connection.** A
+  `PUBLISH` delivers to that gateway's subscribers, then sends the message
+  to every other gateway the node knows: the layer membership group's
+  gateways when there is one, the catalog peers, and the gateways of the
+  nodes holding its groups. Each gateway delivers to its own subscribers.
+  Messages from one gateway go out in order, batched, on the internal link.
+- **Delivery is at most once,** as in Redis. A message waiting to go to
+  other gateways is dropped (and counted) once 64 MiB of them is queued,
+  and one a gateway cannot reach in 500 ms is lost to that gateway's
+  subscribers. Nothing is retried.
+- **The reply counts this gateway's receivers,** as a Redis Cluster node's
+  does: a subscriber elsewhere receives the message but is not counted.
+  `PUBSUB CHANNELS`, `NUMSUB` and `NUMPAT` answer for this gateway only,
+  also as in Redis Cluster. No sharded channel exists yet, so
+  `SHARDCHANNELS` is empty and `SHARDNUMSUB` counts zero.
+- **RESP2 subscriber mode.** A RESP2 connection with a subscription takes
+  only `(P|S)SUBSCRIBE`, `(P|S)UNSUBSCRIBE`, `PING` (answered as
+  `pong`, the message shape), `QUIT` and `RESET`, with Redis's error for
+  anything else. A RESP3 connection (`HELLO 3`) gets messages and
+  confirmations as pushes and may run any command meanwhile.
+- **Not inside `MULTI`.** A pub/sub command inside `MULTI` is refused and
+  the transaction aborts; Redis would queue it. Scripts cannot publish.
+- **Channel permissions.** `PUBLISH` and `SUBSCRIBE` need a grant covering
+  the channel (`allchannels`, or an `&pattern` matching it), and
+  `PSUBSCRIBE` needs the pattern itself among the user's patterns, as in
+  Redis 7, since a broader pattern would reach channels the user may not.
+  The refusal is `-NOPERM this user has no permissions to access one of
+  the channels used as arguments`. Once a changed ACL no longer lets a
+  subscriber reach a channel or pattern it holds (or no longer has the
+  user), the gateway disconnects it within a quarter of a second.
+- **Slow subscribers are disconnected.** A message that would take a
+  connection's unsent output past the gateway's output buffer limit
+  (32 MiB, the same bound that pauses a client not reading its replies)
+  disconnects the subscriber rather than buffering more, as Redis's pubsub
+  output-buffer class does.
+
+`INFO` reports `pubsub_channels` and `pubsub_patterns` (this gateway's),
+and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
+`kythira_pubsub_forward_failures` (message batches sent to other gateways),
+`kythira_pubsub_received`, `kythira_pubsub_dropped`,
+`kythira_pubsub_slow_disconnects` and `kythira_pubsub_revoked`.
 
 ## Serializer
 
