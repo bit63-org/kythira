@@ -28,6 +28,7 @@
 #include <kythira/redis/redis_auth_limiter.hpp>
 #include <kythira/redis/redis_call_wire.hpp>
 #include <kythira/redis/redis_blocking.hpp>
+#include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_catalog_access.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
@@ -405,6 +406,20 @@ struct redis_gateway_config {
     /// whose watch could not be registered. A try reads the list's length
     /// first and pops only when it is not empty.
     std::chrono::milliseconds _block_poll_interval{100};
+
+    /// Scripts (redis-general-data-types task 26,
+    /// `CONFIG_REDIS_GATEWAY_SCRIPTING`): `EVAL`, `EVALSHA`, `EVAL_RO`,
+    /// `EVALSHA_RO` and `SCRIPT`. Off, or in a build without Lua, they
+    /// answer as unknown commands.
+    bool _scripting = false;
+    /// A script's Lua instruction budget and allocation cap. Carried in
+    /// each `script` record, so changing them never makes replicas differ.
+    std::uint64_t _script_instruction_budget = k_redis_script_instruction_budget;
+    std::uint64_t _script_memory_cap = k_redis_script_memory_cap;
+    /// Wall time a script run on the front end may take (a read-only
+    /// script, one without keys, one inside `MULTI`); 0 is no limit. A
+    /// script in the log has only its deterministic budgets.
+    std::chrono::milliseconds _script_time_limit{5000};
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -474,6 +489,10 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _block_timeouts{0};
     std::atomic<std::uint64_t> _block_wakes_received{0};
     std::atomic<std::uint64_t> _block_wakes_sent{0};
+    /// Scripts (task 26): runs by where they ran, and `EVALSHA` misses.
+    std::atomic<std::uint64_t> _scripts_logged{0};
+    std::atomic<std::uint64_t> _scripts_local{0};
+    std::atomic<std::uint64_t> _script_cache_misses{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -1191,6 +1210,27 @@ protected:
     /// keeps waiting, nullopt when it was gone or answered already.
     auto serve_blocked(std::uint64_t id) -> std::optional<bool>;
 
+    // ---- scripts (redis-general-data-types task 26) ----------------------
+
+    /// `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`.
+    auto handle_eval(session& s, redis_command_id id, const resp_command& cmd) -> std::string;
+    /// `SCRIPT LOAD|EXISTS|FLUSH|HELP`.
+    auto handle_script(session& s, const resp_command& cmd) -> std::string;
+    /// Runs `body` (as the client sent it, shebang included) with `keys` and
+    /// `args`: in the log of the keys' group, or here when it writes
+    /// nothing a log needs (read-only, no keys, inside `MULTI`).
+    /// `mutable_bits`, from a hop, replaces the session's own.
+    auto run_script(session& s, const std::string& body, const redis_script_shebang& shebang,
+                    const std::vector<std::string>& keys, const std::vector<std::string>& args,
+                    bool read_only, const std::optional<std::string>& mutable_bits) -> std::string;
+    /// One script run on this node against `store`.
+    template<typename Store>
+    auto script_here(session& s, Store& store, const std::string& body,
+                     const std::vector<std::string>& keys, const std::vector<std::string>& args,
+                     bool read_only, const std::string& mutable_bits) -> std::string;
+    /// The answer to a command this build or configuration does not have.
+    auto unknown_command(session& s, const resp_command& cmd) -> std::string;
+
     /// Send each shard leader the reads this node served for it and the
     /// cache hooks' advisory payload.
     auto send_advisories() -> void;
@@ -1340,6 +1380,12 @@ protected:
     redis_blocking::clock::time_point _block_polled{};
     bool _block_stop = false;
     std::thread _block_thread;
+
+    /// The `EVALSHA` cache (task 26): per front end, as Redis's is per node
+    /// (Requirement 28.6). SHA-1 hex to body, under `_scripts_mu`.
+    std::mutex _scripts_mu;
+    std::unordered_map<std::string, std::string> _scripts;
+    std::size_t _scripts_bytes = 0;
 };
 
 /// The gateway layer over an in-process front end (see `redis_front_end`).

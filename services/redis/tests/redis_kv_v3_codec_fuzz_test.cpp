@@ -9,7 +9,8 @@
 /// out of bounds, allocate from an untrusted count, or accept a buffer two
 /// replicas could read differently. The properties checked here:
 ///
-/// - every generated record survives encode/decode unchanged;
+/// - every generated record, the format-0x05 `script` record (task 26)
+///   included, survives encode/decode unchanged;
 /// - every mutation of a valid encoding (bit flips, truncation, inserted and
 ///   deleted bytes, overwritten length fields, random buffers) either throws
 ///   `redis_kv_codec_error` or decodes to a record whose encoding is exactly
@@ -67,7 +68,7 @@ public:
     }
 
     auto record() -> redis_kv_v3_command {
-        switch (below(4)) {
+        switch (below(5)) {
             case 0: {
                 redis_kv_exec_command c;
                 c._key = string();
@@ -87,8 +88,29 @@ public:
             case 2:
                 return redis_kv_format_gate_command{string(),
                                                     static_cast<std::uint16_t>(below(65536))};
-            default:
+            case 3:
                 return redis_kv_remove_members_command{string(), strings(8)};
+            default: {
+                redis_kv_script_command c;
+                c._key = string();
+                c._now_ms = _rng();
+                c._seed = _rng();
+                c._policy =
+                    static_cast<std::uint8_t>(below(256) & redis_kv_exec_policy::known_bits);
+                c._instruction_budget = _rng();
+                c._memory_cap = _rng();
+                c._max_value_bytes = _rng();
+                c._max_collection_bytes = _rng();
+                c._max_collection_elements = _rng();
+                c._body = string(64);
+                c._keys = strings(4);
+                c._args = strings(4);
+                c._mutable_keys.resize(below(2));
+                for (auto& b : c._mutable_keys) {
+                    b = static_cast<std::byte>(below(256));
+                }
+                return c;
+            }
         }
     }
 
@@ -204,8 +226,9 @@ BOOST_AUTO_TEST_CASE(the_two_decoders_keep_to_their_versions, *boost::unit_test:
     }
 }
 
-// The reserved script opcode and unknown policy bits are refused, and a
-// record never routes anywhere but its header key.
+// The script opcode under version 0x03, any other opcode under 0x05, and
+// unknown policy bits are refused, and a record never routes anywhere but
+// its header key.
 BOOST_AUTO_TEST_CASE(reserved_and_unknown_fields_are_refused, *boost::unit_test::timeout(30)) {
     auto gate = encode_redis_kv_command(redis_kv_format_gate_command{"g", 1});
     BOOST_CHECK_EQUAL(redis_kv_command_key(gate), "g");
@@ -214,6 +237,20 @@ BOOST_AUTO_TEST_CASE(reserved_and_unknown_fields_are_refused, *boost::unit_test:
     BOOST_CHECK(!peek_redis_kv_opcode(gate).has_value());
     gate[1] = std::byte{static_cast<std::uint8_t>(redis_kv_opcode::set)};
     BOOST_CHECK_THROW((void)decode_redis_kv_v3_command(gate), redis_kv_codec_error);
+
+    redis_kv_script_command script;
+    script._key = "s";
+    script._keys = {"s"};
+    script._body = "return 1";
+    auto sbytes = encode_redis_kv_command(script);
+    BOOST_CHECK_EQUAL(static_cast<int>(sbytes[0]), static_cast<int>(redis_kv_format_version_5));
+    BOOST_CHECK_EQUAL(redis_kv_command_key(sbytes), "s");
+    BOOST_CHECK(decode_redis_kv_v3_command(sbytes) == redis_kv_v3_command{script});
+    sbytes[0] = std::byte{redis_kv_format_version_3};
+    BOOST_CHECK_THROW((void)decode_redis_kv_v3_command(sbytes), redis_kv_codec_error);
+    auto gate5 = encode_redis_kv_command(redis_kv_format_gate_command{"g", 1});
+    gate5[0] = std::byte{redis_kv_format_version_5};
+    BOOST_CHECK_THROW((void)decode_redis_kv_v3_command(gate5), redis_kv_codec_error);
 
     redis_kv_exec_command exec{"k", 1, 2, 0, {"k"}, {}};
     auto bytes = encode_redis_kv_command(exec);

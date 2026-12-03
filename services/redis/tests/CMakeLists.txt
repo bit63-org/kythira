@@ -15,7 +15,10 @@ function(kythira_redis_test test_name source_file)
     add_raft_completion_test(${test_name} ${source_file})
     target_include_directories(${test_name} PRIVATE "${KYTHIRA_REDIS_INCLUDE_DIR}")
     # kythira_build_version: the gateway's default kythira_version.
-    target_link_libraries(${test_name} PRIVATE kythira_test_support kythira_build_version)
+    # kythira_redis: lua51 and KYTHIRA_REDIS_SCRIPTING when the build has
+    # them, so a test reads the format level the daemon does.
+    target_link_libraries(${test_name} PRIVATE kythira_test_support kythira_build_version
+                          kythira_redis)
     set_target_properties(${test_name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
     set_tests_properties(${test_name} PROPERTIES
@@ -172,6 +175,15 @@ set_tests_properties(redis_catalog_test PROPERTIES LABELS "multi-raft;redis" TIM
 kythira_redis_test(redis_blocking_test redis_blocking_test.cpp)
 target_link_libraries(redis_blocking_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_blocking_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+# Task 26: scripts as one log entry from any node, EVALSHA's per-front-end
+# cache, read-only and keyless scripts on the front end, the level-5 gate.
+# Built where the module has Lua (KYTHIRA_REDIS_SCRIPTING); the cases need
+# the sandbox, so a build without it would only test the refusals.
+if(TARGET kythira_redis_lua)
+    kythira_redis_test(redis_script_test redis_script_test.cpp)
+    target_link_libraries(redis_script_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    set_tests_properties(redis_script_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+endif()
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -260,6 +272,9 @@ foreach(_redis_gateway_heavy_test IN ITEMS
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()
+if(TARGET redis_script_test)
+    set_target_properties(redis_script_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
+endif()
 
 # The transaction rows of the multi-Raft bench (.kiro/specs/multi-raft-
 # transactions/ Requirement 13.6), one translation unit per wrapper tier.
@@ -283,6 +298,7 @@ if(TARGET raft_rocksdb_engine)
     target_compile_definitions(multi_raft_bench_rows PUBLIC KYTHIRA_BENCH_HAS_ROCKSDB)
 endif()
 target_include_directories(multi_raft_bench_rows PRIVATE "${KYTHIRA_REDIS_INCLUDE_DIR}")
+target_link_libraries(multi_raft_bench_rows PRIVATE kythira_redis)
 target_compile_definitions(multi_raft_bench_rows PUBLIC KYTHIRA_BENCH_HAS_TXN)
 
 # The same rows at a fifth of their budget: a liveness check of 1PC, 2PC over
@@ -333,6 +349,10 @@ if(TARGET kythira_redis_lua)
     target_compile_definitions(lua_sandbox_determinism_test PRIVATE
         KYTHIRA_LUA_GOLDEN_FILE="${CMAKE_CURRENT_SOURCE_DIR}/golden/lua/determinism.txt")
     set_tests_properties(lua_sandbox_determinism_test PROPERTIES LABELS "unit;redis" TIMEOUT 300)
+    # Task 26: the script record, and apply() running scripts on every store.
+    kythira_redis_test(redis_script_unit_test redis_script_unit_test.cpp)
+    target_link_libraries(redis_script_unit_test PRIVATE kythira_redis_lua)
+    set_tests_properties(redis_script_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 300)
 endif()
 
 # The container scenarios, under the guard tests/docker_chaos/ is entered with.

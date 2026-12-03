@@ -309,6 +309,7 @@ public:
         cfg._transactions = true;
         cfg._layer_roles = {kythira::layers::role::gateway, kythira::layers::role::front_end};
         cfg._blocking = _base._blocking;
+        cfg._scripting = _base._scripting;
         cfg._immutable_values = _base._immutable_values;
         for (node_id_t n = 1; n <= k_node_count; ++n) {
             cfg._data_nodes.push_back("127.0.0.1:" + std::to_string(port(n)));
@@ -335,6 +336,7 @@ public:
         cfg._insecure_plaintext = true;
         cfg._layer_roles = {kythira::layers::role::gateway};
         cfg._blocking = _base._blocking;
+        cfg._scripting = _base._scripting;
         cfg._immutable_values = _base._immutable_values;
         for (node_id_t n = 1; n <= k_node_count; ++n) {
             cfg._front_ends.push_back("127.0.0.1:" + std::to_string(port(n)));
@@ -635,6 +637,32 @@ BOOST_AUTO_TEST_CASE(blocking_commands_in_multi_never_block_and_a_commit_wakes,
     BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n:1\r\n+OK\r\n");
     BOOST_REQUIRE(waiter.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
     BOOST_CHECK_EQUAL(waiter.get(), "*2\r\n" + bulk("z/w") + bulk("v"));
+}
+
+/// A script inside MULTI (task 26) runs at EXEC against the transaction's
+/// view, so its keys may span groups and its writes commit with the rest.
+BOOST_AUTO_TEST_CASE(a_script_inside_multi_joins_the_transaction, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._immutable_values = false;
+    cfg._scripting = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(r.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+
+    const std::string script =
+        "redis.call('SET', KEYS[1], ARGV[1]) "
+        "redis.call('SET', KEYS[2], ARGV[1]) "
+        "return redis.call('GET', KEYS[1])";
+    BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EVAL", script, "2", "a/s", "z/s", "v"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"GET", "z/s"}), "+QUEUED\r\n");
+    BOOST_CHECK_EQUAL(r.call({"EXEC"}), "*2\r\n" + bulk("v") + bulk("v"));
+    BOOST_CHECK_EQUAL(r.call({"GET", "a/s"}), bulk("v"));
+    // Outside MULTI the same keys are in two groups.
+    BOOST_CHECK_EQUAL(r.call({"EVAL", "return 1", "2", "a/s", "z/s"}),
+                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
 }
 
 /// Blocking list commands on the layers apart (task 24b): a gateway

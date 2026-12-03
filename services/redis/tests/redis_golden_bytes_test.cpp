@@ -170,6 +170,19 @@ auto every_v3_command() -> std::vector<named_v3_command> {
         {"format_gate", redis_kv_format_gate_command{"g", 3}},
         {"remove_members none", redis_kv_remove_members_command{"s", {}}},
         {"remove_members two", redis_kv_remove_members_command{"s", {"m1", binary}}},
+        {"script two keys", redis_kv_script_command{"a",
+                                                    k_deadline_ms,
+                                                    0x0123456789ABCDEFULL,
+                                                    0,
+                                                    500000000,
+                                                    64ULL << 20,
+                                                    512ULL << 20,
+                                                    1ULL << 30,
+                                                    1ULL << 24,
+                                                    "return redis.call('INCR', KEYS[1])",
+                                                    {"a", "b"},
+                                                    {"1", binary},
+                                                    {std::byte{0x01}}}},
     };
 }
 
