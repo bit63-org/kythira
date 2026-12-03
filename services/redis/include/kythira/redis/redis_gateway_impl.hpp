@@ -1096,10 +1096,12 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         this->pubsub_forget(s._subscriber);
         s._in_multi = false;
         s._multi_failed = false;
+        s._multi_slot.reset();
         s._queued.clear();
         s._isolation.reset();
         s._identity.reset();
         s._internal = false;
+        s._cluster_readonly = false;
         s._peer_roles.reset();
         s._expires.reset();
         s._writer.set_version(2);
@@ -1139,6 +1141,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
 
     if (upper == "CLIENT") {
         return finish(handle_client(s, cmd));
+    }
+    if (upper == "CLUSTER" || upper == "READONLY" || upper == "READWRITE" || upper == "ASKING") {
+        return finish(handle_cluster(s, upper, cmd));
     }
     if (upper == "KYTHIRA.EVACUATE" && (s._internal || !this->serves_no_clients())) {
         return finish(handle_evacuate(s, cmd));
@@ -2247,6 +2252,153 @@ auto redis_gateway<Host, Logger, Metrics>::front_end_candidates() -> std::vector
         }
     }
     return out;
+}
+
+// ---- the Cluster protocol compatibility mode (task 32) ---------------------------
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::cluster_topology() const
+    -> std::pair<std::vector<redis_cluster::shard>, std::string> {
+    // Over the ordered keyspace every gateway answers any key, so this one
+    // is a whole cluster: every slot, itself as the primary, no replicas.
+    // A client then sends each command here, and the gateway forwards as
+    // it would for any client.
+    const auto self = self_member();
+    const auto id = redis_cluster::node_id_of(self.id);
+    const auto& text = _config._cluster_announce.empty() ? self.address : _config._cluster_announce;
+    redis_cluster::shard s;
+    s._primary_id = id;
+    if (auto e = redis_cluster::parse_endpoint(text)) {
+        s._primary = *e;
+    } else {
+        s._primary =
+            redis_cluster::endpoint{._host = text, ._port = _tls_port != 0 ? _tls_port : _port};
+    }
+    return {{s}, id};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::string_view upper,
+                                                          const resp_command& cmd) -> std::string {
+    if (!_config._cluster_compat_mode) {
+        return s._writer.error(std::string(redis_cluster::k_disabled_error));
+    }
+    if (auto e = this->authorize(s, upper, {})) {
+        return *e;
+    }
+    const auto& a = cmd._argv;
+    const auto wrong = [&] {
+        return s._writer.error("ERR wrong number of arguments for '" +
+                               redis_acl_admin::lower(a[0]) + "' command");
+    };
+    if (upper != "CLUSTER") {
+        if (a.size() != 1) {
+            return wrong();
+        }
+        if (upper == "READONLY") {
+            s._cluster_readonly = true;
+        } else if (upper == "READWRITE") {
+            s._cluster_readonly = false;
+        }
+        return s._writer.simple_string("OK");
+    }
+    if (a.size() < 2) {
+        return wrong();
+    }
+    const auto sub = resp_to_upper(a[1]);
+    if (sub == "HELP" && a.size() == 2) {
+        std::vector<std::string> lines;
+        for (const char* line :
+             {"CLUSTER <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+              "COUNTKEYSINSLOT <slot>", "GETKEYSINSLOT <slot> <count>", "INFO", "KEYSLOT <key>",
+              "MYID", "MYSHARDID", "NODES", "SHARDS", "SLOTS", "HELP",
+              "Kythira keeps its own topology: the subcommands that change Redis's are refused."}) {
+            lines.push_back(s._writer.simple_string(line));
+        }
+        return s._writer.array(lines);
+    }
+    if (sub == "KEYSLOT") {
+        if (a.size() != 3) {
+            return wrong();
+        }
+        return s._writer.integer(redis_cluster::key_slot(a[2]));
+    }
+    const auto [shards, self_id] = cluster_topology();
+    if (sub == "MYID" && a.size() == 2) {
+        return s._writer.bulk(self_id);
+    }
+    if (sub == "MYSHARDID" && a.size() == 2) {
+        // One shard per primary: its id names the shard too.
+        return s._writer.bulk(self_id);
+    }
+    if (sub == "INFO" && a.size() == 2) {
+        return s._writer.bulk(redis_cluster::info_text(shards));
+    }
+    if (sub == "NODES" && a.size() == 2) {
+        return s._writer.bulk(redis_cluster::nodes_text(shards, self_id));
+    }
+    const auto node_array = [&](const std::string& id, const redis_cluster::endpoint& e) {
+        return s._writer.array({s._writer.bulk(e._host),
+                                s._writer.integer(static_cast<std::int64_t>(e._port)),
+                                s._writer.bulk(id)});
+    };
+    if (sub == "SLOTS" && a.size() == 2) {
+        std::vector<std::string> out;
+        for (const auto& sh : shards) {
+            std::vector<std::string> row{s._writer.integer(sh._first), s._writer.integer(sh._last),
+                                         node_array(sh._primary_id, sh._primary)};
+            for (const auto& [id, e] : sh._replicas) {
+                row.push_back(node_array(id, e));
+            }
+            out.push_back(s._writer.array(row));
+        }
+        return s._writer.array(out);
+    }
+    if (sub == "SHARDS" && a.size() == 2) {
+        const auto node_map = [&](const std::string& id, const redis_cluster::endpoint& e,
+                                  bool primary) {
+            const bool tls = _tls_port != 0 && _config._cluster_announce.empty();
+            const std::vector<std::pair<std::string, std::string>> f{
+                {"id", s._writer.bulk(id)},
+                {tls ? "tls-port" : "port", s._writer.integer(static_cast<std::int64_t>(e._port))},
+                {"ip", s._writer.bulk(e._host)},
+                {"endpoint", s._writer.bulk(e._host)},
+                {"role", s._writer.bulk(primary ? "master" : "replica")},
+                {"replication-offset", s._writer.integer(0)},
+                {"health", s._writer.bulk("online")}};
+            return s._writer.map(f);
+        };
+        std::vector<std::string> out;
+        for (const auto& sh : shards) {
+            std::vector<std::string> nodes{node_map(sh._primary_id, sh._primary, true)};
+            for (const auto& [id, e] : sh._replicas) {
+                nodes.push_back(node_map(id, e, false));
+            }
+            const std::vector<std::pair<std::string, std::string>> f{
+                {"slots",
+                 s._writer.array({s._writer.integer(sh._first), s._writer.integer(sh._last)})},
+                {"nodes", s._writer.array(nodes)}};
+            out.push_back(s._writer.map(f));
+        }
+        return s._writer.array(out);
+    }
+    if (sub == "COUNTKEYSINSLOT" || sub == "GETKEYSINSLOT") {
+        if (a.size() != (sub == "COUNTKEYSINSLOT" ? 3U : 4U)) {
+            return wrong();
+        }
+        long long slot = -1;
+        if (std::from_chars(a[2].data(), a[2].data() + a[2].size(), slot).ec != std::errc{} ||
+            slot < 0 || slot >= redis_cluster::k_slots) {
+            return s._writer.error("ERR Invalid slot");
+        }
+        // The ordered keyspace keeps a slot's keys spread over every group;
+        // counting them is a full scan, which a client's routine call must
+        // not start. The slot keyspace answers from one group.
+        return s._writer.error("ERR CLUSTER " + sub +
+                               " needs the slot keyspace (KYTHIRA.KEYSPACE MIGRATE TO slot); "
+                               "this cluster keeps keys in order");
+    }
+    return s._writer.error(std::string(redis_cluster::k_managed_error));
 }
 
 }  // namespace kythira
