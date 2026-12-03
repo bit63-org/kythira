@@ -1195,16 +1195,32 @@ and the rest of the host are absent.
 
 Where a script runs:
 
-- **A script that may write, with keys.** Every declared key must route to
-  one group, else `CROSSSLOT`. The script is logged as one `script` record
+- **A script that may write, with every key in one group.** The script
+  is logged as one `script` record
   that carries the body itself (never only its SHA, so no replica needs a
   script cache), its keys and arguments, the time and a random seed, and
   the limits, and every replica runs it inside `apply()`. It is atomic and
   replicas cannot diverge. Logging one needs format level 5 (`KYTHIRA.FORMAT
   UPGRADE 5`); before that the answer is `-ERR this cluster has not enabled
   scripts yet (KYTHIRA.FORMAT UPGRADE 5)`.
+- **A script with keys in several groups** needs transactions
+  (`KYTHIRA_REDIS_TRANSACTIONS=on`); without them it answers `CROSSSLOT`.
+  It runs **once**, on the front end the client is connected to, inside a
+  multi-Raft transaction: each key it reads is read through the
+  transaction, its writes stay buffered, and at the end they commit as one
+  transaction. The reply is sent only after the commit, so a client never
+  sees a write that then aborts. On a build with snapshot isolation the
+  transaction is `serializable` whatever the connection's level: if
+  another writer changed a key the script read before it commits, the
+  commit aborts and the script runs again from the start, up to
+  `KYTHIRA_REDIS_TXN_MAX_RETRIES` times, then answers the
+  transaction-aborted error. On a build without it the script runs at the
+  connection's isolation, as `EXEC` does, so two scripts that
+  read-modify-write the same key can lose an update there. Such a script
+  need not be deterministic: it runs once, with `os.clock` and the
+  wall-clock limit of any front-end script.
 - **A read-only script** (`EVAL_RO`, `EVALSHA_RO`, or the `no-writes`
-  shebang flag) runs on the front end and reads each key from the group's
+  shebang flag) with its keys in one group runs on the front end and reads each key from the group's
   current state as it calls it. Unlike Redis, two reads in one read-only
   script are not one snapshot when another client writes between them.
 - **A script without keys** runs on the front end and may not touch data.
@@ -1224,18 +1240,24 @@ What differs from standalone Redis:
   keeps the writes it made before it, as Redis does. One stopped by its
   instruction budget (500 million instructions) or memory cap (64 MiB)
   keeps none, since every replica stops it at the same instruction. On the
-  front end a script also has a 5 second wall-clock limit; a logged script
-  has none, because replicas must agree, and `SCRIPT KILL` answers
+  front end a script also has a 5 second wall-clock limit, and `SCRIPT
+  KILL` stops every script running on that front end (read-only, keyless,
+  inside `MULTI` or cross-shard). Each buffers its writes, so a killed
+  script leaves none and Redis's `UNKILLABLE` never applies. A logged
+  script has no wall-clock limit, because replicas must agree, and `SCRIPT
+  KILL` cannot stop it; with nothing running on the front end it answers
   `NOTBUSY`.
 - **The `EVALSHA` cache is per front end.** `SCRIPT LOAD` on one node does
   not load the script on another, so a client that may reach several nodes
   falls back to `EVAL` on `NOSCRIPT`, which every Redis client library does.
 - **Shebang flags.** `no-writes`, `allow-oom`, `allow-stale` and
-  `allow-cross-slot-keys` are accepted (cross-slot keys still must share a
-  group); `no-cluster` is refused.
+  `allow-cross-slot-keys` are accepted (keys in several groups take the
+  cross-shard path with or without it); `no-cluster` is refused.
 
 `INFO` reports `number_of_cached_scripts` and `used_memory_scripts_eval`,
-and counters `kythira_scripts_logged`, `kythira_scripts_local` and
+and counters `kythira_scripts_logged`, `kythira_scripts_local`,
+`kythira_scripts_cross_shard`, `kythira_script_retries` (cross-shard re-runs
+after a conflict), `kythira_scripts_killed` and
 `kythira_script_cache_misses`.
 
 ## Serializer

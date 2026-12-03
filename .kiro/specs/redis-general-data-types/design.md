@@ -499,9 +499,18 @@ landed during the gap is not missed.
   group's current state as they call it, and a script inside `MULTI` runs
   against the transaction's view.
 - **Cross-shard**: the front end opens a transaction, runs the script with
-  `redis.call` bound to a transactional context: reads go through prepare
-  (locks), writes are buffered as intents; at script end the coordinator
-  commits. Retries re-run from scratch.
+  `redis.call` bound to the transaction's view (the same `redis_txn_view`
+  `EXEC` uses): reads go through the transaction, writes are buffered in
+  the view; at script end the coordinator commits each changed key's
+  resulting value. Retries re-run from scratch. As built (task 27) the
+  reads are validated rather than locked: where the build offers it the
+  transaction is `serializable`, so a key the script read that changes
+  before the commit aborts it (the optimistic form of a locked read, same
+  outcome), and the coordinator's own retry is off because it would
+  resend writes computed from stale reads. A build without snapshot
+  isolation runs at the connection's isolation, like `EXEC`. `SCRIPT KILL`
+  sets a kill flag on every script running on the front end; all of them
+  buffer their writes, so none is unkillable.
 - Function libraries live in the catalog group (Component 15); front ends
   and data nodes cache them by catalog version. A single-shard `FCALL`
   entry carries the library body and version (so `apply()` never depends

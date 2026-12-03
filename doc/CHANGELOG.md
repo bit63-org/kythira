@@ -19,6 +19,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `CONFIG_REDIS_GATEWAY_SCRIPTING` (`.kiro/specs/redis-general-data-types/`
   task 26). See `doc/redis-gateway.md`, "Scripts".
 
+- **Redis scripts across shards.** With transactions on, a script whose
+  keys live in several groups runs once on the front end inside a
+  multi-Raft transaction and commits its writes together; the reply comes
+  after the commit. With snapshot isolation built in it runs
+  `serializable` and re-runs from the start when another writer changed a
+  key it read, so concurrent scripts never lose an update. `SCRIPT KILL`
+  now stops scripts running on the front end, leaving no writes
+  (`.kiro/specs/redis-general-data-types/` task 27).
+
 ### What Changed (November 30, 2026)
 
 - **Redis blocking list commands.** `BLPOP`, `BRPOP`, `BLMOVE`,
