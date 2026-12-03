@@ -532,7 +532,10 @@ public:
             // A retry of a create interrupted after the catalog commit (the
             // SDKs retry InternalFailure) finds its own stream in CREATING:
             // finish it, so the stream does not wait for the maintenance
-            // pass, and answer as AWS does for an existing stream.
+            // pass, and answer as AWS does for an existing stream. The
+            // leader answered; this replica may not have the record yet,
+            // and finish_create waits for it so a describe here that
+            // follows this answer does not miss the stream.
             (void)finish_create(account, name, std::nullopt);
             return service_detail::in_use("Stream " + name + " under account " + account +
                                           " already exists.");
@@ -4250,23 +4253,37 @@ private:
                                       std::string(to_string(rec._status)));
     }
 
+    /// How long a handler waits for this replica to apply an entry it
+    /// knows has committed (its own proposal, or the leader's answer to
+    /// one). A follower trails its leader by an fsync or two; on a loaded
+    /// host one fsync has been seen to take over 4 s, so the old 1 s bound
+    /// turned committed creates and reshards into InternalFailure, and the
+    /// SDK's retry then read a replica that still lacked the stream.
+    static constexpr auto k_replica_catch_up = std::chrono::seconds{10};
+    static constexpr auto k_replica_poll = std::chrono::milliseconds{20};
+
     // The stream record once this replica shows `done(record)`, waiting up
-    // to a second for it to catch up. The catalog's log is ordered, so once
-    // the replica has applied an entry it has applied everything before it.
+    // to `k_replica_catch_up` for it to catch up. The catalog's log is
+    // ordered, so once the replica has applied an entry it has applied
+    // everything before it. A nullopt `id` takes whichever stream has the
+    // name.
     template<typename Done>
-    auto record_once(const std::string& account, const std::string& name, std::uint64_t id,
-                     Done&& done) -> std::optional<stream_record> {
-        for (int attempt = 0; attempt < 50; ++attempt) {
+    auto record_once(const std::string& account, const std::string& name,
+                     std::optional<std::uint64_t> id, Done&& done) -> std::optional<stream_record> {
+        const auto deadline = std::chrono::steady_clock::now() + k_replica_catch_up;
+        for (;;) {
             std::optional<stream_record> found;
             if (!load_stream(account, name, found)) {
                 return std::nullopt;
             }
-            if (found && found->_id == id && done(*found)) {
+            if (found && (!id || found->_id == *id) && done(*found)) {
                 return found;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(k_replica_poll);
         }
-        return std::nullopt;
     }
 
     // The record once this replica has applied our UPDATING entry: the
@@ -4289,9 +4306,12 @@ private:
         if (!load_stream(account, name, rec)) {
             return false;
         }
-        if (id && (!rec || rec->_id != *id)) {
-            // Our own commit is not on this replica yet: wait for it.
-            rec = record_once(account, name, *id, [](const stream_record&) { return true; });
+        if (!rec || (id && rec->_id != *id)) {
+            // Our own commit (or, for a retried create answered "already
+            // exists", the commit the leader reported) is not on this
+            // replica yet: wait for it, so the caller's next read here
+            // finds the stream instead of ResourceNotFound.
+            rec = record_once(account, name, id, [](const stream_record&) { return true; });
         }
         if (!rec || (id && rec->_id != *id)) {
             return false;

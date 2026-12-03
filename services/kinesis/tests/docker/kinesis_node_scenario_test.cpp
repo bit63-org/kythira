@@ -960,6 +960,18 @@ BOOST_AUTO_TEST_CASE(reshards_survive_a_node_kill_with_no_lost_or_reordered_reco
     producer.join();
     BOOST_REQUIRE_MESSAGE(produced.code == 0, "ordered-produce failed:\n" << produced.out);
 
+    // Each reshard waited only for its `via` node. lineage-consume reads
+    // through every node in turn, and each node answers from its own
+    // replica, so a node still catching up (the victim of the last kill
+    // replays its log after its restart) would refuse a child shard that
+    // node 1 just listed. Wait for every replica to show the final table.
+    for (int n : {1, 2, 3}) {
+        BOOST_REQUIRE_MESSAGE(
+            eventually([&] { return stream_status(n, "rs") == "ACTIVE" && open_shards(n) == 3; },
+                       120s),
+            service(n) << " never showed the stream ACTIVE with 3 open shards");
+    }
+
     // Lineage: some shards closed with an ending sequence number, children
     // naming their parents.
     {
