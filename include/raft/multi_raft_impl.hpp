@@ -4571,6 +4571,13 @@ auto multi_raft<Types, Key, GroupId>::send_txn_op(const std::vector<Key>& keys,
                                                   const std::vector<std::byte>& envelope,
                                                   bool may_forward) -> std::vector<std::byte> {
     const auto timeout = std::max(_cfg.resolver_interval, std::chrono::milliseconds{1000});
+    // A primary in the other host (a cross-host transaction): its host
+    // answers, through the caller's hook.
+    if (_cfg.is_foreign_key && _cfg.foreign_txn_send && !keys.empty() &&
+        std::all_of(keys.begin(), keys.end(),
+                    [this](const Key& k) { return _cfg.is_foreign_key(k); })) {
+        return _cfg.foreign_txn_send(keys, envelope, timeout);
+    }
     std::exception_ptr refused;
     try {
         auto f = submit_txn(keys, envelope, timeout);

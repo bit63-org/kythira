@@ -626,6 +626,19 @@ struct multi_raft_config {
     /// node, and must not change while the host runs.
     std::function<Key(const Key&)> routing_key{};
 
+    /// A transaction may span this host and another one on the same nodes
+    /// (the Redis keyspace migration moves a key from one key space's host
+    /// to the other's in one transaction). An intent here may then name a
+    /// primary that lives in the other host: `is_foreign_key` says which
+    /// keys those are, and the resolver sends its check of such a primary
+    /// through `foreign_txn_send` (keys, envelope, timeout; the encoded
+    /// result, or throws) instead of routing it here. Both empty (the
+    /// default): every key is this host's.
+    std::function<bool(const Key&)> is_foreign_key{};
+    std::function<std::vector<std::byte>(const std::vector<Key>&, const std::vector<std::byte>&,
+                                         std::chrono::milliseconds)>
+        foreign_txn_send{};
+
     /// How many times a routed request re-resolves before giving up.
     ///
     /// Each retry follows a *specific* repair — a refreshed routing row, a
