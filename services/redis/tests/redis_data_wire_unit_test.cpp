@@ -321,6 +321,33 @@ BOOST_AUTO_TEST_CASE(routes_come_from_a_seed_and_writes_go_to_the_leader_hint,
     BOOST_CHECK((f.calls == std::vector<std::string>{"seed:1 ROUTES", "n2:1 PROPOSE"}));
 }
 
+// The slot keyspace's ranges are positions (`slot || key`): the cache
+// looks a key up at its position, and the calls still name the key.
+BOOST_AUTO_TEST_CASE(a_key_routes_by_its_position, *boost::unit_test::timeout(10)) {
+    fake_nodes f;
+    f.nodes["seed:1"] = [](const auto&) -> std::optional<std::string> {
+        routes_t r;
+        r.routes.push_back(row(7, std::nullopt, std::string("m"), 1, {1}, 1));
+        r.routes.push_back(row(8, std::string("m"), std::nullopt, 1, {2}, 2));
+        r.addresses = {{1, "n1:1"}, {2, "n2:1"}};
+        return bulk(wire::encode_routes(r));
+    };
+    std::string read_key;
+    f.nodes["n2:1"] =
+        [&read_key](const std::vector<std::string>& argv) -> std::optional<std::string> {
+        read_key = argv.back();
+        return bulk(wire::encode_read_miss());
+    };
+    auto opts = fast();
+    opts.position = [](const std::string& key) { return "z" + key; };
+    remote_t remote({"seed:1"}, f.call(), opts);
+    // "a" sorts in group 7 by its bytes, but its position "za" is in 8.
+    BOOST_CHECK(remote.group_of("a") == std::optional<group_t>{8});
+    BOOST_CHECK(remote.leader_of("a") == std::optional<node_t>{2});
+    BOOST_CHECK(remote.read("a", wire::read_mode::leader, std::chrono::seconds{1}).has_value());
+    BOOST_CHECK_EQUAL(read_key, "a");
+}
+
 BOOST_AUTO_TEST_CASE(not_leader_moves_to_the_named_leader, *boost::unit_test::timeout(10)) {
     fake_nodes f;
     f.nodes["seed:1"] = [](const auto&) -> std::optional<std::string> {

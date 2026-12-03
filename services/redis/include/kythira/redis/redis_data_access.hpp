@@ -606,6 +606,13 @@ public:
     /// Before the front end serves; never after.
     void attach_remote(std::vector<std::string> seeds, typename remote_type::call_fn call,
                        typename remote_type::options opts = {}) {
+        // The data nodes' ranges are positions: in the slot keyspace a key
+        // routes by `slot || key`, not by its own bytes (task 32).
+        if (!opts.position && this->keyspace() != redis_keyspace::ordered) {
+            opts.position = [host = _hosted](const std::string& key) {
+                return host->position_of(key);
+            };
+        }
         _remote = std::make_unique<remote_type>(std::move(seeds), std::move(call), opts);
     }
     [[nodiscard]] auto remote() noexcept -> remote_type* { return _remote.get(); }
@@ -712,7 +719,7 @@ public:
         typename local_type::page_outcome {
         if (remote_for(from)) {
             typename local_type::page_outcome out;
-            out._leader = _remote->leader_of(from);
+            out._leader = _remote->leader_at(from);
             out._status = redis_data_status::no_leader;
             return out;
         }
@@ -725,7 +732,7 @@ public:
                std::size_t max_buckets, Keep&& keep) -> typename local_type::usage_outcome {
         if (remote_for(from)) {
             typename local_type::usage_outcome out;
-            out._leader = _remote->leader_of(from);
+            out._leader = _remote->leader_at(from);
             out._status = redis_data_status::no_leader;
             return out;
         }
