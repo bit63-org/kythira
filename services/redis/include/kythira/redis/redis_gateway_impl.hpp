@@ -1064,6 +1064,21 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     if (cmd._argv.empty()) {
         return {};
     }
+    // `KYTHIRA.ON <keyspace> <command...>`: a command another gateway
+    // forwarded while this node runs both keyspaces' hosts (task 33). It
+    // runs here only on the host the sender ran it on, and holds the
+    // serving lock as the sender's client command did, so a switch waits
+    // for it; otherwise the retry error, and the client tries again.
+    if (s._internal && cmd._argv.size() >= 3 && resp_to_upper(cmd._argv[0]) == "KYTHIRA.ON") {
+        const auto ks = parse_redis_keyspace(cmd._argv[1]);
+        std::shared_lock<std::shared_timed_mutex> serving(this->_serving_mu);
+        if (!ks || *ks != this->data().keyspace()) {
+            return s._writer.error("TRYAGAIN the gateways are switching keyspaces, retry");
+        }
+        resp_command inner;
+        inner._argv.assign(cmd._argv.begin() + 2, cmd._argv.end());
+        return execute(s, inner);
+    }
     ++_stats._commands;
     const auto upper = resp_to_upper(cmd._argv[0]);
     const auto started = std::chrono::steady_clock::now();
@@ -1225,6 +1240,13 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
             return finish(this->handle_blocking(s, static_cast<redis_command_id>(info->id), cmd));
         }
         return finish(call_front_end(s, upper, cmd));
+    }
+    // A client's command runs on one serving host from start to end
+    // (task 33): a keyspace switch waits for it. KYTHIRA.KEYSPACE itself
+    // switches hosts, so it holds nothing.
+    std::shared_lock<std::shared_timed_mutex> serving;
+    if (!s._internal && upper != "KYTHIRA.KEYSPACE" && this->_other_data) {
+        serving = std::shared_lock(this->_serving_mu);
     }
     if (auto refused = this->promote_keys(s, upper, cmd)) {
         return finish(std::move(*refused));

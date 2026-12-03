@@ -577,3 +577,51 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
     BOOST_CHECK_EQUAL(farm->call({"HGET", "h", "f1"}), "$1\r\na\r\n");
 }
+
+// Clients keep incrementing counters on every gateway while the cluster
+// migrates there and back: no increment is lost or applied twice, so each
+// counter ends at the number of increments that answered.
+BOOST_AUTO_TEST_CASE(a_migration_under_load_loses_no_write, *boost::unit_test::timeout(300)) {
+    cluster c;
+    constexpr int counters = 12;
+    std::atomic<bool> stop{false};
+    std::vector<std::array<std::atomic<long>, counters>> acked(k_nodes);
+    std::vector<std::thread> workers;
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        workers.emplace_back([&, id] {
+            auto farm = c.client(id);
+            int i = 0;
+            while (!stop.load()) {
+                const int k = (i++ + static_cast<int>(id)) % counters;
+                const auto r = farm->call({"INCR", "n" + std::to_string(k)});
+                if (r.starts_with(":")) {
+                    ++acked[id - 1][k];
+                }
+            }
+        });
+    }
+    auto ops = c.client(1, "ops");
+    std::this_thread::sleep_for(300ms);
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
+    BOOST_REQUIRE(c.finish(ks::slot));
+    std::this_thread::sleep_for(300ms);
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}), "+OK\r\n");
+    BOOST_REQUIRE(c.finish(ks::ordered));
+    std::this_thread::sleep_for(300ms);
+    stop = true;
+    for (auto& w : workers) {
+        w.join();
+    }
+    auto farm = c.client(2);
+    long total = 0;
+    for (int k = 0; k < counters; ++k) {
+        long want = 0;
+        for (node_id_t id = 1; id <= k_nodes; ++id) {
+            want += acked[id - 1][k].load();
+        }
+        total += want;
+        BOOST_CHECK_EQUAL(farm->call({"GET", "n" + std::to_string(k)}),
+                          want == 0 ? std::string("$-1\r\n") : bulk(std::to_string(want)));
+    }
+    BOOST_CHECK_GT(total, 100);
+}
