@@ -587,6 +587,10 @@ auto from_env() -> node_options {
 #if defined(KYTHIRA_REDIS_GATEWAY_SCRIPTING)
     g._scripting = true;
 #endif
+    // Pub/sub (task 29): no format change, so only the build decides.
+#if defined(KYTHIRA_REDIS_GATEWAY_PUBSUB)
+    g._pubsub = true;
+#endif
     {
         auto level = get_opt("KYTHIRA_REDIS_TXN_ISOLATION", "read_committed");
         auto parsed = parse_txn_isolation(level);

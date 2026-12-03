@@ -538,6 +538,24 @@ landed during the gap is not missed.
   group as soft state; `PUBLISH` on any gateway sends the message over the
   internal link to gateways whose interest matches (or to all gateways
   without the group). No Raft.
+- As built (task 29): subscriptions are a per-gateway registry
+  (`redis_pubsub.hpp`), and `PUBLISH` uses the broadcast form even when the
+  membership group exists: the message goes, batched and in order, as
+  `KYTHIRA.PUBLISH <origin> <channel> <message>...` on the internal link to
+  every gateway the node knows (membership gateways, catalog peers, the
+  gateways of its groups' members), and each receiver delivers to its own
+  subscribers or drops it. The interest table is not built: the member
+  record in the shared layer membership group has no field for it, and
+  adding one changes that group's encoding for every module. A message no
+  subscriber wants therefore costs each other gateway one internal
+  message, batched with the rest; the interest filter can come later
+  without changing what clients see. The origin token lets a gateway drop
+  its own message reaching it under another of its addresses. The outbound
+  queue is bounded (64 MiB) and drops past it, so delivery stays at most
+  once. Channel grants follow Redis 7 (`resetchannels` by default,
+  `PSUBSCRIBE` needs the literal pattern); a sweep on every ACL change
+  disconnects subscribers that lost a channel. A pub/sub command inside
+  `MULTI` is refused rather than queued.
 - Sharded channels: the channel name routes like a key. Gateways register
   `KYTHIRA.DATA SUBSCRIBE <channel> <lease>` with the group leader; the
   leader keeps a soft table and fans `SPUBLISH` out to registered gateways.
