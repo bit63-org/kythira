@@ -701,6 +701,17 @@ public:
     /// Install the disk-backed node's hooks. Call before `start()`.
     auto set_cache_hooks(cache_hooks hooks) -> void { _cache_hooks = std::move(hooks); }
 
+    /// Gives this front end the other keyspace's host on this node (task
+    /// 33). Call before `start()`; `keyspace` differs from the active one.
+    auto attach_keyspace(Host& host, redis_keyspace keyspace) -> void;
+    /// A transaction message of host `from`'s frame, sent to the shard of
+    /// the other keyspace that owns `keys`: the hook a host's resolver uses
+    /// for a primary in the other host (`multi_raft_config::
+    /// foreign_txn_send`). The encoded result, in `from`'s frame.
+    auto send_foreign_txn(redis_keyspace from, const std::vector<std::string>& keys,
+                          const std::vector<std::byte>& envelope, std::chrono::milliseconds timeout)
+        -> std::vector<std::byte>;
+
     /// A read or write of `key` that reached its shard without this gateway
     /// (the cache HTTP front end): it moves the key in the least-recently-
     /// read order as a RESP access would, and on a follower is queued for
@@ -1164,14 +1175,28 @@ protected:
     [[nodiscard]] auto set_command(const std::string& key, std::string_view value,
                                    std::uint64_t expire_at_ms) const -> std::vector<std::byte>;
     /// Send one envelope to the shard owning `keys`; the encoded result.
+    /// Keys and envelope name keys relative to the active keyspace
+    /// (redis_txn_keyspace.hpp): one naming the other keyspace goes to its
+    /// host, translated into that host's own frame and back.
     auto txn_send(const std::vector<std::string>& keys, const std::vector<std::byte>& envelope,
                   std::chrono::milliseconds timeout) -> std::vector<std::byte>;
+    /// `txn_send` on host `d`, whose own frame `keys` and `envelope` are
+    /// in; a peer is asked for keyspace `ks` (`KYTHIRA.TXN SENDTO`) when
+    /// it is set, else for its active one.
+    auto txn_send_to(redis_data_access<Host>& d, std::optional<redis_keyspace> ks,
+                     const std::vector<std::string>& keys, const std::vector<std::byte>& envelope,
+                     std::chrono::milliseconds timeout) -> std::vector<std::byte>;
     /// The read and, for a live key, its entry (task 11).
     auto txn_read(const std::string& key, std::chrono::milliseconds timeout)
         -> redis_gateway_detail::txn_typed_read;
     /// The read on this replica, or nullopt when it does not lead the shard.
     auto txn_read_local(const std::string& key)
         -> std::optional<redis_gateway_detail::txn_typed_read>;
+    /// The read of bare `key` on host `d`'s replica here.
+    auto txn_read_local_on(redis_data_access<Host>& d, const std::string& key)
+        -> std::optional<redis_gateway_detail::txn_typed_read>;
+    /// The host serving keyspace `ks` on this node, or null.
+    [[nodiscard]] auto data_of(redis_keyspace ks) noexcept -> redis_data_access<Host>*;
     /// `n` timestamps from the host's oracle, or from the oracle leader's
     /// gateway over `KYTHIRA.TXN TS` (tier 2).
     auto txn_allocate_timestamps(std::size_t n, std::chrono::milliseconds timeout)
@@ -1509,6 +1534,10 @@ protected:
     /// The data layer (redis_data_access.hpp). Every command reaches data
     /// through it, never through the host directly (Requirement 16.5).
     redis_data_access<Host> _data;
+    /// The other keyspace's host on this node (task 33), while a keyspace
+    /// migration has both: reached for keys a transaction names as that
+    /// keyspace's. Null otherwise.
+    std::unique_ptr<redis_data_access<Host>> _other_data;
     redis_acl& _acl;
     Logger& _logger;
     Metrics& _metrics;
