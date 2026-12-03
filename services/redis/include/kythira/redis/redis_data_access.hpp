@@ -35,6 +35,7 @@
 /// counts, the transaction forwarders) that only a node with `data` runs.
 
 #include <kythira/redis/redis_gateway_value_access.hpp>
+#include <kythira/redis/redis_key_order.hpp>
 #include <kythira/redis/redis_remote_data_access.hpp>
 #include <kythira/redis/redis_scan.hpp>
 #include <raft/future_default.hpp>
@@ -133,7 +134,43 @@ public:
         std::optional<node_id_type> _leader;
     };
 
-    explicit redis_local_data_access(Host& host) noexcept : _host(host) {}
+    explicit redis_local_data_access(Host& host,
+                                     redis_keyspace keyspace = redis_keyspace::ordered) noexcept
+        : _host(host), _keyspace(keyspace) {}
+
+    // ── positions (task 32's slot key space) ────────────────────────────────
+    //
+    // Every call here takes keys as the client wrote them, and the host
+    // routes each by its position (`multi_raft_config::routing_key`). A
+    // shard range, a SCAN cursor and a page's `_last` are positions: the key
+    // itself in the ordered key space, `u16 BE slot || key` in the slot one.
+
+    /// The key space this node's groups route in.
+    [[nodiscard]] auto keyspace() const noexcept -> redis_keyspace { return _keyspace; }
+    /// `key`'s position in routing order.
+    [[nodiscard]] auto position_of(const std::string& key) const -> std::string {
+        return _host.position_of(key);
+    }
+    /// The routing row of the group whose range holds `position`.
+    [[nodiscard]] auto route_at(const std::string& position) const -> std::optional<route_type> {
+        return _host.resolve_position(position);
+    }
+    /// A key inside `route`'s group, for a record that must name one (a
+    /// format gate, a range delete): its range start in the ordered key
+    /// space, a key of its first slot in the slot one.
+    [[nodiscard]] auto key_in(const route_type& route) const -> std::string {
+        return redis_key_at(_keyspace, route.range()._start.value_or(std::string{}));
+    }
+    /// The positions a walk over the keys starting with `prefix` covers:
+    /// the prefix's own range in the ordered key space; everything in the
+    /// slot one, where such keys are spread over every slot.
+    [[nodiscard]] auto prefix_positions(const std::string& prefix) const
+        -> std::pair<std::string, std::optional<std::string>> {
+        if (_keyspace != redis_keyspace::ordered || prefix.empty()) {
+            return {std::string{}, std::nullopt};
+        }
+        return {prefix, redis_prefix_successor(prefix)};
+    }
 
     // ── routing (KYTHIRA.DATA ROUTE) ────────────────────────────────────────
 
@@ -317,7 +354,8 @@ public:
         return r;
     }
     /// One page of the group owning `from` (design Component 7): its keys
-    /// in `[from, to)`, cut at the group's own range end, examining at most
+    /// in `[from, to)`, cut at the group's own range end (all three are
+    /// positions, and so is the page's `_last`), examining at most
     /// `count` live keys after skipping `skip` of them. `keep(key, type)`
     /// gives a `redis_scan_verdict` on this node (the user's scopes, then
     /// pattern and type), so a filtered key is never returned and a hidden
@@ -363,12 +401,12 @@ public:
                                                 return false;
                                             }
                                             ++hidden;
-                                            p._last = key;
+                                            p._last = position_of(key);
                                             return true;
                                         }
                                         ++examined;
                                         ++p._examined;
-                                        p._last = key;
+                                        p._last = position_of(key);
                                         if (verdict == redis_scan_verdict::kept) {
                                             p._keys.push_back(key);
                                         }
@@ -412,7 +450,7 @@ public:
                                    return false;
                                }
                                ++examined;
-                               p._last = key;
+                               p._last = position_of(key);
                                if (!keep(key)) {
                                    return true;
                                }
@@ -468,25 +506,35 @@ private:
         return node.known_leader();
     }
 
-    /// Runs `f(kv, bound, range_end)` on the store of the group owning
-    /// `from` under its lock: `bound` is `to` cut at the group's range end.
+    /// Runs `f(kv, bound, range_end)` on the store of the group whose range
+    /// holds position `from`, under its lock: `bound` is position `to` cut
+    /// at the group's range end.
     /// The replica must be here (a leader unless `any_replica`); otherwise
     /// `status` and `leader` say where to go.
     template<typename F>
     auto walk_group(const std::string& from, const std::optional<std::string>& to, bool any_replica,
                     redis_data_status& status, std::optional<node_id_type>& leader, F&& f) -> void {
-        auto* node = replica_for(from, status, leader);
-        if (node == nullptr) {
+        if (!_host.is_running()) {
+            status = redis_data_status::loading;
             return;
         }
-        if (!any_replica && !node->is_leader()) {
-            leader = node->known_leader();
+        const auto group = _host.resolve_position(from);
+        if (!group) {
+            status = redis_data_status::unrouted;
+            return;
+        }
+        auto* node = _host.group_node(group->group_id());
+        if (node == nullptr) {
+            if (auto to = elsewhere(*group)) {
+                leader = to;
+            }
             status = redis_data_status::no_leader;
             return;
         }
-        const auto group = _host.resolve(from);
-        if (!group) {
-            status = redis_data_status::unrouted;
+        status = redis_data_status::ok;
+        if (!any_replica && !node->is_leader()) {
+            leader = node->known_leader();
+            status = redis_data_status::no_leader;
             return;
         }
         auto served =
@@ -521,6 +569,7 @@ private:
     }
 
     Host& _host;
+    redis_keyspace _keyspace;
 };
 
 /// The data layer as the front end reaches it, choosing per call
@@ -556,7 +605,9 @@ public:
     static constexpr bool k_remote_reads =
         std::is_same_v<entry_handle, std::shared_ptr<const redis_kv_value_entry>>;
 
-    explicit redis_data_access(Host& host) noexcept : local_type(host), _hosted(&host) {}
+    explicit redis_data_access(Host& host,
+                               redis_keyspace keyspace = redis_keyspace::ordered) noexcept
+        : local_type(host, keyspace), _hosted(&host) {}
 
     /// Sends calls for keys without a local replica to the data nodes at
     /// `seeds` (`host:port`, `KYTHIRA_REDIS_DATA_NODES`) through `call`.

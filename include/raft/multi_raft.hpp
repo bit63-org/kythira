@@ -614,6 +614,18 @@ struct multi_raft_config {
     /// check cannot run and a mis-routed command would be applied silently.
     std::function<Key(const std::vector<std::byte>&)> partitioner{};
 
+    /// Where a key sits in the shard map, when that is not the key itself.
+    /// Empty (the default) routes every key by its own value. A key space
+    /// that routes by something derived from the key (the Redis slot key
+    /// space: `u16 BE slot || key`) names it here: every key the host is
+    /// handed (`submit_command`, transaction keys, the partitioner's key,
+    /// `resolve`) is looked up and range-checked at this position, while the
+    /// state machine, the transaction layer and every caller keep using the
+    /// key itself. Shard ranges, split keys and `resolve_position` are in
+    /// position space. Must be a pure function of the key, the same on every
+    /// node, and must not change while the host runs.
+    std::function<Key(const Key&)> routing_key{};
+
     /// How many times a routed request re-resolves before giving up.
     ///
     /// Each retry follows a *specific* repair — a refreshed routing row, a
@@ -1346,6 +1358,14 @@ public:
 
     /// @brief Resolve `key` to a descriptor without submitting anything.
     [[nodiscard]] auto resolve(const Key& key) const -> std::optional<descriptor_type>;
+    /// @brief Resolve a shard-map position (a range bound, a split key) to
+    /// its descriptor. The same as `resolve` unless `routing_key` is set.
+    [[nodiscard]] auto resolve_position(const Key& position) const
+        -> std::optional<descriptor_type>;
+    /// @brief `key`'s shard-map position (`multi_raft_config::routing_key`).
+    [[nodiscard]] auto position_of(const Key& key) const -> Key {
+        return _cfg.routing_key ? _cfg.routing_key(key) : key;
+    }
     /// @}
 
     /// @name Split (Requirement 11, design §5.3 and §5.4)

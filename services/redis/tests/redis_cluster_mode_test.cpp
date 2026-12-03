@@ -39,6 +39,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -228,6 +229,9 @@ auto arr(std::initializer_list<std::string> elems) -> std::string {
 struct options {
     bool cluster_mode = true;
     std::string announce;
+    /// The slot keyspace: groups 1 and 2 cut at slot 8192, keys routed by
+    /// slot and kept in routing order.
+    kythira::redis_keyspace keyspace = kythira::redis_keyspace::ordered;
 };
 
 /// Three data nodes with co-located gateways, two data groups and a
@@ -236,14 +240,14 @@ struct options {
 /// file.
 class cluster {
 public:
-    explicit cluster(const options& opt) {
+    explicit cluster(const options& opt) : _keyspace(opt.keyspace) {
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _acls.push_back(std::make_unique<kythira::redis_acl>());
             _acls.back()->reload(acl_text());
         }
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
-            for (const auto& d : founding_groups()) {
+            for (const auto& d : founding_groups(_keyspace)) {
                 _hosts.back()->create_group(d);
             }
         }
@@ -275,6 +279,7 @@ public:
             cfg._pubsub = true;
             cfg._cluster_compat_mode = opt.cluster_mode;
             cfg._cluster_announce = opt.announce;
+            cfg._keyspace = opt.keyspace;
             {
                 cfg._catalog = _catalogs[id - 1];
                 cfg._catalog_peers = [this, id] {
@@ -385,6 +390,8 @@ public:
         return std::stol(text.substr(at + field.size() + 1));
     }
 
+    [[nodiscard]] auto host(node_id_t id) -> host_type& { return *_hosts.at(id - 1); }
+
     /// Node `id`'s own table.
     auto acl(node_id_t id) -> kythira::redis_acl& { return *_acls.at(id - 1); }
 
@@ -396,19 +403,22 @@ public:
     }
 
 private:
-    static auto founding_groups() -> std::vector<descriptor_type> {
+    static auto founding_groups(kythira::redis_keyspace ks) -> std::vector<descriptor_type> {
         const std::vector<node_id_t> voters{1, 2, 3};
+        const key_type cut = ks == kythira::redis_keyspace::ordered
+                                 ? key_type{"m"}
+                                 : kythira::redis_slot_boundary(8192);
         return {
-            descriptor_type{._group_id = 1,
-                            ._range = kythira::shard_range<key_type>{._start = std::nullopt,
-                                                                     ._end = key_type{"m"}},
-                            ._epoch = kythira::shard_epoch{},
-                            ._voters = voters},
-            descriptor_type{._group_id = 2,
-                            ._range = kythira::shard_range<key_type>{._start = key_type{"m"},
-                                                                     ._end = std::nullopt},
-                            ._epoch = kythira::shard_epoch{},
-                            ._voters = voters},
+            descriptor_type{
+                ._group_id = 1,
+                ._range = kythira::shard_range<key_type>{._start = std::nullopt, ._end = cut},
+                ._epoch = kythira::shard_epoch{},
+                ._voters = voters},
+            descriptor_type{
+                ._group_id = 2,
+                ._range = kythira::shard_range<key_type>{._start = cut, ._end = std::nullopt},
+                ._epoch = kythira::shard_epoch{},
+                ._voters = voters},
         };
     }
 
@@ -426,13 +436,31 @@ private:
         cfg.hibernation = kythira::hibernation_mode::off;
         cfg.executor_stripes = 2;
         cfg.automatic_split_merge_enabled = false;
-        cfg.partitioner = kythira::make_partitioner<key_type>(kythira::redis_kv_partitioner{});
+        cfg.partitioner = kythira::make_partitioner<key_type>(
+            kythira::redis_kv_partitioner{._keyspace = _keyspace});
+        cfg.allocate_group_ids = [this](std::size_t n) {
+            std::vector<group_id_type> ids;
+            for (std::size_t i = 0; i < n; ++i) {
+                ids.push_back(_next_group.fetch_add(1));
+            }
+            return ids;
+        };
+        if (_keyspace != kythira::redis_keyspace::ordered) {
+            cfg.routing_key = [ks = _keyspace](const key_type& k) {
+                return kythira::redis_routing_key(ks, k);
+            };
+            cfg.state_machine_factory = [ks = _keyspace](const group_id_type&) {
+                return host_types::state_machine_type(ks);
+            };
+        }
         cfg.logger_factory = [](const group_id_type&) {
             return kythira::console_logger{kythira::log_level::warning};
         };
         return cfg;
     }
 
+    kythira::redis_keyspace _keyspace;
+    std::atomic<group_id_type> _next_group{100};
     message_fabric _fabric{8};
     message_fabric _catalog_fabric{4};
     std::vector<std::shared_ptr<catalog_type>> _catalogs;
@@ -541,4 +569,88 @@ BOOST_AUTO_TEST_CASE(an_announced_address_and_the_mode_off, *boost::unit_test::t
     BOOST_CHECK_EQUAL(farm->call({"EXISTS", "foo", "bar"}), integer(0));
     // And HELLO and INFO say standalone again.
     BOOST_CHECK(has(ops->call({"INFO", "server"}), "redis_mode:standalone"));
+}
+
+// The slot keyspace (Requirement 34.1-34.3): groups own slot ranges, so
+// CLUSTER SLOTS names each range's leader's gateway; every command still
+// works from every gateway; scans walk every slot, prefix deletes reach
+// keys in every group, a slot's keys are counted from its group, and a
+// split cuts only at a slot boundary.
+BOOST_AUTO_TEST_CASE(the_slot_keyspace, *boost::unit_test::timeout(240)) {
+    cluster c(options{.keyspace = kythira::redis_keyspace::slot});
+    namespace rc = kythira::redis_cluster;
+    auto farm = c.client(1, "farm");
+    const auto slots = farm->call({"CLUSTER", "SLOTS"});
+    for (const auto& [first, last, group] :
+         {std::tuple{0, 8191, group_id_type{1}}, std::tuple{8192, 16383, group_id_type{2}}}) {
+        const auto leader = c.leader_of(group);
+        BOOST_REQUIRE_NE(leader, 0U);
+        BOOST_CHECK(has(slots, integer(first) + integer(last) + "*3\r\n" + bulk("127.0.0.1") +
+                                   integer(c.port(leader)) +
+                                   bulk(rc::node_id_of(std::to_string(leader)))));
+    }
+    // Keys of both halves, from every gateway, as written.
+    std::vector<std::string> keys;
+    for (int i = 0; i < 40; ++i) {
+        keys.push_back((i % 2 == 0 ? "app:" : "web:") + std::to_string(i));
+    }
+    std::set<std::uint16_t> halves;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        auto g = c.client(static_cast<node_id_t>(1 + (i % k_nodes)));
+        BOOST_REQUIRE_EQUAL(g->call({"SET", keys[i], "v" + keys[i]}), "+OK\r\n");
+        halves.insert(rc::key_slot(keys[i]) < 8192 ? 0 : 1);
+    }
+    BOOST_REQUIRE_EQUAL(halves.size(), 2U);
+    for (const auto& k : keys) {
+        BOOST_CHECK_EQUAL(farm->call({"GET", k}), bulk("v" + k));
+    }
+    BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), integer(static_cast<std::int64_t>(keys.size())));
+    // SCAN and KEYS walk every slot; MATCH filters, it does not narrow.
+    std::set<std::string> seen;
+    std::string cursor = "0";
+    do {
+        const auto r = farm->call({"SCAN", cursor, "COUNT", "7"});
+        const auto first_bulk = r.find('$');
+        const auto len_end = r.find("\r\n", first_bulk);
+        cursor =
+            r.substr(len_end + 2, std::stoul(r.substr(first_bulk + 1, len_end - first_bulk - 1)));
+        for (const auto& k : keys) {
+            if (has(r, bulk(k))) {
+                seen.insert(k);
+            }
+        }
+    } while (cursor != "0");
+    BOOST_CHECK_EQUAL(seen.size(), keys.size());
+    auto ops = c.client(1, "ops");
+    const auto app_keys = ops->call({"KEYS", "app:*"});
+    BOOST_CHECK_MESSAGE(starts(app_keys, "*20\r\n"), app_keys.substr(0, 200));
+    // A slot's keys, from the group owning it.
+    const auto slot = rc::key_slot(keys[0]);
+    std::int64_t in_slot = 0;
+    for (const auto& k : keys) {
+        in_slot += rc::key_slot(k) == slot ? 1 : 0;
+    }
+    BOOST_CHECK_EQUAL(farm->call({"CLUSTER", "COUNTKEYSINSLOT", std::to_string(slot)}),
+                      integer(in_slot));
+    BOOST_CHECK(
+        has(farm->call({"CLUSTER", "GETKEYSINSLOT", std::to_string(slot), "5"}), bulk(keys[0])));
+    // A split lands only on a slot boundary, and moves no key out of reach.
+    const auto leader = c.leader_of(1);
+    auto split = c.host(leader).split_shard(1, {kythira::redis_slot_boundary(4096)},
+                                            std::chrono::milliseconds{5000});
+    BOOST_REQUIRE(split.wait(10s));
+    (void)std::move(split).get();
+    BOOST_REQUIRE(c.await(
+        [&] { return has(farm->call({"CLUSTER", "SLOTS"}), integer(4096) + integer(8191)); }, 20s));
+    BOOST_CHECK(has(farm->call({"CLUSTER", "SLOTS"}), integer(0) + integer(4095)));
+    for (const auto& k : keys) {
+        // The child elects its leader after the split commits.
+        BOOST_CHECK(c.await([&] { return farm->call({"GET", k}) == bulk("v" + k); }, 10s));
+    }
+    // A prefix delete reaches the prefix's keys in every group.
+    BOOST_CHECK_EQUAL(ops->call({"KYTHIRA.DELPREFIX", "app:"}), integer(20));
+    BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), integer(20));
+    BOOST_CHECK_EQUAL(farm->call({"EXISTS", "app:0"}), integer(0));
+    BOOST_CHECK_EQUAL(farm->call({"GET", "web:1"}), bulk("vweb:1"));
+    BOOST_CHECK(has(ops->call({"KYTHIRA.USAGE", "web:"}), "ordered keyspace"));
 }

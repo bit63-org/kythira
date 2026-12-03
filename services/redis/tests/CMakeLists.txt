@@ -108,7 +108,6 @@ endforeach()
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)
-target_link_libraries(redis_key_order_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 1: the generated command registry, its
 # agreement with the commands the gateway accepts, and its append-only ids;
 # and the header's freshness against tools/redis_commands.yaml.

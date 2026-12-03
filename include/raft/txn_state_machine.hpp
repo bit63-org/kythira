@@ -1161,8 +1161,23 @@ private:
     }
 
     /// Entries of `m` with `lo <= key < hi`; a null bound is unbounded.
-    template<typename Map> static auto slice(const Map& m, const Key* lo, const Key* hi) -> Map {
+    /// The bounds are shard-map positions: a partitioner that routes a key
+    /// by a position other than the key (`position_of`, the Redis slot key
+    /// space) has its keys sliced by that position, a filtered walk since
+    /// the maps stay in key order.
+    template<typename Map> auto slice(const Map& m, const Key* lo, const Key* hi) const -> Map {
         Map out;
+        if constexpr (requires { _partitioner.position_of(std::declval<const Key&>()); }) {
+            if (_partitioner.routes_by_position()) {
+                for (const auto& entry : m) {
+                    const Key position = _partitioner.position_of(entry.first);
+                    if ((lo == nullptr || !(position < *lo)) && (hi == nullptr || position < *hi)) {
+                        out.insert(entry);
+                    }
+                }
+                return out;
+            }
+        }
         auto it = lo == nullptr ? m.begin() : m.lower_bound(*lo);
         const auto end = hi == nullptr ? m.end() : m.lower_bound(*hi);
         for (; it != end; ++it) {
