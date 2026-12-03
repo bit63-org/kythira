@@ -5,6 +5,17 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 3, 2026)
 
+- **Redis keyspace migration.** `KYTHIRA.KEYSPACE MIGRATE TO slot|ordered`
+  moves a live cluster between the ordered and slot keyspaces. Each data
+  node of the cluster build (in-memory store, transactions on) runs both
+  keyspaces' hosts. The migration founds the target's groups, switches
+  commands to it, and moves each key in one transaction that installs it
+  in the target and removes it from the source; a command moves the keys
+  it names first, and each node's copier moves the rest from the source
+  groups it leads. When the source is empty the catalog records the cut-
+  over and every node destroys the source's groups. `STATUS` reports the
+  state and the keys left; `ABORT` pauses the copier, and a later
+  `MIGRATE` to the same target finishes the job.
 - **Redis slot keyspace.** `KYTHIRA_REDIS_KEYSPACE=slot` routes keys by
   Redis hash slot (`u16 BE slot || key`), so each group owns a slot range,
   `{tag}` keys share a group, and splits cut only at slot boundaries.

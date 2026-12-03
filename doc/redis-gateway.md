@@ -1785,9 +1785,63 @@ keyspace's.
 **Not yet built** (the rest of task 32): `-ASK` while a slot range moves
 between groups, which a gateway does not need today because it serves a
 moving range itself (the host retries across a split or merge), and the
-cluster-mode client suites, which wait for the task 14 harness. Moving
-existing data between the keyspaces is task 33 (`KYTHIRA.KEYSPACE
-MIGRATE`).
+cluster-mode client suites, which wait for the task 14 harness.
+
+### Keyspace migration
+
+`KYTHIRA.KEYSPACE MIGRATE TO slot` moves a running cluster's keys from
+the ordered keyspace to the slot keyspace, and `MIGRATE TO ordered`
+moves them back. Clients keep working throughout.
+
+What it needs: every data node built with `CONFIG_REDIS_GATEWAY_CLUSTER`
+on the in-memory store, with transactions on
+(`KYTHIRA_REDIS_TRANSACTIONS=on`, not snapshot isolation), and the
+cluster at format level 3 or above. Such a node runs both keyspaces'
+hosts, each on its half of the group space; the one not in use holds no
+group. A cluster without that answers `MIGRATE` with what is missing.
+
+How it runs:
+
+1. **Founding.** The catalog's `keyspace` section records the target and
+   its groups (`GROUPS n` for the slot keyspace, which splits the 16384
+   slots evenly; by default as many as the source has). Each node creates
+   its replicas, and each group is gated at the cluster's format level
+   once it has a leader.
+2. **Switching.** Every gateway runs commands on the target. Before a
+   command runs, each key it names that is still in the source is moved;
+   so is each key of the commands an `EXEC` runs. The command itself is
+   then an ordinary one on the target. A move is one transaction: read
+   the key in the source, install its value (type, members, deadline) in
+   the target, remove it from the source. The removal is refused if the
+   key has already left, so two moves of one key never both commit.
+3. **Copying.** Once every gateway has confirmed the switch, each node
+   moves the keys of the source groups it leads, a sweep batch per
+   maintenance pass, and drops the ones that expired.
+4. **Cut-over.** When the source holds no keys, the catalog records the
+   target as the active keyspace and every node destroys the source's
+   groups.
+
+Each catalog step returns only after every gateway confirmed it. If one
+did not, `MIGRATE` answers `TRYAGAIN`; running it again continues from
+the recorded step.
+
+- `KYTHIRA.KEYSPACE STATUS` reports `active`, `serving`, `target`,
+  `state` (`idle`, `founding`, `switching`, `copying`, `paused`), the
+  keys left in the source and this gateway's moves.
+- `KYTHIRA.KEYSPACE ABORT` during founding forgets the target and
+  destroys its groups. Later, it pauses the copier. Keys already moved
+  stay in the target, and both keyspaces keep serving (a command still
+  moves the keys it names) until a later `MIGRATE` to the same target
+  finishes. `MIGRATE` to the other keyspace is refused until then.
+- While keys move, `FLUSHDB`, `FLUSHALL` and `KYTHIRA.DELPREFIX` answer
+  `TRYAGAIN`, because they walk one keyspace. `SCAN`, `KEYS`, `DBSIZE` and
+  `RANDOMKEY` see the target only, so they miss keys not yet moved until
+  the copier finishes.
+- A restarted node serves the keyspace it was started with until it has
+  read the catalog. After a cut-over, set `KYTHIRA_REDIS_KEYSPACE` to the
+  new keyspace on each node.
+- `KYTHIRA.EVACUATE` moves only the serving keyspace's replicas, so
+  finish or abort a migration before evacuating a node.
 
 ## Serializer
 
