@@ -739,10 +739,13 @@ and then the target: keys only move source to target, so a key moved
 mid-walk lands where the walk has not been. A SCAN cursor records its
 keyspace and the ones it finished; `KYTHIRA.DATA PAGE` gains an 11th
 argument naming the keyspace when the node runs both hosts. A front end
-without data names no keyspace in its calls; a node running both hosts
-refuses such calls (`TRYAGAIN`) while keys move or once it serves the
-keyspace it was not started with, since the caller would route and write
-in the other keyspace and skip the move.
+without data runs both hosts too, empty, and names the keyspace in each
+`KYTHIRA.DATA` call (a last argument). Catalog writes do not wait for
+it, so it checks its catalog copy before each command, and once moves
+start the data nodes refuse any source read or write that is not a
+move's own `MOVEOUT` (a front end that has not switched yet). Calls
+naming no keyspace (older or one-host front ends) are refused while keys
+move or after a cut-over to the keyspace the node was not started with.
 
 ## Phase 3
 

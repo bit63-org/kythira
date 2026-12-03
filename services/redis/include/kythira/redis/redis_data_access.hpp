@@ -655,6 +655,23 @@ public:
         }
         return local_type::leader_of(key);
     }
+    /// The nodes to send a transaction message for `key` to, in order: the
+    /// remote routes' targets when no replica is here, else its leader.
+    [[nodiscard]] auto txn_targets(const std::string& key) -> std::vector<node_id_type> {
+        if (remote_for(key)) {
+            return _remote->targets_of(key);
+        }
+        if (auto l = local_type::leader_of(key)) {
+            return {*l};
+        }
+        return {};
+    }
+    /// Notes the node that answered a transaction message for `key`.
+    void txn_answered(const std::string& key, const node_id_type& node) {
+        if (remote_for(key)) {
+            _remote->led_by(key, node);
+        }
+    }
     /// As the local one; a key that goes remote has no replica here, and
     /// `leader` names the data node the routes say leads its group.
     [[nodiscard]] auto replica_for(const std::string& key, redis_data_status& status,

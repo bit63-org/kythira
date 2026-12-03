@@ -377,10 +377,11 @@ is extended as the rest land.
     groups; in-process tests both directions, abort/resume and under a
     concurrent increment workload; SCAN, KEYS, DBSIZE, RANDOMKEY and INFO
     reading both keyspaces mid-copy, source first; front ends without
-    data refused (MIGRATE when the membership group lists one, and
-    their keyspace-less data-layer calls while keys move or after a
-    cut-over). Remaining: front ends without data serving through a
-    migration (a route cache and move path per keyspace)
+    data running both hosts too (keyspace-named data-layer calls, a
+    catalog check before each command, voter walk for transaction
+    messages), tested serving an increment workload through a migration
+    there and back; data nodes refuse unnamed calls while keys move and
+    stale front ends' source reads and writes once moves start
   - _Requirements: 34.6, 35.3_
 
 - [ ] 34. Phase 2 layer migration path tests

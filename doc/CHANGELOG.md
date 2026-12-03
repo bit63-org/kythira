@@ -17,6 +17,8 @@ current list of outstanding work, see [TODO.md](TODO.md).
   state and the keys left; `ABORT` pauses the copier, and a later
   `MIGRATE` to the same target finishes the job. `SCAN`, `KEYS`, `DBSIZE`,
   `RANDOMKEY` and `INFO keyspace` read both keyspaces while keys move.
+  Front ends without data run both keyspaces' hosts as well and serve
+  through a migration.
 - **Redis slot keyspace.** `KYTHIRA_REDIS_KEYSPACE=slot` routes keys by
   Redis hash slot (`u16 BE slot || key`), so each group owns a slot range,
   `{tag}` keys share a group, and splits cut only at slot boundaries.

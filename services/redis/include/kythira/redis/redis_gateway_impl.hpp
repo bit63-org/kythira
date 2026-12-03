@@ -1245,6 +1245,13 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     // switches hosts, so it holds nothing.
     std::shared_lock<std::shared_timed_mutex> serving;
     if (!s._internal && upper != "KYTHIRA.KEYSPACE" && this->_other_data) {
+        // A front end without data is not among the catalog's peers, so no
+        // write waits for it to switch: it checks its copy (at most the
+        // catalog's maximum age old) before each command instead. The data
+        // nodes refuse what it sends to a keyspace it should have left.
+        if (this->_data.remote() != nullptr) {
+            this->keyspace_sync(false);
+        }
         serving = std::shared_lock(this->_serving_mu);
     }
     if (auto refused = this->promote_keys(s, upper, cmd)) {
@@ -1847,10 +1854,6 @@ auto redis_gateway<Host, Logger, Metrics>::start_membership() -> void {
         // Not owned: the group outlives every use of the alias.
         _directory =
             std::shared_ptr<layers::member_directory>(std::shared_ptr<void>{}, _group.get());
-        this->_layer_members = [this] {
-            std::lock_guard<std::mutex> lock(_members_mutex);
-            return _members_cache;
-        };
         this->_membership_mode = mode::group;
         thread = true;
     } else if (!_config._front_ends_dns.empty()) {

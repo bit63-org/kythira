@@ -1143,10 +1143,12 @@ protected:
     /// `KYTHIRA.DATA ROUTE|ROUTES|PROPOSE`: the data-layer API a front end
     /// without a replica of a key's group calls (redis_data_wire.hpp).
     auto handle_data(session& s, const resp_command& cmd) -> std::string;
-    /// `KYTHIRA.DATA PROPOSE`'s answer bytes.
-    auto data_propose(const resp_command& cmd) -> std::string;
-    /// `KYTHIRA.DATA READ`'s answer bytes, from this node's own replica.
-    auto data_read(redis_data_wire::read_mode mode, const std::string& key) -> std::string;
+    /// `KYTHIRA.DATA PROPOSE`'s answer bytes, from `d`'s host.
+    auto data_propose(redis_data_access<Host>& d, const resp_command& cmd) -> std::string;
+    /// `KYTHIRA.DATA READ`'s answer bytes, from this node's own replica in
+    /// `d`'s host.
+    auto data_read(redis_data_access<Host>& d, redis_data_wire::read_mode mode,
+                   const std::string& key) -> std::string;
     /// Why this front end cannot serve with its layer roles and store, or
     /// `nullopt`; checked at `start()`.
     [[nodiscard]] auto layer_refusal() const -> std::optional<std::string>;
@@ -1353,12 +1355,21 @@ protected:
     /// the gateways' own `COUNT <ks> <group>` (task 33).
     auto handle_keyspace(session& s, const resp_command& cmd) -> std::string;
     /// The refusal for a data-layer call that names no keyspace (from a
-    /// front end without data, which runs one host) while this node runs
-    /// both and a migration moves keys, or after the cluster cut over to
-    /// the keyspace this node was not started with: the caller's routes,
-    /// keys and group ids are another keyspace's, and its writes would skip
-    /// the move (task 33). `nullopt` when the call may run.
+    /// front end without data that runs one host, or an older build) while
+    /// this node runs both and a migration moves keys, or after the cluster
+    /// cut over to the keyspace this node was not started with: the
+    /// caller's routes, keys and group ids are another keyspace's, and its
+    /// writes would skip the move (task 33). `nullopt` when the call may
+    /// run. A front end running both hosts names the keyspace in each call.
     auto unnamed_keyspace_refusal(session& s) -> std::optional<std::string>;
+    /// The refusal for a data-layer call that writes or reads keyspace `ks`
+    /// while it is the source keys move out of (copying, paused): every
+    /// gateway the catalog knows serves the target by then, so the caller
+    /// is a front end that has not switched yet, and its write would land
+    /// behind a move. `moves_out` says the call only removes moved keys (a
+    /// move's own transaction), which the source still takes.
+    auto source_keyspace_refusal(session& s, redis_keyspace ks, bool moves_out)
+        -> std::optional<std::string>;
     /// One copier pass (task 33): each source group this node leads moves
     /// up to a sweep batch of its keys into the target, and drops the ones
     /// that expired. Then, at most once a second, the cut-over check.
@@ -1604,10 +1615,6 @@ protected:
     std::atomic<redis_data_access<Host>*> _serving{nullptr};
     /// The keyspace keys move out of (`redis_keyspace` as an int), or -1.
     std::atomic<int> _move_source{-1};
-    /// The layer membership group's members, when the node follows one
-    /// (set by the gateway before it starts): MIGRATE refuses a cluster
-    /// that lists a front end without data.
-    std::function<std::vector<layers::layer_member>()> _layer_members;
     /// The catalog version `keyspace_sync` last followed, and whether the
     /// plan's copier runs (`copying`).
     std::mutex _keyspace_mu;
