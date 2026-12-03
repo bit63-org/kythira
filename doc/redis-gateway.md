@@ -135,6 +135,9 @@ The Redis front end:
 | `KYTHIRA_REDIS_ACL_FILE` | required unless anonymous | The ACL file; format below. A file that fails to parse stops the daemon before it binds a port |
 | `KYTHIRA_REDIS_ACL_MODE` | `file` | `file`: the ACL file is the table and `ACL SETUSER`/`DELUSER` are refused. `catalog`: the replicated ACL, users kept in the catalog group (level 4) and changed with `ACL`; the file is imported once. Needs a build with `CONFIG_REDIS_GATEWAY_REPLICATED_ACL` (default on); see *The replicated ACL* |
 | `KYTHIRA_REDIS_ACL_ALLOW_SHA256` | `false` | Accept Redis's `ACL SETUSER ... #<sha256>` secrets. Off, they are refused: a bare digest is far weaker than the PBKDF2 records |
+| `KYTHIRA_REDIS_CLUSTER_MODE` | `off` | Answer the Redis Cluster protocol (`CLUSTER`, `READONLY`, `READWRITE`, `ASKING`) and apply its one-slot rule, for clients that need a cluster endpoint; see *Cluster mode*. Needs a build with `CONFIG_REDIS_GATEWAY_CLUSTER` (default on) |
+| `KYTHIRA_REDIS_CLUSTER_ANNOUNCE` | the advertised address | The `host:port` `CLUSTER SLOTS` names for this gateway, e.g. a load balancer in front of the gateways |
+| `KYTHIRA_REDIS_CLUSTER_CROSS_SLOT` | `deny` | `allow` lets multi-key commands span slots in cluster mode, as they span groups outside it; needs `KYTHIRA_REDIS_TRANSACTIONS=on` |
 | `KYTHIRA_REDIS_ALLOW_ANONYMOUS` | `false` | Run with no ACL at all. Every connection is an admin. The daemon warns at every start |
 | `KYTHIRA_REDIS_READ_CONSISTENCY` | `leader` | `leader` (reads go to the shard leader), `any_replica` (any local replica answers, may lag) or `linearizable` (a read goes through the log) |
 | `KYTHIRA_REDIS_MAX_VALUE_BYTES` | `8388608` | Largest value a `SET` may carry; larger is refused |
@@ -1488,6 +1491,52 @@ and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
 `kythira_pubsub_slow_disconnects`, `kythira_pubsub_revoked` and
 `kythira_notify_events` (keyspace events this node raised).
 
+## Cluster mode
+
+Kythira does not need the Redis Cluster protocol to scale: it shards by
+key range and any gateway answers any key. Some clients will not connect
+to anything but a cluster endpoint (redis-py `RedisCluster`, go-redis
+`ClusterClient`, Lettuce's cluster client, applications configured for
+an ElastiCache cluster-mode endpoint). For them,
+`KYTHIRA_REDIS_CLUSTER_MODE=on` makes each gateway answer as a cluster:
+
+- `CLUSTER SLOTS`, `SHARDS` and `NODES` describe a one-node cluster that
+  owns slots 0-16383, the node being the gateway the client asked: its
+  advertised address (`KYTHIRA_REDIS_ADVERTISE`, else its
+  listener) or `KYTHIRA_REDIS_CLUSTER_ANNOUNCE`. A cluster client then
+  sends every command to that gateway, which routes it as it routes any
+  command. Point the clients' seed list at a load balancer and announce
+  that address, and every gateway serves them alike.
+- `CLUSTER MYID` and `MYSHARDID` give a 40-hex id derived from the
+  node's member id (stable across restarts; Kythira keeps no
+  `nodes.conf`). `CLUSTER INFO` reports a healthy cluster, `CLUSTER
+  KEYSLOT` Redis's slot (CRC16 of the `{hashtag}`, mod 16384). `INFO`'s
+  `cluster_enabled` is 1, and `HELLO`'s `mode` and `INFO`'s `redis_mode`
+  say `cluster` (only in this mode, since tools read `cluster` as a
+  promise that `CLUSTER` works).
+- `READONLY`, `READWRITE` and `ASKING` answer `OK`. Reads still follow
+  `KYTHIRA_REDIS_READ_CONSISTENCY`: a client that sends `READONLY` gets
+  the consistency the operator chose, never less.
+- Multi-key commands keep Redis's rule: every key of a command, and of
+  every command queued in one `MULTI`, in one slot, else `-CROSSSLOT`
+  (and the `EXEC` aborts). Use `{hashtags}` as with Redis.
+  `KYTHIRA_REDIS_CLUSTER_CROSS_SLOT=allow` drops the rule where the
+  transaction build can run the command anyway.
+- `CLUSTER ADDSLOTS`, `MEET`, `FAILOVER` and the other subcommands that
+  change Redis's topology are refused: Kythira's groups, splits and
+  leaders are its own. `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT`
+  need the slot keyspace (below), because the ordered keyspace spreads a
+  slot's keys over every group.
+
+Off, these commands answer Redis's `ERR This instance has cluster support
+disabled`, which tells a cluster client to use its standalone mode.
+
+**Not yet built** (the rest of task 32): the slot keyspace, a second
+multi-Raft key space routed by slot so that `CLUSTER SLOTS` can name each
+group's slot range and the gateway near its leader, `-MOVED` with
+`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, `-ASK` during a range move, and the
+cluster-mode client suites.
+
 ## Serializer
 
 `KYTHIRA_WIRE_SERIALIZER` defaults to `cbor` and should stay there for this
@@ -1508,7 +1557,7 @@ The gateway names itself as Kythira, never as Redis, the way Valkey does
 | vendor | `server` | `server_name` | `kythira` |
 | Kythira's version | `kythira_version` | `kythira_version` | the build's: CMake project version plus `git describe`, e.g. `0.1.0+a746630` |
 | compatibility level | `version` | `redis_version` | a plain `major.minor.patch`, the Redis release whose command set the build implements for its target clients (`7.0.0`); `KYTHIRA_REDIS_COMPAT_VERSION` overrides it |
-| mode | `mode` | `redis_mode` | `standalone`; `cluster` only in the Cluster protocol compatibility mode (phase 2) |
+| mode | `mode` | `redis_mode` | `standalone`; `cluster` only with `KYTHIRA_REDIS_CLUSTER_MODE=on` (see *Cluster mode*) |
 
 Clients such as Lettuce and StackExchange.Redis parse `redis_version` to
 decide which commands to send, so it never carries a vendor suffix (earlier

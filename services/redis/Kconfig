@@ -122,6 +122,20 @@ config REDIS_GATEWAY_REPLICATED_ACL
 	  answer in either mode. See .kiro/specs/
 	  redis-general-data-types/ task 31 and doc/redis-gateway.md.
 
+config REDIS_GATEWAY_CLUSTER
+	bool "Redis Cluster protocol compatibility mode in redis_gateway_node"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Lets KYTHIRA_REDIS_CLUSTER_MODE=on answer CLUSTER SLOTS, SHARDS,
+	  NODES, INFO, MYID, KEYSLOT, READONLY, READWRITE and ASKING, and
+	  apply Redis's one-slot rule to multi-key commands, for clients
+	  that will not connect to a non-cluster endpoint (redis-py
+	  RedisCluster, go-redis ClusterClient, Lettuce cluster). Kythira
+	  needs none of it to scale. The mode stays off until a node asks
+	  for it. See .kiro/specs/redis-general-data-types/ task 32 and
+	  doc/redis-gateway.md.
+
 config REDIS_GATEWAY_PUBSUB
 	bool "Pub/sub in redis_gateway_node (SUBSCRIBE, PSUBSCRIBE, PUBLISH, ...)"
 	default y

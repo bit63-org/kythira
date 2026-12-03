@@ -355,6 +355,11 @@ is extended as the rest land.
     rule; behind `CONFIG_REDIS_GATEWAY_CLUSTER`
   - Cluster-mode client subsets (redis-py `RedisCluster`, go-redis
     `ClusterClient`, Lettuce)
+  - First half built: `CLUSTER` answers as a one-node cluster per
+    gateway over the ordered keyspace, `READONLY`/`READWRITE`/`ASKING`,
+    the one-slot rule; the slot keyspace, per-range topology, `-MOVED`,
+    `-ASK` and the client subsets (which wait on task 14's harness)
+    remain
   - _Requirements: 34.1-34.5, 34.7_
 
 - [ ] 33. Keyspace migration

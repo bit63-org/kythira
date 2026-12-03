@@ -591,6 +591,13 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
     };
     switch (redis_acl::authorize(*s._identity, upper, keys, access)) {
         case acl_decision::allow:
+            // Cluster mode (task 32): a client that believes in slots gets
+            // Redis's rule, every key of a command in one slot, unless the
+            // operator allowed what Kythira can do anyway.
+            if (_config._cluster_compat_mode && !_config._cluster_cross_slot && !s._internal &&
+                keys.size() > 1 && !redis_cluster::common_slot(keys)) {
+                return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+            }
             return std::nullopt;
         case acl_decision::deny_command:
             ++_stats._authz_denials;
@@ -1070,6 +1077,44 @@ auto redis_front_end<Host, Logger, Metrics>::exchange(const std::vector<std::str
 // dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Cluster mode's slot rule (task 32, Requirement 34.5): every key of a
+/// command, and of every command queued in one MULTI, in one hash slot,
+/// unless `KYTHIRA_REDIS_CLUSTER_CROSS_SLOT=allow`. A refusal inside MULTI
+/// also fails the EXEC, as Redis's does.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::cluster_slot_refusal(session& s,
+                                                                  std::string_view upper,
+                                                                  const resp_command& cmd)
+    -> std::optional<std::string> {
+    if (!_config._cluster_compat_mode || _config._cluster_cross_slot || s._internal) {
+        return std::nullopt;
+    }
+    const auto* info = find_redis_command(upper);
+    if (info == nullptr || info->status != redis_command_status::shipped) {
+        return std::nullopt;
+    }
+    const auto keys = redis_cluster::command_keys(*info, cmd._argv);
+    if (keys.empty()) {
+        return std::nullopt;
+    }
+    const auto slot = redis_cluster::common_slot(keys);
+    bool crossed = !slot;
+    if (!crossed && s._in_multi && upper != "EXEC" && upper != "DISCARD") {
+        if (s._multi_slot && *s._multi_slot != **slot) {
+            crossed = true;
+        } else {
+            s._multi_slot = *slot;
+        }
+    }
+    if (!crossed) {
+        return std::nullopt;
+    }
+    if (s._in_multi) {
+        s._multi_failed = true;
+    }
+    return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+}
+
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::string_view upper,
                                                              const resp_command& cmd)
@@ -1090,6 +1135,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     // proposal for a group through it.
     if (upper == "KYTHIRA.DATA") {
         return handle_data(s, cmd);
+    }
+    if (auto e = cluster_slot_refusal(s, upper, cmd)) {
+        return *e;
     }
 
     if (s._txn_view != nullptr) {
@@ -1968,6 +2016,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
         section("Errorstats");
         out << errorstats_text();
     }
+    if (wanted("cluster", true)) {
+        // Cluster clients read this before CLUSTER SLOTS (task 32).
+        section("Cluster");
+        out << "cluster_enabled:" << (_config._cluster_compat_mode ? 1 : 0) << "\r\n";
+    }
     if (wanted("keyspace", true)) {
         // The whole keyspace, each group read once in key order, as DBSIZE
         // reads it; this node's own replicas follow. INFO is what health
@@ -2698,6 +2751,7 @@ auto redis_front_end<Host, Logger, Metrics>::execute_txn_command(session& s, std
         }
         s._in_multi = true;
         s._multi_failed = false;
+        s._multi_slot.reset();
         s._queued.clear();
         return s._writer.simple_string("OK");
     }

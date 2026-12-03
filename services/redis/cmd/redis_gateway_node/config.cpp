@@ -3,6 +3,7 @@
 
 #include "config.hpp"
 
+#include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <raft/layer_identity_uri.hpp>
@@ -574,6 +575,33 @@ auto from_env() -> node_options {
         g._acl_allow_sha256 = to_bool("KYTHIRA_REDIS_ACL_ALLOW_SHA256",
                                       get_opt("KYTHIRA_REDIS_ACL_ALLOW_SHA256", "false"));
     }
+    // The Cluster protocol compatibility mode (task 32).
+    g._cluster_compat_mode =
+        to_bool("KYTHIRA_REDIS_CLUSTER_MODE", get_opt("KYTHIRA_REDIS_CLUSTER_MODE", "off"));
+#if !defined(KYTHIRA_REDIS_GATEWAY_CLUSTER)
+    if (g._cluster_compat_mode) {
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_MODE=on needs a build with "
+            "CONFIG_REDIS_GATEWAY_CLUSTER=y");
+    }
+#endif
+    g._cluster_announce = get_opt("KYTHIRA_REDIS_CLUSTER_ANNOUNCE", "");
+    if (!g._cluster_announce.empty() && !redis_cluster::parse_endpoint(g._cluster_announce)) {
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_ANNOUNCE must be host:port or "
+            "[v6]:port, got '" +
+            g._cluster_announce + "'");
+    }
+    {
+        const auto cross = get_opt("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT", "deny");
+        if (cross != "deny" && cross != "allow") {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_CROSS_SLOT must be deny or allow, got "
+                "'" +
+                cross + "'");
+        }
+        g._cluster_cross_slot = cross == "allow";
+    }
     {
         auto rc = get_opt("KYTHIRA_REDIS_READ_CONSISTENCY", "leader");
         auto parsed = parse_redis_read_consistency(rc);
@@ -598,6 +626,13 @@ auto from_env() -> node_options {
             "CONFIG_REDIS_GATEWAY_TRANSACTIONS=y");
     }
 #endif
+    if (g._cluster_cross_slot && !g._transactions) {
+        // Without transactions a write across groups is refused anyway, so
+        // `allow` would only trade Redis's error for Kythira's.
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_CROSS_SLOT=allow needs "
+            "KYTHIRA_REDIS_TRANSACTIONS=on");
+    }
     // The blocking list commands (redis-general-data-types task 24) are
     // the build's choice: they change no format, only what is accepted.
 #if defined(KYTHIRA_REDIS_GATEWAY_BLOCKING)
@@ -1226,6 +1261,9 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_ALLOW_ANONYMOUS    run with no ACL; warns at every start  [false]\n"
            "  KYTHIRA_REDIS_ACL_MODE           file | catalog (replicated ACL)        [file]\n"
            "  KYTHIRA_REDIS_ACL_ALLOW_SHA256   accept ACL SETUSER #<sha256> secrets   [false]\n"
+           "  KYTHIRA_REDIS_CLUSTER_MODE       answer the Cluster protocol            [off]\n"
+           "  KYTHIRA_REDIS_CLUSTER_ANNOUNCE   host:port CLUSTER SLOTS names [the advertised]\n"
+           "  KYTHIRA_REDIS_CLUSTER_CROSS_SLOT deny | allow multi-key across slots   [deny]\n"
            "  KYTHIRA_REDIS_READ_CONSISTENCY   leader | any_replica | linearizable    [leader]\n"
            "  KYTHIRA_REDIS_TRANSACTIONS       MSET/MGET/multi-key DEL/MULTI as transactions "
            "[off]\n"

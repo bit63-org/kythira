@@ -77,6 +77,8 @@ kythira_redis_test(redis_pubsub_unit_test redis_pubsub_unit_test.cpp)
 kythira_redis_test(redis_notify_unit_test redis_notify_unit_test.cpp)
 # Task 31: ACL SETUSER rules, the user line and the ACL LOG ring.
 kythira_redis_test(redis_acl_admin_unit_test redis_acl_admin_unit_test.cpp)
+# Task 32: hash slots, node ids, command keys and the topology text.
+kythira_redis_test(redis_cluster_unit_test redis_cluster_unit_test.cpp)
 # redis-gateway-module task 1: the log-entry and snapshot bytes of every
 # state machine the daemon can be built with, against golden/redis/.
 # The RESP-reply goldens live in the integration and txn tests below.
@@ -99,6 +101,7 @@ foreach(_rdb_test IN ITEMS redis_rdb_file_unit_test redis_rdb_golden_test redis_
 endforeach()
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
+target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 1: the generated command registry, its
 # agreement with the commands the gateway accepts, and its append-only ids;
 # and the header's freshness against tools/redis_commands.yaml.
@@ -204,6 +207,11 @@ set_tests_properties(redis_pubsub_test PROPERTIES LABELS "multi-raft;redis" TIME
 kythira_redis_test(redis_acl_replicated_test redis_acl_replicated_test.cpp)
 target_link_libraries(redis_acl_replicated_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_acl_replicated_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
+# Task 32: the Cluster protocol compatibility mode -- CLUSTER answers per
+# gateway, an announced address, the one-slot rule, and the mode off.
+kythira_redis_test(redis_cluster_mode_test redis_cluster_mode_test.cpp)
+target_link_libraries(redis_cluster_mode_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(redis_cluster_mode_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -290,7 +298,8 @@ foreach(_redis_gateway_heavy_test IN ITEMS
         redis_catalog_test
         redis_blocking_test
         redis_pubsub_test
-        redis_acl_replicated_test)
+        redis_acl_replicated_test
+        redis_cluster_mode_test)
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()
