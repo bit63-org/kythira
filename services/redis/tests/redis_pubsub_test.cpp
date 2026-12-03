@@ -20,6 +20,7 @@
 #include <raft/multi_raft_impl.hpp>
 #include <raft/persistence.hpp>
 
+#include <kythira/redis/redis_catalog_group.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
 
@@ -108,6 +109,12 @@ using config_type = kythira::multi_raft_config<host_types, key_type, group_id_ty
 using descriptor_type = kythira::shard_descriptor<group_id_type, key_type, node_id_t>;
 using gateway_type =
     kythira::redis_gateway<host_type, kythira::console_logger, kythira::noop_metrics>;
+
+namespace cat = kythira::redis_catalog;
+using catalog_types =
+    cat::group_types<node_id_t, fabric_client, fabric_server, host_types::persistence_engine_type>;
+using catalog_type = cat::catalog_group_impl<catalog_types>;
+constexpr group_id_type k_catalog_group = 999;
 
 constexpr std::uint32_t k_kdf_iters = 1000;
 constexpr node_id_t k_nodes = 3;
@@ -223,6 +230,11 @@ auto push(std::initializer_list<std::string> elems) -> std::string {
 struct options {
     bool pubsub = true;
     std::size_t max_output_buffer_bytes = 0;
+    /// A catalog host per node, and the format gate raised to the
+    /// catalog's level (keyspace notifications, task 30).
+    bool catalog = false;
+    /// `notify-keyspace-events` before the catalog holds it.
+    std::string notify;
 };
 
 /// Three data nodes with co-located gateways and two groups. Each gateway
@@ -240,6 +252,19 @@ public:
         for (auto& h : _hosts) {
             h->start();
         }
+        for (node_id_t id = 1; opt.catalog && id <= k_nodes; ++id) {
+            cat::group_options o;
+            o._election_timeout_min = 300ms;
+            o._election_timeout_max = 600ms;
+            o._heartbeat_interval = 50ms;
+            o._log_level = kythira::log_level::warning;
+            _catalogs.push_back(std::make_shared<catalog_type>(
+                id, k_catalog_group, fabric_client{_catalog_fabric, id},
+                fabric_server{_catalog_fabric, id},
+                [](std::uint64_t) { return host_types::persistence_engine_type{}; },
+                [](std::uint64_t) -> std::optional<descriptor_type> { return std::nullopt; }, o));
+            _catalogs.back()->start();
+        }
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             kythira::redis_gateway_config cfg;
             cfg._listen = "127.0.0.1:0";
@@ -252,6 +277,19 @@ public:
             cfg._pubsub = opt.pubsub;
             if (opt.max_output_buffer_bytes != 0) {
                 cfg._max_output_buffer_bytes = opt.max_output_buffer_bytes;
+            }
+            cfg._notify_keyspace_events = opt.notify;
+            if (opt.catalog) {
+                cfg._catalog = _catalogs[id - 1];
+                cfg._catalog_peers = [this, id] {
+                    std::vector<std::string> out;
+                    for (node_id_t other = 1; other <= k_nodes; ++other) {
+                        if (other != id) {
+                            out.push_back("127.0.0.1:" + std::to_string(port(other)));
+                        }
+                    }
+                    return out;
+                };
             }
             _gateways.push_back(std::make_unique<gateway_type>(
                 *_hosts[id - 1], _acl, _logger, _metrics, cfg,
@@ -266,15 +304,31 @@ public:
             g->start();
         }
         _running = true;
-        for (auto& h : _hosts) {
-            _drivers.emplace_back([this, p = h.get()] {
+        for (std::size_t i = 0; i < _hosts.size(); ++i) {
+            _drivers.emplace_back([this, p = _hosts[i].get(),
+                                   c = i < _catalogs.size() ? _catalogs[i].get() : nullptr] {
                 while (_running.load()) {
                     p->tick();
+                    if (c != nullptr) {
+                        c->tick();
+                    }
                     std::this_thread::sleep_for(5ms);
                 }
             });
         }
         BOOST_REQUIRE(await([&] { return leader_of(1) != 0 && leader_of(2) != 0; }, 20s));
+        if (opt.catalog) {
+            auto ops = client(1, "ops");
+            std::string r;
+            for (int attempt = 0; attempt < 50 && r != "+OK\r\n"; ++attempt) {
+                r = ops->call({"KYTHIRA.FORMAT", "UPGRADE",
+                               std::to_string(kythira::redis_catalog::k_redis_catalog_level)});
+                if (r != "+OK\r\n") {
+                    std::this_thread::sleep_for(100ms);
+                }
+            }
+            BOOST_REQUIRE_EQUAL(r, "+OK\r\n");
+        }
     }
 
     ~cluster() {
@@ -284,6 +338,9 @@ public:
         }
         for (auto& g : _gateways) {
             g->stop();
+        }
+        for (auto& c : _catalogs) {
+            c->stop();
         }
         for (auto& h : _hosts) {
             h->stop();
@@ -333,6 +390,13 @@ public:
     }
 
     auto acl() -> kythira::redis_acl& { return _acl; }
+
+    /// Runs every gateway's expiry and eviction pass now.
+    void maintain() {
+        for (auto& g : _gateways) {
+            (void)g->run_maintenance();
+        }
+    }
 
     /// Hands `group`'s leadership to another node.
     auto move_leader(group_id_type group) -> bool {
@@ -393,6 +457,8 @@ private:
     }
 
     message_fabric _fabric{8};
+    message_fabric _catalog_fabric{4};
+    std::vector<std::shared_ptr<catalog_type>> _catalogs;
     kythira::redis_acl _acl;
     kythira::console_logger _logger{kythira::log_level::warning};
     kythira::noop_metrics _metrics;
@@ -646,4 +712,149 @@ BOOST_AUTO_TEST_CASE(pubsub_off_answers_as_unknown, *boost::unit_test::timeout(1
     auto farm = c.client(1);
     BOOST_CHECK(farm->call({"SUBSCRIBE", "a"}).rfind("-ERR unknown command", 0) == 0);
     BOOST_CHECK(farm->call({"PUBLISH", "a", "b"}).rfind("-ERR unknown command", 0) == 0);
+}
+
+// ---- keyspace notifications (task 30) ------------------------------------------
+
+namespace {
+
+auto pmessage(const std::string& pattern, const std::string& channel, const std::string& payload)
+    -> std::string {
+    return arr({bulk("pmessage"), bulk(pattern), bulk(channel), bulk(payload)});
+}
+
+/// Writes `probe` until `sub` sees its event: the flags reach every node
+/// within a sender tick of the catalog change.
+auto until_notified(resp_client& writer, resp_client& sub, const std::string& probe) -> bool {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        (void)writer.call({"SET", probe, "x"});
+        if (sub.read(200ms).has_value()) {
+            while (sub.read(300ms).has_value()) {
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(config_set_turns_keyspace_events_on_cluster_wide,
+                     *boost::unit_test::timeout(180)) {
+    cluster c(options{.catalog = true});
+    auto ops = c.client(1, "ops");
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                      arr({bulk("notify-keyspace-events"), bulk("")}));
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "nomatch*"}), "*0\r\n");
+    BOOST_CHECK_EQUAL(
+        ops->call({"CONFIG", "SET", "notify-keyspace-events", "KEq"}),
+        "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - "
+        "Invalid argument\r\n");
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "SET", "maxmemory", "1"}),
+                      "-ERR Unknown option or number of arguments for CONFIG SET - "
+                      "'maxmemory'\r\n");
+    BOOST_CHECK(c.client(1)->call({"CONFIG", "GET", "*"}).rfind("-NOPERM", 0) == 0);
+    // Nothing is published while it is off.
+    auto writer = c.client(1);
+    (void)writer->call({"SET", "a0", "v"});
+    BOOST_CHECK_EQUAL(c.info(1, "kythira_notify_events"), 0);
+
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "SET", "notify-keyspace-events", "KEA"}), "+OK\r\n");
+    // Every node answers from the catalog.
+    BOOST_CHECK_EQUAL(c.client(3, "ops")->call({"CONFIG", "GET", "notify*"}),
+                      arr({bulk("notify-keyspace-events"), bulk("AKE")}));
+
+    const std::string pattern = "__key*__:*";
+    auto sub = c.client(3);
+    BOOST_CHECK_EQUAL(sub->call({"PSUBSCRIBE", pattern}),
+                      arr({bulk("psubscribe"), bulk(pattern), ":1\r\n"}));
+    BOOST_REQUIRE(until_notified(*writer, *sub, "a-probe"));
+
+    // A string write: the keyspace event, then the keyevent one.
+    BOOST_CHECK_EQUAL(writer->call({"SET", "a1", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
+                      pmessage(pattern, "__keyspace@0__:a1", "set"));
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
+                      pmessage(pattern, "__keyevent@0__:set", "a1"));
+    // A pop that empties the list adds del; the other group's keys too.
+    auto other = c.client(2);
+    BOOST_CHECK_EQUAL(other->call({"RPUSH", "zl", "x"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(other->call({"LPOP", "zl"}), bulk("x"));
+    std::vector<std::string> got;
+    for (int i = 0; i < 6; ++i) {
+        got.push_back(sub->read().value_or("timeout"));
+    }
+    BOOST_CHECK_EQUAL(got[0], pmessage(pattern, "__keyspace@0__:zl", "rpush"));
+    BOOST_CHECK_EQUAL(got[1], pmessage(pattern, "__keyevent@0__:rpush", "zl"));
+    BOOST_CHECK_EQUAL(got[2], pmessage(pattern, "__keyspace@0__:zl", "lpop"));
+    BOOST_CHECK_EQUAL(got[3], pmessage(pattern, "__keyevent@0__:lpop", "zl"));
+    BOOST_CHECK_EQUAL(got[4], pmessage(pattern, "__keyspace@0__:zl", "del"));
+    BOOST_CHECK_EQUAL(got[5], pmessage(pattern, "__keyevent@0__:del", "zl"));
+    // A write that changes nothing raises nothing.
+    BOOST_CHECK_EQUAL(writer->call({"SET", "a1", "w", "NX"}), "$-1\r\n");
+    BOOST_CHECK(!sub->read(300ms).has_value());
+    BOOST_CHECK_GE(c.info(c.leader_of(1), "kythira_notify_events"), 2);
+
+    // Only the keyevent kind and the generic class.
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "SET", "notify-keyspace-events", "Eg"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                      arr({bulk("notify-keyspace-events"), bulk("gE")}));
+    BOOST_CHECK(c.await(
+        [&] {
+            (void)writer->call({"SET", "a2", "v"});
+            (void)writer->call({"DEL", "a2"});
+            auto m = sub->read(300ms);
+            while (m && *m != pmessage(pattern, "__keyevent@0__:del", "a2")) {
+                m = sub->read(300ms);
+            }
+            return m.has_value();
+        },
+        10s));
+    BOOST_CHECK_EQUAL(writer->call({"SET", "a3", "v"}), "+OK\r\n");  // $: not selected
+    BOOST_CHECK(!sub->read(300ms).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(expired_keys_and_shard_subscribers, *boost::unit_test::timeout(180)) {
+    cluster c(options{.catalog = true, .notify = "Kx$"});
+    auto writer = c.client(1);
+    // A shard subscriber of one key's keyspace channel registers with the
+    // key's leader, which sends it the key's events directly.
+    auto shard = c.client(2);
+    BOOST_CHECK_EQUAL(shard->call({"SSUBSCRIBE", "__keyspace@0__:a-key"}),
+                      arr({bulk("ssubscribe"), bulk("__keyspace@0__:a-key"), ":1\r\n"}));
+    BOOST_CHECK_EQUAL(writer->call({"SET", "a-key", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(shard->read().value_or("timeout"),
+                      arr({bulk("smessage"), bulk("__keyspace@0__:a-key"), bulk("set")}));
+    // The sweep's expiry is an event of class x.
+    auto sub = c.client(3);
+    (void)sub->call({"SUBSCRIBE", "__keyspace@0__:a-short"});
+    BOOST_CHECK_EQUAL(writer->call({"SET", "a-short", "v", "PX", "50"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyspace@0__:a-short", "set"));
+    std::this_thread::sleep_for(200ms);
+    std::optional<std::string> expired;
+    BOOST_CHECK(c.await(
+        [&] {
+            c.maintain();
+            expired = sub->read(200ms);
+            return expired.has_value();
+        },
+        10s));
+    BOOST_CHECK_EQUAL(expired.value_or("timeout"), message("__keyspace@0__:a-short", "expired"));
+}
+
+BOOST_AUTO_TEST_CASE(the_daemon_default_applies_before_the_catalog,
+                     *boost::unit_test::timeout(120)) {
+    // No catalog: the configured flags hold, and CONFIG SET has nowhere to
+    // store a change.
+    cluster c(options{.notify = "Eg$"});
+    auto ops = c.client(1, "ops");
+    BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                      arr({bulk("notify-keyspace-events"), bulk("g$E")}));
+    BOOST_CHECK(ops->call({"CONFIG", "SET", "notify-keyspace-events", ""}).rfind("-ERR", 0) == 0);
+    auto sub = c.client(2);
+    (void)sub->call({"SUBSCRIBE", "__keyevent@0__:set"});
+    (void)sub->read(50ms);
+    auto writer = c.client(3);
+    BOOST_CHECK_EQUAL(writer->call({"SET", "k1", "v"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"), message("__keyevent@0__:set", "k1"));
 }
