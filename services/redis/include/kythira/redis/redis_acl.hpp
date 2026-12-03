@@ -20,9 +20,12 @@
 ///
 /// where `<secret-record>` is `pbkdf2-sha256$<iterations>$<b64 salt>$<b64 dk>`
 /// as produced by `redis_acl::hash_secret` (and the daemon's `--hash-secret`
-/// subcommand). A user with no prefix can reach no keys: scope is granted,
-/// never assumed. A `cert=` subject lets an mTLS client authenticate without
-/// an AUTH command.
+/// subcommand), or `sha256$<64 hex>`, a Redis `#<hash>` secret that only
+/// `ACL SETUSER` with `KYTHIRA_REDIS_ACL_ALLOW_SHA256` writes (task 31).
+/// The word `kythira:off` anywhere after the role keeps the secret but
+/// refuses every login, `ACL SETUSER ... off`'s form. A user with no prefix can reach no keys:
+/// scope is granted, never assumed. A `cert=` subject lets an mTLS client authenticate without an
+/// AUTH command.
 ///
 /// `auth=` (IAM task 21, Requirement 13.1) says how `AUTH` authenticates the
 /// user: `password` (the default) against the secret record, `iam` only
@@ -584,6 +587,53 @@ struct secret_record {
     return r;
 }
 
+/// `sha256$<64 lowercase hex>`: a Redis `#<hash>` secret, kept only where
+/// `KYTHIRA_REDIS_ACL_ALLOW_SHA256=on` let `ACL SETUSER` store one
+/// (.kiro/specs/redis-general-data-types/ Requirement 33.2). A bare
+/// unsalted digest is weaker than the PBKDF2 record, so nothing else
+/// writes one.
+[[nodiscard]] inline auto parse_sha256_record(std::string_view s)
+    -> std::optional<std::vector<unsigned char>> {
+    constexpr std::string_view prefix = "sha256$";
+    if (!s.starts_with(prefix) || s.size() != prefix.size() + 64) {
+        return std::nullopt;
+    }
+    std::vector<unsigned char> out;
+    for (std::size_t i = prefix.size(); i < s.size(); i += 2) {
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return c - 'a' + 10;
+            }
+            return -1;
+        };
+        const int hi = nibble(s[i]);
+        const int lo = nibble(s[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return std::nullopt;
+        }
+        out.push_back(static_cast<unsigned char>((hi << 4) | lo));
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto sha256_of(std::string_view secret) -> std::vector<unsigned char> {
+    std::vector<unsigned char> md(32);
+    unsigned int len = 0;
+    if (EVP_Digest(secret.data(), secret.size(), md.data(), &len, EVP_sha256(), nullptr) != 1 ||
+        len != md.size()) {
+        throw std::runtime_error("EVP_Digest failed");
+    }
+    return md;
+}
+
+/// Whether `s` is a stored secret this build verifies.
+[[nodiscard]] inline auto is_secret_record(std::string_view s) -> bool {
+    return parse_secret_record(s).has_value() || parse_sha256_record(s).has_value();
+}
+
 [[nodiscard]] inline auto derive(std::string_view secret, const std::vector<unsigned char>& salt,
                                  std::uint32_t iterations, std::size_t dk_len)
     -> std::vector<unsigned char> {
@@ -683,6 +733,10 @@ public:
     /// unit test can check the record format without an ACL table.
     [[nodiscard]] static auto verify_secret(std::string_view record, std::string_view secret)
         -> bool {
+        if (auto digest = redis_acl_detail::parse_sha256_record(record)) {
+            const auto md = redis_acl_detail::sha256_of(secret);
+            return CRYPTO_memcmp(md.data(), digest->data(), md.size()) == 0;
+        }
         auto parsed = redis_acl_detail::parse_secret_record(record);
         if (!parsed) {
             return false;
@@ -927,10 +981,12 @@ public:
                 // all; an iam or both user still logs in through the
                 // verifier.
                 u._enabled = u._auth != redis_auth_mode::password;
-            } else if (redis_acl_detail::parse_secret_record(words[2]).has_value()) {
+            } else if (redis_acl_detail::is_secret_record(words[2])) {
                 u._secret = words[2];
             } else {
-                fail("secret must be 'nopass', 'disabled' or a pbkdf2-sha256$... record");
+                fail(
+                    "secret must be 'nopass', 'disabled', a pbkdf2-sha256$... or a sha256$... "
+                    "record");
             }
             // `none` starts from no commands, as a Redis or ElastiCache
             // user does, so an access string can follow it verbatim. The
@@ -951,6 +1007,12 @@ public:
                 const auto& w = words[i];
                 if (w.rfind("auth=", 0) == 0) {
                     continue;  // read above
+                }
+                if (w == "kythira:off") {
+                    // Replicated ACL (task 31): `ACL SETUSER ... off` keeps
+                    // the user's secret but refuses its logins.
+                    u._enabled = false;
+                    continue;
                 }
                 if (w.rfind("cert=", 0) == 0) {
                     auto subject = w.substr(5);

@@ -24,6 +24,7 @@
 /// Definitions live in redis_gateway_impl.hpp, this tree's convention.
 
 #include <kythira/redis/redis_acl.hpp>
+#include <kythira/redis/redis_acl_admin.hpp>
 #include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_pubsub.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
@@ -446,6 +447,18 @@ struct redis_gateway_config {
     /// `notify-keyspace-events` until the catalog holds the setting
     /// (`KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS`, task 30); empty is off.
     std::string _notify_keyspace_events;
+    /// The replicated ACL (task 31, `KYTHIRA_REDIS_ACL_MODE=catalog`,
+    /// `CONFIG_REDIS_GATEWAY_REPLICATED_ACL`): users live in the catalog
+    /// group and `ACL SETUSER`/`DELUSER`/`LOAD` change them. Off, the ACL
+    /// file is the table, as before.
+    bool _replicated_acl = false;
+    /// The ACL file: the bootstrap import of an empty catalog, and what
+    /// `ACL SAVE` writes and `ACL LOAD` reads.
+    std::string _acl_file;
+    /// `KYTHIRA_REDIS_ACL_ALLOW_SHA256`: accept Redis's `#<sha256>` secrets.
+    bool _acl_allow_sha256 = false;
+    /// PBKDF2 iterations for a secret `ACL SETUSER` hashes.
+    std::uint32_t _acl_hash_iterations = redis_acl_default_iterations;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -705,6 +718,9 @@ protected:
         resp_parser _parser;
         resp_writer _writer{2};
         std::optional<redis_identity> _identity;
+        /// The replicated ACL's generation `_identity` was read at; a newer
+        /// one re-reads it before the next command (task 31).
+        std::uint64_t _acl_generation = 0;
         /// Authenticated as `_internal_user`: never forward again.
         bool _internal = false;
         std::string _source;
@@ -1309,6 +1325,26 @@ protected:
     auto notify_gone(const group_id_type& group, const std::vector<std::string>& keys,
                      std::uint32_t cls, std::string_view name) -> void;
     auto notify_publish(const std::vector<redis_notify::event>& events) -> void;
+    /// The replicated ACL (task 31): `ACL`, installing the catalog's users
+    /// when its version moves, and the first start's import of the file.
+    auto handle_acl(session& s, const resp_command& cmd) -> std::string;
+    auto acl_sync(bool force, bool may_import = true) -> void;
+    /// Applies `edit` to the catalog's user lines (name -> line) and writes
+    /// the result, retrying a conflicting write; an error line or empty.
+    auto acl_write(const std::function<std::string(std::map<std::string, std::string>&,
+                                                   redis_catalog::batch&)>& edit) -> std::string;
+    auto acl_log_reply(session& s, std::size_t count) -> std::string;
+    /// Logs when the ACL file changes under the replicated ACL, which does
+    /// not read it again (Requirement 33.3).
+    auto acl_watch_file() -> void;
+    std::mutex _acl_sync_mu;
+    /// The ACL file's last write time as last seen (ticks), -1 before the
+    /// first look; under `_acl_sync_mu`.
+    std::int64_t _acl_file_mtime = -1;
+    std::uint64_t _acl_catalog_seen = 0;
+    bool _acl_announced = false;
+    std::atomic<std::uint64_t> _acl_generation{0};
+    redis_acl_admin::log_ring _acl_log{128};
     /// The flags when something can be emitted, else 0 (the write path's
     /// one check); `_notify_text_flags` is the setting as `CONFIG GET`
     /// shows it.

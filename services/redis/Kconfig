@@ -124,6 +124,20 @@ config REDIS_GATEWAY_SCRIPTING
 	  unknown. See .kiro/specs/redis-general-data-types/ task 26 and
 	  doc/redis-gateway.md.
 
+config REDIS_GATEWAY_REPLICATED_ACL
+	bool "Replicated ACL in redis_gateway_node (ACL SETUSER and friends)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Lets KYTHIRA_REDIS_ACL_MODE=catalog keep users in the catalog
+	  group: ACL SETUSER, DELUSER, LOAD and SAVE change them, and every
+	  node applies a change before ACL SETUSER replies. The ACL file
+	  becomes the first start's import. The default mode stays file,
+	  so building this in changes nothing until a node asks for it.
+	  ACL WHOAMI, CAT, GENPASS, USERS, LIST, GETUSER, DRYRUN and LOG
+	  answer in either mode. See .kiro/specs/
+	  redis-general-data-types/ task 31 and doc/redis-gateway.md.
+
 config REDIS_GATEWAY_PUBSUB
 	bool "Pub/sub in redis_gateway_node (SUBSCRIBE, PSUBSCRIBE, PUBLISH, ...)"
 	default y
