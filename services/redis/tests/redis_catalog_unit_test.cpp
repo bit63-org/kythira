@@ -35,7 +35,8 @@ auto sample_batch() -> cat::batch {
     cat::batch b;
     b._expect = 7;
     b._ops.emplace_back(cat::put_op{cat::section::setting, "maxclients", "100"});
-    b._ops.emplace_back(cat::put_op{cat::section::user, std::string("a\0b", 3), "\xff\x00"});
+    b._ops.emplace_back(
+        cat::put_op{cat::section::user, std::string("a\0b", 3), std::string("\xff\x00", 2)});
     b._ops.emplace_back(cat::delete_op{cat::section::library, "lib"});
     b._ops.emplace_back(cat::clear_op{cat::section::keyspace});
     return b;
