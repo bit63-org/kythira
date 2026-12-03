@@ -1153,7 +1153,7 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         }
         // Another gateway's PUBLISH (task 29) reaches every gateway,
         // including one without a front end.
-        if (upper == "KYTHIRA.PUBLISH") {
+        if (upper == "KYTHIRA.PUBLISH" || upper == "KYTHIRA.SPUBLISH") {
             return finish(this->handle_internal_publish(s, cmd));
         }
         // A catalog writer's REFRESH (task 23) reaches every gateway,
@@ -1186,13 +1186,14 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         audit(s, upper, "internal command from a client");
         return finish(s._writer.error("NOPERM KYTHIRA.MEMBERS is internal to the layers"));
     }
-    if (upper == "KYTHIRA.PUBLISH") {
+    if (upper == "KYTHIRA.PUBLISH" || upper == "KYTHIRA.SPUBLISH") {
         return finish(this->handle_internal_publish(s, cmd));  // refused: not a peer
     }
     // Pub/sub lives at the connection's gateway (task 29, Requirement
     // 31.3), whichever layer runs the front end.
     if (upper == "SUBSCRIBE" || upper == "UNSUBSCRIBE" || upper == "PSUBSCRIBE" ||
-        upper == "PUNSUBSCRIBE" || upper == "PUBLISH" || upper == "PUBSUB") {
+        upper == "PUNSUBSCRIBE" || upper == "PUBLISH" || upper == "PUBSUB" ||
+        upper == "SSUBSCRIBE" || upper == "SUNSUBSCRIBE" || upper == "SPUBLISH") {
         return finish(this->handle_pubsub(s, upper, cmd));
     }
     if (this->remote_front_ends()) {

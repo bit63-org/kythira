@@ -559,6 +559,21 @@ landed during the gap is not missed.
 - Sharded channels: the channel name routes like a key. Gateways register
   `KYTHIRA.DATA SUBSCRIBE <channel> <lease>` with the group leader; the
   leader keeps a soft table and fans `SPUBLISH` out to registered gateways.
+- As built (task 30, sharded half): the registration is
+  `KYTHIRA.DATA SSUBSCRIBE <channel> <lease-ms> <endpoint> <count>`, where
+  `count` is the gateway's subscriber count for the channel and 0
+  withdraws; `SPUBLISH` from a gateway that does not lead the group is
+  `KYTHIRA.DATA SPUBLISH <channel> <message>` to the leader, which
+  answers with the summed counts so the reply matches a Redis Cluster
+  shard's. The leader's own subscribers get the message at once; other
+  gateways get it as `KYTHIRA.SPUBLISH <channel> <message>` through the
+  same bounded outbox and sender thread as classic messages, addressed to
+  the one gateway. The first registration is synchronous, before the
+  `SSUBSCRIBE` confirmation, so a publish that follows it is not missed;
+  the sender thread renews at a third of the lease (30 s), re-registers on
+  a leader change it observes, retries failed registrations and withdraws
+  channels no longer held. A gateway's `SSUBSCRIBE` naming channels of
+  two groups is refused with `CROSSSLOT`.
 - Keyspace notifications: when enabled (setting in the catalog group,
   read into each data node), the leader's apply loop enqueues events after
   applying each entry, and a sender thread publishes them as sharded
