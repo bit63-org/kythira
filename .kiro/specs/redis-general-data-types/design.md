@@ -688,6 +688,42 @@ transaction; a background copier moves keys in batches in transactions;
 when the source is empty the catalog records the cut-over. The reverse is
 the same procedure with the roles swapped.
 
+Task 33 design (Clark, 2026-12-03: one transaction per move, as above):
+
+- **Two hosts.** A data node built with the slot keyspace runs the
+  ordered host (its existing group ids) and the slot host (local ids from
+  2^40+1, its own transport view), whichever is active. The idle one has
+  no groups until a migration founds them.
+- **The move.** Every move of a key is one transaction: read the
+  source's value, put it in the target, delete it from the source. It
+  runs only if the key is still in the source. The copier moves keys in
+  batches. A front end moves a key before it writes it ("promote, then
+  write"), so the write itself is an ordinary command on the target, and
+  the source only ever loses keys. Reads go to the target, then to the
+  source. A key is in at most one of them once its move commits, so the
+  two reads never disagree.
+- **Transactions across hosts.** The coordinator's keys carry a
+  keyspace tag byte (`0` ordered, `1` slot). The gateway's participant
+  client strips the tag and sends to that keyspace's host. Each host's
+  transaction layer stores keys without the tag (so a plain write still
+  conflicts with an intent on its key), except a record's primary, which
+  keeps its tag. A host's resolver sends a check for a primary of the
+  other keyspace through `multi_raft_config::foreign_txn_send`.
+- **Catalog.** The `keyspace` section holds `active` (ordered | slot)
+  and, during a migration, `target` and `state` (copying | cut-over).
+  Front ends follow it by catalog version. They refuse to route with a
+  version older than one they have seen, and they move to promote-then-
+  write only after the catalog says `copying`, which waits until every
+  front end has reported that version (the layer membership's loads), so
+  no plain write lands in the source once copying starts.
+- **Cut-over.** When the source holds no keys, the catalog records
+  `active = target`, front ends stop reading the source, and the source's
+  groups are removed. `KYTHIRA.KEYSPACE MIGRATE TO ordered` runs the same
+  procedure back. `KYTHIRA.KEYSPACE STATUS` reports the state and the
+  copier's progress, and `ABORT` before cut-over stops the copier. The
+  keys already moved stay in the target, and both keyspaces keep serving
+  reads until a later migration finishes.
+
 ## Phase 3
 
 ### Component 17: New value types
