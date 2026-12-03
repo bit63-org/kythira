@@ -1648,4 +1648,15 @@ commands:
     path: A
     status: planned
     task: 33
+  - name: CONFIG
+    id: 148
+    group: server
+    since: 2.0.0
+    arity: -2
+    flags: [admin, noscript, loading, stale]
+    acl: [admin, slow, dangerous]
+    keys: [0, 0, 0]
+    path: A
+    status: shipped
+    task: 30
 retired: []

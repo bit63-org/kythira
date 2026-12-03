@@ -3,6 +3,7 @@
 
 #include "config.hpp"
 
+#include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <raft/layer_identity_uri.hpp>
 #include <raft/net_bind.hpp>
@@ -591,6 +592,15 @@ auto from_env() -> node_options {
 #if defined(KYTHIRA_REDIS_GATEWAY_PUBSUB)
     g._pubsub = true;
 #endif
+    // Keyspace notifications (task 30): the default until the catalog
+    // holds `notify-keyspace-events`, in Redis's flag letters.
+    g._notify_keyspace_events = get_opt("KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS", "");
+    if (!redis_notify::parse_flags(g._notify_keyspace_events)) {
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS takes Redis's "
+            "notify-keyspace-events letters (KEg$lshzxetdmnA), got '" +
+            g._notify_keyspace_events + "'");
+    }
     {
         auto level = get_opt("KYTHIRA_REDIS_TXN_ISOLATION", "read_committed");
         auto parsed = parse_txn_isolation(level);
