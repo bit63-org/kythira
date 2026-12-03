@@ -75,6 +75,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <shared_mutex>
 #include <list>
 #include <map>
 #include <memory>
@@ -1587,6 +1588,10 @@ protected:
     std::mutex _keyspace_mu;
     std::uint64_t _keyspace_seen = 0;
     std::atomic<bool> _keyspace_copying{false};
+    std::atomic<bool> _keyspace_moves_allowed{false};
+    /// Held shared by each client command while it runs, and exclusively
+    /// by `serve_keyspace` to switch hosts (task 33).
+    std::shared_timed_mutex _serving_mu;
     std::chrono::steady_clock::time_point _keyspace_checked{};
     redis_acl& _acl;
     Logger& _logger;
