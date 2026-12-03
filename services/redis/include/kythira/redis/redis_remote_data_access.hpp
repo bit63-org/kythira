@@ -104,6 +104,10 @@ public:
         /// Pause between rounds when every target refused.
         std::chrono::milliseconds retry_pause{10};
         route_cache_options cache{};
+        /// A key's position in routing order, which the cached ranges are
+        /// in: the key itself when unset (the ordered keyspace), `u16 BE
+        /// slot || key` in the slot one (task 32). Calls still name the key.
+        std::function<std::string(const std::string&)> position;
     };
 
     /// @param seeds Data-node addresses to ask for routes when no known node
@@ -130,7 +134,7 @@ public:
     /// The route of `key`, from the cache or, when it has none, from any data
     /// node. `nullopt` when no data node answered.
     [[nodiscard]] auto route(const std::string& key) -> std::optional<route_type> {
-        return _cache.ensure(key);
+        return _cache.ensure(at(key));
     }
     [[nodiscard]] auto group_of(const std::string& key) -> std::optional<GroupId> {
         if (auto r = route(key)) {
@@ -141,10 +145,15 @@ public:
     /// The node a command for `key` goes to first: the route's leader hint,
     /// else its first voter that is not suspect.
     [[nodiscard]] auto leader_of(const std::string& key) -> std::optional<NodeId> {
-        if (!route(key)) {
+        return leader_at(at(key));
+    }
+    /// As `leader_of`, for a position (a SCAN page's start) rather than a
+    /// key.
+    [[nodiscard]] auto leader_at(const std::string& position) -> std::optional<NodeId> {
+        if (!_cache.ensure(position)) {
             return std::nullopt;
         }
-        auto targets = _cache.write_targets(key);
+        auto targets = _cache.write_targets(position);
         if (targets.empty()) {
             return std::nullopt;
         }
@@ -173,7 +182,7 @@ public:
         const std::string entry_text(reinterpret_cast<const char*>(entry.data()), entry.size());
         std::optional<GroupId> last_group;
         for (;;) {
-            if (auto r = _cache.ensure(key)) {
+            if (auto r = _cache.ensure(at(key))) {
                 last_group = r->_group_id;
                 if (auto result = propose_round(key, *r, entry_text, timeout)) {
                     return std::move(*result);
@@ -205,10 +214,10 @@ public:
             "KYTHIRA.DATA", "READ", std::string(redis_data_wire::read_mode_name(mode)), key};
         using status = redis_data_wire::read_status;
         for (;;) {
-            if (auto r = _cache.ensure(key)) {
+            if (auto r = _cache.ensure(at(key))) {
                 const auto targets = mode == redis_data_wire::read_mode::any_replica
-                                         ? _cache.read_targets(key)
-                                         : _cache.write_targets(key);
+                                         ? _cache.read_targets(at(key))
+                                         : _cache.write_targets(at(key));
                 bool learned = false;
                 for (const auto& target : targets) {
                     auto answer = ask_read(target, argv);
@@ -309,6 +318,11 @@ private:
     /// One pass over `r`'s write targets. The result bytes when one applied
     /// the entry; `nullopt` to go round again (the cache has learned
     /// something, or nobody answered).
+    /// `key`'s position, the cache's lookup key.
+    [[nodiscard]] auto at(const std::string& key) const -> std::string {
+        return _opts.position ? _opts.position(key) : key;
+    }
+
     auto propose_round(const std::string& key, const route_type& r, const std::string& entry,
                        std::chrono::milliseconds timeout) -> std::optional<std::vector<std::byte>> {
         const std::vector<std::string> argv{"KYTHIRA.DATA",
@@ -318,7 +332,7 @@ private:
                                             std::to_string(r._epoch._conf_version),
                                             entry};
         (void)timeout;  // the data node applies its own command timeout
-        for (const auto& target : _cache.write_targets(key)) {
+        for (const auto& target : _cache.write_targets(at(key))) {
             const auto address = _cache.address_of(target);
             if (!address) {
                 continue;
