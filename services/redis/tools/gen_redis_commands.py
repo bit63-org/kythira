@@ -39,6 +39,7 @@ FLAGS = [
 CATEGORIES = [
     "keyspace", "read", "write", "set", "list", "hash", "string", "admin",
     "fast", "slow", "blocking", "dangerous", "connection", "transaction",
+    "pubsub",
 ]
 PATHS = {"R": "read", "W": "write", "M": "multi_key", "F": "fan_out",
          "A": "admin", "L": "local"}
