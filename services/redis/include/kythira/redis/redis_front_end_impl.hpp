@@ -3418,6 +3418,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (sub == "WATCH" || sub == "WOKEN") {
         return handle_block_data(s, cmd);
     }
+    if (sub == "SSUBSCRIBE" || sub == "SPUBLISH") {
+        return handle_shard_data(s, cmd);
+    }
     if (sub == "ROUTE" || sub == "ROUTES") {
         if (cmd._argv.size() != 3) {
             return s._writer.error("ERR wrong number of arguments for 'kythira.data' command");
@@ -8599,7 +8602,7 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::subscribed_refusal(session& s, std::string_view upper,
                                                                 const resp_command& cmd)
     -> std::optional<std::string> {
-    if (!s._subscriber || s._writer.version() >= 3 || _pubsub.count(s._subscriber) == 0) {
+    if (!s._subscriber || s._writer.version() >= 3 || !_pubsub.subscribed(s._subscriber)) {
         return std::nullopt;
     }
     if (upper == "PING") {
@@ -8687,13 +8690,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_pubsub(session& s, std::stri
             return s._writer.array(lines);
         }
         if ((sub == "CHANNELS" || sub == "SHARDCHANNELS") && a.size() <= 3) {
-            // Sharded channels arrive with task 30; none exist yet.
-            if (sub == "SHARDCHANNELS") {
-                return s._writer.array({});
-            }
+            const auto pattern =
+                a.size() == 3 ? std::optional<std::string_view>(a[2]) : std::nullopt;
             std::vector<std::string> out;
-            for (const auto& c : _pubsub.active_channels(
-                     a.size() == 3 ? std::optional<std::string_view>(a[2]) : std::nullopt)) {
+            for (const auto& c : sub == "CHANNELS" ? _pubsub.active_channels(pattern)
+                                                   : _pubsub.shard_active_channels(pattern)) {
                 out.push_back(s._writer.bulk(c));
             }
             return s._writer.array(out);
@@ -8701,7 +8702,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_pubsub(session& s, std::stri
         if (sub == "NUMSUB" || sub == "SHARDNUMSUB") {
             std::vector<std::pair<std::string, std::string>> out;
             for (std::size_t i = 2; i < a.size(); ++i) {
-                const auto n = sub == "NUMSUB" ? _pubsub.numsub(a[i]) : 0;
+                const auto n = sub == "NUMSUB" ? _pubsub.numsub(a[i]) : _pubsub.shard_numsub(a[i]);
                 out.emplace_back(a[i], s._writer.integer(static_cast<std::int64_t>(n)));
             }
             return s._writer.map(out);
@@ -8712,9 +8713,22 @@ auto redis_front_end<Host, Logger, Metrics>::handle_pubsub(session& s, std::stri
         return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
                                redis_gateway_detail::lower_text(a[1]) + "'. Try PUBSUB HELP.");
     }
+    if (upper == "SPUBLISH") {
+        if (a.size() != 3) {
+            return wrong_args();
+        }
+        if (!redis_acl::channel_permitted(id, a[1])) {
+            return noperm();
+        }
+        ++_stats._pubsub_published;
+        return spublish(s, a[1], a[2]);
+    }
     if (!s._subscriber) {
         return s._writer.error("ERR " + std::string(upper) +
                                " needs a client connection to deliver messages to");
+    }
+    if (upper == "SSUBSCRIBE" || upper == "SUNSUBSCRIBE") {
+        return shard_subscription(s, upper == "SSUBSCRIBE", cmd);
     }
     const bool pattern = upper == "PSUBSCRIBE" || upper == "PUNSUBSCRIBE";
     const bool subscribing = upper == "SUBSCRIBE" || upper == "PSUBSCRIBE";
@@ -8763,8 +8777,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_publish(session& s,
                                                                      const resp_command& cmd)
     -> std::string {
     if (!s._internal) {
-        audit(s, "KYTHIRA.PUBLISH", "internal command from a client");
-        return s._writer.error("NOPERM KYTHIRA.PUBLISH is internal to the gateways");
+        const auto name = resp_to_upper(cmd._argv[0]);
+        audit(s, name, "internal command from a client");
+        return s._writer.error("NOPERM " + name + " is internal to the gateways");
     }
     // KYTHIRA.PUBLISH <origin> <channel> <message> [<channel> <message> ...]
     const auto& a = cmd._argv;
@@ -8779,8 +8794,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_publish(session& s,
     ++_stats._pubsub_received;
     std::size_t receivers = 0;
     if (_config._pubsub) {
+        const bool shard = resp_to_upper(a[0]) == "KYTHIRA.SPUBLISH";
         for (std::size_t i = 2; i + 1 < a.size(); i += 2) {
-            receivers += _pubsub.publish(a[i], a[i + 1]);
+            receivers += shard ? _pubsub.spublish(a[i], a[i + 1]) : _pubsub.publish(a[i], a[i + 1]);
         }
     }
     return s._writer.integer(static_cast<std::int64_t>(receivers));
@@ -8866,26 +8882,19 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
     constexpr std::size_t k_batch_bytes = 1U << 20U;
     constexpr std::chrono::milliseconds k_wait{250};
     constexpr std::chrono::milliseconds k_send_budget{500};
-    while (!_pubsub_outbox->closed()) {
-        auto batch = _pubsub_outbox->take(k_wait);
-        pubsub_revocation_sweep();
-        if (batch.empty() || !can_call_peers()) {
-            continue;
-        }
-        const auto peers = pubsub_peers();
-        if (peers.empty()) {
-            continue;
-        }
+    // Sends `messages` to each of `peers` as `command`, in batches.
+    const auto send = [&](const char* command, std::vector<redis_pubsub::outgoing>& messages,
+                          const std::vector<std::string>& peers) {
         std::size_t at = 0;
-        while (at < batch.size()) {
-            std::vector<std::string> argv{"KYTHIRA.PUBLISH", _pubsub_origin};
+        while (at < messages.size()) {
+            std::vector<std::string> argv{command, _pubsub_origin};
             std::size_t bytes = 0;
             for (std::size_t n = 0;
-                 at < batch.size() && n < k_batch_messages && (n == 0 || bytes < k_batch_bytes);
+                 at < messages.size() && n < k_batch_messages && (n == 0 || bytes < k_batch_bytes);
                  ++n, ++at) {
-                bytes += batch[at].first.size() + batch[at].second.size();
-                argv.push_back(std::move(batch[at].first));
-                argv.push_back(std::move(batch[at].second));
+                bytes += messages[at]._channel.size() + messages[at]._payload.size();
+                argv.push_back(std::move(messages[at]._channel));
+                argv.push_back(std::move(messages[at]._payload));
             }
             for (const auto& peer : peers) {
                 const auto r = exchange(argv, peer, k_send_budget);
@@ -8895,6 +8904,35 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
                     ++_stats._pubsub_forward_failures;
                 }
             }
+        }
+    };
+    while (!_pubsub_outbox->closed()) {
+        auto batch = _pubsub_outbox->take(k_wait);
+        pubsub_revocation_sweep();
+        shard_renew();
+        if (batch.empty() || !can_call_peers()) {
+            continue;
+        }
+        // Classic messages go to every gateway; shard messages to the one
+        // gateway each names, in order per gateway.
+        std::vector<redis_pubsub::outgoing> broadcast;
+        std::map<std::string, std::vector<redis_pubsub::outgoing>> targeted;
+        for (auto& m : batch) {
+            if (m._target.empty()) {
+                broadcast.push_back(std::move(m));
+            } else {
+                auto target = m._target;
+                targeted[target].push_back(std::move(m));
+            }
+        }
+        if (!broadcast.empty()) {
+            const auto peers = pubsub_peers();
+            if (!peers.empty()) {
+                send("KYTHIRA.PUBLISH", broadcast, peers);
+            }
+        }
+        for (auto& [target, messages] : targeted) {
+            send("KYTHIRA.SPUBLISH", messages, {target});
         }
     }
 }
@@ -8927,6 +8965,12 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_revocation_sweep() -> void {
                 keep = keep && redis_acl::pattern_permitted(*id, p);
             }
         }
+        if (keep && !_pubsub.shard_channels_of(sub).empty()) {
+            keep = redis_acl::command_allowed(*id, "SSUBSCRIBE");
+            for (const auto& c : _pubsub.shard_channels_of(sub)) {
+                keep = keep && redis_acl::channel_permitted(*id, c);
+            }
+        }
         if (!keep) {
             ++_stats._pubsub_revoked;
             _logger.log(log_level::info,
@@ -8935,6 +8979,246 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_revocation_sweep() -> void {
             _pubsub.remove(sub);
             sub->disconnect();
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// sharded pub/sub (redis-general-data-types task 30, Requirement 31.4)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `SSUBSCRIBE` / `SUNSUBSCRIBE`. A shard channel routes like a key, so one
+/// command's channels must share a group, as Redis Cluster asks them to
+/// share a slot. This gateway registers its interest with the channel's
+/// group leader, which sends the channel's messages to it alone.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::shard_subscription(session& s, bool subscribing,
+                                                                const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto proto = s._writer.version();
+    const auto& id = *s._identity;
+    s._subscriber->set_protocol(proto);
+    s._subscriber->set_user(id._user);
+    std::string reply;
+    if (subscribing) {
+        if (a.size() < 2) {
+            return s._writer.error("ERR wrong number of arguments for 'ssubscribe' command");
+        }
+        const auto group = _data.group_of(a[1]);
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            if (_data.group_of(a[i]) != group) {
+                return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+            }
+            if (!redis_acl::channel_permitted(id, a[i])) {
+                audit(s, "SSUBSCRIBE", "channel denied");
+                return s._writer.error(
+                    "NOPERM this user has no permissions to access one of the channels used as "
+                    "arguments");
+            }
+        }
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            const auto n = _pubsub.ssubscribe(s._subscriber, a[i]);
+            reply += redis_pubsub::confirmation(proto, "ssubscribe", a[i], n);
+        }
+        // Registered before the reply, so an SPUBLISH the client sends next
+        // reaches it; the sender thread retries a registration that failed.
+        for (std::size_t i = 1; i < a.size(); ++i) {
+            (void)shard_register(a[i], _pubsub.shard_numsub(a[i]));
+        }
+        return reply;
+    }
+    std::vector<std::string> names(a.begin() + 1, a.end());
+    if (names.empty()) {
+        names = _pubsub.shard_channels_of(s._subscriber);
+        if (names.empty()) {
+            return redis_pubsub::confirmation(proto, "sunsubscribe", std::nullopt, 0);
+        }
+    }
+    for (const auto& name : names) {
+        const auto n = _pubsub.sunsubscribe(s._subscriber, name);
+        reply += redis_pubsub::confirmation(proto, "sunsubscribe", name, n);
+    }
+    return reply;
+}
+
+/// `SPUBLISH channel message`: sent to the channel's group leader, which
+/// delivers it to the gateways registered for the channel (31.4). The
+/// reply counts the subscribers those gateways registered, as of their
+/// last registration.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::spublish(session& s, const std::string& channel,
+                                                      const std::string& payload) -> std::string {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (attempt != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        const auto leader = _data.leader_of(channel);
+        if (!leader) {
+            continue;
+        }
+        if (*leader == _data.self() && !_data.remote_for(channel)) {
+            redis_data_status status{};
+            std::optional<node_id_type> hint;
+            auto* node = _data.local().replica_for(channel, status, hint);
+            if (node == nullptr || !node->is_leader()) {
+                continue;
+            }
+            return s._writer.integer(static_cast<std::int64_t>(shard_fan_out(channel, payload)));
+        }
+        if (!can_call_peers()) {
+            return s._writer.error("ERR SPUBLISH needs the internal link to the channel's leader");
+        }
+        const auto to = forward_endpoint(*leader);
+        if (!to) {
+            continue;
+        }
+        const auto r = exchange({"KYTHIRA.DATA", "SPUBLISH", channel, payload}, *to,
+                                std::chrono::milliseconds{1000});
+        if (r._kind == exchange_result::kind::answered &&
+            (r._reply.starts_with(':') || r._reply.find("retry") == std::string::npos)) {
+            return r._reply;
+        }
+        // A send that may have arrived is not repeated (at most once); one
+        // that never left, or a node that no longer leads, is tried again.
+        if (r._kind == exchange_result::kind::lost) {
+            return s._writer.integer(0);
+        }
+    }
+    return s._writer.error("TRYAGAIN the channel's group has no leader, retry");
+}
+
+/// The leader's half of SPUBLISH: this gateway's own subscribers now, the
+/// other registered gateways through the sender thread.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::shard_fan_out(const std::string& channel,
+                                                           const std::string& payload)
+    -> std::size_t {
+    std::size_t receivers = _pubsub.spublish(channel, payload);
+    std::vector<std::pair<std::string, std::size_t>> targets;
+    {
+        std::lock_guard lock(_shard_mu);
+        targets = _shard_table.targets(channel, redis_pubsub::shard_table::clock::now());
+    }
+    const auto self = block_endpoint();
+    for (const auto& [endpoint, count] : targets) {
+        if (self && endpoint == *self) {
+            continue;  // counted above
+        }
+        if (_pubsub_outbox && _pubsub_outbox->put(channel, payload, endpoint)) {
+            receivers += count;
+        }
+    }
+    return receivers;
+}
+
+/// `KYTHIRA.DATA SSUBSCRIBE <channel> <lease-ms> <endpoint> <count>` (a
+/// gateway registering with this leader; count 0 withdraws) and
+/// `KYTHIRA.DATA SPUBLISH <channel> <message>` (a gateway's SPUBLISH).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_shard_data(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto sub = resp_to_upper(cmd._argv[1]);
+    const auto& channel = cmd._argv[2];
+    redis_data_status status{};
+    std::optional<node_id_type> hint;
+    auto* node = _data.local().replica_for(channel, status, hint);
+    if (node == nullptr || !node->is_leader()) {
+        return s._writer.error("ERR not the leader of the channel's group, retry");
+    }
+    if (sub == "SPUBLISH") {
+        if (cmd._argv.size() != 4) {
+            return s._writer.error("ERR wrong number of arguments for 'kythira.data spublish'");
+        }
+        return s._writer.integer(static_cast<std::int64_t>(shard_fan_out(channel, cmd._argv[3])));
+    }
+    if (cmd._argv.size() != 6) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.data ssubscribe'");
+    }
+    std::uint64_t lease_ms = 0;
+    std::uint64_t count = 0;
+    const auto& l = cmd._argv[3];
+    const auto& n = cmd._argv[5];
+    if (std::from_chars(l.data(), l.data() + l.size(), lease_ms).ec != std::errc{} ||
+        lease_ms == 0 || lease_ms > 3600000 ||
+        std::from_chars(n.data(), n.data() + n.size(), count).ec != std::errc{}) {
+        return s._writer.error("ERR malformed 'kythira.data ssubscribe'");
+    }
+    std::lock_guard lock(_shard_mu);
+    _shard_table.put(channel, cmd._argv[4], count,
+                     redis_pubsub::shard_table::clock::now() + std::chrono::milliseconds{lease_ms});
+    return s._writer.simple_string("OK");
+}
+
+/// Registers this gateway's `count` subscribers of `channel` with its
+/// group's leader (0 withdraws); true when the leader took it.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::shard_register(const std::string& channel,
+                                                            std::size_t count) -> bool {
+    const auto endpoint = block_endpoint();
+    const auto leader = _data.leader_of(channel);
+    if (!endpoint || !leader) {
+        return false;
+    }
+    const auto lease = _config._shard_subscription_lease;
+    bool ok = false;
+    if (*leader == _data.self() && !_data.remote_for(channel)) {
+        redis_data_status status{};
+        std::optional<node_id_type> hint;
+        auto* node = _data.local().replica_for(channel, status, hint);
+        if (node != nullptr && node->is_leader()) {
+            std::lock_guard lock(_shard_mu);
+            _shard_table.put(channel, *endpoint, count,
+                             redis_pubsub::shard_table::clock::now() + lease);
+            ok = true;
+        }
+    } else if (can_call_peers()) {
+        if (const auto to = forward_endpoint(*leader)) {
+            const auto r =
+                exchange({"KYTHIRA.DATA", "SSUBSCRIBE", channel, std::to_string(lease.count()),
+                          *endpoint, std::to_string(count)},
+                         *to, std::chrono::milliseconds{1000});
+            ok = r._kind == exchange_result::kind::answered && r._reply.starts_with("+OK");
+        }
+    }
+    std::lock_guard lock(_shard_regs_mu);
+    if (!ok || count == 0) {
+        _shard_regs.erase(channel);
+    } else {
+        _shard_regs[channel] = {*leader, redis_pubsub::shard_table::clock::now(), count};
+    }
+    return ok;
+}
+
+/// One pass of the sender thread: registers what changed, re-registers
+/// with a new leader, renews inside the lease, withdraws what this
+/// gateway no longer has, and prunes this node's own table.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::shard_renew() -> void {
+    const auto now = redis_pubsub::shard_table::clock::now();
+    {
+        std::lock_guard lock(_shard_mu);
+        _shard_table.prune(now);
+    }
+    const auto interest = _pubsub.shard_interest();
+    std::vector<std::pair<std::string, std::size_t>> sends;
+    {
+        std::lock_guard lock(_shard_regs_mu);
+        for (const auto& [channel, count] : interest) {
+            auto it = _shard_regs.find(channel);
+            if (it == _shard_regs.end() || it->second._count != count ||
+                _data.leader_of(channel) != std::optional(it->second._leader) ||
+                now - it->second._renewed > _config._shard_subscription_lease / 3) {
+                sends.emplace_back(channel, count);
+            }
+        }
+        for (const auto& [channel, reg] : _shard_regs) {
+            if (!interest.contains(channel)) {
+                sends.emplace_back(channel, 0);
+            }
+        }
+    }
+    for (const auto& [channel, count] : sends) {
+        (void)shard_register(channel, count);
     }
 }
 

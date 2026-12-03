@@ -37,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
@@ -333,6 +334,26 @@ public:
 
     auto acl() -> kythira::redis_acl& { return _acl; }
 
+    /// Hands `group`'s leadership to another node.
+    auto move_leader(group_id_type group) -> bool {
+        const auto from = leader_of(group);
+        if (from == 0) {
+            return false;
+        }
+        const node_id_t to = from % k_nodes + 1;
+        auto f = _hosts[from - 1]->transfer_leadership(group, to, std::chrono::seconds{3});
+        if (!f.wait(std::chrono::seconds{8})) {
+            return false;
+        }
+        try {
+            std::ignore = std::move(f).get();
+        } catch (const std::exception& e) {
+            BOOST_TEST_MESSAGE("refused: " << e.what());
+            return false;
+        }
+        return await([&] { return leader_of(group) != 0 && leader_of(group) != from; }, 5s);
+    }
+
 private:
     static auto founding_groups() -> std::vector<descriptor_type> {
         const std::vector<node_id_t> voters{1, 2, 3};
@@ -491,6 +512,81 @@ BOOST_AUTO_TEST_CASE(pubsub_answers_for_this_gateway, *boost::unit_test::timeout
     // A closed connection leaves its subscriptions.
     a.reset();
     BOOST_CHECK(c.await([&] { return q->call({"PUBSUB", "CHANNELS"}) == arr({bulk("y")}); }, 5s));
+}
+
+BOOST_AUTO_TEST_CASE(shard_messages_go_through_the_channels_leader,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    auto smessage = [](const std::string& channel, const std::string& payload) {
+        return arr({bulk("smessage"), bulk(channel), bulk(payload)});
+    };
+    auto one = c.client(1);
+    auto three = c.client(3);
+    auto publisher = c.client(2);
+    BOOST_CHECK_EQUAL(one->call({"SSUBSCRIBE", "alpha"}),
+                      arr({bulk("ssubscribe"), bulk("alpha"), ":1\r\n"}));
+    BOOST_CHECK_EQUAL(three->call({"SSUBSCRIBE", "alpha", "apple"}),
+                      arr({bulk("ssubscribe"), bulk("alpha"), ":1\r\n"}));
+    BOOST_CHECK_EQUAL(*three->read(), arr({bulk("ssubscribe"), bulk("apple"), ":2\r\n"}));
+    // Channels of different groups cannot share one SSUBSCRIBE.
+    BOOST_CHECK_EQUAL(publisher->call({"SSUBSCRIBE", "alpha", "zeta"}),
+                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+    // Registration finished before the confirmation, so both count now.
+    BOOST_CHECK_EQUAL(publisher->call({"SPUBLISH", "alpha", "hi"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(one->read().value_or("timeout"), smessage("alpha", "hi"));
+    BOOST_CHECK_EQUAL(three->read().value_or("timeout"), smessage("alpha", "hi"));
+    // Shard and classic channels are separate namespaces.
+    BOOST_CHECK_EQUAL(publisher->call({"PUBLISH", "alpha", "classic"}), ":0\r\n");
+    BOOST_CHECK(!one->read(300ms).has_value());
+    // A RESP2 shard subscriber is in subscriber mode too.
+    BOOST_CHECK(one->call({"GET", "k"}).rfind("-ERR Can't execute 'get'", 0) == 0);
+    auto q = c.client(3);
+    BOOST_CHECK_EQUAL(q->call({"PUBSUB", "SHARDCHANNELS"}), arr({bulk("alpha"), bulk("apple")}));
+    BOOST_CHECK_EQUAL(q->call({"PUBSUB", "SHARDCHANNELS", "al*"}), arr({bulk("alpha")}));
+    BOOST_CHECK_EQUAL(q->call({"PUBSUB", "SHARDNUMSUB", "alpha", "beta"}),
+                      arr({bulk("alpha"), ":1\r\n", bulk("beta"), ":0\r\n"}));
+    BOOST_CHECK_EQUAL(q->call({"PUBSUB", "CHANNELS"}), "*0\r\n");
+    // The other group's leader serves its channels.
+    auto z = c.client(2);
+    BOOST_CHECK_EQUAL(z->call({"SSUBSCRIBE", "zeta"}),
+                      arr({bulk("ssubscribe"), bulk("zeta"), ":1\r\n"}));
+    BOOST_CHECK_EQUAL(c.client(1)->call({"SPUBLISH", "zeta", "z1"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(z->read().value_or("timeout"), smessage("zeta", "z1"));
+    // Leaving withdraws the registration through the sender thread.
+    BOOST_CHECK_EQUAL(three->call({"SUNSUBSCRIBE"}),
+                      arr({bulk("sunsubscribe"), bulk("alpha"), ":1\r\n"}));
+    BOOST_CHECK_EQUAL(*three->read(), arr({bulk("sunsubscribe"), bulk("apple"), ":0\r\n"}));
+    BOOST_CHECK_EQUAL(three->call({"GET", "k"}), "$-1\r\n");
+    BOOST_CHECK(
+        c.await([&] { return publisher->call({"SPUBLISH", "alpha", "x"}) == ":1\r\n"; }, 5s));
+    BOOST_CHECK(!three->read(300ms).has_value());
+    // A closed connection withdraws as well.
+    one.reset();
+    BOOST_CHECK(
+        c.await([&] { return publisher->call({"SPUBLISH", "alpha", "y"}) == ":0\r\n"; }, 5s));
+}
+
+BOOST_AUTO_TEST_CASE(shard_subscriptions_follow_a_new_leader, *boost::unit_test::timeout(120)) {
+    cluster c;
+    auto sub = c.client(1);
+    BOOST_CHECK_EQUAL(sub->call({"SSUBSCRIBE", "alpha"}),
+                      arr({bulk("ssubscribe"), bulk("alpha"), ":1\r\n"}));
+    auto publisher = c.client(3);
+    BOOST_CHECK_EQUAL(publisher->call({"SPUBLISH", "alpha", "before"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
+                      arr({bulk("smessage"), bulk("alpha"), bulk("before")}));
+    BOOST_REQUIRE(c.move_leader(1));
+    // The new leader starts with an empty table; the gateway sees the move
+    // and registers again, after which messages flow.
+    BOOST_CHECK(
+        c.await([&] { return publisher->call({"SPUBLISH", "alpha", "x"}) == ":1\r\n"; }, 10s));
+    std::optional<std::string> got;
+    while ((got = sub->read(300ms)) && *got == arr({bulk("smessage"), bulk("alpha"), bulk("x")})) {
+    }
+    BOOST_CHECK(!got.has_value());
+    BOOST_CHECK_EQUAL(publisher->call({"SPUBLISH", "alpha", "after"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
+                      arr({bulk("smessage"), bulk("alpha"), bulk("after")}));
 }
 
 BOOST_AUTO_TEST_CASE(channel_permissions_hold_and_revocation_disconnects,
