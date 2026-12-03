@@ -724,6 +724,17 @@ Task 33 design (Clark, 2026-12-03: one transaction per move, as above):
   keys already moved stay in the target, and both keyspaces keep serving
   reads until a later migration finishes.
 
+As built (task 33): a key of the other keyspace travels as
+`"\xff\xffkythira-keyspace:" || u8 keyspace || key`
+(redis_txn_keyspace.hpp) rather than a tag byte on every key, so each
+host's own keys, intents and records keep exactly the bytes they had.
+Reads move their keys too ("promote" covers every command), which gives
+the target-then-source read with one code path. The source's removal is a
+`KYTHIRA.KEYSPACE MOVEOUT` exec record that the store refuses at prepare
+once the key has left. The plan has four states (`founding` before any
+node serves the target, then `switching`, `copying`, `paused`), and the
+cut-over runs on whichever node's copier first counts the source empty.
+
 ## Phase 3
 
 ### Component 17: New value types

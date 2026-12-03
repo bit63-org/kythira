@@ -369,6 +369,15 @@ is extended as the rest land.
   - `KYTHIRA.KEYSPACE MIGRATE TO slot|ordered`: catalog state, dual
     reads, transactional writes and batched copy, cut-over; tests in both
     directions under a workload, on co-located and split clusters
+  - Built: both keyspaces' hosts on a cluster-build data node with
+    transactions; one move transaction per key (`MOVEOUT` refused once
+    the key left); promote-before-command for reads and writes; the
+    catalog plan (founding, switching, copying, paused), `MIGRATE`,
+    `STATUS`, `ABORT`; per-node copier; cut-over retiring the source's
+    groups; in-process tests both directions and abort/resume.
+    Remaining: a split cluster (front ends without data refuse a
+    migration, since their route cache holds one keyspace), a test under
+    a concurrent workload, and SCAN/KEYS across both keyspaces mid-copy
   - _Requirements: 34.6, 35.3_
 
 - [ ] 34. Phase 2 layer migration path tests
