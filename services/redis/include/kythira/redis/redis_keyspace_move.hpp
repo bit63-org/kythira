@@ -32,9 +32,11 @@
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <raft/txn_envelope.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <span>
 #include <string>
@@ -98,6 +100,38 @@ template<typename Present>
                                         const Present& present) -> bool {
     const auto moved = redis_move_out_key(command);
     return !moved || *moved != key || present(key);
+}
+
+/// Whether transaction message `envelope` writes nothing to its host but
+/// `MOVEOUT` records: the only writes a migration's source takes once keys
+/// move, from a move. Messages that carry no new write (commit, abort,
+/// heartbeat, resolution) pass; a message that does not decode passes too,
+/// for the host to refuse as it would anyway.
+[[nodiscard]] inline auto redis_envelope_only_moves_out(const std::vector<std::byte>& envelope)
+    -> bool {
+    const auto only = [](const auto& writes) {
+        for (const auto& w : writes) {
+            if (!redis_move_out_key(w._command)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    try {
+        const auto env = decode_txn_envelope<std::string>(envelope);
+        if (const auto* p = std::get_if<txn_plain>(&env)) {
+            return redis_move_out_key(p->_command).has_value();
+        }
+        if (const auto* p = std::get_if<txn_one_phase<std::string>>(&env)) {
+            return only(p->_writes);
+        }
+        if (const auto* p = std::get_if<txn_prepare<std::string>>(&env)) {
+            return only(p->_writes);
+        }
+        return true;
+    } catch (const std::exception&) {
+        return true;
+    }
 }
 
 }  // namespace kythira

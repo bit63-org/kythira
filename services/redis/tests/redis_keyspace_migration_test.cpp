@@ -40,6 +40,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
@@ -233,7 +234,10 @@ auto has(const std::string& text, const std::string& part) -> bool {
 /// ordered keyspace.
 class cluster {
 public:
-    cluster() {
+    /// With `front_end`, a fourth node (id 4) is a front end without data:
+    /// two empty hosts and a gateway reaching the data nodes over
+    /// KYTHIRA.DATA and KYTHIRA.TXN.
+    explicit cluster(bool front_end = false) {
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _acls.push_back(std::make_unique<kythira::redis_acl>());
             _acls.back()->reload(acl_text());
@@ -316,6 +320,9 @@ public:
             }
         }
         BOOST_REQUIRE_EQUAL(r, "+OK\r\n");
+        if (front_end) {
+            add_front_end();
+        }
     }
 
     ~cluster() {
@@ -329,10 +336,53 @@ public:
         for (auto& c : _catalogs) {
             c->stop();
         }
-        for (std::size_t i = 0; i < k_nodes; ++i) {
+        for (std::size_t i = 0; i < _ordered.size(); ++i) {
             _ordered[i]->stop();
             _slot[i]->stop();
         }
+    }
+
+    /// Node 4: a front end without data, in the ordered keyspace.
+    void add_front_end() {
+        constexpr node_id_t id = k_nodes + 1;
+        _acls.push_back(std::make_unique<kythira::redis_acl>());
+        _acls.back()->reload(acl_text());
+        _ordered.push_back(std::make_unique<host_type>(make_config(id, ks::ordered)));
+        _slot.push_back(std::make_unique<host_type>(make_config(id, ks::slot)));
+        _ordered.back()->start();
+        _slot.back()->start();
+        kythira::redis_gateway_config cfg;
+        cfg._listen = "127.0.0.1:0";
+        cfg._internal_secret = "internal-secret";
+        cfg._io_threads = 1;
+        cfg._worker_threads = 4;
+        cfg._command_timeout = 3000ms;
+        cfg._allow_plaintext_forwarding = true;
+        cfg._insecure_plaintext = true;
+        cfg._immutable_values = false;
+        cfg._transactions = true;
+        cfg._keyspace = ks::ordered;
+        cfg._layer_roles = {kythira::layers::role::gateway, kythira::layers::role::front_end};
+        for (node_id_t n = 1; n <= k_nodes; ++n) {
+            cfg._data_nodes.push_back("127.0.0.1:" + std::to_string(port(n)));
+        }
+        _gateways.push_back(std::make_unique<gateway_type>(
+            *_ordered.back(), *_acls.back(), _logger, _metrics, cfg,
+            [this](const node_id_t& to) -> std::optional<std::string> {
+                if (to < 1 || to > k_nodes) {
+                    return std::nullopt;
+                }
+                return "127.0.0.1:" + std::to_string(_gateways[to - 1]->port());
+            }));
+        _gateways.back()->attach_keyspace(*_slot.back(), ks::slot);
+        _gateways.back()->start();
+        _drivers.emplace_back([this, o = _ordered.back().get(), s = _slot.back().get()] {
+            while (_running.load()) {
+                o->tick();
+                s->tick();
+                std::this_thread::sleep_for(5ms);
+            }
+        });
     }
 
     cluster(const cluster&) = delete;
@@ -611,10 +661,21 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     auto ops = c.client(1, "ops");
     constexpr int n = 20;
     write_data(*farm, n);
+    // A front end without data calls the data layer naming no keyspace;
+    // the data nodes answer it until keys start to move.
+    resp_client internal(c.port(2));
+    BOOST_REQUIRE_EQUAL(internal.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+    BOOST_CHECK(internal.call({"KYTHIRA.DATA", "ROUTE", "k1"}).starts_with("$"));
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "no keyspace migration"));
     BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
     BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "+OK\r\n");
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "STATUS"}), "state:paused"));
+    for (const std::vector<std::string>& call :
+         {std::vector<std::string>{"KYTHIRA.DATA", "ROUTE", "k1"},
+          {"KYTHIRA.DATA", "READ", "LEADER", "k1"},
+          {"KYTHIRA.TXN", "READ", "k1"}}) {
+        BOOST_CHECK(has(internal.call(call), "TRYAGAIN a keyspace migration is running"));
+    }
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}),
                     "migration to the slot keyspace is running"));
     // Paused: a few keys move by use, the rest stay in the source.
@@ -650,6 +711,8 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     BOOST_REQUIRE(c.finish(ks::slot));
     scan_rest(*farm, cursor, across);
     BOOST_CHECK(across == want);
+    BOOST_CHECK(has(internal.call({"KYTHIRA.DATA", "ROUTE", "k1"}),
+                    "restart front ends with KYTHIRA_REDIS_KEYSPACE=slot"));
     BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), ":" + std::to_string(want.size()) + "\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
@@ -702,4 +765,62 @@ BOOST_AUTO_TEST_CASE(a_migration_under_load_loses_no_write, *boost::unit_test::t
                           want == 0 ? std::string("$-1\r\n") : bulk(std::to_string(want)));
     }
     BOOST_CHECK_GT(total, 100);
+}
+
+// A front end without data runs both keyspaces' hosts too: its commands
+// move their keys and run on the target through the data nodes, so its
+// clients' increments survive a migration there and back.
+BOOST_AUTO_TEST_CASE(a_front_end_without_data_serves_through_a_migration,
+                     *boost::unit_test::timeout(300)) {
+    cluster c(true);
+    constexpr node_id_t fe = k_nodes + 1;
+    auto front = c.client(fe);
+    constexpr int n = 10;
+    write_data(*front, n);
+    check_data(*front, n);
+
+    constexpr int counters = 6;
+    std::atomic<bool> stop{false};
+    std::array<std::atomic<long>, counters> acked{};
+    std::thread worker([&] {
+        auto farm = c.client(fe);
+        int i = 0;
+        while (!stop.load()) {
+            const int k = i++ % counters;
+            if (farm->call({"INCR", "n" + std::to_string(k)}).starts_with(":")) {
+                ++acked[k];
+            }
+        }
+    });
+    auto ops = c.client(1, "ops");
+    BOOST_CHECK(
+        has(c.client(fe, "ops")->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "data node"));
+    std::this_thread::sleep_for(300ms);
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
+    // Within the catalog's maximum age, its next command finds the switch.
+    BOOST_CHECK(c.await(
+        [&] {
+            std::ignore = front->call({"EXISTS", "probe"});
+            return c.gateway(fe).serving_keyspace() == ks::slot;
+        },
+        10s));
+    check_data(*front, n);
+    BOOST_REQUIRE(c.finish(ks::slot));
+    BOOST_CHECK(c.await([&] { return c.gateway(fe).serving_keyspace() == ks::slot; }, 10s));
+    check_data(*front, n);
+    std::this_thread::sleep_for(300ms);
+    BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}), "+OK\r\n");
+    BOOST_REQUIRE(c.finish(ks::ordered));
+    std::this_thread::sleep_for(300ms);
+    stop = true;
+    worker.join();
+    check_data(*front, n);
+    long total = 0;
+    for (int k = 0; k < counters; ++k) {
+        const long want = acked[k].load();
+        total += want;
+        BOOST_CHECK_EQUAL(front->call({"GET", "n" + std::to_string(k)}),
+                          want == 0 ? std::string("$-1\r\n") : bulk(std::to_string(want)));
+    }
+    BOOST_CHECK_GT(total, 20);
 }
