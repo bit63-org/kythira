@@ -1352,6 +1352,13 @@ protected:
     /// `KYTHIRA.KEYSPACE MIGRATE TO <ks> [GROUPS n] | STATUS | ABORT`, and
     /// the gateways' own `COUNT <ks> <group>` (task 33).
     auto handle_keyspace(session& s, const resp_command& cmd) -> std::string;
+    /// The refusal for a data-layer call that names no keyspace (from a
+    /// front end without data, which runs one host) while this node runs
+    /// both and a migration moves keys, or after the cluster cut over to
+    /// the keyspace this node was not started with: the caller's routes,
+    /// keys and group ids are another keyspace's, and its writes would skip
+    /// the move (task 33). `nullopt` when the call may run.
+    auto unnamed_keyspace_refusal(session& s) -> std::optional<std::string>;
     /// One copier pass (task 33): each source group this node leads moves
     /// up to a sweep batch of its keys into the target, and drops the ones
     /// that expired. Then, at most once a second, the cut-over check.
@@ -1597,6 +1604,10 @@ protected:
     std::atomic<redis_data_access<Host>*> _serving{nullptr};
     /// The keyspace keys move out of (`redis_keyspace` as an int), or -1.
     std::atomic<int> _move_source{-1};
+    /// The layer membership group's members, when the node follows one
+    /// (set by the gateway before it starts): MIGRATE refuses a cluster
+    /// that lists a front end without data.
+    std::function<std::vector<layers::layer_member>()> _layer_members;
     /// The catalog version `keyspace_sync` last followed, and whether the
     /// plan's copier runs (`copying`).
     std::mutex _keyspace_mu;

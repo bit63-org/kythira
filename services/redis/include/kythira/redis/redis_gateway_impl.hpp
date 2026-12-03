@@ -1847,6 +1847,10 @@ auto redis_gateway<Host, Logger, Metrics>::start_membership() -> void {
         // Not owned: the group outlives every use of the alias.
         _directory =
             std::shared_ptr<layers::member_directory>(std::shared_ptr<void>{}, _group.get());
+        this->_layer_members = [this] {
+            std::lock_guard<std::mutex> lock(_members_mutex);
+            return _members_cache;
+        };
         this->_membership_mode = mode::group;
         thread = true;
     } else if (!_config._front_ends_dns.empty()) {

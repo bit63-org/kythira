@@ -376,9 +376,11 @@ is extended as the rest land.
     `STATUS`, `ABORT`; per-node copier; cut-over retiring the source's
     groups; in-process tests both directions, abort/resume and under a
     concurrent increment workload; SCAN, KEYS, DBSIZE, RANDOMKEY and INFO
-    reading both keyspaces mid-copy, source first. Remaining: a split
-    cluster (front ends without data refuse a migration, since their
-    route cache holds one keyspace)
+    reading both keyspaces mid-copy, source first; front ends without
+    data refused (MIGRATE when the membership group lists one, and
+    their keyspace-less data-layer calls while keys move or after a
+    cut-over). Remaining: front ends without data serving through a
+    migration (a route cache and move path per keyspace)
   - _Requirements: 34.6, 35.3_
 
 - [ ] 34. Phase 2 layer migration path tests

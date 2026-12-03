@@ -3619,6 +3619,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
     if constexpr (!k_transactional) {
         return s._writer.error("ERR transactions are not built in");
     } else {
+        if (sub == "READ" || sub == "SEND") {
+            if (auto refused = unnamed_keyspace_refusal(s)) {
+                return *refused;
+            }
+        }
         if (sub == "READ") {
             if (cmd._argv.size() != 3) {
                 return s._writer.error("ERR wrong number of arguments for 'kythira.txn' command");
@@ -3865,6 +3870,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (sub == "SSUBSCRIBE" || sub == "SPUBLISH") {
         return handle_shard_data(s, cmd);
     }
+    if (sub == "ROUTE" || sub == "ROUTES" || sub == "PROPOSE" || sub == "READ") {
+        if (auto refused = unnamed_keyspace_refusal(s)) {
+            return *refused;
+        }
+    }
     if (sub == "ROUTE" || sub == "ROUTES") {
         if (cmd._argv.size() != 3) {
             return s._writer.error("ERR wrong number of arguments for 'kythira.data' command");
@@ -4064,6 +4074,27 @@ auto redis_front_end<Host, Logger, Metrics>::data_read(redis_data_wire::read_mod
 // ─────────────────────────────────────────────────────────────────────────────
 // keyspace migration (.kiro/specs/redis-general-data-types/ task 33)
 // ─────────────────────────────────────────────────────────────────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::unnamed_keyspace_refusal(session& s)
+    -> std::optional<std::string> {
+    if (!_other_data) {
+        return std::nullopt;
+    }
+    const auto serving = serving_keyspace();
+    if (moving_from()) {
+        return s._writer.error(
+            "TRYAGAIN a keyspace migration is running; front ends without data wait for it "
+            "to finish");
+    }
+    if (serving != _data.keyspace()) {
+        return s._writer.error("TRYAGAIN the cluster serves the " +
+                               std::string(redis_keyspace_name(serving)) +
+                               " keyspace now; restart front ends with KYTHIRA_REDIS_KEYSPACE=" +
+                               std::string(redis_keyspace_name(serving)));
+    }
+    return std::nullopt;
+}
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::keyspace_sync(bool force) -> void {
@@ -4435,6 +4466,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_keyspace(session& s, const r
         return s._writer.error(
             "ERR this node runs one keyspace's host; a migration needs a build with both "
             "(CONFIG_REDIS_GATEWAY_CLUSTER=y, in-memory store, data role)");
+    }
+    // A front end without data routes by the one keyspace it runs and
+    // writes without moving keys: its data-layer calls are refused while
+    // keys move (unnamed_keyspace_refusal), so a cluster that lists one is
+    // refused the migration up front rather than have it stall.
+    if (_layer_members) {
+        for (const auto& m : _layer_members()) {
+            if (m.roles.has(layers::role::front_end) && !m.roles.has(layers::role::data)) {
+                return s._writer.error(
+                    "ERR front end " + m.id +
+                    " holds no data and serves one keyspace; a migration needs every gateway "
+                    "on a data node (remove or drain the front ends first)");
+            }
+        }
     }
     if constexpr (!k_transactional) {
         return s._writer.error(
@@ -6953,6 +6998,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_page(session& s,
     // The 11th argument names the keyspace's host to page, from a node
     // running both (task 33).
     auto* host = &data();
+    if (a.size() == 10) {
+        if (auto refused = unnamed_keyspace_refusal(s)) {
+            return *refused;
+        }
+    }
     if (a.size() == 11) {
         const auto ks = parse_redis_keyspace(a[10]);
         if (!ks) {

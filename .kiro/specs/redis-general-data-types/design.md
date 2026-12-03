@@ -738,7 +738,11 @@ Whole-keyspace reads (SCAN, KEYS, DBSIZE, RANDOMKEY, INFO) walk the source
 and then the target: keys only move source to target, so a key moved
 mid-walk lands where the walk has not been. A SCAN cursor records its
 keyspace and the ones it finished; `KYTHIRA.DATA PAGE` gains an 11th
-argument naming the keyspace when the node runs both hosts.
+argument naming the keyspace when the node runs both hosts. A front end
+without data names no keyspace in its calls; a node running both hosts
+refuses such calls (`TRYAGAIN`) while keys move or once it serves the
+keyspace it was not started with, since the caller would route and write
+in the other keyspace and skip the move.
 
 ## Phase 3
 

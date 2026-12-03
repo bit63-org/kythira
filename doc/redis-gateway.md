@@ -1642,6 +1642,15 @@ the recorded step.
   Redis promises. `KEYS` lists a key once. `DBSIZE` may count a key that
   moves between the two reads twice, or not at all. A `SCAN` cursor that
   outlives a cut-over carries on in the new keyspace and may repeat keys.
+- Front ends without data (a split cluster) run one keyspace and do not
+  move keys, so they cannot serve through a migration. `MIGRATE` is
+  refused while the layer membership group lists one. A front end the
+  data nodes do not know of gets `TRYAGAIN` for every data-layer call
+  from the switch until the cut-over. After the cut-over it keeps
+  getting `TRYAGAIN` until it and the data nodes restart with
+  `KYTHIRA_REDIS_KEYSPACE` set to the new keyspace. Its calls are refused
+  rather than run, because its routes, keys and writes belong to the
+  old keyspace.
 - A restarted node serves the keyspace it was started with until it has
   read the catalog. After a cut-over, set `KYTHIRA_REDIS_KEYSPACE` to the
   new keyspace on each node.

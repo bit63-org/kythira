@@ -611,10 +611,21 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     auto ops = c.client(1, "ops");
     constexpr int n = 20;
     write_data(*farm, n);
+    // A front end without data calls the data layer naming no keyspace;
+    // the data nodes answer it until keys start to move.
+    resp_client internal(c.port(2));
+    BOOST_REQUIRE_EQUAL(internal.call({"AUTH", "kythira-internal", "internal-secret"}), "+OK\r\n");
+    BOOST_CHECK(internal.call({"KYTHIRA.DATA", "ROUTE", "k1"}).starts_with("$"));
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "no keyspace migration"));
     BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
     BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "ABORT"}), "+OK\r\n");
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "STATUS"}), "state:paused"));
+    for (const std::vector<std::string>& call :
+         {std::vector<std::string>{"KYTHIRA.DATA", "ROUTE", "k1"},
+          {"KYTHIRA.DATA", "READ", "LEADER", "k1"},
+          {"KYTHIRA.TXN", "READ", "k1"}}) {
+        BOOST_CHECK(has(internal.call(call), "TRYAGAIN a keyspace migration is running"));
+    }
     BOOST_CHECK(has(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "ordered"}),
                     "migration to the slot keyspace is running"));
     // Paused: a few keys move by use, the rest stay in the source.
@@ -650,6 +661,8 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     BOOST_REQUIRE(c.finish(ks::slot));
     scan_rest(*farm, cursor, across);
     BOOST_CHECK(across == want);
+    BOOST_CHECK(has(internal.call({"KYTHIRA.DATA", "ROUTE", "k1"}),
+                    "restart front ends with KYTHIRA_REDIS_KEYSPACE=slot"));
     BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), ":" + std::to_string(want.size()) + "\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
