@@ -22,6 +22,7 @@
 #include <kythira/kinesis/kinesis_front_end.hpp>
 #include <kythira/kinesis/kinesis_gateway.hpp>
 #include <kythira/kinesis/kinesis_iterators.hpp>
+#include <kythira/kinesis/kinesis_layer_rules.hpp>
 #include <kythira/kinesis/kinesis_lease_api.hpp>
 #include <kythira/kinesis/kinesis_service.hpp>
 
@@ -714,6 +715,65 @@ BOOST_AUTO_TEST_CASE(a_front_end_trusts_only_gateways) {
                                  {{std::string(kin::forward::k_header), good}}, body);
     BOOST_REQUIRE(r.has_value());
     BOOST_TEST(r->_status == kin::front_end_api::k_not_executed);
+}
+
+// Task 3 (Requirements 7.2 and 7.4): with KINESIS_LAYER_CLUSTER the guard is
+// the gate on every internal route. The forward secret's signature alone
+// no longer admits a caller, an identity with the wrong role is refused
+// before the route runs, and health stays open.
+BOOST_AUTO_TEST_CASE(with_a_layer_cluster_every_internal_route_needs_an_identity) {
+    data_layer d;
+    front_end_node fe(d);
+    fe.served.node().set_layer_guard(
+        std::make_shared<layers::route_guard>(layers::route_guard_options{
+            .service = std::string(kin::k_layer_service),
+            .cluster = "test",
+            .rules = kin::layer_route_rules(kin::k_segment_path, kin::k_volume_path),
+            .forward_secret = {},
+            .revoked = {},
+        }),
+        true);
+    auto c = a_call("ListStreams", {});
+    c._request_id = "r";
+    const auto body = kin::front_end_api::encode_call(c);
+    const auto signature =
+        kin::forward::sign(std::string(kt::layout_detail::k_secret),
+                           kin::front_end_api::signed_text(kin::front_end_api::k_call_path, body),
+                           std::chrono::system_clock::now());
+    const auto call = [&](std::string target, std::string roles, bool sign) {
+        https::request req;
+        req.method(target == kin::k_health_path ? boost::beast::http::verb::get
+                                                : boost::beast::http::verb::post);
+        req.target(target);
+        if (sign) {
+            req.set(std::string(kin::forward::k_header), signature);
+        }
+        req.body() = body;
+        req.prepare_payload();
+        https::request_context ctx;
+        ctx.tls = true;
+        if (!roles.empty()) {
+            ctx.client_verified = true;
+            ctx.client_uri_sans = {"kythira://kinesis/test/7?roles=" + roles};
+        }
+        return fe.served.node().handle(req, ctx).result_int();
+    };
+    const auto fe_call = std::string(kin::front_end_api::k_call_path);
+    // Signed, but no identity: refused, not executed.
+    BOOST_TEST(call(fe_call, "", true) == 403U);
+    BOOST_TEST(fe.served.executed() == 0U);
+    // A gateway's identity: executed.
+    BOOST_TEST(call(fe_call, "gateway", true) == 200U);
+    BOOST_TEST(fe.served.executed() == 1U);
+    // A data node's identity, though it holds the secret: refused.
+    BOOST_TEST(call(fe_call, "data", true) == 403U);
+    // A front end may not propose on a data node's forward route, nor a
+    // gateway call the data-layer API.
+    BOOST_TEST(call(std::string(kin::forward::k_path), "front_end", true) == 403U);
+    BOOST_TEST(call(std::string(kin::data_api::k_prefix) + "query", "gateway", true) == 403U);
+    BOOST_TEST(fe.served.executed() == 1U);
+    // Health needs nothing.
+    BOOST_TEST(call(std::string(kin::k_health_path), "", false) == 200U);
 }
 
 namespace {
