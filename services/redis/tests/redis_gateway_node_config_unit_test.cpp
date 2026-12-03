@@ -1134,10 +1134,15 @@ BOOST_AUTO_TEST_CASE(cluster_mode_settings_parse) {
         BOOST_TEST((from_env()._gateway._keyspace == kythira::redis_keyspace::ordered));
         ::setenv("KYTHIRA_REDIS_KEYSPACE", "hashed", 1);
         BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        ::setenv("KYTHIRA_REDIS_CLUSTER_REDIRECTS", "on", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);  // needs slot
         ::setenv("KYTHIRA_REDIS_KEYSPACE", "slot", 1);
+        BOOST_TEST(from_env()._gateway._cluster_redirects);
+        ::unsetenv("KYTHIRA_REDIS_CLUSTER_REDIRECTS");
         ::setenv("KYTHIRA_SHARD_CUTS", "8192,100", 1);
         {
             const auto o = from_env();
+            BOOST_TEST(!o._gateway._cluster_redirects);
             BOOST_TEST((o._gateway._keyspace == kythira::redis_keyspace::slot));
             BOOST_REQUIRE_EQUAL(o._shard_cuts.size(), 2U);
             BOOST_TEST(o._shard_cuts[0] == kythira::redis_slot_boundary(8192));

@@ -138,6 +138,8 @@ The Redis front end:
 | `KYTHIRA_REDIS_CLUSTER_MODE` | `off` | Answer the Redis Cluster protocol (`CLUSTER`, `READONLY`, `READWRITE`, `ASKING`) and apply its one-slot rule, for clients that need a cluster endpoint; see *Cluster mode*. Needs a build with `CONFIG_REDIS_GATEWAY_CLUSTER` (default on) |
 | `KYTHIRA_REDIS_CLUSTER_ANNOUNCE` | the advertised address | The `host:port` `CLUSTER SLOTS` names for this gateway, e.g. a load balancer in front of the gateways |
 | `KYTHIRA_REDIS_CLUSTER_CROSS_SLOT` | `deny` | `allow` lets multi-key commands span slots in cluster mode, as they span groups outside it; needs `KYTHIRA_REDIS_TRANSACTIONS=on` |
+| `KYTHIRA_REDIS_KEYSPACE` | `ordered` | `slot` routes keys by Redis hash slot, so each group owns a slot range and `CLUSTER SLOTS` names each range's leader's gateway; see *The slot keyspace*. Needs a `CONFIG_REDIS_GATEWAY_CLUSTER` build, `KYTHIRA_CACHE_PERSISTENCE=memory` and the data role on every node. `KYTHIRA_SHARD_CUTS` entries are then slots (1-16383). Every node of a cluster must use the same value |
+| `KYTHIRA_REDIS_CLUSTER_REDIRECTS` | `off` | `on` (slot keyspace): a command for a slot another node leads answers `-MOVED slot host:port` with that node's gateway |
 | `KYTHIRA_REDIS_ALLOW_ANONYMOUS` | `false` | Run with no ACL at all. Every connection is an admin. The daemon warns at every start |
 | `KYTHIRA_REDIS_READ_CONSISTENCY` | `leader` | `leader` (reads go to the shard leader), `any_replica` (any local replica answers, may lag) or `linearizable` (a read goes through the log) |
 | `KYTHIRA_REDIS_MAX_VALUE_BYTES` | `8388608` | Largest value a `SET` may carry; larger is refused |
@@ -1531,11 +1533,56 @@ an ElastiCache cluster-mode endpoint). For them,
 Off, these commands answer Redis's `ERR This instance has cluster support
 disabled`, which tells a cluster client to use its standalone mode.
 
-**Not yet built** (the rest of task 32): the slot keyspace, a second
-multi-Raft key space routed by slot so that `CLUSTER SLOTS` can name each
-group's slot range and the gateway near its leader, `-MOVED` with
-`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, `-ASK` during a range move, and the
-cluster-mode client suites.
+### The slot keyspace
+
+`KYTHIRA_REDIS_KEYSPACE=slot` routes each key by `u16 BE slot || key`,
+the slot being Redis's. A contiguous slot range is then a contiguous
+shard range, so each group owns a slot range and `{tag}` keys share a
+group. Keys are still stored, replied and logged exactly as the client
+wrote them; only the order inside a group changes, and the host looks a
+key up at its slot position. The slot keyspace's groups have their own
+group ids (local ids from 2^40+1), so they are never read as the ordered
+keyspace's.
+
+- Splits cut only at slot boundaries. An automatic split rounds its cut
+  to one, and a requested key that is not a boundary falls back to the
+  group's own suggestion. Each slot therefore belongs to exactly one
+  group. `KYTHIRA_SHARD_CUTS=4096,8192,12288` founds four groups.
+- `CLUSTER SLOTS` gives one row per group: its slot range, the gateway
+  of its leader's node as primary, and its followers' gateways as
+  replicas. A node's gateway comes from the layer membership group, else
+  its forwarding endpoint, which in the co-located layout is its gateway.
+  A node whose gateway is unknown is shown as the gateway answering,
+  which is still true, since any gateway answers any key. `CLUSTER
+  NODES`, `SHARDS` and `INFO` list a gateway once, with every range it
+  leads.
+- `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT` read the slot's range
+  from its group.
+- Every gateway still answers every key. With
+  `KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, a single-slot command whose slot
+  another node leads answers `-MOVED slot host:port`, naming that node's
+  gateway, so a cluster client learns to send it there. Such a command is
+  served where it arrived instead inside `MULTI`, after `ASKING` (once),
+  for a read on a `READONLY` connection to a gateway whose node holds a
+  replica, and when the leader's gateway is unknown.
+- `SCAN`, `KEYS`, `DBSIZE` and `RANDOMKEY` walk every slot. A `MATCH` or
+  `KEYS` prefix still filters but no longer narrows the walk, because a
+  prefix's keys are spread over every slot.
+- `KYTHIRA.DELPREFIX` and `FLUSHALL` ask every group in turn for the
+  range's keys, and each group repeats until it holds no more.
+  `KYTHIRA.USAGE` with a prefix is refused, because there is no prefix
+  range to walk.
+- Only the in-memory store keeps its keys in slot order, so the chunk
+  store and the engine refuse the slot keyspace. A node without the data
+  role refuses it too: its route cache looks keys up by key, not by slot
+  position.
+
+**Not yet built** (the rest of task 32): `-ASK` while a slot range moves
+between groups, which a gateway does not need today because it serves a
+moving range itself (the host retries across a split or merge), and the
+cluster-mode client suites, which wait for the task 14 harness. Moving
+existing data between the keyspaces is task 33 (`KYTHIRA.KEYSPACE
+MIGRATE`).
 
 ## Serializer
 

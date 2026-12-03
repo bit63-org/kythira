@@ -470,6 +470,11 @@ struct redis_gateway_config {
     /// slot key space are `u16 BE slot || key`. The host must be built for
     /// the same one (`multi_raft_config::routing_key`).
     redis_keyspace _keyspace = redis_keyspace::ordered;
+    /// `KYTHIRA_REDIS_CLUSTER_REDIRECTS=on` (slot keyspace): a command for
+    /// a slot another gateway's node leads answers `-MOVED` with that
+    /// gateway, so a cluster client learns to skip the forwarding hop.
+    /// Off, every gateway serves every key, as outside cluster mode.
+    bool _cluster_redirects = false;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -738,6 +743,10 @@ protected:
         /// `CLIENT INFO`'s flags; reads still follow
         /// `KYTHIRA_REDIS_READ_CONSISTENCY`.
         bool _cluster_readonly = false;
+        /// `ASKING` (task 32): the next command is served here even when
+        /// another gateway leads its slot, as Redis serves an importing
+        /// slot after it.
+        bool _cluster_asking = false;
         std::string _source;
         /// Remote IPv4 address or IPv6 /64 — the AUTH rate-limit key
         /// (redis_auth_limiter::rate_key). `_source` keeps the port for logs,
@@ -1725,6 +1734,16 @@ private:
     /// The topology `CLUSTER SLOTS|SHARDS|NODES` describe, and this
     /// gateway's node id.
     auto cluster_topology() -> std::pair<std::vector<redis_cluster::shard>, std::string>;
+    /// `-MOVED slot host:port` for a command whose slot another gateway's
+    /// node leads (`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, slot keyspace,
+    /// Requirement 34.4); nothing when this gateway should serve it.
+    auto cluster_redirect(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::optional<std::string>;
+    /// The client address of `node`'s gateway (member id `member`): the
+    /// membership directory's, else its forwarding endpoint (its gateway
+    /// in the co-located layout); nothing when unknown.
+    auto gateway_address_of(const node_id_type& node, const std::string& member)
+        -> std::optional<std::string>;
     /// The internal user's AUTH: only between co-located nodes, unless the
     /// node runs insecure plaintext (Requirement 19.3).
     auto internal_auth_refusal(const session& s) -> std::optional<std::string>;

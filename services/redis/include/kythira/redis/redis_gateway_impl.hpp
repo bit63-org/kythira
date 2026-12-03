@@ -1101,6 +1101,7 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         s._identity.reset();
         s._internal = false;
         s._cluster_readonly = false;
+        s._cluster_asking = false;
         s._peer_roles.reset();
         s._expires.reset();
         s._writer.set_version(2);
@@ -1201,6 +1202,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         upper == "PUNSUBSCRIBE" || upper == "PUBLISH" || upper == "PUBSUB" ||
         upper == "SSUBSCRIBE" || upper == "SUNSUBSCRIBE" || upper == "SPUBLISH") {
         return finish(this->handle_pubsub(s, upper, cmd));
+    }
+    if (auto moved = cluster_redirect(s, upper, cmd)) {
+        return finish(std::move(*moved));
     }
     if (this->remote_front_ends()) {
         // A blocking command parks here, at the connection's gateway, and
@@ -2349,6 +2353,75 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_topology()
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::gateway_address_of(const node_id_type& node,
+                                                              const std::string& member)
+    -> std::optional<std::string> {
+    if (member == self_member().id) {
+        return std::nullopt;  // this gateway: nowhere else to send it
+    }
+    if (_directory) {
+        for (const auto& m : _directory->live_members(
+                 layers::role_set{layers::role::gateway}, redis_gateway_detail::epoch_ms(),
+                 redis_gateway_detail::member_stale_after(_config._membership_interval))) {
+            if (m.id == member) {
+                return m.address;
+            }
+        }
+    }
+    return this->forward_endpoint(node);
+}
+
+/// Requirement 34.4: with redirects on, a single-slot command whose group
+/// another node leads is answered `-MOVED slot host:port` naming that
+/// node's gateway, as a Redis node answers for a slot it does not own;
+/// the cluster client updates its slot map and sends it there. Served
+/// here instead: inside MULTI (the transaction runs where it began), after
+/// `ASKING` (once), a read on a `READONLY` connection to a replica's
+/// gateway, a command without keys or across slots (`-CROSSSLOT` is the
+/// front end's), and a slot whose leader or gateway this one cannot name.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::string_view upper,
+                                                            const resp_command& cmd)
+    -> std::optional<std::string> {
+    const bool asking = std::exchange(s._cluster_asking, false);
+    if (!_config._cluster_compat_mode || !_config._cluster_redirects || s._internal ||
+        s._in_multi || asking || this->_data.keyspace() == redis_keyspace::ordered) {
+        return std::nullopt;
+    }
+    const auto* info = find_redis_command(upper);
+    if (info == nullptr || info->status != redis_command_status::shipped) {
+        return std::nullopt;
+    }
+    const auto keys = redis_cluster::command_keys(*info, cmd._argv);
+    const auto slot = keys.empty() ? std::nullopt : redis_cluster::common_slot(keys);
+    if (!slot || !*slot) {
+        return std::nullopt;
+    }
+    const std::string key(keys.front());
+    const auto route = this->_data.route(key);
+    if (!route) {
+        return std::nullopt;
+    }
+    const auto self = this->_data.self();
+    const auto& voters = route->voters();
+    if (s._cluster_readonly && (info->flags & redis_command_flag::readonly) != 0 &&
+        std::find(voters.begin(), voters.end(), self) != voters.end()) {
+        return std::nullopt;
+    }
+    const auto leader = this->_data.leader_of(key);
+    if (!leader || *leader == self) {
+        return std::nullopt;
+    }
+    std::ostringstream member;
+    member << *leader;
+    const auto address = gateway_address_of(*leader, member.str());
+    if (!address) {
+        return std::nullopt;
+    }
+    return s._writer.error("MOVED " + std::to_string(**slot) + " " + *address);
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::string_view upper,
                                                           const resp_command& cmd) -> std::string {
     if (!_config._cluster_compat_mode) {
@@ -2370,6 +2443,8 @@ auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::strin
             s._cluster_readonly = true;
         } else if (upper == "READWRITE") {
             s._cluster_readonly = false;
+        } else {
+            s._cluster_asking = true;
         }
         return s._writer.simple_string("OK");
     }
