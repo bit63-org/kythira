@@ -187,6 +187,124 @@ struct redis_script_shebang {
     return out;
 }
 
+/// The flags a function declares (task 28), as `redis.register_function`
+/// takes them; the same bits as `lua_function_flag`.
+namespace redis_function_flag {
+inline constexpr std::uint8_t no_writes = 1U << 0;
+inline constexpr std::uint8_t allow_oom = 1U << 1;
+inline constexpr std::uint8_t allow_stale = 1U << 2;
+inline constexpr std::uint8_t no_cluster = 1U << 3;
+inline constexpr std::uint8_t allow_cross_slot_keys = 1U << 4;
+}  // namespace redis_function_flag
+
+/// The flag names, in the order `FUNCTION LIST` reports them.
+[[nodiscard]] inline auto redis_function_flag_names(std::uint8_t flags)
+    -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if ((flags & redis_function_flag::no_writes) != 0) {
+        out.emplace_back("no-writes");
+    }
+    if ((flags & redis_function_flag::allow_oom) != 0) {
+        out.emplace_back("allow-oom");
+    }
+    if ((flags & redis_function_flag::allow_stale) != 0) {
+        out.emplace_back("allow-stale");
+    }
+    if ((flags & redis_function_flag::no_cluster) != 0) {
+        out.emplace_back("no-cluster");
+    }
+    if ((flags & redis_function_flag::allow_cross_slot_keys) != 0) {
+        out.emplace_back("allow-cross-slot-keys");
+    }
+    return out;
+}
+
+/// One function of a loaded library.
+struct redis_function_info {
+    std::string _name;
+    std::uint8_t _flags = 0;
+    auto operator==(const redis_function_info&) const -> bool = default;
+};
+
+/// A library as a front end indexes it: its code as loaded, the body the
+/// interpreter runs, and its functions in registration order.
+struct redis_function_library {
+    std::string _name;
+    std::string _code;
+    std::string _body;
+    std::vector<redis_function_info> _functions;
+};
+
+/// A function library's metadata line (task 28): `#!lua name=<library>`.
+struct redis_function_library_header {
+    std::string _name;
+    /// The code the interpreter loads: the metadata line's text removed
+    /// and its line break kept, as for a script's shebang.
+    std::string _body;
+};
+
+/// The metadata of library `code`, or Redis's error for missing or
+/// malformed metadata.
+[[nodiscard]] inline auto parse_redis_function_library(std::string_view code)
+    -> std::variant<redis_function_library_header, std::string> {
+    if (code.substr(0, 2) != "#!") {
+        return std::string("ERR Missing library metadata");
+    }
+    const auto eol = code.find('\n');
+    if (eol == std::string_view::npos) {
+        return std::string("ERR Invalid library metadata");
+    }
+    const auto line = code.substr(0, eol);
+    std::vector<std::string_view> parts;
+    for (std::size_t i = 0; i < line.size();) {
+        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i])) != 0) {
+            ++i;
+        }
+        const auto start = i;
+        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i])) == 0) {
+            ++i;
+        }
+        if (i > start) {
+            parts.push_back(line.substr(start, i - start));
+        }
+    }
+    if (parts.empty() || parts[0].size() <= 2) {
+        return std::string("ERR Invalid library metadata");
+    }
+    if (parts[0] != "#!lua") {
+        return "ERR Engine '" + std::string(parts[0].substr(2)) + "' not found";
+    }
+    redis_function_library_header out;
+    bool named = false;
+    for (std::size_t j = 1; j < parts.size(); ++j) {
+        if (parts[j].substr(0, 5) != "name=") {
+            return "ERR Invalid metadata value given: " + std::string(parts[j]);
+        }
+        if (named) {
+            return std::string(
+                "ERR Invalid metadata value, name argument was given multiple "
+                "times");
+        }
+        named = true;
+        out._name = std::string(parts[j].substr(5));
+    }
+    if (!named) {
+        return std::string("ERR Library name was not given");
+    }
+    const bool valid =
+        !out._name.empty() && std::all_of(out._name.begin(), out._name.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '_';
+        });
+    if (!valid) {
+        return std::string(
+            "ERR Library names can only contain letters, numbers, or "
+            "underscores(_) and must be at least one character long");
+    }
+    out._body = std::string(code.substr(eol));
+    return out;
+}
+
 /// What one run of a script may do, beside its store.
 struct redis_script_env {
     /// `KEYS`: the only keys `redis.call` may name.
@@ -1252,6 +1370,45 @@ auto run_redis_script(Store& store, const redis_script_env& env, const lua_sandb
     return status == lua_script_status::ok || status == lua_script_status::error;
 }
 
+/// Loads library `code` once in a front-end sandbox under `limits` and
+/// returns what it registers (`FUNCTION LOAD`'s check, Requirement 29.1),
+/// or Redis's error.
+[[nodiscard]] inline auto load_redis_function_library(std::string_view code,
+                                                      const lua_script_limits& limits,
+                                                      std::string_view redis_version)
+    -> std::variant<redis_function_library, std::string> {
+    auto header = parse_redis_function_library(code);
+    if (auto* e = std::get_if<std::string>(&header)) {
+        return std::move(*e);
+    }
+    auto& h = std::get<redis_function_library_header>(header);
+    lua_sandbox_config config;
+    config.mode = lua_script_mode::front_end;
+    config.limits = limits;
+    config.redis_version = redis_version;
+    lua_script_call call{h._body, {}, {}, 0};
+    call.load_library = true;
+    const lua_command_handler none = [](std::span<const std::string>) {
+        return lua_reply::error("ERR redis.call is not allowed while a function library loads");
+    };
+    auto result = run_lua_script(config, call, none);
+    if (result.status != lua_script_status::ok) {
+        auto text = result.reply.text;
+        if (text.rfind("ERR", 0) != 0) {
+            text = "ERR Error registering functions: " + text;
+        }
+        return text;
+    }
+    redis_function_library out;
+    out._name = std::move(h._name);
+    out._code = std::string(code);
+    out._body = std::move(h._body);
+    for (auto& f : result.functions) {
+        out._functions.push_back(redis_function_info{std::move(f.name), f.flags});
+    }
+    return out;
+}
+
 /// What a store's `apply()` does with a `script` record at command time `t`.
 template<typename Store>
 auto apply_redis_script(Store& store, const redis_kv_script_command& c, std::uint64_t t)
@@ -1264,7 +1421,9 @@ auto apply_redis_script(Store& store, const redis_kv_script_command& c, std::uin
     config.limits.memory_cap = static_cast<std::size_t>(
         std::min<std::uint64_t>(c._memory_cap, std::numeric_limits<std::size_t>::max()));
     config.redis_version = k_redis_compat_version;
-    const lua_script_call call{c._body, c._keys, c._args, c._seed};
+    lua_script_call call{c._body, c._keys, c._args, c._seed};
+    // A function call (task 28): the body is the library's code.
+    call.function = c._function;
     const auto result = run_redis_script(overlay, env, config, call);
     if (redis_script_keeps_writes(result.status)) {
         overlay.commit();

@@ -1307,6 +1307,11 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
             case redis_command_id::eval_ro:
             case redis_command_id::evalsha_ro:
                 return handle_eval(s, static_cast<redis_command_id>(info->id), cmd);
+            case redis_command_id::fcall:
+            case redis_command_id::fcall_ro:
+                return handle_fcall(s, static_cast<redis_command_id>(info->id), cmd);
+            case redis_command_id::function:
+                return handle_function(s, cmd);
             case redis_command_id::script:
                 return handle_script(s, cmd);
             default:
@@ -1873,7 +1878,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_script_cache_misses:" << _stats._script_cache_misses.load() << "\r\n"
             << "kythira_scripts_cross_shard:" << _stats._scripts_cross_shard.load() << "\r\n"
             << "kythira_script_retries:" << _stats._script_retries.load() << "\r\n"
-            << "kythira_scripts_killed:" << _stats._scripts_killed.load() << "\r\n";
+            << "kythira_scripts_killed:" << _stats._scripts_killed.load() << "\r\n"
+            << "kythira_functions_called:" << _stats._functions_called.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -2903,7 +2909,9 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
                         (info->id == static_cast<std::uint16_t>(redis_command_id::eval) ||
                          info->id == static_cast<std::uint16_t>(redis_command_id::evalsha) ||
                          info->id == static_cast<std::uint16_t>(redis_command_id::eval_ro) ||
-                         info->id == static_cast<std::uint16_t>(redis_command_id::evalsha_ro));
+                         info->id == static_cast<std::uint16_t>(redis_command_id::evalsha_ro) ||
+                         info->id == static_cast<std::uint16_t>(redis_command_id::fcall) ||
+                         info->id == static_cast<std::uint16_t>(redis_command_id::fcall_ro));
     const bool queueable =
         script || (keyed_group && info->status == redis_command_status::shipped &&
                    (info->flags & redis_command_flag::no_multi) == 0 &&
@@ -4741,6 +4749,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_exec(session& s,
         const std::vector<std::string> script_args(split, args.end());
         return run_script(s, args[0], std::get<redis_script_shebang>(parsed), keys, script_args,
                           false, a[2]);
+    }
+    if (command == redis_command_id::fcall) {
+        // A function's hop (task 28): its name, numkeys, keys, arguments.
+        if (args.size() < 2) {
+            return s._writer.error("ERR syntax error");
+        }
+        const auto n = redis_string_detail::parse_u64(args[1]);
+        if (!n || *n == 0 || *n > args.size() - 2 || *n != a[2].size()) {
+            return s._writer.error("ERR syntax error");
+        }
+        const auto split = args.begin() + 2 + static_cast<std::ptrdiff_t>(*n);
+        const std::vector<std::string> keys(args.begin() + 2, split);
+        const std::vector<std::string> fn_args(split, args.end());
+        return run_function(s, args[0], keys, fn_args, false, a[2]);
     }
     const auto keys = redis_exec_keys(command, args);
     if (keys.empty()) {
@@ -7692,8 +7714,8 @@ template<typename Host, typename Logger, typename Metrics>
 template<typename Store>
 auto redis_front_end<Host, Logger, Metrics>::script_attempt(
     session& s, Store& store, const std::string& body, const std::vector<std::string>& keys,
-    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
-    -> script_run {
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits,
+    const std::string& function) -> script_run {
     // The sandbox's types exist only in a build with Lua, so the body is
     // left out by the preprocessor, not by `if constexpr`.
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
@@ -7715,7 +7737,8 @@ auto redis_front_end<Host, Logger, Metrics>::script_attempt(
         config.limits.memory_cap = static_cast<std::size_t>(_config._script_memory_cap);
         config.limits.wall_time = _config._script_time_limit;
         config.redis_version = _config._redis_compat_version;
-        const lua_script_call call{body, keys, args, redis_gateway_detail::script_seed()};
+        lua_script_call call{body, keys, args, redis_gateway_detail::script_seed()};
+        call.function = function;
         // SCRIPT KILL finds the run by its flag while it runs. Every
         // front-end run buffers its writes, so a killed one leaves none.
         auto kill = std::make_shared<std::atomic<bool>>(false);
@@ -7753,6 +7776,7 @@ auto redis_front_end<Host, Logger, Metrics>::script_attempt(
     (void)args;
     (void)read_only;
     (void)mutable_bits;
+    (void)function;
     return {s._writer.error(std::string(k_redis_string_only_store_error)), false};
 #endif
 }
@@ -7761,11 +7785,11 @@ template<typename Host, typename Logger, typename Metrics>
 template<typename Store>
 auto redis_front_end<Host, Logger, Metrics>::script_here(
     session& s, Store& store, const std::string& body, const std::vector<std::string>& keys,
-    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
-    -> std::string {
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits,
+    const std::string& function) -> std::string {
     script_run run;
     try {
-        run = script_attempt(s, store, body, keys, args, read_only, mutable_bits);
+        run = script_attempt(s, store, body, keys, args, read_only, mutable_bits, function);
     } catch (const std::exception& e) {
         return s._writer.error(std::string("ERR script failed reading its keys: ") + e.what() +
                                ", retry");
@@ -7793,8 +7817,8 @@ auto redis_front_end<Host, Logger, Metrics>::script_here(
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::cross_shard_script(
     session& s, const std::string& body, const std::vector<std::string>& keys,
-    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
-    -> std::string {
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits,
+    const std::string& function) -> std::string {
     if constexpr (!k_transactional || k_string_only_store || !k_redis_has_scripting) {
         return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
     } else {
@@ -7818,7 +7842,8 @@ auto redis_front_end<Host, Logger, Metrics>::cross_shard_script(
                 auto view = make_txn_view(coordinator, client);
                 script_run run;
                 try {
-                    run = script_attempt(s, view, body, keys, args, read_only, mutable_bits);
+                    run = script_attempt(s, view, body, keys, args, read_only, mutable_bits,
+                                         function);
                 } catch (...) {
                     if (auto failed = view.failure()) {
                         std::rethrow_exception(failed);
@@ -7885,7 +7910,7 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::run_script(
     session& s, const std::string& body, const redis_script_shebang& shebang,
     const std::vector<std::string>& keys, const std::vector<std::string>& args, bool read_only,
-    const std::optional<std::string>& mutable_bits) -> std::string {
+    const std::optional<std::string>& mutable_bits, const std::string& function) -> std::string {
     if constexpr (k_string_only_store || !k_redis_has_scripting) {
         return s._writer.error(std::string(k_redis_string_only_store_error));
     } else {
@@ -7898,11 +7923,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
             }
         }
         if (s._txn_view != nullptr) {
-            return script_here(s, *s._txn_view, shebang._body, keys, args, read_only, bits);
+            return script_here(s, *s._txn_view, shebang._body, keys, args, read_only, bits,
+                               function);
         }
         if (keys.empty()) {
             redis_script_snapshot<entry_type> none;
-            return script_here(s, none, shebang._body, keys, args, read_only, bits);
+            return script_here(s, none, shebang._body, keys, args, read_only, bits, function);
         }
         // Every key in one group runs in one entry; keys in several groups
         // run here inside a transaction (task 27).
@@ -7913,7 +7939,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
                 return s._writer.error("ERR no shard owns this key");
             }
             if (group && *group != desc->group_id()) {
-                return cross_shard_script(s, shebang._body, keys, args, read_only, bits);
+                return cross_shard_script(s, shebang._body, keys, args, read_only, bits, function);
             }
             group = desc->group_id();
         }
@@ -7924,8 +7950,14 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
                 auto r = read_local(s, k);
                 if (!r._error.empty()) {
                     if (r._forward_to) {
+                        // A function goes by name: every node has the
+                        // library once FUNCTION LOAD has answered.
                         resp_command hop;
-                        hop._argv = {"EVAL_RO", body, std::to_string(keys.size())};
+                        hop._argv = function.empty()
+                                        ? std::vector<std::string>{"EVAL_RO", body,
+                                                                   std::to_string(keys.size())}
+                                        : std::vector<std::string>{"FCALL_RO", function,
+                                                                   std::to_string(keys.size())};
                         hop._argv.insert(hop._argv.end(), keys.begin(), keys.end());
                         hop._argv.insert(hop._argv.end(), args.begin(), args.end());
                         if (auto reply = forward(s, hop, *r._forward_to)) {
@@ -7936,13 +7968,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
                 }
                 snapshot.add(k, r._entry);
             }
-            return script_here(s, snapshot, shebang._body, keys, args, true, bits);
+            return script_here(s, snapshot, shebang._body, keys, args, true, bits, function);
         }
         // The hop to a leader elsewhere carries the body and the bits.
+        // A function hops by name; the leader resolves it from its own copy
+        // of the catalog, which FUNCTION LOAD brought up to date.
         resp_command hop;
-        hop._argv = {"KYTHIRA.EXEC", std::to_string(static_cast<unsigned>(redis_command_id::eval)),
-                     bits,           "0",
-                     body,           std::to_string(keys.size())};
+        hop._argv = {"KYTHIRA.EXEC",
+                     std::to_string(static_cast<unsigned>(
+                         function.empty() ? redis_command_id::eval : redis_command_id::fcall)),
+                     bits,
+                     "0",
+                     function.empty() ? body : function,
+                     std::to_string(keys.size())};
         hop._argv.insert(hop._argv.end(), keys.begin(), keys.end());
         hop._argv.insert(hop._argv.end(), args.begin(), args.end());
         std::string error;
@@ -7977,6 +8015,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
         record._max_collection_bytes = _config._max_collection_bytes;
         record._max_collection_elements = _config._max_collection_elements;
         record._body = shebang._body;
+        record._function = function;
         record._keys = keys;
         record._args = args;
         if (_config._immutable_values) {
@@ -8016,6 +8055,525 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
         emit("redis.scripts_logged", "EVAL");
         return render_redis_reply(reply, s._writer.version());
     }
+}
+
+// ---- functions (redis-general-data-types task 28) -------------------------
+
+namespace redis_gateway_detail {
+
+/// `FUNCTION DUMP`'s payload: "KYFN", a version byte, a u32 BE library
+/// count, each library's code as u32 BE length and bytes, then the first 16
+/// hex digits of the SHA-1 of everything before them. Opaque to clients,
+/// as Redis's is; a real Redis dump is not read (it is RDB-encoded).
+inline constexpr std::string_view k_function_dump_magic = "KYFN";
+inline constexpr char k_function_dump_version = 1;
+
+inline auto function_dump(const std::vector<std::string>& codes) -> std::string {
+    std::string out(k_function_dump_magic);
+    out.push_back(k_function_dump_version);
+    const auto put_u32 = [&](std::uint32_t v) {
+        for (int i = 3; i >= 0; --i) {
+            out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFU));
+        }
+    };
+    put_u32(static_cast<std::uint32_t>(codes.size()));
+    for (const auto& c : codes) {
+        put_u32(static_cast<std::uint32_t>(c.size()));
+        out += c;
+    }
+    out += redis_script_sha1(out).substr(0, 16);
+    return out;
+}
+
+inline auto function_undump(std::string_view in) -> std::optional<std::vector<std::string>> {
+    if (in.size() < k_function_dump_magic.size() + 1 + 4 + 16 ||
+        in.substr(0, k_function_dump_magic.size()) != k_function_dump_magic ||
+        in[k_function_dump_magic.size()] != k_function_dump_version) {
+        return std::nullopt;
+    }
+    const auto body = in.substr(0, in.size() - 16);
+    if (redis_script_sha1(body).substr(0, 16) != in.substr(in.size() - 16)) {
+        return std::nullopt;
+    }
+    std::size_t at = k_function_dump_magic.size() + 1;
+    const auto get_u32 = [&](std::uint32_t& v) {
+        if (body.size() - at < 4) {
+            return false;
+        }
+        v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v = (v << 8) | static_cast<unsigned char>(body[at++]);
+        }
+        return true;
+    };
+    std::uint32_t n = 0;
+    if (!get_u32(n)) {
+        return std::nullopt;
+    }
+    std::vector<std::string> out;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        std::uint32_t len = 0;
+        if (!get_u32(len) || body.size() - at < len) {
+            return std::nullopt;
+        }
+        out.emplace_back(body.substr(at, len));
+        at += len;
+    }
+    if (at != body.size()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+}  // namespace redis_gateway_detail
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::write_libraries(session& s,
+                                                             const redis_catalog::batch& b)
+    -> std::variant<redis_catalog::apply_status, std::string> {
+    auto r = catalog().write(b);
+    if (r.index() == 1) {
+        return s._writer.error(std::get<1>(r));
+    }
+    const auto& out = std::get<0>(r);
+    if (!out._unconfirmed.empty()) {
+        std::string names;
+        for (const auto& n : out._unconfirmed) {
+            names += (names.empty() ? "" : ", ") + n;
+        }
+        _logger.log(log_level::warning,
+                    "redis functions: a change applied but these nodes did not confirm it",
+                    {{"nodes", names}, {"version", std::to_string(out._result._version)}});
+        return s._writer.error("TRYAGAIN the change applied (catalog version " +
+                               std::to_string(out._result._version) +
+                               ") but these nodes did not confirm it: " + names);
+    }
+    return out._result._status;
+}
+
+/// The library index follows the catalog (Requirement 29.2): a library is
+/// loaded into a sandbox once per catalog version that changes it, to learn
+/// its functions and flags; every node holds the same libraries because
+/// they come from the one catalog.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::refresh_functions(session& s)
+    -> std::optional<std::string> {
+#if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
+    const auto st = catalog().read(_config._catalog_max_age);
+    if (!st) {
+        return s._writer.error("ERR this cluster has no catalog yet (KYTHIRA.FORMAT UPGRADE " +
+                               std::to_string(redis_catalog::k_redis_catalog_level) + ")");
+    }
+    std::lock_guard lock(_functions_mu);
+    if (st->_version == _functions_version && _functions_version != 0) {
+        return std::nullopt;
+    }
+    lua_script_limits limits;
+    limits.instruction_budget = _config._script_instruction_budget;
+    limits.memory_cap = static_cast<std::size_t>(_config._script_memory_cap);
+    limits.wall_time = _config._script_time_limit;
+    std::map<std::string, redis_function_library> libraries;
+    std::map<std::string, std::string> owner;
+    for (const auto& [name, code] : st->list(redis_catalog::section::library)) {
+        // A library that loaded once loads again unchanged; keep the parse.
+        if (auto it = _libraries.find(name); it != _libraries.end() && it->second._code == code) {
+            libraries.emplace(name, it->second);
+        } else {
+            auto loaded = load_redis_function_library(code, limits, _config._redis_compat_version);
+            if (auto* e = std::get_if<std::string>(&loaded)) {
+                _logger.log(log_level::error, "redis functions: a catalog library does not load",
+                            {{"library", name}, {"error", *e}});
+                continue;
+            }
+            libraries.emplace(name, std::move(std::get<redis_function_library>(loaded)));
+        }
+        // Function names match without case, as in Redis.
+        for (const auto& f : libraries.at(name)._functions) {
+            owner.emplace(redis_gateway_detail::lower_text(f._name), name);
+        }
+    }
+    _libraries = std::move(libraries);
+    _function_owner = std::move(owner);
+    _functions_version = st->_version;
+    return std::nullopt;
+#else
+    return s._writer.error("ERR unknown command 'FUNCTION'");
+#endif
+}
+
+/// `FUNCTION ...` (Requirement 29.1). Libraries live in the catalog's
+/// `library` section, by name, as the code the client loaded; a write
+/// replies once every node has the new catalog version, so the next
+/// `FCALL` anywhere sees it (29.2).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_function(session& s, const resp_command& cmd)
+    -> std::string {
+#if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
+    if constexpr (k_string_only_store) {
+        return unknown_command(s, cmd);
+    } else {
+        if (!_config._scripting) {
+            return unknown_command(s, cmd);
+        }
+        const auto& a = cmd._argv;
+        if (a.size() < 2) {
+            return s._writer.error("ERR wrong number of arguments for 'function' command");
+        }
+        if (auto e = authorize(s, "FUNCTION", {})) {
+            return *e;
+        }
+        const auto sub = resp_to_upper(a[1]);
+        const auto wrong = [&] {
+            return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
+                                   redis_gateway_detail::lower_text(a[1]) +
+                                   "'. Try FUNCTION HELP.");
+        };
+        if (sub == "HELP") {
+            std::vector<std::string> lines;
+            const std::string list_help = "    Return general information on all the libraries.";
+            for (const auto* l :
+                 {"FUNCTION <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                  "LOAD [REPLACE] <FUNCTION CODE>", "    Create a new library with the given code.",
+                  "DELETE <LIBRARY NAME>", "    Delete the given library.",
+                  "LIST [LIBRARYNAME PATTERN] [WITHCODE]", list_help.c_str(), "FLUSH [ASYNC|SYNC]",
+                  "    Delete all the libraries.", "DUMP",
+                  "    Return a serialized payload representing the current libraries.",
+                  "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]",
+                  "    Restore the libraries represented by the given payload.", "STATS",
+                  "    Return information about the current function running.", "KILL",
+                  "    Kill the current running function.", "HELP", "    Print this help."}) {
+                lines.push_back(s._writer.simple_string(l));
+            }
+            return s._writer.array(lines);
+        }
+        if (sub == "KILL") {
+            if (a.size() != 2) {
+                return wrong();
+            }
+            std::lock_guard lock(_scripts_mu);
+            if (_running_scripts.empty()) {
+                return s._writer.error("NOTBUSY No scripts in execution right now.");
+            }
+            for (const auto& flag : _running_scripts) {
+                flag->store(true, std::memory_order_relaxed);
+            }
+            return s._writer.simple_string("OK");
+        }
+        if (auto e = refresh_functions(s)) {
+            return *e;
+        }
+        lua_script_limits limits;
+        limits.instruction_budget = _config._script_instruction_budget;
+        limits.memory_cap = static_cast<std::size_t>(_config._script_memory_cap);
+        limits.wall_time = _config._script_time_limit;
+        if (sub == "LOAD") {
+            if (a.size() != 3 && (a.size() != 4 || resp_to_upper(a[2]) != "REPLACE")) {
+                return wrong();
+            }
+            const bool replace = a.size() == 4;
+            const auto& code = a.back();
+            auto loaded = load_redis_function_library(code, limits, _config._redis_compat_version);
+            if (auto* e = std::get_if<std::string>(&loaded)) {
+                return s._writer.error(*e);
+            }
+            auto& lib = std::get<redis_function_library>(loaded);
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                redis_catalog::batch b;
+                {
+                    std::lock_guard lock(_functions_mu);
+                    if (!replace && _libraries.contains(lib._name)) {
+                        return s._writer.error("ERR Library '" + lib._name + "' already exists");
+                    }
+                    for (const auto& f : lib._functions) {
+                        if (auto it =
+                                _function_owner.find(redis_gateway_detail::lower_text(f._name));
+                            it != _function_owner.end() && it->second != lib._name) {
+                            return s._writer.error("ERR Function " + f._name + " already exists");
+                        }
+                    }
+                    b._expect = _functions_version;
+                }
+                b._ops.emplace_back(
+                    redis_catalog::put_op{redis_catalog::section::library, lib._name, code});
+                audit(s, "FUNCTION", "LOAD " + lib._name);
+                auto r = write_libraries(s, b);
+                if (auto* e = std::get_if<std::string>(&r)) {
+                    return *e;
+                }
+                if (std::get<redis_catalog::apply_status>(r) !=
+                    redis_catalog::apply_status::conflict) {
+                    return s._writer.bulk(lib._name);
+                }
+                // Another change landed first: check again against it.
+                if (auto e = refresh_functions(s)) {
+                    return *e;
+                }
+            }
+            return s._writer.error("TRYAGAIN the function libraries kept changing, retry");
+        }
+        if (sub == "DELETE") {
+            if (a.size() != 3) {
+                return wrong();
+            }
+            {
+                std::lock_guard lock(_functions_mu);
+                if (!_libraries.contains(a[2])) {
+                    return s._writer.error("ERR Library not found");
+                }
+            }
+            redis_catalog::batch b;
+            b._ops.emplace_back(redis_catalog::delete_op{redis_catalog::section::library, a[2]});
+            audit(s, "FUNCTION", "DELETE " + a[2]);
+            auto r = write_libraries(s, b);
+            if (auto* e = std::get_if<std::string>(&r)) {
+                return *e;
+            }
+            return s._writer.simple_string("OK");
+        }
+        if (sub == "FLUSH") {
+            if (a.size() > 3 || (a.size() == 3 && resp_to_upper(a[2]) != "ASYNC" &&
+                                 resp_to_upper(a[2]) != "SYNC")) {
+                return s._writer.error("ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
+            }
+            redis_catalog::batch b;
+            b._ops.emplace_back(redis_catalog::clear_op{redis_catalog::section::library});
+            audit(s, "FUNCTION", "FLUSH");
+            auto r = write_libraries(s, b);
+            if (auto* e = std::get_if<std::string>(&r)) {
+                return *e;
+            }
+            return s._writer.simple_string("OK");
+        }
+        if (sub == "LIST") {
+            std::optional<std::string> pattern;
+            bool with_code = false;
+            for (std::size_t i = 2; i < a.size(); ++i) {
+                const auto opt = resp_to_upper(a[i]);
+                if (opt == "WITHCODE" && !with_code) {
+                    with_code = true;
+                } else if (opt == "LIBRARYNAME" && !pattern && i + 1 < a.size()) {
+                    pattern = a[++i];
+                } else {
+                    return s._writer.error("ERR Unknown argument " + a[i]);
+                }
+            }
+            std::vector<std::string> out;
+            std::lock_guard lock(_functions_mu);
+            for (const auto& [name, lib] : _libraries) {
+                if (pattern && !redis_glob_match(*pattern, name)) {
+                    continue;
+                }
+                std::vector<std::string> functions;
+                for (const auto& f : lib._functions) {
+                    std::vector<std::string> flags;
+                    for (const auto& n : redis_function_flag_names(f._flags)) {
+                        flags.push_back(s._writer.bulk(n));
+                    }
+                    functions.push_back(s._writer.map({{"name", s._writer.bulk(f._name)},
+                                                       {"description", s._writer.null()},
+                                                       {"flags", s._writer.array(flags)}}));
+                }
+                std::vector<std::pair<std::string, std::string>> entry{
+                    {"library_name", s._writer.bulk(name)},
+                    {"engine", s._writer.bulk("LUA")},
+                    {"functions", s._writer.array(functions)}};
+                if (with_code) {
+                    entry.emplace_back("library_code", s._writer.bulk(lib._code));
+                }
+                out.push_back(s._writer.map(entry));
+            }
+            return s._writer.array(out);
+        }
+        if (sub == "DUMP") {
+            if (a.size() != 2) {
+                return wrong();
+            }
+            std::vector<std::string> codes;
+            std::lock_guard lock(_functions_mu);
+            for (const auto& [name, lib] : _libraries) {
+                codes.push_back(lib._code);
+            }
+            return s._writer.bulk(redis_gateway_detail::function_dump(codes));
+        }
+        if (sub == "RESTORE") {
+            if (a.size() != 3 && a.size() != 4) {
+                return wrong();
+            }
+            std::string policy = a.size() == 4 ? resp_to_upper(a[3]) : "APPEND";
+            if (policy != "APPEND" && policy != "REPLACE" && policy != "FLUSH") {
+                return s._writer.error(
+                    "ERR Wrong restore policy given, value should be either "
+                    "FLUSH, APPEND or REPLACE.");
+            }
+            const auto codes = redis_gateway_detail::function_undump(a[2]);
+            if (!codes) {
+                return s._writer.error("ERR payload version or checksum are wrong");
+            }
+            std::vector<redis_function_library> incoming;
+            for (const auto& c : *codes) {
+                auto loaded = load_redis_function_library(c, limits, _config._redis_compat_version);
+                if (auto* e = std::get_if<std::string>(&loaded)) {
+                    return s._writer.error(*e);
+                }
+                incoming.push_back(std::move(std::get<redis_function_library>(loaded)));
+            }
+            redis_catalog::batch b;
+            {
+                std::lock_guard lock(_functions_mu);
+                // The libraries after the restore, to check function names
+                // are still unique across them.
+                std::map<std::string, std::vector<redis_function_info>> after;
+                if (policy != "FLUSH") {
+                    for (const auto& [name, lib] : _libraries) {
+                        after[name] = lib._functions;
+                    }
+                }
+                for (const auto& lib : incoming) {
+                    if (policy == "APPEND" && after.contains(lib._name)) {
+                        return s._writer.error("ERR Library " + lib._name + " already exists");
+                    }
+                    after[lib._name] = lib._functions;
+                }
+                std::set<std::string> seen;
+                for (const auto& [name, functions] : after) {
+                    for (const auto& f : functions) {
+                        if (!seen.insert(redis_gateway_detail::lower_text(f._name)).second) {
+                            return s._writer.error("ERR Function " + f._name + " already exists");
+                        }
+                    }
+                }
+                b._expect = _functions_version;
+            }
+            if (policy == "FLUSH") {
+                b._ops.emplace_back(redis_catalog::clear_op{redis_catalog::section::library});
+            }
+            for (const auto& lib : incoming) {
+                b._ops.emplace_back(
+                    redis_catalog::put_op{redis_catalog::section::library, lib._name, lib._code});
+            }
+            audit(s, "FUNCTION", "RESTORE " + policy);
+            auto r = write_libraries(s, b);
+            if (auto* e = std::get_if<std::string>(&r)) {
+                return *e;
+            }
+            if (std::get<redis_catalog::apply_status>(r) == redis_catalog::apply_status::conflict) {
+                return s._writer.error("TRYAGAIN the function libraries changed meanwhile, retry");
+            }
+            return s._writer.simple_string("OK");
+        }
+        if (sub == "STATS") {
+            if (a.size() != 2) {
+                return wrong();
+            }
+            std::size_t functions = 0;
+            std::size_t libraries = 0;
+            {
+                std::lock_guard lock(_functions_mu);
+                libraries = _libraries.size();
+                for (const auto& [name, lib] : _libraries) {
+                    functions += lib._functions.size();
+                }
+            }
+            const auto lua = s._writer.map(
+                {{"libraries_count", s._writer.integer(static_cast<std::int64_t>(libraries))},
+                 {"functions_count", s._writer.integer(static_cast<std::int64_t>(functions))}});
+            return s._writer.map(
+                {{"running_script", s._writer.null()}, {"engines", s._writer.map({{"LUA", lua}})}});
+        }
+        return wrong();
+    }
+#else
+    return unknown_command(s, cmd);
+#endif
+}
+
+/// `FCALL function numkeys key... arg...` and `FCALL_RO` (Requirement
+/// 29.3): the function's library body runs as a script does, by the same
+/// split (one group in the log, several in a transaction, read-only and
+/// keyless here); a logged entry carries the library's code and the
+/// function's name, so apply() needs no catalog.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_fcall(session& s, redis_command_id id,
+                                                          const resp_command& cmd) -> std::string {
+    if constexpr (k_string_only_store || !k_redis_has_scripting) {
+        return unknown_command(s, cmd);
+    } else {
+        if (!_config._scripting) {
+            return unknown_command(s, cmd);
+        }
+        const auto& a = cmd._argv;
+        if (a.size() < 3) {
+            return s._writer.error("ERR wrong number of arguments for '" +
+                                   redis_gateway_detail::lower_text(a[0]) + "' command");
+        }
+        const auto n = redis_string_detail::parse_int64(a[2]);
+        if (!n) {
+            return s._writer.error("ERR value is not an integer or out of range");
+        }
+        if (*n < 0) {
+            return s._writer.error("ERR Number of keys can't be negative");
+        }
+        if (static_cast<std::uint64_t>(*n) > a.size() - 3) {
+            return s._writer.error("ERR Number of keys can't be greater than number of args");
+        }
+        const auto split = a.begin() + 3 + static_cast<std::ptrdiff_t>(*n);
+        const std::vector<std::string> keys(a.begin() + 3, split);
+        const std::vector<std::string> args(split, a.end());
+        return run_function(s, a[1], keys, args, id == redis_command_id::fcall_ro, std::nullopt);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_function(
+    session& s, const std::string& name, const std::vector<std::string>& keys,
+    const std::vector<std::string>& args, bool ro_command,
+    const std::optional<std::string>& mutable_bits) -> std::string {
+    if (auto e = refresh_functions(s)) {
+        return *e;
+    }
+    redis_script_shebang shebang;
+    // The name as the library registered it, which the sandbox looks up.
+    std::string registered;
+    {
+        std::lock_guard lock(_functions_mu);
+        const auto lower = redis_gateway_detail::lower_text(name);
+        auto owner = _function_owner.find(lower);
+        if (owner == _function_owner.end()) {
+            return s._writer.error("ERR Function not found");
+        }
+        const auto& lib = _libraries.at(owner->second);
+        std::uint8_t flags = 0;
+        for (const auto& f : lib._functions) {
+            if (redis_gateway_detail::lower_text(f._name) == lower) {
+                flags = f._flags;
+                registered = f._name;
+            }
+        }
+        shebang._present = true;
+        shebang._no_writes = (flags & redis_function_flag::no_writes) != 0;
+        shebang._allow_oom = (flags & redis_function_flag::allow_oom) != 0;
+        shebang._allow_stale = (flags & redis_function_flag::allow_stale) != 0;
+        shebang._no_cluster = (flags & redis_function_flag::no_cluster) != 0;
+        shebang._allow_cross_slot_keys = (flags & redis_function_flag::allow_cross_slot_keys) != 0;
+        shebang._body = lib._body;
+    }
+    if (shebang._no_cluster) {
+        return s._writer.error("ERR Can not run function on cluster, 'no-cluster' flag is set.");
+    }
+    if (ro_command && !shebang._no_writes) {
+        return s._writer.error("ERR Can not execute a script with write flag using *_ro command.");
+    }
+    const bool read_only = ro_command || shebang._no_writes;
+    if (!mutable_bits) {
+        std::vector<std::string_view> views(keys.begin(), keys.end());
+        if (auto e = authorize(s, ro_command ? "FCALL_RO" : "FCALL", views,
+                               read_only ? redis_key_access::read
+                                         : redis_key_access::read | redis_key_access::write)) {
+            return *e;
+        }
+    }
+    ++_stats._functions_called;
+    return run_script(s, {}, shebang, keys, args, read_only, mutable_bits, registered);
 }
 
 }  // namespace kythira
