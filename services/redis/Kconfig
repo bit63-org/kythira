@@ -149,8 +149,10 @@ config REDIS_GATEWAY_CLUSTER
 	  that will not connect to a non-cluster endpoint (redis-py
 	  RedisCluster, go-redis ClusterClient, Lettuce cluster). Kythira
 	  needs none of it to scale. The mode stays off until a node asks
-	  for it. See .kiro/specs/redis-general-data-types/ task 32 and
-	  doc/redis-gateway.md.
+	  for it. Also carries the slot keyspace (KYTHIRA_REDIS_KEYSPACE=
+	  slot) and, with transactions on the in-memory store, keyspace
+	  migration (KYTHIRA.KEYSPACE MIGRATE). See .kiro/specs/
+	  redis-general-data-types/ tasks 32-33 and doc/redis-gateway.md.
 
 config REDIS_GATEWAY_PUBSUB
 	bool "Pub/sub in redis_gateway_node (SUBSCRIBE, PSUBSCRIBE, PUBLISH, ...)"

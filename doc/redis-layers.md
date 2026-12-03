@@ -496,6 +496,36 @@ Each layout change is a sequence of the steps above, checked between each:
 The in-process test `redis_layer_migration_test` evacuates a founding data
 node onto a joined one under writes, releases it, and brings it back.
 
+## Phase 2 features across the layers
+
+Each phase 2 feature (Requirement 26.2) runs its parts on the layer that
+holds what the part needs. Each one also works co-located, where one
+process holds all three roles. The table below says where each part
+runs. *Gateway* is the layer holding the client's connection. *Front
+end* runs the command logic. *Data* nodes hold group replicas, including
+the catalog group's (format level 4).
+
+| Feature (Kconfig) | Gateway | Front end | Data nodes |
+|---|---|---|---|
+| Blocking list commands (`CONFIG_REDIS_GATEWAY_BLOCKING`) | Parks the client's connection until a pop answers or its timeout ends | Holds a key watch with each key's group leader (`KYTHIRA.DATA WATCH`, leased) and proposes the pop when woken (`KYTHIRA.DATA WOKEN`) | The leader keeps the watch table in memory and wakes the front end on any committed write to a watched key |
+| Scripts with every key in one group (`CONFIG_REDIS_GATEWAY_SCRIPTING`) | Nothing | Checks the declared keys and proposes one `script` record carrying the body | Every replica runs the script inside `apply()` (format level 5) |
+| Cross-shard, read-only and keyless scripts | Nothing | Runs the script once, in a sandbox, inside a transaction when it spans groups; holds the per-front-end `EVALSHA` cache and answers `SCRIPT KILL` | Serve the transaction's reads and writes as for `MULTI`/`EXEC` |
+| Functions | Nothing | Reads the libraries from the catalog and runs `FCALL` as `EVAL` | The catalog group holds the libraries; a writing `FCALL` in one group is a logged script |
+| Classic pub/sub (`CONFIG_REDIS_GATEWAY_PUBSUB`) | Holds subscriptions, delivers, and sends each `PUBLISH` to every other gateway it knows | Nothing | Nothing |
+| Sharded pub/sub | Holds subscriptions and registers each channel with its group's leader (leased) | Forwards `SPUBLISH` to the channel's leader | The leader keeps the registrations in memory and queues each message for every registered gateway |
+| Keyspace notifications | Delivers them like any classic or shard message | Nothing | The leader of a key's group raises its events after the write commits, from the log record and its reply. The setting lives in the catalog |
+| Replicated ACL (`CONFIG_REDIS_GATEWAY_REPLICATED_ACL`) | Checks `AUTH` and permissions against its loaded copy; disconnects subscribers a change revokes | The same, for the commands it runs | The catalog group holds the users. `ACL SETUSER` replies once every node it knows has the new version |
+| Cluster mode (`CONFIG_REDIS_GATEWAY_CLUSTER`) | Answers `CLUSTER`, `READONLY`, `READWRITE` and `ASKING`, and applies the one-slot rule | Answers `-MOVED` for a slot whose leader is elsewhere | In the slot keyspace, each group owns a slot range |
+| Keyspace migration | Nothing | Runs both keyspaces' hosts (empty on a front end without data), moves each key a command names before running it, and checks the catalog before each command when it holds no data | Hold both keyspaces' groups. Each node's copier moves the keys of the source groups it leads, and the cut-over destroys the source's groups |
+
+Front ends without data reach the catalog through the data nodes
+(`KYTHIRA.DATA CATALOG`) and keep a copy at most 250 ms old. A catalog
+write waits only for the peers the writing node knows, so the replicated
+ACL, functions and `notify-keyspace-events` reach such a front end
+within that age. Phase 2 adds no new secret. The internal secret or
+layer identity that already authenticates `KYTHIRA.DATA` and
+`KYTHIRA.TXN` covers every call in the table.
+
 ## Co-located baseline
 
 Requirement 24.4 says the layer work must not make a co-located node slower
