@@ -232,6 +232,7 @@ struct options {
     /// The slot keyspace: groups 1 and 2 cut at slot 8192, keys routed by
     /// slot and kept in routing order.
     kythira::redis_keyspace keyspace = kythira::redis_keyspace::ordered;
+    bool redirects = false;
 };
 
 /// Three data nodes with co-located gateways, two data groups and a
@@ -280,6 +281,7 @@ public:
             cfg._cluster_compat_mode = opt.cluster_mode;
             cfg._cluster_announce = opt.announce;
             cfg._keyspace = opt.keyspace;
+            cfg._cluster_redirects = opt.redirects;
             {
                 cfg._catalog = _catalogs[id - 1];
                 cfg._catalog_peers = [this, id] {
@@ -653,4 +655,35 @@ BOOST_AUTO_TEST_CASE(the_slot_keyspace, *boost::unit_test::timeout(240)) {
     BOOST_CHECK_EQUAL(farm->call({"EXISTS", "app:0"}), integer(0));
     BOOST_CHECK_EQUAL(farm->call({"GET", "web:1"}), bulk("vweb:1"));
     BOOST_CHECK(has(ops->call({"KYTHIRA.USAGE", "web:"}), "ordered keyspace"));
+}
+
+// Redirects on (Requirement 34.4): a gateway answers -MOVED for a slot
+// another node leads, naming that node's gateway, and serves it after
+// ASKING and on a READONLY connection to a replica.
+BOOST_AUTO_TEST_CASE(moved_names_the_leaders_gateway, *boost::unit_test::timeout(180)) {
+    cluster c(options{.keyspace = kythira::redis_keyspace::slot, .redirects = true});
+    namespace rc = kythira::redis_cluster;
+    const std::string key = "foo";  // slot 12182: group 2
+    const auto slot = std::to_string(rc::key_slot(key));
+    const auto leader = c.leader_of(2);
+    BOOST_REQUIRE_NE(leader, 0U);
+    const node_id_t other = leader % k_nodes + 1;
+    auto at_leader = c.client(leader);
+    BOOST_CHECK_EQUAL(at_leader->call({"SET", key, "v"}), "+OK\r\n");
+    auto elsewhere = c.client(other);
+    const auto moved = "-MOVED " + slot + " 127.0.0.1:" + std::to_string(c.port(leader)) + "\r\n";
+    BOOST_CHECK_EQUAL(elsewhere->call({"GET", key}), moved);
+    BOOST_CHECK_EQUAL(elsewhere->call({"SET", key, "w"}), moved);
+    // ASKING serves the next command here, once.
+    BOOST_CHECK_EQUAL(elsewhere->call({"ASKING"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(elsewhere->call({"GET", key}), bulk("v"));
+    BOOST_CHECK_EQUAL(elsewhere->call({"GET", key}), moved);
+    // A replica's gateway serves reads on a READONLY connection.
+    BOOST_CHECK_EQUAL(elsewhere->call({"READONLY"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(elsewhere->call({"GET", key}), bulk("v"));
+    BOOST_CHECK_EQUAL(elsewhere->call({"SET", key, "w"}), moved);
+    BOOST_CHECK_EQUAL(elsewhere->call({"READWRITE"}), "+OK\r\n");
+    // Commands without keys are served anywhere.
+    BOOST_CHECK_EQUAL(elsewhere->call({"PING"}), "+PONG\r\n");
+    BOOST_CHECK(starts(elsewhere->call({"DBSIZE"}), ":"));
 }

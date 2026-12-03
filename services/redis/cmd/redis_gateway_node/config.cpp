@@ -1110,6 +1110,15 @@ auto from_env() -> node_options {
             cut = redis_slot_boundary(static_cast<std::uint16_t>(slot));
         }
     }
+    g._cluster_redirects = to_bool("KYTHIRA_REDIS_CLUSTER_REDIRECTS",
+                                   get_opt("KYTHIRA_REDIS_CLUSTER_REDIRECTS", "off"));
+    if (g._cluster_redirects && g._keyspace != redis_keyspace::slot) {
+        // Over the ordered keyspace every gateway owns every slot, so there
+        // is never another gateway to redirect to.
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_REDIRECTS=on needs "
+            "KYTHIRA_REDIS_KEYSPACE=slot");
+    }
     if (g._transactions && o._cache._persistence == cache_persistence::file) {
         // The disk-backed cache's state machine is not wrapped for
         // transactions (its chunk-referencing snapshots are untested under
@@ -1316,6 +1325,7 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_CLUSTER_ANNOUNCE   host:port CLUSTER SLOTS names [the advertised]\n"
            "  KYTHIRA_REDIS_CLUSTER_CROSS_SLOT deny | allow multi-key across slots   [deny]\n"
            "  KYTHIRA_REDIS_KEYSPACE    ordered | slot (route keys by hash slot)     [ordered]\n"
+           "  KYTHIRA_REDIS_CLUSTER_REDIRECTS  on: -MOVED to the slot leader's gateway [off]\n"
            "  KYTHIRA_REDIS_READ_CONSISTENCY   leader | any_replica | linearizable    [leader]\n"
            "  KYTHIRA_REDIS_TRANSACTIONS       MSET/MGET/multi-key DEL/MULTI as transactions "
            "[off]\n"
