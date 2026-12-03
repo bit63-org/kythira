@@ -333,6 +333,8 @@ is extended as the rest land.
   - `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` via leader fan-out;
     `notify-keyspace-events` in the catalog; leader-only emission
     including sweep and eviction events; zero cost when off
+  - Sharded half done: `SSUBSCRIBE`/`SUNSUBSCRIBE`/`SPUBLISH` and `PUBSUB
+    SHARDCHANNELS|SHARDNUMSUB` (31.4); keyspace notifications remain
   - _Requirements: 31.4, 32.1-32.4_
 
 - [ ] 31. Replicated ACL
