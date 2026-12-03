@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -492,6 +493,60 @@ void check_data(resp_client& c, int n) {
     BOOST_CHECK(ttl.starts_with(":9") || ttl.starts_with(":1000"));
 }
 
+/// The bulk strings of a flat RESP array reply, from `at`; `at` ends past
+/// the array.
+auto bulk_array(const std::string& r, std::size_t& at) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    BOOST_REQUIRE(r.size() > at && r[at] == '*');
+    auto eol = r.find("\r\n", at);
+    const auto n = std::stoul(r.substr(at + 1, eol - at - 1));
+    at = eol + 2;
+    for (std::size_t i = 0; i < n; ++i) {
+        BOOST_REQUIRE(r[at] == '$');
+        eol = r.find("\r\n", at);
+        const auto len = std::stoul(r.substr(at + 1, eol - at - 1));
+        out.push_back(r.substr(eol + 2, len));
+        at = eol + 2 + len + 2;
+    }
+    return out;
+}
+
+/// One SCAN call: the next cursor, and the keys it returned.
+auto scan_once(resp_client& c, const std::string& cursor)
+    -> std::pair<std::string, std::vector<std::string>> {
+    const auto r = c.call({"SCAN", cursor, "COUNT", "3"});
+    BOOST_REQUIRE(r.starts_with("*2\r\n"));
+    std::size_t at = 4;
+    auto eol = r.find("\r\n", at);
+    const auto len = std::stoul(r.substr(at + 1, eol - at - 1));
+    auto next = r.substr(eol + 2, len);
+    at = eol + 2 + len + 2;
+    return {std::move(next), bulk_array(r, at)};
+}
+
+/// The keys `write_data` wrote, plus `extra`.
+auto data_keys(int n, std::initializer_list<std::string> extra = {}) -> std::set<std::string> {
+    std::set<std::string> out{"h", "l", "ttl"};
+    for (int i = 0; i < n; ++i) {
+        out.insert("k" + std::to_string(i));
+    }
+    out.insert(extra.begin(), extra.end());
+    return out;
+}
+
+/// A whole SCAN walk, from `cursor`, adding what it returns to `seen`.
+void scan_rest(resp_client& c, std::string cursor, std::set<std::string>& seen) {
+    for (int calls = 0; calls < 1000; ++calls) {
+        auto [next, keys] = scan_once(c, cursor);
+        seen.insert(keys.begin(), keys.end());
+        if (next == "0") {
+            return;
+        }
+        cursor = std::move(next);
+    }
+    BOOST_FAIL("SCAN did not finish");
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(a_cluster_migrates_to_the_slot_keyspace_and_back,
@@ -571,8 +626,31 @@ BOOST_AUTO_TEST_CASE(an_aborted_migration_keeps_serving_and_resumes,
     BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
 
+    // With keys in both keyspaces, the whole-keyspace commands read both:
+    // each key once from KEYS, every key from a SCAN walk, all in DBSIZE.
+    const auto want = data_keys(n);
+    BOOST_CHECK_GT(c.keys_in(ks::slot, 1), 0u);
+    BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), ":" + std::to_string(want.size()) + "\r\n");
+    std::size_t at = 0;
+    const auto listed = bulk_array(ops->call({"KEYS", "*"}), at);
+    BOOST_CHECK_EQUAL(listed.size(), want.size());
+    BOOST_CHECK(std::set<std::string>(listed.begin(), listed.end()) == want);
+    std::set<std::string> seen;
+    scan_rest(*farm, "0", seen);
+    BOOST_CHECK(seen == want);
+    BOOST_CHECK(farm->call({"RANDOMKEY"}).starts_with("$"));
+
+    // A walk started mid-copy and finished after the cut-over still sees
+    // every key, though the keyspace it began in is gone.
+    auto [cursor, first] = scan_once(*farm, "0");
+    std::set<std::string> across(first.begin(), first.end());
+    BOOST_REQUIRE_NE(cursor, "0");
+
     BOOST_REQUIRE_EQUAL(ops->call({"KYTHIRA.KEYSPACE", "MIGRATE", "TO", "slot"}), "+OK\r\n");
     BOOST_REQUIRE(c.finish(ks::slot));
+    scan_rest(*farm, cursor, across);
+    BOOST_CHECK(across == want);
+    BOOST_CHECK_EQUAL(farm->call({"DBSIZE"}), ":" + std::to_string(want.size()) + "\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k4"}), "$1\r\nw\r\n");
     BOOST_CHECK_EQUAL(farm->call({"GET", "k5"}), "$2\r\nv5\r\n");
     BOOST_CHECK_EQUAL(farm->call({"HGET", "h", "f1"}), "$1\r\na\r\n");

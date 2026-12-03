@@ -1878,19 +1878,23 @@ auto redis_front_end<Host, Logger, Metrics>::handle_del(session& s, const resp_c
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_dbsize(session& s) -> std::string {
     std::uint64_t keys = 0;
-    std::string from;
     const redis_scan_filter all;
-    for (;;) {
-        std::string error;
-        auto page = fetch_page(s, from, std::nullopt, 0, 0, all, error);
-        if (!page) {
-            return error;
+    // Mid-migration both keyspaces count (task 33); a key moving between
+    // the two reads may count twice or not at all.
+    for (const auto ks : walked_keyspaces()) {
+        std::string from;
+        for (;;) {
+            std::string error;
+            auto page = fetch_page(s, from, std::nullopt, 0, 0, all, error, ks);
+            if (!page) {
+                return error;
+            }
+            keys += page->_approximate_keys;
+            if (!page->_range_end || *page->_range_end <= from) {
+                break;
+            }
+            from = *page->_range_end;
         }
-        keys += page->_approximate_keys;
-        if (!page->_range_end || *page->_range_end <= from) {
-            break;
-        }
-        from = *page->_range_end;
     }
     return s._writer.integer(static_cast<std::int64_t>(keys));
 }
@@ -2055,21 +2059,23 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
         std::uint64_t all_keys = 0;
         std::uint64_t all_expiring = 0;
         bool whole = true;
-        std::string from;
         const redis_scan_filter none;
-        for (;;) {
-            std::string error;
-            auto page = fetch_page(s, from, std::nullopt, 0, 0, none, error);
-            if (!page) {
-                whole = false;
-                break;
+        for (const auto ks : walked_keyspaces()) {
+            std::string from;
+            while (whole) {
+                std::string error;
+                auto page = fetch_page(s, from, std::nullopt, 0, 0, none, error, ks);
+                if (!page) {
+                    whole = false;
+                    break;
+                }
+                all_keys += page->_approximate_keys;
+                all_expiring += page->_expiring_keys;
+                if (!page->_range_end || *page->_range_end <= from) {
+                    break;
+                }
+                from = *page->_range_end;
             }
-            all_keys += page->_approximate_keys;
-            all_expiring += page->_expiring_keys;
-            if (!page->_range_end || *page->_range_end <= from) {
-                break;
-            }
-            from = *page->_range_end;
         }
         if (!whole) {
             all_keys = keys;
@@ -6924,9 +6930,20 @@ auto redis_front_end<Host, Logger, Metrics>::fetch_page(session& s, const std::s
                                                         const std::optional<std::string>& to,
                                                         std::size_t count, std::size_t skip,
                                                         const redis_scan_filter& filter,
-                                                        std::string& error)
+                                                        std::string& error,
+                                                        std::optional<redis_keyspace> keyspace)
     -> std::optional<redis_scan_page> {
     const bool any_replica = _config._read_consistency == redis_read_consistency::any_replica;
+    // With both keyspaces' hosts on the node a page names its keyspace, here
+    // and to the peer that answers it (task 33); a node with one host pages
+    // the host it has, as before.
+    auto* host = keyspace ? data_of(*keyspace) : &data();
+    if (host == nullptr) {
+        error = s._writer.error("ERR keyspace " + std::string(redis_keyspace_name(*keyspace)) +
+                                " is not served here, retry");
+        return std::nullopt;
+    }
+    auto& d = *host;
     const auto& identity = *s._identity;
     const auto keep = [&](const std::string& key, redis_value_type type) {
         return redis_gateway_detail::scan_verdict(identity, filter, key, type);
@@ -6934,15 +6951,20 @@ auto redis_front_end<Host, Logger, Metrics>::fetch_page(session& s, const std::s
     const auto deadline = std::chrono::steady_clock::now() + _config._command_timeout;
     std::string last = "no reachable leader for the key's shard";
     for (;;) {
-        auto outcome = data().page(from, to, count, skip, any_replica, now_ms(), keep);
+        auto outcome = d.page(from, to, count, skip, any_replica, now_ms(), keep);
         if (outcome._status == redis_data_status::ok) {
             return std::move(outcome._page);
         }
-        if (outcome._leader && *outcome._leader != data().self()) {
-            auto reply = forward_argv({"KYTHIRA.DATA", "PAGE", from, to ? "1" : "0",
-                                       to.value_or(""), std::to_string(count), std::to_string(skip),
-                                       filter._pattern, filter._type, identity._user},
-                                      *outcome._leader, "KYTHIRA.DATA");
+        if (outcome._leader && *outcome._leader != d.self()) {
+            std::vector<std::string> argv{
+                "KYTHIRA.DATA",       "PAGE",          from,
+                to ? "1" : "0",       to.value_or(""), std::to_string(count),
+                std::to_string(skip), filter._pattern, filter._type,
+                identity._user};
+            if (_other_data) {
+                argv.emplace_back(redis_keyspace_name(d.keyspace()));
+            }
+            auto reply = forward_argv(argv, *outcome._leader, "KYTHIRA.DATA");
             if (reply) {
                 auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
                 using kind = redis_gateway_detail::peer_reply::kind;
@@ -6983,8 +7005,22 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_page(session& s,
     if (a.size() == 9 && resp_to_upper(a[1]) == "USAGE") {
         return handle_internal_usage(s, cmd);
     }
-    if (a.size() != 10 || resp_to_upper(a[1]) != "PAGE" || (a[3] != "0" && a[3] != "1")) {
+    if ((a.size() != 10 && a.size() != 11) || resp_to_upper(a[1]) != "PAGE" ||
+        (a[3] != "0" && a[3] != "1")) {
         return s._writer.error("ERR syntax error");
+    }
+    // The 11th argument names the keyspace's host to page, from a node
+    // running both (task 33).
+    auto* host = &data();
+    if (a.size() == 11) {
+        const auto ks = parse_redis_keyspace(a[10]);
+        if (!ks) {
+            return s._writer.error("ERR syntax error");
+        }
+        host = data_of(*ks);
+        if (host == nullptr) {
+            return s._writer.error("ERR keyspace " + a[10] + " is not served here, retry");
+        }
     }
     const auto count = redis_string_detail::parse_u64(a[5]);
     const auto skip = redis_string_detail::parse_u64(a[6]);
@@ -7000,7 +7036,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_page(session& s,
         return redis_gateway_detail::scan_verdict(*identity, filter, key, type);
     };
     const std::optional<std::string> to = a[3] == "1" ? std::optional(a[4]) : std::nullopt;
-    auto outcome = data().page(
+    auto outcome = host->page(
         a[2], to, static_cast<std::size_t>(*count), static_cast<std::size_t>(*skip),
         _config._read_consistency == redis_read_consistency::any_replica, now_ms(), keep);
     if (outcome._status != redis_data_status::ok) {
@@ -7110,9 +7146,27 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
         return *e;
     }
     const auto& identity = *s._identity;
+    const auto prefix = redis_glob_literal_prefix(filter._pattern);
+    // Mid-migration the walk reads the source keyspace, then the target
+    // (walked_keyspaces); a cursor whose keyspace a cut-over retired goes
+    // on to the next, and may then repeat keys, as SCAN may.
+    const auto walked = walked_keyspaces();
+    const auto bit = [](redis_keyspace k) {
+        return static_cast<std::uint8_t>(1U << static_cast<unsigned>(k));
+    };
+    const auto begin_next = [&](scan_cursor& c) {
+        for (const auto k : walked) {
+            auto* d = data_of(k);
+            if ((c._walked & bit(k)) == 0 && d != nullptr) {
+                c._keyspace = k;
+                std::tie(c._from, c._to) = d->prefix_positions(prefix);
+                return true;
+            }
+        }
+        return false;
+    };
     scan_cursor state;
     if (*cursor == 0) {
-        const auto prefix = redis_glob_literal_prefix(filter._pattern);
         // A MATCH outside every scope the user may read returns nothing
         // (Requirement 7.6): the same answer as a keyspace without them.
         const auto compatible = [&](const std::vector<std::string>& scopes) {
@@ -7124,7 +7178,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
             return redis_gateway_detail::scan_reply(s._writer, 0, {});
         }
         state._user = identity._user;
-        std::tie(state._from, state._to) = data().prefix_positions(prefix);
+        if (!begin_next(state)) {
+            return redis_gateway_detail::scan_reply(s._writer, 0, {});
+        }
     } else {
         if (redis_cursor_index(*cursor) != cursor_index_of(data().self())) {
             return forward_cursor(s, *cursor, cmd);
@@ -7134,13 +7190,21 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
             return s._writer.error("ERR invalid cursor");
         }
         state = std::move(*found);
+        if (std::ranges::find(walked, state._keyspace) == walked.end()) {
+            state._walked |= bit(state._keyspace);
+            if (!begin_next(state)) {
+                drop_cursor(*cursor);
+                return redis_gateway_detail::scan_reply(s._writer, 0, {});
+            }
+        }
     }
     std::vector<std::string> keys;
     std::size_t budget = count;
     bool done = false;
     while (budget > 0) {
         std::string error;
-        auto page = fetch_page(s, state._from, state._to, budget, 0, filter, error);
+        auto page =
+            fetch_page(s, state._from, state._to, budget, 0, filter, error, state._keyspace);
         if (!page) {
             return error;
         }
@@ -7154,8 +7218,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_scan(session& s, const resp_
         }
         budget -= std::min<std::size_t>(budget, page->_examined);
         if (!page->_range_end || (state._to && *page->_range_end >= *state._to)) {
-            done = true;
-            break;
+            state._walked |= bit(state._keyspace);
+            if (!begin_next(state)) {
+                done = true;
+                break;
+            }
+            continue;
         }
         state._from = std::max(state._from, *page->_range_end);
     }
@@ -7313,31 +7381,45 @@ auto redis_front_end<Host, Logger, Metrics>::handle_keys(session& s, const resp_
     }
     redis_scan_filter filter{cmd._argv[1], {}};
     const auto prefix = redis_glob_literal_prefix(filter._pattern);
-    auto [from, to] = data().prefix_positions(prefix);
+    // Mid-migration both keyspaces, source first (task 33); a key that
+    // moved while they were read appears once.
+    const auto walked = walked_keyspaces();
     std::vector<std::string> keys;
-    for (;;) {
-        std::string error;
-        auto page = fetch_page(s, from, to, 1000, 0, filter, error);
-        if (!page) {
-            return error;
-        }
-        keys.insert(keys.end(), std::make_move_iterator(page->_keys.begin()),
-                    std::make_move_iterator(page->_keys.end()));
-        if (keys.size() > _config._keys_limit) {
-            return s._writer.error("ERR KEYS would return more than " +
-                                   std::to_string(_config._keys_limit) +
-                                   " keys (KYTHIRA_REDIS_KEYS_LIMIT); use SCAN");
-        }
-        if (page->_last) {
-            from = *page->_last + '\0';
-        }
-        if (!page->_exhausted) {
+    for (const auto ks : walked) {
+        auto* d = data_of(ks);
+        if (d == nullptr) {
             continue;
         }
-        if (!page->_range_end || (to && *page->_range_end >= *to)) {
-            break;
+        auto [from, to] = d->prefix_positions(prefix);
+        for (;;) {
+            std::string error;
+            auto page = fetch_page(s, from, to, 1000, 0, filter, error, ks);
+            if (!page) {
+                return error;
+            }
+            keys.insert(keys.end(), std::make_move_iterator(page->_keys.begin()),
+                        std::make_move_iterator(page->_keys.end()));
+            if (keys.size() > _config._keys_limit) {
+                return s._writer.error("ERR KEYS would return more than " +
+                                       std::to_string(_config._keys_limit) +
+                                       " keys (KYTHIRA_REDIS_KEYS_LIMIT); use SCAN");
+            }
+            if (page->_last) {
+                from = *page->_last + '\0';
+            }
+            if (!page->_exhausted) {
+                continue;
+            }
+            if (!page->_range_end || (to && *page->_range_end >= *to)) {
+                break;
+            }
+            from = std::max(from, *page->_range_end);
         }
-        from = std::max(from, *page->_range_end);
+    }
+    if (walked.size() > 1) {
+        std::ranges::sort(keys);
+        const auto [first, last] = std::ranges::unique(keys);
+        keys.erase(first, last);
     }
     std::vector<std::string> encoded;
     encoded.reserve(keys.size());
@@ -7359,20 +7441,28 @@ auto redis_front_end<Host, Logger, Metrics>::handle_randomkey(session& s) -> std
     struct candidate {
         std::string _from;
         std::uint64_t _keys = 0;
+        redis_keyspace _keyspace = redis_keyspace::ordered;
     };
     std::vector<candidate> groups;
     std::uint64_t total = 0;
     const redis_scan_filter all;
-    for (const auto& r : data().all_routes()) {
-        candidate c{r.range()._start.value_or(std::string{}), 0};
-        std::string error;
-        auto page = fetch_page(s, c._from, std::nullopt, 0, 0, all, error);
-        if (!page) {
-            return error;
+    // Mid-migration the groups of both keyspaces (task 33).
+    for (const auto ks : walked_keyspaces()) {
+        auto* d = data_of(ks);
+        if (d == nullptr) {
+            continue;
         }
-        c._keys = page->_approximate_keys;
-        total += c._keys;
-        groups.push_back(std::move(c));
+        for (const auto& r : d->all_routes()) {
+            candidate c{r.range()._start.value_or(std::string{}), 0, ks};
+            std::string error;
+            auto page = fetch_page(s, c._from, std::nullopt, 0, 0, all, error, ks);
+            if (!page) {
+                return error;
+            }
+            c._keys = page->_approximate_keys;
+            total += c._keys;
+            groups.push_back(std::move(c));
+        }
     }
     thread_local std::mt19937_64 rng{std::random_device{}()};
     for (int attempt = 0; attempt < 4 && total > 0; ++attempt) {
@@ -7389,7 +7479,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_randomkey(session& s) -> std
         for (const auto skip : {rank, std::uint64_t{0}}) {
             std::string error;
             auto page = fetch_page(s, chosen->_from, std::nullopt, 64,
-                                   static_cast<std::size_t>(skip), all, error);
+                                   static_cast<std::size_t>(skip), all, error, chosen->_keyspace);
             if (!page) {
                 return error;
             }
