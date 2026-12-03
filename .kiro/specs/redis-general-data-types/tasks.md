@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 24/58 tasks complete (phase 1: 19/23, phase 2: 5/15, phase 3: 0/20)
+## Status: 25/58 tasks complete (phase 1: 19/23, phase 2: 6/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -310,7 +310,7 @@ is extended as the rest land.
     `-NOSCRIPT`; behind `CONFIG_REDIS_GATEWAY_SCRIPTING`
   - _Requirements: 28.1-28.3, 28.6, 28.7_
 
-- [ ] 27. Cross-shard scripts
+- [x] 27. Cross-shard scripts
   - Front-end execution inside a multi-Raft transaction, prepare-locked
     reads, buffered intents, retries, wall-time limit and `SCRIPT KILL`;
     `-CROSSSLOT` without transactions

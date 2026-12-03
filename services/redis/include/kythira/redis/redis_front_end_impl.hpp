@@ -1870,7 +1870,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_block_wakes_received:" << _stats._block_wakes_received.load() << "\r\n"
             << "kythira_scripts_logged:" << _stats._scripts_logged.load() << "\r\n"
             << "kythira_scripts_local:" << _stats._scripts_local.load() << "\r\n"
-            << "kythira_script_cache_misses:" << _stats._script_cache_misses.load() << "\r\n";
+            << "kythira_script_cache_misses:" << _stats._script_cache_misses.load() << "\r\n"
+            << "kythira_scripts_cross_shard:" << _stats._scripts_cross_shard.load() << "\r\n"
+            << "kythira_script_retries:" << _stats._script_retries.load() << "\r\n"
+            << "kythira_scripts_killed:" << _stats._scripts_killed.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -7653,9 +7656,18 @@ auto redis_front_end<Host, Logger, Metrics>::handle_script(session& s, const res
             if (a.size() != 2) {
                 return wrong();
             }
-            // A logged script runs inside apply() and cannot be stopped; a
-            // front-end script ends at its wall-time limit.
-            return s._writer.error("NOTBUSY No scripts in execution right now.");
+            // Only scripts running on this front end (read-only, keyless,
+            // inside MULTI, cross-shard) can stop: each buffers its writes,
+            // so a killed one leaves none and none is UNKILLABLE. A logged
+            // script runs inside apply() on every replica and cannot.
+            std::lock_guard lock(_scripts_mu);
+            if (_running_scripts.empty()) {
+                return s._writer.error("NOTBUSY No scripts in execution right now.");
+            }
+            for (const auto& flag : _running_scripts) {
+                flag->store(true, std::memory_order_relaxed);
+            }
+            return s._writer.simple_string("OK");
         }
         if (sub == "HELP") {
             std::vector<std::string> lines;
@@ -7678,15 +7690,15 @@ auto redis_front_end<Host, Logger, Metrics>::handle_script(session& s, const res
 
 template<typename Host, typename Logger, typename Metrics>
 template<typename Store>
-auto redis_front_end<Host, Logger, Metrics>::script_here(
+auto redis_front_end<Host, Logger, Metrics>::script_attempt(
     session& s, Store& store, const std::string& body, const std::vector<std::string>& keys,
     const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
-    -> std::string {
+    -> script_run {
     // The sandbox's types exist only in a build with Lua, so the body is
     // left out by the preprocessor, not by `if constexpr`.
 #if defined(KYTHIRA_REDIS_SCRIPTING) && KYTHIRA_REDIS_SCRIPTING
     if constexpr (k_string_only_store) {
-        return s._writer.error(std::string(k_redis_string_only_store_error));
+        return {s._writer.error(std::string(k_redis_string_only_store_error)), false};
     } else {
         redis_script_env env;
         env._keys = keys;
@@ -7704,21 +7716,35 @@ auto redis_front_end<Host, Logger, Metrics>::script_here(
         config.limits.wall_time = _config._script_time_limit;
         config.redis_version = _config._redis_compat_version;
         const lua_script_call call{body, keys, args, redis_gateway_detail::script_seed()};
-        // Writes (inside MULTI) reach the view only if the run keeps them.
+        // SCRIPT KILL finds the run by its flag while it runs. Every
+        // front-end run buffers its writes, so a killed one leaves none.
+        auto kill = std::make_shared<std::atomic<bool>>(false);
+        {
+            std::lock_guard lock(_scripts_mu);
+            _running_scripts.push_back(kill);
+        }
+        const auto unregister = [&] {
+            std::lock_guard lock(_scripts_mu);
+            std::erase(_running_scripts, kill);
+        };
+        // Writes reach `store` only if the run keeps them.
         redis_script_overlay<Store> overlay(store);
         lua_script_result result;
         try {
-            result = run_redis_script(overlay, env, config, call);
-        } catch (const std::exception& e) {
-            return s._writer.error(std::string("ERR script failed reading its keys: ") + e.what() +
-                                   ", retry");
+            result = run_redis_script(overlay, env, config, call, kill.get());
+        } catch (...) {
+            unregister();
+            throw;
         }
-        if (redis_script_keeps_writes(result.status)) {
+        unregister();
+        if (result.status == lua_script_status::killed) {
+            ++_stats._scripts_killed;
+        }
+        const bool kept = redis_script_keeps_writes(result.status);
+        if (kept) {
             overlay.commit();
         }
-        ++_stats._scripts_local;
-        emit("redis.scripts_local", "EVAL");
-        return render_redis_reply(lua_reply_to_redis(result.reply), s._writer.version());
+        return {render_redis_reply(lua_reply_to_redis(result.reply), s._writer.version()), kept};
     }
 #else
     (void)store;
@@ -7727,15 +7753,134 @@ auto redis_front_end<Host, Logger, Metrics>::script_here(
     (void)args;
     (void)read_only;
     (void)mutable_bits;
-    return s._writer.error(std::string(k_redis_string_only_store_error));
+    return {s._writer.error(std::string(k_redis_string_only_store_error)), false};
 #endif
+}
+
+template<typename Host, typename Logger, typename Metrics>
+template<typename Store>
+auto redis_front_end<Host, Logger, Metrics>::script_here(
+    session& s, Store& store, const std::string& body, const std::vector<std::string>& keys,
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
+    -> std::string {
+    script_run run;
+    try {
+        run = script_attempt(s, store, body, keys, args, read_only, mutable_bits);
+    } catch (const std::exception& e) {
+        return s._writer.error(std::string("ERR script failed reading its keys: ") + e.what() +
+                               ", retry");
+    }
+    ++_stats._scripts_local;
+    emit("redis.scripts_local", "EVAL");
+    return std::move(run._reply);
+}
+
+/// A cross-shard script (task 27, design Component 13, Requirement
+/// 28.4-28.5). The script runs once here against a transaction's view: each
+/// key it reads is read through the transaction, and its writes stay in
+/// the view until the commit, which installs every changed key's resulting
+/// value in one multi-Raft transaction. The reply is sent only after the
+/// commit, so a client never sees an effect that then aborts.
+///
+/// Where the build offers it the transaction is `serializable`: every key
+/// the script read is validated at the commit, so a writer that changed
+/// one in between aborts it, and the script is re-run from the start (up
+/// to `_txn_max_retries` times) against fresh reads. That is the
+/// optimistic form of the design's locked reads, with the same outcome: a
+/// script's reads and writes are one atomic step. A build without
+/// snapshot isolation runs it at the connection's isolation, as `EXEC`
+/// does, and retries only a conflict with a live lock.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::cross_shard_script(
+    session& s, const std::string& body, const std::vector<std::string>& keys,
+    const std::vector<std::string>& args, bool read_only, const std::string& mutable_bits)
+    -> std::string {
+    if constexpr (!k_transactional || k_string_only_store || !k_redis_has_scripting) {
+        return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+    } else {
+        if (!_config._transactions) {
+            return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+        }
+        ++_stats._scripts_cross_shard;
+        emit("redis.scripts_cross_shard", "EVAL");
+        try {
+            for (std::size_t attempt = 0;; ++attempt) {
+                txn_client client(*this);
+                coordinator_type coordinator(client);
+                auto options = make_options(s);
+                if constexpr (k_snapshot) {
+                    options.isolation = txn_isolation::serializable;
+                }
+                // The retry is the whole script, never the same writes
+                // again: they were computed from reads that are now stale.
+                options.max_retries = 0;
+                coordinator.begin(options);
+                auto view = make_txn_view(coordinator, client);
+                script_run run;
+                try {
+                    run = script_attempt(s, view, body, keys, args, read_only, mutable_bits);
+                } catch (...) {
+                    if (auto failed = view.failure()) {
+                        std::rethrow_exception(failed);
+                    }
+                    throw;
+                }
+                if (auto failed = view.failure()) {
+                    // A read the transaction could not make: a reply built
+                    // around it is not the script's.
+                    std::rethrow_exception(failed);
+                }
+                if (!run._kept || view.writes().empty()) {
+                    // Nothing to write: the reads were the transaction's
+                    // own, so the answer stands without a commit.
+                    coordinator.rollback();
+                    return std::move(run._reply);
+                }
+                if (auto refused = stage_txn_writes(s, coordinator, view)) {
+                    coordinator.rollback();
+                    return *refused;
+                }
+                auto outcome = coordinator.commit();
+                const bool conflict = outcome._kind == txn_outcome_kind::aborted &&
+                                      (outcome._reason == txn_abort_reason::write_conflict ||
+                                       outcome._reason == txn_abort_reason::read_conflict);
+                if (conflict && attempt < _config._txn_max_retries) {
+                    ++_stats._script_retries;
+                    emit("redis.script_retries", "EVAL");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{10} * (attempt + 1));
+                    continue;
+                }
+                if (auto e = outcome_error(s, outcome); !e.empty()) {
+                    return e;
+                }
+                for (const auto& [key, entry] : view.writes()) {
+                    if (entry) {
+                        ++_stats._writes;
+                    } else {
+                        ++_stats._deletes;
+                    }
+                    if (auto desc = _data.route(key)) {
+                        if (entry) {
+                            touch_lru(desc->group_id(), key);
+                        } else {
+                            forget_lru(desc->group_id(), key);
+                        }
+                    }
+                }
+                return std::move(run._reply);
+            }
+        } catch (const std::exception& e) {
+            return s._writer.error(std::string("ERR transaction failed: ") + e.what() + ", retry");
+        }
+    }
 }
 
 /// Where a script runs (design Component 13): inside `MULTI`, against the
 /// transaction; without keys, or read-only, here (Requirement 28.7: a
 /// read-only script reads each declared key at the connection's
-/// consistency and writes no entry); otherwise as one `script` entry in the
-/// log of the group every key routes to (28.3).
+/// consistency and writes no entry); with keys in several groups, here
+/// inside a transaction (28.4, `cross_shard_script`); otherwise as one
+/// `script` entry in the log of the group every key routes to (28.3).
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::run_script(
     session& s, const std::string& body, const redis_script_shebang& shebang,
@@ -7759,8 +7904,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
             redis_script_snapshot<entry_type> none;
             return script_here(s, none, shebang._body, keys, args, read_only, bits);
         }
-        // Every key in one group, or the script cannot run in one entry
-        // (cross-shard scripts are task 27).
+        // Every key in one group runs in one entry; keys in several groups
+        // run here inside a transaction (task 27).
         std::optional<group_id_type> group;
         for (const auto& k : keys) {
             auto desc = _data.route(k);
@@ -7768,7 +7913,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_script(
                 return s._writer.error("ERR no shard owns this key");
             }
             if (group && *group != desc->group_id()) {
-                return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+                return cross_shard_script(s, shebang._body, keys, args, read_only, bits);
             }
             group = desc->group_id();
         }
