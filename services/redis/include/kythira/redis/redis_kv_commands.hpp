@@ -91,6 +91,8 @@
 /// Big-endian throughout matches `default_shard_key_codec` so the byte order
 /// in a log dump is the byte order in a shard-map dump.
 
+#include <kythira/redis/redis_key_order.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -984,8 +986,21 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
 }
 
 struct redis_kv_partitioner {
+    /// The key space the group routes in; the key a command names is the
+    /// same in both, its shard-map position is not (redis_key_order.hpp).
+    redis_keyspace _keyspace = redis_keyspace::ordered;
+
     [[nodiscard]] auto key_of(const std::vector<std::byte>& command) const -> std::string {
         return redis_kv_command_key(command);
+    }
+    /// Whether a key's shard-map position differs from the key, so the
+    /// transaction layer slices its key maps by `position_of`.
+    [[nodiscard]] auto routes_by_position() const -> bool {
+        return _keyspace != redis_keyspace::ordered;
+    }
+    /// `key`'s shard-map position: `multi_raft_config::routing_key`.
+    [[nodiscard]] auto position_of(const std::string& key) const -> std::string {
+        return redis_routing_key(_keyspace, key);
     }
     /// A command that writes a whole key range (task 13's range deletes):
     /// the transaction wrapper refuses it while a transaction holds a key

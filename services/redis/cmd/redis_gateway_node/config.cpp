@@ -1059,6 +1059,52 @@ auto from_env() -> node_options {
             "redis_gateway_node: KYTHIRA_REDIS_JOIN=true needs the data role "
             "(KYTHIRA_REDIS_ROLES)");
     }
+    {
+        // The slot key space (task 32): a key routes by its hash slot, so a
+        // slot range is a shard range. Only the in-memory store keeps its
+        // keys in routing order; the chunk store and the engine keep byte
+        // order, which a slot range is not. A node without the data role
+        // reaches the groups through KYTHIRA.DATA, whose route cache is
+        // keyed by key, not by position.
+        const auto ks = get_opt("KYTHIRA_REDIS_KEYSPACE", "ordered");
+        if (ks != "ordered" && ks != "slot") {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_KEYSPACE must be ordered or slot, got '" + ks +
+                "'");
+        }
+        g._keyspace = ks == "slot" ? redis_keyspace::slot : redis_keyspace::ordered;
+    }
+    if (g._keyspace == redis_keyspace::slot) {
+#if !defined(KYTHIRA_REDIS_GATEWAY_CLUSTER)
+        throw std::invalid_argument(
+            "redis_gateway_node: KYTHIRA_REDIS_KEYSPACE=slot needs a build with "
+            "CONFIG_REDIS_GATEWAY_CLUSTER=y");
+#endif
+        if (o._cache._persistence != cache_persistence::memory) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_KEYSPACE=slot needs "
+                "KYTHIRA_CACHE_PERSISTENCE=memory");
+        }
+        if (!g._layer_roles.has(layers::role::data)) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_KEYSPACE=slot needs the data role on every "
+                "node (KYTHIRA_REDIS_ROLES)");
+        }
+        // Initial cuts name slots: each becomes that slot's boundary.
+        for (auto& cut : o._shard_cuts) {
+            const auto slot = cut.find_first_not_of("0123456789") == std::string::npos &&
+                                      !cut.empty() && cut.size() <= 5
+                                  ? std::stoul(cut)
+                                  : 0UL;
+            if (slot == 0 || slot >= redis_cluster::k_slots) {
+                throw std::invalid_argument(
+                    "redis_gateway_node: with KYTHIRA_REDIS_KEYSPACE=slot each KYTHIRA_SHARD_CUTS "
+                    "entry is a slot from 1 to 16383, got '" +
+                    cut + "'");
+            }
+            cut = redis_slot_boundary(static_cast<std::uint16_t>(slot));
+        }
+    }
     if (g._transactions && o._cache._persistence == cache_persistence::file) {
         // The disk-backed cache's state machine is not wrapped for
         // transactions (its chunk-referencing snapshots are untested under
@@ -1264,6 +1310,7 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_CLUSTER_MODE       answer the Cluster protocol            [off]\n"
            "  KYTHIRA_REDIS_CLUSTER_ANNOUNCE   host:port CLUSTER SLOTS names [the advertised]\n"
            "  KYTHIRA_REDIS_CLUSTER_CROSS_SLOT deny | allow multi-key across slots   [deny]\n"
+           "  KYTHIRA_REDIS_KEYSPACE    ordered | slot (route keys by hash slot)     [ordered]\n"
            "  KYTHIRA_REDIS_READ_CONSISTENCY   leader | any_replica | linearizable    [leader]\n"
            "  KYTHIRA_REDIS_TRANSACTIONS       MSET/MGET/multi-key DEL/MULTI as transactions "
            "[off]\n"

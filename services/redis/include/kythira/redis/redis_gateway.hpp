@@ -464,6 +464,12 @@ struct redis_gateway_config {
     /// span slots, as they span groups outside cluster mode (needs
     /// transactions); otherwise they answer `-CROSSSLOT`, as Redis does.
     bool _cluster_cross_slot = false;
+    /// The key space the data groups route in (`KYTHIRA_REDIS_KEYSPACE`,
+    /// task 32): every key is still the key the client wrote, but scans,
+    /// range deletes and `CLUSTER` topology walk positions, which in the
+    /// slot key space are `u16 BE slot || key`. The host must be built for
+    /// the same one (`multi_raft_config::routing_key`).
+    redis_keyspace _keyspace = redis_keyspace::ordered;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -900,10 +906,17 @@ protected:
         std::uint64_t _count = 0;
         std::optional<std::string> _last;
     };
-    /// One range-delete entry for the group owning `lo`, bounded by `hi`
-    /// and `_range_delete_keys`; `error` holds the reply when it failed.
-    auto range_delete_page(session& s, const std::string& lo, const std::optional<std::string>& hi,
-                           std::string& error) -> std::optional<range_delete_result>;
+    /// One range-delete entry for the group owning key `at` (in the
+    /// ordered key space, `lo` itself), deleting keys of `[lo, hi)` up to
+    /// `_range_delete_keys`; `error` holds the reply when it failed.
+    auto range_delete_page(session& s, const std::string& at, const std::string& lo,
+                           const std::optional<std::string>& hi, std::string& error)
+        -> std::optional<range_delete_result>;
+    /// The slot key space's `range_delete`: the keys of a byte range are
+    /// spread over every slot, so each group in turn repeats its entry
+    /// until a short one says it holds no more.
+    auto range_delete_slots(session& s, const std::string& lo, const std::optional<std::string>& hi,
+                            std::uint64_t& deleted, std::string& error) -> bool;
     /// Every key in `[lo, hi)`, group by group; adds what it removed to
     /// `deleted` even when it fails part way.
     auto range_delete(session& s, const std::string& lo, const std::optional<std::string>& hi,
@@ -1711,7 +1724,7 @@ private:
     auto handle_cluster(session& s, std::string_view upper, const resp_command& cmd) -> std::string;
     /// The topology `CLUSTER SLOTS|SHARDS|NODES` describe, and this
     /// gateway's node id.
-    auto cluster_topology() const -> std::pair<std::vector<redis_cluster::shard>, std::string>;
+    auto cluster_topology() -> std::pair<std::vector<redis_cluster::shard>, std::string>;
     /// The internal user's AUTH: only between co-located nodes, unless the
     /// node runs insecure plaintext (Requirement 19.3).
     auto internal_auth_refusal(const session& s) -> std::optional<std::string>;

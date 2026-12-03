@@ -1099,8 +1099,9 @@ BOOST_AUTO_TEST_CASE(dropping_the_data_role_can_discard_replicas_on_request) {
 // Task 32: the Cluster protocol compatibility mode's settings.
 BOOST_AUTO_TEST_CASE(cluster_mode_settings_parse) {
     const auto clear = [] {
-        for (const char* v : {"KYTHIRA_REDIS_CLUSTER_MODE", "KYTHIRA_REDIS_CLUSTER_ANNOUNCE",
-                              "KYTHIRA_REDIS_CLUSTER_CROSS_SLOT"}) {
+        for (const char* v :
+             {"KYTHIRA_REDIS_CLUSTER_MODE", "KYTHIRA_REDIS_CLUSTER_ANNOUNCE",
+              "KYTHIRA_REDIS_CLUSTER_CROSS_SLOT", "KYTHIRA_REDIS_KEYSPACE", "KYTHIRA_SHARD_CUTS"}) {
             ::unsetenv(v);
         }
     };
@@ -1128,6 +1129,29 @@ BOOST_AUTO_TEST_CASE(cluster_mode_settings_parse) {
         ::unsetenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT");
         ::setenv("KYTHIRA_REDIS_CLUSTER_MODE", "on", 1);
         BOOST_TEST(from_env()._gateway._cluster_compat_mode);
+        // The slot keyspace: shard cuts name slots, and only the in-memory
+        // store keeps its keys in slot order.
+        BOOST_TEST((from_env()._gateway._keyspace == kythira::redis_keyspace::ordered));
+        ::setenv("KYTHIRA_REDIS_KEYSPACE", "hashed", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        ::setenv("KYTHIRA_REDIS_KEYSPACE", "slot", 1);
+        ::setenv("KYTHIRA_SHARD_CUTS", "8192,100", 1);
+        {
+            const auto o = from_env();
+            BOOST_TEST((o._gateway._keyspace == kythira::redis_keyspace::slot));
+            BOOST_REQUIRE_EQUAL(o._shard_cuts.size(), 2U);
+            BOOST_TEST(o._shard_cuts[0] == kythira::redis_slot_boundary(8192));
+            BOOST_TEST(o._shard_cuts[1] == kythira::redis_slot_boundary(100));
+        }
+        for (const char* bad : {"0", "16384", "m", "12a"}) {
+            ::setenv("KYTHIRA_SHARD_CUTS", bad, 1);
+            BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        }
+        ::unsetenv("KYTHIRA_SHARD_CUTS");
+        ::setenv("KYTHIRA_CACHE_PERSISTENCE", "engine", 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+        ::setenv("KYTHIRA_CACHE_PERSISTENCE", "memory", 1);
+        ::unsetenv("KYTHIRA_REDIS_KEYSPACE");
 #else
         // A build without the mode refuses to start in it.
         ::unsetenv("KYTHIRA_REDIS_CLUSTER_CROSS_SLOT");

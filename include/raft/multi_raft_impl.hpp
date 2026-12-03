@@ -3545,8 +3545,14 @@ auto multi_raft<Types, Key, GroupId>::failed_future(std::exception_ptr error) ->
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::resolve(const Key& key) const
     -> std::optional<descriptor_type> {
+    return resolve_position(position_of(key));
+}
+
+template<raft_types Types, shard_key Key, raft_group_id GroupId>
+auto multi_raft<Types, Key, GroupId>::resolve_position(const Key& position) const
+    -> std::optional<descriptor_type> {
     std::shared_lock lock(_map_mutex);
-    return _shard_map.lookup(key);
+    return _shard_map.lookup(position);
 }
 
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
@@ -3631,8 +3637,9 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
         // ── resolve ──────────────────────────────────────────────────────────
         std::optional<descriptor_type> desc;
         if (key.has_value()) {
+            const Key position = position_of(*key);
             std::shared_lock lock(_map_mutex);
-            desc = _shard_map.lookup(*key);
+            desc = _shard_map.lookup(position);
         } else {
             std::shared_lock lock(_map_mutex);
             desc = _shard_map.find(*group);
@@ -3773,14 +3780,15 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
             std::vector<descriptor_type> covering{local->_descriptor};
             bool outside = false;
             for (const auto& k : *txn_keys) {
-                if (local->_descriptor._range.contains(k)) {
+                const Key position = position_of(k);
+                if (local->_descriptor._range.contains(position)) {
                     continue;
                 }
                 outside = true;
                 std::optional<descriptor_type> other;
                 {
                     std::shared_lock lock(_map_mutex);
-                    other = _shard_map.lookup(k);
+                    other = _shard_map.lookup(position);
                 }
                 if (other.has_value() &&
                     std::none_of(covering.begin(), covering.end(),
@@ -3797,7 +3805,7 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
             }
         } else if (command != nullptr && _cfg.partitioner) {
             const auto command_key = _cfg.partitioner(*command);
-            if (!local->_descriptor._range.contains(command_key)) {
+            if (!local->_descriptor._range.contains(position_of(command_key))) {
                 last_error = std::make_exception_ptr(cross_shard_command_exception<GroupId, Key>{
                     desc->_group_id, command_key, local->_descriptor._range});
                 break;
@@ -3850,7 +3858,7 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
         // sampler never runs.
         if (_cfg.load_split._enabled && key.has_value()) {
             std::lock_guard lock(local->_sampler_mutex);
-            local->_load_sampler.observe(*key);
+            local->_load_sampler.observe(position_of(*key));
         }
         // Load buckets (Requirement 3.1): the same keyed requests `_reads` and
         // `_writes` count below, into the bucket holding the key. Keyless
@@ -3858,7 +3866,7 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
         // immutable member when off (Requirement 1.2); no lock when on.
         const bool count_bucket = _cfg.buckets._enabled && key.has_value();
         if (count_bucket) {
-            local->_bucket_set->count(*key, is_read ? 0 : command->size(), is_read);
+            local->_bucket_set->count(position_of(*key), is_read ? 0 : command->size(), is_read);
         }
 
         if (is_read) {

@@ -2252,7 +2252,7 @@ auto redis_gateway<Host, Logger, Metrics>::front_end_candidates() -> std::vector
 // ---- the Cluster protocol compatibility mode (task 32) ---------------------------
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_gateway<Host, Logger, Metrics>::cluster_topology() const
+auto redis_gateway<Host, Logger, Metrics>::cluster_topology()
     -> std::pair<std::vector<redis_cluster::shard>, std::string> {
     // Over the ordered keyspace every gateway answers any key, so this one
     // is a whole cluster: every slot, itself as the primary, no replicas.
@@ -2261,15 +2261,91 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_topology() const
     const auto self = self_member();
     const auto id = redis_cluster::node_id_of(self.id);
     const auto& text = _config._cluster_announce.empty() ? self.address : _config._cluster_announce;
-    redis_cluster::shard s;
-    s._primary_id = id;
-    if (auto e = redis_cluster::parse_endpoint(text)) {
-        s._primary = *e;
-    } else {
-        s._primary =
-            redis_cluster::endpoint{._host = text, ._port = _tls_port != 0 ? _tls_port : _port};
+    const auto endpoint_of = [this](const std::string& address) {
+        if (auto e = redis_cluster::parse_endpoint(address)) {
+            return *e;
+        }
+        return redis_cluster::endpoint{._host = address,
+                                       ._port = _tls_port != 0 ? _tls_port : _port};
+    };
+    const auto self_endpoint = endpoint_of(text);
+    if (this->_data.keyspace() == redis_keyspace::ordered) {
+        redis_cluster::shard s;
+        s._primary_id = id;
+        s._primary = self_endpoint;
+        return {{s}, id};
     }
-    return {{s}, id};
+    // The slot keyspace (Requirement 34.3): each group's slot range, its
+    // leader's gateway the primary and its followers' gateways replicas, so
+    // a cluster client sends a command straight to the node that applies
+    // it. A node's gateway is the gateway member named by its node id (the
+    // co-located layout's member id); a node whose gateway this one does
+    // not know is served by this gateway instead, which is still true,
+    // since any gateway answers any key.
+    std::map<std::string, std::string> gateways;
+    if (_directory) {
+        for (const auto& m : _directory->live_members(
+                 layers::role_set{layers::role::gateway}, redis_gateway_detail::epoch_ms(),
+                 redis_gateway_detail::member_stale_after(_config._membership_interval))) {
+            gateways.emplace(m.id, m.address);
+        }
+    }
+    gateways[self.id] = text;
+    // Without a membership group (or before it lists a node), the node's
+    // forwarding endpoint: in the co-located layout that is its gateway.
+    const auto gateway_of = [&](const node_id_type& n,
+                                const std::string& member) -> std::optional<std::string> {
+        if (auto it = gateways.find(member); it != gateways.end()) {
+            return it->second;
+        }
+        if (_config._cluster_announce.empty()) {
+            if (auto e = this->forward_endpoint(n)) {
+                return gateways.emplace(member, *e).first->second;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto member_of = [](const node_id_type& n) {
+        std::ostringstream out;
+        out << n;
+        return out.str();
+    };
+    std::vector<redis_cluster::shard> shards;
+    for (const auto& r : this->_data.routes(shard_range<std::string>{})) {
+        redis_cluster::shard sh;
+        sh._first = redis_slot_of_position(r._range._start.value_or(std::string{}));
+        sh._last = r._range._end
+                       ? static_cast<std::uint16_t>(redis_slot_of_position(*r._range._end) - 1)
+                       : static_cast<std::uint16_t>(redis_cluster::k_slots - 1);
+        const auto leader =
+            r._leader_hint ? std::optional(member_of(*r._leader_hint)) : std::nullopt;
+        const auto leader_gateway = leader ? gateway_of(*r._leader_hint, *leader) : std::nullopt;
+        if (leader_gateway) {
+            sh._primary_id = redis_cluster::node_id_of(*leader);
+            sh._primary = endpoint_of(*leader_gateway);
+        } else {
+            sh._primary_id = id;
+            sh._primary = self_endpoint;
+        }
+        for (const auto& v : r._voters) {
+            const auto m = member_of(v);
+            const auto nid = redis_cluster::node_id_of(m);
+            if (nid == sh._primary_id) {
+                continue;
+            }
+            if (auto g = gateway_of(v, m)) {
+                sh._replicas.emplace_back(nid, endpoint_of(*g));
+            }
+        }
+        shards.push_back(std::move(sh));
+    }
+    if (shards.empty()) {
+        redis_cluster::shard s;  // routing still loading: all here
+        s._primary_id = id;
+        s._primary = self_endpoint;
+        shards.push_back(std::move(s));
+    }
+    return {shards, id};
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2364,15 +2440,18 @@ auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::strin
             return s._writer.map(f);
         };
         std::vector<std::string> out;
-        for (const auto& sh : shards) {
-            std::vector<std::string> nodes{node_map(sh._primary_id, sh._primary, true)};
+        for (const auto& sh : redis_cluster::by_primary(shards)) {
+            std::vector<std::string> nodes{node_map(sh._id, sh._endpoint, true)};
             for (const auto& [id, e] : sh._replicas) {
                 nodes.push_back(node_map(id, e, false));
             }
+            std::vector<std::string> slots;
+            for (const auto& [first, last] : sh._ranges) {
+                slots.push_back(s._writer.integer(first));
+                slots.push_back(s._writer.integer(last));
+            }
             const std::vector<std::pair<std::string, std::string>> f{
-                {"slots",
-                 s._writer.array({s._writer.integer(sh._first), s._writer.integer(sh._last)})},
-                {"nodes", s._writer.array(nodes)}};
+                {"slots", s._writer.array(slots)}, {"nodes", s._writer.array(nodes)}};
             out.push_back(s._writer.map(f));
         }
         return s._writer.array(out);
@@ -2386,12 +2465,65 @@ auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::strin
             slot < 0 || slot >= redis_cluster::k_slots) {
             return s._writer.error("ERR Invalid slot");
         }
-        // The ordered keyspace keeps a slot's keys spread over every group;
-        // counting them is a full scan, which a client's routine call must
-        // not start. The slot keyspace answers from one group.
-        return s._writer.error("ERR CLUSTER " + sub +
-                               " needs the slot keyspace (KYTHIRA.KEYSPACE MIGRATE TO slot); "
-                               "this cluster keeps keys in order");
+        if (this->_data.keyspace() == redis_keyspace::ordered) {
+            // The ordered keyspace keeps a slot's keys spread over every
+            // group; counting them is a full scan, which a client's routine
+            // call must not start. The slot keyspace answers from one group.
+            return s._writer.error("ERR CLUSTER " + sub +
+                                   " needs the slot keyspace (KYTHIRA.KEYSPACE MIGRATE TO slot); "
+                                   "this cluster keeps keys in order");
+        }
+        long long limit = -1;
+        if (sub == "GETKEYSINSLOT" &&
+            (std::from_chars(a[3].data(), a[3].data() + a[3].size(), limit).ec != std::errc{} ||
+             limit < 0)) {
+            return s._writer.error("ERR Invalid number of keys");
+        }
+        // The slot's keys are one position range, inside one group unless
+        // a split is moving it: page through it in routing order.
+        const auto slot16 = static_cast<std::uint16_t>(slot);
+        std::string from = redis_slot_boundary(slot16);
+        const std::optional<std::string> to =
+            slot16 + 1 < redis_cluster::k_slots
+                ? std::optional(redis_slot_boundary(static_cast<std::uint16_t>(slot16 + 1)))
+                : std::nullopt;
+        const redis_scan_filter all;
+        std::vector<std::string> keys;
+        std::int64_t count = 0;
+        for (;;) {
+            std::string error;
+            auto page = this->fetch_page(s, from, to, 1000, 0, all, error);
+            if (!page) {
+                return error;
+            }
+            count += static_cast<std::int64_t>(page->_keys.size());
+            for (auto& k : page->_keys) {
+                if (std::cmp_less(keys.size(), limit)) {
+                    keys.push_back(std::move(k));
+                }
+            }
+            if (sub == "GETKEYSINSLOT" && std::cmp_greater_equal(keys.size(), limit)) {
+                break;
+            }
+            if (page->_last) {
+                from = *page->_last + '\0';
+            }
+            if (page->_exhausted) {
+                if (!page->_range_end || (to && *page->_range_end >= *to)) {
+                    break;
+                }
+                from = std::max(from, *page->_range_end);
+            }
+        }
+        if (sub == "COUNTKEYSINSLOT") {
+            return s._writer.integer(count);
+        }
+        std::vector<std::string> out;
+        out.reserve(keys.size());
+        for (const auto& k : keys) {
+            out.push_back(s._writer.bulk(k));
+        }
+        return s._writer.array(out);
     }
     return s._writer.error(std::string(redis_cluster::k_managed_error));
 }
