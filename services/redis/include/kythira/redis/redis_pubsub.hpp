@@ -60,6 +60,13 @@ namespace kythira::redis_pubsub {
     return w.push({w.bulk("pmessage"), w.bulk(pattern), w.bulk(channel), w.bulk(payload)});
 }
 
+/// `smessage <shard channel> <payload>` (task 30).
+[[nodiscard]] inline auto smessage(int protocol, std::string_view channel, std::string_view payload)
+    -> std::string {
+    const resp_writer w(protocol);
+    return w.push({w.bulk("smessage"), w.bulk(channel), w.bulk(payload)});
+}
+
 /// The reply to each channel of a (P)(UN)SUBSCRIBE: `<kind> <channel>
 /// <count>`, the channel null when an unsubscribe had none to leave. In
 /// RESP3 it is a push, as Redis sends it.
@@ -218,7 +225,104 @@ public:
         for (const auto& p : it->second._patterns) {
             drop(_patterns, p, s->id());
         }
+        for (const auto& c : it->second._shard) {
+            drop(_shard, c, s->id());
+        }
         _subs.erase(it);
+    }
+
+    // ---- sharded channels (task 30) ----
+
+    /// Returns the subscriber's shard channel count afterwards, which an
+    /// `SSUBSCRIBE` confirmation carries (Redis counts them apart).
+    auto ssubscribe(const subscriber_ptr& s, const std::string& channel) -> std::size_t {
+        std::lock_guard lock(_mu);
+        auto& e = entry_of(s);
+        if (e._shard.insert(channel).second) {
+            _shard[channel].emplace(s->id(), s);
+        }
+        return e._shard.size();
+    }
+
+    auto sunsubscribe(const subscriber_ptr& s, const std::string& channel) -> std::size_t {
+        std::lock_guard lock(_mu);
+        auto it = _subs.find(s->id());
+        if (it == _subs.end()) {
+            return 0;
+        }
+        if (it->second._shard.erase(channel) != 0) {
+            drop(_shard, channel, s->id());
+        }
+        const auto n = it->second._shard.size();
+        (void)finish(it);
+        return n;
+    }
+
+    [[nodiscard]] auto shard_channels_of(const subscriber_ptr& s) const
+        -> std::vector<std::string> {
+        std::lock_guard lock(_mu);
+        auto it = _subs.find(s->id());
+        return it == _subs.end()
+                   ? std::vector<std::string>{}
+                   : std::vector<std::string>(it->second._shard.begin(), it->second._shard.end());
+    }
+
+    [[nodiscard]] auto shard_count(const subscriber_ptr& s) const -> std::size_t {
+        std::lock_guard lock(_mu);
+        auto it = _subs.find(s->id());
+        return it == _subs.end() ? 0 : it->second._shard.size();
+    }
+
+    /// Any subscription at all: a RESP2 connection is in subscriber mode.
+    [[nodiscard]] auto subscribed(const subscriber_ptr& s) const -> bool {
+        std::lock_guard lock(_mu);
+        return _subs.contains(s->id());
+    }
+
+    /// Delivers a shard message to this gateway's subscribers of `channel`.
+    auto spublish(std::string_view channel, std::string_view payload) -> std::size_t {
+        std::vector<subscriber_ptr> out;
+        {
+            std::lock_guard lock(_mu);
+            if (auto it = _shard.find(std::string(channel)); it != _shard.end()) {
+                for (const auto& [id, s] : it->second) {
+                    out.push_back(s);
+                }
+            }
+        }
+        for (const auto& s : out) {
+            (void)s->deliver(smessage(s->protocol(), channel, payload));
+        }
+        return out.size();
+    }
+
+    /// Every shard channel with a subscriber here, and how many: what this
+    /// gateway registers with each channel's leader.
+    [[nodiscard]] auto shard_interest() const -> std::map<std::string, std::size_t> {
+        std::lock_guard lock(_mu);
+        std::map<std::string, std::size_t> out;
+        for (const auto& [c, subs] : _shard) {
+            out.emplace(c, subs.size());
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto shard_active_channels(std::optional<std::string_view> pattern) const
+        -> std::vector<std::string> {
+        std::lock_guard lock(_mu);
+        std::vector<std::string> out;
+        for (const auto& [c, subs] : _shard) {
+            if (!pattern || redis_glob_match(*pattern, c)) {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto shard_numsub(const std::string& channel) const -> std::size_t {
+        std::lock_guard lock(_mu);
+        auto it = _shard.find(channel);
+        return it == _shard.end() ? 0 : it->second.size();
     }
 
     /// Delivers to this gateway's subscribers and returns how many
@@ -311,6 +415,7 @@ private:
         subscriber_ptr _self;
         std::set<std::string> _channels;
         std::set<std::string> _patterns;
+        std::set<std::string> _shard;
     };
     using table = std::map<std::string, std::map<std::uint64_t, subscriber_ptr>>;
 
@@ -333,9 +438,10 @@ private:
         }
     }
 
+    /// Forgets an entry with nothing left; returns the classic count.
     auto finish(std::unordered_map<std::uint64_t, entry>::iterator it) -> std::size_t {
         const auto n = it->second._channels.size() + it->second._patterns.size();
-        if (n == 0) {
+        if (n == 0 && it->second._shard.empty()) {
             _subs.erase(it);
         }
         return n;
@@ -344,10 +450,78 @@ private:
     mutable std::mutex _mu;
     table _channels;
     table _patterns;
+    table _shard;
     std::unordered_map<std::uint64_t, entry> _subs;
 };
 
+// ---- the leader's shard table (task 30) ----------------------------------------
+
+/// Which gateways subscribe to which shard channels of a group this node
+/// leads, each with its subscriber count until its lease runs out. A
+/// gateway renews well inside the lease and re-registers with a new
+/// leader, so the table is soft state, never replicated. Not thread safe.
+class shard_table {
+public:
+    using clock = std::chrono::steady_clock;
+
+    /// Records, renews or (with `count` 0) drops `endpoint`'s interest.
+    void put(const std::string& channel, const std::string& endpoint, std::size_t count,
+             clock::time_point until) {
+        if (count == 0) {
+            if (auto it = _by_channel.find(channel); it != _by_channel.end()) {
+                it->second.erase(endpoint);
+                if (it->second.empty()) {
+                    _by_channel.erase(it);
+                }
+            }
+            return;
+        }
+        _by_channel[channel][endpoint] = {until, count};
+    }
+
+    /// The gateways to send `channel`'s messages to, with their counts;
+    /// expired entries are dropped as they are met.
+    [[nodiscard]] auto targets(const std::string& channel, clock::time_point now)
+        -> std::vector<std::pair<std::string, std::size_t>> {
+        std::vector<std::pair<std::string, std::size_t>> out;
+        auto it = _by_channel.find(channel);
+        if (it == _by_channel.end()) {
+            return out;
+        }
+        std::erase_if(it->second, [&](const auto& e) { return e.second.first <= now; });
+        for (const auto& [endpoint, e] : it->second) {
+            out.emplace_back(endpoint, e.second);
+        }
+        if (it->second.empty()) {
+            _by_channel.erase(it);
+        }
+        return out;
+    }
+
+    void prune(clock::time_point now) {
+        for (auto it = _by_channel.begin(); it != _by_channel.end();) {
+            std::erase_if(it->second, [&](const auto& e) { return e.second.first <= now; });
+            it = it->second.empty() ? _by_channel.erase(it) : std::next(it);
+        }
+    }
+
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return _by_channel.size(); }
+
+private:
+    std::map<std::string, std::map<std::string, std::pair<clock::time_point, std::size_t>>>
+        _by_channel;
+};
+
 // ---- outbox ------------------------------------------------------------------------
+
+/// One message waiting to leave this gateway: to every other gateway
+/// (a classic `PUBLISH`, no target) or to one gateway's shard subscribers
+/// (a leader's `SPUBLISH` fan-out, task 30).
+struct outgoing {
+    std::string _channel;
+    std::string _payload;
+    std::string _target;
+};
 
 /// Messages waiting to go to the other gateways. Bounded in bytes: past
 /// the bound a message is dropped and counted, never queued (at most once,
@@ -357,7 +531,7 @@ public:
     explicit outbox(std::size_t max_bytes) : _max_bytes(max_bytes) {}
 
     /// Queues one message; false when it was dropped.
-    auto put(std::string channel, std::string payload) -> bool {
+    auto put(std::string channel, std::string payload, std::string target = {}) -> bool {
         {
             std::lock_guard lock(_mu);
             const auto n = channel.size() + payload.size();
@@ -366,7 +540,7 @@ public:
                 return false;
             }
             _bytes += n;
-            _queue.emplace_back(std::move(channel), std::move(payload));
+            _queue.push_back({std::move(channel), std::move(payload), std::move(target)});
         }
         _cv.notify_one();
         return true;
@@ -374,11 +548,11 @@ public:
 
     /// Waits up to `wait` for messages and takes all of them, oldest first.
     /// Empty on a timeout or once closed.
-    auto take(std::chrono::milliseconds wait) -> std::vector<std::pair<std::string, std::string>> {
+    auto take(std::chrono::milliseconds wait) -> std::vector<outgoing> {
         std::unique_lock lock(_mu);
         _cv.wait_for(lock, wait, [&] { return _closed || !_queue.empty(); });
-        std::vector<std::pair<std::string, std::string>> out(
-            std::make_move_iterator(_queue.begin()), std::make_move_iterator(_queue.end()));
+        std::vector<outgoing> out(std::make_move_iterator(_queue.begin()),
+                                  std::make_move_iterator(_queue.end()));
         _queue.clear();
         _bytes = 0;
         return out;
@@ -405,7 +579,7 @@ public:
 private:
     mutable std::mutex _mu;
     std::condition_variable _cv;
-    std::deque<std::pair<std::string, std::string>> _queue;
+    std::deque<outgoing> _queue;
     std::size_t _bytes = 0;
     std::size_t _max_bytes;
     std::uint64_t _dropped = 0;

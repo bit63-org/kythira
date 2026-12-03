@@ -1590,7 +1590,7 @@ commands:
     acl: [pubsub, slow]
     keys: [1, -1, 1]
     path: L
-    status: planned
+    status: shipped
     task: 30
   - name: SUNSUBSCRIBE
     id: 140
@@ -1601,7 +1601,7 @@ commands:
     acl: [pubsub, slow]
     keys: [0, 0, 0]
     path: L
-    status: planned
+    status: shipped
     task: 30
   - name: SPUBLISH
     id: 141
@@ -1612,7 +1612,7 @@ commands:
     acl: [pubsub, fast]
     keys: [1, 1, 1]
     path: W
-    status: planned
+    status: shipped
     task: 30
   - name: ACL
     id: 142

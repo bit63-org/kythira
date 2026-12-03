@@ -555,6 +555,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
          "phase 2 pub/sub; a subscribed connection leaves the request/reply stream"},
         {"PUBLISH", "phase 2 pub/sub; a subscribed connection leaves the request/reply stream"},
         {"PUBSUB", "phase 2 pub/sub; a subscribed connection leaves the request/reply stream"},
+        {"SSUBSCRIBE", "phase 2 sharded pub/sub; a subscribed connection leaves the stream"},
+        {"SUNSUBSCRIBE", "phase 2 sharded pub/sub; a subscribed connection leaves the stream"},
+        {"SPUBLISH", "phase 2 sharded pub/sub; a subscribed connection leaves the stream"},
     };
     return table;
 }
