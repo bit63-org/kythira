@@ -1142,6 +1142,7 @@ BOOST_AUTO_TEST_CASE(a_lagging_follower_cut_off_and_killed_mid_transfer_still_ca
     const std::string started = "Started staging a format-1 snapshot";
     const std::string installed = "Successfully installed snapshot";
     const auto started_before = log_count(k_lagging, started);
+    const auto installed_before = log_count(k_lagging, installed);
     start_node(k_lagging);
 
     auto wait_for = [&](const std::string& needle, std::size_t above,
@@ -1176,15 +1177,33 @@ BOOST_AUTO_TEST_CASE(a_lagging_follower_cut_off_and_killed_mid_transfer_still_ca
     std::this_thread::sleep_for(2s);
     start_node(k_lagging);
 
-    BOOST_REQUIRE_MESSAGE(wait_for(installed, installed_before_kill, 300s),
-                          "the lagging follower never finished an install after the kill:\n"
-                              << logs_of(k_lagging, 300));
+    // Wait for the follower to hold the load again. When no install had
+    // finished before the kill, the kill landed mid-transfer and an install
+    // after it is owed. Otherwise an earlier transfer beat the faults:
+    // polling the container log is slow on a loaded runner, so "started"
+    // can be seen only after an install, and the leader can snapshot again
+    // mid-load, so that install may have been a small one with a larger
+    // transfer still in flight at the kill. Then the follower either
+    // installs again or already holds the load, which its engine size shows.
+    const auto load_bytes = std::uint64_t{k_bulk_values} * k_bulk_value_bytes / 2;
+    if (installed_before_kill > installed_before) {
+        BOOST_TEST_MESSAGE("a transfer finished before the kill; waiting for the load");
+        const auto deadline = std::chrono::steady_clock::now() + 300s;
+        while (engine_bytes(k_lagging) < load_bytes &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1s);
+        }
+    } else {
+        BOOST_REQUIRE_MESSAGE(wait_for(installed, installed_before_kill, 300s),
+                              "the lagging follower never finished an install after the kill:\n"
+                                  << logs_of(k_lagging, 300));
+    }
 
     // It holds the load: its database is about the size of it, and the
     // cluster serves every value with the follower in the quorum.
     const auto bytes = engine_bytes(k_lagging);
     BOOST_TEST_MESSAGE(k_containers[k_lagging] << " engine/ holds " << bytes << " B");
-    BOOST_CHECK_GE(bytes, std::uint64_t{k_bulk_values} * k_bulk_value_bytes / 2);
+    BOOST_CHECK_GE(bytes, load_bytes);
     BOOST_REQUIRE_MESSAGE(wait_ready(120s), g_not_ready_reason);
     kill_node(0);  // the follower is now one of the two voters left
     BOOST_REQUIRE_MESSAGE(wait_ready(120s, {1, 2}), g_not_ready_reason);
