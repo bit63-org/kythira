@@ -8,17 +8,29 @@ layer, with a state machine that splits with its shard
 (`services/redis/include/kythira/redis/redis_kv_state_machine.hpp`) and an ACL with PBKDF2-hashed
 secrets (`services/redis/include/kythira/redis/redis_acl.hpp`).
 
-It is deliberately not a Redis. The command set is exactly the closure sccache
-puts on the wire through OpenDAL and redis-rs — `GET SET SETEX DEL EXISTS
-STRLEN GETRANGE PING AUTH HELLO SELECT CLIENT SETINFO QUIT RESET` — plus the
+It began as just enough of Redis for sccache: the closure sccache puts on
+the wire through OpenDAL and redis-rs (`GET SET SETEX DEL EXISTS STRLEN
+GETRANGE PING AUTH HELLO SELECT CLIENT SETINFO QUIT RESET`) and the
 diagnostics an operator reaches for (`COMMAND`, `INFO`, `DBSIZE`, `TTL`,
-`ECHO`). Everything else is refused with Redis's own `unknown command` error.
-A build with the transaction adapter adds the multi-key commands of
-*Transactions* below, off unless asked for. The string commands of
-*Strings* below (`.kiro/specs/redis-general-data-types/`) answer once the
-cluster has passed the format gate (*Format level and the rolling
-upgrade*).
-The design, its requirements and its acceptance tests are in
+`ECHO`). The general data types work (`.kiro/specs/redis-general-data-types/`)
+grows it towards Redis 7.4. Phase 1 adds strings, hashes, sets, lists,
+keyspace iteration, the admin tools and transactions. These answer once
+the cluster has passed the format gate (*Format level and the rolling
+upgrade*). Phase 2 adds the features below, each behind its own build
+option, all on by default. A command the build does not carry is
+refused with Redis's own `unknown command` error.
+
+| Phase 2 feature | Build option | Turned on by | Chapter |
+|---|---|---|---|
+| Blocking list commands | `CONFIG_REDIS_GATEWAY_BLOCKING` | Always on in the build | *Blocking list commands* |
+| Lua scripts and functions | `CONFIG_REDIS_GATEWAY_SCRIPTING` | Format level 5 for scripts that write; level 4 for function libraries | *Scripts*, *Functions* |
+| Pub/sub, sharded channels, keyspace notifications | `CONFIG_REDIS_GATEWAY_PUBSUB` | Always on in the build; notifications by `CONFIG SET notify-keyspace-events` | *Pub/sub* |
+| Replicated ACL | `CONFIG_REDIS_GATEWAY_REPLICATED_ACL` | `KYTHIRA_REDIS_ACL_MODE=catalog` (level 4) | *The replicated ACL* |
+| Cluster protocol, slot keyspace, keyspace migration | `CONFIG_REDIS_GATEWAY_CLUSTER` | `KYTHIRA_REDIS_CLUSTER_MODE=on`, `KYTHIRA_REDIS_KEYSPACE=slot`, `KYTHIRA.KEYSPACE MIGRATE` | *Cluster mode* |
+
+Which layer runs each part of these features is in
+[redis-layers.md](redis-layers.md), *Phase 2 features across the layers*.
+The original design, its requirements and its acceptance tests are in
 `.kiro/specs/redis-compatible-kv/`.
 
 ## Where the code lives
