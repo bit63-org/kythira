@@ -498,6 +498,8 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _script_retries{0};
     /// Front-end scripts stopped by `SCRIPT KILL`.
     std::atomic<std::uint64_t> _scripts_killed{0};
+    /// `FCALL`s (task 28).
+    std::atomic<std::uint64_t> _functions_called{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -1225,14 +1227,18 @@ protected:
     /// `args`: in the log of the keys' group, or here when it writes
     /// nothing a log needs (read-only, no keys, inside `MULTI`).
     /// `mutable_bits`, from a hop, replaces the session's own.
+    /// `function`, for `FCALL` (task 28), names the function the library
+    /// in `shebang._body` registers; `body` is then ignored.
     auto run_script(session& s, const std::string& body, const redis_script_shebang& shebang,
                     const std::vector<std::string>& keys, const std::vector<std::string>& args,
-                    bool read_only, const std::optional<std::string>& mutable_bits) -> std::string;
+                    bool read_only, const std::optional<std::string>& mutable_bits,
+                    const std::string& function = {}) -> std::string;
     /// One script run on this node against `store`.
     template<typename Store>
     auto script_here(session& s, Store& store, const std::string& body,
                      const std::vector<std::string>& keys, const std::vector<std::string>& args,
-                     bool read_only, const std::string& mutable_bits) -> std::string;
+                     bool read_only, const std::string& mutable_bits,
+                     const std::string& function = {}) -> std::string;
     /// What one front-end run of a script did: `_reply` is the rendered
     /// answer, and `_kept` says its writes reached the store (it returned
     /// or raised an error; a limit or `SCRIPT KILL` keeps none).
@@ -1245,7 +1251,8 @@ protected:
     template<typename Store>
     auto script_attempt(session& s, Store& store, const std::string& body,
                         const std::vector<std::string>& keys, const std::vector<std::string>& args,
-                        bool read_only, const std::string& mutable_bits) -> script_run;
+                        bool read_only, const std::string& mutable_bits,
+                        const std::string& function = {}) -> script_run;
     /// A script whose keys route to several groups (task 27, Requirement
     /// 28.4-28.5): run once here inside a multi-Raft transaction, its reads
     /// through the transaction and its writes buffered, then committed;
@@ -1254,7 +1261,27 @@ protected:
     auto cross_shard_script(session& s, const std::string& body,
                             const std::vector<std::string>& keys,
                             const std::vector<std::string>& args, bool read_only,
-                            const std::string& mutable_bits) -> std::string;
+                            const std::string& mutable_bits, const std::string& function = {})
+        -> std::string;
+
+    // ---- functions (redis-general-data-types task 28) --------------------
+
+    /// `FUNCTION LOAD|DELETE|FLUSH|LIST|DUMP|RESTORE|STATS|KILL|HELP`.
+    auto handle_function(session& s, const resp_command& cmd) -> std::string;
+    /// `FCALL` and `FCALL_RO`.
+    auto handle_fcall(session& s, redis_command_id id, const resp_command& cmd) -> std::string;
+    /// Brings the library index up to the catalog's version. nullopt, or
+    /// the error when there is no catalog.
+    auto refresh_functions(session& s) -> std::optional<std::string>;
+    /// Runs function `name` (resolved from the index) with `keys` and
+    /// `args`; `mutable_bits` from a hop, as for a script.
+    auto run_function(session& s, const std::string& name, const std::vector<std::string>& keys,
+                      const std::vector<std::string>& args, bool ro_command,
+                      const std::optional<std::string>& mutable_bits) -> std::string;
+    /// Writes library changes to the catalog. The apply status, or the
+    /// rendered error.
+    auto write_libraries(session& s, const redis_catalog::batch& b)
+        -> std::variant<redis_catalog::apply_status, std::string>;
     /// The answer to a command this build or configuration does not have.
     auto unknown_command(session& s, const resp_command& cmd) -> std::string;
 
@@ -1416,6 +1443,15 @@ protected:
     /// The kill flags of the front-end scripts running now, for `SCRIPT
     /// KILL` (Requirement 30.5), under `_scripts_mu`.
     std::vector<std::shared_ptr<std::atomic<bool>>> _running_scripts;
+
+    /// The function libraries (task 28) as of catalog version
+    /// `_functions_version`, by library name, and each function's library,
+    /// under `_functions_mu`. Rebuilt from the catalog when its version
+    /// moves (Requirement 29.2).
+    std::mutex _functions_mu;
+    std::uint64_t _functions_version = 0;
+    std::map<std::string, redis_function_library> _libraries;
+    std::map<std::string, std::string> _function_owner;
 };
 
 /// The gateway layer over an in-process front end (see `redis_front_end`).

@@ -183,6 +183,21 @@ auto every_v3_command() -> std::vector<named_v3_command> {
                                                     {"a", "b"},
                                                     {"1", binary},
                                                     {std::byte{0x01}}}},
+        {"script fcall", redis_kv_script_command{"a",
+                                                 k_deadline_ms,
+                                                 0x0123456789ABCDEFULL,
+                                                 0,
+                                                 500000000,
+                                                 64ULL << 20,
+                                                 512ULL << 20,
+                                                 1ULL << 30,
+                                                 1ULL << 24,
+                                                 "#!lua name=lib\nredis.register_function('f', "
+                                                 "function(k) return 1 end)",
+                                                 {"a"},
+                                                 {},
+                                                 {std::byte{0x01}},
+                                                 "f"}},
     };
 }
 
