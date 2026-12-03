@@ -1453,7 +1453,8 @@ calling one that writes is a logged script and needs level 5.
 
 A daemon built with `CONFIG_REDIS_GATEWAY_PUBSUB=y` (the default) accepts
 `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH` and
-`PUBSUB CHANNELS|NUMSUB|NUMPAT|SHARDCHANNELS|SHARDNUMSUB|HELP`. Off, they
+`PUBSUB CHANNELS|NUMSUB|NUMPAT|SHARDCHANNELS|SHARDNUMSUB|HELP`, and the
+sharded `SSUBSCRIBE`, `SUNSUBSCRIBE` and `SPUBLISH`. Off, they
 answer as unknown. Nothing goes through Raft and nothing changes on disk or
 in the log.
 
@@ -1470,8 +1471,7 @@ in the log.
 - **The reply counts this gateway's receivers,** as a Redis Cluster node's
   does: a subscriber elsewhere receives the message but is not counted.
   `PUBSUB CHANNELS`, `NUMSUB` and `NUMPAT` answer for this gateway only,
-  also as in Redis Cluster. No sharded channel exists yet, so
-  `SHARDCHANNELS` is empty and `SHARDNUMSUB` counts zero.
+  also as in Redis Cluster.
 - **RESP2 subscriber mode.** A RESP2 connection with a subscription takes
   only `(P|S)SUBSCRIBE`, `(P|S)UNSUBSCRIBE`, `PING` (answered as
   `pong`, the message shape), `QUIT` and `RESET`, with Redis's error for
@@ -1492,6 +1492,37 @@ in the log.
   (32 MiB, the same bound that pauses a client not reading its replies)
   disconnects the subscriber rather than buffering more, as Redis's pubsub
   output-buffer class does.
+
+### Sharded channels
+
+A shard channel's name routes like a key, so it belongs to the group whose
+range holds it, and that group's leader carries its messages:
+
+- **`SSUBSCRIBE` registers with the channel's leader.** The subscription
+  lives on the connection's gateway as before, and the gateway tells the
+  group leader how many of its connections hold the channel, with a
+  30-second lease. The registration completes before the confirmation is sent, so an
+  `SPUBLISH` sent after it reaches the new subscriber. The channels of one
+  `SSUBSCRIBE` must share a group, else `-CROSSSLOT`.
+- **`SPUBLISH` goes to the leader,** forwarded one hop when this node does
+  not lead the channel's group. The leader delivers to its own gateway's
+  subscribers and queues the message for each registered gateway. The
+  reply counts every registered subscriber, cluster wide, as a Redis
+  Cluster shard does, as of each gateway's last registration.
+- **The leader's table is soft state.** Nothing goes through Raft. A
+  gateway renews its registrations every third of the lease and
+  re-registers as soon as it sees the group's leader change, so after a
+  leadership move messages flow again within about a quarter of a second
+  of the gateway noticing; messages sent to the new leader before that are
+  lost, at most once as for classic channels. An unsubscribe or closed
+  connection withdraws the registration on the next pass, and a gateway
+  that vanishes ages out when its lease runs out.
+- **Separate from classic channels.** `PUBLISH` does not reach shard
+  subscribers or `SPUBLISH` classic ones, as in Redis. A RESP2 connection
+  with only shard subscriptions is in subscriber mode. `PUBSUB
+  SHARDCHANNELS` and `SHARDNUMSUB` answer for this gateway. Channel grants
+  apply to shard channels exactly as to classic ones, including the
+  revocation sweep.
 
 `INFO` reports `pubsub_channels` and `pubsub_patterns` (this gateway's),
 and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and

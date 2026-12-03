@@ -439,6 +439,9 @@ struct redis_gateway_config {
     /// The other gateways a `PUBLISH` goes to, in addition to the gateways
     /// this node knows from `_catalog_peers` and from its groups' members.
     std::function<std::vector<std::string>()> _pubsub_peers;
+    /// How long a channel's group leader keeps a gateway's shard
+    /// subscription (task 30); the gateway renews every third of it.
+    std::chrono::milliseconds _shard_subscription_lease{30000};
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -1277,6 +1280,25 @@ protected:
     /// disconnects subscribers the ACL no longer lets subscribe.
     auto pubsub_loop() -> void;
     auto pubsub_revocation_sweep() -> void;
+    /// Sharded pub/sub (task 30): `SSUBSCRIBE`/`SUNSUBSCRIBE`, `SPUBLISH`
+    /// through the channel's group leader, the leader's fan-out and its
+    /// `KYTHIRA.DATA SSUBSCRIBE|SPUBLISH`, and the gateway's registrations.
+    auto shard_subscription(session& s, bool subscribing, const resp_command& cmd) -> std::string;
+    auto spublish(session& s, const std::string& channel, const std::string& payload)
+        -> std::string;
+    auto shard_fan_out(const std::string& channel, const std::string& payload) -> std::size_t;
+    auto handle_shard_data(session& s, const resp_command& cmd) -> std::string;
+    auto shard_register(const std::string& channel, std::size_t count) -> bool;
+    auto shard_renew() -> void;
+    struct shard_registration {
+        node_id_type _leader{};
+        redis_pubsub::shard_table::clock::time_point _renewed{};
+        std::size_t _count = 0;
+    };
+    std::mutex _shard_mu;
+    redis_pubsub::shard_table _shard_table;
+    std::mutex _shard_regs_mu;
+    std::map<std::string, shard_registration> _shard_regs;
     redis_pubsub::registry _pubsub;
     std::unique_ptr<redis_pubsub::outbox> _pubsub_outbox;
     std::thread _pubsub_thread;
