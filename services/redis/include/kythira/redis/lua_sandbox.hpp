@@ -217,6 +217,31 @@ struct lua_script_call {
     std::span<const std::string> keys;
     std::span<const std::string> args;
     std::uint64_t seed = 0;
+    /// A function library (task 28) instead of a script: `body` is the
+    /// library's code, which registers its functions with
+    /// `redis.register_function` (and may call nothing else of Redis), and
+    /// then this function runs with `(keys, args)`. Empty for a script.
+    std::string_view function{};
+    /// Only load the library and report what it registers (`FUNCTION
+    /// LOAD`'s check): no function runs.
+    bool load_library = false;
+};
+
+/// The flags a function may declare (Redis 7's `redis.register_function`).
+namespace lua_function_flag {
+inline constexpr std::uint8_t no_writes = 1U << 0;
+inline constexpr std::uint8_t allow_oom = 1U << 1;
+inline constexpr std::uint8_t allow_stale = 1U << 2;
+inline constexpr std::uint8_t no_cluster = 1U << 3;
+inline constexpr std::uint8_t allow_cross_slot_keys = 1U << 4;
+}  // namespace lua_function_flag
+
+/// One function a library registered.
+struct lua_registered_function {
+    std::string name;
+    std::uint8_t flags = 0;
+    friend auto operator==(const lua_registered_function&, const lua_registered_function&)
+        -> bool = default;
 };
 
 enum class lua_script_status : std::uint8_t {
@@ -244,6 +269,9 @@ struct lua_script_result {
     std::size_t peak_memory = 0;
     /// What `redis.setresp` last asked for (2 unless the script called it).
     int resp_version = 2;
+    /// A library load (`load_library`): the functions it registered, in
+    /// registration order.
+    std::vector<lua_registered_function> functions;
 };
 
 /// Runs one `redis.call` / `redis.pcall`. `argv[0]` is the command name as
@@ -321,6 +349,11 @@ struct lua_run_state {
     std::vector<std::string> argv;
     lua_reply call_reply;
     bool call_failed = false;
+
+    // A library loading: redis.register_function works, redis.call does
+    // not. What it registered, in order.
+    bool loading = false;
+    std::vector<lua_registered_function> registered;
 
     // Setup and conversion inputs and outputs.
     const lua_script_call* call = nullptr;
@@ -461,7 +494,10 @@ inline auto generic_call(lua_State* L, bool raise) -> int {
     auto& st = state_of(L);
     const int argc = lua_gettop(L);
     const char* arg_error = nullptr;
-    if (argc == 0) {
+    if (st.loading) {
+        // Redis runs a library's top level with no access to data.
+        arg_error = "ERR redis.call is not allowed while a function library loads";
+    } else if (argc == 0) {
         arg_error = "ERR Please specify at least one argument for this redis lib call";
     } else {
         for (int i = 1; i <= argc; ++i) {
@@ -707,6 +743,132 @@ inline auto lua_sandbox_tostring(lua_State* L) -> int {
     return 1;
 }
 
+inline constexpr const char* k_functions_key = "kythira.functions";
+
+[[nodiscard]] inline auto valid_function_name(std::string_view name) noexcept -> bool {
+    if (name.empty()) {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_';
+    });
+}
+
+/// `redis.register_function(name, callback)` or
+/// `redis.register_function{function_name=, callback=, flags=, description=}`
+/// while a library loads (task 28). The callback goes into the registry
+/// table k_functions_key; its name and flags into the run state.
+inline auto lua_redis_register_function(lua_State* L) -> int {
+    auto& st = state_of(L);
+    if (!st.loading) {
+        return luaL_error(L, "redis.register_function can only be called on FUNCTION LOAD command");
+    }
+    const int argc = lua_gettop(L);
+    int name_index = 0;
+    int callback_index = 0;
+    int flags_index = 0;
+    if (argc == 1 && lua_istable(L, 1)) {
+        lua_getfield(L, 1, "function_name");
+        lua_getfield(L, 1, "callback");
+        lua_getfield(L, 1, "flags");
+        name_index = 2;
+        callback_index = 3;
+        flags_index = lua_isnil(L, 4) ? 0 : 4;
+        lua_pushnil(L);
+        while (lua_next(L, 1) != 0) {
+            lua_pop(L, 1);
+            if (lua_type(L, -1) != LUA_TSTRING) {
+                return luaL_error(L,
+                                  "named argument key given to redis.register_function is "
+                                  "not a string");
+            }
+            const char* k = lua_tostring(L, -1);
+            const std::string_view key = k != nullptr ? k : "";
+            if (key != "function_name" && key != "callback" && key != "flags" &&
+                key != "description") {
+                return luaL_error(L, "unknown argument given to redis.register_function");
+            }
+        }
+    } else if (argc == 2) {
+        name_index = 1;
+        callback_index = 2;
+    } else {
+        return luaL_error(L, "wrong number of arguments to redis.register_function");
+    }
+    if (lua_type(L, name_index) != LUA_TSTRING) {
+        return luaL_error(L,
+                          "function_name argument given to redis.register_function must be a "
+                          "string");
+    }
+    if (!lua_isfunction(L, callback_index)) {
+        return luaL_error(L,
+                          "callback argument given to redis.register_function must be a "
+                          "function");
+    }
+    std::size_t name_len = 0;
+    const char* name_chars = lua_tolstring(L, name_index, &name_len);
+    const std::string_view name(name_chars, name_len);
+    if (!valid_function_name(name)) {
+        return luaL_error(L,
+                          "Function names can only contain letters, numbers, or "
+                          "underscores(_) and must be at least one character long");
+    }
+    std::uint8_t flags = 0;
+    if (flags_index != 0) {
+        if (!lua_istable(L, flags_index)) {
+            return luaL_error(L,
+                              "flags argument to redis.register_function must be a table "
+                              "representing function flags");
+        }
+        for (int i = 1;; ++i) {
+            lua_rawgeti(L, flags_index, i);
+            if (lua_isnil(L, -1)) {
+                lua_pop(L, 1);
+                break;
+            }
+            const char* f = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : nullptr;
+            const std::string_view flag = f != nullptr ? f : "";
+            if (flag == "no-writes") {
+                flags |= lua_function_flag::no_writes;
+            } else if (flag == "allow-oom") {
+                flags |= lua_function_flag::allow_oom;
+            } else if (flag == "allow-stale") {
+                flags |= lua_function_flag::allow_stale;
+            } else if (flag == "no-cluster") {
+                flags |= lua_function_flag::no_cluster;
+            } else if (flag == "allow-cross-slot-keys") {
+                flags |= lua_function_flag::allow_cross_slot_keys;
+            } else {
+                return luaL_error(L, "unknown flag given");
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_getfield(L, LUA_REGISTRYINDEX, k_functions_key);
+    lua_pushlstring(L, name.data(), name.size());
+    lua_rawget(L, -2);
+    if (!lua_isnil(L, -1)) {
+        return luaL_error(L, "Function already exists in the library");
+    }
+    lua_pop(L, 1);
+    bool stored = false;
+    try {
+        st.registered.push_back(lua_registered_function{std::string(name), flags});
+        stored = true;
+    } catch (...) {
+        stored = false;
+    }
+    if (!stored) {
+        return luaL_error(L, "not enough memory");
+    }
+    lua_pushlstring(L, name.data(), name.size());
+    lua_pushvalue(L, callback_index);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+    return 0;
+}
+
 /// Raised on reading a global that does not exist.
 inline auto lua_global_missing(lua_State* L) -> int {
     const char* name = lua_tostring(L, 2);
@@ -830,6 +992,7 @@ inline auto setup(lua_State* L) -> int {
     set_function_field(L, "replicate_commands", &lua_redis_replicate_commands);
     set_function_field(L, "breakpoint", &lua_redis_breakpoint);
     set_function_field(L, "debug", &lua_redis_debug);
+    set_function_field(L, "register_function", &lua_redis_register_function);
     set_number_field(L, "LOG_DEBUG", 0);
     set_number_field(L, "LOG_VERBOSE", 1);
     set_number_field(L, "LOG_NOTICE", 2);
@@ -899,13 +1062,21 @@ inline auto setup(lua_State* L) -> int {
     }
     lua_pop(L, 1);
 
-    // KEYS and ARGV: writable tables, set while _G is briefly writable.
-    lua_enablereadonlytable(L, LUA_GLOBALSINDEX, 0);
-    push_string_array(L, st.call->keys);
-    lua_setglobal(L, "KEYS");
-    push_string_array(L, st.call->args);
-    lua_setglobal(L, "ARGV");
-    lua_enablereadonlytable(L, LUA_GLOBALSINDEX, 1);
+    // KEYS and ARGV: writable tables, set while _G is briefly writable. A
+    // function gets them as its arguments instead, as in Redis.
+    const bool library = st.call->load_library || !st.call->function.empty();
+    if (!library) {
+        lua_enablereadonlytable(L, LUA_GLOBALSINDEX, 0);
+        push_string_array(L, st.call->keys);
+        lua_setglobal(L, "KEYS");
+        push_string_array(L, st.call->args);
+        lua_setglobal(L, "ARGV");
+        lua_enablereadonlytable(L, LUA_GLOBALSINDEX, 1);
+    } else {
+        // Where the library's callbacks go; not reachable from Lua.
+        lua_newtable(L);
+        lua_setfield(L, LUA_REGISTRYINDEX, k_functions_key);
+    }
 
     // Compile. Bytecode is refused: the loader trusts it, and a crafted
     // chunk is a well-known way out of a Lua 5.1 sandbox.
@@ -915,7 +1086,8 @@ inline auto setup(lua_State* L) -> int {
     if (!body.empty() && body.front() == LUA_SIGNATURE[0]) {
         compile_error = "binary chunks are not allowed";
         compile_error_len = std::strlen(compile_error);
-    } else if (luaL_loadbuffer(L, body.data(), body.size(), "@user_script") != 0) {
+    } else if (luaL_loadbuffer(L, body.data(), body.size(),
+                               library ? "@user_function" : "@user_script") != 0) {
         compile_error = lua_tolstring(L, -1, &compile_error_len);
     } else {
         lua_setfield(L, LUA_REGISTRYINDEX, k_chunk_key);
@@ -1123,27 +1295,71 @@ struct state_closer {
         return result;
     }
 
-    // Run, under both budgets.
+    // Run, under both budgets. A library first loads (its top level may
+    // only register functions), then the function runs with (keys, args).
+    const bool library = call.load_library || !call.function.empty();
     st.baseline = st.allocated;
     st.peak = 0;
     st.cap_armed = true;
     lua_sethook(L, &d::count_hook, LUA_MASKCOUNT, static_cast<int>(k_lua_hook_interval));
-    const int run_rc = lua_pcall(L, 0, 1, 0);
-
-    result.instructions = st.instructions;
-    result.resp_version = st.resp_version;
-    if (st.abort != d::abort_reason::none) {
-        result.peak_memory = st.peak;
-        finish_aborted(st.abort);
+    st.loading = library;
+    int run_rc = lua_pcall(L, 0, library ? 0 : 1, 0);
+    st.loading = false;
+    const auto failed = [&](int rc) {
+        result.instructions = st.instructions;
+        result.resp_version = st.resp_version;
+        if (st.abort != d::abort_reason::none) {
+            result.peak_memory = st.peak;
+            finish_aborted(st.abort);
+            return true;
+        }
+        if (rc != 0) {
+            lua_sethook(L, nullptr, 0, 0);
+            st.cap_armed = false;
+            result.peak_memory = st.peak;
+            result.status = lua_script_status::error;
+            result.reply = lua_reply::error(d::error_text(L, -1));
+            return true;
+        }
+        return false;
+    };
+    if (failed(run_rc)) {
         return result;
     }
-    if (run_rc != 0) {
-        lua_sethook(L, nullptr, 0, 0);
-        st.cap_armed = false;
-        result.peak_memory = st.peak;
-        result.status = lua_script_status::error;
-        result.reply = lua_reply::error(d::error_text(L, -1));
-        return result;
+    if (library) {
+        if (st.registered.empty()) {
+            lua_sethook(L, nullptr, 0, 0);
+            st.cap_armed = false;
+            result.status = lua_script_status::error;
+            result.reply = lua_reply::error("ERR No functions registered");
+            return result;
+        }
+        if (call.load_library) {
+            lua_sethook(L, nullptr, 0, 0);
+            st.cap_armed = false;
+            result.peak_memory = st.peak;
+            result.status = lua_script_status::ok;
+            result.reply = lua_reply::status("OK");
+            result.functions = std::move(st.registered);
+            return result;
+        }
+        lua_getfield(L, LUA_REGISTRYINDEX, d::k_functions_key);
+        lua_pushlstring(L, call.function.data(), call.function.size());
+        lua_rawget(L, -2);
+        lua_remove(L, -2);
+        if (!lua_isfunction(L, -1)) {
+            lua_sethook(L, nullptr, 0, 0);
+            st.cap_armed = false;
+            result.status = lua_script_status::error;
+            result.reply = lua_reply::error("ERR Function not found");
+            return result;
+        }
+        d::push_string_array(L, call.keys);
+        d::push_string_array(L, call.args);
+        run_rc = lua_pcall(L, 2, 1, 0);
+        if (failed(run_rc)) {
+            return result;
+        }
     }
 
     // Convert the return value. The budget left for the reply is what the

@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 25/58 tasks complete (phase 1: 19/23, phase 2: 6/15, phase 3: 0/20)
+## Status: 26/58 tasks complete (phase 1: 19/23, phase 2: 7/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -316,7 +316,7 @@ is extended as the rest land.
     `-CROSSSLOT` without transactions
   - _Requirements: 28.4, 28.5, 30.5_
 
-- [ ] 28. Functions
+- [x] 28. Functions
   - `FUNCTION LOAD|DELETE|LIST|FLUSH|DUMP|RESTORE|STATS`, `FCALL`,
     `FCALL_RO`; libraries in the catalog; flags, including
     `allow-cross-slot-keys` selecting the cross-shard path

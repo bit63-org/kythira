@@ -511,10 +511,25 @@ landed during the gap is not missed.
   isolation runs at the connection's isolation, like `EXEC`. `SCRIPT KILL`
   sets a kill flag on every script running on the front end; all of them
   buffer their writes, so none is unkillable.
-- Function libraries live in the catalog group (Component 15); front ends
-  and data nodes cache them by catalog version. A single-shard `FCALL`
-  entry carries the library body and version (so `apply()` never depends
-  on catalog state that could differ between replicas).
+- Function libraries live in the catalog group (Component 15), section
+  `library`, keyed by library name with the code the client loaded as the
+  value. Each front end rebuilds its library index once per catalog
+  version that changes it (loading each library in a sandbox to learn its
+  functions and flags), and a `FUNCTION` write replies only once every
+  peer has refreshed to the new version. As built (task 28) a single-shard
+  `FCALL` entry is the `script` record with a trailing function name: it
+  carries the library body (without its `#!lua` header) and the function
+  to call, so `apply()` loads the library, then calls the function with
+  `KEYS` and `ARGV`, never touching catalog state. The catalog version is
+  not carried: the body is self-contained, so the version would add
+  nothing replicas could disagree on. `FCALL` takes the same split as
+  `EVAL` (one group logged, several in a transaction, read-only and
+  keyless on the front end); `allow-cross-slot-keys` is accepted and
+  several groups take the cross-shard path with or without it;
+  `no-cluster` is refused, as Redis Cluster refuses it. Function names
+  match without case, as in Redis. `FUNCTION DUMP` is Kythira's own
+  payload (`KYFN`, a version byte, the library codes, a checksum), not
+  Redis's RDB encoding, so it restores into Kythira only.
 
 ### Component 14: Pub/sub and keyspace notifications
 

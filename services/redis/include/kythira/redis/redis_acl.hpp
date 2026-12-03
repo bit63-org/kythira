@@ -224,8 +224,10 @@ enum class acl_decision : std::uint8_t {
         return std::nullopt;
     }
     // A script may write (task 26); its `_RO` forms may not. `SCRIPT`
-    // changes the front end's cache, which every client shares.
-    if (upper_name == "EVAL" || upper_name == "EVALSHA" || upper_name == "SCRIPT") {
+    // changes the front end's cache, which every client shares, and
+    // `FUNCTION` the library catalog (task 28).
+    if (upper_name == "EVAL" || upper_name == "EVALSHA" || upper_name == "SCRIPT" ||
+        upper_name == "FUNCTION" || upper_name == "FCALL") {
         return redis_role::read_write;
     }
     const auto* info = find_redis_command(upper_name);

@@ -109,6 +109,7 @@ public:
                 for (auto& b : c._mutable_keys) {
                     b = static_cast<std::byte>(below(256));
                 }
+                c._function = string();
                 return c;
             }
         }
