@@ -58,11 +58,22 @@ noted.
     restricted to the bootstrap tier's Raft, unseal and CA traffic;
     ordinary intermediate rotation; offline root procedure documented
   - _Requirements: 3.4, 9.4_
+  - Done (December 2, 2026): the CA library issues intermediates and
+    bootstrap identity certificates (#1048); `ca_cluster_node
+    --ca-hierarchy` signs with two replicated intermediates instead of
+    its root (#1050); Raft peers enroll as bootstrap identities, the root
+    can sit offline on a detached token, and the offline-root runbook is
+    in `docker/ca_cluster_node/README.md` (#1051)
 
 - [x] 9. HSM node unseal from instance secrets
   - Shares delivered as instance secrets; operator unseal kept as
     break-glass; test with every pinned HSM replica restarted at once
   - _Requirements: 3.3, 9.5_
+  - Done (November 29, 2026, #1049): the HSM reads its share from the
+    host's instance secret, operator unseal stays as break-glass, and
+    three pinned replicas restart at once with empty disks and unseal
+    from instance secrets alone. Putting the shares into a pinned
+    instance's standing record is the EC2 controller's part of task 5
 
 - [ ] 10. Re-enrollment of expired hosts in service
   - Attested re-enrollment without a lifecycle change; `trust = window`
