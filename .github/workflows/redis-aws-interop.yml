@@ -5,10 +5,14 @@ name: Redis AWS Interop
 
 # The Redis gateway against AWS's managed Redis
 # (.kiro/specs/redis-general-data-types/ Requirement 25.2): the smallest
-# ElastiCache Serverless caches (Valkey, Redis OSS) and MemoryDB cluster
-# with a runner inside their VPC, which re-records the differential
-# streams, runs the client library suites and checks an ElastiCache IAM
-# auth token; then the suites are compared with Kythira's last run on main,
+# ElastiCache Serverless caches (Valkey, Redis OSS), a cluster-mode
+# ElastiCache cache and MemoryDB cluster with a runner inside their VPC,
+# which re-records the differential streams, runs the client library
+# suites (redis-py's cluster-mode tests on the cluster endpoints), runs the
+# phase 2 checks (Requirement 36.2: Lua scripts and functions, pub/sub
+# fan-out, notifications, ACL users, cluster topology) and checks an
+# ElastiCache IAM auth token; then the suites are compared with Kythira's
+# last run on main,
 # the cost is estimated and everything is deleted, including on failure.
 # services/redis/aws-interop/README.md has the details.
 #
@@ -117,6 +121,7 @@ jobs:
             ${{ env.OUT }}/recs/
             ${{ env.OUT }}/clients/
             ${{ env.OUT }}/iam/
+            ${{ env.OUT }}/phase2/
             ${{ env.OUT }}/*.md
             ${{ env.OUT }}/*.txt
           if-no-files-found: ignore

@@ -14,13 +14,27 @@
         "elasticache:CreateUserGroup",
         "elasticache:DeleteUserGroup",
         "elasticache:DescribeUserGroups",
+        "elasticache:CreateReplicationGroup",
+        "elasticache:DeleteReplicationGroup",
+        "elasticache:DescribeReplicationGroups",
+        "elasticache:CreateCacheSubnetGroup",
+        "elasticache:DeleteCacheSubnetGroup",
+        "elasticache:DescribeCacheSubnetGroups",
+        "elasticache:CreateCacheParameterGroup",
+        "elasticache:ModifyCacheParameterGroup",
+        "elasticache:DeleteCacheParameterGroup",
+        "elasticache:DescribeCacheParameterGroups",
         "elasticache:AddTagsToResource",
         "elasticache:Connect"
       ],
       "Resource": [
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:serverlesscache:kyt-ri-*",
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:user:kyt-ri-*",
-        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:usergroup:kyt-ri-*"
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:usergroup:kyt-ri-*",
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:replicationgroup:kyt-ri-*",
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:cluster:kyt-ri-*",
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:subnetgroup:kyt-ri-*",
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:parametergroup:kyt-ri-*"
       ]
     },
     {
@@ -29,7 +43,10 @@
       "Action": [
         "elasticache:DescribeUsers",
         "elasticache:DescribeUserGroups",
-        "elasticache:DescribeServerlessCaches"
+        "elasticache:DescribeServerlessCaches",
+        "elasticache:DescribeReplicationGroups",
+        "elasticache:DescribeCacheSubnetGroups",
+        "elasticache:DescribeCacheParameterGroups"
       ],
       "Resource": "*"
     },

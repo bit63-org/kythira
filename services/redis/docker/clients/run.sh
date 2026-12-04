@@ -15,7 +15,12 @@
 #   KYTHIRA_REDIS_TLS       1: connect with TLS, checking the server against
 #                           the system CA store (ElastiCache and MemoryDB,
 #                           for the AWS interop bundle)
-#   KYTHIRA_CLIENT_SUITES   which to run (default "redis-py go-redis ioredis")
+#   KYTHIRA_CLIENT_SUITES   which to run (default "redis-py go-redis ioredis");
+#                           also redis-py-cluster, redis-py's cluster-mode
+#                           tests, against a cluster-mode endpoint
+#   KYTHIRA_REDIS_CLUSTER_NODES  for redis-py-cluster: how many nodes the
+#                           cluster has, primaries and replicas (redis-py
+#                           waits until it sees them all)
 #   KYTHIRA_CLIENT_OUT      directory for each suite's report (default /out,
 #                           when it exists)
 #
@@ -65,6 +70,18 @@ run_redis_py() {
     return $status
 }
 
+run_redis_py_cluster() {
+    echo "== redis-py, cluster mode"
+    cd /opt/redis-py || return 1
+    ids=$(selected "$lists/redis-py-cluster.txt")
+    # shellcheck disable=SC2086
+    /opt/redis-py-venv/bin/python -m pytest -p no:cacheprovider -q \
+        --timeout 120 --redis-cluster-nodes="${KYTHIRA_REDIS_CLUSTER_NODES:-6}" \
+        --redis-url="$scheme://$user:$password@$host:$port/0" \
+        --junitxml="$out/redis-py-cluster.xml" \
+        $ids
+}
+
 run_go_redis() {
     echo "== go-redis"
     cd /opt/go-redis || return 1
@@ -103,6 +120,7 @@ run_ioredis() {
 for suite in $suites; do
     case "$suite" in
         redis-py) run_redis_py || failed="$failed $suite" ;;
+        redis-py-cluster) run_redis_py_cluster || failed="$failed $suite" ;;
         go-redis) run_go_redis || failed="$failed $suite" ;;
         ioredis) run_ioredis || failed="$failed $suite" ;;
         *) echo "unknown suite '$suite'" >&2; failed="$failed $suite" ;;

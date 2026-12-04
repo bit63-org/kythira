@@ -15,6 +15,10 @@
     aws_helpers.py compare-junit KYTHIRA_DIR AWS_DIR NAME
         Markdown: each client library test whose outcome differs between
         the Kythira run (redis-module.yml's artifact) and the AWS target.
+    aws_helpers.py compare-phase2 DIR [KYTHIRA_DIR]
+        Markdown: one table of phase2_check.py's answers (DIR/<target>.json,
+        and Kythira's from KYTHIRA_DIR when given), every check where the
+        targets disagree first.
     aws_helpers.py cost --started EPOCH --ended EPOCH
         Markdown: an estimate of what the run cost, from elapsed time and
         the us-east-1 on-demand prices below (Cost Explorer has the real
@@ -22,6 +26,7 @@
 """
 
 import argparse
+import json
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
@@ -32,6 +37,7 @@ HOURLY = {
     "ElastiCache Serverless Valkey (100 MB minimum stored)": 0.084 * 0.1,
     "ElastiCache Serverless Redis OSS (1 GB minimum stored)": 0.125,
     "MemoryDB db.t4g.small, Valkey, 1 node": 0.0336,
+    "ElastiCache cache.t4g.micro, cluster mode, 4 nodes": 4 * 0.016,
     "EC2 t3.small runner": 0.0208,
     "Public IPv4 address": 0.005,
 }
@@ -103,6 +109,38 @@ def compare_junit(args):
             print()
 
 
+def compare_phase2(args):
+    answers = {}
+    for d, label in ((args.dir, ""), (args.kythira, "kythira:")):
+        if d and pathlib.Path(d).is_dir():
+            for f in sorted(pathlib.Path(d).glob("*.json")):
+                answers[label + f.stem] = json.loads(f.read_text())
+    print("## Phase 2 checks (scripts, functions, pub/sub, notifications, ACL, "
+          "cluster topology)\n")
+    if not answers:
+        print("No phase2_check.py results.\n")
+        return
+    targets = sorted(answers)
+    checks = sorted({c for a in answers.values() for c in a})
+
+    def cell(target, check):
+        if check not in answers[target]:
+            return "-"
+        text = json.dumps(answers[target][check], sort_keys=True)
+        text = text if len(text) <= 60 else text[:57] + "..."
+        return "`" + text.replace("|", "\\|") + "`"
+
+    differ = [c for c in checks if len({cell(t, c) for t in targets}) > 1]
+    same = [c for c in checks if c not in differ]
+    print(f"{len(checks)} checks on {len(targets)} targets; {len(differ)} answered "
+          "differently somewhere.\n")
+    print("| check | " + " | ".join(targets) + " |")
+    print("|---|" + "---|" * len(targets))
+    for c in differ + same:
+        print(f"| {c} | " + " | ".join(cell(t, c) for t in targets) + " |")
+    print()
+
+
 def cost(args):
     hours = max(args.ended - args.started, 0) / 3600
     total = 0.0
@@ -137,6 +175,10 @@ def main():
     p.add_argument("aws")
     p.add_argument("name")
     p.set_defaults(func=compare_junit)
+    p = sub.add_parser("compare-phase2")
+    p.add_argument("dir")
+    p.add_argument("kythira", nargs="?")
+    p.set_defaults(func=compare_phase2)
     p = sub.add_parser("cost")
     p.add_argument("--started", type=int, required=True)
     p.add_argument("--ended", type=int, required=True)

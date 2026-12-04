@@ -398,6 +398,11 @@ is extended as the rest land.
     with ACL users; cluster client suites, the same Lua and function
     libraries and pub/sub fan-out against both, compared; Clark's go each
     run
+  - Built so far: the real-cloud half (cluster-mode ElastiCache cache,
+    MemoryDB and cluster-mode reader users, redis-py's cluster-mode tests,
+    `phase2_check.py` with `interop-library.lua`, compared in the run's
+    report). Left: record its answers into `recs/aws/` and replay them in
+    CI once the phase 2 commands are on main
   - _Requirements: 26.3, 36.1, 36.2_
 
 - [ ] 36. Phase 2 documentation
