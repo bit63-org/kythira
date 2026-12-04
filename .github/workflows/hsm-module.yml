@@ -567,6 +567,12 @@ jobs:
       - name: docker-hsm-chaos-tests
         run: cmake --build build --target docker-hsm-chaos-tests -j"$(nproc)"
 
+      # hsm-independent-layers task 6 (Requirement 10.3): the whole layer
+      # migration path both ways, with a kill of each layer and a seal.
+      - name: docker-hsm-layers-tests
+        if: success() || failure()
+        run: cmake --build build --target docker-hsm-layers-tests -j"$(nproc)"
+
       - name: Podman service log
         if: always() && matrix.runtime == 'podman'
         run: tail -n 200 "$RUNNER_TEMP/podman-service.log" || true

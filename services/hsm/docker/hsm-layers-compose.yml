@@ -1,0 +1,243 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Nine hsm_node containers for services/hsm/tests/docker/
+# hsm_layers_chaos_test.cpp (.kiro/specs/hsm-independent-layers/ task 6,
+# Requirement 10.3): the whole migration path between the co-located
+# layout and every layer apart, both ways, with kills of each layer and a
+# seal mid-path. From the hsm-chaos image (hsm-chaos/Dockerfile):
+#
+#   * hsm-1 .. hsm-3, the founders: every layer at first; crypto-only
+#     while the store lives elsewhere; stopped once crypto moves on;
+#   * hsm-4 .. hsm-6, store-only nodes the store replicas move to;
+#   * hsm-7, hsm-8, crypto-only nodes crypto moves to;
+#   * hsm-9, an endpoint relaying to hsm-7 and hsm-8.
+#
+# What changes with a node's role (KYTHIRA_HSM_ROLES, the address book
+# without the node itself when it holds no store, KYTHIRA_HSM_VOTERS,
+# KYTHIRA_HSM_RELAY_BACKENDS) is in node-N.env, which the test writes into
+# its PKI directory before each start; a role change is that file
+# rewritten and the container recreated, keeping its /data volume. The
+# test starts each service by itself (up --no-deps) when the path needs
+# it.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** Raft peers, API URLs, the relay's backends and
+#     every certificate name address nodes by **service name** (hsm-N).
+#   * **No runtime named anywhere.** The test drives this file through
+#     `container_runtime()` / `compose_prefix()`
+#     (tests/docker_chaos/os_faults.hpp).
+#   * **No capabilities, no privileged or host networking.** Faults are
+#     `kill` (SIGKILL) and `start`, which rootless Podman allows. Key
+#     memory may stay unlocked, since locking it would need CAP_IPC_LOCK.
+#
+# The operator API and the PKCS#11 listener of every node are published on
+# loopback at ports the test picks (KYTHIRA_HSM_LAYERS_API_N, _CLIENTS_N);
+# on hsm-9 the PKCS#11 port is the relay.
+
+name: kythira-hsm-layers
+
+x-node: &node
+  image: kythira-hsm-chaos:dev
+  entrypoint: ["/usr/local/bin/hsm_node"]
+  networks:
+    hsm_layers_net: {}
+
+x-node-env: &node-env
+  KYTHIRA_SERVICES: hsm
+  KYTHIRA_NODE_DATA_DIR: /data
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7100"
+  KYTHIRA_NODE_TLS_CA: /pki/ca.pem
+  KYTHIRA_HSM_API_LISTEN: 0.0.0.0:9443
+  KYTHIRA_HSM_OPERATORS: spiffe://test/operator
+  KYTHIRA_HSM_CLIENT_LISTEN: 0.0.0.0:9444
+  KYTHIRA_HSM_STORE_CLIENTS: "spiffe://hsm/crypto-7,spiffe://hsm/crypto-8"
+  KYTHIRA_HSM_CRYPTO_URLS: "spiffe://hsm/node-1=https://hsm-1:9443,spiffe://hsm/node-2=https://hsm-2:9443,spiffe://hsm/node-3=https://hsm-3:9443"
+  KYTHIRA_HSM_ALLOW_UNLOCKED_MEMORY: "true"
+  KYTHIRA_HSM_PIN_COST_LOG2: "10"
+  # Slow CI disks and two runtimes' network stacks: the 300-600 ms
+  # defaults would elect on every burst of writes.
+  KYTHIRA_ELECTION_TIMEOUT_MIN_MS: "1000"
+  KYTHIRA_ELECTION_TIMEOUT_MAX_MS: "2000"
+  KYTHIRA_HEARTBEAT_INTERVAL_MS: "150"
+
+services:
+  hsm-1:
+    <<: *node
+    container_name: kythira-hsm-layers-1
+    hostname: hsm-1
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-1.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "1"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-1.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-1.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-1-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_1:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_1:-0}:9444"
+
+  hsm-2:
+    <<: *node
+    container_name: kythira-hsm-layers-2
+    hostname: hsm-2
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-2.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "2"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-2.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-2.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-2-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_2:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_2:-0}:9444"
+
+  hsm-3:
+    <<: *node
+    container_name: kythira-hsm-layers-3
+    hostname: hsm-3
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-3.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "3"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-3.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-3.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-3-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_3:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_3:-0}:9444"
+
+  hsm-4:
+    <<: *node
+    container_name: kythira-hsm-layers-4
+    hostname: hsm-4
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-4.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "4"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-4.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-4.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-4-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_4:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_4:-0}:9444"
+
+  hsm-5:
+    <<: *node
+    container_name: kythira-hsm-layers-5
+    hostname: hsm-5
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-5.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "5"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-5.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-5.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-5-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_5:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_5:-0}:9444"
+
+  hsm-6:
+    <<: *node
+    container_name: kythira-hsm-layers-6
+    hostname: hsm-6
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-6.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "6"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-6.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-6.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-6-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_6:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_6:-0}:9444"
+
+  hsm-7:
+    <<: *node
+    container_name: kythira-hsm-layers-7
+    hostname: hsm-7
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-7.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "7"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-7.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-7.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-7-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_7:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_7:-0}:9444"
+
+  hsm-8:
+    <<: *node
+    container_name: kythira-hsm-layers-8
+    hostname: hsm-8
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-8.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "8"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-8.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-8.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-8-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_8:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_8:-0}:9444"
+
+  hsm-9:
+    <<: *node
+    container_name: kythira-hsm-layers-9
+    hostname: hsm-9
+    env_file:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}/node-9.env
+    environment:
+      <<: *node-env
+      KYTHIRA_NODE_ID: "9"
+      KYTHIRA_NODE_TLS_CERT: /pki/node-9.pem
+      KYTHIRA_NODE_TLS_KEY: /pki/node-9.key
+    volumes:
+      - ${KYTHIRA_HSM_LAYERS_PKI_DIR:?the scenario test sets it}:/pki:ro
+      - hsm-9-data:/data
+    ports:
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_API_9:-0}:9443"
+      - "127.0.0.1:${KYTHIRA_HSM_LAYERS_CLIENTS_9:-0}:9444"
+
+volumes:
+  hsm-1-data:
+  hsm-2-data:
+  hsm-3-data:
+  hsm-4-data:
+  hsm-5-data:
+  hsm-6-data:
+  hsm-7-data:
+  hsm-8-data:
+  hsm-9-data:
+
+networks:
+  hsm_layers_net:
+    name: kythira_hsm_layers_net
+    driver: bridge
