@@ -1762,8 +1762,10 @@ private:
             case coap_duplicate_kind::replay:
                 // Outside _mutex: a DTLS send takes the layer's own locks. The
                 // shared pointer keeps the bytes alive past a concurrent eviction.
-                transmit(from, *lookup.reply);
+                // Count before sending: a peer that reads duplicate_stats() as
+                // soon as the replayed reply reaches it must already see it.
                 ++_duplicates_replayed;
+                transmit(from, *lookup.reply);
                 return;
             case coap_duplicate_kind::drop:
                 ++_duplicates_dropped;
