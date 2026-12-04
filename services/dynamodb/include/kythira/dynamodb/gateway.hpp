@@ -2298,6 +2298,9 @@ private:
     void key_loop() {
         constexpr auto k_full_pass = std::chrono::seconds{30};
         auto next_full = std::chrono::steady_clock::now();
+        // The reason last logged per failing table, so a provider that
+        // keeps refusing is logged once per new reason, not every pass.
+        std::map<std::uint64_t, std::string> logged;
         std::unique_lock lock(_sweep_mu);
         while (!_stopping) {
             lock.unlock();
@@ -2308,6 +2311,7 @@ private:
                 if (all) {
                     next_full = now + k_full_pass;
                 }
+                log_key_failures(logged);
             } catch (const std::exception& e) {
                 // No catalog leader yet, or a timeout: the next pass
                 // starts over.
@@ -2317,6 +2321,36 @@ private:
             }
             lock.lock();
             _sweep_cv.wait_for(lock, std::chrono::milliseconds{250}, [this] { return _stopping; });
+        }
+    }
+
+    /// Logs why each table's key could not be opened, when the reason is
+    /// new, and once more when it opens again. Without it a replica only
+    /// says the key "is not available on this node", and an operator
+    /// cannot tell a refusing key policy from a slow or unreachable KMS.
+    void log_key_failures(std::map<std::uint64_t, std::string>& logged) {
+        if (!_log) {
+            return;
+        }
+        const auto failing = _key_refresher.failing();
+        for (auto it = logged.begin(); it != logged.end();) {
+            if (!failing.contains(it->first)) {
+                _log(false, "table keys: the key of table " + std::to_string(it->first) +
+                                " opens again");
+                it = logged.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& [id, since] : failing) {
+            (void)since;
+            auto why = _key_refresher.last_error(id);
+            auto& last = logged[id];
+            if (why != last) {
+                _log(true, "table keys: the key of table " + std::to_string(id) +
+                               " cannot be opened: " + why);
+                last = std::move(why);
+            }
         }
     }
 

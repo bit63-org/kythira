@@ -33,7 +33,10 @@
 #       17+, and boto3 for boto3); the AWS CLI and Terraform need theirs.
 #
 # CLIENT names a subset (default all): aws-cli boto3 java-sdk lock-client
-# terraform kcl2 kcl3 streams-adapter.
+# terraform kcl2 kcl3 streams-adapter, and ops-corpus (not in the default),
+# which replays the operations corpus recorded against DynamoDB Local
+# (../ops-corpus/replay.py) and fails on any answer that differs, and
+# destination-aws (compose with compose.aws.yml only, layers_on_aws.sh).
 #
 # KYTHIRA_DYNAMODB_GATEWAY names the dynamodb_gateway_node binary (default
 # build/dynamodb_gateway_node under the checkout).
@@ -42,6 +45,13 @@
 # four-service layout instead (.kiro/specs/dynamodb-independent-layers/
 # task 9, compose.yml's `split` profile): a gateway, a front end, three
 # data nodes and three segment nodes, every call crossing each layer.
+#
+# KYTHIRA_DYNAMODB_LAYOUT=aws (compose only) runs no cluster: the forwarder
+# passes every DynamoDB and Streams call to real AWS in $AWS_REGION, signed
+# again with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN,
+# so the same clients' answers from AWS can be compared with Kythira's
+# (layers_on_aws.sh, task 10). It costs money: run it only through that
+# script.
 
 set -euo pipefail
 
@@ -52,8 +62,9 @@ mode="${1:?${usage}}"
 out="$(mkdir -p "${2:?${usage}}" && cd "$2" && pwd)"
 shift 2
 rm -f "${out}"/*.jsonl
+layout="${KYTHIRA_DYNAMODB_LAYOUT:-co-located}"
 gateway="${KYTHIRA_DYNAMODB_GATEWAY:-${root}/build/dynamodb_gateway_node}"
-if [ ! -x "${gateway}" ]; then
+if [ "${layout}" != aws ] && [ ! -x "${gateway}" ]; then
     echo "no dynamodb_gateway_node at ${gateway}; set KYTHIRA_DYNAMODB_GATEWAY" >&2
     exit 2
 fi
@@ -68,16 +79,22 @@ secret=evidence-secret-not-a-credential
 if [ "${mode}" = compose ]; then
     runtime="${KYTHIRA_CONTAINER_RUNTIME:-docker}"
     read -r -a compose <<< "${KYTHIRA_COMPOSE_COMMAND:-${runtime} compose}"
-    image_dir="${root}/services/dynamodb/docker/dynamodb_gateway_node"
-    mkdir -p "${image_dir}/dist"
-    cp "${gateway}" "${image_dir}/dist/dynamodb_gateway_node"
-    "${runtime}" build -t kythira-dynamodb-node:dev "${image_dir}"
+    if [ "${layout}" != aws ]; then
+        image_dir="${root}/services/dynamodb/docker/dynamodb_gateway_node"
+        mkdir -p "${image_dir}/dist"
+        cp "${gateway}" "${image_dir}/dist/dynamodb_gateway_node"
+        "${runtime}" build -t kythira-dynamodb-node:dev "${image_dir}"
+    fi
     export EVIDENCE_OUT="${out}"
     cd "${here}"
     compose+=(--profile kythira)
     nodes=(ddb-1 ddb-2 ddb-3)
-    case "${KYTHIRA_DYNAMODB_LAYOUT:-co-located}" in
+    case "${layout}" in
         co-located) ;;
+        aws)
+            nodes=()
+            export DDB_UPSTREAM="aws:${AWS_REGION:?KYTHIRA_DYNAMODB_LAYOUT=aws needs AWS_REGION}"
+            ;;
         split)
             compose+=(--profile split)
             nodes+=(ddb-seg-1 ddb-seg-2 ddb-seg-3 ddb-fe ddb-gw)
@@ -86,13 +103,14 @@ if [ "${mode}" = compose ]; then
             export DDB_UPSTREAM=ddb-gw:8000
             ;;
         *)
-            echo "KYTHIRA_DYNAMODB_LAYOUT: co-located or split" >&2
+            echo "KYTHIRA_DYNAMODB_LAYOUT: co-located, split or aws" >&2
             exit 2
             ;;
     esac
     trap '"${compose[@]}" logs "${nodes[@]}" > "${out}/nodes.log" 2>&1 || true;
           "${compose[@]}" down -v --remove-orphans' EXIT
-    "${compose[@]}" up -d "${nodes[@]}" forwarder
+    # --no-deps: the forwarder needs no node when it passes calls to AWS.
+    "${compose[@]}" up -d --no-deps "${nodes[@]}" forwarder
     # Ready when a request through the forwarder gets an API answer from
     # ddb-2 (its unknown probe key is refused): the stub serves and the node
     # listens. A cluster still electing is fine, since the KCL retries
@@ -145,7 +163,7 @@ headers["authorization"] = ("AWS4-HMAC-SHA256 Credential=EVIDENCE-probe/" + scop
 r = urllib.request.Request("http://127.0.0.1:8000/", data=body, headers=headers)
 sys.exit(0 if urllib.request.urlopen(r, timeout=30).status == 200 else 1)
 '
-    if [ "${ready}" = 1 ] && [ "${KYTHIRA_DYNAMODB_LAYOUT:-co-located}" = split ]; then
+    if [ "${ready}" = 1 ] && [ "${layout}" = split ]; then
         ready=0
         for _ in $(seq 1 120); do
             if "${compose[@]}" exec -T forwarder python3 -c "${served}" > /dev/null 2>&1; then
@@ -178,6 +196,8 @@ sys.exit(0 if urllib.request.urlopen(r, timeout=30).status == 200 else 1)
         case "${c}" in
             aws-cli | boto3 | terraform)
                 "${compose[@]}" run --rm --no-deps -e ENDPOINT=http://forwarder:8000 "${c}" ;;
+            ops-corpus | destination-aws)
+                "${compose[@]}" run --rm --no-deps "${c}" ;;
             *)
                 "${compose[@]}" run --rm --no-deps -e ENDPOINT=http://forwarder:8000 \
                     -e SOURCE_TABLE="${source_table}" java "${c}" ;;
@@ -209,6 +229,9 @@ elif [ "${mode}" = native ]; then
             aws-cli) sh "${here}/clients/aws_cli.sh" ;;
             boto3) python3 "${here}/clients/boto3_client.py" ;;
             terraform) sh "${here}/clients/terraform/run_terraform.sh" ;;
+            ops-corpus)
+                python3 "${here}/../ops-corpus/replay.py" "${ENDPOINT}" \
+                    "${root}/services/dynamodb/tests/data/ops_corpus.jsonl" ;;
             *) sh "${here}/clients/run_java.sh" "${c}" ;;
         esac
     done
@@ -217,7 +240,18 @@ else
     exit 2
 fi
 status=0
-python3 "${here}/check_client_runs.py" "${out}" "${clients[@]}" || status=$?
+# The corpus replay and the Kinesis destination run check their own
+# answers, refusals they expect included.
+checked=()
+for c in "${clients[@]}"; do
+    case "${c}" in
+        ops-corpus | destination-aws) ;;
+        *) checked+=("${c}") ;;
+    esac
+done
+if [ "${#checked[@]}" -gt 0 ]; then
+    python3 "${here}/check_client_runs.py" "${out}" "${checked[@]}" || status=$?
+fi
 if [ "${status}" -ne 0 ]; then
     # The artifact keeps nodes.log, but say here why any request was
     # answered 500 (the gateway logs each cause), so the job log alone
