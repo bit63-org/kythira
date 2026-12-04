@@ -61,6 +61,9 @@ COPY services/redis/docker/clients/kythira-setup.ts /opt/ioredis/test/helpers/ky
 COPY services/redis/docker/clients/redis-py.txt \
      services/redis/docker/clients/go-redis.txt \
      services/redis/docker/clients/ioredis.txt \
+     services/redis/docker/clients/redis-py-cluster.txt \
+     services/redis/docker/clients/phase2_check.py \
+     services/redis/docker/clients/interop-library.lua \
      services/redis/docker/clients/run.sh \
      /opt/kythira/
 RUN chmod 0755 /opt/kythira/run.sh

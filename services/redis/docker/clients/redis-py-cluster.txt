@@ -1,0 +1,72 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# redis-py's own cluster-mode tests that the client-suite run selects
+# against a cluster-mode endpoint (.kiro/specs/redis-general-data-types
+# Requirement 36.2; run.sh's redis-py-cluster suite): the AWS interop
+# bundle runs them against the cluster-mode ElastiCache cache and MemoryDB.
+# redis-py turns on its cluster tests when INFO says cluster_enabled. Left
+# out: sorted set, geo and HyperLogLog tests (phase 3), and tests that
+# change topology, server configuration or other clients (CLUSTER
+# ADDSLOTS/FAILOVER/RESET, CONFIG SET, CLIENT KILL, DEBUG), which neither
+# AWS nor a shared cluster allows.
+
+tests/test_cluster.py::TestClusterRedisCommands::test_case_insensitive_command_names
+tests/test_cluster.py::TestClusterRedisCommands::test_get_and_set
+tests/test_cluster.py::TestClusterRedisCommands::test_mget_nonatomic
+tests/test_cluster.py::TestClusterRedisCommands::test_mset_nonatomic
+tests/test_cluster.py::TestClusterRedisCommands::test_exists
+tests/test_cluster.py::TestClusterRedisCommands::test_delete
+tests/test_cluster.py::TestClusterRedisCommands::test_touch
+tests/test_cluster.py::TestClusterRedisCommands::test_unlink
+tests/test_cluster.py::TestClusterRedisCommands::test_pubsub_channels_merge_results
+tests/test_cluster.py::TestClusterRedisCommands::test_pubsub_numsub_merge_results
+tests/test_cluster.py::TestClusterRedisCommands::test_pubsub_numpat_merge_results
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_pubsub_channels
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_pubsub_numsub
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_myid
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_slots
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_shards
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_info
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_keyslot
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_nodes
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_countkeysinslot
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_get_keys_in_slot
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_echo
+tests/test_cluster.py::TestClusterRedisCommands::test_time
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_copy
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_copy_and_replace
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_lmove
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_msetnx
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_rename
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_renamenx
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_rpoplpush
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_blpop
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_brpop
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sdiff
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sdiffstore
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sinter
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sinterstore
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_smove
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sunion
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_sunionstore
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_dbsize
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_keys
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_scan
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_scan_type
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_scan_iter
+tests/test_cluster.py::TestClusterRedisCommands::test_cluster_randomkey
+tests/test_cluster.py::TestClusterPubSubObject::test_init_pubsub_with_host_and_port
+tests/test_cluster.py::TestClusterPubSubObject::test_init_pubusub_without_specifying_node
+tests/test_cluster.py::TestClusterPubSubObject::test_get_redis_connection
+tests/test_cluster.py::TestClusterPipeline::test_redis_cluster_pipeline
+tests/test_cluster.py::TestClusterPipeline::test_delete_single
+tests/test_cluster.py::TestClusterPipeline::test_multi_delete_unsupported_cross_slot
+tests/test_cluster.py::TestClusterPipeline::test_multi_delete_supported_single_slot
+tests/test_cluster.py::TestClusterPipeline::test_unlink_single
+tests/test_cluster.py::TestClusterPipeline::test_multi_key_operation_with_a_single_slot
+tests/test_cluster.py::TestClusterPipeline::test_multi_key_operation_with_multi_slots
+tests/test_cluster.py::TestClusterPipeline::test_empty_stack
+tests/test_cluster.py::TestClusterPipeline::test_exec_error_in_response
+tests/test_cluster.py::TestClusterPipeline::test_exec_error_in_no_transaction_pipeline
+tests/test_cluster.py::TestClusterPipeline::test_pipeline_discard
