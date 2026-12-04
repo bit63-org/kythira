@@ -137,4 +137,9 @@ docker-chaos scenario, and every existing stand-alone test unchanged.
 
 - Whether a composite node should allow a module to be enabled on only some
   nodes (for example the HSM on three of nine). The first version requires
-  the same module set on every node.
+  the same module set on every node that is a Raft member of a module's
+  groups. A node that runs a module only in a stateless layer (a Kinesis
+  front end or gateway, `.kiro/specs/kinesis-independent-layers/`
+  Requirement 2.5) is in none of that module's groups and need not run the
+  others or appear in their voters' peer list. `kythira_node` does not
+  compare module sets across nodes; the rule is the operator's.

@@ -672,26 +672,11 @@ public:
     }
 
     [[nodiscard]] auto health() const -> service_node::module_health override {
-        if (!_started) {
-            return {false, "not started"};
-        }
-        // A replica whose volume does not answer has stopped applying
-        // (Requirement 9.5): say so, so the data layer replaces it.
-        {
-            const std::scoped_lock lock(_store_mu);
-            if (_remote != nullptr && !_volume_reachable.load(std::memory_order_acquire)) {
-                return {false, "segment volume " + _remote->volume() +
-                                   " is unreachable on segment node " + _volume_node};
-            }
-        }
-        // Placement moved this node's volume: it restarts into the new one.
-        {
-            const std::scoped_lock lock(_moved_mu);
-            if (!_volume_moved.empty()) {
-                return {false, _volume_moved};
-            }
-        }
-        return {true, {}};
+        // kythira_node's /healthz names each module's roles
+        // (kinesis-independent-layers Requirement 2.6), healthy or not.
+        auto out = health_state();
+        out.roles = _opt._roles.to_string();
+        return out;
     }
 
     [[nodiscard]] auto metrics() const -> std::vector<service_node::module_metric> override {
@@ -1651,6 +1636,29 @@ private:
         const auto r = _cluster->propose(kinesis::volume_key(a._replica),
                                          kinesis::encode_command(c), kinesis::admission::none);
         return r && r->_status == kinesis::apply_status::ok;
+    }
+
+    [[nodiscard]] auto health_state() const -> service_node::module_health {
+        if (!_started) {
+            return {false, "not started"};
+        }
+        // A replica whose volume does not answer has stopped applying
+        // (Requirement 9.5): say so, so the data layer replaces it.
+        {
+            const std::scoped_lock lock(_store_mu);
+            if (_remote != nullptr && !_volume_reachable.load(std::memory_order_acquire)) {
+                return {false, "segment volume " + _remote->volume() +
+                                   " is unreachable on segment node " + _volume_node};
+            }
+        }
+        // Placement moved this node's volume: it restarts into the new one.
+        {
+            const std::scoped_lock lock(_moved_mu);
+            if (!_volume_moved.empty()) {
+                return {false, _volume_moved};
+            }
+        }
+        return {true, {}};
     }
 
     /// Counts a data-layer API call this node served, by kind (the path's
