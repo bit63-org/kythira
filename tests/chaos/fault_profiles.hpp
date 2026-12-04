@@ -139,4 +139,11 @@ public:
     }
 };
 
+// Every apply is deferred (apply_deferred.hpp) — models a state machine
+// waiting on something outside the log, such as a key still being fetched.
+class state_machine_deferral_profile : public fault_profile {
+public:
+    state_machine_deferral_profile() { enable_always("raft/state_machine/apply_deferred"); }
+};
+
 }  // namespace kythira::chaos
