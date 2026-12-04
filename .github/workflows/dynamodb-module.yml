@@ -251,7 +251,16 @@ jobs:
       # core's AWS JSON codec test (labelled aws_json, not dynamodb, so it
       # runs in ci.yml's legs). The list comes from ctest, so a new test joins
       # without an edit here.
+      # Build & Test (clang++-18, x64) in ci.yml builds this same
+      # configuration (ci_full_defconfig, clang++-18, Release) on every push
+      # and pull request, and runs every test it does not label slow,
+      # performance, verbose, benchmark or docker. Rather than build and
+      # run those again, this job takes only the DynamoDB tests ci.yml skips;
+      # on any other event (a manual dispatch) it runs them all.
       - name: Build the module's tests
+        id: module-tests
+        env:
+          BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: |
           mapfile -t tests < <(ctest --test-dir build -N -L '^dynamodb$' \
             | sed -n 's/^ *Test *#[0-9]*: \(.*\)$/\1/p')
@@ -260,6 +269,17 @@ jobs:
             exit 1
           fi
           echo "DynamoDB tests: ${tests[*]}"
+          if [ -n "${BT_SKIPPED_LABELS}" ]; then
+            mapfile -t tests < <(ctest --test-dir build -N -L '^dynamodb$' -L "${BT_SKIPPED_LABELS}" \
+              | sed -n 's/^ *Test *#[0-9]*: \(.*\)$/\1/p')
+            if (( ${#tests[@]} == 0 )); then
+              # Still build the daemon below: later steps run or upload it.
+              echo "Every DynamoDB test runs in Build & Test (clang++-18, x64); building only the daemon"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Left for this job (labels Build & Test skips): ${tests[*]}"
+            fi
+          fi
           # Script-only tests (the *_fresh generator checks) have no build
           # target of their own; build the tests that do.
           mapfile -t targets < <(ninja -C build -t targets all | sed 's/:.*//' | sort -u)
@@ -272,7 +292,10 @@ jobs:
           cmake --build build -j"$(nproc)" --target "${binaries[@]}"
 
       - name: Run the module's tests
-        run: ctest --test-dir build -L '^dynamodb$' --output-on-failure --no-tests=error
+        if: steps.module-tests.outputs.skip != 'true'
+        env:
+          BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
+        run: ctest --test-dir build -L '^dynamodb$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error
 
       - name: Conformance clients on Kythira (docker)
         env:

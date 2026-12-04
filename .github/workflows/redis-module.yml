@@ -12,6 +12,8 @@ name: Redis Module
 #   module-off     core built and tested with configs/ci_no_redis_defconfig,
 #                  which shows core needs nothing from the module
 #   module-tests   ci_full_defconfig, the module's targets and its ctest
+#                  (schedule and dispatch only; on pushes and pull requests
+#                  ci.yml's Build & Test (clang++-18, x64) runs the same)
 #   containers     the module's container scenarios, under rootful Docker
 #                  and rootless Podman (CLAUDE.md, "Container runtime
 #                  compatibility")
@@ -323,7 +325,14 @@ jobs:
         if: always() && steps.sccache.outputs.launcher == 'sccache'
         run: sccache --show-stats
 
+  # On pushes and pull requests this job would repeat ci.yml's
+  # Build & Test (clang++-18, x64) exactly: the same configuration
+  # (ci_full_defconfig, clang++-18, Release, mold) and the same ctest
+  # exclusions over a subset of the same tests, on a bit63 runner the queue
+  # is short of. So it runs only on the weekly schedule and manual
+  # dispatches, where ci.yml does not run beside it.
   module-tests:
+    if: github.event_name != 'push' && github.event_name != 'pull_request'
     name: Module tests (ci_full_defconfig)
     runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 300

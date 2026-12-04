@@ -252,7 +252,16 @@ jobs:
       # IAM suites (JWT, OIDC issuer, SigV4, credential exchange), which the
       # module builds on. The list comes from ctest, so a new test joins
       # without an edit here.
+      # Build & Test (clang++-18, x64) in ci.yml builds this same
+      # configuration (ci_full_defconfig, clang++-18, Release) on every push
+      # and pull request, and runs every test it does not label slow,
+      # performance, verbose, benchmark or docker. Rather than build and
+      # run those again, this job takes only the IAM tests ci.yml skips;
+      # on any other event (a manual dispatch) it runs them all.
       - name: Build the module's tests
+        id: module-tests
+        env:
+          BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: |
           mapfile -t tests < <(ctest --test-dir build -N -L '^iam$' \
             | sed -n 's/^ *Test *#[0-9]*: \(.*\)$/\1/p')
@@ -261,10 +270,23 @@ jobs:
             exit 1
           fi
           echo "IAM tests: ${tests[*]}"
+          if [ -n "${BT_SKIPPED_LABELS}" ]; then
+            mapfile -t tests < <(ctest --test-dir build -N -L '^iam$' -L "${BT_SKIPPED_LABELS}" \
+              | sed -n 's/^ *Test *#[0-9]*: \(.*\)$/\1/p')
+            if (( ${#tests[@]} == 0 )); then
+              echo "Every IAM test runs in Build & Test (clang++-18, x64); nothing left for this job"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Left for this job (labels Build & Test skips): ${tests[*]}"
+          fi
           cmake --build build -j"$(nproc)" --target "${tests[@]}"
 
       - name: Run the module's tests
-        run: ctest --test-dir build -L '^iam$' --output-on-failure --no-tests=error
+        if: steps.module-tests.outputs.skip != 'true'
+        env:
+          BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
+        run: ctest --test-dir build -L '^iam$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error
 
       - name: Configure (module off, ci_no_iam_defconfig, strict)
         run: |
