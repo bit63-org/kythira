@@ -16,7 +16,12 @@
 # and create the `redis-aws-interop` environment with Clark as its required
 # reviewer, so that every run waits for his approval.
 #
-# Usage: provision-role.sh --github-org ORG --github-repo REPO [--role-name N] [--dry-run]
+# Usage: provision-role.sh --github-org ORG --github-repo REPO [--role-name N]
+#                          [--subject-prefix PREFIX] [--dry-run]
+#
+# The trusted subject's prefix comes from ../../oidc-subject.sh, which asks
+# GitHub (the repository uses immutable subjects, repo:ORG@ID/REPO@ID);
+# --subject-prefix overrides it.
 
 set -euo pipefail
 
@@ -26,6 +31,7 @@ ROLE_NAME="kythira-ci-redis-aws-interop"
 ENVIRONMENT="redis-aws-interop"
 GITHUB_ORG=""
 GITHUB_REPO=""
+SUBJECT_PREFIX=""
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -33,8 +39,9 @@ while [[ $# -gt 0 ]]; do
         --github-org) GITHUB_ORG="$2"; shift 2 ;;
         --github-repo) GITHUB_REPO="$2"; shift 2 ;;
         --role-name) ROLE_NAME="$2"; shift 2 ;;
+        --subject-prefix) SUBJECT_PREFIX="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
-        -h|--help) sed -n '4,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '4,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -59,7 +66,10 @@ if ! aws iam get-open-id-connect-provider --open-id-connect-provider-arn "${PROV
     exit 1
 fi
 
-SUBJECT="repo:${GITHUB_ORG}/${GITHUB_REPO}:environment:${ENVIRONMENT}"
+# shellcheck source-path=SCRIPTDIR source=../../oidc-subject.sh
+source "${HERE}/../../oidc-subject.sh"
+SUBJECT_PREFIX=$(oidc_sub_prefix "${GITHUB_ORG}" "${GITHUB_REPO}" "${SUBJECT_PREFIX}")
+SUBJECT="${SUBJECT_PREFIX}:environment:${ENVIRONMENT}"
 TRUST=$(cat <<EOF
 {
     "Version": "2012-10-17",
