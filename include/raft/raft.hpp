@@ -17,6 +17,7 @@
 #include "console_logger.hpp"
 #include <concepts/future.hpp>
 
+#include <raft/apply_deferred.hpp>
 #include <raft/future_default.hpp>
 #include <raft/persistent_state_machine.hpp>
 #include <raft/snapshot_stream.hpp>
@@ -10374,12 +10375,18 @@ auto node<Types>::apply_committed_entries() -> void {
                                  {"failed_entry_index", std::to_string(entry.index())},
                                  {"last_applied", std::to_string(_last_applied)}});
 
-                // Propagate error to pending futures
-                auto exception_ptr = std::current_exception();
-                _commit_waiter.notify_committed_and_applied(
-                    next_index, [exception_ptr](log_index_type) -> std::vector<std::byte> {
-                        std::rethrow_exception(exception_ptr);
-                    });
+                // Propagate error to pending futures, unless the state
+                // machine deferred the entry (apply_deferred.hpp): it is
+                // committed and the heartbeat's retry will apply it, so
+                // its client waits for that answer rather than being told
+                // a write failed that then lands.
+                if (dynamic_cast<const apply_deferred*>(&e) == nullptr) {
+                    auto exception_ptr = std::current_exception();
+                    _commit_waiter.notify_committed_and_applied(
+                        next_index, [exception_ptr](log_index_type) -> std::vector<std::byte> {
+                            std::rethrow_exception(exception_ptr);
+                        });
+                }
 
                 // Stop applying further entries
                 break;

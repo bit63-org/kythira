@@ -22,3 +22,4 @@ raft/persistence/save_snapshot
 raft/persistence/save_voted_for
 raft/persistence/truncate_log
 raft/state_machine/apply
+raft/state_machine/apply_deferred
