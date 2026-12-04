@@ -93,6 +93,24 @@ inputs:
     description: secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD
     required: false
     default: ""
+  kythira-cache-pr-write-user:
+    description: >-
+      vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER — read_write ACL user scoped to
+      sccache-pr/ only, which same-repository pull requests write their
+      compiler output with over RESP. Main never reads sccache-pr/.
+    required: false
+    default: ""
+  kythira-cache-pr-write-password:
+    description: secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD
+    required: false
+    default: ""
+  kythira-cache-redis-endpoint:
+    description: >-
+      vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT — the cache's RESP listener as
+      redis://host:port. Without it (or the pr-write credential) pull
+      requests only read the kythira cache, as before.
+    required: false
+    default: ""
   kythira-cache-ro-user:
     description: vars.KYTHIRA_BUILD_CACHE_RO_USER — read_only ACL user for everything else
     required: false
@@ -149,6 +167,9 @@ runs:
         PR_PASSWORD: ${{ inputs.kythira-cache-pr-password }}
         RO_USER: ${{ inputs.kythira-cache-ro-user }}
         RO_PASSWORD: ${{ inputs.kythira-cache-ro-password }}
+        PR_WRITE_USER: ${{ inputs.kythira-cache-pr-write-user }}
+        PR_WRITE_PASSWORD: ${{ inputs.kythira-cache-pr-write-password }}
+        REDIS_ENDPOINT: ${{ inputs.kythira-cache-redis-endpoint }}
         TRIPLET: ${{ inputs.triplet }}
       run: |
         set -euo pipefail
@@ -231,7 +252,9 @@ runs:
           echo "SCCACHE_WEBDAV_ENDPOINT=${url}/sccache"
           echo "SCCACHE_WEBDAV_USERNAME=${user}"
           echo "SCCACHE_WEBDAV_PASSWORD=${pass}"
-          if [ "${mode}" = "readwrite" ]; then
+          # Only main writes sccache/. The pr user is read_only there, so a
+          # pull request's writes were refused one by one; read-only says so.
+          if [ "${mode}" = "readwrite" ] && [ "${which}" = "read-write" ]; then
             echo "SCCACHE_WEBDAV_RW_MODE=READ_WRITE"
           else
             echo "SCCACHE_WEBDAV_RW_MODE=READ_ONLY"
@@ -242,6 +265,39 @@ runs:
           # /home/runner/work, and both must find each other's entries.
           echo "SCCACHE_BASEDIRS=${GITHUB_WORKSPACE}"
         } >> "$GITHUB_ENV"
+
+        # Same-repository pull requests bank their own compiler output in
+        # sccache-pr/, through sccache's redis backend against the same
+        # cluster's RESP listener (sccache 0.17 allows one webdav level, so
+        # the second level has to be another backend). The writer is a
+        # separate ACL user scoped to sccache-pr/ alone: it cannot touch
+        # sccache/, vcpkg/ or clang-tidy/, and main never reads sccache-pr/,
+        # so a pull request can only ever feed other pull-request jobs.
+        # Before this, every re-run, rebase and later push of a pull request
+        # recompiled every miss: #1115's clang++-18 x64 leg spent about two
+        # hours on 233 misses. Values over the gateway's RESP limit (8 MiB)
+        # are refused and stay uncached; the `ignore` write-error policy
+        # keeps that from failing a compile. Level order matters: sccache/
+        # (read-only) is L0, so a hit there is never copied into sccache-pr/.
+        chain="webdav"
+        if [ "${which}" = "pr-writer" ] && [ -n "$REDIS_ENDPOINT" ] \
+           && [ -n "$PR_WRITE_USER" ] && [ -n "$PR_WRITE_PASSWORD" ]; then
+          chain="webdav,redis"
+          echo "build cache: pull-request compiler output goes to sccache-pr/ at ${REDIS_ENDPOINT} as ${PR_WRITE_USER}"
+          {
+            echo "SCCACHE_REDIS_ENDPOINT=${REDIS_ENDPOINT}"
+            echo "SCCACHE_REDIS_USERNAME=${PR_WRITE_USER}"
+            echo "SCCACHE_REDIS_PASSWORD=${PR_WRITE_PASSWORD}"
+            echo "SCCACHE_REDIS_KEY_PREFIX=sccache-pr/"
+            echo "SCCACHE_REDIS_RW_MODE=READ_WRITE"
+            echo "SCCACHE_MULTILEVEL_CHAIN=${chain}"
+            echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore"
+            echo "VCPKG_KEEP_ENV_VARS=RUSTC_WRAPPER;SCCACHE_WEBDAV_ENDPOINT;SCCACHE_WEBDAV_USERNAME;SCCACHE_WEBDAV_PASSWORD;SCCACHE_WEBDAV_RW_MODE;SCCACHE_REDIS_ENDPOINT;SCCACHE_REDIS_USERNAME;SCCACHE_REDIS_PASSWORD;SCCACHE_REDIS_KEY_PREFIX;SCCACHE_REDIS_RW_MODE;SCCACHE_MULTILEVEL_CHAIN;SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY"
+          } >> "$GITHUB_ENV"
+        elif [ "${which}" = "pr-writer" ]; then
+          echo "build cache: no pull-request write level (KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT or the pr-write credential is unset); reading only"
+        fi
+        echo "chain=${chain}" >> "$GITHUB_OUTPUT"
         echo "enabled=true" >> "$GITHUB_OUTPUT"
 
     # A second, read-only vcpkg source behind the kythira cache: the OCI
@@ -277,6 +333,7 @@ runs:
         NAMESPACE: ${{ inputs.namespace }}
         REGION: ${{ inputs.region }}
         TRIPLET: ${{ inputs.triplet }}
+        CHAIN: ${{ steps.kythira.outputs.chain || 'webdav' }}
       run: |
         set -euo pipefail
         for v in RO_ID RO_SECRET BUCKET NAMESPACE REGION TRIPLET; do
@@ -308,7 +365,9 @@ runs:
           echo "AWS_REQUEST_CHECKSUM_CALCULATION=when_required"
           echo "AWS_RESPONSE_CHECKSUM_VALIDATION=when_required"
           echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES};x-aws,s3://${BUCKET}/vcpkg/${TRIPLET}/,read"
-          echo "SCCACHE_MULTILEVEL_CHAIN=webdav,s3"
+          # webdav,s3, or webdav,redis,s3 when a pull request writes
+          # sccache-pr/ (previous step).
+          echo "SCCACHE_MULTILEVEL_CHAIN=${CHAIN},s3"
           echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore"
           echo "SCCACHE_BUCKET=${BUCKET}"
           echo "SCCACHE_ENDPOINT=${endpoint}"

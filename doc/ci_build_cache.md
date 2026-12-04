@@ -399,6 +399,31 @@ The gateway's ACL role enforces it. Unlike OCI, the gateway has no
 create-only role, so give the pr user `read_only` unless pull requests
 should be trusted to overwrite main's entries.
 
+**Pull-request compiler output (`sccache-pr/`).** Because the pr user only
+reads, a pull request on `bit63` used to recompile every miss on every
+re-run, rebase and push (#1115's clang++-18 x64 leg: 233 misses, about two
+hours). Same-repository pull requests now also write their own sccache
+objects under `sccache-pr/`, as a separate pr-write user whose ACL line
+grants `read_write` on `sccache-pr/` and nothing else. sccache 0.17 allows
+one WebDAV level, so this level uses sccache's `redis` backend against the
+same cluster's RESP listener. The chain on such a job is
+`webdav,redis,s3`: `sccache/` read-only first (so a hit there is never
+copied into `sccache-pr/`), then `sccache-pr/` read-write, then the bucket
+read-only, whose hits are backfilled into `sccache-pr/`. Main never reads
+`sccache-pr/`, so nothing a pull request writes can reach a main build.
+Objects over the gateway's RESP value limit (8 MiB by default) are refused
+and stay uncached; the `ignore` write-error policy keeps that harmless.
+`sccache-pr/` shares the cluster's disk budget and its least-recently-read
+eviction with everything else. Leave either variable or the secret unset
+and pull requests go back to reading only.
+
+ACL line for the pr-write user (gateways that predate `%R~` scopes need a
+user of its own, as here):
+
+```
+user ci-pr-write <secret-record> read_write sccache-pr/
+```
+
 Configuration:
 
 | Kind | Name | Meaning |
@@ -409,8 +434,12 @@ Configuration:
 | environment secret (`build-cache-write`) | `KYTHIRA_BUILD_CACHE_RW_PASSWORD` | read-write user's secret, main only |
 | repository secret | `KYTHIRA_BUILD_CACHE_PR_PASSWORD` | pr user's secret |
 | repository secret | `KYTHIRA_BUILD_CACHE_RO_PASSWORD` | read-only user's secret |
+| variable | `KYTHIRA_BUILD_CACHE_PR_WRITE_USER` | optional; ACL user scoped to `sccache-pr/` that pull requests write compiler output with |
+| repository secret | `KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD` | optional; that user's secret |
+| variable | `KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT` | optional; one node's RESP listener, `redis://host:port`, for the `sccache-pr/` level |
 
-Each user's ACL line needs the `sccache/ vcpkg/ clang-tidy/` prefixes.
+Each user's ACL line needs the `sccache/ vcpkg/ clang-tidy/` prefixes,
+except the pr-write user, which has `sccache-pr/` only.
 
 ## clang-tidy result cache
 

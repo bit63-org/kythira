@@ -318,6 +318,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -852,6 +855,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -1067,6 +1073,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -1316,6 +1325,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -1645,6 +1657,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -1940,6 +1955,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -2158,6 +2176,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -2426,6 +2447,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -2698,6 +2722,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -2903,6 +2930,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -3328,6 +3358,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
@@ -3720,6 +3753,9 @@ jobs:
           kythira-cache-rw-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RW_PASSWORD }}
           kythira-cache-pr-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_USER }}
           kythira-cache-pr-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_PASSWORD }}
+          kythira-cache-pr-write-user: ${{ vars.KYTHIRA_BUILD_CACHE_PR_WRITE_USER }}
+          kythira-cache-pr-write-password: ${{ secrets.KYTHIRA_BUILD_CACHE_PR_WRITE_PASSWORD }}
+          kythira-cache-redis-endpoint: ${{ vars.KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT }}
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
