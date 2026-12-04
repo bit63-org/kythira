@@ -29,10 +29,19 @@ $KYTHIRA_RDB_IMAGE_PREFIX replaces "docker.io/" in the image names (for
 example "mirror.gcr.io/" when Docker Hub rate-limits).
 
     generate_rdb_goldens.py [--only NAME ...] [--load-check FILE.rdb NAME]
+                            [--restore-check FILE.keys NAME]
 
 --load-check starts NAME's server with FILE.rdb as its dump.rdb and prints
 DBSIZE per database, failing if the server refuses the file. It checks the
 codec's writer output against the real server.
+
+--restore-check takes a listing in the format above whose DUMP replies
+Kythira's value codec wrote (kythira-NAME.keys, from the value codec test;
+redis-general-data-types task 43) and RESTOREs each one in NAME's server,
+next to the server's own DUMP of the same key from NAME.keys. It fails
+unless the server accepts every payload and the two copies agree on TYPE,
+OBJECT ENCODING, contents (members and fields in any order) and, for
+hashes, every field's HPEXPIRETIME.
 """
 
 import argparse
@@ -328,11 +337,71 @@ def load_check(path, name):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def describe(r, key):
+    """What a restored key holds, comparable across two copies."""
+    kind = r.call("TYPE", key).decode()
+    enc = r.call("OBJECT", "ENCODING", key)
+    if kind == "string":
+        body = r.call("GET", key)
+    elif kind == "list":
+        body = r.call("LRANGE", key, 0, -1)
+    elif kind == "set":
+        body = sorted(r.call("SMEMBERS", key))
+    elif kind == "hash":
+        flat = r.call("HGETALL", key)
+        fields = sorted(zip(flat[0::2], flat[1::2]))
+        if has_command(r, "HPEXPIRETIME"):
+            names = [f for f, _ in fields]
+            ttls = r.call("HPEXPIRETIME", key, "FIELDS", len(names), *names)
+            fields = [(f, v, t) for (f, v), t in zip(fields, ttls)]
+        body = fields
+    else:
+        raise RuntimeError(f"unexpected type {kind} for {key!r}")
+    return kind, enc, body
+
+
+def restore_check(path, name):
+    image = next(i for n, i, _ in SERVERS if n == name)
+    theirs = {}
+    for line in (HERE / f"{name}.keys").read_text().splitlines():
+        db, key, _, dump = line.split()
+        theirs[(db, key)] = bytes.fromhex(dump)
+    cname, port = start(image, name)
+    try:
+        r = Resp(port)
+        checked = 0
+        for line in Path(path).read_text().splitlines():
+            if not line:
+                continue
+            db, key, _, dump = line.split()
+            ours = b"kythira:" + bytes.fromhex(key)
+            server = b"server:" + bytes.fromhex(key)
+            r.call("RESTORE", ours, 0, bytes.fromhex(dump), "REPLACE")
+            r.call("RESTORE", server, 0, theirs[(db, key)], "REPLACE")
+            a, b = describe(r, ours), describe(r, server)
+            if a != b:
+                raise RuntimeError(f"{name}: {bytes.fromhex(key)!r} restored as {a[:2]}, "
+                                   f"the server's own copy as {b[:2]}; contents "
+                                   f"{'equal' if a[2] == b[2] else 'differ'}")
+            checked += 1
+        print(f"{name}: {checked} Kythira DUMP payloads restored and match the server's own")
+    except Exception:
+        logs = subprocess.run([runtime(), "logs", cname], capture_output=True, text=True)
+        print(logs.stdout[-4000:], logs.stderr[-4000:], file=sys.stderr)
+        raise
+    finally:
+        stop(cname)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--load-check", nargs=2, metavar=("FILE", "NAME"))
+    ap.add_argument("--restore-check", nargs=2, metavar=("FILE", "NAME"))
     a = ap.parse_args()
+    if a.restore_check:
+        restore_check(a.restore_check[0], a.restore_check[1])
+        return
     if a.load_check:
         load_check(a.load_check[0], a.load_check[1])
         return
