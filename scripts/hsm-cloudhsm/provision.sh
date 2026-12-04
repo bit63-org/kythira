@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Provisions what one CloudHSM interoperability run needs
+# (.kiro/specs/hsm-independent-layers/ task 8, Requirement 10.5), all
+# tagged with the run (common.sh) so teardown.sh removes every piece:
+#
+#   1. a VPC with one public subnet, an internet gateway and a route;
+#   2. a CloudHSM cluster in that subnet with ONE HSM (hsm-type from
+#      KYTHIRA_CLOUDHSM_HSM_TYPE, default hsm2m.medium), initialized with a
+#      throwaway CA made here (the cluster's CSR signed by it);
+#   3. a key pair and an Ubuntu 24.04 instance in the same subnet, in the
+#      cluster's security group (so it reaches the HSM on 2223-2225) and in
+#      one that admits SSH from this runner only.
+#
+# CloudHSM bills per HSM-hour from the moment create-hsm is called, so
+# provision.sh records that moment (state hsm_created_at) and teardown.sh
+# reports the hours billed. Nothing here runs unless a person dispatched
+# the workflow: see .github/workflows/hsm-cloudhsm-interop.yml.
+#
+# Env: AWS_REGION (or the CLI's default), KYTHIRA_CLOUDHSM_HSM_TYPE,
+#      KYTHIRA_CLOUDHSM_INSTANCE_TYPE (default t3.large).
+
+source "$(dirname "$0")/common.sh"
+
+HSM_TYPE="${KYTHIRA_CLOUDHSM_HSM_TYPE:-hsm2m.medium}"
+INSTANCE_TYPE="${KYTHIRA_CLOUDHSM_INSTANCE_TYPE:-t3.large}"
+
+# ── Network ────────────────────────────────────────────────────────────────
+az=$(aws ec2 describe-availability-zones --query 'AvailabilityZones[?State==`available`].ZoneName | [0]' --output text)
+state az "$az"
+vpc=$(aws ec2 create-vpc --cidr-block 10.77.0.0/16 \
+    --tag-specifications "$(ec2_tags vpc)" --query Vpc.VpcId --output text)
+state vpc "$vpc"
+log "VPC $vpc in $az"
+aws ec2 modify-vpc-attribute --vpc-id "$vpc" --enable-dns-hostnames
+subnet=$(aws ec2 create-subnet --vpc-id "$vpc" --cidr-block 10.77.1.0/24 \
+    --availability-zone "$az" --tag-specifications "$(ec2_tags subnet)" \
+    --query Subnet.SubnetId --output text)
+state subnet "$subnet"
+aws ec2 modify-subnet-attribute --subnet-id "$subnet" --map-public-ip-on-launch
+igw=$(aws ec2 create-internet-gateway --tag-specifications "$(ec2_tags internet-gateway)" \
+    --query InternetGateway.InternetGatewayId --output text)
+state igw "$igw"
+aws ec2 attach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$vpc"
+rt=$(aws ec2 create-route-table --vpc-id "$vpc" --tag-specifications "$(ec2_tags route-table)" \
+    --query RouteTable.RouteTableId --output text)
+state route_table "$rt"
+aws ec2 create-route --route-table-id "$rt" --destination-cidr-block 0.0.0.0/0 \
+    --gateway-id "$igw" > /dev/null
+aws ec2 associate-route-table --route-table-id "$rt" --subnet-id "$subnet" > /dev/null
+
+# ── The cluster and its one HSM ────────────────────────────────────────────
+cluster=$(aws cloudhsmv2 create-cluster --hsm-type "$HSM_TYPE" --subnet-ids "$subnet" \
+    --tag-list $(hsm_tags) --query Cluster.ClusterId --output text)
+state cluster "$cluster"
+log "cluster $cluster ($HSM_TYPE)"
+wait_for "the cluster to be UNINITIALIZED" 1800 \
+    bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].State' --output text) == UNINITIALIZED ]]"
+
+state hsm_created_at "$(date -u +%s)"
+hsm=$(aws cloudhsmv2 create-hsm --cluster-id "$cluster" --availability-zone "$az" \
+    --query Hsm.HsmId --output text)
+state hsm "$hsm"
+log "HSM $hsm created; billing from now"
+wait_for "the HSM to be ACTIVE" 2700 \
+    bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].Hsms[0].State' --output text) == ACTIVE ]]"
+hsm_ip=$(aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
+    --query 'Clusters[0].Hsms[0].EniIp' --output text)
+state hsm_ip "$hsm_ip"
+cluster_sg=$(aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
+    --query 'Clusters[0].SecurityGroup' --output text)
+state cluster_sg "$cluster_sg"
+
+# Initialize: the cluster's CSR signed by a CA that exists for this run.
+aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
+    --query 'Clusters[0].Certificates.ClusterCsr' --output text > "$STATE_DIR/cluster.csr"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=kythira-cloudhsm-interop-$RUN_ID" \
+    -keyout "$STATE_DIR/customerCA.key" -out "$STATE_DIR/customerCA.crt" 2> /dev/null
+openssl x509 -req -days 2 -in "$STATE_DIR/cluster.csr" -CA "$STATE_DIR/customerCA.crt" \
+    -CAkey "$STATE_DIR/customerCA.key" -CAcreateserial -out "$STATE_DIR/cluster.crt" 2> /dev/null
+aws cloudhsmv2 initialize-cluster --cluster-id "$cluster" \
+    --signed-cert "file://$STATE_DIR/cluster.crt" \
+    --trust-anchor "file://$STATE_DIR/customerCA.crt" > /dev/null
+wait_for "the cluster to be INITIALIZED" 1800 \
+    bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].State' --output text) == INITIALIZED ]]"
+log "cluster initialized; HSM at $hsm_ip"
+
+# ── The instance that runs the tests ───────────────────────────────────────
+runner_ip=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+ssh_sg=$(aws ec2 create-security-group --group-name "kythira-$SUITE_TAG-$RUN_ID" \
+    --description "SSH from the CI runner for one CloudHSM interop run" --vpc-id "$vpc" \
+    --tag-specifications "$(ec2_tags security-group)" --query GroupId --output text)
+state ssh_sg "$ssh_sg"
+aws ec2 authorize-security-group-ingress --group-id "$ssh_sg" --protocol tcp --port 22 \
+    --cidr "$runner_ip/32" > /dev/null
+aws ec2 create-key-pair --key-name "kythira-$SUITE_TAG-$RUN_ID" \
+    --tag-specifications "$(ec2_tags key-pair)" --query KeyMaterial --output text \
+    > "$STATE_DIR/ssh.key"
+chmod 600 "$STATE_DIR/ssh.key"
+state key_pair "kythira-$SUITE_TAG-$RUN_ID"
+ami=$(aws ssm get-parameter \
+    --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
+    --query Parameter.Value --output text)
+instance=$(aws ec2 run-instances --image-id "$ami" --instance-type "$INSTANCE_TYPE" \
+    --subnet-id "$subnet" --security-group-ids "$ssh_sg" "$cluster_sg" \
+    --key-name "kythira-$SUITE_TAG-$RUN_ID" \
+    --metadata-options HttpTokens=required \
+    --instance-initiated-shutdown-behavior terminate \
+    --tag-specifications "$(ec2_tags instance)" "$(ec2_tags volume)" \
+    --query 'Instances[0].InstanceId' --output text)
+state instance "$instance"
+aws ec2 wait instance-running --instance-ids "$instance"
+public_ip=$(aws ec2 describe-instances --instance-ids "$instance" \
+    --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+state public_ip "$public_ip"
+log "instance $instance at $public_ip"

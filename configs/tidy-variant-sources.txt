@@ -89,6 +89,7 @@ ion services/hsm/cmd/hsm_node/main.cpp
 ion services/hsm/tests/hsm_node_cluster_test.cpp
 ion services/hsm/tests/hsm_split_consumers_test.cpp
 ion services/hsm/tests/hsm_layer_migration_test.cpp
+ion services/hsm/tests/hsm_cloudhsm_interop_test.cpp
 ion services/hsm/tests/hsm_node_config_test.cpp
 ion services/hsm/tests/docker/hsm_chaos_test.cpp
 ion services/hsm/tests/docker/hsm_layers_chaos_test.cpp
