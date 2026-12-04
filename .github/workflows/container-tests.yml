@@ -197,7 +197,8 @@ jobs:
         id: vcpkg-cache
         with:
           path: vcpkg_installed
-          # Same key as ci.yml's g++-13 build-and-test legs, so a warm entry
+          # Same key as ci.yml's g++-13 arm64 build-and-test leg (x64 entries
+          # are saved by whichever g++-13 x64 job misses first), so a warm entry
           # from main is restored instead of paying a cold vcpkg build.
           key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
 

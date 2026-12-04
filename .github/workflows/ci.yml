@@ -92,11 +92,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - compiler: g++-13
-            os: ubuntu-24.04
-            arch_label: x64
-            timeout_minutes: 180
-            bit63_timeout_minutes: 300
+          # No g++-13 x64 leg (removed 2026-12-04 to free bit63 runners):
+          # g++-13, the oldest supported GCC, is still built and tested on
+          # the hosted arm64 leg below, and g++-14 x64 carries the x64 GCC
+          # coverage plus the once-per-run steps (format check, LocalStack).
           - compiler: clang++-18
             os: ubuntu-24.04
             arch_label: x64
@@ -140,7 +139,7 @@ jobs:
           #
           # Higher timeout than the others for one reason: pointing vcpkg at a
           # different compiler changes every port's ABI hash, so this leg
-          # cannot share the vcpkg binary cache with the g++-13 legs and its
+          # cannot share the vcpkg binary cache with the g++-13 leg and its
           # first run is a genuinely cold build of the full dependency set.
           # Later runs restore from cache and look like any other leg.
           - compiler: g++-14
@@ -187,7 +186,7 @@ jobs:
       # #976's g++-14 leg (run 45840742444).
       #
       # Swap turns that peak into a slower stretch of build instead of a
-      # lost runner, without lowering -j: the cold g++-13 leg already runs
+      # lost runner, without lowering -j: a cold x64 g++ leg already ran
       # close to its 180-minute budget. Self-hosted runners size their own
       # memory, and the arm64 legs compile at -j2/-j3 instead (see Build).
       - name: Add swap headroom
@@ -333,11 +332,11 @@ jobs:
           #
           # matrix.vcpkg_cxx is appended only on legs that override vcpkg's
           # compiler (g++-14 and both clang++-18 legs). Without it those legs
-          # would share this key with the g++-13 legs and restore a
+          # would share this key with the g++-13 leg and restore a
           # dependency tree built by a different compiler -- the same class
           # of silent cross-contamination runner.arch is here to prevent. The
-          # conditional leaves the key byte-identical on the g++-13 legs, so
-          # their caches stay valid; the x64 clang++-18 key is the one the
+          # conditional leaves the key byte-identical on the g++-13 leg, so
+          # its cache stays valid; the x64 clang++-18 key is the one the
           # clang jobs below (config-variants, no-folly, coverage) share.
           #
           # vcpkg-configuration.json is hashed alongside vcpkg.json because
@@ -419,11 +418,11 @@ jobs:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
 
       # ── Format check ──────────────────────────────────────────────────────
-      # Only run once per workflow run (x64/g++-13), never per-architecture,
+      # Only run once per workflow run (x64/g++-14), never per-architecture,
       # since clang-format output does not vary by target architecture
       # (.kiro/specs/arm64-ci-verification/ Requirement 8.1).
       - name: Configure (format-check)
-        if: matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: |
           # No launcher here on purpose: this tree exists only to run
           # clang-format and is configured before `Start sccache`, so
@@ -431,13 +430,13 @@ jobs:
           # actionlint says so). It compiles nothing.
           cmake -B build-fmt -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
             -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
             -DKYTHIRA_KCONFIG_STRICT=ON \
             -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
 
       - name: Check formatting
-        if: matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: cmake --build build-fmt --target format-check
 
       # ── Release build + tests ─────────────────────────────────────────────
@@ -658,7 +657,7 @@ jobs:
       # failure) when LocalStack is unreachable, so the step fails on a skip
       # explicitly: a skip here means the step stopped doing its job.
       - name: Run the EC2 discovery test against LocalStack
-        if: matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: |
           set -o pipefail
           docker run -d --rm --name localstack -p 4566:4566 -e SERVICES=ec2 \
@@ -689,7 +688,7 @@ jobs:
           fi
 
       - name: Stop LocalStack
-        if: always() && matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: always() && matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: docker stop localstack || true
 
       # raft_object_backup's full create/list/verify/restore-clone cycle over
@@ -701,7 +700,7 @@ jobs:
       # 2026-10-23). A LocalStack that never becomes healthy fails the step;
       # so does a binary built without the S3 provider, which exits 1.
       - name: Run the backup tool's S3 cycle against LocalStack
-        if: matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: |
           docker run -d --rm --name localstack-s3 -p 4567:4566 -e SERVICES=s3 \
             localstack/localstack:4.14.0@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
@@ -731,12 +730,12 @@ jobs:
       # LocalStack healthy, so it never skips on an unhealthy service: that
       # step has already failed the job.
       - name: Run multi_raft_node's S3 cycle against LocalStack
-        if: matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: |
           scripts/multi-raft-node-s3-localstack-cycle.sh build/multi_raft_node http://localhost:4567
 
       - name: Stop LocalStack S3
-        if: always() && matrix.compiler == 'g++-13' && matrix.arch_label == 'x64'
+        if: always() && matrix.compiler == 'g++-14' && matrix.arch_label == 'x64'
         run: docker stop localstack-s3 || true
 
       - name: Publish test results
@@ -1533,9 +1532,10 @@ jobs:
   # passes, so before this job neither backend's real suite had run in CI at
   # all. See .kiro/specs/ci-build-matrix-coverage/ (Requirement 1, design §2).
   #
-  # Same compiler as the g++-13 x64 Build & Test leg, so the vcpkg binary cache
-  # already holds every package this tree shares with it and a warm run builds
-  # only the two overlay ports. The features are NOT added to the build-and-test
+  # Same compiler as the g++-13 arm64 Build & Test leg (the x64 g++-13 leg
+  # was removed 2026-12-04), so the vcpkg binary cache already holds every
+  # package this tree shares with it and a warm run builds only the two
+  # overlay ports. The features are NOT added to the build-and-test
   # legs (Requirement 1.6): their feature set, cache key and runtime are
   # unchanged.
   #
@@ -1717,7 +1717,7 @@ jobs:
         run: scripts/check-coap-alt-backends.sh configured --build-dir build
 
       # Only the coap_* test targets, not the whole tree: everything else is
-      # byte-identical to what the g++-13 build-and-test leg already builds.
+      # byte-identical to what the default build-and-test configuration builds.
       # Every coap_* test, not only the cantcoap and libnyoci ones
       # (Requirement 1.4): shared CoAP headers compiled with
       # CANTCOAP_AVAILABLE/LIBNYOCI_AVAILABLE defined take paths the default
@@ -1822,8 +1822,8 @@ jobs:
   # true of poco_peer_discovery and poco_discovery_node (KYTHIRA_HAS_POCO_DNSSD)
   # until the vcpkg-overlays/poco-dnssd port replaced the hand-built archives.
   #
-  # Same compiler and vcpkg tree as the g++-13 x64 Build & Test leg plus the
-  # poco-dnssd feature, so on a warm binary cache the only new work is that
+  # Same compiler and vcpkg tree as the alternate CoAP backends x64 job plus
+  # the poco-dnssd feature, so on a warm binary cache the only new work is that
   # port and the discovery targets. libldns-dev and bind9 come from apt:
   # libldns has no vcpkg port, and the Dockerfiles that ship these binaries
   # already use Ubuntu's libldns3. libavahi-client-dev is the host library the
@@ -1943,8 +1943,8 @@ jobs:
           kythira-cache-ro-user: ${{ vars.KYTHIRA_BUILD_CACHE_RO_USER }}
           kythira-cache-ro-password: ${{ secrets.KYTHIRA_BUILD_CACHE_RO_PASSWORD }}
 
-      # The g++-13 build-and-test legs' key plus the poco-dnssd feature: the
-      # tree is theirs with one more port in it. On a miss, every port but
+      # The g++-13 build-and-test leg's key plus the poco-dnssd feature: the
+      # tree is that leg's with one more port in it. On a miss, every port but
       # poco-dnssd comes from the shared vcpkg binary cache.
       - name: Cache vcpkg packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

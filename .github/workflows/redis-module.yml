@@ -536,7 +536,7 @@ jobs:
         id: vcpkg-cache
         with:
           path: vcpkg_installed
-          # Same key as container-tests.yml and ci.yml's g++-13 legs.
+          # Same key as container-tests.yml and ci.yml's g++-13 leg.
           key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
 
       - name: Bootstrap vcpkg and install dependencies
