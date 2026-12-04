@@ -3300,10 +3300,11 @@ auto coap_client<Types, NodeId>::send_rpc(const NodeId& target, const std::strin
                     }
                 },
                 // A 4.04/5.01 on an extension RPC means an older peer, not a
-                // failure; see coap_detail::map_extension_not_implemented.
+                // failure, and a 4.13 on a batch means "resend one by one"; see
+                // coap_detail::map_extension_failure.
                 [promise, target, resource_path](std::exception_ptr ex) {
-                    promise->setException(coap_detail::map_extension_not_implemented(
-                        std::move(ex), resource_path, target));
+                    promise->setException(
+                        coap_detail::map_extension_failure(std::move(ex), resource_path, target));
                 },
                 serialized_request, endpoint_uri, resource_path, confirmable);
             pending_msg->oscore = std::move(oscore_state);
@@ -3750,6 +3751,41 @@ auto coap_server<Types, NodeId>::setup_resources() -> void {
     } else {
         _logger.error("Failed to create RequestPreVote resource");
         throw coap_transport_error("Failed to create RequestPreVote resource");
+    }
+
+    // Register /raft/append_entries_batch (.kiro/specs/multi-raft-message-
+    // batching/) with append_entries' flags and dispatch, whenever the
+    // registry can carry a batch. Like the other extensions it is registered
+    // whether or not a handler is yet, so an unregistered one answers 5.01 and
+    // the sender falls back to lone messages. The member limit is checked in
+    // handle_rpc_resource, after the body decodes and before any member runs.
+    if constexpr (k_batches_append_entries) {
+        coap_resource_t* batch_resource = coap_resource_init(
+            coap_make_str_const("raft/append_entries_batch"), raft_resource_flags);
+        if (batch_resource == nullptr) {
+            _logger.error("Failed to create AppendEntries batch resource");
+            throw coap_transport_error("Failed to create AppendEntries batch resource");
+        }
+        coap_register_handler(
+            batch_resource, COAP_REQUEST_POST,
+            [](coap_resource_t* resource, coap_session_t* session, const coap_pdu_t* request,
+               const coap_string_t* query, coap_pdu_t* response) -> void {
+                auto* server =
+                    static_cast<coap_server<Types, NodeId>*>(coap_resource_get_userdata(resource));
+                if (server && server->_append_entries_batch_handler) {
+                    server->template handle_rpc_resource<append_entries_batch_request_type,
+                                                         append_entries_batch_response_type>(
+                        resource, session, request, query, response,
+                        server->_append_entries_batch_handler);
+                } else {
+                    coap_pdu_set_code(response, COAP_RESPONSE_CODE_NOT_IMPLEMENTED);
+                }
+            });
+        coap_resource_set_userdata(batch_resource, this);
+        coap_add_resource(_coap_context, batch_resource);
+        _logger.info("Registered AppendEntries batch resource with libcoap",
+                     {{"resource_path", "/raft/append_entries_batch"},
+                      {"max_members", std::to_string(_config.max_append_entries_batch_members)}});
     }
 
     // No explicit catch-all handler is registered for unknown resources:
@@ -5192,6 +5228,25 @@ auto coap_server<Types, NodeId>::handle_rpc_resource(
                            {"media_type", request_media_type}});
             reject_malformed_request(response, "Deserialization failed: " + std::string(e.what()));
             return;
+        }
+
+        // A batch over the member limit is refused whole, before any member
+        // reaches a group (multi-raft-message-batching Requirement 5.4); the
+        // sender resends its members one by one.
+        if constexpr (std::same_as<Request, append_entries_batch_request_type>) {
+            if (deserialized_request._members.size() > _config.max_append_entries_batch_members) {
+                _logger.warning(
+                    "Refusing an AppendEntries batch over the member limit",
+                    {{"members", std::to_string(deserialized_request._members.size())},
+                     {"limit", std::to_string(_config.max_append_entries_batch_members)}});
+                coap_pdu_set_code(response, COAP_RESPONSE_CODE_REQUEST_TOO_LARGE);
+                const std::string why = "Batch carries " +
+                                        std::to_string(deserialized_request._members.size()) +
+                                        " members; the limit is " +
+                                        std::to_string(_config.max_append_entries_batch_members);
+                coap_add_data(response, why.size(), reinterpret_cast<const uint8_t*>(why.data()));
+                return;
+            }
         }
 
         // A group's OSCORE context vouches for that group's traffic only. A
@@ -9930,6 +9985,12 @@ static_assert(kythira::network_client_with_log_fetch<coap_client<coap_detail::co
               "coap_client must satisfy network_client_with_log_fetch");
 static_assert(kythira::network_server_with_log_fetch<coap_server<coap_detail::conformance_types>>,
               "coap_server must satisfy network_server_with_log_fetch");
+static_assert(
+    kythira::network_client_with_append_entries_batch<coap_client<coap_detail::conformance_types>>,
+    "coap_client must offer batched AppendEntries over a JSON registry");
+static_assert(
+    kythira::network_server_with_append_entries_batch<coap_server<coap_detail::conformance_types>>,
+    "coap_server must serve batched AppendEntries over a JSON registry");
 
 // The same surface at a textual node id type (.kiro/specs/cloud-composite-node-ids/,
 // Requirement 9.2): a node<Types> named by std::string or composite ids keeps

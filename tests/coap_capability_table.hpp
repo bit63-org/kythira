@@ -28,6 +28,10 @@ struct coap_capabilities {
     bool cluster_join;
     bool cluster_leave;
     bool timeout_now;
+    // Batched AppendEntries (.kiro/specs/multi-raft-message-batching/ task
+    // 10). Holds only over a registry whose every serializer encodes a batch
+    // (JSON and CBOR do); the conformance tests use JSON.
+    bool append_entries_batch;
 };
 
 inline constexpr coap_capabilities libcoap_capabilities{
@@ -36,6 +40,7 @@ inline constexpr coap_capabilities libcoap_capabilities{
     .cluster_join = false,
     .cluster_leave = false,
     .timeout_now = true,
+    .append_entries_batch = true,
 };
 
 inline constexpr coap_capabilities libnyoci_capabilities{
@@ -44,6 +49,7 @@ inline constexpr coap_capabilities libnyoci_capabilities{
     .cluster_join = false,
     .cluster_leave = false,
     .timeout_now = true,
+    .append_entries_batch = true,
 };
 
 inline constexpr coap_capabilities cantcoap_capabilities{
@@ -52,6 +58,7 @@ inline constexpr coap_capabilities cantcoap_capabilities{
     .cluster_join = false,
     .cluster_leave = false,
     .timeout_now = true,
+    .append_entries_batch = true,
 };
 
 /// Fails to compile unless Client and Server satisfy the base concepts and
@@ -71,6 +78,10 @@ constexpr auto assert_coap_capabilities() -> bool {
     static_assert(kythira::network_server_with_cluster_leave<Server> == expected.cluster_leave);
     static_assert(kythira::network_client_with_timeout_now<Client> == expected.timeout_now);
     static_assert(kythira::network_server_with_timeout_now<Server> == expected.timeout_now);
+    static_assert(kythira::network_client_with_append_entries_batch<Client> ==
+                  expected.append_entries_batch);
+    static_assert(kythira::network_server_with_append_entries_batch<Server> ==
+                  expected.append_entries_batch);
     return true;
 }
 

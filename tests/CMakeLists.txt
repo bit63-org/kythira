@@ -2601,6 +2601,34 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     add_test(NAME coap_fetch_log_entries_test COMMAND coap_fetch_log_entries_test)
     set_tests_properties(coap_fetch_log_entries_test PROPERTIES TIMEOUT 190
         LABELS "coap;integration")
+    # Batched AppendEntries over libcoap (multi-raft-message-batching task 10):
+    # the wire contract, the 4.04/5.01/4.13 mapping every CoAP backend shares,
+    # and three multi_raft hosts committing with batching on. The cluster case
+    # goes through multi_raft_transport_harness.hpp, which includes the HTTP
+    # transport, hence httplib. TIMEOUT >= the sum of the per-case budgets.
+    if(TARGET httplib::httplib)
+        add_executable(coap_append_entries_batch_test coap_append_entries_batch_test.cpp)
+        target_link_libraries(coap_append_entries_batch_test PRIVATE
+            network_simulator
+            Boost::unit_test_framework
+            boost_json
+            httplib::httplib
+        )
+        if(TARGET Folly::folly)
+            target_link_libraries(coap_append_entries_batch_test PRIVATE Folly::folly)
+        endif()
+        if(TARGET OpenSSL::SSL)
+            target_link_libraries(coap_append_entries_batch_test PRIVATE
+                OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_link_libraries(coap_append_entries_batch_test PRIVATE atomic)
+        endif()
+        target_compile_features(coap_append_entries_batch_test PRIVATE cxx_std_23)
+        add_test(NAME coap_append_entries_batch_test COMMAND coap_append_entries_batch_test)
+        set_tests_properties(coap_append_entries_batch_test PROPERTIES TIMEOUT 400
+            LABELS "coap;integration;multi-raft")
+    endif()
     # The opt-in Raft-rate timer profile: RFC 7252 defaults pinned field by
     # field, the profile's shorter timers, and InstallSnapshot read off the
     # wire as CON under it -- coap-transport-multi-raft task 12.
@@ -7366,6 +7394,26 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     set_tests_properties(coap_libnyoci_dtls_test PROPERTIES
         TIMEOUT 600 LABELS "coap;libnyoci;dtls;integration")
 
+    # Batched AppendEntries over libnyoci (multi-raft-message-batching task
+    # 10): the wire cases shared with the other backends
+    # (coap_append_entries_batch_cases.hpp). One skipped case without libnyoci.
+    add_executable(coap_libnyoci_append_entries_batch_test
+                   coap_libnyoci_append_entries_batch_test.cpp)
+    target_link_libraries(coap_libnyoci_append_entries_batch_test PRIVATE
+        ${_kythira_libnyoci}
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
+    if(TARGET Folly::folly)
+        target_link_libraries(coap_libnyoci_append_entries_batch_test PRIVATE Folly::folly)
+    endif()
+    target_compile_features(coap_libnyoci_append_entries_batch_test PRIVATE cxx_std_23)
+    add_test(NAME coap_libnyoci_append_entries_batch_test
+             COMMAND coap_libnyoci_append_entries_batch_test)
+    set_tests_properties(coap_libnyoci_append_entries_batch_test PROPERTIES
+        TIMEOUT 120 LABELS "coap;libnyoci;integration")
+
     # OSCORE end to end over the libnyoci backend (spec Task 5.2). Separate from
     # the DTLS suite because it proves a different claim: that object security
     # works over a CoAP backend that is not libcoap, which is the whole reason
@@ -7501,6 +7549,25 @@ if(KYTHIRA_BUILD_COAP_TRANSPORT)
     add_test(NAME coap_cantcoap_dtls_test COMMAND coap_cantcoap_dtls_test)
     set_tests_properties(coap_cantcoap_dtls_test PROPERTIES
         TIMEOUT 300 LABELS "coap;cantcoap;security;integration")
+
+    # Batched AppendEntries over cantcoap (multi-raft-message-batching task
+    # 10): the wire cases shared with the other backends
+    # (coap_append_entries_batch_cases.hpp). One skipped case without cantcoap.
+    add_executable(coap_cantcoap_append_entries_batch_test
+                   coap_cantcoap_append_entries_batch_test.cpp)
+    target_link_libraries(coap_cantcoap_append_entries_batch_test PRIVATE
+        network_simulator
+        Boost::unit_test_framework
+        boost_json
+    )
+    if(TARGET Folly::folly)
+        target_link_libraries(coap_cantcoap_append_entries_batch_test PRIVATE Folly::folly)
+    endif()
+    target_compile_features(coap_cantcoap_append_entries_batch_test PRIVATE cxx_std_23)
+    add_test(NAME coap_cantcoap_append_entries_batch_test
+             COMMAND coap_cantcoap_append_entries_batch_test)
+    set_tests_properties(coap_cantcoap_append_entries_batch_test PROPERTIES
+        TIMEOUT 120 LABELS "coap;cantcoap;integration")
 
     # Composite node ids over cantcoap (cloud-composite-node-ids task 6.2):
     # std::string and aws_ec2_node_id clients/servers for every RPC kind, from

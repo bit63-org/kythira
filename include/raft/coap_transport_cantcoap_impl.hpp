@@ -133,6 +133,7 @@ inline constexpr const char* cantcoap_install_snapshot_path = "/raft/install_sna
 inline constexpr const char* cantcoap_timeout_now_path = "/raft/timeout_now";
 inline constexpr const char* cantcoap_fetch_log_entries_path = "/raft/fetch_log_entries";
 inline constexpr const char* cantcoap_request_pre_vote_path = "/raft/request_pre_vote";
+inline constexpr const char* cantcoap_append_entries_batch_path = "/raft/append_entries_batch";
 
 /// How long the loop blocks in poll() before servicing timers. Bounds both
 /// retransmission granularity and how quickly stop() is noticed.
@@ -685,6 +686,40 @@ public:
             target, cantcoap_request_pre_vote_path, request, timeout);
     }
 
+    /// Batched AppendEntries (.kiro/specs/multi-raft-message-batching/), as
+    /// on libcoap and libnyoci: offered only when every serializer in the
+    /// registry can encode a batch; 4.04 and 5.01 fail the future with
+    /// rpc_not_implemented_exception, 4.13 with
+    /// rpc_payload_too_large_exception. Not offered under OSCORE (including
+    /// an EDHOC-derived context): the future fails with
+    /// rpc_not_implemented_exception without sending.
+    using append_entries_batch_request_type =
+        kythira::append_entries_batch_request<kythira::append_entries_request<NodeId>>;
+    using append_entries_batch_response_type =
+        kythira::append_entries_batch_response<kythira::append_entries_response<>>;
+    static constexpr bool k_batches_append_entries =
+        serializer_registry_type::template handles<append_entries_batch_request_type> &&
+        serializer_registry_type::template handles<append_entries_batch_response_type>;
+
+    auto send_append_entries_batch(
+        const NodeId& target, const append_entries_batch_request_type& request,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000})
+        -> future_template<append_entries_batch_response_type>
+    requires k_batches_append_entries
+    {
+        // _edhoc_bootstrap is fixed at construction, and without it only the
+        // constructor ever sets _oscore, so this needs no lock.
+        if (_edhoc_bootstrap || _oscore) {
+            promise_template<append_entries_batch_response_type> promise;
+            auto future = promise.getFuture();
+            promise.setException(std::make_exception_ptr(
+                kythira::rpc_not_implemented_for(std::string{"append_entries_batch"}, target)));
+            return future;
+        }
+        return send_rpc<append_entries_batch_request_type, append_entries_batch_response_type>(
+            target, cantcoap_append_entries_batch_path, request, timeout);
+    }
+
     [[nodiscard]] auto bound_port() const -> std::uint16_t {
 #ifdef CANTCOAP_AVAILABLE
         return _socket.bound_port();
@@ -886,9 +921,10 @@ private:
                     }
                 },
                 // A 4.04/5.01 on an extension RPC means an older peer, not a
-                // failure; see coap_detail::map_extension_not_implemented.
+                // failure, and a 4.13 on a batch means "resend one by one"; see
+                // coap_detail::map_extension_failure.
                 [promise, target, resource_path](std::exception_ptr error) {
-                    promise->setException(coap_detail::map_extension_not_implemented(
+                    promise->setException(coap_detail::map_extension_failure(
                         std::move(error), resource_path, target));
                 },
                 exchange->full_request, endpoint->second, resource_path,
@@ -1580,6 +1616,30 @@ public:
         _request_pre_vote_handler = std::move(handler);
     }
 
+    /// Batched AppendEntries; see the client's note. `/raft/append_entries_batch`
+    /// answers 5.01 until a handler is registered, 4.13 to a batch over
+    /// `max_append_entries_batch_members` before any member runs, and 4.04
+    /// to a request protected with OSCORE.
+    using append_entries_batch_request_type =
+        kythira::append_entries_batch_request<kythira::append_entries_request<NodeId>>;
+    using append_entries_batch_response_type =
+        kythira::append_entries_batch_response<kythira::append_entries_response<>>;
+    static constexpr bool k_batches_append_entries =
+        serializer_registry_type::template handles<append_entries_batch_request_type> &&
+        serializer_registry_type::template handles<append_entries_batch_response_type>;
+
+    auto register_append_entries_batch_handler(
+        std::function<append_entries_batch_response_type(const append_entries_batch_request_type&)>
+            handler) -> void
+    requires k_batches_append_entries
+    {
+        if (!handler) {
+            throw std::invalid_argument("append_entries_batch handler must not be empty");
+        }
+        const std::lock_guard lock(_mutex);
+        _append_entries_batch_handler = std::move(handler);
+    }
+
     auto start() -> void {
         if (_running.load()) {
             return;
@@ -2056,6 +2116,25 @@ private:
                     _request_pre_vote_handler(
                         _registry.template decode_with<kythira::request_pre_vote_request<NodeId>>(
                             request_media_type, body)));
+            } else if (k_batches_append_entries && !_reply_context &&
+                       path == cantcoap_append_entries_batch_path) {
+                if constexpr (k_batches_append_entries) {
+                    if (!_append_entries_batch_handler) {
+                        send_error(pdu, from, binding, CoapPDU::COAP_NOT_IMPLEMENTED);
+                        return;
+                    }
+                    const auto batch =
+                        _registry.template decode_with<append_entries_batch_request_type>(
+                            request_media_type, body);
+                    // Refused whole, before any member reaches a group
+                    // (multi-raft-message-batching Requirement 5.4).
+                    if (batch._members.size() > _config.max_append_entries_batch_members) {
+                        send_error(pdu, from, binding, CoapPDU::COAP_REQUEST_ENTITY_TOO_LARGE);
+                        return;
+                    }
+                    encoded = _registry.encode_with(response_media_type,
+                                                    _append_entries_batch_handler(batch));
+                }
             } else {
                 send_error(pdu, from, binding, CoapPDU::COAP_NOT_FOUND);
                 return;
@@ -2380,6 +2459,8 @@ private:
     std::function<kythira::request_pre_vote_response<>(
         const kythira::request_pre_vote_request<NodeId>&)>
         _request_pre_vote_handler;
+    std::function<append_entries_batch_response_type(const append_entries_batch_request_type&)>
+        _append_entries_batch_handler;
 
     mutable std::mutex _mutex;
     std::atomic<bool> _running{false};
@@ -2454,6 +2535,12 @@ static_assert(
 static_assert(
     kythira::network_server_with_log_fetch<coap_cantcoap_server<coap_detail::conformance_types>>,
     "coap_cantcoap_server must implement log fetch; see design §2's capability table");
+static_assert(kythira::network_client_with_append_entries_batch<
+                  coap_cantcoap_client<coap_detail::conformance_types>>,
+              "coap_cantcoap_client must offer batched AppendEntries over a JSON registry");
+static_assert(kythira::network_server_with_append_entries_batch<
+                  coap_cantcoap_server<coap_detail::conformance_types>>,
+              "coap_cantcoap_server must serve batched AppendEntries over a JSON registry");
 
 // The same surface at a textual node id type (.kiro/specs/cloud-composite-node-ids/,
 // Requirement 9.2): a node<Types> named by std::string or composite ids keeps
