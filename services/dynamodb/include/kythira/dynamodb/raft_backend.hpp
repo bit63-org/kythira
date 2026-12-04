@@ -805,15 +805,40 @@ private:
         raft_backend_detail::routes_payload<descriptor_type, node_id_type> out;
         out.routes = groups_in(*range);
         std::vector<node_id_type> named;
-        for (auto& d : out.routes) {
-            if (auto* n = _host.group_node(d._group_id); n != nullptr && n->is_leader()) {
-                d._leader_hint = _host.node_id();
+        const auto name = [&named](const node_id_type& v) {
+            if (std::find(named.begin(), named.end(), v) == named.end()) {
+                named.push_back(v);
             }
+        };
+        for (auto& d : out.routes) {
             for (const auto* nodes : {&d._voters, &d._learners}) {
                 for (const auto& v : *nodes) {
-                    if (std::find(named.begin(), named.end(), v) == named.end()) {
-                        named.push_back(v);
-                    }
+                    name(v);
+                }
+            }
+            auto* n = _host.group_node(d._group_id);
+            if (n == nullptr) {
+                continue;
+            }
+            // The map's descriptor lags the group once replicas move (an
+            // evacuation adds a voter without a new epoch), so the leader
+            // and the members the replica runs under are named too, with
+            // their addresses. Without them a front end with no replica
+            // was told "not leader, ask node 4" by every voter it knew and
+            // never learned where node 4 was, and no op on a group the
+            // joining node led was served.
+            if (n->is_leader()) {
+                d._leader_hint = _host.node_id();
+            } else if (auto leader = n->known_leader()) {
+                d._leader_hint = leader;
+            }
+            if (d._leader_hint) {
+                name(*d._leader_hint);
+            }
+            const auto m = n->current_membership();
+            for (const auto* nodes : {&m.voters, &m.learners}) {
+                for (const auto& v : *nodes) {
+                    name(v);
                 }
             }
         }

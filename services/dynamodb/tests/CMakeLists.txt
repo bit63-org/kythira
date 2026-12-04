@@ -102,6 +102,13 @@ set_target_properties(dynamodb_gateway_test PROPERTIES JOB_POOL_COMPILE heavy_tu
 set_tests_properties(dynamodb_gateway_test PROPERTIES
     LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
 
+# The forward client keeps its deadline: a dial nothing answers and a peer
+# that never answers both end at its timeout, plain and TLS. And a forwarded
+# write whose answer was lost is answered with an error, not run again.
+kythira_dynamodb_test(dynamodb_forward_link_test dynamodb_forward_link_test.cpp)
+set_tests_properties(dynamodb_forward_link_test PROPERTIES
+    LABELS "unit;dynamodb;dynamodb-module" TIMEOUT 60)
+
 # dynamodb_gateway_node as a three-node cluster in one process: the daemon's
 # run_cluster() on the memory engine, Raft and gateways on free loopback
 # ports, requests on every node crossing the forward link (task 7). Only
@@ -149,6 +156,16 @@ if(TARGET dynamodb_gateway_node)
     set_target_properties(dynamodb_segment_layer_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_segment_layer_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 600)
+    # Independent layers task 8: every migration path, in process, both
+    # ways under a put/conditional/transaction/Streams/GSI workload.
+    kythira_dynamodb_test(dynamodb_migration_paths_test dynamodb_migration_paths_test.cpp)
+    target_include_directories(dynamodb_migration_paths_test PRIVATE
+        "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
+    target_link_libraries(dynamodb_migration_paths_test PRIVATE
+        kythira_test_support kythira_host_node_id)
+    set_target_properties(dynamodb_migration_paths_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    set_tests_properties(dynamodb_migration_paths_test PROPERTIES
+        LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 1200)
     # Service colocation task 6: the module's settings in kythira_node, the
     # node's KYTHIRA_NODE_* filling in what the module's variables leave
     # unset.

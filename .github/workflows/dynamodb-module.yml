@@ -289,6 +289,14 @@ jobs:
           KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
         run: services/dynamodb/tools/strong/run_strong.sh compose "$RUNNER_TEMP/strong-docker"
 
+      # Independent layers task 8: every layer moved apart and back, one
+      # node of each killed on the way.
+      - name: Layer migration on Kythira (docker)
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: docker
+          KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
+        run: services/dynamodb/tools/migration/run_migration.sh "$RUNNER_TEMP/migration-docker"
+
       # Rootless Podman as iam-module.yml's container job sets it up.
       - name: Set up rootless Podman
         run: |
@@ -344,6 +352,12 @@ jobs:
           KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
         run: services/dynamodb/tools/strong/run_strong.sh compose "$RUNNER_TEMP/strong-podman"
 
+      - name: Layer migration on Kythira (podman)
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: podman
+          KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
+        run: services/dynamodb/tools/migration/run_migration.sh "$RUNNER_TEMP/migration-podman"
+
       - name: Upload what Kythira answered the clients
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -360,6 +374,10 @@ jobs:
             ${{ runner.temp }}/strong-docker/*.txt
             ${{ runner.temp }}/strong-podman/*.log
             ${{ runner.temp }}/strong-podman/*.txt
+            ${{ runner.temp }}/migration-docker/*.log
+            ${{ runner.temp }}/migration-docker/workload.json
+            ${{ runner.temp }}/migration-podman/*.log
+            ${{ runner.temp }}/migration-podman/workload.json
           if-no-files-found: ignore
           retention-days: 14
 
