@@ -5,14 +5,19 @@
 # The AWS interop bundle (.kiro/specs/redis-general-data-types/
 # Requirement 25.2), run by .github/workflows/redis-aws-interop.yml with the
 # role scripts/ci-cloud-credentials/aws/redis-interop/ provisions. It
-# creates the smallest ElastiCache Serverless caches (Valkey and Redis OSS)
-# and MemoryDB cluster (Valkey, one db.t4g.small node), then a runner
-# instance in the same VPC (both services are VPC-only) that records the
-# differential streams, runs the client library suites and checks an IAM
-# auth token (runner-job.sh). It compares the suites with Kythira's run,
-# estimates the cost, and deletes everything it made, including on failure
-# or cancellation. A resource it could not delete fails the run and is
-# listed in $OUT/leftovers.txt.
+# creates the smallest ElastiCache Serverless caches (Valkey and Redis OSS),
+# a cluster-mode ElastiCache cache (Valkey, two shards of two
+# cache.t4g.micro nodes, keyspace notifications on) and a MemoryDB cluster
+# (Valkey, one db.t4g.small node), the last two with a read-only ACL user
+# beside the app user (Requirement 36.2), then a runner instance in the same
+# VPC (both services are VPC-only) that records the differential streams,
+# runs the client library suites (redis-py's cluster-mode tests on the
+# cluster endpoints), runs the phase 2 checks (the shared Lua scripts and
+# function library, pub/sub fan-out, notifications, ACL probes, cluster
+# topology) and checks an IAM auth token (runner-job.sh). It compares the
+# suites and checks with Kythira's run, estimates the cost, and deletes
+# everything it made, including on failure or cancellation. A resource it
+# could not delete fails the run and is listed in $OUT/leftovers.txt.
 #
 # Every run needs Clark's go in his own words (the workflow's environment
 # asks for a reviewer as well).
@@ -25,8 +30,10 @@
 #                           kythira-redis-recorder:interop, gzip
 #   KYTHIRA_CLIENT_REPORTS  directory of Kythira's client suite reports
 #                           (redis-module.yml's artifact), may be empty
+#   KYTHIRA_PHASE2_RESULTS  directory of phase2_check.py results from
+#                           Kythira, compared in the report (optional)
 #   OUT                     output directory
-#   RUNNER_MINUTES          how long to wait for the runner (default 75)
+#   RUNNER_MINUTES          how long to wait for the runner (default 90)
 
 set -euo pipefail
 
@@ -36,7 +43,8 @@ tag=${RUN_TAG:?}
 out=${OUT:?}
 images=${IMAGES_TAR:?}
 reports=${KYTHIRA_CLIENT_REPORTS:-}
-runner_minutes=${RUNNER_MINUTES:-75}
+phase2_kythira=${KYTHIRA_PHASE2_RESULTS:-}
+runner_minutes=${RUNNER_MINUTES:-90}
 prefix="kyt-ri-$tag"
 tags="Key=kythira:redis-interop,Value=$tag"
 mkdir -p "$out"
@@ -60,8 +68,11 @@ teardown() {
         aws elasticache delete-serverless-cache --serverless-cache-name "$prefix-$engine" \
             >/dev/null 2>&1
     done
+    aws elasticache delete-replication-group --replication-group-id "$prefix-cm" \
+        >/dev/null 2>&1
     aws memorydb delete-cluster --cluster-name "$prefix" >/dev/null 2>&1
-    # Users and groups go once nothing uses them.
+    # Users, groups and subnet and parameter groups go once nothing uses
+    # them.
     local deadline=$(($(date +%s) + 1800))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         local busy=0
@@ -69,20 +80,27 @@ teardown() {
             aws elasticache describe-serverless-caches --serverless-cache-name "$prefix-$engine" \
                 >/dev/null 2>&1 && busy=1
         done
+        aws elasticache describe-replication-groups --replication-group-id "$prefix-cm" \
+            >/dev/null 2>&1 && busy=1
         aws memorydb describe-clusters --cluster-name "$prefix" >/dev/null 2>&1 && busy=1
         [ "$busy" = 0 ] && break
         sleep 20
     done
-    for engine in valkey redis; do
-        aws elasticache delete-user-group --user-group-id "$prefix-$engine" >/dev/null 2>&1
+    for group in valkey redis cm; do
+        aws elasticache delete-user-group --user-group-id "$prefix-$group" >/dev/null 2>&1
     done
+    aws elasticache delete-cache-subnet-group --cache-subnet-group-name "$prefix" \
+        >/dev/null 2>&1
+    aws elasticache delete-cache-parameter-group --cache-parameter-group-name "$prefix-cm" \
+        >/dev/null 2>&1
     sleep 30
     for u in "$prefix-valkey-app" "$prefix-valkey-iam" "$prefix-redis-app" "$prefix-redis-iam" \
-        "$prefix-redis-default"; do
+        "$prefix-redis-default" "$prefix-cm-reader"; do
         aws elasticache delete-user --user-id "$u" >/dev/null 2>&1
     done
     aws memorydb delete-acl --acl-name "$prefix" >/dev/null 2>&1
     aws memorydb delete-user --user-name "$prefix-app" >/dev/null 2>&1
+    aws memorydb delete-user --user-name "$prefix-reader" >/dev/null 2>&1
     aws memorydb delete-subnet-group --subnet-group-name "$prefix" >/dev/null 2>&1
     if [ -n "$instance" ]; then
         aws ec2 wait instance-terminated --instance-ids "$instance"
@@ -101,17 +119,27 @@ teardown() {
     for engine in valkey redis; do
         aws elasticache describe-serverless-caches --serverless-cache-name "$prefix-$engine" \
             >/dev/null 2>&1 && echo "serverless cache $prefix-$engine" >>"$out/leftovers.txt"
-        aws elasticache describe-user-groups --user-group-id "$prefix-$engine" >/dev/null 2>&1 &&
-            echo "user group $prefix-$engine" >>"$out/leftovers.txt"
     done
+    for group in valkey redis cm; do
+        aws elasticache describe-user-groups --user-group-id "$prefix-$group" >/dev/null 2>&1 &&
+            echo "user group $prefix-$group" >>"$out/leftovers.txt"
+    done
+    aws elasticache describe-replication-groups --replication-group-id "$prefix-cm" \
+        >/dev/null 2>&1 && echo "replication group $prefix-cm" >>"$out/leftovers.txt"
+    aws elasticache describe-cache-subnet-groups --cache-subnet-group-name "$prefix" \
+        >/dev/null 2>&1 && echo "cache subnet group $prefix" >>"$out/leftovers.txt"
+    aws elasticache describe-cache-parameter-groups --cache-parameter-group-name "$prefix-cm" \
+        >/dev/null 2>&1 && echo "cache parameter group $prefix-cm" >>"$out/leftovers.txt"
     aws elasticache describe-users --query "Users[?starts_with(UserId, '$prefix')].UserId" \
         --output text | tr '\t' '\n' | sed '/^$/d; s/^/elasticache user /' >>"$out/leftovers.txt"
     aws memorydb describe-clusters --cluster-name "$prefix" >/dev/null 2>&1 &&
         echo "memorydb cluster $prefix" >>"$out/leftovers.txt"
     aws memorydb describe-acls --acl-name "$prefix" >/dev/null 2>&1 &&
         echo "memorydb acl $prefix" >>"$out/leftovers.txt"
-    aws memorydb describe-users --user-name "$prefix-app" >/dev/null 2>&1 &&
-        echo "memorydb user $prefix-app" >>"$out/leftovers.txt"
+    for u in "$prefix-app" "$prefix-reader"; do
+        aws memorydb describe-users --user-name "$u" >/dev/null 2>&1 &&
+            echo "memorydb user $u" >>"$out/leftovers.txt"
+    done
     aws memorydb describe-subnet-groups --subnet-group-name "$prefix" >/dev/null 2>&1 &&
         echo "memorydb subnet group $prefix" >>"$out/leftovers.txt"
     if [ -n "$sg" ] && aws ec2 describe-security-groups --group-ids "$sg" >/dev/null 2>&1; then
@@ -187,10 +215,43 @@ aws elasticache create-serverless-cache --serverless-cache-name "$prefix-redis" 
     --tags "$tags" >/dev/null
 log "ElastiCache Serverless caches requested"
 
+# ── ElastiCache cluster mode, Valkey, two shards ────────────────────────────
+# The app user is the Valkey serverless cache's (a user may be in several
+# groups); the reader may read keys under ro: and nothing else.
+reader_access="on ~ro:* -@all +@read +@connection"
+aws elasticache create-user --user-id "$prefix-cm-reader" --user-name reader --engine valkey \
+    --passwords "$password" --access-string "$reader_access" --tags "$tags" >/dev/null
+aws elasticache create-user-group --user-group-id "$prefix-cm" --engine valkey \
+    --user-ids "$prefix-valkey-app" "$prefix-cm-reader" --tags "$tags" >/dev/null
+aws elasticache create-cache-subnet-group --cache-subnet-group-name "$prefix" \
+    --cache-subnet-group-description "Kythira Redis interop run $tag" \
+    --subnet-ids "${subnets[@]}" --tags "$tags" >/dev/null
+# Keyspace notifications are a parameter here (CONFIG SET is refused).
+aws elasticache create-cache-parameter-group --cache-parameter-group-name "$prefix-cm" \
+    --cache-parameter-group-family valkey8 --description "Kythira Redis interop run $tag" \
+    --tags "$tags" >/dev/null
+aws elasticache modify-cache-parameter-group --cache-parameter-group-name "$prefix-cm" \
+    --parameter-name-values ParameterName=cluster-enabled,ParameterValue=yes \
+    ParameterName=notify-keyspace-events,ParameterValue=KEA >/dev/null
+aws elasticache wait user-group-active --user-group-id "$prefix-cm" 2>/dev/null || sleep 60
+# A replica per shard: cluster mode wants automatic failover, which wants
+# a replica, and CLUSTER SHARDS then has both roles to show.
+aws elasticache create-replication-group --replication-group-id "$prefix-cm" \
+    --replication-group-description "Kythira Redis interop run $tag" \
+    --engine valkey --engine-version 8.0 --cache-node-type cache.t4g.micro \
+    --num-node-groups 2 --replicas-per-node-group 1 --automatic-failover-enabled \
+    --cluster-mode enabled --cache-parameter-group-name "$prefix-cm" \
+    --cache-subnet-group-name "$prefix" --security-group-ids "$sg" \
+    --transit-encryption-enabled --user-group-ids "$prefix-cm" --tags "$tags" >/dev/null
+log "ElastiCache cluster-mode cache requested"
+
 # ── MemoryDB, Valkey, one node ──────────────────────────────────────────────
 aws memorydb create-user --user-name "$prefix-app" --access-string "on ~* &* +@all" \
     --authentication-mode "Type=password,Passwords=$password" --tags "$tags" >/dev/null
-aws memorydb create-acl --acl-name "$prefix" --user-names "$prefix-app" --tags "$tags" >/dev/null
+aws memorydb create-user --user-name "$prefix-reader" --access-string "$reader_access" \
+    --authentication-mode "Type=password,Passwords=$password" --tags "$tags" >/dev/null
+aws memorydb create-acl --acl-name "$prefix" --user-names "$prefix-app" "$prefix-reader" \
+    --tags "$tags" >/dev/null
 aws memorydb create-subnet-group --subnet-group-name "$prefix" --subnet-ids "${subnets[@]}" \
     --tags "$tags" >/dev/null
 aws memorydb create-cluster --cluster-name "$prefix" --node-type db.t4g.small --engine valkey \
@@ -208,7 +269,7 @@ images_url=$(aws s3 presign "s3://$bucket/images.tar.gz" --expires-in 10800)
 results_url=$(python3 "$here/aws_helpers.py" presign-put --bucket "$bucket" \
     --key results.tar.gz)
 
-# ── wait for the three endpoints ────────────────────────────────────────────
+# ── wait for the four endpoints ─────────────────────────────────────────────
 wait_for() {  # description, command printing the status
     local what=$1
     shift
@@ -226,9 +287,11 @@ for engine in valkey redis; do
         --serverless-cache-name "$prefix-$engine" --query 'ServerlessCaches[0].Status' \
         --output text
 done
+wait_for "$prefix-cm" aws elasticache describe-replication-groups \
+    --replication-group-id "$prefix-cm" --query 'ReplicationGroups[0].Status' --output text
 wait_for "$prefix (MemoryDB)" aws memorydb describe-clusters --cluster-name "$prefix" \
     --query 'Clusters[0].Status' --output text
-log "all three endpoints available"
+log "all four endpoints available"
 
 targets=""
 iam_targets=""
@@ -248,6 +311,13 @@ read -r host port version <<<"$(aws memorydb describe-clusters --cluster-name "$
     --query 'Clusters[0].[ClusterEndpoint.Address,ClusterEndpoint.Port,EngineVersion]' \
     --output text)"
 targets="$targets memorydb:$host:$port:$prefix-app:valkey_$version"
+# Cluster-mode targets: name:host:port:user:nodes:reader. MemoryDB is
+# cluster mode too (one shard), so it is in both lists.
+cluster_targets="memorydb:$host:$port:$prefix-app:1:$prefix-reader"
+read -r host port <<<"$(aws elasticache describe-replication-groups \
+    --replication-group-id "$prefix-cm" \
+    --query 'ReplicationGroups[0].ConfigurationEndpoint.[Address,Port]' --output text)"
+cluster_targets="elasticache-cluster:$host:$port:app:4:reader $cluster_targets"
 
 # ── the runner ──────────────────────────────────────────────────────────────
 userdata=$(mktemp)
@@ -257,6 +327,7 @@ userdata=$(mktemp)
     echo "RESULTS_URL='$results_url'"
     echo "TARGETS='${targets# }'"
     echo "IAM_TARGETS='${iam_targets# }'"
+    echo "CLUSTER_TARGETS='$cluster_targets'"
     echo "PASSWORD='$password'"
     echo "export PASSWORD"
     printf '%s' "$iam_vars"
@@ -295,6 +366,8 @@ log "results in $out"
     echo
     echo "Targets: ${targets# }" | sed 's/:[^ ]*:[0-9]*:[^ :]*:/ /g'
     echo
+    echo "Cluster-mode targets: $(for t in $cluster_targets; do printf '%s ' "${t%%:*}"; done)"
+    echo
     echo "## IAM auth tokens"
     for f in "$out"/iam/*.txt; do
         [ -e "$f" ] && echo "- $(basename "$f" .txt): $(tail -1 "$f")"
@@ -306,9 +379,11 @@ log "results in $out"
         if [ -n "$reports" ] && [ -d "$reports" ]; then
             python3 "$here/aws_helpers.py" compare-junit "$reports" "$d" "$name"
         fi
-        echo "ioredis on $name: $(grep -E 'passing|failing' "$d/output.txt" | tr '\n' ' ')"
+        echo "Summary on $name: $(grep -E 'passing|failing| passed| failed' "$d/output.txt" |
+            tr '\n' ' ')"
         echo
     done
+    python3 "$here/aws_helpers.py" compare-phase2 "$out/phase2" "$phase2_kythira"
 } >"$out/report.md"
 cat "$out/report.md"
 grep -q FAILED "$out"/iam/*.txt && {
