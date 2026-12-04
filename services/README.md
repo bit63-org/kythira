@@ -159,7 +159,12 @@ filtered by path to the module, the core headers it depends on and the
 workflow itself. It runs the boundary check, a module-off build and ctest
 (`configs/ci_no_<m>_defconfig`), the module's tests, and its container
 scenarios under both Docker and rootless Podman (see CLAUDE.md, "Container
-runtime compatibility").
+runtime compatibility"). On pushes and pull requests the module's own test
+step builds and runs only the module tests that ci.yml's
+`Build & Test (clang++-18, x64)` leaves out (labels `slow`, `performance`,
+`verbose`, `benchmark` or `docker`): that leg builds the same
+`ci_full_defconfig` tree and runs the rest, so running them again here only
+spent runner time. A manual dispatch still runs them all.
 
 Such a workflow is **not** a required check: GitHub reports nothing for a
 workflow its `paths` filter skips, so a required check from it would hang
