@@ -1,0 +1,1823 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file registry.hpp
+/// @brief The host registry: host, image, boot-node and unclaimed records,
+///        the lifecycle state machine, the never-reused `host_id`
+///        allocator, event history and tombstones
+///        (.kiro/specs/metal-host-lifecycle/ task 2, Requirements 1.1-1.6).
+///
+/// One `registry_state_machine` is the data layer's replicated state. It
+/// satisfies `kythira::state_machine`: the registry is small (a few KB per
+/// host, a few thousand hosts per AZ), so it moves as one byte buffer on
+/// every snapshot. Design "State and layout" names four prefixes; they are
+/// the snapshot's four sections here, and all of them live in the one
+/// registry group until one group stops sufficing (see design.md).
+///
+/// ### What `apply` enforces
+///
+/// - **States and transitions** (Requirement 1.2-1.3): `allowed_transition`
+///   is the whole table. A transition command names the state it expects
+///   the host to be in, so a command that raced another, or a step resumed
+///   by a new leader after its transition already committed, is refused
+///   with `wrong_state` rather than moving the host twice.
+/// - **`host_id`** (Requirement 1.4): from a counter that only grows, kept
+///   in the snapshot; a retired host keeps its id as a tombstone and the
+///   same machine registered again gets a new one (Requirement 1.6). For an
+///   antikythera host the id is also its `server_id`.
+/// - **Identity**: no two hosts that are not retired share an EK hash, a
+///   MAC address or a serial number.
+/// - **History** (Requirement 1.1): every change appends an event naming
+///   the actor, the states and a reason. Power credentials are opaque KMS
+///   ciphertext here (Requirement 2.5); an event says only that they were
+///   replaced, never what they are.
+/// - **Client tokens** (Requirement 2.3): a mutating command may carry a
+///   token; a retry with the same token and the same command answers the
+///   first result without applying again, and the same token on a
+///   different command is refused. Tokens last 24 hours.
+///
+/// Commits before side effects (Requirement 1.5) is the workflow engine's
+/// rule (task 4): it proposes a transition, waits for it to commit, and
+/// only then acts. This state machine makes that safe to resume: the
+/// command a resumed step re-proposes either applies once or answers what
+/// it answered the first time.
+///
+/// `apply` reads no clock: the leader stamps `now_ms` into every command,
+/// and the registry's clock is the largest stamp it has applied, so events
+/// stay in order across a leader whose clock is behind. Decoding failures
+/// answer `invalid` and change nothing.
+
+#include <kythira/metal/enrollment.hpp>
+#include <kythira/metal/registry_codec.hpp>
+#include <kythira/metal/tpm2_crypto.hpp>
+
+#include <raft/types.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace kythira::metal {
+
+// ---- states and transitions -------------------------------------------------
+
+/// Requirement 1.2. The provisioning path is in declaration order.
+enum class host_state : std::uint8_t {
+    registered = 1,
+    discovered,
+    booting,
+    enrolling,
+    checking,
+    ready,
+    in_service,
+    cordoned,
+    draining,
+    drained,
+    wiping,
+    retired,
+    failed,
+    lost,
+};
+inline constexpr std::uint8_t first_host_state = 1;
+inline constexpr std::uint8_t last_host_state = static_cast<std::uint8_t>(host_state::lost);
+
+[[nodiscard]] constexpr auto to_string(host_state s) noexcept -> std::string_view {
+    switch (s) {
+        case host_state::registered:
+            return "registered";
+        case host_state::discovered:
+            return "discovered";
+        case host_state::booting:
+            return "booting";
+        case host_state::enrolling:
+            return "enrolling";
+        case host_state::checking:
+            return "checking";
+        case host_state::ready:
+            return "ready";
+        case host_state::in_service:
+            return "in_service";
+        case host_state::cordoned:
+            return "cordoned";
+        case host_state::draining:
+            return "draining";
+        case host_state::drained:
+            return "drained";
+        case host_state::wiping:
+            return "wiping";
+        case host_state::retired:
+            return "retired";
+        case host_state::failed:
+            return "failed";
+        case host_state::lost:
+            return "lost";
+    }
+    return "unknown";
+}
+
+/// Every state, in declaration order.
+[[nodiscard]] constexpr auto all_host_states() noexcept -> std::array<host_state, last_host_state> {
+    std::array<host_state, last_host_state> out{};
+    for (std::uint8_t i = 0; i < last_host_state; ++i) {
+        out[i] = static_cast<host_state>(first_host_state + i);
+    }
+    return out;
+}
+
+/// The states "after `enrolling`" that an operator may declare `lost`
+/// from (Requirement 1.3): the host has held a certificate.
+[[nodiscard]] constexpr auto may_be_lost_from(host_state s) noexcept -> bool {
+    switch (s) {
+        case host_state::checking:
+        case host_state::ready:
+        case host_state::in_service:
+        case host_state::cordoned:
+        case host_state::draining:
+        case host_state::drained:
+        case host_state::wiping:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Requirement 1.3, the whole table. `failed_from` is the state a `failed`
+/// host failed from; it is ignored for any other `from`.
+///
+/// - the provisioning path `registered → discovered → booting → enrolling →
+///   checking → ready → in_service`;
+/// - `in_service ⇄ cordoned`; `cordoned → draining → drained`;
+/// - `drained → booting` (reprovision) and `drained → wiping → retired`;
+/// - any state but `retired` and `failed` to `failed`, and `failed` back to
+///   `failed_from` on retry;
+/// - a state after `enrolling` to `lost` (also a `failed` host that failed
+///   from one), and `lost → retired`.
+[[nodiscard]] constexpr auto allowed_transition(
+    host_state from, host_state to, host_state failed_from = host_state::failed) noexcept -> bool {
+    using enum host_state;
+    if (to == failed) {
+        return from != retired && from != failed;
+    }
+    if (from == failed) {
+        return failed_from != failed &&
+               (to == failed_from || (to == lost && may_be_lost_from(failed_from)));
+    }
+    if (to == lost) {
+        return may_be_lost_from(from);
+    }
+    switch (from) {
+        case registered:
+            return to == discovered;
+        case discovered:
+            return to == booting;
+        case booting:
+            return to == enrolling;
+        case enrolling:
+            return to == checking;
+        case checking:
+            return to == ready;
+        case ready:
+            return to == in_service;
+        case in_service:
+            return to == cordoned;
+        case cordoned:
+            return to == in_service || to == draining;
+        case draining:
+            return to == drained;
+        case drained:
+            return to == booting || to == wiping;
+        case wiping:
+        case lost:
+            return to == retired;
+        case retired:
+        case failed:
+            return false;
+    }
+    return false;
+}
+
+// ---- hardware, roles and drivers --------------------------------------------
+
+/// A fact about the hardware (requirements glossary).
+enum class host_class : std::uint8_t {
+    storage = 1,  ///< has local data drives
+    diskless,
+};
+
+/// What the host does in service.
+enum class host_role : std::uint8_t {
+    khold = 1,
+    s3_storage,
+    vm_host,
+};
+
+enum class power_driver : std::uint8_t {
+    helm = 1,
+    redfish,
+    ipmi,
+    manual,
+    simulated,
+};
+
+[[nodiscard]] constexpr auto to_string(host_class c) noexcept -> std::string_view {
+    return c == host_class::storage ? "storage" : "diskless";
+}
+[[nodiscard]] constexpr auto to_string(host_role r) noexcept -> std::string_view {
+    switch (r) {
+        case host_role::khold:
+            return "khold";
+        case host_role::s3_storage:
+            return "s3_storage";
+        case host_role::vm_host:
+            return "vm_host";
+    }
+    return "unknown";
+}
+[[nodiscard]] constexpr auto to_string(host_kind k) noexcept -> std::string_view {
+    return k == host_kind::antikythera ? "antikythera" : "linux";
+}
+[[nodiscard]] constexpr auto to_string(power_driver d) noexcept -> std::string_view {
+    switch (d) {
+        case power_driver::helm:
+            return "helm";
+        case power_driver::redfish:
+            return "redfish";
+        case power_driver::ipmi:
+            return "ipmi";
+        case power_driver::manual:
+            return "manual";
+        case power_driver::simulated:
+            return "simulated";
+    }
+    return "unknown";
+}
+
+/// Why a class, role and kind cannot go together, or nothing. A diskless
+/// host can only be a `vm_host`; a `vm_host` is always `antikythera`.
+[[nodiscard]] inline auto placement_fault(host_class c, host_role r, host_kind k)
+    -> std::optional<std::string> {
+    if (c == host_class::diskless && r != host_role::vm_host) {
+        return "a diskless host can only be a vm_host";
+    }
+    if (r == host_role::vm_host && k != host_kind::antikythera) {
+        return "a vm_host is always antikythera";
+    }
+    return std::nullopt;
+}
+
+/// `s` as a canonical MAC address (`aa:bb:cc:dd:ee:ff`, lower case), from
+/// six hex pairs separated by `:` or `-`; nothing when it is not one.
+[[nodiscard]] inline auto canonical_mac(std::string_view s) -> std::optional<std::string> {
+    if (s.size() != 17) {
+        return std::nullopt;
+    }
+    std::string out;
+    out.reserve(17);
+    for (std::size_t i = 0; i < 17; ++i) {
+        const char c = s[i];
+        if (i % 3 == 2) {
+            if (c != ':' && c != '-') {
+                return std::nullopt;
+            }
+            out.push_back(':');
+        } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            out.push_back(c);
+        } else if (c >= 'A' && c <= 'F') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
+// ---- records ----------------------------------------------------------------
+
+/// The power driver and its settings. `credentials` is KMS ciphertext
+/// that only the boot node driving the host decrypts (Requirement 2.5).
+struct power_settings {
+    power_driver driver = power_driver::manual;
+    /// The BMC's URL or address (`redfish`, `ipmi`); empty otherwise.
+    std::string address;
+    bytes credentials;
+    /// SHA-256 of the BMC's certificate, pinned at registration
+    /// (`redfish`, design "Power drivers run on the boot node").
+    bytes certificate_pin;
+
+    friend auto operator==(const power_settings&, const power_settings&) -> bool = default;
+};
+
+/// Why `p` is not usable for a host of kind `k`, or nothing.
+[[nodiscard]] inline auto power_fault(const power_settings& p, host_kind k)
+    -> std::optional<std::string> {
+    switch (p.driver) {
+        case power_driver::helm:
+            if (k != host_kind::antikythera) {
+                return "the helm driver needs an antikythera host";
+            }
+            break;
+        case power_driver::redfish:
+            if (p.address.empty() || p.certificate_pin.size() != 32) {
+                return "redfish needs an address and the BMC certificate's SHA-256";
+            }
+            break;
+        case power_driver::ipmi:
+            if (p.address.empty() || p.credentials.empty()) {
+                return "ipmi needs an address and credentials";
+            }
+            break;
+        case power_driver::manual:
+        case power_driver::simulated:
+            break;
+    }
+    if (!p.certificate_pin.empty() && p.certificate_pin.size() != 32) {
+        return "a certificate pin is a SHA-256";
+    }
+    return std::nullopt;
+}
+
+/// What the machine is expected to present (Requirement 1.1).
+struct host_identity {
+    /// `ek_hash` of the TPM's EK; empty for a host without a TPM, which
+    /// enrolls only through a window (Requirement 6.3).
+    bytes ek_hash;
+    /// Canonical MAC addresses; at least one, since discovery reports by
+    /// the booting interface's MAC.
+    std::vector<std::string> macs;
+    std::string serial;
+
+    friend auto operator==(const host_identity&, const host_identity&) -> bool = default;
+};
+
+[[nodiscard]] inline auto identity_fault(const host_identity& id) -> std::optional<std::string> {
+    if (!id.ek_hash.empty() && id.ek_hash.size() != 32) {
+        return "an EK hash is a SHA-256";
+    }
+    if (id.macs.empty()) {
+        return "at least one MAC address is required";
+    }
+    std::set<std::string_view> seen;
+    for (const auto& m : id.macs) {
+        if (canonical_mac(m) != m) {
+            return "MAC address " + m + " is not canonical";
+        }
+        if (!seen.insert(m).second) {
+            return "MAC address " + m + " is listed twice";
+        }
+    }
+    return std::nullopt;
+}
+
+enum class event_kind : std::uint8_t {
+    registered = 1,
+    updated,
+    transition,
+    certificate,
+};
+
+/// One entry of a host's append-only history.
+struct host_event {
+    std::uint64_t seq = 0;  ///< 1, 2, ... per host
+    std::int64_t time_ms = 0;
+    event_kind kind = event_kind::registered;
+    host_state from = host_state::registered;
+    host_state to = host_state::registered;
+    std::string actor;
+    std::string detail;
+
+    friend auto operator==(const host_event&, const host_event&) -> bool = default;
+};
+
+/// Requirement 1.1. A `retired` record is a tombstone: kept with its
+/// history, its identity free for a new registration.
+struct host_record {
+    std::uint64_t host_id = 0;
+    /// Bumped by every change, for an update that names what it read.
+    std::uint64_t version = 0;
+    host_class cls = host_class::storage;
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+    host_identity identity;
+    power_settings power;
+    host_state state = host_state::registered;
+    /// For `failed`: the state it failed from, and why.
+    host_state failed_from = host_state::failed;
+    std::string failure_reason;
+    /// The image it should boot; 0 for none yet.
+    std::uint64_t image_id = 0;
+    /// The boot node that drives it; empty for none yet.
+    std::string boot_node;
+    /// The current certificate's serial (hex); empty before enrollment.
+    std::string certificate_serial;
+    /// Firmware PCRs (0, 2, 7) pinned at the first attested boot.
+    std::map<std::uint32_t, bytes> pinned_pcrs;
+    std::int64_t created_ms = 0;
+    std::vector<host_event> events;
+
+    friend auto operator==(const host_record&, const host_record&) -> bool = default;
+};
+
+struct image_record {
+    std::uint64_t image_id = 0;
+    std::string name;
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+    std::string s3_bucket;
+    std::string s3_key;
+    bytes digest;  ///< SHA-256 of the signed image
+    bytes pcr11;   ///< expected PCR 11 (`systemd-measure`)
+    std::int64_t created_ms = 0;
+
+    friend auto operator==(const image_record&, const image_record&) -> bool = default;
+};
+
+struct boot_node_record {
+    std::string id;
+    /// SHA-256 of the boot node's certificate public key.
+    bytes certificate_fingerprint;
+    std::string address;
+    std::uint64_t version = 0;
+    std::int64_t registered_ms = 0;
+    std::int64_t last_seen_ms = 0;
+
+    friend auto operator==(const boot_node_record&, const boot_node_record&) -> bool = default;
+};
+
+/// A discovery report from a MAC no host claims, kept for the operator to
+/// register from; it expires 7 days after the last report.
+struct unclaimed_report {
+    std::string mac;  ///< the booting interface
+    std::vector<std::string> macs;
+    std::string serial;
+    bytes ek_hash;
+    std::string boot_node;
+    std::int64_t first_ms = 0;
+    std::int64_t last_ms = 0;
+    std::uint64_t reports = 0;
+
+    friend auto operator==(const unclaimed_report&, const unclaimed_report&) -> bool = default;
+};
+
+inline constexpr std::int64_t unclaimed_lifetime_ms = 7LL * 24 * 3600 * 1000;
+inline constexpr std::int64_t client_token_lifetime_ms = 24LL * 3600 * 1000;
+/// At most this many unclaimed reports: the boot layer faces the LAN, so a
+/// flood of invented MACs is refused rather than kept.
+inline constexpr std::size_t max_unclaimed_reports = 4096;
+
+// ---- commands ---------------------------------------------------------------
+
+/// Field bounds, checked when a command decodes.
+namespace registry_limits {
+inline constexpr std::size_t actor = 256;
+inline constexpr std::size_t client_token = 64;
+inline constexpr std::size_t reason = 1024;
+inline constexpr std::size_t name = 128;
+inline constexpr std::size_t text = 1024;
+inline constexpr std::size_t serial = 128;
+inline constexpr std::size_t macs = 16;
+inline constexpr std::size_t hash = 32;
+inline constexpr std::size_t credentials = 8192;
+inline constexpr std::size_t certificate_serial = 64;
+inline constexpr std::size_t pcrs = 24;
+inline constexpr std::size_t pcr_value = 64;
+}  // namespace registry_limits
+
+struct register_host_command {
+    host_class cls = host_class::storage;
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+    host_identity identity;
+    power_settings power;
+    std::uint64_t image_id = 0;
+    std::string boot_node;
+
+    friend auto operator==(const register_host_command&, const register_host_command&)
+        -> bool = default;
+};
+
+/// What `UpdateHost` may change; an absent field is left as it is.
+struct host_placement {
+    host_class cls = host_class::storage;
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+
+    friend auto operator==(const host_placement&, const host_placement&) -> bool = default;
+};
+
+struct update_host_command {
+    std::uint64_t host_id = 0;
+    /// The version the caller read; 0 for any.
+    std::uint64_t expected_version = 0;
+    /// Before enrollment only, or while drained (a role change).
+    std::optional<host_placement> placement;
+    /// Before enrollment only: what a machine presents changes only by
+    /// swapping the machine.
+    std::optional<host_identity> identity;
+    std::optional<power_settings> power;
+    std::optional<std::uint64_t> image_id;
+    std::optional<std::string> boot_node;
+
+    friend auto operator==(const update_host_command&, const update_host_command&)
+        -> bool = default;
+};
+
+struct transition_command {
+    std::uint64_t host_id = 0;
+    host_state from = host_state::registered;
+    host_state to = host_state::registered;
+    std::uint64_t expected_version = 0;
+    /// Required for `failed`; recorded in the event otherwise.
+    std::string reason;
+    /// `enrolling → checking` only: the issued certificate's serial and,
+    /// at the first attested boot, the firmware PCRs to pin.
+    std::string certificate_serial;
+    std::map<std::uint32_t, bytes> pinned_pcrs;
+
+    friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
+};
+
+/// A renewal's new certificate (Requirement 6.4).
+struct set_certificate_command {
+    std::uint64_t host_id = 0;
+    std::string certificate_serial;
+
+    friend auto operator==(const set_certificate_command&, const set_certificate_command&)
+        -> bool = default;
+};
+
+struct put_image_command {
+    std::string name;
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+    std::string s3_bucket;
+    std::string s3_key;
+    bytes digest;
+    bytes pcr11;
+
+    friend auto operator==(const put_image_command&, const put_image_command&) -> bool = default;
+};
+
+struct delete_image_command {
+    std::uint64_t image_id = 0;
+
+    friend auto operator==(const delete_image_command&, const delete_image_command&)
+        -> bool = default;
+};
+
+struct put_boot_node_command {
+    std::string id;
+    bytes certificate_fingerprint;
+    std::string address;
+
+    friend auto operator==(const put_boot_node_command&, const put_boot_node_command&)
+        -> bool = default;
+};
+
+struct boot_node_seen_command {
+    std::string id;
+
+    friend auto operator==(const boot_node_seen_command&, const boot_node_seen_command&)
+        -> bool = default;
+};
+
+struct remove_boot_node_command {
+    std::string id;
+
+    friend auto operator==(const remove_boot_node_command&, const remove_boot_node_command&)
+        -> bool = default;
+};
+
+struct report_unclaimed_command {
+    std::string mac;
+    std::vector<std::string> macs;
+    std::string serial;
+    bytes ek_hash;
+    std::string boot_node;
+
+    friend auto operator==(const report_unclaimed_command&, const report_unclaimed_command&)
+        -> bool = default;
+};
+
+struct discard_unclaimed_command {
+    std::string mac;
+
+    friend auto operator==(const discard_unclaimed_command&, const discard_unclaimed_command&)
+        -> bool = default;
+};
+
+using registry_operation =
+    std::variant<register_host_command, update_host_command, transition_command,
+                 set_certificate_command, put_image_command, delete_image_command,
+                 put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
+                 report_unclaimed_command, discard_unclaimed_command>;
+
+struct registry_command {
+    /// The leader's clock when it proposed.
+    std::int64_t now_ms = 0;
+    /// Empty for no deduplication.
+    std::string client_token;
+    /// Who asked: an IAM principal, `workflow`, or a boot node's id.
+    std::string actor;
+    registry_operation op;
+
+    friend auto operator==(const registry_command&, const registry_command&) -> bool = default;
+};
+
+namespace detail {
+
+namespace rc = registry_codec;
+
+inline auto put(rc::writer& w, const host_identity& id) -> void {
+    w.octets(id.ek_hash).u32(static_cast<std::uint32_t>(id.macs.size()));
+    for (const auto& m : id.macs) {
+        w.str(m);
+    }
+    w.str(id.serial);
+}
+inline auto get_identity(rc::reader& r) -> host_identity {
+    host_identity id;
+    id.ek_hash = r.octets(registry_limits::hash);
+    const auto n = r.count(4, registry_limits::macs);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        id.macs.push_back(r.str(17));
+    }
+    id.serial = r.str(registry_limits::serial);
+    return id;
+}
+inline auto put(rc::writer& w, const power_settings& p) -> void {
+    w.u8(static_cast<std::uint8_t>(p.driver))
+        .str(p.address)
+        .octets(p.credentials)
+        .octets(p.certificate_pin);
+}
+inline auto get_power(rc::reader& r) -> power_settings {
+    power_settings p;
+    p.driver = r.enumeration<power_driver>(1, static_cast<std::uint8_t>(power_driver::simulated));
+    p.address = r.str(registry_limits::text);
+    p.credentials = r.octets(registry_limits::credentials);
+    p.certificate_pin = r.octets(registry_limits::hash);
+    return p;
+}
+inline auto put(rc::writer& w, const std::map<std::uint32_t, bytes>& pcrs) -> void {
+    w.u32(static_cast<std::uint32_t>(pcrs.size()));
+    for (const auto& [i, v] : pcrs) {
+        w.u32(i).octets(v);
+    }
+}
+inline auto get_pcrs(rc::reader& r) -> std::map<std::uint32_t, bytes> {
+    std::map<std::uint32_t, bytes> out;
+    const auto n = r.count(8, registry_limits::pcrs);
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const auto i = r.u32();
+        auto v = r.octets(registry_limits::pcr_value);
+        if (i >= 24 || !out.emplace(i, std::move(v)).second) {
+            throw registry_codec_error("metal registry codec: bad PCR index");
+        }
+    }
+    return out;
+}
+inline auto get_class(rc::reader& r) -> host_class {
+    return r.enumeration<host_class>(1, static_cast<std::uint8_t>(host_class::diskless));
+}
+inline auto get_role(rc::reader& r) -> host_role {
+    return r.enumeration<host_role>(1, static_cast<std::uint8_t>(host_role::vm_host));
+}
+inline auto get_kind(rc::reader& r) -> host_kind {
+    return r.enumeration<host_kind>(1, static_cast<std::uint8_t>(host_kind::antikythera));
+}
+inline auto get_state(rc::reader& r) -> host_state {
+    return r.enumeration<host_state>(first_host_state, last_host_state);
+}
+inline auto put_state(rc::writer& w, host_state s) -> void {
+    w.u8(static_cast<std::uint8_t>(s));
+}
+
+/// The operation's kind byte and fields: the part a client token's digest
+/// covers, with the actor.
+inline auto put(rc::writer& w, const registry_operation& op) -> void {
+    w.u8(static_cast<std::uint8_t>(op.index() + 1));
+    std::visit(
+        [&](const auto& c) {
+            using T = std::decay_t<decltype(c)>;
+            if constexpr (std::is_same_v<T, register_host_command>) {
+                w.u8(static_cast<std::uint8_t>(c.cls))
+                    .u8(static_cast<std::uint8_t>(c.role))
+                    .u8(static_cast<std::uint8_t>(c.kind));
+                put(w, c.identity);
+                put(w, c.power);
+                w.u64(c.image_id).str(c.boot_node);
+            } else if constexpr (std::is_same_v<T, update_host_command>) {
+                w.u64(c.host_id).u64(c.expected_version);
+                w.boolean(c.placement.has_value());
+                if (c.placement) {
+                    w.u8(static_cast<std::uint8_t>(c.placement->cls))
+                        .u8(static_cast<std::uint8_t>(c.placement->role))
+                        .u8(static_cast<std::uint8_t>(c.placement->kind));
+                }
+                w.boolean(c.identity.has_value());
+                if (c.identity) {
+                    put(w, *c.identity);
+                }
+                w.boolean(c.power.has_value());
+                if (c.power) {
+                    put(w, *c.power);
+                }
+                w.boolean(c.image_id.has_value());
+                if (c.image_id) {
+                    w.u64(*c.image_id);
+                }
+                w.boolean(c.boot_node.has_value());
+                if (c.boot_node) {
+                    w.str(*c.boot_node);
+                }
+            } else if constexpr (std::is_same_v<T, transition_command>) {
+                w.u64(c.host_id);
+                put_state(w, c.from);
+                put_state(w, c.to);
+                w.u64(c.expected_version).str(c.reason).str(c.certificate_serial);
+                put(w, c.pinned_pcrs);
+            } else if constexpr (std::is_same_v<T, set_certificate_command>) {
+                w.u64(c.host_id).str(c.certificate_serial);
+            } else if constexpr (std::is_same_v<T, put_image_command>) {
+                w.str(c.name)
+                    .u8(static_cast<std::uint8_t>(c.role))
+                    .u8(static_cast<std::uint8_t>(c.kind))
+                    .str(c.s3_bucket)
+                    .str(c.s3_key)
+                    .octets(c.digest)
+                    .octets(c.pcr11);
+            } else if constexpr (std::is_same_v<T, delete_image_command>) {
+                w.u64(c.image_id);
+            } else if constexpr (std::is_same_v<T, put_boot_node_command>) {
+                w.str(c.id).octets(c.certificate_fingerprint).str(c.address);
+            } else if constexpr (std::is_same_v<T, report_unclaimed_command>) {
+                w.str(c.mac).u32(static_cast<std::uint32_t>(c.macs.size()));
+                for (const auto& m : c.macs) {
+                    w.str(m);
+                }
+                w.str(c.serial).octets(c.ek_hash).str(c.boot_node);
+            } else if constexpr (std::is_same_v<T, discard_unclaimed_command>) {
+                w.str(c.mac);
+            } else {
+                // boot_node_seen_command, remove_boot_node_command
+                w.str(c.id);
+            }
+        },
+        op);
+}
+
+inline auto get_operation(rc::reader& r) -> registry_operation {
+    switch (r.u8()) {
+        case 1: {
+            register_host_command c;
+            c.cls = get_class(r);
+            c.role = get_role(r);
+            c.kind = get_kind(r);
+            c.identity = get_identity(r);
+            c.power = get_power(r);
+            c.image_id = r.u64();
+            c.boot_node = r.str(registry_limits::name);
+            return c;
+        }
+        case 2: {
+            update_host_command c;
+            c.host_id = r.u64();
+            c.expected_version = r.u64();
+            if (r.boolean()) {
+                host_placement p;
+                p.cls = get_class(r);
+                p.role = get_role(r);
+                p.kind = get_kind(r);
+                c.placement = p;
+            }
+            if (r.boolean()) {
+                c.identity = get_identity(r);
+            }
+            if (r.boolean()) {
+                c.power = get_power(r);
+            }
+            if (r.boolean()) {
+                c.image_id = r.u64();
+            }
+            if (r.boolean()) {
+                c.boot_node = r.str(registry_limits::name);
+            }
+            return c;
+        }
+        case 3: {
+            transition_command c;
+            c.host_id = r.u64();
+            c.from = get_state(r);
+            c.to = get_state(r);
+            c.expected_version = r.u64();
+            c.reason = r.str(registry_limits::reason);
+            c.certificate_serial = r.str(registry_limits::certificate_serial);
+            c.pinned_pcrs = get_pcrs(r);
+            return c;
+        }
+        case 4: {
+            set_certificate_command c;
+            c.host_id = r.u64();
+            c.certificate_serial = r.str(registry_limits::certificate_serial);
+            return c;
+        }
+        case 5: {
+            put_image_command c;
+            c.name = r.str(registry_limits::name);
+            c.role = get_role(r);
+            c.kind = get_kind(r);
+            c.s3_bucket = r.str(registry_limits::text);
+            c.s3_key = r.str(registry_limits::text);
+            c.digest = r.octets(registry_limits::hash);
+            c.pcr11 = r.octets(registry_limits::hash);
+            return c;
+        }
+        case 6:
+            return delete_image_command{.image_id = r.u64()};
+        case 7: {
+            put_boot_node_command c;
+            c.id = r.str(registry_limits::name);
+            c.certificate_fingerprint = r.octets(registry_limits::hash);
+            c.address = r.str(registry_limits::text);
+            return c;
+        }
+        case 8:
+            return boot_node_seen_command{.id = r.str(registry_limits::name)};
+        case 9:
+            return remove_boot_node_command{.id = r.str(registry_limits::name)};
+        case 10: {
+            report_unclaimed_command c;
+            c.mac = r.str(17);
+            const auto n = r.count(4, registry_limits::macs);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                c.macs.push_back(r.str(17));
+            }
+            c.serial = r.str(registry_limits::serial);
+            c.ek_hash = r.octets(registry_limits::hash);
+            c.boot_node = r.str(registry_limits::name);
+            return c;
+        }
+        case 11:
+            return discard_unclaimed_command{.mac = r.str(17)};
+        default:
+            throw registry_codec_error("metal registry codec: unknown command");
+    }
+}
+
+}  // namespace detail
+
+/// Command bytes: `now_ms`, the client token, then the actor and the
+/// operation, which are what a token's digest covers.
+[[nodiscard]] inline auto encode_command(const registry_command& c) -> std::vector<std::byte> {
+    registry_codec::writer w;
+    w.i64(c.now_ms).str(c.client_token).str(c.actor);
+    detail::put(w, c.op);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_command(std::span<const std::byte> bytes) -> registry_command {
+    registry_codec::reader r(bytes);
+    registry_command c;
+    c.now_ms = r.i64();
+    c.client_token = r.str(registry_limits::client_token);
+    c.actor = r.str(registry_limits::actor);
+    c.op = detail::get_operation(r);
+    r.expect_end("command");
+    return c;
+}
+
+// ---- results ----------------------------------------------------------------
+
+enum class registry_status : std::uint8_t {
+    ok = 0,
+    /// The command did not decode.
+    invalid,
+    /// A field breaks a rule; `detail` says which.
+    invalid_parameter,
+    /// No such host, image or boot node.
+    not_found,
+    /// The host is not in the transition's `from` state; `state` is where
+    /// it is.
+    wrong_state,
+    /// The table does not allow this transition from that state.
+    transition_not_allowed,
+    /// The update named a version that is no longer current.
+    version_mismatch,
+    /// Another host that is not retired presents this EK, MAC or serial;
+    /// `id` is that host.
+    identity_in_use,
+    /// An image with that name exists with different fields.
+    image_exists,
+    /// A host that is not retired still uses the image or boot node.
+    in_use,
+    /// The client token was used for a different command.
+    token_mismatch,
+    /// The unclaimed table is full.
+    full,
+};
+inline constexpr std::uint8_t last_registry_status =
+    static_cast<std::uint8_t>(registry_status::full);
+
+struct registry_result {
+    registry_status status = registry_status::ok;
+    /// The host, image or claiming host the command was about.
+    std::uint64_t id = 0;
+    /// The host's or boot node's version after the command.
+    std::uint64_t version = 0;
+    /// The host's state after the command (or where it is, on
+    /// `wrong_state`).
+    host_state state = host_state::registered;
+    /// A put that found the same record, or a report a host claims.
+    bool existing = false;
+    std::string detail;
+
+    [[nodiscard]] auto ok() const noexcept -> bool { return status == registry_status::ok; }
+
+    friend auto operator==(const registry_result&, const registry_result&) -> bool = default;
+};
+
+[[nodiscard]] inline auto encode_result(const registry_result& r) -> std::vector<std::byte> {
+    registry_codec::writer w;
+    w.u8(static_cast<std::uint8_t>(r.status)).u64(r.id).u64(r.version);
+    detail::put_state(w, r.state);
+    w.boolean(r.existing).str(r.detail);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_result(std::span<const std::byte> bytes) -> registry_result {
+    registry_codec::reader r(bytes);
+    registry_result out;
+    out.status = r.enumeration<registry_status>(0, last_registry_status);
+    out.id = r.u64();
+    out.version = r.u64();
+    out.state = detail::get_state(r);
+    out.existing = r.boolean();
+    out.detail = r.str(registry_limits::reason + registry_limits::text);
+    r.expect_end("result");
+    return out;
+}
+
+// ---- the state machine ------------------------------------------------------
+
+template<typename LogIndex = std::uint64_t>
+requires log_index<LogIndex>
+class registry_state_machine {
+public:
+    // ---- kythira::state_machine -----------------------------------------
+
+    auto apply(const std::vector<std::byte>& command, LogIndex index) -> std::vector<std::byte> {
+        _last_applied = index;
+        registry_command c;
+        std::span<const std::byte> covered;
+        try {
+            registry_codec::reader r(command);
+            c.now_ms = r.i64();
+            c.client_token = r.str(registry_limits::client_token);
+            covered = r.rest();
+            c.actor = r.str(registry_limits::actor);
+            c.op = detail::get_operation(r);
+            r.expect_end("command");
+        } catch (const registry_codec_error& e) {
+            return encode_result({.status = registry_status::invalid, .detail = e.what()});
+        }
+        _clock_ms = std::max(_clock_ms, c.now_ms);
+        prune();
+
+        bytes token_digest;
+        if (!c.client_token.empty()) {
+            token_digest = tpm2::digest(
+                tpm2::alg::sha256,
+                std::span(reinterpret_cast<const std::uint8_t*>(covered.data()), covered.size()));
+            if (auto it = _tokens.find(c.client_token); it != _tokens.end()) {
+                if (it->second.digest != token_digest) {
+                    return encode_result({.status = registry_status::token_mismatch,
+                                          .detail = "client token used for another command"});
+                }
+                return it->second.result;
+            }
+        }
+        auto result =
+            encode_result(std::visit([&](const auto& op) { return this->apply_one(c, op); }, c.op));
+        if (!c.client_token.empty()) {
+            _tokens.insert_or_assign(c.client_token, token_entry{.digest = std::move(token_digest),
+                                                                 .result = result,
+                                                                 .at_ms = _clock_ms});
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
+        registry_codec::writer w;
+        w.u8(snapshot_version)
+            .u64(_next_host_id)
+            .u64(_next_image_id)
+            .i64(_clock_ms)
+            .i64(_last_prune_ms);
+        w.u32(static_cast<std::uint32_t>(_hosts.size()));
+        for (const auto& [id, h] : _hosts) {
+            put_host(w, h);
+        }
+        w.u32(static_cast<std::uint32_t>(_images.size()));
+        for (const auto& [id, i] : _images) {
+            w.u64(i.image_id)
+                .str(i.name)
+                .u8(static_cast<std::uint8_t>(i.role))
+                .u8(static_cast<std::uint8_t>(i.kind))
+                .str(i.s3_bucket)
+                .str(i.s3_key)
+                .octets(i.digest)
+                .octets(i.pcr11)
+                .i64(i.created_ms);
+        }
+        w.u32(static_cast<std::uint32_t>(_boot_nodes.size()));
+        for (const auto& [id, b] : _boot_nodes) {
+            w.str(b.id)
+                .octets(b.certificate_fingerprint)
+                .str(b.address)
+                .u64(b.version)
+                .i64(b.registered_ms)
+                .i64(b.last_seen_ms);
+        }
+        w.u32(static_cast<std::uint32_t>(_unclaimed.size()));
+        for (const auto& [mac, u] : _unclaimed) {
+            w.str(u.mac).u32(static_cast<std::uint32_t>(u.macs.size()));
+            for (const auto& m : u.macs) {
+                w.str(m);
+            }
+            w.str(u.serial)
+                .octets(u.ek_hash)
+                .str(u.boot_node)
+                .i64(u.first_ms)
+                .i64(u.last_ms)
+                .u64(u.reports);
+        }
+        w.u32(static_cast<std::uint32_t>(_tokens.size()));
+        for (const auto& [token, t] : _tokens) {
+            w.str(token).octets(t.digest).u32(static_cast<std::uint32_t>(t.result.size()));
+            w.raw(t.result);
+            w.i64(t.at_ms);
+        }
+        return w.take();
+    }
+
+    auto restore_from_snapshot(const std::vector<std::byte>& snapshot, LogIndex index) -> void {
+        registry_state_machine incoming;
+        incoming.deserialize(snapshot);
+        *this = std::move(incoming);
+        _last_applied = index;
+    }
+
+    // ---- reads ----------------------------------------------------------
+
+    [[nodiscard]] auto last_applied() const noexcept -> LogIndex { return _last_applied; }
+    [[nodiscard]] auto clock_ms() const noexcept -> std::int64_t { return _clock_ms; }
+    /// The id the next registration gets; every id below it was used once.
+    [[nodiscard]] auto next_host_id() const noexcept -> std::uint64_t { return _next_host_id; }
+
+    [[nodiscard]] auto host(std::uint64_t id) const -> const host_record* {
+        auto it = _hosts.find(id);
+        return it == _hosts.end() ? nullptr : &it->second;
+    }
+    /// Every host, tombstones included, by `host_id`.
+    [[nodiscard]] auto hosts() const -> const std::map<std::uint64_t, host_record>& {
+        return _hosts;
+    }
+    /// The host that is not retired and presents this MAC, EK hash or
+    /// serial.
+    [[nodiscard]] auto host_by_mac(const std::string& mac) const -> std::optional<std::uint64_t> {
+        return find(_by_mac, mac);
+    }
+    [[nodiscard]] auto host_by_ek(const bytes& ek_hash) const -> std::optional<std::uint64_t> {
+        return find(_by_ek, ek_hash);
+    }
+    [[nodiscard]] auto host_by_serial(const std::string& serial) const
+        -> std::optional<std::uint64_t> {
+        return find(_by_serial, serial);
+    }
+
+    [[nodiscard]] auto image(std::uint64_t id) const -> const image_record* {
+        auto it = _images.find(id);
+        return it == _images.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] auto images() const -> const std::map<std::uint64_t, image_record>& {
+        return _images;
+    }
+    [[nodiscard]] auto boot_node(const std::string& id) const -> const boot_node_record* {
+        auto it = _boot_nodes.find(id);
+        return it == _boot_nodes.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] auto boot_nodes() const -> const std::map<std::string, boot_node_record>& {
+        return _boot_nodes;
+    }
+    [[nodiscard]] auto unclaimed() const -> const std::map<std::string, unclaimed_report>& {
+        return _unclaimed;
+    }
+    [[nodiscard]] auto client_token_count() const noexcept -> std::size_t { return _tokens.size(); }
+
+private:
+    static constexpr std::uint8_t snapshot_version = 1;
+    static constexpr std::int64_t prune_interval_ms = 60'000;
+
+    struct token_entry {
+        bytes digest;
+        std::vector<std::byte> result;
+        std::int64_t at_ms = 0;
+    };
+
+    template<typename Map, typename Key>
+    [[nodiscard]] static auto find(const Map& m, const Key& k) -> std::optional<std::uint64_t> {
+        auto it = m.find(k);
+        if (it == m.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    [[nodiscard]] static auto fail(registry_status s, std::string detail) -> registry_result {
+        return {.status = s, .detail = std::move(detail)};
+    }
+
+    /// Expired unclaimed reports and client tokens go, at most once a
+    /// minute of registry time, so every replica prunes at the same entry.
+    auto prune() -> void {
+        if (_clock_ms < _last_prune_ms + prune_interval_ms) {
+            return;
+        }
+        _last_prune_ms = _clock_ms;
+        std::erase_if(_unclaimed, [&](const auto& kv) {
+            return kv.second.last_ms + unclaimed_lifetime_ms <= _clock_ms;
+        });
+        std::erase_if(_tokens, [&](const auto& kv) {
+            return kv.second.at_ms + client_token_lifetime_ms <= _clock_ms;
+        });
+    }
+
+    // ---- identity index (hosts that are not retired) ----------------------
+
+    auto index(const host_record& h) -> void {
+        if (h.state == host_state::retired) {
+            return;
+        }
+        if (!h.identity.ek_hash.empty()) {
+            _by_ek[h.identity.ek_hash] = h.host_id;
+        }
+        for (const auto& m : h.identity.macs) {
+            _by_mac[m] = h.host_id;
+        }
+        if (!h.identity.serial.empty()) {
+            _by_serial[h.identity.serial] = h.host_id;
+        }
+    }
+    auto unindex(const host_record& h) -> void {
+        if (!h.identity.ek_hash.empty()) {
+            _by_ek.erase(h.identity.ek_hash);
+        }
+        for (const auto& m : h.identity.macs) {
+            _by_mac.erase(m);
+        }
+        if (!h.identity.serial.empty()) {
+            _by_serial.erase(h.identity.serial);
+        }
+    }
+    /// The live host other than `self` that presents any part of `id`.
+    [[nodiscard]] auto identity_conflict(const host_identity& id, std::uint64_t self) const
+        -> std::optional<registry_result> {
+        auto clash = [&](std::optional<std::uint64_t> other,
+                         const std::string& what) -> std::optional<registry_result> {
+            if (other && *other != self) {
+                registry_result r = fail(registry_status::identity_in_use,
+                                         what + " is host " + std::to_string(*other) + "'s");
+                r.id = *other;
+                return r;
+            }
+            return std::nullopt;
+        };
+        if (!id.ek_hash.empty()) {
+            if (auto r = clash(host_by_ek(id.ek_hash), "the EK")) {
+                return r;
+            }
+        }
+        for (const auto& m : id.macs) {
+            if (auto r = clash(host_by_mac(m), "MAC address " + m)) {
+                return r;
+            }
+        }
+        if (!id.serial.empty()) {
+            if (auto r = clash(host_by_serial(id.serial), "serial " + id.serial)) {
+                return r;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// The rules a whole host record must satisfy after a register or an
+    /// update.
+    [[nodiscard]] auto record_fault(const host_record& h) const -> std::optional<std::string> {
+        if (auto f = placement_fault(h.cls, h.role, h.kind)) {
+            return f;
+        }
+        if (auto f = identity_fault(h.identity)) {
+            return f;
+        }
+        if (auto f = power_fault(h.power, h.kind)) {
+            return f;
+        }
+        if (h.image_id != 0) {
+            const auto* i = image(h.image_id);
+            if (i == nullptr) {
+                return "no image " + std::to_string(h.image_id);
+            }
+            if (i->role != h.role || i->kind != h.kind) {
+                return "image " + i->name + " is for " + std::string(to_string(i->role)) + "/" +
+                       std::string(to_string(i->kind)) + ", not " + std::string(to_string(h.role)) +
+                       "/" + std::string(to_string(h.kind));
+            }
+        }
+        if (!h.boot_node.empty() && boot_node(h.boot_node) == nullptr) {
+            return "no boot node " + h.boot_node;
+        }
+        return std::nullopt;
+    }
+
+    auto append_event(host_record& h, const registry_command& c, event_kind kind, host_state from,
+                      host_state to, std::string detail) -> void {
+        h.events.push_back({.seq = h.events.size() + 1,
+                            .time_ms = _clock_ms,
+                            .kind = kind,
+                            .from = from,
+                            .to = to,
+                            .actor = c.actor,
+                            .detail = std::move(detail)});
+        ++h.version;
+    }
+
+    [[nodiscard]] static auto host_result(const host_record& h) -> registry_result {
+        return {.id = h.host_id, .version = h.version, .state = h.state};
+    }
+
+    // ---- operations --------------------------------------------------------
+
+    auto apply_one(const registry_command& c, const register_host_command& op) -> registry_result {
+        host_record h;
+        h.cls = op.cls;
+        h.role = op.role;
+        h.kind = op.kind;
+        h.identity = op.identity;
+        h.power = op.power;
+        h.image_id = op.image_id;
+        h.boot_node = op.boot_node;
+        if (auto f = record_fault(h)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (auto conflict = identity_conflict(h.identity, 0)) {
+            return *conflict;
+        }
+        h.host_id = _next_host_id++;
+        h.created_ms = _clock_ms;
+        append_event(h, c, event_kind::registered, host_state::registered, host_state::registered,
+                     std::string(to_string(h.cls)) + " " + std::string(to_string(h.role)) + "/" +
+                         std::string(to_string(h.kind)) + ", " +
+                         std::string(to_string(h.power.driver)) + " driver");
+        index(h);
+        auto r = host_result(h);
+        _hosts.emplace(h.host_id, std::move(h));
+        return r;
+    }
+
+    auto apply_one(const registry_command& c, const update_host_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        const host_record& cur = it->second;
+        if (op.expected_version != 0 && op.expected_version != cur.version) {
+            auto r = fail(registry_status::version_mismatch,
+                          "host is at version " + std::to_string(cur.version));
+            r.id = cur.host_id;
+            r.version = cur.version;
+            r.state = cur.state;
+            return r;
+        }
+        if (cur.state == host_state::retired) {
+            return fail(registry_status::wrong_state, "a retired host cannot change");
+        }
+        // Before enrollment means registered or discovered, or failed from
+        // one of those.
+        const host_state effective = cur.state == host_state::failed ? cur.failed_from : cur.state;
+        const bool before_enrollment =
+            effective == host_state::registered || effective == host_state::discovered;
+        host_record next = cur;
+        std::vector<std::string> changed;
+        if (op.placement && (op.placement->cls != cur.cls || op.placement->role != cur.role ||
+                             op.placement->kind != cur.kind)) {
+            if (!before_enrollment && cur.state != host_state::drained) {
+                return fail(registry_status::wrong_state,
+                            "class, role and kind change only before enrollment or while drained");
+            }
+            next.cls = op.placement->cls;
+            next.role = op.placement->role;
+            next.kind = op.placement->kind;
+            changed.emplace_back(std::string(to_string(next.cls)) + " " +
+                                 std::string(to_string(next.role)) + "/" +
+                                 std::string(to_string(next.kind)));
+        }
+        if (op.identity && *op.identity != cur.identity) {
+            if (!before_enrollment) {
+                return fail(registry_status::wrong_state,
+                            "identity changes only before enrollment");
+            }
+            next.identity = *op.identity;
+            changed.emplace_back("identity");
+        }
+        if (op.power && *op.power != cur.power) {
+            next.power = *op.power;
+            // Never the address or credentials themselves (Requirement 2.5).
+            changed.emplace_back(std::string(to_string(next.power.driver)) + " driver settings");
+        }
+        if (op.image_id && *op.image_id != cur.image_id) {
+            next.image_id = *op.image_id;
+            changed.emplace_back("image " + std::to_string(next.image_id));
+        }
+        if (op.boot_node && *op.boot_node != cur.boot_node) {
+            next.boot_node = *op.boot_node;
+            changed.emplace_back("boot node " + (next.boot_node.empty() ? "none" : next.boot_node));
+        }
+        if (changed.empty()) {
+            auto r = host_result(cur);
+            r.existing = true;
+            return r;
+        }
+        if (auto f = record_fault(next)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (auto conflict = identity_conflict(next.identity, cur.host_id)) {
+            return *conflict;
+        }
+        std::string detail;
+        for (const auto& s : changed) {
+            detail += detail.empty() ? s : ", " + s;
+        }
+        append_event(next, c, event_kind::updated, cur.state, cur.state, std::move(detail));
+        unindex(cur);
+        index(next);
+        it->second = std::move(next);
+        return host_result(it->second);
+    }
+
+    auto apply_one(const registry_command& c, const transition_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (h.state != op.from) {
+            auto r =
+                fail(registry_status::wrong_state, "host is " + std::string(to_string(h.state)) +
+                                                       ", not " + std::string(to_string(op.from)));
+            r.id = h.host_id;
+            r.version = h.version;
+            r.state = h.state;
+            return r;
+        }
+        if (op.expected_version != 0 && op.expected_version != h.version) {
+            auto r = fail(registry_status::version_mismatch,
+                          "host is at version " + std::to_string(h.version));
+            r.id = h.host_id;
+            r.version = h.version;
+            r.state = h.state;
+            return r;
+        }
+        if (!allowed_transition(h.state, op.to, h.failed_from)) {
+            const auto target = h.state == host_state::failed
+                                    ? std::string(to_string(h.failed_from)) + " (failed from)"
+                                    : std::string(to_string(h.state));
+            auto r = fail(registry_status::transition_not_allowed,
+                          "no transition from " + target + " to " + std::string(to_string(op.to)));
+            r.id = h.host_id;
+            r.version = h.version;
+            r.state = h.state;
+            return r;
+        }
+        if (op.to == host_state::failed && op.reason.empty()) {
+            return fail(registry_status::invalid_parameter, "a failure needs a reason");
+        }
+        const bool enrolled = h.state == host_state::enrolling && op.to == host_state::checking;
+        if (!enrolled && (!op.certificate_serial.empty() || !op.pinned_pcrs.empty())) {
+            return fail(registry_status::invalid_parameter,
+                        "a certificate and pinned PCRs come only with enrolling to checking");
+        }
+        if (enrolled && op.certificate_serial.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "enrolling to checking needs the issued certificate's serial");
+        }
+        if (enrolled && !op.pinned_pcrs.empty() && !h.pinned_pcrs.empty() &&
+            op.pinned_pcrs != h.pinned_pcrs) {
+            return fail(registry_status::invalid_parameter,
+                        "firmware PCRs are already pinned and differ (Requirement 9.2)");
+        }
+
+        const host_state from = h.state;
+        if (op.to == host_state::failed) {
+            h.failed_from = from;
+            h.failure_reason = op.reason;
+        } else if (from == host_state::failed) {
+            h.failed_from = host_state::failed;
+            h.failure_reason.clear();
+        }
+        if (enrolled) {
+            h.certificate_serial = op.certificate_serial;
+            if (h.pinned_pcrs.empty()) {
+                h.pinned_pcrs = op.pinned_pcrs;
+            }
+        }
+        h.state = op.to;
+        std::string detail = op.reason;
+        if (enrolled) {
+            detail +=
+                (detail.empty() ? "" : "; ") + std::string("certificate ") + op.certificate_serial;
+        }
+        append_event(h, c, event_kind::transition, from, op.to, std::move(detail));
+        if (op.to == host_state::retired) {
+            // A tombstone: history kept, identity free (Requirement 1.6).
+            unindex(h);
+        }
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const set_certificate_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        switch (h.state) {
+            case host_state::checking:
+            case host_state::ready:
+            case host_state::in_service:
+            case host_state::cordoned:
+            case host_state::draining:
+            case host_state::drained:
+                break;
+            default: {
+                auto r =
+                    fail(registry_status::wrong_state, "a " + std::string(to_string(h.state)) +
+                                                           " host does not renew its certificate");
+                r.id = h.host_id;
+                r.version = h.version;
+                r.state = h.state;
+                return r;
+            }
+        }
+        if (op.certificate_serial.empty()) {
+            return fail(registry_status::invalid_parameter, "empty certificate serial");
+        }
+        if (op.certificate_serial == h.certificate_serial) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        h.certificate_serial = op.certificate_serial;
+        append_event(h, c, event_kind::certificate, h.state, h.state,
+                     "certificate " + op.certificate_serial);
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const put_image_command& op) -> registry_result {
+        (void)c;
+        if (op.name.empty() || op.s3_bucket.empty() || op.s3_key.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "an image needs a name and S3 location");
+        }
+        if (op.digest.size() != 32 || op.pcr11.size() != 32) {
+            return fail(registry_status::invalid_parameter,
+                        "an image needs its SHA-256 and expected PCR 11");
+        }
+        if (auto f = placement_fault(host_class::storage, op.role, op.kind)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        for (const auto& [id, i] : _images) {
+            if (i.name == op.name) {
+                if (i.role == op.role && i.kind == op.kind && i.s3_bucket == op.s3_bucket &&
+                    i.s3_key == op.s3_key && i.digest == op.digest && i.pcr11 == op.pcr11) {
+                    return {.id = id, .existing = true};
+                }
+                auto r = fail(registry_status::image_exists,
+                              "image " + op.name + " exists with other fields");
+                r.id = id;
+                return r;
+            }
+        }
+        image_record i{.image_id = _next_image_id++,
+                       .name = op.name,
+                       .role = op.role,
+                       .kind = op.kind,
+                       .s3_bucket = op.s3_bucket,
+                       .s3_key = op.s3_key,
+                       .digest = op.digest,
+                       .pcr11 = op.pcr11,
+                       .created_ms = _clock_ms};
+        const auto id = i.image_id;
+        _images.emplace(id, std::move(i));
+        return {.id = id};
+    }
+
+    auto apply_one(const registry_command& c, const delete_image_command& op) -> registry_result {
+        (void)c;
+        if (_images.find(op.image_id) == _images.end()) {
+            return fail(registry_status::not_found, "no image " + std::to_string(op.image_id));
+        }
+        for (const auto& [id, h] : _hosts) {
+            if (h.state != host_state::retired && h.image_id == op.image_id) {
+                auto r = fail(registry_status::in_use,
+                              "host " + std::to_string(id) + " boots this image");
+                r.id = id;
+                return r;
+            }
+        }
+        _images.erase(op.image_id);
+        return {.id = op.image_id};
+    }
+
+    [[nodiscard]] static auto valid_node_id(std::string_view id) -> bool {
+        if (id.empty()) {
+            return false;
+        }
+        return std::ranges::all_of(id, [](char ch) {
+            return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.';
+        });
+    }
+
+    auto apply_one(const registry_command& c, const put_boot_node_command& op) -> registry_result {
+        (void)c;
+        if (!valid_node_id(op.id)) {
+            return fail(registry_status::invalid_parameter,
+                        "a boot node id is lower-case letters, digits, '-' and '.'");
+        }
+        if (op.certificate_fingerprint.size() != 32) {
+            return fail(registry_status::invalid_parameter,
+                        "a boot node needs its certificate key's SHA-256");
+        }
+        auto [it, inserted] = _boot_nodes.try_emplace(op.id);
+        auto& b = it->second;
+        if (inserted) {
+            b = {.id = op.id,
+                 .certificate_fingerprint = op.certificate_fingerprint,
+                 .address = op.address,
+                 .version = 1,
+                 .registered_ms = _clock_ms,
+                 .last_seen_ms = 0};
+            return {.version = b.version};
+        }
+        if (b.certificate_fingerprint == op.certificate_fingerprint && b.address == op.address) {
+            return {.version = b.version, .existing = true};
+        }
+        b.certificate_fingerprint = op.certificate_fingerprint;
+        b.address = op.address;
+        ++b.version;
+        return {.version = b.version};
+    }
+
+    auto apply_one(const registry_command& c, const boot_node_seen_command& op) -> registry_result {
+        (void)c;
+        auto it = _boot_nodes.find(op.id);
+        if (it == _boot_nodes.end()) {
+            return fail(registry_status::not_found, "no boot node " + op.id);
+        }
+        it->second.last_seen_ms = _clock_ms;
+        return {.version = it->second.version};
+    }
+
+    auto apply_one(const registry_command& c, const remove_boot_node_command& op)
+        -> registry_result {
+        (void)c;
+        if (_boot_nodes.find(op.id) == _boot_nodes.end()) {
+            return fail(registry_status::not_found, "no boot node " + op.id);
+        }
+        for (const auto& [id, h] : _hosts) {
+            if (h.state != host_state::retired && h.boot_node == op.id) {
+                auto r = fail(registry_status::in_use,
+                              "host " + std::to_string(id) + " is assigned to it");
+                r.id = id;
+                return r;
+            }
+        }
+        _boot_nodes.erase(op.id);
+        return {};
+    }
+
+    auto apply_one(const registry_command& c, const report_unclaimed_command& op)
+        -> registry_result {
+        (void)c;
+        if (canonical_mac(op.mac) != op.mac) {
+            return fail(registry_status::invalid_parameter, "the reporting MAC is not canonical");
+        }
+        if (!op.ek_hash.empty() && op.ek_hash.size() != 32) {
+            return fail(registry_status::invalid_parameter, "an EK hash is a SHA-256");
+        }
+        for (const auto& m : op.macs) {
+            if (canonical_mac(m) != m) {
+                return fail(registry_status::invalid_parameter, "MAC " + m + " is not canonical");
+            }
+        }
+        if (auto owner = host_by_mac(op.mac)) {
+            // Discovery of a registered host is the boot layer's match
+            // (task 5), not an unclaimed report.
+            return {.id = *owner, .existing = true};
+        }
+        auto it = _unclaimed.find(op.mac);
+        if (it == _unclaimed.end()) {
+            if (_unclaimed.size() >= max_unclaimed_reports) {
+                return fail(registry_status::full, "too many unclaimed reports");
+            }
+            it = _unclaimed.emplace(op.mac, unclaimed_report{.mac = op.mac, .first_ms = _clock_ms})
+                     .first;
+        }
+        auto& u = it->second;
+        u.macs = op.macs;
+        u.serial = op.serial;
+        u.ek_hash = op.ek_hash;
+        u.boot_node = op.boot_node;
+        u.last_ms = _clock_ms;
+        ++u.reports;
+        return {};
+    }
+
+    auto apply_one(const registry_command& c, const discard_unclaimed_command& op)
+        -> registry_result {
+        (void)c;
+        if (_unclaimed.erase(op.mac) == 0) {
+            return fail(registry_status::not_found, "no unclaimed report from " + op.mac);
+        }
+        return {};
+    }
+
+    // ---- snapshot ----------------------------------------------------------
+
+    static auto put_host(registry_codec::writer& w, const host_record& h) -> void {
+        w.u64(h.host_id)
+            .u64(h.version)
+            .u8(static_cast<std::uint8_t>(h.cls))
+            .u8(static_cast<std::uint8_t>(h.role))
+            .u8(static_cast<std::uint8_t>(h.kind));
+        detail::put(w, h.identity);
+        detail::put(w, h.power);
+        detail::put_state(w, h.state);
+        detail::put_state(w, h.failed_from);
+        w.str(h.failure_reason).u64(h.image_id).str(h.boot_node).str(h.certificate_serial);
+        detail::put(w, h.pinned_pcrs);
+        w.i64(h.created_ms).u32(static_cast<std::uint32_t>(h.events.size()));
+        for (const auto& e : h.events) {
+            w.u64(e.seq).i64(e.time_ms).u8(static_cast<std::uint8_t>(e.kind));
+            detail::put_state(w, e.from);
+            detail::put_state(w, e.to);
+            w.str(e.actor).str(e.detail);
+        }
+    }
+
+    static auto get_host(registry_codec::reader& r) -> host_record {
+        constexpr std::size_t any = static_cast<std::size_t>(1) << 24U;
+        host_record h;
+        h.host_id = r.u64();
+        h.version = r.u64();
+        h.cls = detail::get_class(r);
+        h.role = detail::get_role(r);
+        h.kind = detail::get_kind(r);
+        h.identity = detail::get_identity(r);
+        h.power = detail::get_power(r);
+        h.state = detail::get_state(r);
+        h.failed_from = detail::get_state(r);
+        h.failure_reason = r.str(registry_limits::reason);
+        h.image_id = r.u64();
+        h.boot_node = r.str(registry_limits::name);
+        h.certificate_serial = r.str(registry_limits::certificate_serial);
+        h.pinned_pcrs = detail::get_pcrs(r);
+        h.created_ms = r.i64();
+        const auto n = r.count(28, any);
+        h.events.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            host_event e;
+            e.seq = r.u64();
+            e.time_ms = r.i64();
+            e.kind =
+                r.enumeration<event_kind>(1, static_cast<std::uint8_t>(event_kind::certificate));
+            e.from = detail::get_state(r);
+            e.to = detail::get_state(r);
+            e.actor = r.str(registry_limits::actor);
+            e.detail = r.str(any);
+            h.events.push_back(std::move(e));
+        }
+        return h;
+    }
+
+    auto deserialize(std::span<const std::byte> in) -> void {
+        constexpr std::size_t any = static_cast<std::size_t>(1) << 24U;
+        registry_codec::reader r(in);
+        if (r.u8() != snapshot_version) {
+            throw registry_codec_error("metal registry: unknown snapshot version");
+        }
+        _next_host_id = r.u64();
+        _next_image_id = r.u64();
+        _clock_ms = r.i64();
+        _last_prune_ms = r.i64();
+        auto n = r.count(16, any);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            auto h = get_host(r);
+            if (h.host_id == 0 || h.host_id >= _next_host_id) {
+                throw registry_codec_error("metal registry: host id past the allocator");
+            }
+            index(h);
+            const auto id = h.host_id;
+            if (!_hosts.emplace(id, std::move(h)).second) {
+                throw registry_codec_error("metal registry: duplicate host");
+            }
+        }
+        n = r.count(16, any);
+        for (std::uint32_t k = 0; k < n; ++k) {
+            image_record i;
+            i.image_id = r.u64();
+            i.name = r.str(registry_limits::name);
+            i.role = detail::get_role(r);
+            i.kind = detail::get_kind(r);
+            i.s3_bucket = r.str(registry_limits::text);
+            i.s3_key = r.str(registry_limits::text);
+            i.digest = r.octets(registry_limits::hash);
+            i.pcr11 = r.octets(registry_limits::hash);
+            i.created_ms = r.i64();
+            const auto id = i.image_id;
+            _images.emplace(id, std::move(i));
+        }
+        n = r.count(16, any);
+        for (std::uint32_t k = 0; k < n; ++k) {
+            boot_node_record b;
+            b.id = r.str(registry_limits::name);
+            b.certificate_fingerprint = r.octets(registry_limits::hash);
+            b.address = r.str(registry_limits::text);
+            b.version = r.u64();
+            b.registered_ms = r.i64();
+            b.last_seen_ms = r.i64();
+            auto id = b.id;
+            _boot_nodes.emplace(std::move(id), std::move(b));
+        }
+        n = r.count(16, any);
+        for (std::uint32_t k = 0; k < n; ++k) {
+            unclaimed_report u;
+            u.mac = r.str(17);
+            const auto m = r.count(4, registry_limits::macs);
+            for (std::uint32_t j = 0; j < m; ++j) {
+                u.macs.push_back(r.str(17));
+            }
+            u.serial = r.str(registry_limits::serial);
+            u.ek_hash = r.octets(registry_limits::hash);
+            u.boot_node = r.str(registry_limits::name);
+            u.first_ms = r.i64();
+            u.last_ms = r.i64();
+            u.reports = r.u64();
+            auto mac = u.mac;
+            _unclaimed.emplace(std::move(mac), std::move(u));
+        }
+        n = r.count(16, any);
+        for (std::uint32_t k = 0; k < n; ++k) {
+            auto token = r.str(registry_limits::client_token);
+            token_entry t;
+            t.digest = r.octets(registry_limits::hash);
+            const auto len = r.u32();
+            auto res = r.take(len);
+            t.result.assign(res.begin(), res.end());
+            t.at_ms = r.i64();
+            _tokens.emplace(std::move(token), std::move(t));
+        }
+        r.expect_end("snapshot");
+    }
+
+    LogIndex _last_applied{0};
+    std::uint64_t _next_host_id = 1;
+    std::uint64_t _next_image_id = 1;
+    std::int64_t _clock_ms = 0;
+    std::int64_t _last_prune_ms = 0;
+    std::map<std::uint64_t, host_record> _hosts;
+    std::map<std::uint64_t, image_record> _images;
+    std::map<std::string, boot_node_record> _boot_nodes;
+    std::map<std::string, unclaimed_report> _unclaimed;
+    std::map<std::string, token_entry> _tokens;
+    // Rebuilt from _hosts on restore.
+    std::map<bytes, std::uint64_t> _by_ek;
+    std::map<std::string, std::uint64_t> _by_mac;
+    std::map<std::string, std::uint64_t> _by_serial;
+};
+
+static_assert(state_machine<registry_state_machine<>, std::uint64_t>);
+
+}  // namespace kythira::metal
