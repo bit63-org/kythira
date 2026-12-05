@@ -546,7 +546,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
@@ -1429,7 +1442,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
@@ -1726,7 +1752,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
@@ -1999,7 +2038,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
@@ -2280,7 +2332,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: x64-linux
@@ -3050,7 +3115,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=gcp
         env:
           VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
@@ -3501,7 +3579,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: x64-linux
@@ -4035,7 +4126,20 @@ jobs:
           # Pin the tool + scripts to vcpkg.json's builtin-baseline, not HEAD
           # (same reasoning as ci.yml's build-and-test job).
           git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
-          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          # bootstrap-vcpkg.sh downloads the vcpkg tool from GitHub releases,
+          # and one failed download used to fail the whole weekly leg: the
+          # 2026-11-30 GCP leg died on "curl: (22) The requested URL returned
+          # error: 618" while every other leg fetched the same file. The
+          # script is safe to re-run.
+          for attempt in 1 2 3; do
+            /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics && break
+            if [[ $attempt == 3 ]]; then
+              echo "::error::bootstrap-vcpkg.sh failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::bootstrap-vcpkg.sh failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
           /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
         env:
           VCPKG_DEFAULT_TRIPLET: x64-linux
