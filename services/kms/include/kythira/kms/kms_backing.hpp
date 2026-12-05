@@ -167,7 +167,9 @@ struct gcm_sealed {
 /// take turns. SoftHSM2 2.6's file store is one: a process that indexes
 /// the token directory while another is creating an object can drop that
 /// object from its view or persist it half built (CKA_TOKEN false, no
-/// label), so a key one node generated is missing on the next.
+/// label), so a key one node generated is missing on the next. Its
+/// generation number also needs a search before each creation (see
+/// refresh_view).
 class backing_store {
 public:
     backing_store(std::shared_ptr<kythira::pkcs11::backend> backend, CK_SLOT_ID slot,
@@ -213,6 +215,7 @@ public:
         const auto label = backing_label(key_id, version);
         return call([&](CK_SESSION_HANDLE s) -> std::uint64_t {
             using kythira::pkcs11::attribute;
+            refresh_view(s, label);
             const auto id = detail::label_bytes(label);
             std::vector<attribute> priv{
                 attribute::of_bool(CKA_TOKEN, true),     attribute::of_bool(CKA_PRIVATE, true),
@@ -487,6 +490,24 @@ private:
             static_cast<CK_ULONG>(nonce.size()),   static_cast<CK_ULONG>(nonce.size() * 8),
             const_cast<CK_BYTE_PTR>(aad.data()),  // NOLINT(cppcoreguidelines-pro-type-const-cast)
             static_cast<CK_ULONG>(aad.size()),     static_cast<CK_ULONG>(k_gcm_tag_size * 8)};
+    }
+
+    /// Brings this process's view of the token up to date before it
+    /// creates an object, with a search the module answers from a fresh
+    /// index. SoftHSM2 2.6 needs it when processes share its file store:
+    /// creating an object writes the token's generation number (the
+    /// counter other processes compare to decide whether to reindex) and
+    /// takes the new value as this process's own without reindexing. An
+    /// object another process created since this one last searched is
+    /// then left out of this process's view for good, so a key one node
+    /// generated is missing on the next node to generate a key. The
+    /// search goes in the same call as the creation, so with a process
+    /// lock nothing can land between them. A token safe across processes
+    /// answers it like any other search.
+    void refresh_view(CK_SESSION_HANDLE s, const std::string& label) {
+        using kythira::pkcs11::attribute;
+        const std::array tmpl{attribute::of_string(CKA_LABEL, label)};
+        (void)_b->find_objects(s, tmpl);
     }
 
     /// Whether the module still answers on `s`.
