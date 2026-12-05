@@ -280,6 +280,15 @@ public:
     /// requests are authorized on identity policies alone.
     void set_resource_lookup(resource_lookup lookup) { _lookup = std::move(lookup); }
 
+    /// Sets the route for unsigned GETs, tried before authentication: the
+    /// signing certificates (`sns_signing.hpp`'s `certificate_route`). It
+    /// answers a response for a path it serves and nullopt for the rest,
+    /// which go on to SigV4 as before.
+    void set_public_route(
+        std::function<std::optional<front_end_response>(const front_end_request&)> route) {
+        _public_route = std::move(route);
+    }
+
     /// Sets the admission (throttling) check, run after authentication.
     void set_admission(admission_check check) { _admit = std::move(check); }
 
@@ -291,6 +300,11 @@ public:
         const auto content_type = front_end_detail::header_value(req, "content-type");
         const bool post = req._method == "POST" && front_end_detail::is_form(content_type);
         const bool get = req._method == "GET";
+        if (get && _public_route) {
+            if (auto r = _public_route(req)) {
+                return std::move(*r);
+            }
+        }
         if (!post && !get) {
             return refuse(malformed_query("Requests must be a form-encoded POST or a GET."), id);
         }
@@ -382,6 +396,7 @@ private:
     Authorizer& _authorizer;
     std::map<std::string, front_end_handler, std::less<>> _handlers;
     resource_lookup _lookup;
+    std::function<std::optional<front_end_response>(const front_end_request&)> _public_route;
     admission_check _admit;
 
     [[nodiscard]] static auto answer(unsigned status, std::string body, const std::string& id)

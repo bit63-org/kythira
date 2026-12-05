@@ -61,8 +61,9 @@
 ///
 /// ### Not here yet
 ///
-/// Signatures are task 7's (`_sign`; without it the signature members are
-/// left out) and opening messages sealed under SSE is task 8's (`_open`).
+/// Signatures come from `_sign` (`sns_signing.hpp`; without it the
+/// signature members are left out). Opening messages sealed under SSE is
+/// task 8's (`_open`).
 /// Workers on their own nodes, with the state reached over the network, are
 /// task 9's: they implement `delivery_state` remotely.
 
@@ -205,9 +206,13 @@ struct delivery_config {
     /// Which delivery partitions this worker serves. Unset: every one (the
     /// co-located layout, where each node delivers what it holds).
     std::function<bool(const delivery_partition&)> _owns{};
-    /// Task 7: the signature members of a document. Unset: none.
-    std::function<std::optional<envelope_signature>(const notification_fields&)> _sign{};
-    std::function<std::optional<envelope_signature>(const confirmation_fields&)>
+    /// The signature members of a document, by the topic's signature
+    /// version (`sns_signing.hpp`'s `use_keyring` sets both). Unset: none.
+    std::function<std::optional<envelope_signature>(const topic_record&,
+                                                    const notification_fields&)>
+        _sign{};
+    std::function<std::optional<envelope_signature>(const topic_record&,
+                                                    const confirmation_fields&)>
         _sign_confirmation{};
     /// Task 8: the published message bytes from a record's payload (opens
     /// it under SSE). Unset: the payload is the message.
@@ -268,7 +273,7 @@ inline constexpr std::string_view k_default_email_subject = "AWS Notification Me
     f._unsubscribe_url = unsubscribe_url(cfg.endpoint(), sub_arn);
     f._attributes = m._attributes;
     if (cfg._sign) {
-        f._signature = cfg._sign(f);
+        f._signature = cfg._sign(t, f);
     }
 
     if (protocol == "sqs") {
@@ -326,7 +331,7 @@ inline constexpr std::string_view k_default_email_subject = "AWS Notification Me
     f._subscribe_url = subscribe_url(cfg.endpoint(), topic_arn, s._token);
     f._timestamp_ms = cfg._now_ms();
     if (cfg._sign_confirmation) {
-        f._signature = cfg._sign_confirmation(f);
+        f._signature = cfg._sign_confirmation(t, f);
     }
     if (s._protocol == "sqs") {
         return sqs_delivery{._queue_arn = s._endpoint, ._body = confirmation_body(f)};

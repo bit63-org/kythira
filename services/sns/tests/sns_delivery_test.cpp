@@ -16,6 +16,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/sns/sns_delivery.hpp>
+#include <kythira/sns/sns_signing.hpp>
 
 #include <raft/record_segment_store.hpp>
 
@@ -629,4 +630,39 @@ BOOST_AUTO_TEST_CASE(http_status_classes) {
     BOOST_TEST((sns::http_status_result(502)._outcome == sns::delivery_outcome::retry));
     BOOST_TEST((sns::http_status_result(403)._outcome == sns::delivery_outcome::refused));
     BOOST_TEST((sns::http_status_result(301)._outcome == sns::delivery_outcome::refused));
+}
+
+BOOST_FIXTURE_TEST_CASE(deliveries_are_signed_and_the_certificate_is_served, fixture) {
+    sns::signing_keyring ring({._cert_base_url = "https://sns.us-east-1.amazonaws.com/"});
+    ring.add(sns::signing_key::generate("sns.us-east-1.amazonaws.com", now / 1000), now);
+    fe.set_public_route(sns::certificate_route(ring));
+    const auto arn = create("orders", {{"Attributes.entry.1.key", "SignatureVersion"},
+                                       {"Attributes.entry.1.value", "2"}});
+    subscribe(arn, "sqs", k_queue);
+    publish(arn, "signed", {{"Subject", "s"}});
+    auto cfg = config();
+    sns::use_keyring(cfg, ring);
+    sns::delivery_worker w{state, targets, cfg};
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    const auto doc = json(rec.sqs(0)._body);
+    BOOST_TEST(doc.at("SignatureVersion").as_string() == "2");
+
+    // A validator fetches the certificate, unsigned, from the gateway.
+    const std::string url(doc.at("SigningCertURL").as_string());
+    const std::string base = "https://sns.us-east-1.amazonaws.com";
+    BOOST_REQUIRE(url.starts_with(base));
+    sns::front_end_request get;
+    get._method = "GET";
+    get._path = url.substr(base.size());
+    const auto cert = fe.handle(get);
+    BOOST_REQUIRE_EQUAL(cert._status, 200U);
+
+    sns::notification_fields f;
+    f._message = "signed";
+    f._message_id = std::string(doc.at("MessageId").as_string());
+    f._subject = "s";
+    f._timestamp_ms = now;
+    f._topic_arn = arn;
+    BOOST_TEST(sns::verify_signature(cert._body, sns::string_to_sign(f),
+                                     std::string(doc.at("Signature").as_string()), "2"));
 }
