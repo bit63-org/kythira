@@ -2771,6 +2771,161 @@ BOOST_AUTO_TEST_CASE(set_commands, *boost::unit_test::timeout(120)) {
 
 // Task 9: lists end to end from a follower; the blocking forms stay
 // unknown until phase 2.
+
+namespace {
+/// The bytes of a RESP2 bulk reply.
+auto bulk_body(const std::string& reply) -> std::string {
+    BOOST_REQUIRE(reply.starts_with('$'));
+    const auto crlf = reply.find("\r\n");
+    const auto n = std::stoul(reply.substr(1, crlf - 1));
+    return reply.substr(crlf + 2, n);
+}
+}  // namespace
+
+// Task 43 (Requirement 44): DUMP serializes every type as Redis does,
+// RESTORE takes it back (and the reference servers' own payloads), MIGRATE
+// moves keys to another Redis-protocol server by DUMP + RESTORE and refuses
+// a gateway of its own cluster, and OBJECT answers REFCOUNT, IDLETIME, FREQ
+// and HELP.
+BOOST_AUTO_TEST_CASE(dump_restore_migrate_and_object, *boost::unit_test::timeout(180)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    auto c = typed_cluster();
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto call = [&](const std::vector<std::string>& argv) { return r.call(argv); };
+
+    // DUMP: Redis 7.2's bytes for SET k hello (RDB 11 footer).
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/s", "hello"}), "+OK\r\n");
+    const auto hello = bulk_body(call({"DUMP", "sccache/s"}));
+    BOOST_CHECK_EQUAL(hello, kythira::rdb_dump_value(kythira::rdb_value::make_string("hello")));
+    BOOST_CHECK_EQUAL(hello.substr(0, 9), std::string("\x00\x05hello\x0b\x00", 9));
+    BOOST_CHECK_EQUAL(call({"DUMP", "sccache/missing"}), "$-1\r\n");
+
+    // Every type round trips through DEL + RESTORE.
+    BOOST_CHECK_EQUAL(call({"HSET", "sccache/h", "b", "2", "a", "1"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(call({"SADD", "sccache/x", "m2", "m1", "7"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(call({"RPUSH", "sccache/l", "z", "y", "z"}), ":3\r\n");
+    for (const std::string key : {"sccache/s", "sccache/h", "sccache/x", "sccache/l"}) {
+        BOOST_TEST_CONTEXT(key) {
+            const auto dump = bulk_body(call({"DUMP", key}));
+            BOOST_CHECK_EQUAL(call({"RESTORE", key, "0", dump}),
+                              "-BUSYKEY Target key name already exists.\r\n");
+            BOOST_CHECK_EQUAL(call({"DEL", key}), ":1\r\n");
+            BOOST_CHECK_EQUAL(call({"RESTORE", key, "0", dump}), "+OK\r\n");
+            BOOST_CHECK_EQUAL(bulk_body(call({"DUMP", key})), dump);
+            BOOST_CHECK_EQUAL(call({"RESTORE", key, "0", dump, "REPLACE"}), "+OK\r\n");
+        }
+    }
+    BOOST_CHECK_EQUAL(call({"HGETALL", "sccache/h"}),
+                      "*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n");
+    BOOST_CHECK_EQUAL(call({"SMEMBERS", "sccache/x"}), "*3\r\n$1\r\n7\r\n$2\r\nm1\r\n$2\r\nm2\r\n");
+    BOOST_CHECK_EQUAL(call({"LRANGE", "sccache/l", "0", "-1"}),
+                      "*3\r\n$1\r\nz\r\n$1\r\ny\r\n$1\r\nz\r\n");
+    BOOST_CHECK_EQUAL(call({"GET", "sccache/s"}), bulk("hello"));
+
+    // TTLs: relative, absolute, and an absolute one in the past.
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/t", "100000", hello}), "+OK\r\n");
+    const auto pttl = std::stoll(call({"PTTL", "sccache/t"}).substr(1));
+    BOOST_CHECK(pttl > 90000 && pttl <= 100000);
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/u", "4102444800123", hello, "ABSTTL"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"PEXPIRETIME", "sccache/u"}), ":4102444800123\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/u", "1000", hello, "ABSTTL", "REPLACE"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/u"}), ":0\r\n");
+
+    // A payload Redis 7.2 wrote (HSET h f1 v1 f2 2 f3 "" from the RDB
+    // goldens), and the refusals.
+    const auto redis_hash = kythira::rdb_dump_value(
+        kythira::rdb_value::make_hash({{"f1", "v1", 0}, {"f2", "2", 0}, {"f3", "", 0}}),
+        kythira::rdb_format{kythira::rdb_magic::redis, 11});
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/r", "0", redis_hash}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"HGET", "sccache/r", "f1"}), bulk("v1"));
+    auto corrupt = hello;
+    corrupt[3] = 'X';
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "0", corrupt}),
+                      "-ERR DUMP payload version or checksum are wrong\r\n");
+    const auto zset = kythira::rdb_dump_wrap(kythira::rdb_type::zset_listpack, "",
+                                             kythira::rdb_format{kythira::rdb_magic::redis, 11});
+    BOOST_CHECK(call({"RESTORE", "sccache/c", "0", zset}).starts_with("-ERR Bad data format"));
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "-1", hello}),
+                      "-ERR Invalid TTL value, must be >= 0\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "0", hello, "FREQ", "256"}),
+                      "-ERR Invalid FREQ value, must be >= 0 and <= 255\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "0", hello, "IDLETIME", "5", "FREQ", "1"}),
+                      "-ERR syntax error\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "0", hello, "IDLETIME", "5"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"RESTORE", "sccache/c", "0", hello, "NOPE"}), "-ERR syntax error\r\n");
+
+    // OBJECT: computed REFCOUNT, leader-local IDLETIME, no LFU policy.
+    BOOST_CHECK_EQUAL(call({"SET", "sccache/n", "100"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "REFCOUNT", "sccache/n"}), ":2147483647\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "REFCOUNT", "sccache/s"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"OBJECT", "REFCOUNT", "sccache/h"}), ":1\r\n");
+    const auto idle = call({"OBJECT", "IDLETIME", "sccache/s"});
+    BOOST_CHECK(idle == ":0\r\n" || idle == ":1\r\n");
+    BOOST_CHECK(call({"OBJECT", "FREQ", "sccache/s"}).starts_with("-ERR An LFU maxmemory policy"));
+    BOOST_CHECK_EQUAL(call({"OBJECT", "IDLETIME", "sccache/missing"}), "$-1\r\n");
+    BOOST_CHECK(call({"OBJECT", "HELP"}).starts_with("*15\r\n+OBJECT <subcommand>"));
+    BOOST_CHECK(call({"OBJECT", "NOPE", "sccache/s"}).starts_with("-ERR unknown subcommand"));
+
+    // MIGRATE to a gateway of this cluster: refused, nothing moves.
+    const auto own = std::to_string(c->port(c->leader_of(k_sccache_group)));
+    BOOST_CHECK(call({"MIGRATE", "127.0.0.1", own, "sccache/s", "0", "1000", "REPLACE"})
+                    .starts_with("-ERR MIGRATE to a gateway of this Kythira cluster"));
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/s"}), ":1\r\n");
+
+    // MIGRATE to another cluster's gateway (another Redis-protocol server).
+    auto other = typed_cluster();
+    const auto there = std::to_string(other->port(1));
+    resp_client t(other->port(1));
+    BOOST_REQUIRE_EQUAL(t.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"MIGRATE", "127.0.0.1", there, "sccache/missing", "0", "5000", "AUTH2",
+                            "ops", "ops-secret"}),
+                      "+NOKEY\r\n");
+    BOOST_CHECK_EQUAL(call({"MIGRATE", "127.0.0.1", there, "sccache/s", "0", "5000", "COPY",
+                            "AUTH2", "ops", "ops-secret"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(t.call({"GET", "sccache/s"}), bulk("hello"));
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/s"}), ":1\r\n");
+    // Without REPLACE the target refuses a key it has; the source keeps it.
+    BOOST_CHECK_EQUAL(call({"MIGRATE", "127.0.0.1", there, "sccache/s", "0", "5000", "AUTH2", "ops",
+                            "ops-secret"}),
+                      "-ERR Target instance replied with error: BUSYKEY Target key name already "
+                      "exists.\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/s"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(call({"MIGRATE", "127.0.0.1", there, "", "0", "5000", "REPLACE", "AUTH2",
+                            "ops", "ops-secret", "KEYS", "sccache/s", "sccache/h", "sccache/l",
+                            "sccache/t", "sccache/missing"}),
+                      "+OK\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/s", "sccache/h", "sccache/l", "sccache/t"}),
+                      ":0\r\n");
+    BOOST_CHECK_EQUAL(t.call({"HGET", "sccache/h", "a"}), bulk("1"));
+    BOOST_CHECK_EQUAL(t.call({"LLEN", "sccache/l"}), ":3\r\n");
+    const auto moved_ttl = std::stoll(t.call({"PTTL", "sccache/t"}).substr(1));
+    BOOST_CHECK(moved_ttl > 0 && moved_ttl <= 100000);
+    BOOST_CHECK(call({"MIGRATE", "127.0.0.1", there, "sccache/x", "0", "5000", "AUTH", "wrong"})
+                    .starts_with("-ERR Target instance replied with error:"));
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/x"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(
+        call({"MIGRATE", "127.0.0.1", there, "sccache/x", "0", "5000", "KEYS", "sccache/x"}),
+        "-ERR When using MIGRATE KEYS option, the key argument must be set to the "
+        "empty string\r\n");
+
+    // Nobody listening: an I/O error, the key stays.
+    const auto closed = std::to_string(kythira::testing::free_port());
+    BOOST_CHECK_EQUAL(call({"MIGRATE", "127.0.0.1", closed, "sccache/x", "0", "500"}),
+                      "-IOERR error or timeout connecting to the client\r\n");
+    BOOST_CHECK_EQUAL(call({"EXISTS", "sccache/x"}), ":1\r\n");
+
+    // Read-write users cannot RESTORE or MIGRATE (@dangerous), as in Redis.
+    resp_client farm(c->port(1));
+    BOOST_REQUIRE_EQUAL(farm.auth("farm", "farm-secret"), "+OK\r\n");
+    BOOST_CHECK(farm.call({"RESTORE", "sccache/f", "0", hello}).starts_with("-NOPERM"));
+    BOOST_CHECK_EQUAL(bulk_body(farm.call({"DUMP", "sccache/x"})).empty(), false);
+}
+
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
     if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
         return;
