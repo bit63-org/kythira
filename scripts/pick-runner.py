@@ -2,17 +2,18 @@
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
 
-"""Choose a runner pool for each background job (doc/ci_runner_pools.md).
+"""Choose a runner pool for each background or pull-request job.
 
-Background runs -- scheduled and dispatched workflows -- can use either the
-self-hosted bit63 scale set or GitHub's hosted ubuntu-24.04 runners. bit63
-has few slots (ten) and is shared with bit63-org/antikythera; the hosted pool
-is mostly idle once pull-request CI runs on bit63. This script looks at what
-both pools are doing right now, across every repository that shares bit63,
-and hands each named job the pool with room for it:
+See doc/ci_runner_pools.md. Background runs (scheduled and dispatched
+workflows) and same-repository pull requests can use either the self-hosted
+bit63 scale set or GitHub's hosted ubuntu-24.04 runners. bit63 has few slots
+(thirteen) and is shared with bit63-org/antikythera, and once it falls a day
+behind GitHub cancels the jobs still waiting for it. This script looks at
+what both pools are doing right now, across every repository that shares
+bit63, and hands each named job the pool with room for it:
 
-  1. a free bit63 slot, keeping `reserve` slots back for blocking
-     pull-request CI;
+  1. a free bit63 slot, keeping `reserve` slots back for main's CI, which
+     warms the LAN build cache;
   2. otherwise a free hosted slot;
   3. otherwise whichever pool has the shorter backlog per slot.
 
@@ -20,9 +21,10 @@ Jobs are placed one at a time, each placement counting as a queued job for
 the next, so a wide matrix spreads across both pools instead of piling onto
 whichever looked emptier first.
 
-It only ever splits background runs. A pull request or push, a fork, or a
-KYTHIRA_X64_RUNNER kill switch that already points away from bit63 gets the
-caller's default runner for every job, unchanged.
+It never splits a push (main's runs write the LAN build cache, so they stay
+on bit63), a fork's pull request, or a run whose KYTHIRA_X64_RUNNER kill
+switch already points away from bit63: those get the caller's default
+runner for every job, unchanged.
 
 Inputs come from the environment (see .github/actions/pick-runner); the
 result is a JSON object {job name: runner label} written to $GITHUB_OUTPUT
@@ -41,6 +43,8 @@ import urllib.request
 from dataclasses import dataclass, field
 
 BACKGROUND_EVENTS = ("schedule", "workflow_dispatch")
+# Pull requests are split too, under their own switch (KYTHIRA_PR_POOLS).
+PR_EVENTS = ("pull_request",)
 # Statuses a job holds before it has a runner. "waiting" is an environment
 # approval, which holds no slot yet but will want one.
 QUEUED_STATES = ("queued", "waiting", "pending", "requested")
@@ -48,6 +52,11 @@ QUEUED_STATES = ("queued", "waiting", "pending", "requested")
 # runs that were read are scaled up to the run total, which costs accuracy
 # but caps the API calls a pick makes.
 MAX_RUNS = 30
+# A pull request picks once per workflow per push, far more often than a
+# background run, and every call counts against the job token's hourly
+# limit for the repository (1,000 on the Team plan). Ten runs per status
+# keeps a pick to at most 44 calls over two repositories.
+PR_MAX_RUNS = 10
 
 
 @dataclass
@@ -133,12 +142,13 @@ def api_get(api: str, path: str, token: str | None) -> dict:
 
 
 def measure(repos: list[str], load: Load, api: str, token: str | None,
-            own_run: str, get=api_get) -> bool:
+            own_run: str, get=api_get, max_runs: int = MAX_RUNS) -> bool:
     """Add every repository's live jobs to `load`. False if none was read."""
     read_any = False
     for repo in repos:
         try:
-            counts = _measure_repo(repo, load, api, token, own_run, get)
+            counts = _measure_repo(repo, load, api, token, own_run, get,
+                                   max_runs)
         except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
             load.notes.append(f"{repo}: not read ({exc})")
             continue
@@ -147,11 +157,12 @@ def measure(repos: list[str], load: Load, api: str, token: str | None,
     return read_any
 
 
-def _measure_repo(repo, load, api, token, own_run, get) -> str:
+def _measure_repo(repo, load, api, token, own_run, get,
+                  max_runs=MAX_RUNS) -> str:
     tally = {"self": [0, 0], "hosted": [0, 0]}  # [running, queued]
     for status in ("in_progress", "queued"):
         page = get(api, f"/repos/{repo}/actions/runs?status={status}"
-                        f"&per_page={MAX_RUNS}", token)
+                        f"&per_page={max_runs}", token)
         listed = page.get("workflow_runs", [])
         runs = [r for r in listed if str(r.get("id")) != own_run]
         # This run is in progress too; leave it out of the total as well.
@@ -190,30 +201,35 @@ def decide(env: dict[str, str], get=api_get) -> tuple[dict[str, str], list[str]]
     default = env.get("PICK_DEFAULT", "").strip() or "ubuntu-24.04"
     self_label = env.get("PICK_SELF_HOSTED", "").strip() or "bit63"
     hosted_label = env.get("PICK_HOSTED", "").strip() or "ubuntu-24.04"
-    mode = env.get("PICK_MODE", "").strip() or "auto"
     event = env.get("PICK_EVENT", "")
+    is_pr = event in PR_EVENTS
+    switch = "KYTHIRA_PR_POOLS" if is_pr else "KYTHIRA_BACKGROUND_POOLS"
+    mode = (env.get("PICK_PR_MODE" if is_pr else "PICK_MODE", "").strip()
+            or "auto")
     pinned = set(env.get("PICK_PIN_SELF_HOSTED", "").split())
 
     def everyone(label: str, why: str):
         return {n: label for n in names}, [why]
 
-    if event not in BACKGROUND_EVENTS:
-        return everyone(default, f"{event or 'unknown'} event: not a background run")
+    if event not in BACKGROUND_EVENTS and not is_pr:
+        return everyone(default, f"{event or 'unknown'} event: "
+                                 "not a background or pull-request run")
     if default != self_label:
         return everyone(default, f"default runner is {default}, not {self_label} "
                                  "(fork or KYTHIRA_X64_RUNNER kill switch)")
     if mode == "off":
-        return everyone(default, "KYTHIRA_BACKGROUND_POOLS=off")
+        return everyone(default, f"{switch}=off")
     if mode != "auto":
-        return everyone(mode, f"KYTHIRA_BACKGROUND_POOLS pins background jobs to {mode}")
+        return everyone(mode, f"{switch} pins these jobs to {mode}")
 
-    load = Load(Pool(self_label, int(env.get("PICK_SELF_HOSTED_CAPACITY") or 10)),
-                Pool(hosted_label, int(env.get("PICK_HOSTED_CAPACITY") or 20)))
+    load = Load(Pool(self_label, int(env.get("PICK_SELF_HOSTED_CAPACITY") or 13)),
+                Pool(hosted_label, int(env.get("PICK_HOSTED_CAPACITY") or 60)))
     reserve = int(env.get("PICK_RESERVE") or 1)
     repos = env.get("PICK_REPOS", "").split() or [env.get("GITHUB_REPOSITORY", "")]
     api = env.get("GITHUB_API_URL", "https://api.github.com")
     ok = measure(repos, load, api, env.get("GH_TOKEN") or None,
-                 env.get("GITHUB_RUN_ID", ""), get)
+                 env.get("GITHUB_RUN_ID", ""), get,
+                 PR_MAX_RUNS if is_pr else MAX_RUNS)
     if not ok:
         # No load figures at all: alternate, so the work still splits.
         out = {}

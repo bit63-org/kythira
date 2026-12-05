@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Picks bit63 or GitHub-hosted ubuntu-24.04 for each of a background run's
-# jobs, from the live load on both pools across every repository that
-# shares the bit63 scale set. See doc/ci_runner_pools.md.
+# or same-repository pull request's jobs, from the live load on both pools
+# across every repository that shares the bit63 scale set. Pushes keep the
+# default runner. See doc/ci_runner_pools.md.
 #
 # Needs only `scripts/pick-runner.py` and this directory checked out, so a
 # caller can use a sparse checkout. Never fails: if the pick goes wrong,
@@ -11,14 +12,16 @@
 #
 # Repository variables (all optional; the caller passes toJSON(vars)):
 #   KYTHIRA_BACKGROUND_POOLS        auto (default) | off | <runner label>
+#   KYTHIRA_PR_POOLS                the same, for pull requests
 #   KYTHIRA_SHARED_RUNNER_REPOS     repositories sharing bit63
 #                                   (default bit63-org/kythira bit63-org/antikythera)
-#   KYTHIRA_BIT63_CAPACITY          bit63 slots (default 10, the scale set's max)
-#   KYTHIRA_HOSTED_CAPACITY         hosted slots to assume (default 20)
-#   KYTHIRA_BIT63_RESERVE           bit63 slots left for PR CI (default 1)
+#   KYTHIRA_BIT63_CAPACITY          bit63 slots (default 13, the scale set's max)
+#   KYTHIRA_HOSTED_CAPACITY         hosted slots to assume (default 60, the
+#                                   Team plan's concurrent-job limit)
+#   KYTHIRA_BIT63_RESERVE           bit63 slots left for main's CI (default 1)
 
 name: Pick runner pools
-description: Choose bit63 or GitHub-hosted runners for a background run's jobs by current load
+description: Choose bit63 or GitHub-hosted runners for a background or pull-request run's jobs by current load
 
 inputs:
   jobs:
@@ -59,6 +62,7 @@ runs:
         PICK_SELF_HOSTED: bit63
         PICK_HOSTED: ubuntu-24.04
         PICK_MODE: ${{ fromJSON(inputs.vars).KYTHIRA_BACKGROUND_POOLS }}
+        PICK_PR_MODE: ${{ fromJSON(inputs.vars).KYTHIRA_PR_POOLS }}
         PICK_REPOS: ${{ fromJSON(inputs.vars).KYTHIRA_SHARED_RUNNER_REPOS || 'bit63-org/kythira bit63-org/antikythera' }}
         PICK_SELF_HOSTED_CAPACITY: ${{ fromJSON(inputs.vars).KYTHIRA_BIT63_CAPACITY }}
         PICK_HOSTED_CAPACITY: ${{ fromJSON(inputs.vars).KYTHIRA_HOSTED_CAPACITY }}

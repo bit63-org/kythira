@@ -1,0 +1,39 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Adds a 24 GiB swapfile on a GitHub-hosted x86_64 runner, and does nothing
+# anywhere else (self-hosted bit63 pods size their own memory; the arm64
+# legs compile at lower -j instead).
+#
+# Hosted x86_64 runners have 4 vCPUs, 16 GiB of RAM, 3 GiB of swap and
+# about 90 GB of idle disk. The heavy_tu pool lets one memory-heavy
+# translation unit compile at a time, but one is enough to fill the runner:
+# the Redis gateway's serving and cluster test TUs measured 10-15 GiB of
+# g++ RSS on 2026-11-26, with three unpooled neighbours beside them. Past
+# RAM plus swap the OOM killer takes a compiler, sccache or the runner agent
+# itself, and the platform drops the runner with no log. Swap turns that
+# peak into a slower stretch of build. This is ci.yml Build & Test's "Add
+# swap headroom" step (PR #981), shared so every job that the runner picker
+# can send to a hosted runner (doc/ci_runner_pools.md) gets it.
+
+name: Hosted swap headroom
+description: Add a 24 GiB swapfile on GitHub-hosted x86_64 runners only
+
+runs:
+  using: composite
+  steps:
+    - name: Add swap headroom (GitHub-hosted x86_64 only)
+      if: runner.environment == 'github-hosted' && runner.arch == 'X64'
+      shell: bash
+      run: |
+        free -h
+        sudo swapoff -a || true
+        sudo rm -f /mnt/swapfile /swapfile || true
+        sudo fallocate -l 24G /mnt/swapfile
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+        # Prefer swapping over killing: the default of 60 is tuned for
+        # interactive latency, which is not what a batch compile wants.
+        sudo sysctl vm.swappiness=80
+        free -h; df -h /

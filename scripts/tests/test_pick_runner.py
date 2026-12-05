@@ -94,11 +94,56 @@ class PlaceTest(unittest.TestCase):
 
 
 class DecideTest(unittest.TestCase):
-    def test_pull_request_keeps_default(self):
-        out, notes = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+    def test_push_keeps_default(self):
+        out, notes = pr.decide({**BASE, "PICK_EVENT": "push",
                                 "PICK_JOBS": "a b"})
         self.assertEqual(out, {"a": "bit63", "b": "bit63"})
-        self.assertIn("not a background run", notes[0])
+        self.assertIn("not a background or pull-request run", notes[0])
+
+    def test_pull_request_overflows_to_hosted(self):
+        # bit63 has 6 slots, all busy and 40 more queued: a pull request's
+        # jobs go to the idle hosted pool.
+        api = fake_api({"o/a": [[(["bit63"], "in_progress")] * 6,
+                                [(["bit63"], "queued")] * 40], "o/b": []},
+                       in_progress_ids={1})
+        out, _ = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+                            "PICK_JOBS": "a b"}, get=api)
+        self.assertEqual(out, {"a": "ubuntu-24.04", "b": "ubuntu-24.04"})
+
+    def test_pull_request_uses_idle_bit63(self):
+        api = fake_api({"o/a": [], "o/b": []})
+        out, _ = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+                            "PICK_JOBS": "a"}, get=api)
+        self.assertEqual(out, {"a": "bit63"})
+
+    def test_pull_request_reads_fewer_runs(self):
+        seen = []
+        inner = fake_api({"o/a": [], "o/b": []})
+
+        def api(base, path, token):
+            seen.append(path)
+            return inner(base, path, token)
+        pr.decide({**BASE, "PICK_EVENT": "pull_request", "PICK_JOBS": "a"},
+                  get=api)
+        self.assertTrue(seen)
+        self.assertTrue(all(f"per_page={pr.PR_MAX_RUNS}" in p
+                            for p in seen if "/jobs" not in p))
+
+    def test_pull_request_switch_is_separate(self):
+        # KYTHIRA_PR_POOLS=off stops pull-request splitting only.
+        out, notes = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+                                "PICK_PR_MODE": "off", "PICK_JOBS": "a"})
+        self.assertEqual(out, {"a": "bit63"})
+        self.assertIn("KYTHIRA_PR_POOLS=off", notes[0])
+        out, _ = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+                            "PICK_MODE": "off", "PICK_PR_MODE": "ubuntu-24.04",
+                            "PICK_JOBS": "a"})
+        self.assertEqual(out, {"a": "ubuntu-24.04"})
+
+    def test_fork_pull_request_keeps_hosted_default(self):
+        out, _ = pr.decide({**BASE, "PICK_EVENT": "pull_request",
+                            "PICK_DEFAULT": "ubuntu-24.04", "PICK_JOBS": "a"})
+        self.assertEqual(out, {"a": "ubuntu-24.04"})
 
     def test_kill_switch_keeps_default(self):
         out, _ = pr.decide({**BASE, "PICK_DEFAULT": "ubuntu-24.04",
@@ -128,13 +173,14 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(out, {"x": "bit63"})
 
     def test_default_bit63_capacity_is_the_scale_set_max(self):
-        # Nine of ten slots busy and one reserved: full at the default 10.
-        api = fake_api({"o/a": [[(["bit63"], "in_progress")] * 9], "o/b": []},
+        # Twelve of thirteen slots busy and one reserved: full at the
+        # default 13.
+        api = fake_api({"o/a": [[(["bit63"], "in_progress")] * 12], "o/b": []},
                        in_progress_ids={1})
         env = {k: v for k, v in BASE.items() if k != "PICK_SELF_HOSTED_CAPACITY"}
         out, notes = pr.decide({**env, "PICK_JOBS": "x"}, get=api)
         self.assertEqual(out, {"x": "ubuntu-24.04"})
-        self.assertTrue(any("of 10" in n for n in notes))
+        self.assertTrue(any("of 13" in n for n in notes))
 
     def test_one_repository_unreadable_still_picks(self):
         api = fake_api({"o/a": [[(["bit63"], "in_progress")] * 5],

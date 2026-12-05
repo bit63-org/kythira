@@ -71,23 +71,73 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # ── Runner pools ────────────────────────────────────────────────────────────
+  # doc/ci_runner_pools.md. A same-repository pull request's x86_64 jobs
+  # take bit63 while it has a free slot and overflow to GitHub-hosted
+  # ubuntu-24.04 runners once it is busy. bit63 ran a day behind in
+  # December 2026 and GitHub's 24-hour queue limit cancelled the waiting
+  # PR jobs; the repository is public, so hosted runners cost nothing, and
+  # the Team plan allows 60 at once. Pushes skip this job and keep bit63,
+  # because main's runs write the LAN build cache. A hosted PR job builds
+  # from the OCI bucket instead (doc/ci_build_cache.md).
+  #
+  # Every placed job runs on `!cancelled()`, so a failed or skipped picker
+  # leaves it on its usual runner rather than skipping it. A skipped
+  # required check would count as passing.
+  pick-runner:
+    name: Pick runner pools
+    if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read   # list the Actions runs whose jobs make up the load
+    outputs:
+      runners: ${{ steps.pick.outputs.runners || '{}' }}
+    steps:
+      # Only the picker itself: the job reads no other source.
+      - name: Checkout the runner picker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/pick-runner
+            scripts/pick-runner.py
+          sparse-checkout-cone-mode: false
+      # A stacked pull request (base not main) runs only the Build & Test
+      # legs and the cheap checks, so only those are placed; the rest would
+      # count as phantom load. Heaviest first: they take any free bit63
+      # slot before the small checks do.
+      - name: Pick runner pools
+        id: pick
+        uses: ./.github/actions/pick-runner
+        with:
+          jobs: >-
+            bt-clang++-18 bt-g++-14
+            ${{ github.base_ref == 'main' && 'future-stdexec future-boost coverage tsan no-folly gcp-sdk ion config-variants alt-coap dns-discovery packer tidy-0 tidy-1 tidy-2 tidy-3 tidy-4 tidy-5 tidy-dns tidy-gcp tidy-ion tidy-rocksdb tidy-no-cloud' || '' }}
+            kconfig workflow-input-limits aws-ci-policies docs
+          default-runner: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+          vars: ${{ toJSON(vars) }}
   # ── Build and test ──────────────────────────────────────────────────────────
   # Runs under both GCC and Clang, on both x86_64 and native arm64 runners, to
   # catch compiler- and architecture-specific issues.
   # .kiro/specs/arm64-ci-verification/ (Requirement 1): arm64 legs run on
   # GitHub-hosted ubuntu-24.04-arm runners — native hardware, not emulated.
   build-and-test:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
       checks: write         # dorny/test-reporter posts inline results
     name: Build & Test (${{ matrix.compiler }}, ${{ matrix.arch_label }})
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && ((github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (fromJSON(needs.pick-runner.outputs.runners || '{}')[format('bt-{0}', matrix.compiler)] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63') || matrix.os }}
     # bit63 legs get a longer limit where the matrix entry sets one: the
     # self-hosted pods build vcpkg ports with a different compiler build
     # than the hosted image, so their first runs rebuild dependencies from
     # source (70-90 min) until main has warmed the kythira cache. Hosted
     # and fork runs keep the original limits.
-    timeout-minutes: ${{ (matrix.os == 'ubuntu-24.04' && !github.event.pull_request.head.repo.fork && !startsWith(vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu') && matrix.bit63_timeout_minutes) || matrix.timeout_minutes }}
+    timeout-minutes: ${{ (matrix.os == 'ubuntu-24.04' && !github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')[format('bt-{0}', matrix.compiler)] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu') && matrix.bit63_timeout_minutes) || matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -774,9 +824,10 @@ jobs:
   # the main build-and-test jobs only exercise the unconditional validators.
   gcp-sdk-build:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: GCP SDK Build (clang++-18, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['gcp-sdk'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # 360, not 180: this job's vcpkg ports are clang-built for mold
     # (mold-linker Requirement 9), and a cold google-cloud-cpp install alone
     # took 163 minutes before the OCI binary cache existed.
@@ -796,6 +847,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -985,9 +1038,10 @@ jobs:
   # changes is a cold build of the whole dependency set.
   ion-serializer-build:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: Ion Serializer Build (g++-14, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['ion'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 300
     # The read-write build-cache key is an environment secret of
     # build-cache-write, whose deployment branches are main only, so a
@@ -1004,6 +1058,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -1241,9 +1297,10 @@ jobs:
   # with (see the Configure (Release) comment in build-and-test).
   config-variants:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: Config Variants (clang++-18, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['config-variants'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # Sized from build-and-test's 180-minute budget for one full cold build,
     # plus headroom for the two smaller builds. Measured on main: 9.6 min
     # with a warm sccache (run 37567880231) and 39.4 min after a change to
@@ -1267,6 +1324,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -1558,9 +1617,10 @@ jobs:
   # blocking merges until it has a record on main.
   alt-coap-backends:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: Alternate CoAP Backends (g++-13, ${{ matrix.arch_label }})
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && ((github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (fromJSON(needs.pick-runner.outputs.runners || '{}')['alt-coap'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1586,6 +1646,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -1855,9 +1917,10 @@ jobs:
   # stops /usr/sbin/named reading a config anywhere outside /etc/bind.
   dns-discovery-build:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: DNS Discovery Build (g++-13, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['dns-discovery'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 180
     steps:
       - name: Checkout
@@ -1866,6 +1929,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -2089,9 +2154,10 @@ jobs:
   # with (see the Configure (Release) comment in build-and-test).
   no-folly:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: No Folly (clang++-18, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['no-folly'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # One full build and test run, the same work as a build-and-test leg.
     # Measured on main: 12.8 min with a warm sccache (run 37567880231) and
     # 63.8 min after a change to widely included headers (run 37584489048).
@@ -2102,7 +2168,7 @@ jobs:
     # the install took 77 min and the build reached 1558/1732 edges when
     # 420 ran out (631 cache misses at 31.5 s each, the heavy_tu=1 pool
     # serialising the tail).
-    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 600 || 300 }}
+    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')['no-folly'] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 600 || 300 }}
     # The read-write build-cache key is an environment secret of
     # build-cache-write, whose deployment branches are main only, so a
     # job on any other ref never receives it. Same-repository pull requests
@@ -2118,6 +2184,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -2366,16 +2434,17 @@ jobs:
   # configs/tidy-variant-sources.txt.
   static-analysis:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: clang-tidy (shard ${{ matrix.shard }} of 6)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')[format('tidy-{0}', matrix.shard)] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # Sized for a cold cache (or the cache off): the slowest cold shard took
     # 57 minutes on an EPYC 7763 runner (run 42351017144), plus about 3
     # minutes of setup. Warm shards finish in under 2 minutes. On bit63 the
     # limit is 180: tidy-cache keys hash the clang-tidy binary, which differs
     # from the hosted image's, so no hosted entry ever hits there and a cold
     # shard also waits on a cold vcpkg install.
-    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 180 || 90 }}
+    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')[format('tidy-{0}', matrix.shard)] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 180 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -2389,6 +2458,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -2589,14 +2660,15 @@ jobs:
   # but never saves, so it cannot write a tree under another job's key.
   static-analysis-variants:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: clang-tidy (${{ matrix.variant }})
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')[format('tidy-{0}', matrix.variant)] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # A warm leg is setup plus 1-8 files. 120 covers a vcpkg miss that has to
     # build the variant's own port (poco-dnssd, ion-c) from source. bit63
     # gets 240: its vcpkg ABI hashes differ from hosted ones, so a cold leg
     # there rebuilds the whole dependency set, not just the variant's port.
-    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 240 || 120 }}
+    timeout-minutes: ${{ (!github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')[format('tidy-{0}', matrix.variant)] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -2675,6 +2747,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -2798,13 +2872,14 @@ jobs:
   # gcovr-based coverage with GCC is not supported by this project's CMakeLists.
   coverage:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     permissions:
       contents: read
       checks: write         # dorny/test-reporter posts inline results
       pull-requests: write  # sticky coverage comment on the PR
     name: Coverage (clang++-18)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['coverage'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # 300, not 180: the clang-built vcpkg tree (mold-linker Requirement 9)
     # costs a cold 78-minute install the first time.
     timeout-minutes: 300
@@ -3272,12 +3347,13 @@ jobs:
   # result a plain test can see.
   tsan:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     permissions:
       contents: read
       checks: write         # dorny/test-reporter posts inline results
     name: ThreadSanitizer (Beast + Proxygen concurrency suites)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['tsan'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 120
 
     # The read-write build-cache key is an environment secret of
@@ -3621,9 +3697,10 @@ jobs:
   # -DKYTHIRA_DEFAULT_FUTURE_BACKEND configure flag.
   future-backend-compat:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: Full suite (${{ matrix.backend }} future backend)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')[format('future-{0}', matrix.backend)] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # Was 180 ("matches build-and-test's budget"), and that stopped being
     # enough. The stdexec leg is materially heavier than a Build & Test leg,
     # and pooling the heavy TUs (17c720a, df8dbdf) traded wall time for the
@@ -3669,7 +3746,7 @@ jobs:
     # leg gets one or two CPUs once it is busy: PR #943's stdexec leg built for
     # 4h04m and was cut off at 473 of 992 tests. Fork PRs and the
     # KYTHIRA_X64_RUNNER=ubuntu-* kill switch keep 300.
-    timeout-minutes: ${{ (matrix.backend == 'stdexec' && !github.event.pull_request.head.repo.fork && !startsWith(vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 480 || 300 }}
+    timeout-minutes: ${{ (matrix.backend == 'stdexec' && !github.event.pull_request.head.repo.fork && !startsWith(fromJSON(needs.pick-runner.outputs.runners || '{}')[format('future-{0}', matrix.backend)] || vars.KYTHIRA_X64_RUNNER || 'bit63', 'ubuntu')) && 480 || 300 }}
     strategy:
       fail-fast: false
       matrix:
@@ -4102,9 +4179,10 @@ jobs:
   # See .kiro/specs/ca-cluster-node-ami/.
   packer-ca-cluster-node:
     # Full matrix only: skipped on stacked PRs (see the note under `on:`).
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main') }}
     name: Packer (ca_cluster_node AMI)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['packer'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 15
 
     steps:
@@ -4192,8 +4270,11 @@ jobs:
   # the target only exists after a configure, which needs the vcpkg tree. The
   # first script is the target's whole body, so the two cannot drift.
   kconfig-check:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: Kconfig defconfig check
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['kconfig'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # Needs no build or vcpkg tree: under 10 s on main, cold or warm.
     timeout-minutes: 10
     steps:
@@ -4233,7 +4314,10 @@ jobs:
         run: python3 tools/cold_start_graph/check_cold_start_graph.py --check-rendered
 
   workflow-input-limits:
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['workflow-input-limits'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # 15, not 5: on bit63 the baseline step apt-installs compilers and the
     # compose plugin first, and PR #943's run was cancelled mid-download.
     timeout-minutes: 15
@@ -4308,7 +4392,10 @@ jobs:
   # changes when provision-oidc-role.sh is re-run, so this is the one place a
   # regression in policies/ shows up before it reaches the account.
   aws-ci-policies:
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['aws-ci-policies'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 5
     steps:
       - name: Checkout
@@ -4321,7 +4408,10 @@ jobs:
         run: python3 scripts/ci-cloud-credentials/aws/render-ci-policy.py --check
 
   docs:
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['docs'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 30
 
     permissions:
