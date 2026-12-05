@@ -379,10 +379,10 @@ still never a build dependency. With the kythira cache selected:
   read-only key. Main has to: pull requests overflow to GitHub-hosted
   runners when bit63 is busy, those cannot reach the kythira cache, and
   with main on bit63 nothing else refreshes the bucket's x86-64 entries.
-  It also matters for main's own writes on sccache 0.17, which treats the
-  whole chain as read-only once any level is read-only: with the bucket
-  read-only, main wrote nothing to the kythira cache either (December 3,
-  2026: 130 misses, 130 cache write errors). Pull requests only read the kythira
+  sccache 0.17 also treated the whole chain as read-only once any level
+  was, so with the bucket read-only main wrote nothing to the kythira cache
+  either (December 3, 2026: 130 misses, 130 cache write errors). The pin
+  is now 0.20.1, where a chain with any writable level is writable. Pull requests only read the kythira
   cache, so until main has filled it they would otherwise compile
   everything from scratch: #943's g++-13 leg got 0 hits in 466 compiles
   and timed out. On main, a hit in the bucket is copied back into the
@@ -417,7 +417,7 @@ reads, a pull request on `bit63` used to recompile every miss on every
 re-run, rebase and push (#1115's clang++-18 x64 leg: 233 misses, about two
 hours). Same-repository pull requests now also write their own sccache
 objects under `sccache-pr/`, as a separate pr-write user whose ACL line
-grants `read_write` on `sccache-pr/` and nothing else. sccache 0.17 allows
+grants `read_write` on `sccache-pr/` and nothing else. sccache allows
 one WebDAV level, so this level uses sccache's `redis` backend against the
 same cluster's RESP listener. The chain on such a job is
 `webdav,redis,s3`: `sccache/` read-only first (so a hit there is never
@@ -427,9 +427,9 @@ read-only, whose hits are backfilled into `sccache-pr/`. Main never reads
 Objects over the gateway's RESP value limit (8 MiB by default) are refused
 and stay uncached; the `ignore` write-error policy keeps that harmless.
 `sccache-pr/` shares the cluster's disk budget and its least-recently-read
-eviction with everything else. **This level needs sccache 0.18 or later.**
-sccache 0.17 (pinned today) turns the whole chain read-only because
-`sccache/` is, so nothing reaches `sccache-pr/` until the pin moves. Leave either variable or the secret unset
+eviction with everything else. This level needs sccache 0.18 or later
+(0.20.1 is pinned): 0.17 turned the whole chain read-only because
+`sccache/` is, so nothing reached `sccache-pr/` before December 2026. Leave either variable or the secret unset
 and pull requests go back to reading only.
 
 ACL line for the pr-write user (gateways that predate `%R~` scopes need a

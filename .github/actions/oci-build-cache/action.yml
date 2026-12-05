@@ -122,7 +122,7 @@ inputs:
   sccache-version:
     description: pinned sccache release; the checksums below belong to it
     required: false
-    default: "0.17.0"
+    default: "0.20.1"
 
 outputs:
   enabled:
@@ -268,9 +268,10 @@ runs:
 
         # Same-repository pull requests bank their own compiler output in
         # sccache-pr/, through sccache's redis backend against the same
-        # cluster's RESP listener (sccache 0.17 allows one webdav level, so
-        # the second level has to be another backend). The writer is a
-        # separate ACL user scoped to sccache-pr/ alone: it cannot touch
+        # cluster's RESP listener (sccache allows one webdav level, so the
+        # second level has to be another backend). This needs sccache 0.18
+        # or later: 0.17 made the whole chain read-only because sccache/ is.
+        # The writer is a separate ACL user scoped to sccache-pr/ alone: it cannot touch
         # sccache/, vcpkg/ or clang-tidy/, and main never reads sccache-pr/,
         # so a pull request can only ever feed other pull-request jobs.
         # Before this, every re-run, rebase and later push of a pull request
@@ -332,12 +333,13 @@ runs:
     # and the bucket read-only from here, nothing on main refreshed the
     # bucket's x86_64 entries any more, so a hosted pull-request job would
     # have compiled everything main had changed. Writing is also what makes
-    # main's kythira-cache writes work at all on sccache 0.17: that release
-    # wraps the WHOLE multi-level chain in read-only storage when any one
-    # level is read-only, so webdav (read-write) + s3 (read-only) wrote
+    # main's kythira-cache writes worked at all on sccache 0.17: that release
+    # wrapped the WHOLE multi-level chain in read-only storage when any one
+    # level was read-only, so webdav (read-write) + s3 (read-only) wrote
     # nothing anywhere. Main's Build & Test on December 3 logged 130 misses
-    # and 130 cache write errors. sccache 0.18 fixes this upstream (a chain
-    # with any writable level is writable). Uploads to OCI are free ingress.
+    # and 130 cache write errors. sccache 0.18 fixed that upstream (a chain
+    # with any writable level is writable), and 0.20.1 is pinned below.
+    # Uploads to OCI are free ingress.
     - name: Read vcpkg packages and compiler output from the OCI bucket as a fallback
       if: steps.kythira.outputs.enabled == 'true'
       shell: bash
@@ -573,8 +575,8 @@ runs:
           # every cache miss into a refused upload: measured at 558 misses
           # and 558 write errors on the 2026-09-14 real-cloud run, with
           # `Cache errors 0` printed two lines below them. READ_ONLY makes it
-          # read the cache and stop there. Values are sccache 0.17.0's own
-          # (READ_ONLY / READ_WRITE), confirmed against the pinned binary.
+          # read the cache and stop there. Values are sccache's own
+          # (READ_ONLY / READ_WRITE), unchanged from 0.17.0 to 0.20.1.
           if [ "${mode}" = "readwrite" ]; then
             echo "SCCACHE_S3_RW_MODE=READ_WRITE"
           else
@@ -614,19 +616,19 @@ runs:
         case "${RUNNER_ARCH}" in
           X64)
             target=x86_64-unknown-linux-musl
-            sha=67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea782e50006 ;;
+            sha=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 ;;
           ARM64)
             target=aarch64-unknown-linux-musl
-            sha=821a86343191aa1cbab74bd42f9e93c9a63bf85e4742945f40d3ae84193c1c77 ;;
+            sha=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 ;;
           *)
             echo "::error::no pinned sccache for RUNNER_ARCH=${RUNNER_ARCH}"
             exit 1 ;;
         esac
 
-        # The checksums above belong to 0.17.0. Refuse rather than install an
+        # The checksums above belong to 0.20.1. Refuse rather than install an
         # unverified binary if someone bumps the input without bumping them.
-        if [ "${SCCACHE_VERSION}" != "0.17.0" ]; then
-          echo "::error::sccache-version=${SCCACHE_VERSION} but the pinned checksums in this action are for 0.17.0"
+        if [ "${SCCACHE_VERSION}" != "0.20.1" ]; then
+          echo "::error::sccache-version=${SCCACHE_VERSION} but the pinned checksums in this action are for 0.20.1"
           exit 1
         fi
 
