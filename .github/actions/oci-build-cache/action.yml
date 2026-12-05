@@ -298,6 +298,7 @@ runs:
           echo "build cache: no pull-request write level (KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT or the pr-write credential is unset); reading only"
         fi
         echo "chain=${chain}" >> "$GITHUB_OUTPUT"
+        echo "which=${which}" >> "$GITHUB_OUTPUT"
         echo "enabled=true" >> "$GITHUB_OUTPUT"
 
     # A second, read-only vcpkg source behind the kythira cache: the OCI
@@ -320,15 +321,32 @@ runs:
     # 466 compiles on #943's g++-13 leg, which ran out its 3-hour timeout
     # at step 892 of 1910. The bucket is what main's GitHub-hosted jobs
     # have been filling all along. Read-only levels are never written, and
-    # on main a hit in the bucket is copied back into the kythira cache, so
-    # the bucket matters less with every main run. The write-error policy
-    # is `ignore` because a cache must never fail a compile.
+    # on main a hit in the bucket is copied back into the kythira cache.
+    # The write-error policy is `ignore` because a cache must never fail a
+    # compile.
+    #
+    # Main, with the read-write key, also WRITES the bucket here (December
+    # 2026). Same-repository pull requests overflow to GitHub-hosted runners
+    # when bit63 is busy (doc/ci_runner_pools.md), and a hosted job cannot
+    # reach the kythira cache: the bucket is all it has. With main on bit63
+    # and the bucket read-only from here, nothing on main refreshed the
+    # bucket's x86_64 entries any more, so a hosted pull-request job would
+    # have compiled everything main had changed. Writing is also what makes
+    # main's kythira-cache writes work at all on sccache 0.17: that release
+    # wraps the WHOLE multi-level chain in read-only storage when any one
+    # level is read-only, so webdav (read-write) + s3 (read-only) wrote
+    # nothing anywhere. Main's Build & Test on December 3 logged 130 misses
+    # and 130 cache write errors. sccache 0.18 fixes this upstream (a chain
+    # with any writable level is writable). Uploads to OCI are free ingress.
     - name: Read vcpkg packages and compiler output from the OCI bucket as a fallback
       if: steps.kythira.outputs.enabled == 'true'
       shell: bash
       env:
         RO_ID: ${{ inputs.ro-access-key-id }}
         RO_SECRET: ${{ inputs.ro-secret-access-key }}
+        RW_ID: ${{ inputs.rw-access-key-id }}
+        RW_SECRET: ${{ inputs.rw-secret-access-key }}
+        WHICH: ${{ steps.kythira.outputs.which }}
         BUCKET: ${{ inputs.bucket }}
         NAMESPACE: ${{ inputs.namespace }}
         REGION: ${{ inputs.region }}
@@ -355,16 +373,24 @@ runs:
           '    multipart_threshold = 5GB' \
           '    multipart_chunksize = 5GB' > "${aws_config}"
         endpoint="https://${NAMESPACE}.compat.objectstorage.${REGION}.oraclecloud.com"
-        echo "build cache: vcpkg and sccache fall back to s3://${BUCKET}/ (read-only key)"
+        # Main writes the bucket too (see above); only the read-write key
+        # may, and only when the kythira cache took main's read-write user.
+        key_id="$RO_ID"; secret="$RO_SECRET"; mode="read"; s3_rw="READ_ONLY"
+        if [ "${WHICH}" = "read-write" ] && [ -n "$RW_ID" ] && [ -n "$RW_SECRET" ]; then
+          key_id="$RW_ID"; secret="$RW_SECRET"; mode="readwrite"; s3_rw="READ_WRITE"
+          echo "build cache: vcpkg and sccache also read and write s3://${BUCKET}/ (read-write key)"
+        else
+          echo "build cache: vcpkg and sccache fall back to s3://${BUCKET}/ (read-only key)"
+        fi
         {
           echo "AWS_CONFIG_FILE=${aws_config}"
           echo "AWS_ENDPOINT_URL=${endpoint}"
           echo "AWS_REGION=${REGION}"
-          echo "AWS_ACCESS_KEY_ID=${RO_ID}"
-          echo "AWS_SECRET_ACCESS_KEY=${RO_SECRET}"
+          echo "AWS_ACCESS_KEY_ID=${key_id}"
+          echo "AWS_SECRET_ACCESS_KEY=${secret}"
           echo "AWS_REQUEST_CHECKSUM_CALCULATION=when_required"
           echo "AWS_RESPONSE_CHECKSUM_VALIDATION=when_required"
-          echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES};x-aws,s3://${BUCKET}/vcpkg/${TRIPLET}/,read"
+          echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES};x-aws,s3://${BUCKET}/vcpkg/${TRIPLET}/,${mode}"
           # webdav,s3, or webdav,redis,s3 when a pull request writes
           # sccache-pr/ (previous step).
           echo "SCCACHE_MULTILEVEL_CHAIN=${CHAIN},s3"
@@ -374,7 +400,7 @@ runs:
           echo "SCCACHE_REGION=${REGION}"
           echo "SCCACHE_S3_KEY_PREFIX=sccache/"
           echo "SCCACHE_S3_USE_SSL=true"
-          echo "SCCACHE_S3_RW_MODE=READ_ONLY"
+          echo "SCCACHE_S3_RW_MODE=${s3_rw}"
           # vcpkg scrubs port builds' environment (see the OCI-only step).
           echo "VCPKG_KEEP_ENV_VARS=${VCPKG_KEEP_ENV_VARS};SCCACHE_MULTILEVEL_CHAIN;SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY;SCCACHE_BUCKET;SCCACHE_ENDPOINT;SCCACHE_REGION;SCCACHE_S3_KEY_PREFIX;SCCACHE_S3_USE_SSL;SCCACHE_S3_RW_MODE;AWS_ENDPOINT_URL;AWS_REGION;AWS_ACCESS_KEY_ID;AWS_SECRET_ACCESS_KEY;AWS_REQUEST_CHECKSUM_CALCULATION;AWS_RESPONSE_CHECKSUM_VALIDATION;AWS_CONFIG_FILE"
         } >> "$GITHUB_ENV"
