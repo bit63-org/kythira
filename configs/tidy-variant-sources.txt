@@ -76,6 +76,7 @@ ion services/ledger/tests/ledger_history_index_test.cpp
 ion services/ledger/tests/ledger_segments_test.cpp
 ion services/ledger/tests/ledger_verifier_test.cpp
 ion services/ledger/tests/ledger_api_test.cpp
+ion services/ledger/tests/ledger_client_deadline_test.cpp
 ion services/ledger/tests/ledger_http_test.cpp
 ion services/ledger/tests/ledger_signing_test.cpp
 ion services/ledger/tests/ledger_group_state_machine_test.cpp
