@@ -43,8 +43,9 @@ inline constexpr std::uint8_t s3 = 8;
 inline constexpr std::uint8_t sqs = 9;
 inline constexpr std::uint8_t sns = 10;
 inline constexpr std::uint8_t ec2 = 11;
-/// 12 is khold's (its spec); metal is 13
-/// (.kiro/specs/metal-host-lifecycle/).
+/// The khold block service (.kiro/specs/khold-block-service/).
+inline constexpr std::uint8_t khold = 12;
+/// The metal host lifecycle module (.kiro/specs/metal-host-lifecycle/).
 inline constexpr std::uint8_t metal = 13;
 /// The largest number a module may take: 255 would put the end of its
 /// range past 2^64.
