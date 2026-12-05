@@ -55,6 +55,9 @@ public:
     /// Runs inside every generate_random, the call each backing_store
     /// operation starts with that a test can watch.
     std::function<void()> on_random;
+    /// "find" for each find_objects and "generate" for each generate_key
+    /// or generate_key_pair, in order.
+    std::vector<std::string> calls;
 
     [[nodiscard]] auto library() -> p11::library_info override { return {}; }
     [[nodiscard]] auto tokens() -> std::vector<p11::token_info> override { return {}; }
@@ -75,6 +78,7 @@ public:
     [[nodiscard]] auto find_objects(CK_SESSION_HANDLE, std::span<const p11::attribute> tmpl)
         -> std::vector<CK_OBJECT_HANDLE> override {
         const std::lock_guard l(_mu);
+        calls.emplace_back("find");
         std::vector<CK_OBJECT_HANDLE> out;
         for (const auto& [h, o] : _objects) {
             bool match = true;
@@ -110,6 +114,7 @@ public:
         if (m.mechanism != CKM_AES_KEY_GEN && m.mechanism != CKM_GENERIC_SECRET_KEY_GEN) {
             throw p11::error("generate_key", CKR_MECHANISM_INVALID);
         }
+        calls.emplace_back("generate");
         std::size_t len = 32;
         for (const auto& a : tmpl) {
             if (a.type == CKA_VALUE_LEN && a.value.size() == sizeof(CK_ULONG)) {
@@ -129,6 +134,7 @@ public:
         if (m.mechanism != CKM_RSA_PKCS_KEY_PAIR_GEN && m.mechanism != CKM_EC_KEY_PAIR_GEN) {
             throw p11::error("generate_key_pair", CKR_MECHANISM_INVALID);
         }
+        calls.emplace_back("generate");
         std::vector<p11::attribute> p(pub.begin(), pub.end());
         p.push_back(p11::attribute::of_ulong(CKA_CLASS, CKO_PUBLIC_KEY));
         std::vector<p11::attribute> s(priv.begin(), priv.end());

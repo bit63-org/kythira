@@ -312,6 +312,23 @@ BOOST_AUTO_TEST_CASE(a_process_lock_that_cannot_be_opened_fails_construction) {
                       std::system_error);
 }
 
+// SoftHSM2 takes the generation number its own object creation writes
+// as already seen, so a process must search before it creates or an
+// object another process made since its last search stays out of its
+// view. Each generation searches first, in the same call.
+BOOST_AUTO_TEST_CASE(each_backing_key_generation_searches_the_token_first) {
+    auto backend = std::make_shared<kt::fake_backend>();
+    kms::backing_store hsm{backend, 1, "1234"};
+    std::uint32_t version = 0;
+    for (const auto& [spec, usage] : std::vector<std::pair<kms::key_spec, kms::key_usage>>{
+             {kms::key_spec::symmetric_default, kms::key_usage::encrypt_decrypt},
+             {kms::key_spec::ecc_nist_p256, kms::key_usage::sign_verify}}) {
+        backend->calls.clear();
+        (void)hsm.generate("1234abcd-12ab-34cd-56ef-1234567890ab", ++version, spec, usage);
+        BOOST_TEST((backend->calls == std::vector<std::string>{"find", "generate"}));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(no_generated_material_reaches_the_log_engine_or_checkpoint) {
     fixture f;
     int n = 0;
