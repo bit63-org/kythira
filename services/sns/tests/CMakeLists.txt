@@ -134,6 +134,32 @@ target_compile_definitions(sns_signing_test PRIVATE
 kythira_sns_test(sns_node_test sns_node_test.cpp)
 target_link_libraries(sns_node_test PRIVATE OpenSSL::SSL Threads::Threads)
 
+# Task 9: the durable store over a multi_raft host (a fake host: proposals
+# on the leader, a follower forwarding and waiting for its replica, the
+# failure modes, delivery workers on a follower) and the peer wire (the
+# forwarded answer, segment requests, the HMAC and its clock window).
+kythira_sns_test(sns_raft_store_test sns_raft_store_test.cpp)
+
+# Task 9: the module on multi_raft as whole in-process nodes over the Beast
+# Raft transport: restarts that replay the Raft log over the publish log,
+# three nodes answering and forwarding with one delivery per notification,
+# and the settings a cluster refuses. Built where the module is
+# (KYTHIRA_SNS_MODULE_AVAILABLE, services/sns/cmd); add_beast_test is
+# tests/'s helper. In the heavy_tu pool, like the module and sns_node: it
+# instantiates whole nodes, the shape that measured 10-12 GiB of compiler
+# RSS for the Redis gateway's cluster tests.
+if(KYTHIRA_SNS_MODULE_AVAILABLE)
+    add_beast_test(sns_module_test sns_module_test.cpp)
+    target_link_libraries(sns_module_test PRIVATE
+        kythira_sns_node_common kythira_test_support Threads::Threads)
+    set_target_properties(sns_module_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        JOB_POOL_COMPILE heavy_tu)
+    set_tests_properties(sns_module_test PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "integration;sns;sns-module" TIMEOUT 300)
+endif()
+
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.
 add_test(NAME sns_actions_up_to_date

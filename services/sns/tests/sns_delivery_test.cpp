@@ -585,7 +585,12 @@ BOOST_FIXTURE_TEST_CASE(one_worker_per_partition_and_a_stale_one_is_fenced, fixt
     sns::delivery_worker a{state, targets, config("node-a")};
     sns::delivery_worker b{state, targets, config("node-b")};
     BOOST_TEST(a.run_once()._leases_acquired == 1U);
+    // b sees a's live lease on the replica and proposes nothing: an idle
+    // cluster commits no refused acquire per worker per pass.
+    const auto applied = store.machine().last_applied_index();
     BOOST_TEST(b.run_once()._leases_acquired == 0U);
+    BOOST_TEST(b.run_once()._leases_acquired == 0U);
+    BOOST_TEST(store.machine().last_applied_index() == applied);
     BOOST_TEST(b.held().empty());
 
     // a stalls past its lease; b takes over and delivers.
