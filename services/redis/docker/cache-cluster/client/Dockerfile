@@ -6,7 +6,7 @@
 # real clients, unmodified, pointed at the cluster the way their own
 # documentation says.
 #
-#   * sccache 0.17.0, the release tarball CI installs, checked against the
+#   * sccache 0.20.1, the release tarball CI installs, checked against the
 #     same SHA-256 sums .github/actions/oci-build-cache/action.yml pins. It
 #     talks to the cluster through its WebDAV backend.
 #   * vcpkg at vcpkg.json's builtin-baseline (the commit CI pins), with its
@@ -28,9 +28,9 @@
 
 FROM ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 
-ARG SCCACHE_VERSION=0.17.0
-ARG SCCACHE_SHA256_X86_64=67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea782e50006
-ARG SCCACHE_SHA256_AARCH64=821a86343191aa1cbab74bd42f9e93c9a63bf85e4742945f40d3ae84193c1c77
+ARG SCCACHE_VERSION=0.20.1
+ARG SCCACHE_SHA256_X86_64=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
+ARG SCCACHE_SHA256_AARCH64=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230
 ARG VCPKG_COMMIT=9a7f7340a6c5f11f24c3d59f85e07143feb84e06
 
 ENV DEBIAN_FRONTEND=noninteractive
