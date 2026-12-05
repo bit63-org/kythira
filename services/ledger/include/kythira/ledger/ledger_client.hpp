@@ -33,6 +33,8 @@
 #include <kythira/ledger/ledger_api.hpp>
 #include <kythira/ledger/ledger_http.hpp>
 
+#include <raft/beast_deadline.hpp>
+
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
@@ -206,39 +208,53 @@ inline auto https_transport(https_transport_options options) -> ledger_transport
         out.prepare_payload();
 
         asio::io_context ioc;
-        http::response<http::string_body> res;
+        // Read through an explicit parser and release it: async_read on a
+        // bare message moves the message into a parser and back, which
+        // clang-analyzer's Move check reads as a use after move.
+        http::response_parser<http::string_body> parser;
         beast::flat_buffer buf;
         bool sent = false;
         try {
-            asio::ip::tcp::resolver resolver(ioc);
-            const auto endpoints = resolver.resolve(url.host, url.port);
+            // Every step runs under `timeout` (beast_deadline.hpp): a
+            // blocking Beast call ignores expires_after, so a dial to a
+            // replica that moved waited out the kernel's SYN retries and
+            // a replica that accepted but never answered held the call
+            // forever, never failing over to the next one.
+            using kythira::beast_deadline::run;
+            using kythira::beast_deadline::run_or_throw;
             if (url.tls) {
                 beast::ssl_stream<beast::tcp_stream> stream(ioc, *ctx);
                 if (SSL_set_tlsext_host_name(stream.native_handle(), url.host.c_str()) != 1) {
                     throw ledger_transport_error("ledger client: bad server name", false);
                 }
                 stream.set_verify_callback(ssl::host_name_verification(url.host));
-                beast::get_lowest_layer(stream).expires_after(timeout);
-                beast::get_lowest_layer(stream).connect(endpoints);
-                stream.handshake(ssl::stream_base::client);
+                auto& lowest = beast::get_lowest_layer(stream);
+                lowest.expires_after(timeout);
+                kythira::beast_deadline::dial_or_throw(ioc, lowest, url.host, url.port, timeout);
+                run_or_throw(ioc, [&](auto h) {
+                    stream.async_handshake(ssl::stream_base::client, std::move(h));
+                });
                 sent = true;
-                http::write(stream, out);
-                http::read(stream, buf, res);
-                beast::error_code ec;
-                (void)stream.shutdown(ec);  // a peer that just closes is fine
+                run_or_throw(ioc, [&](auto h) { http::async_write(stream, out, std::move(h)); });
+                run_or_throw(ioc,
+                             [&](auto h) { http::async_read(stream, buf, parser, std::move(h)); });
+                // A peer that just closes is fine; never past the deadline.
+                (void)run(ioc, [&](auto h) { stream.async_shutdown(std::move(h)); });
             } else {
                 beast::tcp_stream stream(ioc);
                 stream.expires_after(timeout);
-                stream.connect(endpoints);
+                kythira::beast_deadline::dial_or_throw(ioc, stream, url.host, url.port, timeout);
                 sent = true;
-                http::write(stream, out);
-                http::read(stream, buf, res);
+                run_or_throw(ioc, [&](auto h) { http::async_write(stream, out, std::move(h)); });
+                run_or_throw(ioc,
+                             [&](auto h) { http::async_read(stream, buf, parser, std::move(h)); });
             }
         } catch (const ledger_transport_error&) {
             throw;
         } catch (const std::exception& e) {
             throw ledger_transport_error(std::string("ledger client: ") + e.what(), sent);
         }
+        auto res = parser.release();
         api_response r;
         r.status = static_cast<int>(res.result_int());
         r.content_type = std::string(res[http::field::content_type]);

@@ -119,6 +119,21 @@ else()
     message(STATUS "iam_node_test: skipped (needs iam_node, kythira-iam and certificate_authority)")
 endif()
 
+# kythira-iam keeps --timeout-secs on every step of a request
+# (beast_deadline.hpp): a dial nothing answers and a node that never
+# answers both end at the timeout, not at the kernel's SYN retries.
+if(TARGET iam_node AND TARGET kythira-iam AND TARGET certificate_authority)
+    kythira_iam_test(iam_cli_deadline_test iam_cli_deadline_test.cpp)
+    target_link_libraries(iam_cli_deadline_test PRIVATE
+        kythira_test_support certificate_authority kythira_host_node_id)
+    target_compile_definitions(iam_cli_deadline_test PRIVATE
+        IAM_NODE_PATH="$<TARGET_FILE:iam_node>"
+        KYTHIRA_IAM_PATH="$<TARGET_FILE:kythira-iam>")
+    add_dependencies(iam_cli_deadline_test kythira-iam)
+    set_tests_properties(iam_cli_deadline_test PROPERTIES
+        LABELS "unit;iam;iam-module" TIMEOUT 120)
+endif()
+
 # Service colocation task 8b: iam_node --convert-data-dir moves a member's
 # plain Raft state into the IAM group's layout on the multi-raft host.
 if(TARGET iam_node)
