@@ -562,7 +562,15 @@ jobs:
         # for g++: on 2026-11-24 it lost its runner the same way at -j3
         # (step 835 of 1925, #964), so g++ on arm64 compiles two at a time
         # and clang, which has not failed this way, three. x64 keeps
-        # -j$(nproc), with the swap headroom added above on hosted runners.
+        # -j$(nproc), with the swap headroom added above on hosted runners,
+        # except g++ on a GitHub-hosted x64 runner, which compiles three at
+        # a time. Pull requests reach hosted runners routinely now
+        # (doc/ci_runner_pools.md), and a cold g++-14 x64 build there lost
+        # its runner 63 minutes into Build even with the 24 GiB swapfile
+        # (#1123, run 47547235928, December 5, 2026: every compile missed
+        # after the sccache bump changed the cache key). Same signature as
+        # the arm64 losses: no log, "lost communication". A warm build is
+        # mostly cache hits and barely notices the lower -j.
         #
         # The sampler (scripts/sample-build-memory.sh, shared with the
         # stdexec leg) prints memory, swap, load, and the largest live
@@ -577,7 +585,7 @@ jobs:
           scripts/sample-build-memory.sh 30 &
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true' EXIT
-          cmake --build build -j${{ matrix.arch_label == 'arm64' && (startsWith(matrix.compiler, 'g++') && '2' || '3') || '$(nproc)' }}
+          cmake --build build -j${{ matrix.arch_label == 'arm64' && (startsWith(matrix.compiler, 'g++') && '2' || '3') || (runner.environment == 'github-hosted' && startsWith(matrix.compiler, 'g++') && '3') || '$(nproc)' }}
 
       # .kiro/specs/mold-linker/ Requirement 5.3: configure fails if mold is
       # missing, and this catches every other way of linking with ld.bfd
