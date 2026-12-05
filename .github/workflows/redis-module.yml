@@ -119,9 +119,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # doc/ci_runner_pools.md: a same-repository pull request's (and a
+  # scheduled or dispatched run's) x86_64 jobs take bit63 while it has a
+  # free slot and overflow to GitHub-hosted runners once it is busy.
+  # Pushes skip this job and keep bit63, whose runs warm the LAN build
+  # cache. Placed jobs run on `!cancelled()`, so a failed or skipped picker
+  # leaves them on their usual runner instead of skipping them.
+  pick-runner:
+    name: Pick runner pools
+    if: github.event_name != 'push' && !github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read   # list the Actions runs whose jobs make up the load
+    outputs:
+      runners: ${{ steps.pick.outputs.runners || '{}' }}
+    steps:
+      - name: Checkout the runner picker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/pick-runner
+            scripts/pick-runner.py
+          sparse-checkout-cone-mode: false
+      - name: Pick runner pools
+        id: pick
+        uses: ./.github/actions/pick-runner
+        with:
+          jobs: module-off ${{ github.event_name != 'pull_request' && 'module-tests' || '' }} containers engine-containers boundary
+          default-runner: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+          vars: ${{ toJSON(vars) }}
   boundary:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: Module boundary check
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['boundary'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -141,8 +176,11 @@ jobs:
   # job, vcpkg cache key included, so they restore that job's tree and share
   # its sccache objects instead of paying for cold builds of their own.
   module-off:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: Module off (ci_no_redis_defconfig)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['module-off'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # A full build with the module's objects missing from sccache is the
     # worst case; ci.yml's config-variants job is sized the same way.
     timeout-minutes: 300
@@ -156,6 +194,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -332,9 +372,10 @@ jobs:
   # is short of. So it runs only on the weekly schedule and manual
   # dispatches, where ci.yml does not run beside it.
   module-tests:
-    if: github.event_name != 'push' && github.event_name != 'pull_request'
+    needs: pick-runner
+    if: ${{ !cancelled() && (github.event_name != 'push' && github.event_name != 'pull_request') }}
     name: Module tests (ci_full_defconfig)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['module-tests'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 300
     environment: ${{ github.ref == 'refs/heads/main' && 'build-cache-write' || '' }}
     steps:
@@ -344,6 +385,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
@@ -473,8 +516,11 @@ jobs:
   # down to the module's scenarios. Each target builds its images and scenario
   # binaries, then runs the suite against a live stack.
   containers:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: Container scenarios (${{ matrix.runtime }})
-    runs-on: ${{ (matrix.runtime == 'podman' && 'ubuntu-24.04') || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ (matrix.runtime == 'podman' && 'ubuntu-24.04') || fromJSON(needs.pick-runner.outputs.runners || '{}')['containers'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 180
     environment: ${{ github.ref == 'refs/heads/main' && 'build-cache-write' || '' }}
     strategy:
@@ -490,6 +536,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       # See container-tests.yml: the runner image is short of disk for a
       # full build plus the images on a bad day.
@@ -676,8 +724,11 @@ jobs:
   # base), same vcpkg features and cache key, same defconfig, so the vcpkg
   # cache and sccache objects that job writes are what this one reads.
   engine-containers:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: Engine storage scenarios (${{ matrix.runtime }})
-    runs-on: ${{ (matrix.runtime == 'podman' && 'ubuntu-24.04') || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ (matrix.runtime == 'podman' && 'ubuntu-24.04') || fromJSON(needs.pick-runner.outputs.runners || '{}')['engine-containers'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 240
     environment: ${{ github.ref == 'refs/heads/main' && 'build-cache-write' || '' }}
     strategy:
@@ -692,6 +743,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Free disk space
         run: |

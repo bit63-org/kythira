@@ -85,9 +85,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # doc/ci_runner_pools.md: a same-repository pull request's (and a
+  # scheduled or dispatched run's) x86_64 jobs take bit63 while it has a
+  # free slot and overflow to GitHub-hosted runners once it is busy.
+  # Pushes skip this job and keep bit63, whose runs warm the LAN build
+  # cache. Placed jobs run on `!cancelled()`, so a failed or skipped picker
+  # leaves them on their usual runner instead of skipping them.
+  pick-runner:
+    name: Pick runner pools
+    if: github.event_name != 'push' && !github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read   # list the Actions runs whose jobs make up the load
+    outputs:
+      runners: ${{ steps.pick.outputs.runners || '{}' }}
+    steps:
+      - name: Checkout the runner picker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/pick-runner
+            scripts/pick-runner.py
+          sparse-checkout-cone-mode: false
+      - name: Pick runner pools
+        id: pick
+        uses: ./.github/actions/pick-runner
+        with:
+          jobs: build boundary
+          default-runner: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+          vars: ${{ toJSON(vars) }}
   boundary:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: SQS module boundary check
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['boundary'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -104,8 +139,11 @@ jobs:
         run: python3 scripts/check_module_boundaries.py
 
   build:
+    needs: pick-runner
+    # Runs even if the picker failed, on the usual runner.
+    if: ${{ !cancelled() }}
     name: SQS module on and off (clang++-18, x64)
-    runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runners || '{}')['build'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
     # A warm vcpkg tree and sccache make this minutes. A cold vcpkg tree is
     # config-variants' 78-minute install, which this job shares by key.
     timeout-minutes: 180
@@ -121,6 +159,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+      - name: Swap headroom on GitHub-hosted runners
+        uses: ./.github/actions/hosted-swap
 
       - name: Install system dependencies
         run: |
