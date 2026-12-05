@@ -81,6 +81,9 @@ using namespace std::chrono_literals;
 constexpr std::string_view k_akid = "AKIDKMSNODE";
 constexpr std::string_view k_secret = "kms-node-cluster-test-secret";
 constexpr std::string_view k_account = "111122223333";
+/// The SoftHSM2 token's user PIN, long and odd enough that a scan for it
+/// (Requirement 11.5) cannot match a port number or a counter by chance.
+constexpr std::string_view k_pin = "kms-cluster-pin-4f9c2e71";
 
 inline auto slurp(const fs::path& p) -> std::string {
     std::ifstream in(p);
@@ -187,7 +190,7 @@ public:
             conf << "directories.tokendir = " << (_dir / "tokens").string()
                  << "\nobjectstore.backend = file\nlog.level = ERROR\n";
         }
-        std::ofstream(_dir / "pin") << "5678\n";
+        std::ofstream(_dir / "pin") << k_pin << '\n';
         {
             std::ofstream keys(_dir / "keys");
             keys << k_akid << ' ' << k_secret << ' ' << k_account << " tester admin\n";
@@ -197,7 +200,8 @@ public:
         }
         const auto init = std::string("SOFTHSM2_CONF=") + (_dir / "softhsm2.conf").string() + " " +
                           KYTHIRA_SOFTHSM2_UTIL +
-                          " --init-token --free --label kms --so-pin 1234 --pin 5678 >/dev/null";
+                          " --init-token --free --label kms --so-pin 1234 --pin " +
+                          std::string(k_pin) + " >/dev/null";
         BOOST_REQUIRE_EQUAL(std::system(init.c_str()), 0);  // NOLINT(concurrency-mt-unsafe)
 
         const auto base = kythira::testing::free_port_block(k_ports * specs.size());

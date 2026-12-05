@@ -23,19 +23,79 @@
 //     three data nodes and two front ends with gateways, where only the
 //     front ends serve the API, hold the HSM PIN and run the jobs, and
 //     only the data nodes serve the catalog.
+//   * every layer apart (.kiro/specs/kms-independent-layers/ tasks 7 and
+//     8): the client suites and the replay of the AWS recording through a
+//     gateway alone, and no plaintext anywhere and no HSM PIN on the
+//     gateway or the data nodes afterwards.
 
 #define BOOST_TEST_MODULE kms_node_cluster_test
 
 #include "kms_process_cluster.hpp"
 
+#include <raft/aws_json_protocol.hpp>
+
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <optional>
+#include <random>
+#include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 using namespace kms_process_testing;  // NOLINT(google-build-using-namespace)
+
+namespace {
+
+/// The cluster's credentials and no AWS config files, before a client's
+/// command line.
+auto client_env() -> std::string {
+    return std::string("AWS_ACCESS_KEY_ID=") + std::string(k_akid) +
+           " AWS_SECRET_ACCESS_KEY=" + std::string(k_secret) +
+           " AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null ";
+}
+
+/// boto3, the AWS CLI v2 and the AWS Encryption SDK
+/// (clients/kms_clients.py) against `endpoints`, comma-separated, their
+/// calls spread over them. CI installs all three;
+/// KYTHIRA_KMS_CLIENTS_SKIP=cli (say) leaves one out on a machine without
+/// it.
+void run_client_suites(const process_cluster& c, const std::string& endpoints) {
+    const char* skip = std::getenv("KYTHIRA_KMS_CLIENTS_SKIP");  // NOLINT(concurrency-mt-unsafe)
+    const auto out = c.dir() / "clients.log";
+    const auto command =
+        client_env() + KYTHIRA_PYTHON3 + " " + KMS_CLIENTS_SCRIPT + " --endpoints " + endpoints +
+        " --ca " + c.ca_path() +
+        (skip != nullptr && *skip != '\0' ? " --skip " + std::string(skip) : std::string()) + " >" +
+        out.string() + " 2>&1";
+    const int rc = std::system(command.c_str());  // NOLINT(concurrency-mt-unsafe)
+    BOOST_TEST_MESSAGE(slurp(out));
+    BOOST_TEST(rc == 0, "the client suites failed:\n" << slurp(out));
+}
+
+/// The cases recorded against real AWS KMS (differential/recordings/)
+/// replayed at `endpoint`: each error's type and status, each success's
+/// fields, apart from what allow.json lists. Needs boto3.
+void replay_the_aws_recording(const process_cluster& c, const std::string& endpoint) {
+    const std::string dir_name = KMS_DIFFERENTIAL_DIR;
+    const auto out = c.dir() / "differential.log";
+    const auto command = client_env() + KYTHIRA_PYTHON3 + " " + dir_name +
+                         "/kms_differential.py compare --endpoint " + endpoint + " --ca " +
+                         c.ca_path() + " --recording " + dir_name +
+                         "/recordings/aws-us-east-1.json --allow " + dir_name +
+                         "/recordings/allow.json >" + out.string() + " 2>&1";
+    const int rc = std::system(command.c_str());  // NOLINT(concurrency-mt-unsafe)
+    BOOST_TEST_MESSAGE(slurp(out));
+    BOOST_TEST(rc == 0, "the replay differs from AWS:\n" << slurp(out));
+}
+
+}  // namespace
 
 BOOST_FIXTURE_TEST_CASE(keys_made_through_any_member_are_seen_by_all, process_cluster) {
     for (std::size_t via = 0; via < 3; ++via) {
@@ -102,9 +162,7 @@ BOOST_FIXTURE_TEST_CASE(a_managed_key_is_made_once_through_any_member, process_c
 }
 
 // Task 18 (Requirement 14.2): boto3, the AWS CLI v2 and the AWS
-// Encryption SDK against the cluster, spread over its members
-// (clients/kms_clients.py). CI installs all three;
-// KYTHIRA_KMS_CLIENTS_SKIP=cli (say) leaves one out on a machine without it.
+// Encryption SDK against the cluster, spread over its members.
 BOOST_FIXTURE_TEST_CASE(aws_clients_work_against_the_cluster, process_cluster) {
     // Ready: the catalog has a leader that takes writes.
     BOOST_REQUIRE_EQUAL(call(0, "ListKeys", "{}").status, 200);
@@ -112,38 +170,13 @@ BOOST_FIXTURE_TEST_CASE(aws_clients_work_against_the_cluster, process_cluster) {
     for (std::size_t i = 0; i < 3; ++i) {
         endpoints += (i == 0 ? "" : ",") + api_url(i);
     }
-    const char* skip = std::getenv("KYTHIRA_KMS_CLIENTS_SKIP");  // NOLINT(concurrency-mt-unsafe)
-    const auto out = dir() / "clients.log";
-    const auto command =
-        std::string("AWS_ACCESS_KEY_ID=") + std::string(k_akid) +
-        " AWS_SECRET_ACCESS_KEY=" + std::string(k_secret) +
-        " AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null " + KYTHIRA_PYTHON3 +
-        " " + KMS_CLIENTS_SCRIPT + " --endpoints " + endpoints + " --ca " + ca_path() +
-        (skip != nullptr && *skip != '\0' ? " --skip " + std::string(skip) : std::string()) + " >" +
-        out.string() + " 2>&1";
-    const int rc = std::system(command.c_str());  // NOLINT(concurrency-mt-unsafe)
-    BOOST_TEST_MESSAGE(slurp(out));
-    BOOST_TEST(rc == 0, "the client suites failed:\n" << slurp(out));
+    run_client_suites(*this, endpoints);
 }
 
-// Task 18 (Requirement 14.3): the cases recorded against real AWS KMS
-// (differential/recordings/) answer alike here: each error's type and
-// status, each success's fields, apart from what allow.json lists. Needs
-// boto3, as the client suites do.
+// Task 18 (Requirement 14.3): the AWS recording answers alike here.
 BOOST_FIXTURE_TEST_CASE(differential_replay_matches_the_aws_recording, process_cluster) {
     BOOST_REQUIRE_EQUAL(call(0, "ListKeys", "{}").status, 200);
-    const std::string dir_name = KMS_DIFFERENTIAL_DIR;
-    const auto out = dir() / "differential.log";
-    const auto command =
-        std::string("AWS_ACCESS_KEY_ID=") + std::string(k_akid) +
-        " AWS_SECRET_ACCESS_KEY=" + std::string(k_secret) +
-        " AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null " + KYTHIRA_PYTHON3 +
-        " " + dir_name + "/kms_differential.py compare --endpoint " + api_url(1) + " --ca " +
-        ca_path() + " --recording " + dir_name + "/recordings/aws-us-east-1.json --allow " +
-        dir_name + "/recordings/allow.json >" + out.string() + " 2>&1";
-    const int rc = std::system(command.c_str());  // NOLINT(concurrency-mt-unsafe)
-    BOOST_TEST_MESSAGE(slurp(out));
-    BOOST_TEST(rc == 0, "the replay differs from AWS:\n" << slurp(out));
+    replay_the_aws_recording(*this, api_url(1));
 }
 
 BOOST_FIXTURE_TEST_CASE(only_members_reach_the_peer_paths, process_cluster) {
@@ -372,4 +405,125 @@ BOOST_FIXTURE_TEST_CASE(a_gateway_alone_hands_calls_to_front_ends, gateway_clust
     start(k_front_end_a);
     wait_serving(k_front_end_a);
     BOOST_TEST(await_metric(*this, k_front_end_b, "front_ends_live", 2.0));
+}
+
+// Task 7, Requirements 11.1 and 11.4 (the CI half): the KMS spec's CLI,
+// boto3 and Encryption SDK suites with every layer apart, through the
+// gateway alone, so each call crosses the gateway, a front end and the
+// data nodes.
+BOOST_FIXTURE_TEST_CASE(aws_clients_work_with_every_layer_apart, gateway_cluster) {
+    BOOST_REQUIRE_EQUAL(call(k_gateway, "ListKeys", "{}").status, 200);
+    run_client_suites(*this, api_url(k_gateway));
+}
+
+// Task 7, Requirement 11.4: the recorded AWS KMS cases answer through a
+// gateway alone as they do on a co-located member.
+BOOST_FIXTURE_TEST_CASE(the_aws_recording_replays_with_every_layer_apart, gateway_cluster) {
+    BOOST_REQUIRE_EQUAL(call(k_gateway, "ListKeys", "{}").status, 200);
+    replay_the_aws_recording(*this, api_url(k_gateway));
+}
+
+namespace {
+
+/// The regular files under `root`, links not followed, whose bytes hold
+/// `needle`, as paths relative to `root`. A directory that cannot be read
+/// fails the test: an unread file would pass the scan unseen.
+auto files_holding(const fs::path& root, std::string_view needle) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || ec) {
+            continue;
+        }
+        std::ifstream in(it->path(), std::ios::binary);
+        const std::string bytes{std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>()};
+        if (bytes.find(needle) != std::string::npos) {
+            out.push_back(fs::relative(it->path(), root).string());
+        }
+    }
+    BOOST_TEST(!ec, root << ": " << ec.message());
+    return out;
+}
+
+auto as_bytes(std::string_view s) -> std::span<const std::byte> {
+    return std::as_bytes(std::span(s.data(), s.size()));
+}
+
+auto joined(const std::vector<std::string>& v) -> std::string {
+    std::string out;
+    for (const auto& s : v) {
+        out += (out.empty() ? "" : ", ") + s;
+    }
+    return out;
+}
+
+}  // namespace
+
+// Task 8, Requirement 11.5 (and the KMS spec's Requirement 17): after a
+// workload through the gateway, no member's directory, front ends
+// included, holds a plaintext the KMS was given or a data key it handed
+// out, raw or in base64; and the HSM PIN is nowhere on the gateway or the
+// data nodes, which never read it. The catalog's description is found on
+// the data nodes, so the scan reads what they keep.
+BOOST_FIXTURE_TEST_CASE(no_plaintext_anywhere_and_no_pin_off_the_front_ends, gateway_cluster) {
+    std::random_device rd;
+    const auto tag = std::to_string(rd()) + std::to_string(rd());
+    const auto description = "kms-scan-description-" + tag;
+    const auto r = call(k_gateway, "CreateKey", R"({"Description":")" + description + R"("})");
+    BOOST_REQUIRE_MESSAGE(r.status == 200, r.status << " " << r.str("__type"));
+    const auto id = std::string(r.body.at("KeyMetadata").as_object().at("KeyId").as_string());
+
+    // Raw needles; their base64 forms are searched for too.
+    std::vector<std::string> secrets{"kms-scan-plaintext-" + tag};
+    const auto b64 = kythira::aws_json::base64_encode(as_bytes(secrets.front()));
+    const auto e = call(k_gateway, "Encrypt",
+                        R"({"KeyId":")" + id + R"(","Plaintext":")" + b64 +
+                            R"(","EncryptionContext":{"purpose":"scan"}})");
+    BOOST_REQUIRE_MESSAGE(e.status == 200, e.status << " " << e.str("__type"));
+    const auto d = call(k_gateway, "Decrypt",
+                        R"({"CiphertextBlob":")" + e.str("CiphertextBlob") +
+                            R"(","EncryptionContext":{"purpose":"scan"}})");
+    BOOST_REQUIRE_MESSAGE(d.status == 200, d.status << " " << d.str("__type"));
+    BOOST_TEST(d.str("Plaintext") == b64);
+    for (int i = 0; i < 3; ++i) {
+        const auto k =
+            call(k_gateway, "GenerateDataKey", R"({"KeyId":")" + id + R"(","KeySpec":"AES_256"})");
+        BOOST_REQUIRE_MESSAGE(k.status == 200, k.status << " " << k.str("__type"));
+        const auto key = kythira::aws_json::base64_decode(k.str("Plaintext"));
+        BOOST_REQUIRE(key.has_value() && key->size() == 32U);
+        secrets.emplace_back(reinterpret_cast<const char*>(key->data()),  // NOLINT
+                             key->size());
+        const auto back = call(k_gateway, "Decrypt",
+                               R"({"CiphertextBlob":")" + k.str("CiphertextBlob") + R"("})");
+        BOOST_REQUIRE_MESSAGE(back.status == 200, back.status << " " << back.str("__type"));
+    }
+
+    // Stopped, every member has flushed what it keeps.
+    for (std::size_t i = 0; i <= k_gateway; ++i) {
+        stop(i);
+    }
+    const auto member_dir = [&](std::size_t i) {
+        return dir() / ("node-" + std::to_string(i + 1));
+    };
+    for (std::size_t i = 0; i <= k_gateway; ++i) {
+        for (std::size_t n = 0; n < secrets.size(); ++n) {
+            const auto raw = files_holding(member_dir(i), secrets[n]);
+            BOOST_TEST(raw.empty(), "member " << i + 1 << ", secret " << n << ": " << joined(raw));
+            const auto encoded = files_holding(
+                member_dir(i), kythira::aws_json::base64_encode(as_bytes(secrets[n])));
+            BOOST_TEST(encoded.empty(),
+                       "member " << i + 1 << ", secret " << n << " in base64: " << joined(encoded));
+        }
+    }
+    for (const std::size_t i : {std::size_t{0}, std::size_t{1}, std::size_t{2}, k_gateway}) {
+        const auto pin = files_holding(member_dir(i), k_pin);
+        BOOST_TEST(pin.empty(), "member " << i + 1 << " holds the PIN: " << joined(pin));
+        BOOST_TEST(log_of(i).find("pkcs11=") == std::string::npos, "member " << i + 1);
+    }
+    bool described = false;
+    for (std::size_t i = 0; i < 3; ++i) {
+        described = described || !files_holding(member_dir(i), description).empty();
+    }
+    BOOST_TEST(described, "no data node keeps the key's description: the scan read nothing");
 }
