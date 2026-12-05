@@ -179,6 +179,16 @@ BOOST_AUTO_TEST_CASE(every_command_round_trips) {
             ._partition = {7, 1, 0}, ._owner = "w", ._token = 3, ._now_ms = 4, ._duration_ms = 5},
         s::release_lease_command{._partition = {7, 1, 0}, ._owner = "w", ._token = 3},
         commit,
+        s::trim_log_command{._topic_id = 7, ._partition = 1, ._now_ms = 9, ._retention_ms = 10},
+        s::start_replay_command{._partition = {7, 1, 0},
+                                ._owner = "w",
+                                ._token = 3,
+                                ._subscription_id = 5,
+                                ._policy_id = 11,
+                                ._start_seq = 2,
+                                ._end_seq = 8},
+        s::finish_replay_command{
+            ._partition = {7, 1, 0}, ._owner = "w", ._token = 3, ._subscription_id = 5},
     };
     BOOST_TEST(all.size() == std::variant_size_v<s::topic_command>);
     for (const auto& c : all) {
@@ -568,7 +578,7 @@ public:
         _now += static_cast<std::int64_t>(pick(30'000));
         const std::string& topic = topics[pick(topics.size())];
         const bool fifo = topic.ends_with(".fifo");
-        switch (pick(14)) {
+        switch (pick(17)) {
             case 0:
                 return create(topic, fifo, 3, 2);
             case 1:
@@ -640,6 +650,34 @@ public:
                                       ._seq = seq + 1,
                                       ._attempt = static_cast<std::uint32_t>(pick(5)),
                                       ._next_ms = _now + 1000});
+                return c;
+            }
+            case 13:
+                return s::trim_log_command{._topic_id = 1 + pick(5),
+                                           ._partition = static_cast<std::uint32_t>(pick(3)),
+                                           ._now_ms = _now,
+                                           ._retention_ms = pick(2) == 0 ? 0 : 60'000};
+            case 14:
+            case 15: {
+                s::start_replay_command c{._partition = partition(),
+                                          ._owner = worker(),
+                                          ._token = 1 + pick(20),
+                                          ._subscription_id = 1 + pick(12),
+                                          ._policy_id = pick(3),
+                                          ._start_seq = 1 + pick(4),
+                                          ._end_seq = 2 + pick(8)};
+                if (!_granted.empty()) {
+                    const auto& g = _granted[pick(_granted.size())];
+                    c._partition = g._partition;
+                    c._owner = g._owner;
+                    c._token = g._token;
+                }
+                if (pick(2) == 0) {
+                    return s::finish_replay_command{._partition = c._partition,
+                                                    ._owner = c._owner,
+                                                    ._token = c._token,
+                                                    ._subscription_id = c._subscription_id};
+                }
                 return c;
             }
             default:
@@ -843,4 +881,133 @@ BOOST_AUTO_TEST_CASE(a_snapshot_naming_a_missing_segment_needs_a_fetcher) {
     bare.restore_from_snapshot(snap, 2);
     BOOST_TEST(bare.find_topic(account, "t")->_id == 1U);
     BOOST_CHECK_THROW(bare.restore_from_snapshot({std::byte{9}}, 3), s::sns_codec_error);
+}
+
+// ---- trimming and replays (task 8) ----------------------------------------
+
+namespace {
+
+/// A replica with one FIFO topic, one subscription, a lease, and `n`
+/// messages a second apart from t = 10 s, rolled into small segments.
+struct archive_fixture {
+    replica r;
+    std::uint64_t topic = 0;
+    std::uint64_t sub = 0;
+    s::delivery_partition dp{};
+    std::uint64_t token = 0;
+
+    explicit archive_fixture(int n) {
+        topic = r.run(create("a.fifo", true))._id;
+        sub = r.run(subscribe("a.fifo", "sqs", "q"))._id;
+        dp = {._topic_id = topic, ._partition = 0, ._bucket = 0};
+        token = r.run(s::acquire_lease_command{
+                          ._partition = dp, ._owner = "w", ._now_ms = 0, ._duration_ms = 1'000'000})
+                    ._id;
+        for (int i = 1; i <= n; ++i) {
+            const auto id = "m" + std::to_string(i);
+            auto c = publish_one("a.fifo", id, 10'000 + i * 1000, "g", id);
+            c._entries[0]._payload = bytes_of(std::string(300, 'x'));
+            BOOST_REQUIRE(r.run(c)._status == s::apply_status::ok);
+        }
+    }
+
+    auto commit_cursor(std::uint64_t seq) -> s::apply_status {
+        s::commit_delivery_command c{._partition = dp, ._owner = "w", ._token = token};
+        c._cursors = {{._subscription_id = sub, ._seq = seq}};
+        return r.run(c)._status;
+    }
+
+    [[nodiscard]] auto first_retained() const -> std::uint64_t {
+        const auto log = log_of(r, topic, 0);
+        return log.empty() ? 0 : log.front()._seq;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(trims_only_what_every_subscription_passed) {
+    archive_fixture f(60);
+    const auto sealed = f.r._sm->partition(f.topic, 0)->_sealed;
+    BOOST_REQUIRE_GE(sealed.size(), 3U);
+    // Nothing delivered: nothing trimmed.
+    BOOST_TEST(f.r.run(s::trim_log_command{._topic_id = f.topic, ._now_ms = 1'000'000})._id == 0U);
+    BOOST_TEST(f.first_retained() == 1U);
+
+    // Delivered past the second sealed segment: the first two go.
+    BOOST_TEST(f.commit_cursor(sealed[1]._last_seq) == s::apply_status::ok);
+    // A waiting retry inside the second segment holds it back.
+    s::commit_delivery_command retry{._partition = f.dp, ._owner = "w", ._token = f.token};
+    retry._retries = {{._subscription_id = f.sub, ._seq = sealed[1]._first_seq, ._attempt = 1}};
+    BOOST_TEST(f.r.run(retry)._status == s::apply_status::ok);
+    auto r = f.r.run(s::trim_log_command{._topic_id = f.topic, ._now_ms = 1'000'000});
+    BOOST_TEST(r._id == sealed[0]._last_seq + 1);
+    BOOST_TEST(f.first_retained() == sealed[1]._first_seq);
+
+    s::commit_delivery_command clear{._partition = f.dp, ._owner = "w", ._token = f.token};
+    clear._cleared = {{._subscription_id = f.sub, ._seq = sealed[1]._first_seq}};
+    BOOST_TEST(f.r.run(clear)._status == s::apply_status::ok);
+    // An archive policy keeps what is younger than its retention.
+    r = f.r.run(s::trim_log_command{._topic_id = f.topic,
+                                    ._now_ms = sealed[1]._last_timestamp_ms + 500,
+                                    ._retention_ms = 1000});
+    BOOST_TEST(r._id == 0U);
+    r = f.r.run(s::trim_log_command{._topic_id = f.topic,
+                                    ._now_ms = sealed[1]._last_timestamp_ms + 1000,
+                                    ._retention_ms = 1000});
+    BOOST_TEST(r._id == sealed[1]._last_seq + 1);
+    BOOST_TEST(f.first_retained() == sealed[2]._first_seq);
+    BOOST_TEST((f.r._sm->partition(f.topic, 0)->_sealed.front() == sealed[2]));
+}
+
+BOOST_AUTO_TEST_CASE(replays_rewind_and_resume_where_they_were) {
+    archive_fixture f(20);
+    BOOST_TEST(f.commit_cursor(15) == s::apply_status::ok);
+    s::commit_delivery_command retry{._partition = f.dp, ._owner = "w", ._token = f.token};
+    retry._retries = {{._subscription_id = f.sub, ._seq = 12, ._attempt = 1},
+                      {._subscription_id = f.sub, ._seq = 3, ._attempt = 1}};
+    BOOST_TEST(f.r.run(retry)._status == s::apply_status::ok);
+
+    s::start_replay_command start{._partition = f.dp,
+                                  ._owner = "w",
+                                  ._token = f.token,
+                                  ._subscription_id = f.sub,
+                                  ._policy_id = 42,
+                                  ._start_seq = 5,
+                                  ._end_seq = 10};
+    BOOST_TEST(f.r.run(start)._status == s::apply_status::ok);
+    BOOST_TEST(f.r._sm->cursor(f.sub, 0) == 4U);
+    // The retry inside the replayed range goes; the one before stays.
+    const auto retries = f.r._sm->retries_of(f.sub, 0);
+    BOOST_REQUIRE_EQUAL(retries.size(), 1U);
+    BOOST_TEST(retries[0].first == 3U);
+    const auto* rp = f.r._sm->replay(f.sub, 0);
+    BOOST_REQUIRE(rp != nullptr);
+    BOOST_TEST(rp->_resume_seq == 15U);
+    BOOST_TEST(!rp->_done);
+
+    // A replay survives a snapshot.
+    sm_type copy;
+    copy.restore_from_snapshot(f.r._sm->get_state(), 1);
+    BOOST_REQUIRE(copy.replay(f.sub, 0) != nullptr);
+    BOOST_TEST((*copy.replay(f.sub, 0) == *rp));
+
+    BOOST_TEST(f.commit_cursor(10) == s::apply_status::ok);
+    BOOST_TEST(
+        f.r
+            .run(s::finish_replay_command{
+                ._partition = f.dp, ._owner = "w", ._token = f.token, ._subscription_id = f.sub})
+            ._status == s::apply_status::ok);
+    BOOST_TEST(f.r._sm->cursor(f.sub, 0) == 15U);
+    BOOST_TEST(f.r._sm->replay(f.sub, 0)->_done);
+
+    // Bad ranges and stale tokens are refused.
+    start._end_seq = 21;
+    BOOST_TEST(f.r.run(start)._status == s::apply_status::invalid_parameter);
+    start._end_seq = 10;
+    start._token = f.token + 100;
+    BOOST_TEST(f.r.run(start)._status == s::apply_status::lease_lost);
+    // Unsubscribing drops the replay.
+    BOOST_TEST(f.r.run(s::unsubscribe_command{._subscription_id = f.sub})._status ==
+               s::apply_status::ok);
+    BOOST_TEST(f.r._sm->replay(f.sub, 0) == nullptr);
 }
