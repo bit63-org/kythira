@@ -80,3 +80,15 @@ config REDIS_GATEWAY_ENGINE
 	  file mode. With REDIS_GATEWAY_TRANSACTIONS the transaction state
 	  lives in the database too. See .kiro/specs/persistent-state-machine/
 	  task 7 and doc/persistent_state_machines.md.
+
+config REDIS_GATEWAY_BLOCKING
+	bool "Blocking list commands in redis_gateway_node (BLPOP, BRPOP, BLMOVE, ...)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Accepts BLPOP, BRPOP, BLMOVE, BRPOPLPUSH and BLMPOP: a client
+	  that finds its lists empty is parked until a push or its timeout,
+	  woken through a key watch it registers with each key's group
+	  leader. Nothing changes on disk or in the log; off, the commands
+	  answer as unknown. See .kiro/specs/redis-general-data-types/
+	  task 24 and doc/redis-gateway.md.

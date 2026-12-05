@@ -73,14 +73,18 @@ endfunction()
 # state machine for cross-shard transactions (.kiro/specs/
 # multi-raft-transactions/ task 9), CONFIG_REDIS_GATEWAY_SNAPSHOT_ISOLATION
 # adds a multi-versioned KV and a timestamp oracle group (task 14), each
-# off unless Kconfig turns it on explicitly; IAM and the engine stack as
-# above.
+# off unless Kconfig turns it on explicitly; CONFIG_REDIS_GATEWAY_BLOCKING
+# (on by default) accepts the blocking list commands (redis-general-data-
+# types task 24); IAM and the engine stack as above.
 function(_kythira_redis_gateway_kconfig target scope)
     if(KCONFIG_REDIS_GATEWAY_TRANSACTIONS)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_TRANSACTIONS)
     endif()
     if(KCONFIG_REDIS_GATEWAY_SNAPSHOT_ISOLATION)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION)
+    endif()
+    if(KCONFIG_REDIS_GATEWAY_BLOCKING)
+        target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_BLOCKING)
     endif()
     if(_REDIS_GATEWAY_IAM)
         target_sources(${target} PRIVATE iam_auth.cpp)

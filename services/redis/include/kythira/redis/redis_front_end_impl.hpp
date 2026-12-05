@@ -690,6 +690,11 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
             if (result != nullptr) {
                 *result = std::move(applied);
             }
+            // A write committed here, so this node led the group: wake the
+            // front ends watching its keys (task 24).
+            if (_watched_keys.load(std::memory_order_relaxed) != 0 && !_data.remote_for(key)) {
+                note_written(keys != nullptr ? *keys : std::vector<std::string>{key});
+            }
             return true;
         } catch (const key_locked_exception<std::string>& e) {
             if (attempt == 0 && resolve_lock(e.key(), e.holder(), e.primary())) {
@@ -1292,6 +1297,10 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         return handle_internal_cursor(s, cmd);
     }
     if (const auto* info = find_redis_command(upper);
+        info != nullptr && redis_blocking::is_blocking(static_cast<redis_command_id>(info->id))) {
+        return handle_blocking(s, static_cast<redis_command_id>(info->id), cmd);
+    }
+    if (const auto* info = find_redis_command(upper);
         info != nullptr &&
         (info->group == "hash" || info->group == "set" || info->group == "list") &&
         info->status == redis_command_status::shipped) {
@@ -1811,7 +1820,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
         section("Clients");
         out << "connected_clients:" << _stats._connections_current.load() << "\r\n"
             << "maxclients:" << _config._max_clients << "\r\n"
-            << "rejected_connections:" << _stats._connections_rejected.load() << "\r\n";
+            << "rejected_connections:" << _stats._connections_rejected.load() << "\r\n"
+            << "blocked_clients:" << _stats._blocked_clients.load() << "\r\n";
     }
     if (wanted("memory", true)) {
         section("Memory");
@@ -1837,7 +1847,11 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_forwards:" << _stats._forwards.load() << "\r\n"
             << "kythira_forward_failures:" << _stats._forward_failures.load() << "\r\n"
             << "kythira_shed:" << _stats._shed.load() << "\r\n"
-            << "kythira_output_stalls:" << _stats._output_stalls.load() << "\r\n";
+            << "kythira_output_stalls:" << _stats._output_stalls.load() << "\r\n"
+            << "kythira_blocked_total:" << _stats._blocked_total.load() << "\r\n"
+            << "kythira_block_timeouts:" << _stats._block_timeouts.load() << "\r\n"
+            << "kythira_block_wakes_sent:" << _stats._block_wakes_sent.load() << "\r\n"
+            << "kythira_block_wakes_received:" << _stats._block_wakes_received.load() << "\r\n";
         if (_cache_hooks._advisory || _cache_hooks._write_refusal) {
             out << "kythira_space_refusals:" << _stats._space_refusals.load() << "\r\n"
                 << "kythira_advisories_sent:" << _stats._advisories_sent.load() << "\r\n"
@@ -2319,7 +2333,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
                 if (!f.wait(left())) {
                     throw std::runtime_error("redis gateway: transaction op timed out");
                 }
-                return std::move(f).get();
+                auto applied = std::move(f).get();
+                note_written(keys);
+                return applied;
             } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
                 hint = e.leader_hint();
             } catch (const unknown_shard_exception<group_id_type>&) {
@@ -2862,7 +2878,9 @@ auto redis_front_end<Host, Logger, Metrics>::queue_in_multi(session& s, std::str
     const bool queueable =
         keyed_group && info->status == redis_command_status::shipped &&
         (info->flags & redis_command_flag::no_multi) == 0 &&
-        (info->flags & redis_command_flag::blocking) == 0 &&
+        // A blocking command runs without blocking at EXEC (task 24,
+        // Requirement 27.5), where the build accepts it at all.
+        ((info->flags & redis_command_flag::blocking) == 0 || _config._blocking) &&
         (info->first_key > 0 || (info->flags & redis_command_flag::movablekeys) != 0) &&
         !k_string_only_store;
     if (!queueable) {
@@ -3198,7 +3216,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
                 if (!f.wait(_config._command_timeout)) {
                     return s._writer.error("ERR timeout submitting to shard, retry");
                 }
-                return s._writer.bulk(std::span<const std::byte>(std::move(f).get()));
+                auto applied = std::move(f).get();
+                note_written(keys);
+                return s._writer.bulk(std::span<const std::byte>(applied));
             } catch (
                 const shard_epoch_mismatch_exception<group_id_type, std::string, node_id_type>& e) {
                 return s._writer.error(std::string("KYTHIRA.MOVED ") + e.what());
@@ -3346,6 +3366,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
         return s._writer.error("LOADING Kythira is loading the dataset in memory");
     }
     const auto sub = resp_to_upper(cmd._argv[1]);
+    if (sub == "WATCH" || sub == "WOKEN") {
+        return handle_block_data(s, cmd);
+    }
     if (sub == "ROUTE" || sub == "ROUTES") {
         if (cmd._argv.size() != 3) {
             return s._writer.error("ERR wrong number of arguments for 'kythira.data' command");
@@ -3437,6 +3460,7 @@ auto redis_front_end<Host, Logger, Metrics>::data_propose(const resp_command& cm
             return redis_data_wire::encode_propose_status(propose_status::timeout);
         }
         const auto result = std::move(f).get();
+        note_written_entry(redis_gateway_detail::to_bytes(cmd._argv[5]));
         return redis_data_wire::encode_propose_ok(
             std::string_view(reinterpret_cast<const char*>(result.data()), result.size()));
     } catch (const shard_epoch_mismatch_exception<group_id_type, std::string, node_id_type>& e) {
@@ -6891,6 +6915,472 @@ auto redis_front_end<Host, Logger, Metrics>::handle_slowlog(session& s, const re
     }
     return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
                            cmd._argv[1] + "'. Try SLOWLOG HELP.");
+}
+
+// ── blocking list commands (redis-general-data-types task 24) ──────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_blocking(session& s, redis_command_id id,
+                                                             const resp_command& cmd)
+    -> std::string {
+    if (!_config._blocking) {
+        // CONFIG_REDIS_GATEWAY_BLOCKING=n: as any command this build lacks.
+        std::string args;
+        for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
+            args += "'" + cmd._argv[i].substr(0, 32) + "' ";
+        }
+        return s._writer.error("ERR unknown command '" + cmd._argv[0] +
+                               "', with args beginning with: " + args);
+    }
+    auto parsed = redis_blocking::parse(id, cmd._argv);
+    if (const auto* e = std::get_if<std::string>(&parsed)) {
+        return s._writer.error(*e);
+    }
+    auto& r = std::get<redis_blocking::request>(parsed);
+    const auto upper = resp_to_upper(cmd._argv[0]);
+    {
+        std::vector<std::string_view> keys(r._keys.begin(), r._keys.end());
+        if (auto e = authorize(s, upper, keys, redis_key_access::read | redis_key_access::write)) {
+            return *e;
+        }
+    }
+    auto [result, reply] = block_attempt(s, r);
+    using redis_blocking::attempt_result;
+    if (result == attempt_result::served || result == attempt_result::final_error) {
+        return reply;
+    }
+    if (s._txn_view != nullptr) {
+        // Inside MULTI a blocking command never blocks (Requirement 27.5).
+        if (result == attempt_result::transient) {
+            return reply;
+        }
+        return r._null_array ? s._writer.null_array() : s._writer.null();
+    }
+    if (!s._can_block) {
+        // A KYTHIRA.CALL from a gateway without a front end: that gateway
+        // owns the connection, and parking it there is task 24b.
+        return s._writer.error(
+            "ERR blocking commands need a front end on the client's gateway "
+            "(KYTHIRA_REDIS_ROLES with front_end)");
+    }
+    auto client = std::make_shared<blocked_client>();
+    client->_session = &s;
+    client->_request = std::move(r);
+    s._block = std::move(client);
+    return {};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::block_attempt(session& s,
+                                                           const redis_blocking::request& r)
+    -> std::pair<redis_blocking::attempt_result, std::string> {
+    using redis_blocking::attempt_result;
+    std::optional<std::string> transient;
+    for (const auto& argv : r._attempts) {
+        const auto* info = find_redis_command(argv[0]);
+        if (info == nullptr) {
+            return {attempt_result::final_error, s._writer.error("ERR internal error")};
+        }
+        resp_command c;
+        c._argv = argv;
+        auto reply = handle_collection(s, *info, c);
+        switch (redis_blocking::classify(reply)) {
+            case attempt_result::empty:
+                continue;
+            case attempt_result::transient:
+                if (!transient) {
+                    transient = std::move(reply);
+                }
+                continue;
+            case attempt_result::final_error:
+                return {attempt_result::final_error, std::move(reply)};
+            case attempt_result::served:
+                if (r._wrap_key) {
+                    reply = "*2\r\n" + s._writer.bulk(argv[1]) + reply;
+                }
+                return {attempt_result::served, std::move(reply)};
+        }
+    }
+    if (transient) {
+        return {attempt_result::transient, std::move(*transient)};
+    }
+    return {attempt_result::empty, {}};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::park(std::shared_ptr<blocked_client> client) -> void {
+    const auto now = redis_blocking::clock::now();
+    std::optional<redis_blocking::clock::time_point> deadline;
+    if (client->_request._timeout.count() > 0) {
+        deadline = now + client->_request._timeout;
+    }
+    std::unique_lock lock(_block_mu);
+    if (_block_stop || !_block_thread.joinable()) {
+        lock.unlock();
+        // Stopping: answer as a timeout would, so the connection moves on.
+        auto resume = std::move(client->_resume);
+        auto& w = client->_session->_writer;
+        resume(client->_request._null_array ? w.null_array() : w.null());
+        return;
+    }
+    const auto keys = client->_request._keys;
+    const auto id = _waiters.add(keys, deadline, std::move(client));
+    // Once its watches are up, try once more: a push between the first try
+    // and the watch's registration would otherwise wake nobody.
+    _block_retry[id] = now;
+    ++_stats._blocked_clients;
+    ++_stats._blocked_total;
+    _block_cv.notify_all();
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_block_data(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto sub = resp_to_upper(cmd._argv[1]);
+    if (sub == "WOKEN") {
+        ++_stats._block_wakes_received;
+        std::lock_guard lock(_block_mu);
+        for (std::size_t i = 2; i < cmd._argv.size(); ++i) {
+            _woken_keys.push_back(cmd._argv[i]);
+        }
+        _block_cv.notify_all();
+        return s._writer.simple_string("OK");
+    }
+    // WATCH <key> <lease-ms> <endpoint>
+    if (cmd._argv.size() != 5) {
+        return s._writer.error("ERR wrong number of arguments for 'kythira.data watch'");
+    }
+    std::uint64_t lease_ms = 0;
+    const auto& l = cmd._argv[3];
+    if (std::from_chars(l.data(), l.data() + l.size(), lease_ms).ec != std::errc{} ||
+        lease_ms == 0 || lease_ms > 3600000) {
+        return s._writer.error("ERR malformed lease for 'kythira.data watch'");
+    }
+    const auto& key = cmd._argv[2];
+    redis_data_status status{};
+    std::optional<node_id_type> leader;
+    auto* node = _data.local().replica_for(key, status, leader);
+    if (node == nullptr || !node->is_leader()) {
+        return s._writer.error("ERR not the leader of the key's group, retry");
+    }
+    std::lock_guard lock(_block_mu);
+    _watches.watch(key, cmd._argv[4],
+                   redis_blocking::clock::now() + std::chrono::milliseconds{lease_ms});
+    _watched_keys = _watches.size();
+    return s._writer.simple_string("OK");
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::note_written(const std::vector<std::string>& keys)
+    -> void {
+    if (_watched_keys.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard lock(_block_mu);
+    auto woken = _watches.woken(keys, redis_blocking::clock::now());
+    _watched_keys = _watches.size();
+    if (woken.empty()) {
+        return;
+    }
+    for (auto& [endpoint, ks] : woken) {
+        _wakes_to_send.emplace_back(endpoint, std::move(ks));
+    }
+    _block_cv.notify_all();
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vector<std::byte>& entry)
+    -> void {
+    if (_watched_keys.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::vector<std::string> keys;
+    try {
+        if (peek_redis_kv_opcode(entry) == redis_kv_opcode::exec) {
+            const auto record = decode_redis_kv_v3_command(entry);
+            if (const auto* exec = std::get_if<redis_kv_exec_command>(&record)) {
+                keys =
+                    redis_exec_keys(static_cast<redis_command_id>(exec->_command_id), exec->_args);
+            }
+        }
+        if (keys.empty()) {
+            keys.push_back(redis_kv_command_key(entry));
+        }
+    } catch (const std::exception&) {
+        return;  // not an entry naming keys
+    }
+    note_written(keys);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::block_endpoint() -> std::optional<std::string> {
+    if (_resolver) {
+        if (auto e = _resolver(_data.self())) {
+            return e;
+        }
+    }
+    if (!_config._advertise_address.empty()) {
+        return _config._advertise_address;
+    }
+    return _data.address_of(_data.self());
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_blocking() -> void {
+    if (!_config._blocking) {
+        return;
+    }
+    std::lock_guard lock(_block_mu);
+    if (_block_thread.joinable()) {
+        return;
+    }
+    _block_stop = false;
+    _block_thread = std::thread([this] { blocking_loop(); });
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_blocking() -> void {
+    {
+        std::lock_guard lock(_block_mu);
+        _block_stop = true;
+    }
+    _block_cv.notify_all();
+    if (_block_thread.joinable()) {
+        _block_thread.join();
+    }
+    std::lock_guard lock(_block_mu);
+    // The connections are closing: drop each client, and the reference its
+    // resume function holds to its connection.
+    for (auto id : _waiters.ids()) {
+        if (auto c = _waiters.remove(id)) {
+            (*c)->_resume = nullptr;
+            --_stats._blocked_clients;
+        }
+    }
+    _block_retry.clear();
+    _watch_regs.clear();
+    _watch_failed.clear();
+    _woken_keys.clear();
+    _wakes_to_send.clear();
+    _watches.clear();
+    _watched_keys = 0;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::send_watch(const std::string& key,
+                                                        const node_id_type& leader) -> bool {
+    const auto endpoint = block_endpoint();
+    if (!endpoint) {
+        return false;
+    }
+    const auto lease = _config._block_watch_lease;
+    if (leader == _data.self() && !_data.remote_for(key)) {
+        redis_data_status status{};
+        std::optional<node_id_type> hint;
+        auto* node = _data.local().replica_for(key, status, hint);
+        if (node == nullptr || !node->is_leader()) {
+            return false;
+        }
+        std::lock_guard lock(_block_mu);
+        _watches.watch(key, *endpoint, redis_blocking::clock::now() + lease);
+        _watched_keys = _watches.size();
+        return true;
+    }
+    if (!can_call_peers()) {
+        return false;
+    }
+    const auto to = forward_endpoint(leader);
+    if (!to) {
+        return false;
+    }
+    auto r = exchange({"KYTHIRA.DATA", "WATCH", key, std::to_string(lease.count()), *endpoint}, *to,
+                      std::chrono::milliseconds{1000});
+    return r._kind == exchange_result::kind::answered && r._reply.rfind("+OK", 0) == 0;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::serve_blocked(std::uint64_t id)
+    -> std::optional<bool> {
+    std::shared_ptr<blocked_client> c;
+    {
+        std::lock_guard lock(_block_mu);
+        auto* w = _waiters.find(id);
+        if (w == nullptr) {
+            return std::nullopt;  // answered already
+        }
+        c = w->_payload;
+        _block_retry.erase(id);
+    }
+    if (c->_gone.load()) {
+        return std::nullopt;
+    }
+    auto [result, reply] = block_attempt(*c->_session, c->_request);
+    using redis_blocking::attempt_result;
+    if (result == attempt_result::empty) {
+        return false;
+    }
+    if (result == attempt_result::transient) {
+        std::lock_guard lock(_block_mu);
+        if (_waiters.find(id) != nullptr) {
+            _block_retry[id] = redis_blocking::clock::now() + std::chrono::milliseconds{100};
+        }
+        return false;
+    }
+    {
+        std::lock_guard lock(_block_mu);
+        (void)_waiters.remove(id);
+    }
+    --_stats._blocked_clients;
+    auto resume = std::move(c->_resume);
+    c->_resume = nullptr;
+    if (resume) {
+        resume(std::move(reply));
+    }
+    return true;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::blocking_loop() -> void {
+    using namespace std::chrono_literals;
+    using redis_blocking::clock;
+    const auto renew_every = std::max<clock::duration>(_config._block_watch_lease / 3, 50ms);
+    std::unique_lock lock(_block_mu);
+    while (!_block_stop) {
+        _block_cv.wait_for(lock, _waiters.empty() ? 200ms : 20ms, [this] {
+            return _block_stop || !_wakes_to_send.empty() || !_woken_keys.empty();
+        });
+        if (_block_stop) {
+            break;
+        }
+        const auto now = clock::now();
+        auto sends = std::exchange(_wakes_to_send, {});
+        auto woken = std::exchange(_woken_keys, {});
+        // Clients whose connection closed, and those whose time is up.
+        std::vector<std::shared_ptr<blocked_client>> gone;
+        std::vector<std::shared_ptr<blocked_client>> timed_out;
+        for (auto id : _waiters.ids()) {
+            if (_waiters.find(id)->_payload->_gone.load()) {
+                gone.push_back(*_waiters.remove(id));
+                _block_retry.erase(id);
+            }
+        }
+        for (auto id : _waiters.expired(now)) {
+            timed_out.push_back(*_waiters.remove(id));
+            _block_retry.erase(id);
+        }
+        // The watches to (re)register: a key nobody had registered, whose
+        // group has a new leader, or whose renewal is due. The leader is
+        // read outside the lock.
+        const auto keys = _waiters.keys();
+        std::erase_if(_watch_regs, [&](const auto& r) {
+            return !std::binary_search(keys.begin(), keys.end(), r.first);
+        });
+        std::erase_if(_watch_failed, [&](const auto& r) {
+            return !std::binary_search(keys.begin(), keys.end(), r.first);
+        });
+        const auto regs = _watch_regs;
+        const auto failed = _watch_failed;
+        lock.unlock();
+
+        const auto self_endpoint = block_endpoint();
+        std::vector<std::string> self_woken;
+        for (auto& [endpoint, ks] : sends) {
+            if (self_endpoint && endpoint == *self_endpoint) {
+                self_woken.insert(self_woken.end(), ks.begin(), ks.end());
+                continue;
+            }
+            if (!can_call_peers()) {
+                continue;
+            }
+            std::vector<std::string> argv{"KYTHIRA.DATA", "WOKEN"};
+            argv.insert(argv.end(), ks.begin(), ks.end());
+            (void)exchange(argv, endpoint, std::chrono::milliseconds{500});
+            ++_stats._block_wakes_sent;
+        }
+        for (auto& c : gone) {
+            c->_resume = nullptr;
+            --_stats._blocked_clients;
+        }
+        for (auto& c : timed_out) {
+            auto& w = c->_session->_writer;
+            auto reply = c->_request._null_array ? w.null_array() : w.null();
+            auto resume = std::move(c->_resume);
+            c->_resume = nullptr;
+            --_stats._blocked_clients;
+            ++_stats._block_timeouts;
+            if (resume) {
+                resume(std::move(reply));
+            }
+        }
+        std::vector<std::pair<std::string, watch_registration>> registered;
+        std::vector<std::string> unregistered;
+        for (const auto& key : keys) {
+            const auto leader = _data.leader_of(key);
+            if (!leader) {
+                unregistered.push_back(key);
+                continue;
+            }
+            auto it = regs.find(key);
+            const bool moved = it == regs.end() || it->second._leader != *leader;
+            const bool due = it != regs.end() && now - it->second._renewed >= renew_every;
+            if (!moved && !due) {
+                continue;
+            }
+            if (auto f = failed.find(key); f != failed.end() && now - f->second < 200ms) {
+                continue;
+            }
+            if (send_watch(key, *leader)) {
+                registered.emplace_back(key, watch_registration{*leader, now});
+            } else {
+                unregistered.push_back(key);
+            }
+        }
+
+        lock.lock();
+        for (auto& [key, reg] : registered) {
+            _watch_regs[key] = reg;
+            _watch_failed.erase(key);
+            // A new leader's table was empty until now: a push in that gap
+            // woke nobody, so every client on the key tries again.
+            for (auto id : _waiters.on_key(key)) {
+                _block_retry.try_emplace(id, now);
+            }
+        }
+        for (auto& key : unregistered) {
+            _watch_regs.erase(key);
+            _watch_failed[key] = now;
+        }
+        woken.insert(woken.end(), self_woken.begin(), self_woken.end());
+        // Woken keys first, each key's clients oldest first; a pop that
+        // finds the list empty ends that key's turn.
+        std::vector<std::vector<std::uint64_t>> turns;
+        std::set<std::string> seen;
+        for (const auto& key : woken) {
+            if (seen.insert(key).second) {
+                turns.push_back(_waiters.on_key(key));
+            }
+        }
+        std::vector<std::uint64_t> retries;
+        for (const auto& [id, at] : _block_retry) {
+            if (at <= now) {
+                retries.push_back(id);
+            }
+        }
+        lock.unlock();
+        for (const auto& turn : turns) {
+            for (auto id : turn) {
+                // Still waiting (it found nothing): later clients of this
+                // turn would find nothing either.
+                if (const auto served = serve_blocked(id); served.has_value() && !*served) {
+                    break;
+                }
+            }
+        }
+        for (auto id : retries) {
+            (void)serve_blocked(id);
+        }
+        lock.lock();
+    }
 }
 
 }  // namespace kythira

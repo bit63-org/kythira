@@ -5,6 +5,17 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (November 30, 2026)
 
+- **Redis blocking list commands.** `BLPOP`, `BRPOP`, `BLMOVE`,
+  `BRPOPLPUSH` and `BLMPOP` work, with Redis's timeouts. A client that
+  finds its lists empty is parked; its front end watches the keys at their
+  groups' leaders, which wake it on a push, and clients on one front end
+  are served in arrival order. A leader change re-registers the watches
+  and retries the pop, so a push is never lost (tested by cutting off a
+  group's leader with six clients blocked). Inside `MULTI` they do not
+  block. On by default with `CONFIG_REDIS_GATEWAY_BLOCKING`
+  (`.kiro/specs/redis-general-data-types/` task 24). See
+  `doc/redis-gateway.md`, "Blocking list commands".
+
 - **The Redis module has a catalog group.** `KYTHIRA.FORMAT UPGRADE 4`
   founds one small Raft group on the data nodes that holds the module's
   cluster-wide state, starting with cluster settings (`KYTHIRA.CATALOG
