@@ -41,6 +41,7 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_transports.hpp` | the clients behind the targets: HTTP/HTTPS POST, SigV4 `SendMessage` to real or Kythira SQS, SMTP with STARTTLS and AUTH PLAIN | 6 |
 | `include/kythira/sns/sns_signing.hpp` | message signatures v1 and v2, generated keys, the keyring with its rotation overlap, and the certificate route | 7 |
 | `doc/signatures.md` | what is signed, where certificates are served, rotation, and pointing validators at a Kythira host | 7 |
+| `include/kythira/sns/sns_sse.hpp` | server-side encryption: sealing in the front end under `kms_key_provider` data keys, opening in delivery | 8 |
 | `cmd/sns_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the daemon serves the handlers | 1 |
 
 ## Upgrading the model
