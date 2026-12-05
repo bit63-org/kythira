@@ -32,8 +32,9 @@
 /// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
-/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | the layers this node runs: `gateway` with `front_end` serves the API, `data` holds a replica and delivers (`doc/configuration.md`) |
+/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica and delivers (`doc/configuration.md`) |
 /// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end without the `data` role |
+/// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -87,6 +88,7 @@ struct sns_node_options {
     std::string _forward_secret;
     layers::role_set _roles{layers::role::gateway, layers::role::front_end, layers::role::data};
     std::vector<std::string> _data_endpoints;
+    std::vector<std::string> _front_end_endpoints;
     std::string _identity_cluster = "default";
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
@@ -303,27 +305,36 @@ namespace node_options_detail {
                 "KYTHIRA_SNS_ROLES must name at least one of gateway, front_end, "
                 "data");
         }
-        // Until gateways hand requests to front ends, the two go together:
-        // a gateway alone would have nothing to serve, and a front end
-        // alone no client to serve.
-        if (o._roles.has(layers::role::gateway) != o._roles.has(layers::role::front_end)) {
-            return std::string("KYTHIRA_SNS_ROLES: gateway and front_end go together for now");
-        }
     }
-    for (const auto& url : split_list(get_or("SNS_DATA_ENDPOINTS", ""))) {
-        if (!is_base_url(url)) {
-            return std::string(
-                "SNS_DATA_ENDPOINTS items must be scheme://host:port with no trailing slash");
+    for (const auto* name : {"SNS_DATA_ENDPOINTS", "SNS_FRONT_END_ENDPOINTS"}) {
+        auto& into = std::string_view(name) == "SNS_DATA_ENDPOINTS" ? o._data_endpoints
+                                                                    : o._front_end_endpoints;
+        for (const auto& url : split_list(get_or(name, ""))) {
+            if (!is_base_url(url)) {
+                return std::string(name) +
+                       " items must be scheme://host:port with no trailing slash";
+            }
+            into.push_back(url);
         }
-        o._data_endpoints.push_back(url);
     }
     if (o.has(layers::role::front_end) && !o.has(layers::role::data) && o._data_endpoints.empty()) {
         return std::string("SNS_DATA_ENDPOINTS is required by a front end without the data role");
+    }
+    if (o.has(layers::role::gateway) && !o.has(layers::role::front_end) &&
+        o._front_end_endpoints.empty()) {
+        return std::string(
+            "SNS_FRONT_END_ENDPOINTS is required by a gateway without the front_end role");
     }
     if (!o.has(layers::role::data) && o._forward_secret.empty()) {
         return std::string(
             "SNS_FORWARD_SECRET is required without the data role: every call to the data "
             "layer is signed with it");
+    }
+    if (o.has(layers::role::gateway) != o.has(layers::role::front_end) &&
+        o._forward_secret.empty()) {
+        return std::string(
+            "SNS_FORWARD_SECRET is required when gateways and front ends run apart: a gateway's "
+            "calls to a front end are signed with it");
     }
     o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);
     if (o._identity_cluster.empty() || o._identity_cluster.size() > 128 ||
