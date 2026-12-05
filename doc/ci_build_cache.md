@@ -302,7 +302,9 @@ stays in service for every job that is not on that runner.
 
 | Job | Runner | Cache |
 |---|---|---|
-| x86-64, push / schedule / dispatch / same-repo PR | `bit63` | kythira cache |
+| x86-64, push to main | `bit63` | kythira cache, and writes the bucket |
+| x86-64, schedule / dispatch / same-repo PR, bit63 has room | `bit63` | kythira cache |
+| x86-64, schedule / dispatch / same-repo PR, bit63 busy | `ubuntu-24.04` | OCI bucket (PR: create-only key) |
 | x86-64, pull request from a fork | `ubuntu-24.04` | OCI, no secrets (off) |
 | x86-64, rootless Podman legs (see below) | `ubuntu-24.04` | OCI bucket |
 | arm64 | `ubuntu-24.04-arm` | OCI bucket |
@@ -316,7 +318,10 @@ runner executes whatever a pull request's workflow says. Every x86-64
 runs-on: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
 ```
 
-so a fork's pull request always lands on a GitHub-hosted runner.
+so a fork's pull request always lands on a GitHub-hosted runner. The
+runner picker ([ci_runner_pools.md](ci_runner_pools.md)) puts its own
+choice in front of that expression for same-repository pull requests and
+background runs, and only ever picks between `bit63` and `ubuntu-24.04`.
 
 **Runner image.** The scale set runs the stock `actions-runner` image,
 which lacks most of what GitHub's `ubuntu-24.04` image ships. Every x86-64
@@ -368,9 +373,16 @@ secret) it warns and falls back to the bucket, so the cache is
 still never a build dependency. With the kythira cache selected:
 
 - sccache uses its WebDAV backend (`SCCACHE_WEBDAV_*`), at `<url>/sccache`,
-  and behind it the bucket's `sccache/` with the read-only key, through
-  sccache's multi-level chain (`SCCACHE_MULTILEVEL_CHAIN=webdav,s3`). The
-  bucket level is never written. Pull requests only read the kythira
+  and behind it the bucket's `sccache/`, through sccache's multi-level
+  chain (`SCCACHE_MULTILEVEL_CHAIN=webdav,s3`). Main writes that bucket
+  level with the read-write key; every other job reads it with the
+  read-only key. Main has to: pull requests overflow to GitHub-hosted
+  runners when bit63 is busy, those cannot reach the kythira cache, and
+  with main on bit63 nothing else refreshes the bucket's x86-64 entries.
+  It also matters for main's own writes on sccache 0.17, which treats the
+  whole chain as read-only once any level is read-only: with the bucket
+  read-only, main wrote nothing to the kythira cache either (December 3,
+  2026: 130 misses, 130 cache write errors). Pull requests only read the kythira
   cache, so until main has filled it they would otherwise compile
   everything from scratch: #943's g++-13 leg got 0 hits in 466 compiles
   and timed out. On main, a hit in the bucket is copied back into the
@@ -378,12 +390,13 @@ still never a build dependency. With the kythira cache selected:
 - vcpkg uses its `http` source at `<url>/vcpkg/<triplet>/{sha}.zip`, the
   same key the bucket's x-aws backend writes, with the Basic header masked
   in the log, and then the bucket's `vcpkg/<triplet>/` with the read-only
-  key, read only. Only main writes the kythira cache; because its keys
+  key, read only (main: read-write key, readwrite). Only main writes the
+  kythira cache; because its keys
   match the bucket's (`vcpkg/<triplet>/<sha>.zip`, `sccache/...`), it can
   be seeded by copying bucket objects as they are. A package whose ABI hash matches
   one GitHub-hosted jobs stored (same compiler and toolchain inputs) is
-  restored from the bucket instead of rebuilt. The bucket is never
-  written from a self-hosted job;
+  restored from the bucket instead of rebuilt. Of the self-hosted jobs,
+  only main's write the bucket;
 - the clang-tidy result cache uses `<url>/clang-tidy/<key>` with Basic auth
   (`scripts/tidy-cache.py`'s `HttpBackend`), and on a miss the bucket's
   `clang-tidy/` with the read-only key (`ChainBackend`). The keys replace
@@ -414,7 +427,9 @@ read-only, whose hits are backfilled into `sccache-pr/`. Main never reads
 Objects over the gateway's RESP value limit (8 MiB by default) are refused
 and stay uncached; the `ignore` write-error policy keeps that harmless.
 `sccache-pr/` shares the cluster's disk budget and its least-recently-read
-eviction with everything else. Leave either variable or the secret unset
+eviction with everything else. **This level needs sccache 0.18 or later.**
+sccache 0.17 (pinned today) turns the whole chain read-only because
+`sccache/` is, so nothing reaches `sccache-pr/` until the pin moves. Leave either variable or the secret unset
 and pull requests go back to reading only.
 
 ACL line for the pr-write user (gateways that predate `%R~` scopes need a
