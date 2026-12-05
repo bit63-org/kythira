@@ -25,7 +25,8 @@ signature is base64. Every signed delivery recorded from real SNS
 
 `SigningCertURL` is
 `<base>SimpleNotificationService-<id>.pem`. The gateway serves it to
-unsigned GETs. `<base>` is the service's public URL. Set it to the host
+unsigned GETs. `<base>` is the service's public URL (`SNS_ENDPOINT`,
+[configuration.md](configuration.md)). Set it to the host
 your subscribers can reach. `<id>` is the first 32 hex digits of the
 certificate's SHA-256.
 
