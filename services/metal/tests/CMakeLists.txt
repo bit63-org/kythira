@@ -128,4 +128,9 @@ if(KYTHIRA_METAL_MODULE_AVAILABLE)
     set_tests_properties(metal_module_test PROPERTIES
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         LABELS "integration;metal;metal-module" TIMEOUT 300)
+
+    # Task 4c: every workflow in containers under Docker and rootless
+    # Podman, members killed on the way (docker/; its targets are
+    # docker-metal-node-image and docker-metal-node-tests).
+    add_subdirectory(docker)
 endif()

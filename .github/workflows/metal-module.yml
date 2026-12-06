@@ -14,7 +14,12 @@
 #     installed here, so metal_swtpm_enrollment enrolls a real (software) TPM;
 #     elsewhere it reports skipped;
 #   - a module-off configure (configs/ci_no_metal_defconfig) that asserts
-#     no metal target or metal-module test exists with the switch off.
+#     no metal target or metal-module test exists with the switch off;
+#   - the container scenario (services/metal/tests/docker/, task 4c): every
+#     workflow through the admin API on three metal_node containers with
+#     simulated hosts, members killed on the way, under rootful Docker and
+#     rootless Podman (CLAUDE.md, "Container runtime compatibility";
+#     Requirement 16.3).
 #
 # The module-off configure does not build core: ci.yml's config-variants job
 # already builds every target of minimal_defconfig, where CONFIG_METAL is
@@ -25,11 +30,6 @@
 # filter skips, so a required check from it would hang every unrelated pull
 # request. Whoever merges a pull request that touches the module waits for
 # this workflow too (services/README.md).
-#
-# The container job, which runs the module's compose scenario under rootful
-# Docker and rootless Podman (CLAUDE.md, "Container runtime compatibility";
-# Requirement 16.3), joins with task 4c; metal_node serves requests from
-# task 4b, whose metal_module_test runs whole in-process nodes here.
 
 name: Metal Module
 
@@ -245,6 +245,17 @@ jobs:
           BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: ctest --test-dir build -L '^metal$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error
 
+      # The container job runs this build's daemon and CLI.
+      - name: Hand metal_node and kythira-metal to the container job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metal-node
+          path: |
+            build/metal_node
+            build/kythira-metal
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Configure (module off, ci_no_metal_defconfig, strict)
         run: |
           cmake -B build-off -G Ninja \
@@ -276,3 +287,125 @@ jobs:
             rc=1
           fi
           exit $rc
+
+  container:
+    # Task 4c (Requirement 16.3): every workflow in containers, addressed by
+    # service name only. The build job's metal_node and kythira-metal are
+    # staged into the node image, and the scenario harness, which needs only
+    # Boost.Test and Boost.JSON, is compiled here against Ubuntu's Boost, so
+    # this job builds nothing of Kythira itself. The docker-metal-node-tests
+    # target runs the same scenario locally.
+    name: Metal workflows in containers (${{ matrix.runtime }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, podman]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch metal_node and kythira-metal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metal-node
+          path: services/metal/docker/metal_node/dist
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++ libboost-test-dev libboost-json-dev; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      # Rootless Podman as sqs-module.yml's container job sets it up:
+      # netavark and aardvark-dns so service names resolve, and `podman
+      # compose` driving the runner's docker-compose through Podman's API
+      # socket.
+      - name: Set up rootless Podman
+        if: matrix.runtime == 'podman'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            podman netavark aardvark-dns slirp4netns uidmap
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          provider=""
+          for p in /usr/libexec/docker/cli-plugins/docker-compose \
+                   /usr/local/lib/docker/cli-plugins/docker-compose \
+                   "$(command -v docker-compose || true)"; do
+            if [ -n "$p" ] && [ -x "$p" ]; then provider="$p"; break; fi
+          done
+          test -n "$provider"
+          mkdir -p ~/.config/containers
+          cat > ~/.config/containers/containers.conf <<EOF
+          [network]
+          network_backend = "netavark"
+
+          [engine]
+          compose_providers = ["$provider"]
+          compose_warning_logs = false
+          EOF
+          if ! podman unshare true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            podman unshare true
+          fi
+          podman system reset --force
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          test "$(podman info --format '{{.Host.NetworkBackend}}')" = netavark
+          sock="$(podman info --format '{{.Host.RemoteSocket.Path}}')"
+          mkdir -p "$(dirname "$sock")"
+          setsid nohup podman system service --time=0 "unix://$sock" \
+            > "$RUNNER_TEMP/podman-service.log" 2>&1 < /dev/null &
+          for _ in $(seq 1 30); do [ -S "$sock" ] && break; sleep 1; done
+          test -S "$sock"
+
+      - name: Verify the container runtime
+        run: |
+          ${{ matrix.runtime }} version
+          ${{ matrix.runtime }} compose version
+
+      # What docker-metal-node-image does, with the artifact for the build.
+      - name: Build the node image
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          chmod +x services/metal/docker/metal_node/dist/metal_node \
+                   services/metal/docker/metal_node/dist/kythira-metal
+          format=()
+          if [ "$RUNTIME" = podman ]; then format=(--format docker); fi
+          "$RUNTIME" build "${format[@]}" --file services/metal/docker/metal_node/Dockerfile \
+            --tag kythira-metal-node:dev .
+
+      - name: Build the scenario
+        run: |
+          g++ -std=c++23 -O1 -DBOOST_TEST_DYN_LINK -Itests/docker_chaos \
+            services/metal/tests/docker/metal_lifecycle_scenario_test.cpp \
+            -o "$RUNNER_TEMP/metal_lifecycle_scenario_test" \
+            -lboost_unit_test_framework -lboost_json
+
+      - name: Run the workflow scenario
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+          KYTHIRA_METAL_COMPOSE_FILE: services/metal/tests/docker/compose.yml
+        run: |
+          "$RUNNER_TEMP/metal_lifecycle_scenario_test" --log_level=message
+
+      - name: Podman service log
+        if: always() && matrix.runtime == 'podman'
+        run: tail -n 200 "$RUNNER_TEMP/podman-service.log" || true
+
+      - name: Leftover containers
+        if: always()
+        run: ${{ matrix.runtime }} ps -a
