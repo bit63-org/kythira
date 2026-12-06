@@ -42,6 +42,7 @@
 #include <kythira/sns/sns_front_end.hpp>
 #include <kythira/sns/sns_message.hpp>
 #include <kythira/sns/sns_query.hpp>
+#include <kythira/sns/sns_sse.hpp>
 #include <kythira/sns/sns_topic_policy.hpp>
 #include <kythira/sns/sns_topic_state_machine.hpp>
 
@@ -533,6 +534,10 @@ struct service_config {
     /// sends the `SubscriptionConfirmation` (task 6,
     /// `sns_delivery.hpp`'s `send_confirmation`). Unset: nothing is sent.
     std::function<void(const topic_record&, const subscription_record&)> _on_confirmation_needed{};
+    /// Seals messages of topics with `KmsMasterKeyId` (task 8,
+    /// `sns_sse.hpp`); must outlive the service. Unset, or with no
+    /// provider, publishing to such a topic answers KMSNotFound.
+    sns_sse* _sse = nullptr;
 };
 
 // ---- the service ----------------------------------------------------------
@@ -1783,6 +1788,19 @@ private:
         }
         e._message_id = service_detail::random_uuid();
         e._payload = encode_published_message(m);
+        if (const auto key = t._attributes.find("KmsMasterKeyId");
+            key != t._attributes.end() && !key->second.empty()) {
+            if (_config._sse == nullptr || !_config._sse->configured()) {
+                return model_error("KMSNotFoundException",
+                                   "No key provider is configured for server-side encryption.");
+            }
+            try {
+                e._payload =
+                    _config._sse->seal(ctx._topic_arn, key->second, e._message_id, e._payload);
+            } catch (const kms_provider::kms_error& err) {
+                return kms_publish_error(err);
+            }
+        }
         return e;
     }
 
