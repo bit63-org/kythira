@@ -48,6 +48,7 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_local_node.hpp` | one node with every layer in the process: the state behind one lock for the handlers and the delivery worker, and the delivery thread | 9 |
 | `include/kythira/sns/sns_raft_store.hpp`, `sns_forward.hpp` | the topics on a `multi_raft` host: proposals on the leader, forwarding from a follower that then waits for its replica, and the HMAC-signed peer wire for forwarded commands and publish log segments | 9 |
 | `include/kythira/sns/sns_data_access.hpp`, `sns_remote_store.hpp`, `sns_layers.hpp` | a node without the data role: the named reads of the topic state, the store that commits and reads through data nodes, and which layer may call which internal route | 9 |
+| `include/kythira/sns/sns_gateway.hpp` | a gateway apart from front ends: the authenticated call it hands a front end after checking the client's signature, and the forwarder that takes front ends in turn | 9 |
 | `cmd/sns_node/sns_module.hpp` | the SNS service module (number 10) for `kythira_node` and durable `sns_node`: one Raft group, the publish log in the node's record segment store, a delivery worker per data node under leases, and the layers of `KYTHIRA_SNS_ROLES` | 9 |
 | `cmd/sns_node/` | the daemon: in memory on one node, or the durable module when `KYTHIRA_NODE_DATA_DIR` is set; delivering to SQS, HTTP/HTTPS and SMTP with signed documents; `--self-test` checks the operation table | 1, 9 |
 

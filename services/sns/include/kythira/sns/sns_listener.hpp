@@ -25,10 +25,17 @@
 /// identities, `sns_layers.hpp`) when one is set. A node without the secret
 /// answers 404 there. `set_client_api(false)` answers 404 to everything
 /// else, on a node that serves no clients.
+///
+/// Gateways and front ends apart (`sns_gateway.hpp`): a front end that
+/// `set_calls` opens runs gateways' authenticated calls at
+/// `/_kythira/sns/v1/call`, checked like the other internal routes; a
+/// gateway that `set_gateway` gives a forwarder hands every client request
+/// to it instead of the front end here.
 
 #include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
+#include <kythira/sns/sns_gateway.hpp>
 
 #include <raft/beast_https_server.hpp>
 
@@ -91,6 +98,9 @@ using segment_reader = std::function<std::optional<std::vector<std::byte>>(
 /// cannot answer it at the index it asks for.
 using query_answerer = std::function<std::optional<std::string>(std::string_view body)>;
 
+/// A gateway's answer to a client request (`gateway_forwarder::serve`).
+using gateway_fn = std::function<front_end_response(const front_end_request&)>;
+
 /// Why the caller of an internal path is refused; empty when it may call.
 using peer_check_fn =
     std::function<std::string(const https::request&, const https::request_context&)>;
@@ -121,6 +131,16 @@ public:
     /// false: only the internal endpoints answer (set before serving).
     void set_client_api(bool on) { _client_api = on; }
 
+    /// Runs gateways' authenticated calls, signed with `secret`, on the
+    /// front end here (set before serving).
+    void set_calls(std::string secret) {
+        _secret = std::move(secret);
+        _calls = true;
+    }
+
+    /// Hands every client request to `gateway` (set before serving).
+    void set_gateway(gateway_fn gateway) { _gateway = std::move(gateway); }
+
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const std::string_view target = req.target();
@@ -133,11 +153,15 @@ public:
         if (target == data_wire::k_query_path) {
             return internal(req, ctx, route::query);
         }
+        if (target == k_call_path) {
+            return internal(req, ctx, route::call);
+        }
         if (!_client_api) {
             return plain(404, "", req.version());
         }
-        return listener_detail::to_beast(
-            _front_end.handle(listener_detail::to_front_end_request(req, ctx)), req.version());
+        auto client = listener_detail::to_front_end_request(req, ctx);
+        return listener_detail::to_beast(_gateway ? _gateway(client) : _front_end.handle(client),
+                                         req.version());
     }
 
 private:
@@ -148,12 +172,15 @@ private:
     segment_reader _segments;
     query_answerer _query;
     peer_check_fn _peer_check;
+    gateway_fn _gateway;
     bool _client_api = true;
+    bool _calls = false;
 
     enum class route : std::uint8_t {
         propose,
         segment,
-        query
+        query,
+        call
     };
 
     [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
@@ -169,7 +196,8 @@ private:
         -> https::response {
         const bool served = which == route::propose   ? static_cast<bool>(_propose)
                             : which == route::segment ? static_cast<bool>(_segments)
-                                                      : static_cast<bool>(_query);
+                            : which == route::query   ? static_cast<bool>(_query)
+                                                      : _calls;
         if (_secret.empty() || !served) {
             return plain(404, "", req.version());
         }
@@ -185,6 +213,14 @@ private:
             if (!forward::verify(_secret, std::string_view(header.data(), header.size()),
                                  req.body(), _clock())) {
                 return plain(403, "", req.version());
+            }
+        }
+        if (which == route::call) {
+            try {
+                const auto call = decode_call(req.body());
+                return plain(200, encode_call_answer(serve_call(_front_end, call)), req.version());
+            } catch (const sns_codec_error&) {
+                return plain(400, "", req.version());
             }
         }
         if (which == route::query) {

@@ -26,11 +26,14 @@
 //
 // Layers (KYTHIRA_SNS_ROLES, gateway,front_end,data by default): a node
 // with `data` holds the replica, delivers, and answers other layers'
-// commits and named reads (sns_data_access.hpp); a node with gateway and
-// front_end but no `data` serves the API through remote_topic_store over
-// SNS_DATA_ENDPOINTS (sns_remote_store.hpp); a node without `gateway`
-// serves no clients. Internal callers are held to their layer identities
-// over TLS (sns_layers.hpp).
+// commits and named reads (sns_data_access.hpp); a node with front_end but
+// no `data` serves the API through remote_topic_store over
+// SNS_DATA_ENDPOINTS (sns_remote_store.hpp); a node with gateway but no
+// front_end checks each client's signature and hands the request to a
+// front end over SNS_FRONT_END_ENDPOINTS (sns_gateway.hpp); a node without
+// `gateway` serves no clients, and a front end serves gateways' calls.
+// Internal callers are held to their layer identities over TLS
+// (sns_layers.hpp).
 //
 // Every data node runs a delivery worker over its own replica, owner named by
 // its node id: the leases in the topic state give each delivery partition
@@ -423,7 +426,18 @@ public:
         pc.max_body_bytes =
             std::max<std::uint64_t>(_opt._max_body_bytes, k_max_segment_body) + std::uint64_t{1024};
         _peers = std::make_unique<kythira::mtls::client>(pc);
+        if (_opt.has(layers::role::gateway) && !_opt.has(layers::role::front_end)) {
+            // No front end here: each client request goes to one apart.
+            _gateway = std::make_unique<sns::gateway_forwarder>(
+                _opt._front_end_endpoints,
+                [this](const std::string& url, std::string_view path, const std::string& body) {
+                    return peer_post(url, path, body);
+                });
+        }
         if (!_opt.has(layers::role::data)) {
+            if (!_opt.has(layers::role::front_end)) {
+                return;  // A gateway alone keeps no topic state.
+            }
             // No replica here: every commit and read goes to the data
             // nodes' listeners.
             _remote = std::make_unique<sns::remote_topic_store>(
@@ -507,6 +521,7 @@ public:
         _keyring.reset();
         _store.reset();
         _remote.reset();
+        _gateway.reset();
         _raft.reset();
         _peers.reset();
         _segments.reset();
@@ -552,6 +567,10 @@ public:
             out.push_back({"remote_commits", static_cast<double>(_remote->commits()), {}});
             out.push_back({"remote_failures", static_cast<double>(_remote->failures()), {}});
         }
+        if (_gateway) {
+            out.push_back({"gateway_calls", static_cast<double>(_gateway->calls()), {}});
+            out.push_back({"gateway_failures", static_cast<double>(_gateway->failures()), {}});
+        }
         return out;
     }
 
@@ -562,6 +581,9 @@ private:
     /// How long a data node lets a remote read wait for its replica to
     /// reach the index the caller has seen.
     static constexpr std::chrono::milliseconds k_read_wait{2000};
+    /// What a gateway's call adds to the client's body: the request line,
+    /// headers and principal around it.
+    static constexpr std::uint64_t k_call_overhead = std::uint64_t{256} * 1024;
 
     void start_raft() {
         _raft->start();
@@ -594,7 +616,10 @@ private:
         hc.tls_cert_path = _opt._tls_cert_path;
         hc.tls_key_path = _opt._tls_key_path;
         hc.insecure_plaintext = _opt._allow_plaintext;
-        hc.max_body_bytes = _opt._max_body_bytes;
+        // A front end reads a gateway's call, the client's body and its
+        // wrapping; the front end still refuses a client body over the
+        // limit itself.
+        hc.max_body_bytes = _opt._max_body_bytes + k_call_overhead;
         // The links and the certificate URL name the endpoint, which may
         // need the port the listener picks, so the handler is bound late;
         // a request before it is answered 503.
@@ -620,6 +645,22 @@ private:
                                     : _opt._endpoint) +
             "/";
 
+        sns::front_end_config fc;
+        fc._region = _opt._region;
+        fc._partition = _opt._partition;
+        fc._max_body = _opt._max_body_bytes;
+        _front_end = std::make_unique<front_end_type>(fc, *_authorizer);
+        if (_opt.has(layers::role::front_end) || _opt.has(layers::role::data)) {
+            start_api(endpoint);
+        }
+        _handler_owner = std::make_unique<handler_type>(*_front_end);
+        bind_handler();
+        announce(endpoint);
+    }
+
+    /// The topic API and delivery: everything but a gateway alone runs
+    /// them.
+    void start_api(const std::string& endpoint) {
         sns::keyring_config kc;
         kc._cert_base_url = endpoint;
         _keyring = std::make_unique<sns::signing_keyring>(kc);
@@ -658,17 +699,14 @@ private:
             });
         };
         _service = std::make_unique<sns::sns_service>(topics(), sc);
-
-        sns::front_end_config fc;
-        fc._region = _opt._region;
-        fc._partition = _opt._partition;
-        fc._max_body = _opt._max_body_bytes;
-        _front_end = std::make_unique<front_end_type>(fc, *_authorizer);
         _service->attach(*_front_end);
         _front_end->set_public_route(sns::chain_routes(
             {sns::certificate_route(*_keyring),
              sns::subscription_link_route(*_service, _opt._region, _opt._partition)}));
-        _handler_owner = std::make_unique<handler_type>(*_front_end);
+    }
+
+    /// Binds the listener's routes to the layers this node runs.
+    void bind_handler() {
         if (_store) {
             _handler_owner->set_internal(
                 _opt._forward_secret,
@@ -694,6 +732,14 @@ private:
         // The client API: on a node with the gateway role only; a data node
         // apart serves its peers alone.
         _handler_owner->set_client_api(_opt.has(layers::role::gateway));
+        if (_opt.has(layers::role::front_end) && !_opt._forward_secret.empty()) {
+            _handler_owner->set_calls(_opt._forward_secret);
+        }
+        if (_gateway) {
+            _handler_owner->set_gateway([this](const sns::front_end_request& req) {
+                return _gateway->serve(*_front_end, req);
+            });
+        }
         // Over TLS with a peer CA, callers are held to their layer
         // identities (Requirement 10.5); otherwise the HMAC alone.
         if (!_opt._allow_plaintext && !_cluster_opt._peer_ca.empty()) {
@@ -701,7 +747,12 @@ private:
                 sns::internal_route_guard(_opt._identity_cluster, _opt._forward_secret)));
         }
         _handler.store(_handler_owner.get(), std::memory_order_release);
-        _runner->start();
+        if (_runner) {
+            _runner->start();
+        }
+    }
+
+    void announce(const std::string& endpoint) {
         _started = true;
         std::cout << "sns " << kythira::host_node_id_text(_self)
                   << " ready: roles=" << _opt._roles.to_string()
@@ -728,6 +779,7 @@ private:
     /// The data layer over SNS_DATA_ENDPOINTS, on a node without the data
     /// role.
     std::unique_ptr<sns::remote_topic_store> _remote;
+    std::unique_ptr<sns::gateway_forwarder> _gateway;
     std::unique_ptr<sns::signing_keyring> _keyring;
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;
