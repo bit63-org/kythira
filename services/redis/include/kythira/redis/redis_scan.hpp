@@ -18,6 +18,7 @@
 
 #include <kythira/redis/redis_value.hpp>
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -181,6 +182,24 @@ inline constexpr std::uint16_t k_redis_cursor_max_index = (1U << 14U) - 1U;
 }
 [[nodiscard]] constexpr auto redis_cursor_id(std::uint64_t cursor) -> std::uint64_t {
     return cursor & k_redis_cursor_id_mask;
+}
+
+/// A cursor as a client sends it back: a decimal unsigned 64-bit number,
+/// as Redis takes it. An index of 8192 or more sets the top bit, so a
+/// signed parse would refuse every cursor such a front end hands out (a
+/// textual node id hashes to any index from 1 to 16383).
+[[nodiscard]] inline auto redis_cursor_parse(std::string_view text) noexcept
+    -> std::optional<std::uint64_t> {
+    if (text.empty() || text.front() < '0' || text.front() > '9') {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    const auto* const end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return value;
 }
 
 /// What a page does with a key: `hidden` (outside the user's ACL scopes:
