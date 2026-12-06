@@ -1,0 +1,221 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Task 5 (Requirement 16.2): seeded mutations through every boot-layer
+// parser of host-supplied or stored bytes: discovery reports, the boot
+// surface's request targets and bodies, and boot snapshots read back from
+// the last-copy cache. Every input is answered or refused without reading
+// out of bounds (the sanitizer legs run this test), a report that decodes
+// re-encodes to one that decodes the same, and a boot script is only ever
+// served for a canonical MAC. KYTHIRA_METAL_FUZZ_ITERATIONS overrides the
+// count.
+
+#define BOOST_TEST_MODULE metal_boot_fuzz_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/discovery.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace m = kythira::metal;
+
+namespace {
+
+auto iterations() -> int {
+    if (const char* v = std::getenv("KYTHIRA_METAL_FUZZ_ITERATIONS")) {
+        return std::atoi(v);
+    }
+    return 20000;
+}
+
+// One random mutation: flip a bit, set a byte, cut, insert, or splice a
+// random run (biased towards JSON and URL punctuation) in place of a range.
+auto mutate(std::string in, std::mt19937_64& rng) -> std::string {
+    auto pick = [&](std::size_t n) {
+        return n == 0 ? std::size_t{0} : std::uniform_int_distribution<std::size_t>(0, n - 1)(rng);
+    };
+    static constexpr std::string_view punct = "{}[]\":,0123456789-.%&?=/ \\\nabcdefE+";
+    auto byte = [&] { return pick(2) == 0 ? static_cast<char>(rng()) : punct[pick(punct.size())]; };
+    switch (pick(5)) {
+        case 0:
+            if (!in.empty()) {
+                auto& c = in[pick(in.size())];
+                c = static_cast<char>(static_cast<unsigned char>(c) ^ (1U << pick(8)));
+            }
+            break;
+        case 1:
+            if (!in.empty()) {
+                in[pick(in.size())] = byte();
+            }
+            break;
+        case 2:
+            in.resize(pick(in.size() + 1));
+            break;
+        case 3: {
+            const auto at = pick(in.size() + 1);
+            const auto n = 1 + pick(16);
+            for (std::size_t i = 0; i < n; ++i) {
+                in.insert(in.begin() + static_cast<std::ptrdiff_t>(at), byte());
+            }
+            break;
+        }
+        default: {
+            const auto at = pick(in.size() + 1);
+            const auto len = pick(in.size() - at + 1);
+            std::string run(pick(16), '\0');
+            for (auto& c : run) {
+                c = byte();
+            }
+            in.replace(at, len, run);
+            break;
+        }
+    }
+    return in;
+}
+
+auto seed_report() -> m::discovery_report {
+    return {.mac = "02:00:00:00:0a:01",
+            .macs = {"02:00:00:00:0a:01", "02:00:00:00:0a:02"},
+            .serial = "SIM-1",
+            .ek_hash = m::bytes(32, 0xEE),
+            .cpu_model = "cpu",
+            .cpu_cores = 16,
+            .memory_bytes = 1ULL << 36U,
+            .drives = {{.serial = "D1", .model = "m", .bytes = 1ULL << 40U, .boot = false}},
+            .nics = {{.mac = "02:00:00:00:0a:01", .speed_mbps = 1000}}};
+}
+
+/// A registry with one boot node, one image and a few hosts.
+struct world {
+    m::local_registry registry;
+    world() {
+        auto put = [&](m::registry_operation op) {
+            auto r = registry.propose({.now_ms = 1, .actor = "operator", .op = std::move(op)});
+            BOOST_TEST_REQUIRE(r->ok(), r->detail);
+            return r->id;
+        };
+        put(m::put_boot_node_command{
+            .id = "bn-1", .certificate_fingerprint = m::bytes(32, 1), .address = "boot.lan:8471"});
+        put(m::put_image_command{.name = "khold-1",
+                                 .s3_bucket = "b",
+                                 .s3_key = "k",
+                                 .digest = m::bytes(32, 7),
+                                 .pcr11 = m::bytes(32, 8)});
+        for (int i = 1; i <= 3; ++i) {
+            m::register_host_command c;
+            c.identity.macs = {"02:00:00:00:0b:0" + std::to_string(i)};
+            c.power.driver = m::power_driver::simulated;
+            c.image_id = 1;
+            c.boot_node = "bn-1";
+            const auto id = put(c);
+            if (i > 1) {
+                put(m::transition_command{.host_id = id,
+                                          .from = m::host_state::registered,
+                                          .to = m::host_state::discovered});
+                put(m::transition_command{.host_id = id,
+                                          .from = m::host_state::discovered,
+                                          .to = m::host_state::booting});
+            }
+        }
+    }
+};
+
+class null_store final : public m::image_store {
+public:
+    [[nodiscard]] auto find(const m::boot_image_ref&)
+        -> std::optional<std::filesystem::path> override {
+        return std::nullopt;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(discovery_reports) {
+    std::mt19937_64 rng(11);
+    const std::string seed = m::encode_discovery_report(seed_report());
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        auto in = mutate(seed, rng);
+        if (i % 3 == 0) {
+            in = mutate(in, rng);
+        }
+        const auto d = m::decode_discovery_report(in);
+        if (!d) {
+            BOOST_TEST(!d.error().empty());
+            continue;
+        }
+        ++accepted;
+        BOOST_TEST((m::canonical_mac(d->mac) == d->mac));
+        const auto again = m::decode_discovery_report(m::encode_discovery_report(*d));
+        BOOST_TEST_REQUIRE(again.ok(), again.error());
+        BOOST_TEST((*again == *d));
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated reports decoded");
+}
+
+BOOST_AUTO_TEST_CASE(boot_surface_requests) {
+    std::mt19937_64 rng(12);
+    world w;
+    m::local_uplink uplink(w.registry, "bn-1", [] { return 2; });
+    null_store images;
+    m::boot_server server(
+        {.discovery_image = m::boot_image_ref{.name = "d", .digest = m::bytes(32, 9)}}, uplink,
+        images);
+    BOOST_TEST_REQUIRE(server.refresh());
+    const std::vector<std::string> targets{
+        "/v1/boot?mac=02:00:00:00:0b:02", "/v1/provisioning?mac=02:00:00:00:0b:01",
+        "/v1/images/" + std::string(64, '7') + ".efi", "/v1/ipxe/snponly.efi",
+        "/v1/boot?mac=02%3a00%3a00%3a00%3a0b%3a03&x=y"};
+    const std::string body = m::encode_discovery_report(seed_report());
+    for (int i = 0; i < iterations(); ++i) {
+        m::boot_request req;
+        req.method = (i % 4 == 0) ? "POST" : "GET";
+        req.target = mutate(targets[static_cast<std::size_t>(i) % targets.size()], rng);
+        if (i % 4 == 0) {
+            req.target = "/v1/discovery";
+            req.body = mutate(body, rng);
+        }
+        const auto r = server.handle(req);
+        BOOST_TEST((r.status >= 200U && r.status < 600U));
+        if (r.status == 200U && req.target.starts_with("/v1/boot?")) {
+            BOOST_TEST(r.body.starts_with("#!ipxe\n"));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(boot_snapshots) {
+    std::mt19937_64 rng(13);
+    world w;
+    m::local_uplink uplink(w.registry, "bn-1", [] { return 2; });
+    const auto s = uplink.snapshot();
+    BOOST_TEST_REQUIRE(s.ok(), s.error());
+    const auto blob = m::encode_boot_snapshot(*s);
+    const std::string seed(reinterpret_cast<const char*>(blob.data()), blob.size());
+    for (int i = 0; i < iterations(); ++i) {
+        const auto in = mutate(seed, rng);
+        const auto d = m::decode_boot_snapshot(
+            std::span(reinterpret_cast<const std::byte*>(in.data()), in.size()));
+        if (!d) {
+            continue;
+        }
+        // Whatever decodes is safe to serve from.
+        BOOST_TEST(!m::boot_address_fault(d->boot_node.address).has_value());
+        for (const auto& h : d->hosts) {
+            for (const auto& mac : h.macs) {
+                BOOST_TEST((m::canonical_mac(mac) == mac));
+                (void)m::boot_script(*d, {}, mac);
+            }
+        }
+        const auto again = m::decode_boot_snapshot(m::encode_boot_snapshot(*d));
+        BOOST_TEST_REQUIRE(again.ok(), again.error());
+        BOOST_TEST((*again == *d));
+    }
+}

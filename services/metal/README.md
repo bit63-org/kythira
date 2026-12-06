@@ -44,6 +44,8 @@ holds the start-time check.
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
+| `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
+| `include/kythira/metal/boot_layer.hpp` | what each host boots by state, the measured provisioning file and its PCR 15, boot snapshots, the dnsmasq proxyDHCP configuration, the uplink and image store interfaces, and the boot surface without a transport (`boot_server`) | 5a |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
 | `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b |
 | `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`) | 4c |
