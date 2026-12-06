@@ -1,0 +1,510 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Task 3: the admin API (.kiro/specs/metal-host-lifecycle/ Requirements
+// 2.1-2.5). Requests are signed with metal_signer.hpp exactly as the CLI
+// signs them and handed to metal_api over a local registry: every call of
+// Requirement 2.2, SigV4 and `metal:` authorization with static-key roles,
+// client tokens scoped to the caller, BMC credentials sealed before they
+// are committed and never answered, and the KMS sealer's Encrypt call.
+
+#define BOOST_TEST_MODULE metal_api_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/metal_api.hpp>
+#include <kythira/metal/metal_signer.hpp>
+
+#include <raft/static_key_authorizer.hpp>
+
+#include <boost/json.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace m = kythira::metal;
+namespace json = boost::json;
+namespace auth = kythira::aws_auth;
+
+namespace {
+
+constexpr std::string_view account = "111111111111";
+constexpr std::string_view password = "hunter2-bmc-password";
+
+/// Seals by tagging: the "ciphertext" names the plaintext's length only,
+/// so a test can tell sealed bytes from the password.
+class tagging_sealer final : public m::credential_sealer {
+public:
+    auto seal(const auth::principal_context& who, std::string_view plaintext)
+        -> m::tpm2::decoded<m::bytes> override {
+        ++calls;
+        last_principal = who.arn;
+        last_plaintext = std::string(plaintext);
+        const std::string ct = "sealed-" + std::to_string(plaintext.size());
+        return m::bytes(ct.begin(), ct.end());
+    }
+    int calls = 0;
+    std::string last_principal;
+    std::string last_plaintext;
+};
+
+/// A registry that never commits.
+class down_registry final : public m::registry_access {
+public:
+    auto propose(const m::registry_command&) -> std::optional<m::registry_result> override {
+        return std::nullopt;
+    }
+    auto read(const std::function<void(const m::registry_state_machine<>&)>&) -> bool override {
+        return false;
+    }
+};
+
+struct fixture {
+    auth::static_key_authorizer authorizer{{
+        {.access_key_id = "AKIAADMIN",
+         .secret = "admin-secret",
+         .account = std::string(account),
+         .name = "admin",
+         .role = auth::static_role::admin},
+        {.access_key_id = "AKIAOPS",
+         .secret = "ops-secret",
+         .account = std::string(account),
+         .name = "ops",
+         .role = auth::static_role::read_write},
+        {.access_key_id = "AKIAREAD",
+         .secret = "read-secret",
+         .account = std::string(account),
+         .name = "reader",
+         .role = auth::static_role::read_only},
+    }};
+    m::local_registry registry;
+    tagging_sealer sealer;
+    m::metal_api<auth::static_key_authorizer> api{authorizer, registry, &sealer};
+
+    fixture() { authorizer.register_service(m::metal_static_roles()); }
+
+    struct reply {
+        int status;
+        json::object body;
+        std::string raw;
+    };
+
+    auto send(std::string_view op, const json::object& body, std::string_view key = "AKIAADMIN",
+              std::string_view secret = "admin-secret") -> reply {
+        auto s = m::sign_api_request(
+            op, json::serialize(body),
+            {.access_key_id = std::string(key), .secret_access_key = std::string(secret)},
+            "us-east-1", "metal.test:8443", std::chrono::system_clock::now());
+        const auto r = api.handle(
+            {.method = "POST", .path = "/", .query = "", .headers = s.headers, .body = s.body});
+        return {r.status, json::parse(r.body).as_object(), r.body};
+    }
+
+    auto put_boot_node() -> void {
+        BOOST_TEST_REQUIRE(send("PutBootNode", {{"BootNodeId", "bn-1"},
+                                                {"CertificateFingerprint", std::string(64, 'a')},
+                                                {"Address", "10.0.0.2"}})
+                               .status == 200);
+    }
+
+    auto put_image(std::string name = "khold-1") -> std::uint64_t {
+        const auto r = send("PutImage", {{"Name", name},
+                                         {"Role", "khold"},
+                                         {"S3Bucket", "images"},
+                                         {"S3Key", "khold/" + name + ".efi"},
+                                         {"Digest", std::string(64, 'b')},
+                                         {"Pcr11", std::string(64, 'c')}});
+        BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+        return r.body.at("ImageId").to_number<std::uint64_t>();
+    }
+
+    auto register_host(std::uint64_t machine, std::string_view key = "AKIAADMIN",
+                       std::string_view secret = "admin-secret", std::string token = {}) -> reply {
+        json::object body{
+            {"Class", "storage"},
+            {"Role", "khold"},
+            {"Identity",
+             {{"EkHash", std::string(63, '0') + std::to_string(machine % 10)},
+              {"Macs", json::array{"02:00:00:00:00:0" + std::to_string(machine % 10)}},
+              {"Serial", "SN-" + std::to_string(machine)}}},
+            {"Power",
+             {{"Driver", "ipmi"},
+              {"Address", "10.1.0." + std::to_string(machine)},
+              {"Credentials", {{"Username", "root"}, {"Password", password}}}}}};
+        if (!token.empty()) {
+            body["ClientToken"] = token;
+        }
+        return send("RegisterHost", body, key, secret);
+    }
+
+    /// What the workflow engine (task 4) will do: transitions straight
+    /// into the registry.
+    auto workflow(std::uint64_t id, std::initializer_list<m::host_state> path) -> void {
+        for (auto to : path) {
+            m::host_state from{};
+            BOOST_TEST_REQUIRE(registry.read(
+                [&](const m::registry_state_machine<>& sm) { from = sm.host(id)->state; }));
+            m::transition_command t{.host_id = id, .from = from, .to = to};
+            if (to == m::host_state::checking) {
+                t.certificate_serial = "01";
+            }
+            const auto r = registry.propose({.now_ms = 1, .actor = "workflow", .op = t});
+            BOOST_TEST_REQUIRE(r->ok(), r->detail);
+        }
+    }
+
+    auto host(std::uint64_t id) -> json::object {
+        const auto r = send("DescribeHosts", {{"HostIds", json::array{id}}});
+        BOOST_TEST_REQUIRE(r.status == 200);
+        BOOST_TEST_REQUIRE(r.body.at("Hosts").as_array().size() == 1U);
+        return r.body.at("Hosts").as_array().front().as_object();
+    }
+};
+
+auto type_of(const fixture::reply& r) -> std::string {
+    return r.body.contains("__type") ? std::string(r.body.at("__type").as_string()) : "";
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(every_operation_through_one_host_lifecycle) {
+    fixture f;
+    f.put_boot_node();
+    const auto image = f.put_image();
+    auto r = f.register_host(1);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST(r.body.at("Arn").as_string() == "arn:aws:metal:us-east-1:111111111111:host/1");
+    BOOST_TEST(r.body.at("State").as_string() == "registered");
+
+    // The credentials were sealed as the caller, and only ciphertext is
+    // in the registry.
+    BOOST_TEST(f.sealer.calls == 1);
+    BOOST_TEST(f.sealer.last_principal == "arn:aws:iam::111111111111:user/admin");
+    BOOST_TEST(f.sealer.last_plaintext.find(password) != std::string::npos);
+    BOOST_TEST(f.registry.read([&](const m::registry_state_machine<>& sm) {
+        const auto& ct = sm.host(id)->power.credentials;
+        BOOST_TEST(std::string(ct.begin(), ct.end()).starts_with("sealed-"));
+    }));
+
+    r = f.send("UpdateHost", {{"HostId", id}, {"ImageId", image}, {"BootNode", "bn-1"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    r = f.send("ProvisionHost", {{"HostId", id}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    auto h = f.host(id);
+    BOOST_TEST(h.at("Goal").as_string() == "in_service");
+    BOOST_TEST(h.at("Power").as_object().at("HasCredentials").as_bool());
+    BOOST_TEST(h.at("ImageId").to_number<std::uint64_t>() == image);
+
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking, m::host_state::ready, m::host_state::in_service});
+    BOOST_TEST(f.host(id).at("Goal").as_string() == "none");
+
+    BOOST_TEST(f.send("CordonHost", {{"HostId", id}, {"Reason", "maintenance"}}).status == 200);
+    BOOST_TEST(f.host(id).at("State").as_string() == "cordoned");
+    // Cordoning again is a state error, not a silent success.
+    r = f.send("CordonHost", {{"HostId", id}});
+    BOOST_TEST(r.status == 409);
+    BOOST_TEST(type_of(r) == "IncorrectStateException");
+    BOOST_TEST(f.send("UncordonHost", {{"HostId", id}}).status == 200);
+    BOOST_TEST(f.send("DrainHost", {{"HostId", id}}).status == 200);
+    BOOST_TEST(f.host(id).at("Goal").as_string() == "drained");
+    BOOST_TEST(f.send("DeprovisionHost", {{"HostId", id}}).status == 200);
+    BOOST_TEST(f.send("ReprovisionHost", {{"HostId", id}, {"ImageId", image}}).status == 200);
+    BOOST_TEST(f.host(id).at("Goal").as_string() == "reprovision");
+
+    r = f.send("DeclareHostLost", {{"HostId", id}});
+    BOOST_TEST(r.status == 400);
+    r = f.send("DeclareHostLost", {{"HostId", id}, {"Reason", "rack fire"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("State").as_string() == "lost");
+    r = f.send("RetireHost", {{"HostId", id}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+
+    // A tombstone is hidden unless asked for.
+    BOOST_TEST(f.send("DescribeHosts", {}).body.at("Hosts").as_array().empty());
+    BOOST_TEST(
+        f.send("DescribeHosts", {{"IncludeRetired", true}}).body.at("Hosts").as_array().size() ==
+        1U);
+    BOOST_TEST(f.send("DescribeHosts", {{"States", json::array{"retired"}}})
+                   .body.at("Hosts")
+                   .as_array()
+                   .size() == 1U);
+
+    r = f.send("DescribeHostEvents", {{"HostId", id}});
+    BOOST_TEST_REQUIRE(r.status == 200);
+    const auto& events = r.body.at("Events").as_array();
+    BOOST_TEST(events.front().as_object().at("Kind").as_string() == "registered");
+    BOOST_TEST(events.back().as_object().at("To").as_string() == "retired");
+    BOOST_TEST(events.back().as_object().at("Actor").as_string() ==
+               "arn:aws:iam::111111111111:user/admin");
+
+    // Requirement 2.5: no answer and no event names the password or the
+    // ciphertext.
+    const auto all = f.send("DescribeHosts", {{"IncludeRetired", true}}).raw +
+                     f.send("DescribeHostEvents", {{"HostId", id}}).raw;
+    BOOST_TEST(all.find(password) == std::string::npos);
+    BOOST_TEST(all.find("sealed-") == std::string::npos);
+    BOOST_TEST(all.find("root") == std::string::npos);
+
+    // The catalog.
+    BOOST_TEST(f.send("DescribeImages", {}).body.at("Images").as_array().size() == 1U);
+    auto nodes = f.send("DescribeBootNodes", {});
+    BOOST_TEST(nodes.body.at("BootNodes")
+                   .as_array()
+                   .front()
+                   .as_object()
+                   .at("AssignedHosts")
+                   .to_number<std::uint64_t>() == 0U);
+    BOOST_TEST(f.send("DeleteImage", {{"ImageId", image}}).status == 200);
+    BOOST_TEST(f.send("RemoveBootNode", {{"BootNodeId", "bn-1"}}).status == 200);
+}
+
+BOOST_AUTO_TEST_CASE(enrollment_windows_and_unclaimed_reports) {
+    fixture f;
+    const auto id = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST(f.send("OpenEnrollmentWindow", {{"HostId", id}, {"Minutes", 0}}).status == 400);
+    BOOST_TEST(f.send("OpenEnrollmentWindow", {{"HostId", id}, {"Minutes", 61}}).status == 400);
+    auto r = f.send("OpenEnrollmentWindow", {{"HostId", id}, {"Minutes", 30}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(id).contains("EnrollmentWindowExpiresAt"));
+
+    // An antikythera host enrolls only with its TPM.
+    json::object vm{{"Class", "diskless"},
+                    {"Role", "vm_host"},
+                    {"Identity", {{"Macs", json::array{"02:00:00:00:01:01"}}}},
+                    {"Power", {{"Driver", "helm"}}}};
+    r = f.send("RegisterHost", vm);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto vm_id = r.body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST(f.host(vm_id).at("Kind").as_string() == "antikythera");
+    BOOST_TEST(f.send("OpenEnrollmentWindow", {{"HostId", vm_id}, {"Minutes", 5}}).status == 400);
+
+    const auto pr =
+        f.registry.propose({.now_ms = 1,
+                            .actor = "bn-1",
+                            .op = m::report_unclaimed_command{.mac = "02:00:00:00:09:09"}});
+    BOOST_TEST_REQUIRE(pr->ok());
+    r = f.send("DescribeUnclaimedHosts", {});
+    BOOST_TEST(r.body.at("Reports").as_array().size() == 1U);
+    BOOST_TEST(f.send("DiscardUnclaimedHost", {{"Mac", "02-00-00-00-09-09"}}).status == 200);
+    BOOST_TEST(f.send("DiscardUnclaimedHost", {{"Mac", "02:00:00:00:09:09"}}).status == 404);
+}
+
+BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
+    fixture f;
+    f.put_boot_node();
+    // Read-only describes; cannot register.
+    BOOST_TEST(f.send("DescribeHosts", {}, "AKIAREAD", "read-secret").status == 200);
+    auto r = f.register_host(1, "AKIAREAD", "read-secret");
+    BOOST_TEST(r.status == 403);
+    BOOST_TEST(type_of(r) == "AccessDeniedException");
+    BOOST_TEST(f.sealer.calls == 0);  // refused before sealing anything
+    // Read-write runs the lifecycle but not the catalog.
+    r = f.register_host(1, "AKIAOPS", "ops-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.send("PutImage",
+                      {{"Name", "x"},
+                       {"Role", "khold"},
+                       {"S3Bucket", "b"},
+                       {"S3Key", "k"},
+                       {"Digest", std::string(64, 'b')},
+                       {"Pcr11", std::string(64, 'c')}},
+                      "AKIAOPS", "ops-secret")
+                   .status == 403);
+    BOOST_TEST(f.send("CordonHost", {{"HostId", 1}}, "AKIAREAD", "read-secret").status == 403);
+
+    // A wrong secret, an unknown key: the AWS JSON protocol's 400s.
+    r = f.send("DescribeHosts", {}, "AKIAREAD", "nope");
+    BOOST_TEST(r.status == 400);
+    BOOST_TEST(type_of(r) == "InvalidSignatureException");
+    r = f.send("DescribeHosts", {}, "AKIAWHO", "nope");
+    BOOST_TEST(r.status == 400);
+    BOOST_TEST(type_of(r) == "UnrecognizedClientException");
+
+    // Requests that are not API calls.
+    auto s = m::sign_api_request("DescribeHosts", "{}", {"AKIAADMIN", "admin-secret", ""},
+                                 "us-east-1", "metal.test", std::chrono::system_clock::now());
+    BOOST_TEST(f.api.handle({"GET", "/", "", s.headers, s.body}).status == 405);
+    BOOST_TEST(f.api.handle({"POST", "/x", "", s.headers, s.body}).status == 404);
+    for (auto& [k, v] : s.headers) {
+        if (k == "X-Amz-Target") {
+            v = "KythiraMetal_20261127.Nope";
+        }
+    }
+    BOOST_TEST(f.api.handle({"POST", "/", "", s.headers, s.body}).status == 400);
+    // Signed for another region.
+    s = m::sign_api_request("DescribeHosts", "{}", {"AKIAADMIN", "admin-secret", ""}, "eu-west-1",
+                            "metal.test", std::chrono::system_clock::now());
+    BOOST_TEST(f.api.handle({"POST", "/", "", s.headers, s.body}).status != 200);
+    // A signature taken an hour ago.
+    s = m::sign_api_request("DescribeHosts", "{}", {"AKIAADMIN", "admin-secret", ""}, "us-east-1",
+                            "metal.test", std::chrono::system_clock::now() - std::chrono::hours(1));
+    const auto stale = f.api.handle({"POST", "/", "", s.headers, s.body});
+    BOOST_TEST(stale.status == 400);
+    BOOST_TEST(stale.body.find("InvalidSignatureException") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(client_tokens_are_per_caller_and_per_request) {
+    fixture f;
+    auto first = f.register_host(1, "AKIAADMIN", "admin-secret", "tok-1");
+    BOOST_TEST_REQUIRE(first.status == 200, first.raw);
+    auto again = f.register_host(1, "AKIAADMIN", "admin-secret", "tok-1");
+    BOOST_TEST(again.status == 200);
+    BOOST_TEST(again.raw == first.raw);
+    BOOST_TEST(f.send("DescribeHosts", {}).body.at("Hosts").as_array().size() == 1U);
+
+    // The same token on a different request is refused.
+    auto other = f.register_host(2, "AKIAADMIN", "admin-secret", "tok-1");
+    BOOST_TEST(other.status == 400);
+    BOOST_TEST(type_of(other) == "IdempotentParameterMismatchException");
+
+    // Another caller's identical token is its own: the same machine is
+    // then simply in use.
+    auto theirs = f.register_host(1, "AKIAOPS", "ops-secret", "tok-1");
+    BOOST_TEST(theirs.status == 409);
+    BOOST_TEST(type_of(theirs) == "IdentityInUseException");
+
+    BOOST_TEST(f.register_host(3, "AKIAADMIN", "admin-secret", std::string(65, 't')).status == 400);
+
+    // A reprovision retried repeats neither of its two entries.
+    const auto id = first.body.at("HostId").to_number<std::uint64_t>();
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking, m::host_state::ready, m::host_state::in_service});
+    const auto image = f.put_image();
+    auto rp =
+        f.send("ReprovisionHost", {{"HostId", id}, {"ImageId", image}, {"ClientToken", "rp"}});
+    BOOST_TEST_REQUIRE(rp.status == 200, rp.raw);
+    const auto version = f.host(id).at("Version").to_number<std::uint64_t>();
+    auto rp2 =
+        f.send("ReprovisionHost", {{"HostId", id}, {"ImageId", image}, {"ClientToken", "rp"}});
+    BOOST_TEST(rp2.raw == rp.raw);
+    BOOST_TEST(f.host(id).at("Version").to_number<std::uint64_t>() == version);
+}
+
+BOOST_AUTO_TEST_CASE(malformed_requests_are_refused) {
+    fixture f;
+    auto r = f.send("RegisterHost", {{"Class", "storage"},
+                                     {"Role", "khold"},
+                                     {"Identity", {{"Macs", json::array{"02:00:00:00:00:01"}}}},
+                                     {"Colour", "red"}});
+    BOOST_TEST(r.status == 400);
+    BOOST_TEST(r.raw.find("Colour") != std::string::npos);
+    r = f.send(
+        "RegisterHost",
+        {{"Class", "storage"}, {"Role", "khold"}, {"Identity", {{"Macs", json::array{"x"}}}}});
+    BOOST_TEST(r.status == 400);
+    r = f.send("RegisterHost", {{"Class", "big"}, {"Role", "khold"}});
+    BOOST_TEST(r.status == 400);
+    r = f.send("RegisterHost", {{"Class", "storage"},
+                                {"Role", "khold"},
+                                {"Identity", {{"Macs", json::array{"02:00:00:00:00:01"}}}},
+                                {"Power", {{"Driver", "ipmi"}, {"Address", "10.0.0.1"}}}});
+    BOOST_TEST(r.status == 400);  // ipmi needs credentials
+    BOOST_TEST(f.send("CordonHost", {}).status == 400);
+    BOOST_TEST(f.send("CordonHost", {{"HostId", 9}}).status == 404);
+    BOOST_TEST(f.send("UpdateHost", {{"HostId", 9}}).status == 404);
+
+    // Not JSON.
+    auto s = m::sign_api_request("DescribeHosts", "{not json", {"AKIAADMIN", "admin-secret", ""},
+                                 "us-east-1", "metal.test", std::chrono::system_clock::now());
+    const auto bad = f.api.handle({"POST", "/", "", s.headers, s.body});
+    BOOST_TEST(bad.status == 400);
+    BOOST_TEST(bad.body.find("SerializationException") != std::string::npos);
+
+    // Credentials without a sealer are refused rather than stored.
+    m::local_registry reg;
+    m::metal_api<auth::static_key_authorizer> bare{f.authorizer, reg, nullptr};
+    s = m::sign_api_request(
+        "RegisterHost",
+        json::serialize(json::object{{"Class", "storage"},
+                                     {"Role", "khold"},
+                                     {"Identity", {{"Macs", json::array{"02:00:00:00:00:01"}}}},
+                                     {"Power",
+                                      {{"Driver", "ipmi"},
+                                       {"Address", "10.0.0.1"},
+                                       {"Credentials", {{"Username", "u"}, {"Password", "p"}}}}}}),
+        {"AKIAADMIN", "admin-secret", ""}, "us-east-1", "metal.test",
+        std::chrono::system_clock::now());
+    const auto refused = bare.handle({"POST", "/", "", s.headers, s.body});
+    BOOST_TEST(refused.status == 400);
+    BOOST_TEST(refused.body.find("KMS") != std::string::npos);
+
+    // A registry that cannot commit answers 503.
+    down_registry down;
+    m::metal_api<auth::static_key_authorizer> unavailable{f.authorizer, down, &f.sealer};
+    s = m::sign_api_request("DescribeHosts", "{}", {"AKIAADMIN", "admin-secret", ""}, "us-east-1",
+                            "metal.test", std::chrono::system_clock::now());
+    BOOST_TEST(unavailable.handle({"POST", "/", "", s.headers, s.body}).status == 503);
+    s = m::sign_api_request(
+        "PutBootNode",
+        json::serialize(
+            json::object{{"BootNodeId", "bn"}, {"CertificateFingerprint", std::string(64, 'a')}}),
+        {"AKIAADMIN", "admin-secret", ""}, "us-east-1", "metal.test",
+        std::chrono::system_clock::now());
+    BOOST_TEST(unavailable.handle({"POST", "/", "", s.headers, s.body}).status == 503);
+}
+
+namespace {
+
+/// Answers KMS Encrypt, recording what was asked.
+class fake_kms final : public kythira::service_node::kms_endpoint {
+public:
+    auto call(const kythira::service_node::caller& who, const kythira::service_node::kms_request& r)
+        -> kythira::service_node::aws_json_response override {
+        last_caller = who;
+        last = r;
+        if (fail) {
+            return {400, R"({"__type":"AccessDeniedException"})"};
+        }
+        return {200, R"({"CiphertextBlob":"Y2lwaGVy","KeyId":"k"})"};
+    }
+    kythira::service_node::caller last_caller;
+    kythira::service_node::kms_request last;
+    bool fail = false;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_kms_sealer_encrypts_under_the_bmc_context) {
+    fake_kms kms;
+    m::kms_credential_sealer sealer(kms, "alias/metal-bmc");
+    auth::principal_context who;
+    who.arn = "arn:aws:iam::111111111111:user/admin";
+    who.account = "111111111111";
+    auto ct = sealer.seal(who, "secret");
+    BOOST_TEST_REQUIRE(ct.ok());
+    BOOST_TEST(std::string(ct.value().begin(), ct.value().end()) == "cipher");
+    BOOST_TEST(kms.last.operation == "Encrypt");
+    BOOST_TEST(kms.last.via_service == "metal");
+    BOOST_TEST(kms.last.principal.arn == who.arn);
+    const auto body = json::parse(kms.last.body).as_object();
+    BOOST_TEST(body.at("KeyId").as_string() == "alias/metal-bmc");
+    BOOST_TEST(body.at("Plaintext").as_string() == "c2VjcmV0");
+    BOOST_TEST(body.at("EncryptionContext").as_object().at("kythira:metal:purpose").as_string() ==
+               "bmc-credentials");
+    kms.fail = true;
+    BOOST_TEST(!sealer.seal(who, "secret").ok());
+}
+
+BOOST_AUTO_TEST_CASE(the_action_table_names_every_operation) {
+    const auto t = m::metal_actions();
+    BOOST_TEST(t.service_prefix == "metal");
+    BOOST_TEST(t.actions.size() == m::api_operations.size());
+    for (std::size_t i = 0; i < m::api_operations.size(); ++i) {
+        BOOST_TEST((m::info(m::api_operations[i].op).name == m::api_operations[i].name));
+        BOOST_TEST(t.actions[i].resource_templates.front() ==
+                   (m::api_operations[i].on_host ? std::string(m::host_arn_template) : "*"));
+    }
+    // Requirement 2.2's calls are all there.
+    for (const auto* name :
+         {"RegisterHost", "UpdateHost", "DescribeHosts", "DescribeHostEvents",
+          "OpenEnrollmentWindow", "ProvisionHost", "ReprovisionHost", "CordonHost", "UncordonHost",
+          "DrainHost", "DeprovisionHost", "DeclareHostLost", "RetireHost"}) {
+        BOOST_TEST(m::find_operation(name).has_value(), name);
+    }
+}

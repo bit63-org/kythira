@@ -385,7 +385,62 @@ enum class event_kind : std::uint8_t {
     updated,
     transition,
     certificate,
+    goal,
+    enrollment_window,
 };
+
+/// Where the operator asked a host to go (task 3); the workflow engine
+/// (task 4) drives it there. A goal ends when the host arrives: `ready ->
+/// in_service` for `in_service` and `reprovision`, `-> drained` for
+/// `drained`, `-> retired` for any.
+enum class host_goal : std::uint8_t {
+    none = 0,
+    in_service,   ///< ProvisionHost
+    reprovision,  ///< ReprovisionHost: drain, boot again, back to service
+    drained,      ///< DrainHost
+    retired,      ///< DeprovisionHost: drain, wipe, retire
+};
+
+[[nodiscard]] constexpr auto to_string(host_goal g) noexcept -> std::string_view {
+    switch (g) {
+        case host_goal::none:
+            return "none";
+        case host_goal::in_service:
+            return "in_service";
+        case host_goal::reprovision:
+            return "reprovision";
+        case host_goal::drained:
+            return "drained";
+        case host_goal::retired:
+            return "retired";
+    }
+    return "unknown";
+}
+
+/// Whether a host in `state` (for `failed`, the state it failed from) may
+/// be given `goal`.
+[[nodiscard]] constexpr auto goal_allowed(host_goal goal, host_state state) noexcept -> bool {
+    using enum host_state;
+    switch (goal) {
+        case host_goal::none:
+            return state != retired;
+        case host_goal::in_service:
+            return state == registered || state == discovered || state == booting ||
+                   state == enrolling || state == checking || state == ready;
+        case host_goal::reprovision:
+            return state == in_service || state == cordoned || state == draining ||
+                   state == drained;
+        case host_goal::drained:
+            return state == in_service || state == cordoned || state == draining;
+        case host_goal::retired:
+            // A lost host retires by RetireHost, a plain transition.
+            return state != retired && state != lost;
+    }
+    return false;
+}
+
+/// The longest enrollment window (Requirement 6.3).
+inline constexpr std::int64_t max_enrollment_window_ms = 60LL * 60 * 1000;
 
 /// One entry of a host's append-only history.
 struct host_event {
@@ -423,6 +478,9 @@ struct host_record {
     std::string certificate_serial;
     /// Firmware PCRs (0, 2, 7) pinned at the first attested boot.
     std::map<std::uint32_t, bytes> pinned_pcrs;
+    host_goal goal = host_goal::none;
+    /// An open enrollment window's end (registry clock); 0 for none.
+    std::int64_t window_expires_ms = 0;
     std::int64_t created_ms = 0;
     std::vector<host_event> events;
 
@@ -557,6 +615,25 @@ struct set_certificate_command {
         -> bool = default;
 };
 
+/// ProvisionHost, ReprovisionHost, DrainHost, DeprovisionHost.
+struct set_goal_command {
+    std::uint64_t host_id = 0;
+    host_goal goal = host_goal::none;
+    std::uint64_t expected_version = 0;
+
+    friend auto operator==(const set_goal_command&, const set_goal_command&) -> bool = default;
+};
+
+/// OpenEnrollmentWindow (Requirement 6.3): a host without a TPM may
+/// enroll until the registry clock passes `now + duration_ms`.
+struct open_window_command {
+    std::uint64_t host_id = 0;
+    std::int64_t duration_ms = 0;
+
+    friend auto operator==(const open_window_command&, const open_window_command&)
+        -> bool = default;
+};
+
 struct put_image_command {
     std::string name;
     host_role role = host_role::khold;
@@ -621,7 +698,8 @@ using registry_operation =
     std::variant<register_host_command, update_host_command, transition_command,
                  set_certificate_command, put_image_command, delete_image_command,
                  put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
-                 report_unclaimed_command, discard_unclaimed_command>;
+                 report_unclaimed_command, discard_unclaimed_command, set_goal_command,
+                 open_window_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -703,6 +781,9 @@ inline auto get_state(rc::reader& r) -> host_state {
 inline auto put_state(rc::writer& w, host_state s) -> void {
     w.u8(static_cast<std::uint8_t>(s));
 }
+inline auto get_goal(rc::reader& r) -> host_goal {
+    return r.enumeration<host_goal>(0, static_cast<std::uint8_t>(host_goal::retired));
+}
 
 /// The operation's kind byte and fields: the part a client token's digest
 /// covers, with the actor.
@@ -770,6 +851,10 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.str(c.serial).octets(c.ek_hash).str(c.boot_node);
             } else if constexpr (std::is_same_v<T, discard_unclaimed_command>) {
                 w.str(c.mac);
+            } else if constexpr (std::is_same_v<T, set_goal_command>) {
+                w.u64(c.host_id).u8(static_cast<std::uint8_t>(c.goal)).u64(c.expected_version);
+            } else if constexpr (std::is_same_v<T, open_window_command>) {
+                w.u64(c.host_id).i64(c.duration_ms);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -871,6 +956,19 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
         }
         case 11:
             return discard_unclaimed_command{.mac = r.str(17)};
+        case 12: {
+            set_goal_command c;
+            c.host_id = r.u64();
+            c.goal = get_goal(r);
+            c.expected_version = r.u64();
+            return c;
+        }
+        case 13: {
+            open_window_command c;
+            c.host_id = r.u64();
+            c.duration_ms = r.i64();
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -1443,6 +1541,17 @@ private:
             }
         }
         h.state = op.to;
+        if ((from == host_state::ready && op.to == host_state::in_service &&
+             (h.goal == host_goal::in_service || h.goal == host_goal::reprovision)) ||
+            (op.to == host_state::drained && h.goal == host_goal::drained) ||
+            op.to == host_state::retired) {
+            h.goal = host_goal::none;
+        }
+        if (op.to == host_state::checking || op.to == host_state::retired ||
+            op.to == host_state::lost) {
+            // Enrolled (or gone): the window has done its job.
+            h.window_expires_ms = 0;
+        }
         std::string detail = op.reason;
         if (enrolled) {
             detail +=
@@ -1492,6 +1601,76 @@ private:
         h.certificate_serial = op.certificate_serial;
         append_event(h, c, event_kind::certificate, h.state, h.state,
                      "certificate " + op.certificate_serial);
+        return host_result(h);
+    }
+
+    [[nodiscard]] static auto wrong_state_result(const host_record& h, std::string why)
+        -> registry_result {
+        auto r = fail(registry_status::wrong_state, std::move(why));
+        r.id = h.host_id;
+        r.version = h.version;
+        r.state = h.state;
+        return r;
+    }
+
+    auto apply_one(const registry_command& c, const set_goal_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (op.expected_version != 0 && op.expected_version != h.version) {
+            auto r = fail(registry_status::version_mismatch,
+                          "host is at version " + std::to_string(h.version));
+            r.id = h.host_id;
+            r.version = h.version;
+            r.state = h.state;
+            return r;
+        }
+        const auto effective = h.state == host_state::failed ? h.failed_from : h.state;
+        if (!goal_allowed(op.goal, effective)) {
+            return wrong_state_result(h, "a " + std::string(to_string(h.state)) +
+                                             " host cannot be given the goal " +
+                                             std::string(to_string(op.goal)));
+        }
+        if (h.goal == op.goal) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        h.goal = op.goal;
+        append_event(h, c, event_kind::goal, h.state, h.state,
+                     "goal " + std::string(to_string(op.goal)));
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const open_window_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (op.duration_ms <= 0 || op.duration_ms > max_enrollment_window_ms) {
+            return fail(registry_status::invalid_parameter,
+                        "an enrollment window lasts at most 60 minutes");
+        }
+        if (h.kind == host_kind::antikythera) {
+            return fail(registry_status::invalid_parameter,
+                        "an antikythera host enrolls only with its TPM (Requirement 6.3)");
+        }
+        const auto effective = h.state == host_state::failed ? h.failed_from : h.state;
+        switch (effective) {
+            case host_state::registered:
+            case host_state::discovered:
+            case host_state::booting:
+            case host_state::enrolling:
+                break;
+            default:
+                return wrong_state_result(h, "a window is for a host not yet enrolled");
+        }
+        h.window_expires_ms = _clock_ms + op.duration_ms;
+        append_event(h, c, event_kind::enrollment_window, h.state, h.state,
+                     "enrollment window for " + std::to_string(op.duration_ms / 1000) + " s");
         return host_result(h);
     }
 
@@ -1678,6 +1857,7 @@ private:
         detail::put_state(w, h.failed_from);
         w.str(h.failure_reason).u64(h.image_id).str(h.boot_node).str(h.certificate_serial);
         detail::put(w, h.pinned_pcrs);
+        w.u8(static_cast<std::uint8_t>(h.goal)).i64(h.window_expires_ms);
         w.i64(h.created_ms).u32(static_cast<std::uint32_t>(h.events.size()));
         for (const auto& e : h.events) {
             w.u64(e.seq).i64(e.time_ms).u8(static_cast<std::uint8_t>(e.kind));
@@ -1704,6 +1884,8 @@ private:
         h.boot_node = r.str(registry_limits::name);
         h.certificate_serial = r.str(registry_limits::certificate_serial);
         h.pinned_pcrs = detail::get_pcrs(r);
+        h.goal = detail::get_goal(r);
+        h.window_expires_ms = r.i64();
         h.created_ms = r.i64();
         const auto n = r.count(28, any);
         h.events.reserve(n);
@@ -1711,8 +1893,8 @@ private:
             host_event e;
             e.seq = r.u64();
             e.time_ms = r.i64();
-            e.kind =
-                r.enumeration<event_kind>(1, static_cast<std::uint8_t>(event_kind::certificate));
+            e.kind = r.enumeration<event_kind>(
+                1, static_cast<std::uint8_t>(event_kind::enrollment_window));
             e.from = detail::get_state(r);
             e.to = detail::get_state(r);
             e.actor = r.str(registry_limits::actor);
