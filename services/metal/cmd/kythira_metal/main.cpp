@@ -12,7 +12,9 @@
 //
 // A mutating call gets a fresh ClientToken unless the body or
 // --client-token names one, and a call whose connection fails is retried
-// once with that token, so it never applies twice (Requirement 2.3).
+// once with that token, so it never applies twice (Requirement 2.3). A
+// member that does not lead the registry redirects to the one that does,
+// and the call follows, signed again for the leader.
 
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_signer.hpp>
@@ -176,10 +178,10 @@ auto run(const options& o) -> int {
         std::fprintf(stderr, "kythira-metal: set --endpoint or KYTHIRA_METAL_ENDPOINT\n");
         return 2;
     }
-    const auto host = host_of(o.endpoint);
+    std::string endpoint = o.endpoint;
     auto sign = [&] {
-        return m::sign_api_request(op->name, json::serialize(body), creds, o.region, host,
-                                   std::chrono::system_clock::now());
+        return m::sign_api_request(op->name, json::serialize(body), creds, o.region,
+                                   host_of(endpoint), std::chrono::system_clock::now());
     };
     if (o.dry_run) {
         const auto s = sign();
@@ -196,7 +198,12 @@ auto run(const options& o) -> int {
     tls.plaintext = o.endpoint.starts_with("http://");
     tls.timeout = std::chrono::seconds(30);
     const kythira::mtls::client client(tls);
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    // One retry after a failed connection, and up to three redirects to
+    // the registry's leader (a member that does not lead answers 307 with
+    // LeaderEndpoint); each is signed again for the host it goes to.
+    int retries = 1;
+    int redirects = 3;
+    while (true) {
         auto s = sign();
         std::vector<std::pair<std::string, std::string>> extra;
         for (auto& [k, v] : s.headers) {
@@ -204,13 +211,25 @@ auto run(const options& o) -> int {
                 extra.emplace_back(k, v);
             }
         }
-        const auto res = client.request("POST", o.endpoint, "/", std::move(s.body),
+        const auto res = client.request("POST", endpoint, "/", std::move(s.body),
                                         m::api_content_type, "kythira-metal", extra);
         if (!res) {
-            continue;  // the same ClientToken: a retry cannot apply twice
+            if (retries-- > 0) {
+                continue;  // the same ClientToken: a retry cannot apply twice
+            }
+            break;
         }
         auto answer = json::parse(res->second, ec);
         const auto text = ec ? res->second : json::serialize(answer);
+        if (res->first == 307 && !ec && answer.is_object() && redirects-- > 0) {
+            const auto* leader = answer.as_object().if_contains("LeaderEndpoint");
+            if (leader != nullptr && leader->is_string() &&
+                (leader->as_string().starts_with("https://") ||
+                 (tls.plaintext && leader->as_string().starts_with("http://")))) {
+                endpoint = std::string(leader->as_string());
+                continue;
+            }
+        }
         if (res->first != 200) {
             std::fprintf(stderr, "kythira-metal: HTTP %u: %s\n", res->first, text.c_str());
             return 1;
@@ -218,7 +237,7 @@ auto run(const options& o) -> int {
         std::printf("%s\n", text.c_str());
         return 0;
     }
-    std::fprintf(stderr, "kythira-metal: no answer from %s\n", o.endpoint.c_str());
+    std::fprintf(stderr, "kythira-metal: no answer from %s\n", endpoint.c_str());
     return 3;
 }
 

@@ -92,11 +92,29 @@ is one PR unless noted.
     step twice (byte-identical state), crash mid-step, lose and duplicate
     commands at random, and check deadlines and the manual driver.
 
-- [ ] 4b. Serve it
-  - `metal_node` serves the admin API on the gateway's HTTPS listener
-    over a Raft-backed registry and runs the engine on the leader and the
-    agent on boot nodes; a container job runs it under Docker and
-    rootless Podman
+- [x] 4b. Serve it
+  - `metal_node` serves the admin API over a Raft-backed registry and
+    runs the engine on the leader and the agent on boot nodes
+  - Done: `metal_raft.hpp` puts the registry on a multi-raft host as the
+    module's local group 1 (`raft_registry` proposes through the log and
+    reads only on a leader that has applied an entry of its term).
+    `cmd/metal_node/metal_module.hpp` is service module 13 for metal_node
+    and kythira_node (`kythira_metal_module`, `KYTHIRA_SERVICES=metal`):
+    the admin API on the module's HTTPS listener, a 307 with
+    `LeaderEndpoint` from a member that does not lead (the CLI follows
+    it, signing again), and the leader's passes of the engine, the boot
+    agent and, with `KYTHIRA_METAL_SIMULATED_HOSTS=1`, simulated hosts.
+    BMC credentials are sealed through a co-located KMS module
+    (`KYTHIRA_METAL_BMC_KMS_KEY`). Until task 5 links boot nodes to the
+    data layer, every layer runs beside data. `metal_module_test` runs
+    whole in-process nodes: a restart, a follower's redirect and a leader
+    stopped mid-workflow.
+
+- [ ] 4c. Container job
+  - The module's compose scenario under rootful Docker and rootless
+    Podman: three metal_node containers with simulated hosts, the CLI
+    driving every workflow, a member killed on the way
+  - _Requirements: 16.3_
 
 - [ ] 5. Boot layer: HTTPS surface and dnsmasq supervision
   - Boot scripts by host state, image cache from S3, discovery and

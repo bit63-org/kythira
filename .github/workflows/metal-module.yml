@@ -28,8 +28,8 @@
 #
 # The container job, which runs the module's compose scenario under rootful
 # Docker and rootless Podman (CLAUDE.md, "Container runtime compatibility";
-# Requirement 16.3), joins with the workflow engine and simulated driver
-# (task 4), the first task whose daemon serves requests.
+# Requirement 16.3), joins with task 4c; metal_node serves requests from
+# task 4b, whose metal_module_test runs whole in-process nodes here.
 
 name: Metal Module
 
@@ -227,6 +227,10 @@ jobs:
           # the CLI the kythira_metal_cli tests run.
           mapfile -t known < <(ninja -C build -t targets all | sed -n 's/^\([^:]*\):.*/\1/p')
           targets=(metal_node metal_tpm_tool kythira-metal)
+          # kythira_node's registrar for the module, where the daemon builds.
+          if printf '%s\n' "${known[@]}" | grep -qxF kythira_metal_module; then
+            targets+=(kythira_metal_module)
+          fi
           for t in "${tests[@]}"; do
             if printf '%s\n' "${known[@]}" | grep -qxF "$t"; then
               targets+=("$t")
