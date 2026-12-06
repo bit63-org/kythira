@@ -141,6 +141,14 @@ jobs:
           cmake --build build -j"$(nproc)" --target hsm_node kythira_pkcs11 hsm_cloudhsm_interop_test
           ctest --test-dir build -R '^hsm_cloudhsm_interop_test$' --output-on-failure --no-tests=error
 
+      # The OCI build cache step writes Oracle's S3-compatible endpoint into
+      # $GITHUB_ENV as AWS_ENDPOINT_URL, and the AWS CLI and the credentials
+      # action then send STS and CloudHSM calls there ("Couldn't parse the
+      # specified URI", the first dispatch on 2026-12-06). An empty value is
+      # read as unset (see real-cloud-tests.yml's step of the same name).
+      - name: Clear the build cache's Oracle endpoint
+        run: echo "AWS_ENDPOINT_URL=" >> "$GITHUB_ENV"
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
