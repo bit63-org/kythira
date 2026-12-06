@@ -554,6 +554,26 @@ auto from_env() -> node_options {
             "redis_gateway_node: missing required env var KYTHIRA_REDIS_ACL_FILE "
             "(set KYTHIRA_REDIS_ALLOW_ANONYMOUS=true to run an open cache on purpose)");
     }
+    // The replicated ACL (task 31): users in the catalog group, the file
+    // as the first start's import and ACL SAVE/LOAD's file.
+    {
+        const auto mode = get_opt("KYTHIRA_REDIS_ACL_MODE", "file");
+        if (mode == "catalog") {
+#if !defined(KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL)
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_ACL_MODE=catalog needs a build with "
+                "CONFIG_REDIS_GATEWAY_REPLICATED_ACL=y");
+#endif
+            g._replicated_acl = true;
+        } else if (mode != "file") {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_ACL_MODE must be file or catalog, got '" + mode +
+                "'");
+        }
+        g._acl_file = o._acl_file;
+        g._acl_allow_sha256 = to_bool("KYTHIRA_REDIS_ACL_ALLOW_SHA256",
+                                      get_opt("KYTHIRA_REDIS_ACL_ALLOW_SHA256", "false"));
+    }
     {
         auto rc = get_opt("KYTHIRA_REDIS_READ_CONSISTENCY", "leader");
         auto parsed = parse_redis_read_consistency(rc);
@@ -1204,6 +1224,8 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_REQUIRE_CLIENT_CERT                                       [false]\n"
            "  KYTHIRA_REDIS_ACL_FILE           ACL file (required unless ALLOW_ANONYMOUS)\n"
            "  KYTHIRA_REDIS_ALLOW_ANONYMOUS    run with no ACL; warns at every start  [false]\n"
+           "  KYTHIRA_REDIS_ACL_MODE           file | catalog (replicated ACL)        [file]\n"
+           "  KYTHIRA_REDIS_ACL_ALLOW_SHA256   accept ACL SETUSER #<sha256> secrets   [false]\n"
            "  KYTHIRA_REDIS_READ_CONSISTENCY   leader | any_replica | linearizable    [leader]\n"
            "  KYTHIRA_REDIS_TRANSACTIONS       MSET/MGET/multi-key DEL/MULTI as transactions "
            "[off]\n"

@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 28/58 tasks complete (phase 1: 19/23, phase 2: 9/15, phase 3: 0/20)
+## Status: 29/58 tasks complete (phase 1: 19/23, phase 2: 10/15, phase 3: 0/20)
 
 Each task is one PR unless noted. After every task, a cluster that sets
 no new option behaves exactly as before: same commands, formats, metrics
@@ -337,12 +337,15 @@ is extended as the rest land.
     cross-shard transaction writes and the `m`/`n` classes do not emit yet
   - _Requirements: 31.4, 32.1-32.4_
 
-- [ ] 31. Replicated ACL
+- [x] 31. Replicated ACL
   - `ACL` subcommands over catalog users, PBKDF2 at the front end,
     `#sha256` opt-in, Kythira rules in `SETUSER`, `ACL LOG` from the
     audit stream, file as bootstrap import
   - Tests of file → replicated and replicated → file, on co-located and
     split clusters; behind `CONFIG_REDIS_GATEWAY_REPLICATED_ACL`
+  - Built and tested on co-located clusters; the split-cluster run of the
+    two directions joins task 34's layer migration paths. Selectors and
+    subcommand rules are refused
   - _Requirements: 33.1-33.6, 35.3_
 
 - [ ] 32. Slot keyspace and the Cluster protocol compatibility mode

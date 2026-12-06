@@ -873,6 +873,7 @@ auto redis_gateway<Host, Logger, Metrics>::start() -> void {
             return out;
         };
     }
+    this->acl_sync(true);
     this->start_pubsub();
     for (const auto& acceptor : _acceptors) {
         accept_loop(acceptor, false);
@@ -1276,6 +1277,7 @@ auto redis_gateway<Host, Logger, Metrics>::handle_auth(session& s, const resp_co
         }
     }
     s._identity = std::move(id);
+    s._acl_generation = this->_acl_generation.load();
     s._internal = s._identity->_user == _config._internal_user;
     s._expires.reset();
     audit(s, "AUTH", "accepted");

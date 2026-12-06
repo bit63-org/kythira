@@ -542,6 +542,21 @@ auto redis_front_end<Host, Logger, Metrics>::audit(session& s, std::string_view 
                  {"source", s._source},
                  {"command", command},
                  {"reason", outcome}});
+    // ACL LOG (task 31) from the same stream: channel and AUTH refusals
+    // here; command and key refusals in authorize(), which knows the key.
+    const auto now =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count());
+    const auto user = s._identity ? s._identity->_user : std::string("default");
+    if (outcome == "channel denied") {
+        _acl_log.record("channel", redis_acl_admin::lower(std::string(command)), user, s._source,
+                        now);
+    } else if (command == "AUTH" && outcome.starts_with("rejected user '")) {
+        auto name = outcome.substr(15);
+        name = name.substr(0, name.find('\''));
+        _acl_log.record("auth", "AUTH", std::string(name), s._source, now);
+    }
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -552,6 +567,28 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
     if (!s._identity) {
         return s._writer.error("NOAUTH Authentication required.");
     }
+    // A replicated ACL change reaches connections already authenticated
+    // before their next command, as Redis's does (task 31); a deleted or
+    // disabled user's connection must authenticate again.
+    if (_config._replicated_acl && !s._internal &&
+        s._acl_generation != _acl_generation.load(std::memory_order_acquire)) {
+        s._acl_generation = _acl_generation.load(std::memory_order_acquire);
+        auto fresh = _acl.identity_of(s._identity->_user);
+        if (fresh) {
+            s._identity = std::move(fresh);
+        } else if (!_acl.empty()) {
+            // An empty table is the anonymous gateway's: nothing to re-read.
+            s._identity.reset();
+            return s._writer.error("NOAUTH Authentication required.");
+        }
+    }
+    const auto log_denial = [&](const char* reason, std::string object) {
+        _acl_log.record(
+            reason, std::move(object), s._identity->_user, s._source,
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::system_clock::now().time_since_epoch())
+                                           .count()));
+    };
     switch (redis_acl::authorize(*s._identity, upper, keys, access)) {
         case acl_decision::allow:
             return std::nullopt;
@@ -559,6 +596,7 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
             ++_stats._authz_denials;
             emit("redis.authz.denied", upper);
             audit(s, upper, "command denied");
+            log_denial("command", redis_acl_admin::lower(std::string(upper)));
             return s._writer.error("NOPERM User " + s._identity->_user +
                                    " has no permissions to run the '" + std::string(upper) +
                                    "' command");
@@ -566,6 +604,17 @@ auto redis_front_end<Host, Logger, Metrics>::authorize(session& s, std::string_v
             ++_stats._authz_denials;
             emit("redis.authz.denied", upper);
             audit(s, upper, "key out of scope");
+            {
+                const auto needed = access.value_or(redis_command_key_access(upper));
+                std::string denied;
+                for (auto k : keys) {
+                    if (!redis_acl::key_permits(*s._identity, k, needed)) {
+                        denied = std::string(k);
+                        break;
+                    }
+                }
+                log_denial("key", std::move(denied));
+            }
             return s._writer.error("NOPERM No permissions to access a key");
     }
     return s._writer.error("NOPERM denied");
@@ -1377,6 +1426,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     }
     if (upper == "CONFIG") {
         return handle_config(s, cmd);
+    }
+    if (upper == "ACL") {
+        return handle_acl(s, cmd);
     }
     if (upper == "KYTHIRA.EXEC") {
         return handle_internal_exec(s, cmd);
@@ -3631,6 +3683,8 @@ auto redis_front_end<Host, Logger, Metrics>::data_read(redis_data_wire::read_mod
 
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
+    acl_sync(false);
+    acl_watch_file();
     if (!_data.running()) {
         return 0;
     }
@@ -4190,6 +4244,14 @@ auto redis_front_end<Host, Logger, Metrics>::handle_catalog_data(session& s,
     }
     const std::vector<std::string> args(cmd._argv.begin() + 2, cmd._argv.end());
     auto r = catalog().handle(args);
+    // A writer waits for this answer, so what the new version changes is
+    // in force before it replies: ACL SETUSER's users (Requirement 33.1)
+    // and the notification flags.
+    if (!args.empty() && resp_to_upper(args.front()) == "REFRESH") {
+        // Never the import here: it writes, and the writer is waiting.
+        acl_sync(false, false);
+        refresh_notify_flags(false);
+    }
     if (r.index() == 1) {
         return s._writer.error(std::get<1>(r));
     }
@@ -8935,6 +8997,7 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
         pubsub_revocation_sweep();
         shard_renew();
         refresh_notify_flags(false);
+        acl_sync(false);
         if (batch.empty() || !can_call_peers()) {
             continue;
         }
@@ -9466,6 +9529,578 @@ auto redis_front_end<Host, Logger, Metrics>::notify_publish(
         }
         ++_stats._notify_events;
     }
+}
+
+// ---- replicated ACL (task 31) ----------------------------------------------------
+
+namespace redis_acl_wire {
+
+/// The catalog setting that records the first start's import, so a
+/// cluster whose users were all deleted later does not import the file
+/// again on a restart (Requirement 33.3).
+inline constexpr std::string_view k_imported = "kythira-acl-imported";
+
+}  // namespace redis_acl_wire
+
+/// Installs the catalog's users when its version moved (or `force`); on
+/// the first start of a cluster whose catalog never imported an ACL,
+/// imports the ACL file first. Before the cluster has a catalog the file's
+/// table stays in force.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::acl_sync(bool force, bool may_import) -> void {
+    if (!_config._replicated_acl) {
+        return;
+    }
+    auto& cat = catalog();
+    const auto version = cat.version();
+    std::unique_lock lock(_acl_sync_mu);
+    if (version == 0 || (!force && version == _acl_catalog_seen)) {
+        return;
+    }
+    auto st = cat.read(_config._catalog_max_age);
+    if (!st) {
+        return;
+    }
+    if (!st->get(redis_catalog::section::setting, std::string(redis_acl_wire::k_imported))) {
+        if (!may_import) {
+            return;  // the file's table stays until the import has run
+        }
+        // First start: the file's users, the internal user left out (each
+        // node adds its own from the secret).
+        redis_catalog::batch b;
+        b._expect = st->_version;
+        std::size_t imported = 0;
+        if (!_config._acl_file.empty() && st->list(redis_catalog::section::user).empty()) {
+            try {
+                std::ifstream in(_config._acl_file, std::ios::binary);
+                std::ostringstream text;
+                text << in.rdbuf();
+                for (const auto& u : redis_acl::parse(text.str())) {
+                    if (u._name != _config._internal_user) {
+                        b._ops.emplace_back(redis_catalog::put_op{
+                            redis_catalog::section::user, u._name, redis_acl_admin::user_line(u)});
+                        ++imported;
+                    }
+                }
+            } catch (const std::exception& e) {
+                _logger.log(log_level::error,
+                            "redis acl: the ACL file cannot be imported into the catalog",
+                            {{"file", _config._acl_file}, {"error", e.what()}});
+                return;
+            }
+        }
+        b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::setting,
+                                                  std::string(redis_acl_wire::k_imported), "1"});
+        lock.unlock();  // the write waits for every node, this one included
+        auto r = cat.write(b);
+        if (r.index() == 0 &&
+            std::get<0>(r)._result._status == redis_catalog::apply_status::changed) {
+            _logger.log(log_level::info, "redis acl: imported the ACL file into the catalog",
+                        {{"file", _config._acl_file}, {"users", std::to_string(imported)}});
+        }
+        lock.lock();
+        st = cat.read(std::chrono::milliseconds{0});
+        if (!st) {
+            return;
+        }
+    }
+    std::string text;
+    for (const auto& [name, line] : st->list(redis_catalog::section::user)) {
+        if (name != _config._internal_user) {
+            text += line + "\n";
+        }
+    }
+    // The internal user is each node's own, made from the secret.
+    if (const auto* internal = _acl.snapshot()->find(_config._internal_user)) {
+        text += redis_acl_admin::user_line(*internal) + "\n";
+    }
+    try {
+        const auto users = _acl.reload(text);
+        _acl_catalog_seen = st->_version;
+        _acl_generation.fetch_add(1, std::memory_order_release);
+        if (!_acl_announced) {
+            _acl_announced = true;
+            _logger.log(log_level::info,
+                        "redis acl: users come from the catalog; the ACL file is not read "
+                        "again (ACL LOAD imports it)",
+                        {{"users", std::to_string(users)}, {"file", _config._acl_file}});
+        }
+    } catch (const std::exception& e) {
+        _logger.log(log_level::error, "redis acl: the catalog's users do not parse; kept the table",
+                    {{"error", e.what()}, {"version", std::to_string(st->_version)}});
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::acl_watch_file() -> void {
+    if (!_config._replicated_acl || _config._acl_file.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const auto when = std::filesystem::last_write_time(_config._acl_file, ec);
+    const std::int64_t ticks = ec ? 0 : static_cast<std::int64_t>(when.time_since_epoch().count());
+    std::lock_guard lock(_acl_sync_mu);
+    const bool changed = _acl_file_mtime >= 0 && ticks != _acl_file_mtime;
+    _acl_file_mtime = ticks;
+    // Once the catalog holds the users the file is only ACL LOAD's input;
+    // before the import it is still the table, so a change then is no news.
+    if (changed && _acl_announced) {
+        _logger.log(log_level::warning,
+                    "redis acl: the ACL file changed; the users come from the catalog, so "
+                    "nothing changes until ACL LOAD imports it",
+                    {{"file", _config._acl_file}});
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::acl_write(
+    const std::function<std::string(std::map<std::string, std::string>&, redis_catalog::batch&)>&
+        edit) -> std::string {
+    auto& cat = catalog();
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto st = cat.read(std::chrono::milliseconds{0});
+        if (!st) {
+            return "ERR this cluster has no catalog yet (KYTHIRA.FORMAT UPGRADE " +
+                   std::to_string(redis_catalog::k_redis_catalog_level) + ")";
+        }
+        // A change before the first start's import would leave the
+        // import nothing to do (the user section is no longer empty) and
+        // the file's users would be lost: import first.
+        if (!st->get(redis_catalog::section::setting, std::string(redis_acl_wire::k_imported))) {
+            if (attempt > 0) {
+                return "ERR the ACL file has not been imported into the catalog yet; see the log";
+            }
+            acl_sync(true);
+            continue;
+        }
+        std::map<std::string, std::string> users;
+        for (auto& [name, line] : st->list(redis_catalog::section::user)) {
+            users.emplace(name, line);
+        }
+        redis_catalog::batch b;
+        b._expect = st->_version;
+        if (auto why = edit(users, b); !why.empty()) {
+            return why;
+        }
+        if (b._ops.empty()) {
+            return {};
+        }
+        // The whole table must parse, as every node will parse it.
+        std::string text;
+        for (const auto& [name, line] : users) {
+            text += line + "\n";
+        }
+        try {
+            (void)redis_acl::parse(text);
+        } catch (const std::exception& e) {
+            return std::string("ERR ") + e.what();
+        }
+        auto r = cat.write(b);
+        if (r.index() == 1) {
+            return std::get<1>(r);
+        }
+        const auto& out = std::get<0>(r);
+        if (out._result._status == redis_catalog::apply_status::conflict) {
+            continue;
+        }
+        acl_sync(true);
+        if (!out._unconfirmed.empty()) {
+            std::string names;
+            for (const auto& n : out._unconfirmed) {
+                names += (names.empty() ? "" : ", ") + n;
+            }
+            return "TRYAGAIN the change applied but these nodes did not confirm it: " + names;
+        }
+        return {};
+    }
+    return "ERR the catalog kept changing under the ACL write, retry";
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::acl_log_reply(session& s, std::size_t count)
+    -> std::string {
+    const auto now =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count());
+    std::vector<std::string> rows;
+    for (const auto& e : _acl_log.entries(count)) {
+        char age[32];
+        (void)std::snprintf(age, sizeof age, "%.3f",
+                            static_cast<double>(now - e._created_ms) / 1000.0);
+        std::vector<std::pair<std::string, std::string>> f{
+            {"count", s._writer.integer(static_cast<std::int64_t>(e._count))},
+            {"reason", s._writer.bulk(e._reason)},
+            {"context", s._writer.bulk(e._context)},
+            {"object", s._writer.bulk(e._object)},
+            {"username", s._writer.bulk(e._username)},
+            {"age-seconds", s._writer.bulk(age)},
+            {"client-info", s._writer.bulk(e._client_info)},
+            {"entry-id", s._writer.integer(static_cast<std::int64_t>(e._entry_id))},
+            {"timestamp-created", s._writer.integer(static_cast<std::int64_t>(e._created_ms))},
+            {"timestamp-last-updated",
+             s._writer.integer(static_cast<std::int64_t>(e._updated_ms))}};
+        // map() writes the keys and flattens for RESP2.
+        rows.push_back(s._writer.map(f));
+    }
+    return s._writer.array(rows);
+}
+
+/// `ACL`: Redis's subcommands. Reads answer from this node's table in
+/// either mode; changes need the replicated ACL, where they are catalog
+/// writes that every node applies before the reply.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_acl(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (a.size() < 2) {
+        return s._writer.error("ERR wrong number of arguments for 'acl' command");
+    }
+    if (!s._identity) {
+        return s._writer.error("NOAUTH Authentication required.");
+    }
+    const auto sub = resp_to_upper(a[1]);
+    const auto wrong = [&] {
+        return s._writer.error("ERR wrong number of arguments for 'acl|" +
+                               redis_acl_admin::lower(a[1]) + "' command");
+    };
+    // Redis lets any user ask these.
+    if (sub == "WHOAMI") {
+        return a.size() == 2 ? s._writer.bulk(s._identity->_user) : wrong();
+    }
+    if (sub == "GENPASS") {
+        if (a.size() > 3) {
+            return wrong();
+        }
+        std::size_t bits = 256;
+        if (a.size() == 3) {
+            const auto& b = a[2];
+            if (std::from_chars(b.data(), b.data() + b.size(), bits).ec != std::errc{} ||
+                bits == 0 || bits > 4096) {
+                return s._writer.error(
+                    "ERR ACL GENPASS argument must be the number of bits for the output "
+                    "password, a positive number up to 4096");
+            }
+        }
+        return s._writer.bulk(redis_acl_admin::genpass(bits));
+    }
+    if (sub == "CAT") {
+        if (a.size() > 3) {
+            return wrong();
+        }
+        std::vector<std::string> out;
+        if (a.size() == 2) {
+            for (const auto& n : redis_acl_admin::category_names()) {
+                out.push_back(s._writer.bulk(n));
+            }
+            return s._writer.array(out);
+        }
+        const auto bits = parse_redis_acl_category(redis_acl_admin::lower(a[2]));
+        if (!bits) {
+            return s._writer.error("ERR Unknown category '" + a[2] + "'");
+        }
+        for (const auto& c : k_redis_commands) {
+            if (c.status == redis_command_status::shipped && (c.acl_categories & *bits) != 0) {
+                out.push_back(s._writer.bulk(redis_acl_admin::lower(std::string(c.name))));
+            }
+        }
+        return s._writer.array(out);
+    }
+    if (sub == "HELP" && a.size() == 2) {
+        std::vector<std::string> lines;
+        for (const char* line :
+             {"ACL <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "CAT [<category>]",
+              "DELUSER <username> [<username> ...]", "DRYRUN <username> <command> [<arg> ...]",
+              "GETUSER <username>", "LIST", "USERS", "SAVE", "LOAD", "LOG [<count> | RESET]",
+              "SETUSER <username> <attribute> [<attribute> ...]", "WHOAMI", "GENPASS [<bits>]",
+              "HELP"}) {
+            lines.push_back(s._writer.simple_string(line));
+        }
+        return s._writer.array(lines);
+    }
+    if (auto e = authorize(s, "ACL", {})) {
+        return *e;
+    }
+    const auto table = _acl.snapshot();
+    const auto visible = [&](const redis_acl_user& u) { return u._name != _config._internal_user; };
+    if (sub == "USERS" || sub == "LIST") {
+        if (a.size() != 2) {
+            return wrong();
+        }
+        std::vector<const redis_acl_user*> users;
+        for (const auto& u : table->users()) {
+            if (visible(u)) {
+                users.push_back(&u);
+            }
+        }
+        std::ranges::sort(users, {}, &redis_acl_user::_name);
+        std::vector<std::string> out;
+        for (const auto* u : users) {
+            out.push_back(
+                s._writer.bulk(sub == "USERS" ? u->_name : redis_acl_admin::user_line(*u)));
+        }
+        return s._writer.array(out);
+    }
+    if (sub == "GETUSER") {
+        if (a.size() != 3) {
+            return wrong();
+        }
+        const auto* u = table->find(a[2]);
+        if (u == nullptr || !visible(*u)) {
+            return s._writer.null();
+        }
+        std::vector<std::string> flags{s._writer.bulk(u->_enabled ? "on" : "off")};
+        if (u->_secret.empty()) {
+            flags.push_back(s._writer.bulk("nopass"));
+        }
+        std::vector<std::string> passwords;
+        if (!u->_secret.empty()) {
+            passwords.push_back(s._writer.bulk(u->_secret));
+        }
+        std::vector<std::pair<std::string, std::string>> f{
+            {"flags", s._writer.array(flags)},
+            {"passwords", s._writer.array(passwords)},
+            {"commands", s._writer.bulk(redis_acl_admin::commands_text(*u))},
+            {"keys", s._writer.bulk(redis_acl_admin::keys_text(*u))},
+            {"channels", s._writer.bulk(redis_acl_admin::channels_text(*u))},
+            {"selectors", s._writer.array({})}};
+        return s._writer.map(f);  // flattened for RESP2
+    }
+    if (sub == "DRYRUN") {
+        if (a.size() < 4) {
+            return wrong();
+        }
+        const auto* u = table->find(a[2]);
+        if (u == nullptr || !visible(*u)) {
+            return s._writer.error("ERR User '" + a[2] + "' not found");
+        }
+        const auto name = resp_to_upper(a[3]);
+        const auto* info = find_redis_command(name);
+        if (info == nullptr || info->status != redis_command_status::shipped) {
+            return s._writer.error("ERR Command '" + a[3] + "' not found");
+        }
+        const auto id = redis_identity_of(*u);
+        if (!redis_acl::command_allowed(id, name)) {
+            return s._writer.bulk("User " + u->_name + " has no permissions to run the '" +
+                                  redis_acl_admin::lower(a[3]) + "' command");
+        }
+        // The registry's key positions, counted from the command name.
+        if (info->first_key > 0) {
+            const auto args = static_cast<std::int64_t>(a.size() - 3);
+            const std::int64_t first_key{info->first_key};
+            const std::int64_t last_key{info->last_key};
+            const std::int64_t key_step{info->step};
+            const std::int64_t last = last_key < 0 ? args + last_key : last_key;
+            const std::int64_t step = key_step > 0 ? key_step : 1;
+            for (std::int64_t i = first_key; i <= last && i < args; i += step) {
+                const auto& key = a[static_cast<std::size_t>(3 + i)];
+                if (!redis_acl::key_permits(id, key, redis_command_key_access(name))) {
+                    return s._writer.bulk("User " + u->_name +
+                                          " has no permissions to access the '" + key + "' key");
+                }
+            }
+        }
+        return s._writer.simple_string("OK");
+    }
+    if (sub == "LOG") {
+        if (a.size() > 3) {
+            return wrong();
+        }
+        if (a.size() == 3 && resp_to_upper(a[2]) == "RESET") {
+            _acl_log.reset();
+            return s._writer.simple_string("OK");
+        }
+        std::size_t count = 10;
+        if (a.size() == 3 &&
+            std::from_chars(a[2].data(), a[2].data() + a[2].size(), count).ec != std::errc{}) {
+            return s._writer.error("ERR value is out of range, must be positive");
+        }
+        return acl_log_reply(s, count);
+    }
+    const bool change = sub == "SETUSER" || sub == "DELUSER" || sub == "LOAD" || sub == "SAVE";
+    if (!change) {
+        return s._writer.error("ERR unknown subcommand '" + a[1] + "'. Try ACL HELP.");
+    }
+    if (!_config._replicated_acl) {
+        if (sub == "LOAD" && a.size() == 2) {
+            // The file is the table: read it again, as Redis does.
+            if (_config._acl_file.empty()) {
+                return s._writer.error(
+                    "ERR This Redis instance is not configured to use an ACL file. You may "
+                    "want to specify users via the ACL SETUSER command and then issue a "
+                    "CONFIG REWRITE (assuming you have a Redis configuration file set) in "
+                    "order to store users in the Redis configuration.");
+            }
+            try {
+                std::ifstream in(_config._acl_file, std::ios::binary);
+                std::ostringstream text;
+                text << in.rdbuf();
+                auto all = text.str();
+                if (const auto* internal = table->find(_config._internal_user)) {
+                    all += "\n" + redis_acl_admin::user_line(*internal) + "\n";
+                }
+                (void)_acl.reload(all);
+            } catch (const std::exception& e) {
+                return s._writer.error(std::string("ERR ") + e.what());
+            }
+            audit(s, "ACL", "LOAD (file)");
+            return s._writer.simple_string("OK");
+        }
+        return s._writer.error("ERR ACL " + sub +
+                               " needs the replicated ACL (KYTHIRA_REDIS_ACL_MODE=catalog); "
+                               "this node reads the ACL file");
+    }
+    if (sub == "SETUSER") {
+        if (a.size() < 3) {
+            return wrong();
+        }
+        const auto& name = a[2];
+        if (name == _config._internal_user || name.empty() || name == "nopass") {
+            return s._writer.error("ERR the user '" + name + "' cannot be changed with ACL");
+        }
+        const std::vector<std::string> rules(a.begin() + 3, a.end());
+        const redis_acl_admin::setuser_options opt{._allow_sha256 = _config._acl_allow_sha256,
+                                                   ._iterations = _config._acl_hash_iterations};
+        // Hash a new password once, outside the retry loop.
+        std::optional<redis_acl_user> edited;
+        auto why = acl_write([&](auto& users, redis_catalog::batch& b) -> std::string {
+            redis_acl_user u = redis_acl_admin::new_user(name);
+            if (auto it = users.find(name); it != users.end()) {
+                auto parsed = redis_acl::parse(it->second);
+                u = parsed.at(0);
+            }
+            if (!edited || edited->_name != name) {
+                if (auto e = redis_acl_admin::setuser(u, rules, opt); !e.empty()) {
+                    return e;
+                }
+                edited = u;
+            } else {
+                // A retry: apply the rules again to the newer user, reusing
+                // the hashed secret when a > rule set one.
+                const auto secret = edited->_secret;
+                if (auto e = redis_acl_admin::setuser(u, rules, opt); !e.empty()) {
+                    return e;
+                }
+                if (std::ranges::any_of(rules, [](const auto& r) { return r.starts_with('>'); })) {
+                    u._secret = secret;
+                }
+            }
+            const auto line = redis_acl_admin::user_line(u);
+            users[name] = line;
+            b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::user, name, line});
+            return {};
+        });
+        if (!why.empty()) {
+            return s._writer.error(why);
+        }
+        audit(s, "ACL", "SETUSER " + name);
+        return s._writer.simple_string("OK");
+    }
+    if (sub == "DELUSER") {
+        if (a.size() < 3) {
+            return wrong();
+        }
+        std::int64_t removed = 0;
+        auto why = acl_write([&](auto& users, redis_catalog::batch& b) -> std::string {
+            removed = 0;
+            for (std::size_t i = 2; i < a.size(); ++i) {
+                if (a[i] == _config._internal_user) {
+                    return "ERR the user '" + a[i] + "' cannot be changed with ACL";
+                }
+                if (users.erase(a[i]) != 0) {
+                    ++removed;
+                    b._ops.emplace_back(
+                        redis_catalog::delete_op{redis_catalog::section::user, a[i]});
+                }
+            }
+            return {};
+        });
+        if (!why.empty()) {
+            return s._writer.error(why);
+        }
+        audit(s, "ACL", "DELUSER " + std::to_string(removed));
+        return s._writer.integer(removed);
+    }
+    if (a.size() != 2) {
+        return wrong();
+    }
+    if (_config._acl_file.empty()) {
+        return s._writer.error("ERR There is no ACL file configured (KYTHIRA_REDIS_ACL_FILE)");
+    }
+    if (sub == "SAVE") {
+        // The catalog's users as an ACL file, written whole then renamed,
+        // so a reader never sees half of it.
+        std::string text = "# Kythira ACL, saved by ACL SAVE from the catalog\n";
+        std::vector<const redis_acl_user*> users;
+        for (const auto& u : table->users()) {
+            if (visible(u)) {
+                users.push_back(&u);
+            }
+        }
+        std::ranges::sort(users, {}, &redis_acl_user::_name);
+        for (const auto* u : users) {
+            text += redis_acl_admin::user_line(*u) + "\n";
+        }
+        const auto tmp = _config._acl_file + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out << text;
+            if (!out.flush()) {
+                return s._writer.error(
+                    "ERR There was an error trying to save the ACLs. Please "
+                    "check the server logs for more information");
+            }
+        }
+        if (std::rename(tmp.c_str(), _config._acl_file.c_str()) != 0) {
+            return s._writer.error(
+                "ERR There was an error trying to save the ACLs. Please check "
+                "the server logs for more information");
+        }
+        {
+            // This node's own write is not the change the watch reports.
+            std::error_code ec;
+            const auto when = std::filesystem::last_write_time(_config._acl_file, ec);
+            std::lock_guard lock(_acl_sync_mu);
+            if (!ec) {
+                _acl_file_mtime = static_cast<std::int64_t>(when.time_since_epoch().count());
+            }
+        }
+        audit(s, "ACL", "SAVE " + std::to_string(users.size()));
+        return s._writer.simple_string("OK");
+    }
+    // LOAD: the file replaces the catalog's users.
+    std::vector<redis_acl_user> loaded;
+    try {
+        std::ifstream in(_config._acl_file, std::ios::binary);
+        if (!in) {
+            return s._writer.error("ERR cannot open the ACL file " + _config._acl_file);
+        }
+        std::ostringstream text;
+        text << in.rdbuf();
+        loaded = redis_acl::parse(text.str());
+    } catch (const std::exception& e) {
+        return s._writer.error(std::string("ERR ") + e.what());
+    }
+    auto why = acl_write([&](auto& users, redis_catalog::batch& b) -> std::string {
+        users.clear();
+        b._ops.emplace_back(redis_catalog::clear_op{redis_catalog::section::user});
+        for (const auto& u : loaded) {
+            if (u._name == _config._internal_user) {
+                continue;
+            }
+            const auto line = redis_acl_admin::user_line(u);
+            users[u._name] = line;
+            b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::user, u._name, line});
+        }
+        b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::setting,
+                                                  std::string(redis_acl_wire::k_imported), "1"});
+        return {};
+    });
+    if (!why.empty()) {
+        return s._writer.error(why);
+    }
+    audit(s, "ACL", "LOAD " + std::to_string(loaded.size()));
+    return s._writer.simple_string("OK");
 }
 
 }  // namespace kythira
