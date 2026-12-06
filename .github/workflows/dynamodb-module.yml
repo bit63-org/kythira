@@ -338,6 +338,17 @@ jobs:
           KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
         run: services/dynamodb/tools/evidence/clients_on_kythira.sh compose "$RUNNER_TEMP/kcl-docker"
 
+      # Independent layers task 9: the SDK, lock-client and KCL 3.x suites
+      # on the four-service layout, every call crossing each layer.
+      - name: Clients on the split layout (docker)
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: docker
+          KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
+          KYTHIRA_DYNAMODB_LAYOUT: split
+        run: >-
+          services/dynamodb/tools/evidence/clients_on_kythira.sh compose
+          "$RUNNER_TEMP/split-docker" boto3 java-sdk lock-client kcl3
+
       - name: Chaos on Kythira (docker)
         env:
           KYTHIRA_CONTAINER_RUNTIME: docker
@@ -401,6 +412,15 @@ jobs:
           KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
         run: services/dynamodb/tools/evidence/clients_on_kythira.sh compose "$RUNNER_TEMP/kcl-podman"
 
+      - name: Clients on the split layout (podman)
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: podman
+          KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
+          KYTHIRA_DYNAMODB_LAYOUT: split
+        run: >-
+          services/dynamodb/tools/evidence/clients_on_kythira.sh compose
+          "$RUNNER_TEMP/split-podman" boto3 java-sdk lock-client kcl3
+
       - name: Chaos on Kythira (podman)
         env:
           KYTHIRA_CONTAINER_RUNTIME: podman
@@ -427,6 +447,8 @@ jobs:
           path: |
             ${{ runner.temp }}/kcl-docker
             ${{ runner.temp }}/kcl-podman
+            ${{ runner.temp }}/split-docker
+            ${{ runner.temp }}/split-podman
             ${{ runner.temp }}/chaos-docker/*.log
             ${{ runner.temp }}/chaos-docker/*.txt
             ${{ runner.temp }}/chaos-podman/*.log

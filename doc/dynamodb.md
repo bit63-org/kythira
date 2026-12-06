@@ -350,6 +350,38 @@ are not strong never touch the strong host.
   one strong host: cross-region strong reads, racing conditional writes,
   a region SIGKILLed and restarted on its data, and a lone region
   refusing writes.
+- `services/dynamodb/tools/migration/run_migration.sh` moves every layer
+  (gateway, front end, change log segments, data) off the co-located
+  nodes and back under a live workload, SIGKILLing one node of each
+  layer on the way, and fails on any lost write, broken condition or
+  transaction, duplicated or reordered stream record, or GSI that does
+  not converge.
+- `KYTHIRA_DYNAMODB_LAYOUT=split clients_on_kythira.sh compose ...` runs
+  the conformance clients on the four-service layout: a gateway, a front
+  end, three data nodes and three segment nodes.
 
-The `dynamodb-module` workflow runs all three, under Docker and under
+The `dynamodb-module` workflow runs all of these, under Docker and under
 rootless Podman.
+
+### What each layer apart costs
+
+`services/dynamodb/tools/migration/measure_layers.sh` puts the same load
+(eight boto3 clients, each putting an item and reading it back strongly
+consistent) on the migration cluster in five layouts. One run on a
+four-core host, every container on it (2026-11-29):
+
+| Layout | PutItem ops/s | p50 / p90 / p99 ms | GetItem ops/s | p50 / p90 / p99 ms |
+|---|---|---|---|---|
+| co-located (every role on three nodes) | 116 | 36 / 47 / 59 | 116 | 31 / 43 / 54 |
+| gateway apart | 104 | 40 / 54 / 69 | 104 | 35 / 49 / 62 |
+| gateway and front end apart | 111 | 36 / 51 / 73 | 111 | 33 / 47 / 69 |
+| change logs on segment nodes | 131 | 31 / 44 / 60 | 131 | 28 / 38 / 50 |
+| all four apart | 114 | 36 / 48 / 59 | 114 | 32 / 45 / 58 |
+
+On one host the clients and the nine containers share the CPU, so the
+load is bound by the host, not by the layout: every layout is within about
+ten percent of co-located, and that is within the run-to-run spread. Each
+extra hop shows mostly in p99 (about ten milliseconds for a gateway or a
+front end apart). It is a check that no layout costs a multiple of
+co-located, not a sizing figure: on separate machines each hop adds a
+network round trip instead of a context switch.

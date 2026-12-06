@@ -1188,7 +1188,7 @@ private:
                 _server->stop_accepting();
             }
         });
-        if (_opt._roles.has(role::gateway) && _opt._roles.has(role::front_end)) {
+        if (publishes_put_records(_opt._roles)) {
             _producer = std::make_shared<producer_type>(*_front_end);
         }
     }

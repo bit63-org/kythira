@@ -335,6 +335,15 @@ using env_lookup = std::function<const char*(const char*)>;
 /// Raft log, only the volumes it holds.
 [[nodiscard]] auto is_segment_node(kythira::layers::role_set roles) -> bool;
 
+/// Whether a node with `roles` publishes `kinesis.put_records`, the
+/// in-process producer a co-located DynamoDB module's streaming
+/// destinations use (dynamodb-independent-layers Requirement 10.1):
+/// only with both the gateway and the front-end roles, since the producer
+/// checks the caller's signature and policies as the gateway does and
+/// runs the call on a local front end. Any other node leaves the
+/// destinations on their network client.
+[[nodiscard]] auto publishes_put_records(kythira::layers::role_set roles) -> bool;
+
 /// Every data voter's volume (`KYTHIRA_PEERS` against
 /// `KINESIS_SEGMENT_NODES`), as `initial_volume_assignments` places them;
 /// empty without a segment layer. The same on every node that has the
