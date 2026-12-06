@@ -184,9 +184,9 @@ struct cluster {
         bucket_id = meta.bucket("b")->id;
     }
 
-    auto mover(std::optional<placement_map> desired) -> placement_mover<local_metadata> {
+    auto mover(std::optional<placement_map> initial) -> placement_mover<local_metadata> {
         placement_mover_options o;
-        o.desired = std::move(desired);
+        o.initial = std::move(initial);
         o.settle_ms = 2 * 5 * second + chunk_clock_skew_ms;
         o.max_write_ms = 15 * minute;
         o.clock = [this] { return now; };
@@ -392,6 +392,11 @@ BOOST_AUTO_TEST_CASE(a_move_to_the_pool_and_back_releases_only_once_placed) {
     BOOST_TEST(!r.proposed);
     BOOST_TEST(!r.moving);
     BOOST_TEST(r.sweep.released == 0U);
+    // The report names what the pass placed on, for an evacuation to wait
+    // on (task 19).
+    BOOST_TEST((r.rule == placement_rule::co_located));
+    BOOST_TEST((r.replicas == std::vector<std::string>{"n0", "n1", "n2"}));
+    BOOST_TEST(r.sweep.placed());
 
     auto to_pool = c.mover(pool_map());
     r = to_pool.run();
@@ -439,10 +444,19 @@ BOOST_AUTO_TEST_CASE(a_move_to_the_pool_and_back_releases_only_once_placed) {
     BOOST_TEST(!r.proposed);
     BOOST_TEST(r.epoch == 1U);
 
-    // And back: the configured layout wins again.
-    auto back = c.mover(placement_map{});
+    // A configured layout is only a new cluster's first: a node set up for
+    // co-located placement does not undo the move.
+    auto stale = c.mover(placement_map{});
+    r = stale.run();
+    BOOST_TEST(!r.proposed);
+    BOOST_TEST(r.epoch == 1U);
+
+    // And back, as the placement admin call does it: a new map against
+    // the current epoch, which the mover then carries out.
+    BOOST_TEST(c.set(placement_map{}, 1).ok());
+    auto back = c.mover(std::nullopt);
     r = back.run();
-    BOOST_TEST(r.proposed);
+    BOOST_TEST(r.moving);
     BOOST_TEST(r.epoch == 2U);
     c.now += 2 * 5 * second + chunk_clock_skew_ms + 15 * minute + chunk_clock_skew_ms;
     r = back.run();
