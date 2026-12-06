@@ -23,6 +23,7 @@
 #include <kythira/redis/redis_catalog_group.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <raft/txn_state_machine.hpp>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
 #include <folly/init/Init.h>
@@ -89,7 +90,11 @@ struct host_types {
     using logger_type = kythira::console_logger;
     using metrics_type = kythira::noop_metrics;
     using membership_manager_type = kythira::default_membership_manager<node_id_type>;
-    using state_machine_type = kythira::redis_kv_state_machine<log_index_type>;
+    // Wrapped so that a cluster may turn transactions on (task 28's
+    // cross-shard FCALL); without them the wrapper only passes entries on.
+    using state_machine_type =
+        kythira::transactional_state_machine<kythira::redis_kv_state_machine<log_index_type>,
+                                             std::string, kythira::redis_kv_partitioner>;
     using configuration_type = kythira::raft_configuration;
     using log_entry_type = kythira::log_entry<term_id_type, log_index_type>;
     using cluster_configuration_type = kythira::cluster_configuration<node_id_type>;
@@ -185,7 +190,8 @@ auto arr(std::initializer_list<std::string> elems) -> std::string {
 /// a catalog host each (level 5 includes level 4's catalog group).
 class cluster {
 public:
-    cluster() {
+    /// `transactions` lets a script or function span both groups.
+    explicit cluster(bool transactions = false) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -220,6 +226,7 @@ public:
             cfg._blocking = true;
             cfg._scripting = true;
             cfg._immutable_values = false;
+            cfg._transactions = transactions;
             cfg._catalog = _catalogs[id - 1];
             cfg._catalog_peers = [this, id] {
                 std::vector<std::string> out;
@@ -569,4 +576,149 @@ BOOST_AUTO_TEST_CASE(logged_scripts_wait_for_level_5, *boost::unit_test::timeout
     BOOST_CHECK_EQUAL(retry(*farm, {"EVAL_RO", "return redis.call('EXISTS', KEYS[1])", "1", "g"}),
                       ":0\r\n");
     BOOST_CHECK_EQUAL(farm->call({"EVAL", "return 7", "0"}), ":7\r\n");
+}
+
+// ── functions (task 28) ──────────────────────────────────────────────────────
+
+namespace {
+
+const std::string k_library =
+    "#!lua name=mylib\n"
+    "redis.register_function('bump', function(keys, args) "
+    "return redis.call('INCRBY', keys[1], args[1]) end)\n"
+    "redis.register_function{function_name='peek', "
+    "callback=function(keys) return redis.call('GET', keys[1]) end, flags={'no-writes'}}";
+
+auto starts_with(const std::string& reply, const std::string& prefix) -> bool {
+    return reply.rfind(prefix, 0) == 0;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_function_library_is_shared_by_every_node, *boost::unit_test::timeout(180)) {
+    cluster c;
+    c.ready();
+    auto one = c.client(1);
+    auto two = c.client(2);
+    auto three = c.client(3);
+    BOOST_CHECK_EQUAL(one->call({"FUNCTION", "LOAD", k_library}), bulk("mylib"));
+    BOOST_CHECK_EQUAL(one->call({"FUNCTION", "LOAD", k_library}),
+                      "-ERR Library 'mylib' already exists\r\n");
+    // Loaded once, callable from every node: the library is in the catalog.
+    BOOST_CHECK_EQUAL(retry(*two, {"FCALL", "bump", "1", "fk", "5"}), ":5\r\n");
+    // Function names match without case, as in Redis.
+    BOOST_CHECK_EQUAL(retry(*three, {"FCALL", "BUMP", "1", "fk", "-3"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(retry(*three, {"FCALL_RO", "peek", "1", "fk"}), bulk("2"));
+    BOOST_CHECK_EQUAL(three->call({"FCALL_RO", "bump", "1", "fk", "1"}),
+                      "-ERR Can not execute a script with write flag using *_ro command.\r\n");
+    BOOST_CHECK_EQUAL(three->call({"FCALL", "nothing", "0"}), "-ERR Function not found\r\n");
+    BOOST_CHECK_EQUAL(three->call({"FCALL", "bump", "x"}),
+                      "-ERR value is not an integer or out of range\r\n");
+    BOOST_CHECK_EQUAL(three->call({"FCALL", "bump", "2", "a"}),
+                      "-ERR Number of keys can't be greater than number of args\r\n");
+    // Without transactions a function, like a script, keeps to one group.
+    BOOST_CHECK_EQUAL(three->call({"FCALL", "bump", "2", "a", "z", "1"}),
+                      "-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+    const auto listed = three->call({"FUNCTION", "LIST"});
+    BOOST_CHECK(listed.find("mylib") != std::string::npos);
+    BOOST_CHECK(listed.find("no-writes") != std::string::npos);
+    BOOST_CHECK(listed.find("register_function") == std::string::npos);
+    BOOST_CHECK(three->call({"FUNCTION", "LIST", "WITHCODE"}).find("register_function") !=
+                std::string::npos);
+    BOOST_CHECK_EQUAL(three->call({"FUNCTION", "LIST", "LIBRARYNAME", "other*"}), "*0\r\n");
+    BOOST_CHECK(three->call({"FUNCTION", "STATS"}).find("functions_count") != std::string::npos);
+    // A second library may not take a function name the first one holds.
+    BOOST_CHECK_EQUAL(
+        two->call({"FUNCTION", "LOAD",
+                   "#!lua name=other\nredis.register_function('peek', function() return 1 end)"}),
+        "-ERR Function peek already exists\r\n");
+    // REPLACE swaps the library's functions everywhere.
+    BOOST_CHECK_EQUAL(
+        two->call({"FUNCTION", "LOAD", "REPLACE",
+                   "#!lua name=mylib\nredis.register_function('seven', function() return 7 end)"}),
+        bulk("mylib"));
+    BOOST_CHECK_EQUAL(one->call({"FCALL", "seven", "0"}), ":7\r\n");
+    BOOST_CHECK_EQUAL(one->call({"FCALL", "peek", "1", "fk"}), "-ERR Function not found\r\n");
+    BOOST_CHECK_EQUAL(one->call({"FUNCTION", "DELETE", "mylib"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(one->call({"FUNCTION", "DELETE", "mylib"}), "-ERR Library not found\r\n");
+    BOOST_CHECK_EQUAL(three->call({"FCALL", "seven", "0"}), "-ERR Function not found\r\n");
+    long called = 0;
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        called += c.info(id, "kythira_functions_called");
+    }
+    BOOST_CHECK_GE(called, 3);
+}
+
+BOOST_AUTO_TEST_CASE(bad_libraries_are_refused_like_redis, *boost::unit_test::timeout(120)) {
+    cluster c;
+    c.ready();
+    auto farm = c.client(1);
+    BOOST_CHECK(
+        starts_with(farm->call({"FUNCTION", "LOAD", "return 1"}), "-ERR Missing library metadata"));
+    BOOST_CHECK(starts_with(farm->call({"FUNCTION", "LOAD", "#!py name=x\nreturn 1"}),
+                            "-ERR Engine 'py' not found"));
+    BOOST_CHECK(starts_with(farm->call({"FUNCTION", "LOAD", "#!lua name=x\nreturn 1"}),
+                            "-ERR No functions registered"));
+    BOOST_CHECK(starts_with(farm->call({"FUNCTION", "LOAD",
+                                        "#!lua name=x\nredis.call('SET', 'a', 'b') "
+                                        "redis.register_function('f', function() return 1 end)"}),
+                            "-ERR"));
+    BOOST_CHECK(starts_with(farm->call({"FUNCTION", "NOPE"}), "-ERR unknown subcommand"));
+    BOOST_CHECK_EQUAL(farm->call({"FUNCTION", "KILL"}),
+                      "-NOTBUSY No scripts in execution right now.\r\n");
+    BOOST_CHECK_EQUAL(farm->call({"FUNCTION", "LIST"}), "*0\r\n");
+}
+
+BOOST_AUTO_TEST_CASE(dump_and_restore_carry_every_library, *boost::unit_test::timeout(180)) {
+    cluster c;
+    c.ready();
+    auto one = c.client(1);
+    auto two = c.client(2);
+    BOOST_REQUIRE_EQUAL(one->call({"FUNCTION", "LOAD", k_library}), bulk("mylib"));
+    const auto dumped = one->call({"FUNCTION", "DUMP"});
+    BOOST_REQUIRE(starts_with(dumped, "$"));
+    const auto payload =
+        dumped.substr(dumped.find("\r\n") + 2, dumped.size() - dumped.find("\r\n") - 4);
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "FLUSH"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(one->call({"FCALL", "bump", "1", "dk", "1"}), "-ERR Function not found\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", payload}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(retry(*one, {"FCALL", "bump", "1", "dk", "3"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", payload}),
+                      "-ERR Library mylib already exists\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", payload, "REPLACE"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", payload, "FLUSH"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", payload, "BOGUS"}),
+                      "-ERR Wrong restore policy given, value should be either FLUSH, APPEND or "
+                      "REPLACE.\r\n");
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", "garbage"}),
+                      "-ERR payload version or checksum are wrong\r\n");
+    auto corrupt = payload;
+    corrupt[corrupt.size() / 2] = static_cast<char>(corrupt[corrupt.size() / 2] ^ 1);
+    BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", corrupt}),
+                      "-ERR payload version or checksum are wrong\r\n");
+    BOOST_CHECK_EQUAL(retry(*two, {"FCALL_RO", "peek", "1", "dk"}), bulk("3"));
+}
+
+BOOST_AUTO_TEST_CASE(a_function_across_groups_commits_as_one_transaction,
+                     *boost::unit_test::timeout(180)) {
+    cluster c{true};
+    c.ready();
+    auto farm = c.client(1);
+    BOOST_REQUIRE_EQUAL(
+        farm->call({"FUNCTION", "LOAD",
+                    "#!lua name=move\nredis.register_function('move', function(keys) "
+                    "local v = redis.call('GET', keys[1]) redis.call('DEL', keys[1]) "
+                    "redis.call('SET', keys[2], v) return v end)"}),
+        bulk("move"));
+    BOOST_REQUIRE_EQUAL(retry(*farm, {"SET", "a", "payload"}), "+OK\r\n");
+    // "a" is in group 1, "z" in group 2.
+    auto other = c.client(3);
+    BOOST_CHECK_EQUAL(retry(*other, {"FCALL", "move", "2", "a", "z"}), bulk("payload"));
+    BOOST_CHECK_EQUAL(retry(*farm, {"GET", "a"}), "$-1\r\n");
+    BOOST_CHECK_EQUAL(retry(*farm, {"GET", "z"}), bulk("payload"));
+    long cross = 0;
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        cross += c.info(id, "kythira_scripts_cross_shard");
+    }
+    BOOST_CHECK_GE(cross, 1);
 }
