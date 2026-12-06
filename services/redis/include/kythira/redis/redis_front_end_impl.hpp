@@ -2356,12 +2356,21 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send(const std::vector<std::str
                         parsed._body.rfind("KYTHIRA.MOVED", 0) == 0) {
                         throw redis_gateway_detail::txn_moved_error(parsed._body);
                     }
-                    if (parsed._kind != kind::error ||
-                        parsed._body.find("retry") == std::string::npos) {
+                    // A node that runs no front end cannot be the shard
+                    // leader's gateway: the address this node used for the
+                    // leader reached another node (a gateway apart from its
+                    // front ends), so the route or the address is stale.
+                    // Ask again after a pause, as for a leader that moved.
+                    const bool misdirected =
+                        parsed._kind == kind::error &&
+                        parsed._body.find("this node runs no front end") != std::string::npos;
+                    if (!misdirected && (parsed._kind != kind::error ||
+                                         parsed._body.find("retry") == std::string::npos)) {
                         throw std::runtime_error("peer gateway refused a transaction op: " +
                                                  parsed._body);
                     }
-                    last = parsed._body;
+                    last = "node " + node_id_traits<node_id_type>::to_text(*to) + " at " +
+                           forward_endpoint(*to).value_or("?") + ": " + parsed._body;
                 }
             }
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -3365,6 +3374,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
     if (!_data.running()) {
         return s._writer.error("LOADING Kythira is loading the dataset in memory");
     }
+    // A node without `data` answers for no group: one that left the data
+    // layer (task 19) has an empty host, and its empty route table would
+    // replace a caller's good routes. The caller asks another data node.
+    if (!_config._layer_roles.has(layers::role::data)) {
+        return s._writer.error("TRYAGAIN this node holds no data; ask a data node");
+    }
     const auto sub = resp_to_upper(cmd._argv[1]);
     if (sub == "WATCH" || sub == "WOKEN") {
         return handle_block_data(s, cmd);
@@ -3373,16 +3388,24 @@ auto redis_front_end<Host, Logger, Metrics>::handle_data(session& s, const resp_
         if (cmd._argv.size() != 3) {
             return s._writer.error("ERR wrong number of arguments for 'kythira.data' command");
         }
-        if (sub == "ROUTE") {
+        // Groups cover the whole keyspace, so no row means this node knows
+        // none yet (a data node that joined and was not added to a group):
+        // the same refusal as above, not an answer that no group owns it.
+        auto answer = [&](auto rows) {
+            if (rows.empty()) {
+                return s._writer.error("TRYAGAIN this node knows no route for that range yet");
+            }
             return s._writer.bulk(
-                redis_data_wire::encode_routes(data_routes_payload(_data.route_row(cmd._argv[2]))));
+                redis_data_wire::encode_routes(data_routes_payload(std::move(rows))));
+        };
+        if (sub == "ROUTE") {
+            return answer(_data.route_row(cmd._argv[2]));
         }
         auto range = redis_data_wire::decode_range(cmd._argv[2]);
         if (!range) {
             return s._writer.error("ERR malformed range for 'kythira.data routes'");
         }
-        return s._writer.bulk(
-            redis_data_wire::encode_routes(data_routes_payload(_data.routes(*range))));
+        return answer(_data.routes(*range));
     }
     if (sub == "PROPOSE") {
         if (cmd._argv.size() != 6) {
