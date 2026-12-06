@@ -292,11 +292,14 @@ jobs:
           echo "Building: ${targets[*]}"
           cmake --build build -j"$(nproc)" --target "${targets[@]}"
 
+      # In parallel: the migration path tests (task 20) each run up to ten
+      # daemons for several minutes, and claim their ports through the
+      # shared lock file, so they run side by side with the rest.
       - name: Run the module's tests
         if: steps.module-tests.outputs.skip != 'true'
         env:
           BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
-        run: ctest --test-dir build -L '^s3$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error
+        run: ctest --test-dir build -L '^s3$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error --parallel "$(nproc)"
 
       - name: Configure (module off, ci_no_s3_defconfig, strict)
         run: |
