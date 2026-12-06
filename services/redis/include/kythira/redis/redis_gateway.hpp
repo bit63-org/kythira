@@ -400,6 +400,11 @@ struct redis_gateway_config {
     /// How long a group leader keeps a front end's key watch; the front end
     /// renews every third of it (redis_blocking.hpp).
     std::chrono::milliseconds _block_watch_lease{redis_blocking::k_default_lease};
+    /// How often a parked client is tried without a wake: on a gateway
+    /// without a front end (task 24b), which has no watches, and for a key
+    /// whose watch could not be registered. A try reads the list's length
+    /// first and pops only when it is not empty.
+    std::chrono::milliseconds _block_poll_interval{100};
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -1159,8 +1164,9 @@ protected:
     /// non-blocking form, then (on a client connection, outside `MULTI`)
     /// `s._block`, which parks the connection.
     auto handle_blocking(session& s, redis_command_id id, const resp_command& cmd) -> std::string;
-    /// One try of every attempt of `r`, in order, on `s`.
-    auto block_attempt(session& s, const redis_blocking::request& r)
+    /// One try of every attempt of `r`, in order, on `s`. With `probe`,
+    /// an attempt whose lists are all empty by `LLEN` is not popped.
+    auto block_attempt(session& s, const redis_blocking::request& r, bool probe)
         -> std::pair<redis_blocking::attempt_result, std::string>;
     /// Takes a parked client: registers it and its keys' watches.
     auto park(std::shared_ptr<blocked_client> client) -> void;
@@ -1325,6 +1331,13 @@ protected:
     redis_blocking::watch_table _watches;
     std::atomic<std::size_t> _watched_keys{0};
     std::deque<std::pair<std::string, std::vector<std::string>>> _wakes_to_send;
+    /// Set by a gateway without a front end (task 24b): runs one command at
+    /// the connection's front end, so tries go there and nothing is watched.
+    std::function<std::string(session&, const std::vector<std::string>&)> _block_call;
+    /// The address other layers reach this node on, as the gateway
+    /// announces it: where leaders send wakes when no resolver names it.
+    std::function<std::string()> _self_address;
+    redis_blocking::clock::time_point _block_polled{};
     bool _block_stop = false;
     std::thread _block_thread;
 };

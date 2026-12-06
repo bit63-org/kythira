@@ -12,7 +12,9 @@ current list of outstanding work, see [TODO.md](TODO.md).
   are served in arrival order. A leader change re-registers the watches
   and retries the pop, so a push is never lost (tested by cutting off a
   group's leader with six clients blocked). Inside `MULTI` they do not
-  block. On by default with `CONFIG_REDIS_GATEWAY_BLOCKING`
+  block. A gateway without a front end parks its clients itself and
+  tries at its front end every 100 ms (task 24b). On by default with
+  `CONFIG_REDIS_GATEWAY_BLOCKING`
   (`.kiro/specs/redis-general-data-types/` task 24). See
   `doc/redis-gateway.md`, "Blocking list commands".
 
