@@ -4,13 +4,16 @@
 // The core HTTPS server the AWS-compatible front ends share
 // (include/raft/beast_https_server.hpp, .kiro/specs/iam-compatible-auth/
 // task 9): request handling and keep-alive, optional client certificates,
-// the size and connection limits, and shutdown with connections open.
+// the size and connection limits, shutdown with connections open, and
+// bodies that stream both ways through a body handler
+// (.kiro/specs/s3-compatible-storage/ task 17b).
 
 #define BOOST_TEST_MODULE beast_https_server_test
 #include <boost/test/unit_test.hpp>
 
 #include <raft/beast_https_server.hpp>
 #include <raft/certificate_authority.hpp>
+#include <raft/mtls_https_client.hpp>
 #include <raft/private_file.hpp>
 
 #include <boost/asio.hpp>
@@ -19,8 +22,10 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <thread>
@@ -365,4 +370,339 @@ BOOST_AUTO_TEST_CASE(stop_ends_open_connections_promptly) {
     srv->stop();
     const bool prompt = std::chrono::steady_clock::now() - t0 < 5s;
     BOOST_TEST(prompt);
+}
+
+namespace {
+
+// A body handler for "/stream/...": reads the body in pieces of at most
+// 16 bytes and answers with its length and byte sum, `/stream/len` with a
+// Content-Length, `/stream/chunked` chunked. `/stream/refuse` answers 403
+// before reading any of the body; `/stream/short` promises 10 bytes and
+// sends 3. Anything else is declined.
+struct stream_seen {
+    std::size_t largest_piece = 0;
+    int taken = 0;
+};
+
+auto streaming(stream_seen& seen) -> kythira::https::body_handler {
+    return [&seen](kythira::https::body_exchange& x, const request_context&) -> bool {
+        const std::string target(x.head().target());
+        if (!target.starts_with("/stream/")) {
+            return false;
+        }
+        ++seen.taken;
+        response head{http::status::ok, 11};
+        if (target == "/stream/refuse") {
+            head.result(http::status::forbidden);
+            const std::string body = "refused";
+            BOOST_TEST(x.start(head, body.size()));
+            BOOST_TEST(x.write(body));
+            BOOST_TEST(x.finish());
+            return true;
+        }
+        if (target == "/stream/short") {
+            BOOST_TEST(x.start(head, std::uint64_t{10}));
+            BOOST_TEST(x.write("abc"));
+            BOOST_TEST(!x.finish());
+            return true;
+        }
+        std::uint64_t n = 0;
+        std::uint64_t sum = 0;
+        for (;;) {
+            std::string piece;
+            const bool more = x.read(piece, 16);
+            seen.largest_piece = std::max(seen.largest_piece, piece.size());
+            n += piece.size();
+            for (const char c : piece) {
+                sum += static_cast<unsigned char>(c);
+            }
+            if (!more) {
+                break;
+            }
+        }
+        BOOST_TEST(x.body_done());
+        const std::string body = std::to_string(n) + " " + std::to_string(sum);
+        if (target == "/stream/len") {
+            BOOST_TEST(x.start(head, body.size()));
+        } else {
+            BOOST_TEST(x.start(head, std::nullopt));
+        }
+        // Two writes, so a chunked answer is several chunks.
+        BOOST_TEST(x.write(std::string_view(body).substr(0, 2)));
+        BOOST_TEST(x.write(std::string_view(body).substr(2)));
+        BOOST_TEST(x.finish());
+        return true;
+    };
+}
+
+auto pattern(std::size_t n) -> std::string {
+    std::string out(n, '\0');
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<char>('a' + (i % 26));
+    }
+    return out;
+}
+
+auto byte_sum(const std::string& s) -> std::uint64_t {
+    std::uint64_t sum = 0;
+    for (const char c : s) {
+        sum += static_cast<unsigned char>(c);
+    }
+    return sum;
+}
+
+auto post(const std::string& target, std::string body) -> http::request<http::string_body> {
+    http::request<http::string_body> req{http::verb::post, target, 11};
+    req.set(http::field::host, "localhost");
+    req.body() = std::move(body);
+    return req;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_streamed_body_is_read_in_pieces_past_the_whole_body_limit) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.max_body_bytes = 100;  // whole bodies; streamed ones are not held
+    kythira::https::server srv(cfg, echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    client c(srv.port(), {.ca = p.ca_path});
+    const auto body = pattern(std::size_t{1} << 20U);
+    const auto expect = std::to_string(body.size()) + " " + std::to_string(byte_sum(body));
+
+    auto res = c.send(post("/stream/len", body));
+    BOOST_TEST(res.result_int() == 200U);
+    BOOST_TEST(res.body() == expect);
+    BOOST_TEST(seen.largest_piece <= 16U);
+    // The same connection: chunked this time, then a declined request
+    // whose whole body goes to the plain handler, still under its limit.
+    auto chunked = c.send(post("/stream/chunked", body));
+    BOOST_TEST(chunked.body() == expect);
+    BOOST_TEST(chunked.chunked());
+    auto whole = c.send(post("/whole", "small"));
+    BOOST_TEST(whole.body().find("POST /whole") == 0U);
+    BOOST_TEST(whole.body().find("body=small") != std::string::npos);
+    auto big = c.send(post("/whole", std::string(101, 'x')));
+    BOOST_TEST(big.result_int() == 413U);
+    BOOST_TEST(seen.taken == 2);
+    BOOST_TEST(srv.stats().connections_accepted.load() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_chunked_request_body_streams_too) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.insecure_plaintext = true;
+    kythira::https::server srv(cfg, echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    boost::asio::io_context ioc;
+    beast::tcp_stream s(ioc);
+    s.expires_after(5s);
+    s.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port()));
+    const std::string req =
+        "POST /stream/len HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    asio::write(s, asio::buffer(req));
+    beast::flat_buffer buf;
+    http::response_parser<http::string_body> parser;
+    http::read(s, buf, parser);
+    BOOST_TEST(parser.get().body() == "11 " + std::to_string(byte_sum("hello world")));
+}
+
+BOOST_AUTO_TEST_CASE(a_request_refused_before_its_body_is_never_asked_for_it) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.insecure_plaintext = true;
+    kythira::https::server srv(cfg, echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    boost::asio::io_context ioc;
+    beast::tcp_stream s(ioc);
+    s.expires_after(5s);
+    s.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port()));
+    const std::string head =
+        "PUT /stream/refuse HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n"
+        "Expect: 100-continue\r\n\r\n";
+    asio::write(s, asio::buffer(head));
+    // The final answer, with no interim 100 before it; the body was never
+    // sent, so the connection closes rather than wait for it.
+    beast::flat_buffer buf;
+    http::response_parser<http::string_body> parser;
+    http::read(s, buf, parser);
+    BOOST_TEST(parser.get().result_int() == 403U);
+    BOOST_TEST(parser.get().body() == "refused");
+}
+
+BOOST_AUTO_TEST_CASE(a_short_unread_body_is_drained_and_a_long_one_closes) {
+    pki p;
+    kythira::https::server srv(config_for(p), echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    {
+        client c(srv.port(), {.ca = p.ca_path});
+        auto res = c.send(post("/stream/refuse", std::string(1000, 'z')));
+        BOOST_TEST(res.result_int() == 403U);
+        BOOST_TEST(res.keep_alive());
+        BOOST_TEST(c.get("/after").body().find("GET /after") == 0U);
+    }
+    {
+        // Most of a gigabyte left unsent: answered, then closed.
+        auto cfg = config_for(p);
+        cfg.insecure_plaintext = true;
+        kythira::https::server plain(cfg, echo);
+        plain.set_body_handler(streaming(seen));
+        plain.start();
+        asio::io_context ioc;
+        beast::tcp_stream s(ioc);
+        s.expires_after(5s);
+        s.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), plain.port()));
+        const std::string head =
+            "PUT /stream/refuse HTTP/1.1\r\nHost: x\r\nContent-Length: 1073741824\r\n\r\n";
+        asio::write(s, asio::buffer(head + std::string(1000, 'z')));
+        beast::flat_buffer buf;
+        http::response_parser<http::string_body> parser;
+        http::read(s, buf, parser);
+        BOOST_TEST(parser.get().result_int() == 403U);
+        BOOST_TEST(!parser.get().keep_alive());
+        beast::error_code ec;
+        std::array<char, 16> more{};
+        (void)s.read_some(asio::buffer(more), ec);
+        BOOST_TEST(ec == asio::error::eof);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(an_answer_cut_short_of_its_length_closes_the_connection) {
+    pki p;
+    kythira::https::server srv(config_for(p), echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    client c(srv.port(), {.ca = p.ca_path});
+    bool failed = false;
+    try {
+        (void)c.get("/stream/short");
+    } catch (const std::exception&) {
+        failed = true;  // three bytes of ten, then the end of the stream
+    }
+    BOOST_TEST(failed);
+}
+
+BOOST_AUTO_TEST_CASE(a_streamed_body_over_its_limit_fails_the_request) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.max_streamed_body_bytes = 1000;
+    kythira::https::server srv(cfg, echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    {
+        client c(srv.port(), {.ca = p.ca_path});
+        BOOST_TEST(c.send(post("/stream/len", pattern(1000))).result_int() == 200U);
+    }
+    client c(srv.port(), {.ca = p.ca_path});
+    // A declared length over the limit is refused with the headers.
+    auto res = c.send(post("/stream/len", pattern(1001)));
+    BOOST_TEST(res.result_int() == 413U);
+}
+
+BOOST_AUTO_TEST_CASE(a_head_answer_reports_its_length_and_sends_no_body) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.insecure_plaintext = true;
+    kythira::https::server srv(cfg, echo);
+    kythira::https::body_handler h = [](kythira::https::body_exchange& x,
+                                        const request_context&) -> bool {
+        response head{http::status::ok, 11};
+        BOOST_TEST(x.start(head, std::uint64_t{12345}));
+        BOOST_TEST(x.write("ignored on a HEAD"));
+        BOOST_TEST(x.finish());
+        return true;
+    };
+    srv.set_body_handler(h);
+    srv.start();
+    asio::io_context ioc;
+    beast::tcp_stream s(ioc);
+    s.expires_after(5s);
+    s.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port()));
+    const std::string two = "HEAD /obj HTTP/1.1\r\nHost: x\r\n\r\n";
+    asio::write(s, asio::buffer(two + two));
+    beast::flat_buffer buf;
+    for (int i = 0; i < 2; ++i) {
+        // Both answers arrive back to back: the first sent no body.
+        http::response_parser<http::empty_body> parser;
+        parser.skip(true);
+        http::read(s, buf, parser);
+        BOOST_TEST(parser.get().result_int() == 200U);
+        BOOST_TEST(parser.get()[http::field::content_length] == "12345");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_streamed_client_request_meets_a_body_handler) {
+    // The mutual-TLS client's streamed request (mtls_https_client.hpp)
+    // against the body handler: a chunked body written in pieces, an answer
+    // read in pieces, and with Expect: 100-continue a request refused
+    // before its body never sends any of it.
+    pki p;
+    auto cfg = config_for(p);
+    kythira::https::server srv(cfg, echo);
+    stream_seen seen;
+    srv.set_body_handler(streaming(seen));
+    srv.start();
+    kythira::mtls::client_config cc;
+    cc.cert_path = p.client_cert;
+    cc.key_path = p.client_key;
+    cc.ca_path = p.ca_path;
+    cc.timeout = 5000ms;
+    const kythira::mtls::client client(cc);
+    const auto url = "https://localhost:" + std::to_string(srv.port());
+
+    for (const bool expect : {false, true}) {
+        auto r = client.open("POST", url, "/stream/chunked", "application/octet-stream", "test", {},
+                             expect);
+        BOOST_TEST_REQUIRE(r != nullptr);
+        BOOST_TEST(!r->early_status().has_value());
+        const auto body = pattern(300000);
+        for (std::size_t at = 0; at < body.size(); at += 70000) {
+            BOOST_TEST(r->write(std::string_view(body).substr(at, 70000)));
+        }
+        const auto status = r->finish();
+        BOOST_TEST_REQUIRE(status.has_value());
+        BOOST_TEST(*status == 200U);
+        std::string answer;
+        for (;;) {
+            const auto more = r->read(answer, 3);
+            BOOST_TEST_REQUIRE(more.has_value());
+            if (!*more) {
+                break;
+            }
+        }
+        BOOST_TEST(answer == std::to_string(body.size()) + " " + std::to_string(byte_sum(body)));
+    }
+
+    auto refused =
+        client.open("PUT", url, "/stream/refuse", "application/octet-stream", "test", {}, true);
+    BOOST_TEST_REQUIRE(refused != nullptr);
+    BOOST_TEST_REQUIRE(refused->early_status().has_value());
+    BOOST_TEST(*refused->early_status() == 403U);
+    BOOST_TEST(!refused->write("never sent"));
+    std::string why;
+    while (true) {
+        const auto more = refused->read(why, 1024);
+        BOOST_TEST_REQUIRE(more.has_value());
+        if (!*more) {
+            break;
+        }
+    }
+    BOOST_TEST(why == "refused");
+
+    // Nothing listening: null, so nothing can have reached a server.
+    const auto port = srv.port();
+    srv.stop();
+    BOOST_TEST(client.open("POST", "https://localhost:" + std::to_string(port), "/stream/len",
+                           "application/octet-stream", "test") == nullptr);
 }

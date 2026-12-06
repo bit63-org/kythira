@@ -12,6 +12,7 @@
 /// |---|---|---|
 /// | Catalog | `\0meta/s3/bucket/<name>` | `bucket_descriptor` |
 /// | Bucket ids | `\0meta/s3/next-bucket-id` | the next id, never reused (Requirement 6.3) |
+/// | Placement | `\0meta/s3/placement` | `placement_state`: map, epoch, old map while moving |
 /// | Object | `s3/o/<bucket id>/<key>\0<~stamp>` | `object_version`: a manifest or a delete marker
 /// | | Upload | `s3/u/<bucket id>/<key>\0<~stamp>` | `upload_record` with its parts | | Refcount |
 /// `s3/c/<sha256>` | `refcount_record` | | Zero index | `s3/z/<zero since ms><sha256>` | empty:
@@ -60,6 +61,11 @@ class writer {
 public:
     auto u8(std::uint8_t v) -> writer& {
         _out.push_back(static_cast<char>(v));
+        return *this;
+    }
+    auto u16(std::uint16_t v) -> writer& {
+        _out.push_back(static_cast<char>((v >> 8U) & 0xFFU));
+        _out.push_back(static_cast<char>(v & 0xFFU));
         return *this;
     }
     auto u32(std::uint32_t v) -> writer& {
@@ -113,6 +119,12 @@ public:
         need(1);
         return static_cast<std::uint8_t>(_in[_p++]);
     }
+    auto u16() -> std::uint16_t {
+        need(2);
+        const auto hi = static_cast<std::uint8_t>(_in[_p++]);
+        const auto lo = static_cast<std::uint8_t>(_in[_p++]);
+        return static_cast<std::uint16_t>((hi << 8U) | lo);
+    }
     auto u32() -> std::uint32_t {
         need(4);
         std::uint32_t v = 0;
@@ -165,6 +177,8 @@ public:
             throw index_format_error("s3 index: unknown " + std::string(what) + " format");
         }
     }
+    /// How many bytes have been read.
+    [[nodiscard]] auto position() const noexcept -> std::size_t { return _p; }
     void done(std::string_view what) const {
         if (_p != _in.size()) {
             throw index_format_error("s3 index: trailing bytes in " + std::string(what));
@@ -207,6 +221,8 @@ namespace keys {
 inline constexpr std::string_view catalog_prefix{"\0meta/s3/", 9};
 inline constexpr std::string_view bucket_prefix{"\0meta/s3/bucket/", 16};
 inline constexpr std::string_view next_bucket_id{"\0meta/s3/next-bucket-id", 23};
+/// The placement map and epoch (`placement_state`, s3_placement.hpp).
+inline constexpr std::string_view placement{"\0meta/s3/placement", 18};
 inline constexpr std::string_view object_space = "s3/o/";
 inline constexpr std::string_view upload_space = "s3/u/";
 inline constexpr std::string_view refcount_space = "s3/c/";

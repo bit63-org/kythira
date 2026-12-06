@@ -168,6 +168,16 @@ elseif(TARGET Boost::json)
     target_link_libraries(s3_sweeps_test PRIVATE Boost::json)
 endif()
 
+# Task 18: the placement map in the catalog, the placement view and the
+# mover that moves chunks between maps, on real chunk stores.
+add_raft_completion_test(s3_placement_move_test s3_placement_move_test.cpp)
+target_link_libraries(s3_placement_move_test PRIVATE kythira_s3)
+if(TARGET boost_json)
+    target_link_libraries(s3_placement_move_test PRIVATE boost_json)
+elseif(TARGET Boost::json)
+    target_link_libraries(s3_placement_move_test PRIVATE Boost::json)
+endif()
+
 # Task 13: lifecycle configurations (XML both ways, S3's checks, timing)
 # and the lifecycle worker over the in-process metadata layer. It includes
 # the persistent state machine contract, hence the shared test PCH target.
@@ -224,6 +234,19 @@ elseif(TARGET Boost::json)
     target_link_libraries(s3_layers_test PRIVATE Boost::json)
 endif()
 
+# Task 17: the gateway apart from the front end. The authenticated call on
+# the wire, gateways verifying signatures and bodies before any front end
+# sees them, prefix affinity holding a prefix's rate bucket on one front
+# end, fail-over only while a call cannot have run, and the route rule
+# that admits only gateways.
+add_raft_completion_test(s3_gateway_test s3_gateway_test.cpp)
+target_link_libraries(s3_gateway_test PRIVATE kythira_s3)
+if(TARGET boost_json)
+    target_link_libraries(s3_gateway_test PRIVATE boost_json)
+elseif(TARGET Boost::json)
+    target_link_libraries(s3_gateway_test PRIVATE Boost::json)
+endif()
+
 # Task 16a: the object index on Raft. Three metadata nodes on the
 # in-process message fabric (tests/multi_raft_test_fabric.hpp) vote in one
 # index group: followers forward entries and read barriers to the leader,
@@ -260,14 +283,16 @@ set_tests_properties(
     s3_checksums_test
     s3_encryption_test
     s3_sweeps_test
+    s3_placement_move_test
     s3_lifecycle_test
     s3_notifications_test
     s3_website_rules_test
     s3_service_test
     s3_layers_test
+    s3_gateway_test
     PROPERTIES LABELS "unit;s3;s3-module" TIMEOUT 60)
 if(TARGET s3_gateway_node)
-    # Two daemons, certificates and a metadata node stopped mid-test.
+    # Up to four daemons, certificates, and nodes stopped mid-test.
     set_tests_properties(s3_gateway_node_test PROPERTIES TIMEOUT 300)
 endif()
 

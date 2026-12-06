@@ -102,12 +102,13 @@ BOOST_AUTO_TEST_CASE(layouts_that_cannot_serve_name_what_is_missing) {
     BOOST_TEST(why({role::data, role::segments}, false).empty());
     BOOST_TEST(why({role::front_end, role::data, role::segments}, false).empty());
     BOOST_TEST(why({}, false).find("at least one") != std::string::npos);
-    BOOST_TEST(why({role::gateway}, true).find("task 17") != std::string::npos);
+    BOOST_TEST(why({role::gateway}, true).find("KYTHIRA_S3_FRONT_END_ENDPOINTS") !=
+               std::string::npos);
     BOOST_TEST(why({role::front_end}, false).find("KYTHIRA_S3_METADATA_ENDPOINTS") !=
                std::string::npos);
-    BOOST_TEST(why({role::data}, false).find("task 18") != std::string::npos);
-    BOOST_TEST(why({role::segments}, false).find("task 18") != std::string::npos);
-    // A blob pool lifts the co-located rule (task 18 builds it).
+    BOOST_TEST(why({role::data}, false).find("KYTHIRA_S3_PLACEMENT=pool") != std::string::npos);
+    BOOST_TEST(why({role::segments}, false).find("KYTHIRA_S3_PLACEMENT=pool") != std::string::npos);
+    // A blob pool lifts the co-located rule (task 18).
     BOOST_TEST(!s3::check_layout({{role::data}, false, s3::placement_rule::rendezvous}));
 }
 
@@ -710,10 +711,129 @@ BOOST_AUTO_TEST_CASE(split_layouts_need_layer_identities) {
     auto alone = meta;
     alone["KYTHIRA_S3_METADATA_ENDPOINTS"] = "m2=https://b:1";
     BOOST_TEST(config_error(alone).find("KYTHIRA_S3_RAFT_PEERS") != std::string::npos);
-    BOOST_TEST(config_error({{"KYTHIRA_S3_ROLES", "gateway"}}).find("task 17") !=
+    BOOST_TEST(
+        config_error({{"KYTHIRA_S3_ROLES", "gateway"}}).find("KYTHIRA_S3_FRONT_END_ENDPOINTS") !=
+        std::string::npos);
+    BOOST_TEST(config_error({{"KYTHIRA_S3_ROLES", "blobs"}}).find("KYTHIRA_S3_PLACEMENT=pool") !=
                std::string::npos);
-    BOOST_TEST(config_error({{"KYTHIRA_S3_ROLES", "blobs"}}).find("task 18") != std::string::npos);
     BOOST_TEST(config_error({{"KYTHIRA_S3_NODE_ID", "a/b"}}).find("NODE_ID") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_blob_pool_names_its_nodes_and_how_to_reach_them) {
+    const std::map<std::string, std::string, std::less<>> meta{
+        {"KYTHIRA_S3_ROLES", "metadata"},
+        {"KYTHIRA_S3_INTERNAL_LISTEN", "0.0.0.0:9443"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CERT", "c.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_KEY", "k.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CA", "ca.pem"},
+        {"KYTHIRA_S3_PLACEMENT", "pool"},
+        {"KYTHIRA_S3_BLOB_POOL", "b1@r1, b2@r2:2,b3@r3"},
+        {"KYTHIRA_S3_BLOB_ENDPOINTS", "b1=https://b1:9443,b2=https://b2:9443,b3=https://b3:9443"}};
+    auto r = s3::node_config_from_env(env_of(meta));
+    BOOST_REQUIRE(std::holds_alternative<s3::node_config>(r));
+    const auto& c = std::get<s3::node_config>(r);
+    BOOST_REQUIRE(c.placement.has_value());
+    BOOST_TEST((c.placement->rule == s3::placement_rule::rendezvous));
+    BOOST_REQUIRE(c.placement->nodes.size() == 3U);
+    BOOST_TEST((c.placement->nodes[1] == s3::blob_node{"b2", "r2", 2}));
+    BOOST_TEST(c.placement->copies == 3U);
+    BOOST_TEST(c.placement->write_quorum == 2U);
+    BOOST_TEST(c.blob_endpoints.size() == 3U);
+
+    auto missing = meta;
+    missing["KYTHIRA_S3_BLOB_ENDPOINTS"] = "b1=https://b1:9443,b2=https://b2:9443";
+    BOOST_TEST(config_error(missing).find("blob node b3") != std::string::npos);
+    auto few = meta;
+    few["KYTHIRA_S3_BLOB_COPIES"] = "4";
+    BOOST_TEST(config_error(few).find("fewer blob nodes than copies") != std::string::npos);
+    auto quorum = meta;
+    quorum["KYTHIRA_S3_BLOB_WRITE_QUORUM"] = "4";
+    BOOST_TEST(config_error(quorum).find("write quorum") != std::string::npos);
+    auto bad = meta;
+    bad["KYTHIRA_S3_BLOB_POOL"] = "b1,b2@r2,b3@r3";
+    BOOST_TEST(config_error(bad).find("id@group") != std::string::npos);
+    auto weight = meta;
+    weight["KYTHIRA_S3_BLOB_POOL"] = "b1@r1:0,b2@r2,b3@r3";
+    BOOST_TEST(config_error(weight).find("weight") != std::string::npos);
+    auto rule = meta;
+    rule["KYTHIRA_S3_PLACEMENT"] = "ring";
+    BOOST_TEST(config_error(rule).find("pool or co_located") != std::string::npos);
+    auto twice = meta;
+    twice["KYTHIRA_S3_BLOB_ENDPOINTS"] = "b1=https://a:1,b1=https://b:1";
+    BOOST_TEST(config_error(twice).find("named twice") != std::string::npos);
+
+    // Without pool, metadata alone keeps nowhere to put chunks; pool
+    // settings without the rule are a mistake.
+    auto bare = meta;
+    bare.erase("KYTHIRA_S3_PLACEMENT");
+    BOOST_TEST(config_error(bare).find("KYTHIRA_S3_PLACEMENT=pool") != std::string::npos);
+    auto back = meta;
+    back["KYTHIRA_S3_PLACEMENT"] = "co_located";
+    BOOST_TEST(config_error(back).find("no blob pool settings") != std::string::npos);
+    back.erase("KYTHIRA_S3_BLOB_POOL");
+    back["KYTHIRA_S3_ROLES"] = "metadata,blobs";
+    auto r2 = s3::node_config_from_env(env_of(back));
+    BOOST_REQUIRE(std::holds_alternative<s3::node_config>(r2));
+    BOOST_TEST((std::get<s3::node_config>(r2).placement->rule == s3::placement_rule::co_located));
+
+    // A blob node: the blobs role, pool placement and its listener.
+    const std::map<std::string, std::string, std::less<>> blob{
+        {"KYTHIRA_S3_ROLES", "blobs"},
+        {"KYTHIRA_S3_NODE_ID", "b1"},
+        {"KYTHIRA_S3_INTERNAL_LISTEN", "0.0.0.0:9443"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CERT", "c.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_KEY", "k.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CA", "ca.pem"},
+        {"KYTHIRA_S3_PLACEMENT", "pool"}};
+    BOOST_TEST(config_error(blob).empty());
+    auto unnamed = meta;
+    unnamed.erase("KYTHIRA_S3_BLOB_POOL");
+    BOOST_TEST(config_error(unnamed).find("names the pool") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(a_gateway_apart_names_its_front_ends) {
+    keys_file keys;
+    const std::map<std::string, std::string, std::less<>> gateway{
+        {"KYTHIRA_S3_ROLES", "gateway"},
+        {"KYTHIRA_S3_INSECURE_PLAINTEXT", "1"},
+        {"KYTHIRA_S3_STATIC_KEYS_FILE", keys.path},
+        {"KYTHIRA_S3_INTERNAL_TLS_CERT", "c.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_KEY", "k.pem"},
+        {"KYTHIRA_S3_INTERNAL_TLS_CA", "ca.pem"},
+        {"KYTHIRA_S3_FRONT_END_ENDPOINTS", "f1=https://a:9443, f2=https://b:9443"}};
+    auto r = s3::node_config_from_env(env_of(gateway));
+    BOOST_REQUIRE(std::holds_alternative<s3::node_config>(r));
+    const auto& c = std::get<s3::node_config>(r);
+    BOOST_TEST(c.front_end_endpoints.size() == 2U);
+    BOOST_TEST(c.front_end_endpoints[1].second == "https://b:9443");
+
+    auto no_tls = gateway;
+    no_tls.erase("KYTHIRA_S3_INTERNAL_TLS_KEY");
+    BOOST_TEST(config_error(no_tls).find("layer identity") != std::string::npos);
+    auto twice = gateway;
+    twice["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=https://a:1,f1=https://b:1";
+    BOOST_TEST(config_error(twice).find("named twice") != std::string::npos);
+    auto bad = gateway;
+    bad["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=a:1";
+    BOOST_TEST(config_error(bad).find("id=https://host:port") != std::string::npos);
+
+    // A front end without the gateway serves gateways on the internal
+    // listener, and only a gateway names front ends.
+    auto front = gateway;
+    front.erase("KYTHIRA_S3_FRONT_END_ENDPOINTS");
+    front["KYTHIRA_S3_ROLES"] = "front_end";
+    front["KYTHIRA_S3_METADATA_ENDPOINTS"] = "m=https://m:9443";
+    BOOST_TEST(config_error(front).find("INTERNAL_LISTEN") != std::string::npos);
+    front["KYTHIRA_S3_INTERNAL_LISTEN"] = "0.0.0.0:9443";
+    front.erase("KYTHIRA_S3_INSECURE_PLAINTEXT");  // no API listener to secure
+    BOOST_TEST(config_error(front).empty());
+    auto named = front;
+    named["KYTHIRA_S3_FRONT_END_ENDPOINTS"] = "f1=https://a:1";
+    BOOST_TEST(config_error(named).find("only a gateway") != std::string::npos);
+    auto site = front;
+    site["KYTHIRA_S3_WEBSITE_LISTEN"] = "0.0.0.0:80";
+    site["KYTHIRA_S3_WEBSITE_DOMAINS"] = "web.test";
+    BOOST_TEST(config_error(site).find("served by the gateway") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(raft_members_name_every_member_twice) {
