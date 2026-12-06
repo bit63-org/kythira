@@ -37,8 +37,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -56,7 +58,14 @@ namespace migration_wire = kythira::replica_migration;
                                      std::string_view op, const std::string& body,
                                      unsigned want = 200) -> std::optional<std::string> {
     const auto path = std::string(kythira::dynamodb::migration::k_admin_prefix) + std::string(op);
-    const auto reply = client.post(peer, path, body);
+    auto reply = client.post(peer, path, body);
+    if (!reply.written) {
+        // Never sent, so safe to send again: a failed dial dropped the
+        // peer's cached address, and a peer recreated under a new address
+        // (rootless Podman) answers the second try. Without this a node's
+        // one-shot view of its peers (`release`) missed a recreated one.
+        reply = client.post(peer, path, body);
+    }
     if (!reply.answered || reply.status != want) {
         return std::nullopt;
     }
@@ -136,6 +145,9 @@ public:
         if (_thread.joinable()) {
             _thread.join();
         }
+        if (_relay_thread.joinable()) {
+            _relay_thread.join();
+        }
     }
 
     /// One call: `op` is the path after the admin prefix.
@@ -151,6 +163,8 @@ public:
             {
                 const std::scoped_lock lock(_mu);
                 _last = {};
+                _relay = {};
+                ++_relay_generation;
             }
             if (!scope_is_node(req.body())) {
                 const auto body = boost::json::serialize(boost::json::object{{"scope", "node"}});
@@ -278,14 +292,83 @@ private:
             auto relay = *r;
             relay._fan_out = false;
             const auto body = migration_wire::serialize(relay);
+            std::map<std::string, kythira::dynamodb::forward_peer> missed;
             for (const auto& gw : _hooks._peer_gateways()) {
                 if (!admin_call(_client, gw, "evacuate", body, 202)) {
-                    _hooks._log("migration: peer " + gw.host + ":" + std::to_string(gw.port) +
-                                " did not take the evacuation; the groups it leads wait for it");
+                    const auto name = gw.host + ":" + std::to_string(gw.port);
+                    _hooks._log("migration: peer " + name +
+                                " did not take the evacuation; sending it again until it does");
+                    missed.emplace(name, gw);
+                }
+            }
+            const std::scoped_lock lock(_mu);
+            ++_relay_generation;
+            _relay = {};
+            if (!missed.empty()) {
+                _relay._body = body;
+                _relay._pending = std::move(missed);
+                _relay._until = std::chrono::steady_clock::now() + k_relay_window;
+            }
+        } else {
+            // A relayed job replaces whatever this node was relaying.
+            const std::scoped_lock lock(_mu);
+            ++_relay_generation;
+            _relay = {};
+        }
+        return json(req, 202, R"({"started":true})");
+    }
+
+    /// Sends the job again to the peers that missed it, as Kinesis does
+    /// (its migration_admin.hpp). A peer that was just recreated is the
+    /// usual one: under rootless Podman it comes back on a new address,
+    /// and the first call to it dials the one the resolver last saw. A
+    /// peer without the job never acts on the groups it leads and keeps
+    /// reporting its last job's steps, and the target of an evacuation is
+    /// often handed a group's leadership, so the evacuation would never
+    /// finish. Runs on its own thread: a peer that stays down (often the
+    /// evacuee itself) must not slow the passes down.
+    void retry_relays() {
+        std::uint64_t generation = 0;
+        std::string body;
+        std::map<std::string, kythira::dynamodb::forward_peer> pending;
+        {
+            const std::scoped_lock lock(_mu);
+            if (_relay._pending.empty()) {
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= _relay._until) {
+                std::string names;
+                for (const auto& [name, gw] : _relay._pending) {
+                    names += (names.empty() ? "" : ", ") + name;
+                }
+                _hooks._log("migration: gave up sending the evacuation to " + names +
+                            "; the groups they lead wait for it");
+                _relay = {};
+                return;
+            }
+            generation = _relay_generation;
+            body = _relay._body;
+            pending = _relay._pending;
+        }
+        for (const auto& [name, gw] : pending) {
+            if (!_running.load(std::memory_order_acquire)) {
+                return;
+            }
+            {
+                // Never hand a peer a job that a newer one has replaced.
+                const std::scoped_lock lock(_mu);
+                if (_relay_generation != generation) {
+                    return;
+                }
+            }
+            if (admin_call(_client, gw, "evacuate", body, 202)) {
+                _hooks._log("migration: peer " + name + " took the evacuation");
+                const std::scoped_lock lock(_mu);
+                if (_relay_generation == generation) {
+                    _relay._pending.erase(name);
                 }
             }
         }
-        return json(req, 202, R"({"started":true})");
     }
 
     void ensure_thread() {
@@ -302,6 +385,19 @@ private:
                     _hooks._log(std::string("migration: pass failed: ") + e.what());
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds{200});
+            }
+        });
+        _relay_thread = std::thread([this] {
+            while (_running.load(std::memory_order_acquire)) {
+                try {
+                    retry_relays();
+                } catch (const std::exception& e) {
+                    _hooks._log(std::string("migration: relay failed: ") + e.what());
+                }
+                // Short naps, so stop() is not held up by the interval.
+                for (int i = 0; i < 10 && _running.load(std::memory_order_acquire); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+                }
             }
         });
     }
@@ -339,8 +435,21 @@ private:
     evacuator_type _evacuator;
     std::mutex _mu;
     typename evacuator_type::pass_type _last;
+    /// The job this node fanned out, and the peers that have not taken it.
+    struct relay_state {
+        std::string _body;
+        std::map<std::string, kythira::dynamodb::forward_peer> _pending;
+        std::chrono::steady_clock::time_point _until{};
+    };
+    /// How long a missed peer keeps being sent the job: long enough for a
+    /// recreated node to start, short enough that a node gone for good is
+    /// given up on.
+    static constexpr std::chrono::minutes k_relay_window{10};
+    relay_state _relay;
+    std::uint64_t _relay_generation = 0;
     std::atomic<bool> _running{false};
     std::thread _thread;
+    std::thread _relay_thread;
 };
 
 }  // namespace dynamodb_gateway

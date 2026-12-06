@@ -238,7 +238,7 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
       under writes, each move a new epoch, every acknowledged write still
       in the stream, the node healthy throughout).
 
-- [ ] 8. Migration path tests
+- [x] 8. Migration path tests
   - One in-process test per path, each in both directions, under a
     conditional-write, transaction and Streams workload: gateway role,
     front-end role, data role (with per-voter ranges), change log by
@@ -248,6 +248,27 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     guarantees, every stream record in order per shard, GSI convergence
   - docker-chaos scenario of the full path both ways, killing one node per
     layer, on Docker and rootless Podman
+  - Status: built.
+    - The six in-process paths are
+      `services/dynamodb/tests/dynamodb_migration_paths_test.cpp`.
+    - The container scenario is `services/dynamodb/tools/migration/`
+      (`run_migration.sh OUT_DIR`, compose.yml, migration_driver.py), run
+      by the module's CI job under Docker and rootless Podman: every layer
+      apart and back, the front end folded back half way and split off
+      again, and one gateway, front end, segment node and voter SIGKILLed
+      while the workload must keep acknowledging writes.
+    - The tests found six bugs, fixed with them: a format-1 snapshot
+      refused as stale was resent forever; routes replies did not name a
+      joining leader's address; a store move's target volume was never
+      watched, so a leader whose moved change log lost its segment node
+      kept leading groups it could not apply; the forward client's
+      blocking calls ignored their deadline, so a data node whose segment
+      node was SIGKILLed hung in apply for the kernel's SYN retries; and
+      a forwarded write whose answer was lost was retried, so it could
+      apply twice; and an evacuation was fanned out once, so a peer
+      that missed it (a recreated one, under rootless Podman) kept its
+      earlier job, whose finished steps the merged status counted as
+      this job's.
   - _Requirements: 11.3, 11.4, 12.3, 12.5_
 
 - [ ] 9. Compose layout, Kinesis interaction and measurement

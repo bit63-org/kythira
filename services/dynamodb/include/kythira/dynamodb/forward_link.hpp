@@ -19,6 +19,7 @@
 /// replayed later. The link uses TLS whenever the gateways do; the MAC
 /// guards the endpoint either way, so it is never open to SDK clients.
 
+#include <raft/beast_deadline.hpp>
 #include <raft/bounded_resolver.hpp>
 
 #include <boost/asio/connect.hpp>
@@ -193,6 +194,14 @@ public:
         return reply.body;
     }
 
+    /// `send_to`'s whole exchange: whether the op went out and what came
+    /// back, so a caller can tell a peer that was never reached (safe to
+    /// try again) from one that took the op and whose answer was lost.
+    [[nodiscard]] auto exchange_op(const forward_peer& peer, const std::string& op) const
+        -> forward_reply {
+        return exchange(peer, make_request(peer, _config.path, op, op));
+    }
+
     /// POSTs `body` to `path` on `peer`, signed over `path_signed_text`,
     /// and says whether it was written and what came back. Never throws.
     [[nodiscard]] auto post(const forward_peer& peer, std::string_view path,
@@ -262,7 +271,17 @@ private:
     /// hands out the last answer at once and refreshes it in the
     /// background, and is told when a dial fails so a peer that moved is
     /// looked up again rather than dialled at its old address.
-    void connect(boost::beast::tcp_stream& stream, const forward_peer& peer) const {
+    ///
+    /// Every step runs asynchronously on the exchange's own io_context
+    /// (`step`), because `expires_after` bounds asynchronous operations
+    /// only (beast_deadline.hpp): a blocking dial to an address nothing
+    /// answers any more waited out the kernel's SYN retries, about 127 s.
+    /// A data node whose change log volume sat on a SIGKILLed segment node
+    /// hung that long in its state machine's apply, with its Raft node's
+    /// lock held, and stopped answering anything (the layer migration
+    /// container scenario, independent layers task 8).
+    void connect(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
+                 const forward_peer& peer) const {
         const auto service = std::to_string(peer.port);
         const auto dialled_at = std::chrono::steady_clock::now();
         const auto addresses =
@@ -282,10 +301,18 @@ private:
             endpoints.push_back(ep);
         }
         try {
-            stream.connect(endpoints);
+            step(ioc, [&](auto h) { stream.async_connect(endpoints, std::move(h)); });
         } catch (...) {
             net_resolve::mark_unreachable(peer.host, service, SOCK_STREAM, dialled_at);
             throw;
+        }
+    }
+
+    /// One asynchronous step, run until it completes or the stream's
+    /// deadline cancels it; throws on either failure.
+    template<typename Start> static void step(boost::asio::io_context& ioc, Start&& start) {
+        if (const auto ec = beast_deadline::run(ioc, std::forward<Start>(start))) {
+            throw boost::system::system_error(ec);
         }
     }
 
@@ -295,13 +322,13 @@ private:
         boost::asio::io_context ioc;
         beast::tcp_stream stream(ioc);
         stream.expires_after(_config.timeout);
-        connect(stream, peer);
+        connect(ioc, stream, peer);
         reply.written = true;
-        http::write(stream, req);
+        step(ioc, [&](auto h) { http::async_write(stream, req, std::move(h)); });
         beast::flat_buffer buffer;
         http::response_parser<http::string_body> parser;
         parser.body_limit(k_max_answer_bytes);
-        http::read(stream, buffer, parser);
+        step(ioc, [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
         beast::error_code ec;
         (void)stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
         take(parser.get(), reply);
@@ -325,18 +352,18 @@ private:
         }
         stream.set_verify_callback(ssl::host_name_verification(peer.host));
         beast::get_lowest_layer(stream).expires_after(_config.timeout);
-        connect(beast::get_lowest_layer(stream), peer);
-        stream.handshake(ssl::stream_base::client);
+        connect(ioc, beast::get_lowest_layer(stream), peer);
+        step(ioc, [&](auto h) { stream.async_handshake(ssl::stream_base::client, std::move(h)); });
         reply.written = true;
-        http::write(stream, req);
+        step(ioc, [&](auto h) { http::async_write(stream, req, std::move(h)); });
         beast::flat_buffer buffer;
         http::response_parser<http::string_body> parser;
         parser.body_limit(k_max_answer_bytes);
-        http::read(stream, buffer, parser);
+        step(ioc, [&](auto h) { http::async_read(stream, buffer, parser, std::move(h)); });
         // The answer is already read; a peer that drops the connection
-        // without close_notify costs nothing here, so the result is ignored.
-        beast::error_code ec;
-        (void)stream.shutdown(ec);
+        // without close_notify, or never answers it before the deadline,
+        // costs nothing here, so the result is ignored.
+        (void)beast_deadline::run(ioc, [&](auto h) { stream.async_shutdown(std::move(h)); });
         take(parser.get(), reply);
     }
 

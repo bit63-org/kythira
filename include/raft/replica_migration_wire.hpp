@@ -363,8 +363,9 @@ struct peer_view {
 };
 
 /// Every data node's view merged: done once every peer answered and every
-/// group any node holds is led by a node that reports it done. A group
-/// nobody leads (an election) is not done.
+/// group any node holds is led by a node that runs the same job and reports
+/// it done. A group nobody leads (an election), or whose leader runs no job
+/// or another one, is not done.
 [[nodiscard]] inline auto merge_evacuation_views(const std::string& own,
                                                  const std::vector<peer_view>& peers)
     -> std::string {
@@ -388,6 +389,18 @@ struct peer_view {
         }
         views.push_back(std::move(v));
     }
+    // The job being judged: the asked node's, else the first one any node
+    // runs. A leader still running an earlier job (it missed the new one)
+    // reports that job's steps, which say nothing of this one, so the
+    // groups it leads count as not done.
+    std::optional<std::string> job;
+    for (const auto& v : views) {
+        const auto* e = v.as_object().if_contains("evacuee");
+        if (e != nullptr && e->is_string()) {
+            job = std::string(e->as_string());
+            break;
+        }
+    }
     std::set<std::uint64_t> groups;
     std::map<std::uint64_t, bool> led_done;
     for (const auto& v : views) {
@@ -395,6 +408,9 @@ struct peer_view {
         if (o.contains("unreachable")) {
             continue;
         }
+        const auto* evacuee = o.if_contains("evacuee");
+        const bool runs_job =
+            job && evacuee != nullptr && evacuee->is_string() && evacuee->as_string() == *job;
         if (const auto* gs = o.if_contains("groups"); gs != nullptr && gs->is_array()) {
             for (const auto& g : gs->as_array()) {
                 std::error_code gec;
@@ -404,7 +420,7 @@ struct peer_view {
                 }
             }
         }
-        if (const auto* led = o.if_contains("led"); led != nullptr && led->is_array()) {
+        if (const auto* led = o.if_contains("led"); runs_job && led != nullptr && led->is_array()) {
             for (const auto& e : led->as_array()) {
                 const auto* eo = e.if_object();
                 if (eo == nullptr) {
