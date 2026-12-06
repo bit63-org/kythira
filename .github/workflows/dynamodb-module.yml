@@ -38,6 +38,11 @@
 #     regions' one-node RocksDB clusters over one strong host; a strong
 #     table read across regions, racing conditional writes, a region
 #     SIGKILLed and started again, and a lone region refusing writes.
+#   - layers-on-aws (independent layers task 10), on a manual dispatch with
+#     REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED only: the split layout
+#     against real AWS (Kinesis destination, KCL 3.x on real Kinesis,
+#     table keys from AWS KMS, the clients compared with real DynamoDB).
+#     It spends money; each run needs Clark's go.
 #
 # The evidence job compiles the one test by hand against the distribution's
 # Boost instead of configuring the whole tree: the test needs only the
@@ -339,7 +344,9 @@ jobs:
         run: services/dynamodb/tools/evidence/clients_on_kythira.sh compose "$RUNNER_TEMP/kcl-docker"
 
       # Independent layers task 9: the SDK, lock-client and KCL 3.x suites
-      # on the four-service layout, every call crossing each layer.
+      # on the four-service layout, every call crossing each layer; and
+      # task 10's CI half, the operations corpus recorded against DynamoDB
+      # Local replayed through the same layers (ops-corpus).
       - name: Clients on the split layout (docker)
         env:
           KYTHIRA_CONTAINER_RUNTIME: docker
@@ -347,7 +354,7 @@ jobs:
           KYTHIRA_DYNAMODB_LAYOUT: split
         run: >-
           services/dynamodb/tools/evidence/clients_on_kythira.sh compose
-          "$RUNNER_TEMP/split-docker" boto3 java-sdk lock-client kcl3
+          "$RUNNER_TEMP/split-docker" boto3 java-sdk lock-client kcl3 ops-corpus
 
       - name: Chaos on Kythira (docker)
         env:
@@ -419,7 +426,7 @@ jobs:
           KYTHIRA_DYNAMODB_LAYOUT: split
         run: >-
           services/dynamodb/tools/evidence/clients_on_kythira.sh compose
-          "$RUNNER_TEMP/split-podman" boto3 java-sdk lock-client kcl3
+          "$RUNNER_TEMP/split-podman" boto3 java-sdk lock-client kcl3 ops-corpus
 
       - name: Chaos on Kythira (podman)
         env:
@@ -464,6 +471,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # Independent layers task 10's real-cloud bundle runs in its own job,
+      # layers-on-aws, which takes the daemon from here.
+      - name: Hand the daemon to the real-cloud job
+        if: github.event_name == 'workflow_dispatch' && vars.REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dynamodb-gateway-node
+          path: build/dynamodb_gateway_node
+          retention-days: 1
+
       - name: Configure (module off, ci_no_dynamodb_defconfig, strict)
         run: |
           cmake -B build-off -G Ninja \
@@ -493,6 +510,66 @@ jobs:
             rc=1
           fi
           exit $rc
+
+  # .kiro/specs/dynamodb-independent-layers/ task 10, the real-cloud
+  # bundle (services/dynamodb/tools/evidence/layers_on_aws.sh): the split
+  # layout against real AWS. It spends money, so only a manual dispatch
+  # with the repository variable REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED
+  # set runs it, never a pull request, a push or a schedule, and each run
+  # needs Clark's go. Its role and KMS key are
+  # scripts/ci-cloud-credentials/aws/README.md's "dynamodb-layers" bundle.
+  layers-on-aws:
+    name: DynamoDB layers against real AWS (dispatch only)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && vars.REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: real-cloud-tests
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail closed if the role or the KMS key variable is unset
+        if: ${{ vars.AWS_CI_ROLE_ARN == '' || vars.AWS_DYNAMODB_LAYERS_KMS_KEY_ARN == '' }}
+        run: |
+          echo "::error::the dynamodb-layers bundle needs the AWS_CI_ROLE_ARN and AWS_DYNAMODB_LAYERS_KMS_KEY_ARN repository variables; see scripts/ci-cloud-credentials/aws/README.md" >&2
+          exit 1
+
+      - name: Download the daemon
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dynamodb-gateway-node
+          path: build
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-ci-dynamodb-layers
+          aws-region: ${{ vars.AWS_REAL_CLOUD_TESTS_REGION || 'us-east-1' }}
+
+      - name: The split layout against real AWS
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: docker
+          KYTHIRA_DYNAMODB_GATEWAY: build/dynamodb_gateway_node
+          DDB_KMS_OWNED_KEY: ${{ vars.AWS_DYNAMODB_LAYERS_KMS_KEY_ARN }}
+        run: |
+          chmod +x build/dynamodb_gateway_node
+          services/dynamodb/tools/evidence/layers_on_aws.sh "$RUNNER_TEMP/layers-on-aws"
+
+      - name: Upload the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dynamodb-layers-on-aws
+          path: ${{ runner.temp }}/layers-on-aws
+          if-no-files-found: ignore
+          retention-days: 30
 
   evidence:
     needs: pick-runner

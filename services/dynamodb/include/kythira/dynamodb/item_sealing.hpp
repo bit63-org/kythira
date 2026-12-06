@@ -34,6 +34,7 @@
 /// Keys stay in the clear: the engine orders by them.
 
 #include <kythira/dynamodb/key_layout.hpp>
+#include <raft/apply_deferred.hpp>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -69,13 +70,16 @@ using table_key_bytes = std::array<unsigned char, 32>;
 
 /// A table's key cannot be had on this node yet (its provider has not
 /// answered, or refused). Thrown in apply, it halts the group, which
-/// retries the entry on its next heartbeat; thrown in a read, it fails the
+/// retries the entry on its next heartbeat while the writer waits for that
+/// answer (`kythira::apply_deferred`): the entry is committed, and a
+/// writer told it failed would retry a write that then lands twice, as a
+/// conditional put that meets its own item. Thrown in a read, it fails the
 /// read.
-class table_key_unavailable : public std::runtime_error {
+class table_key_unavailable : public kythira::apply_deferred {
 public:
     explicit table_key_unavailable(std::uint64_t id)
-        : std::runtime_error("dynamodb: the key of table " + std::to_string(id) +
-                             " is not available on this node"),
+        : kythira::apply_deferred("dynamodb: the key of table " + std::to_string(id) +
+                                  " is not available on this node"),
           _id(id) {}
     [[nodiscard]] auto id() const noexcept -> std::uint64_t { return _id; }
 

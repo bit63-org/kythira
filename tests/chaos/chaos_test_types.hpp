@@ -96,6 +96,7 @@ static constexpr const char* k_all_fault_points[] = {
     "raft/persistence/truncate_log",
     "raft/persistence/save_snapshot",
     "raft/state_machine/apply",
+    "raft/state_machine/apply_deferred",
     "raft/smoke",  // synthetic point used in smoke test only
 };
 

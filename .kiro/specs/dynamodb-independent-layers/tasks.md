@@ -311,6 +311,28 @@ built by `.kiro/specs/kinesis-independent-layers/` tasks 1, 3, 5, 9 and
     on the split layout; SDK and lock-client suites against real AWS
     DynamoDB and the split layout, results compared
   - Each run needs Clark's go, reports cost, deletes what it made
+  - Status: CI half built. tools/ops-corpus/replay.py replays the
+    operations corpus (tests/data/ops_corpus.jsonl, recorded against
+    DynamoDB Local; there is no real-AWS recording of item operations to
+    replay without spend) over SigV4 against a running cluster, with
+    dynamodb_ops_corpus_test's comparisons plus waits for table and index
+    states and retries for GSI reads. `clients_on_kythira.sh ...
+    ops-corpus` runs it, and the module's CI job runs it on the split
+    layout under Docker and rootless Podman: 12 scenarios, 359 steps, no
+    mismatch, locally on one node and on the split layout.
+  - Real-cloud bundle built, not yet run (each run needs Clark's go):
+    tools/evidence/layers_on_aws.sh, the dispatch-only `layers-on-aws`
+    job in dynamodb-module.yml (repository variable
+    REAL_CLOUD_TESTS_AWS_DYNAMODB_LAYERS_ENABLED), and the CI role's
+    `dynamodb-layers` policy bundle. The recording stub can pass calls
+    to real AWS, signed again (`--dynamodb-upstream aws:REGION`,
+    `--kinesis-upstream aws:REGION`). The same clients run against real
+    DynamoDB and against the split layout, and compare_runs.py fails on
+    any outcome one side saw and the other did not. On the split layout,
+    KCL 3.x reads a real Kinesis stream with its leases on Kythira,
+    kinesis_destination_aws.py streams a split-cluster table to real
+    Kinesis, and table keys come from an AWS KMS key. Each run deletes
+    its streams and tables and prints a cost note.
   - _Requirements: 12.6_
 
 - [ ] 11. Documentation
