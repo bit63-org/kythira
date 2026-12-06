@@ -662,6 +662,25 @@ BOOST_AUTO_TEST_CASE(a_script_inside_multi_joins_the_transaction, *boost::unit_t
     BOOST_CHECK_EQUAL(r.call({"GET", "a/s"}), bulk("v"));
 }
 
+/// Pub/sub (task 29) is not queued inside MULTI: the command is refused
+/// and the transaction aborts, as for any command refused while queuing.
+BOOST_AUTO_TEST_CASE(pubsub_inside_multi_aborts_the_transaction, *boost::unit_test::timeout(180)) {
+    redis_gateway_config cfg;
+    cfg._pubsub = true;
+    cluster c(cfg);
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client r(c.port(1));
+    BOOST_REQUIRE_EQUAL(r.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    for (const auto* command : {"SUBSCRIBE", "PUBLISH"}) {
+        BOOST_TEST_CONTEXT(command) {
+            BOOST_CHECK_EQUAL(r.call({"MULTI"}), "+OK\r\n");
+            BOOST_CHECK_EQUAL(r.call({command, "a", "b"}),
+                              "-ERR Command not allowed inside a transaction\r\n");
+            BOOST_CHECK(r.call({"EXEC"}).rfind("-EXECABORT", 0) == 0);
+        }
+    }
+}
+
 /// Cross-shard scripts (task 27): keys in two groups run once on the front
 /// end inside a transaction, the reply sent after the commit.
 BOOST_AUTO_TEST_CASE(a_script_across_groups_commits_as_one_transaction,

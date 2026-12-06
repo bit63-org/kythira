@@ -80,6 +80,7 @@
 #include <vector>
 
 #include <kythira/redis/redis_command_ids.hpp>
+#include <kythira/redis/redis_scan.hpp>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -168,6 +169,11 @@ struct redis_acl_user {
     std::vector<std::string> _cert_subjects;
     /// How `AUTH` authenticates this user.
     redis_auth_mode _auth = redis_auth_mode::password;
+    /// Pub/sub channels (task 29): `allchannels`, or `&pattern` words. With
+    /// neither the user reaches no channel, Redis 7's `resetchannels`
+    /// default.
+    bool _all_channels = false;
+    std::vector<std::string> _channel_patterns;
 };
 
 /// What a connection carries after authentication succeeds.
@@ -184,13 +190,24 @@ struct redis_identity {
     std::vector<std::string> _mutable_prefixes;
     /// Applied in order on top of the role's command set.
     std::vector<redis_command_rule> _command_rules;
+    /// `allchannels` / `&pattern` (task 29).
+    bool _all_channels = false;
+    std::vector<std::string> _channel_patterns;
 };
 
 /// The identity a user's line grants.
 [[nodiscard]] inline auto redis_identity_of(const redis_acl_user& u) -> redis_identity {
     return redis_identity{u._name,          u._role,           u._key_prefixes,
                           u._read_prefixes, u._write_prefixes, u._mutable_prefixes,
-                          u._command_rules};
+                          u._command_rules, u._all_channels,   u._channel_patterns};
+}
+
+/// The identity of an unauthenticated client where the gateway allows
+/// anonymous access (no ACL): everything, channels included.
+[[nodiscard]] inline auto redis_anonymous_identity() -> redis_identity {
+    redis_identity id{"anonymous", redis_role::admin, {""}};
+    id._all_channels = true;
+    return id;
 }
 
 /// What a command does to its keys, for the read and write scopes.
@@ -281,7 +298,7 @@ enum class acl_decision : std::uint8_t {
 
 /// The `redis_acl_category` bit of a category name (without the `@`).
 /// Redis categories with no command in this build yet (`sortedset`,
-/// `pubsub`, ...) are accepted and match nothing; `all` is every bit.
+/// `geo`, ...) are accepted and match nothing; `all` is every bit.
 [[nodiscard]] inline auto parse_redis_acl_category(std::string_view name)
     -> std::optional<std::uint32_t> {
     namespace c = redis_acl_category;
@@ -310,7 +327,7 @@ enum class acl_decision : std::uint8_t {
         {"hyperloglog", 0},
         {"geo", 0},
         {"stream", 0},
-        {"pubsub", 0},
+        {"pubsub", c::pubsub},
         {"scripting", 0},
     }};
     for (const auto& e : k_names) {
@@ -680,6 +697,26 @@ public:
         return allowed;
     }
 
+    /// Whether `id` may publish to or subscribe to `channel`: one of its
+    /// `&` patterns matches it as a glob, as in Redis.
+    [[nodiscard]] static auto channel_permitted(const redis_identity& id, std::string_view channel)
+        -> bool {
+        return id._all_channels ||
+               std::ranges::any_of(id._channel_patterns, [&](const std::string& p) {
+                   return redis_glob_match(p, channel);
+               });
+    }
+
+    /// Whether `id` may `PSUBSCRIBE` to `pattern`: Redis 7 asks for the
+    /// pattern itself among the user's, not a glob match, since a pattern
+    /// could reach channels the user's patterns do not.
+    [[nodiscard]] static auto pattern_permitted(const redis_identity& id, std::string_view pattern)
+        -> bool {
+        return id._all_channels ||
+               std::ranges::any_of(id._channel_patterns,
+                                   [&](const std::string& p) { return p == pattern; });
+    }
+
     /// Whether `key` is in a read and write scope (`~prefix`).
     [[nodiscard]] static auto key_in_scope(const redis_identity& id, std::string_view key) -> bool {
         return under_any(id._key_prefixes, key);
@@ -862,6 +899,23 @@ public:
         }
         if (w.starts_with("mutable~")) {
             return scope(std::string_view(w).substr(8), u._mutable_prefixes);
+        }
+        // Pub/sub channels (task 29).
+        if (w == "allchannels") {
+            u._all_channels = true;
+            return {};
+        }
+        if (w == "resetchannels") {
+            u._all_channels = false;
+            u._channel_patterns.clear();
+            return {};
+        }
+        if (w.starts_with('&')) {
+            if (w.size() == 1) {
+                return "empty channel pattern '&'";
+            }
+            u._channel_patterns.push_back(w.substr(1));
+            return {};
         }
         // A command rule.
         if (w == "allcommands" || w == "nocommands") {

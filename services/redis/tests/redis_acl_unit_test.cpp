@@ -392,3 +392,34 @@ BOOST_AUTO_TEST_CASE(new_syntax_refuses_what_it_cannot_honour, *boost::unit_test
         }
     }
 }
+
+BOOST_AUTO_TEST_CASE(channel_permissions, *boost::unit_test::timeout(30)) {
+    // Redis 7's default: no channel without a grant.
+    const auto none = only_user("admin *");
+    BOOST_CHECK(!redis_acl::channel_permitted(none, "a"));
+    BOOST_CHECK(!redis_acl::pattern_permitted(none, "*"));
+    const auto all = only_user("read_only * allchannels");
+    BOOST_CHECK(redis_acl::channel_permitted(all, "anything"));
+    BOOST_CHECK(redis_acl::pattern_permitted(all, "any*"));
+    // A channel matches a pattern as a glob; a PSUBSCRIBE pattern must be
+    // one of the user's own.
+    const auto some = only_user("read_only * &chat:* &news");
+    BOOST_CHECK(redis_acl::channel_permitted(some, "chat:1"));
+    BOOST_CHECK(redis_acl::channel_permitted(some, "news"));
+    BOOST_CHECK(!redis_acl::channel_permitted(some, "newsx"));
+    BOOST_CHECK(redis_acl::pattern_permitted(some, "chat:*"));
+    BOOST_CHECK(!redis_acl::pattern_permitted(some, "chat:1*"));
+    // resetchannels clears what came before it.
+    const auto reset = only_user("read_only * allchannels &x resetchannels &y");
+    BOOST_CHECK(!redis_acl::channel_permitted(reset, "x"));
+    BOOST_CHECK(redis_acl::channel_permitted(reset, "y"));
+    BOOST_CHECK_THROW((void)redis_acl::parse("user u disabled read_only &\n"),
+                      redis_acl_parse_error);
+    BOOST_CHECK(redis_anonymous_identity()._all_channels);
+    // @pubsub names the pub/sub commands.
+    const auto quiet = only_user("read_write * allchannels -@pubsub");
+    BOOST_CHECK(!redis_acl::command_allowed(quiet, "PUBLISH"));
+    BOOST_CHECK(!redis_acl::command_allowed(quiet, "SUBSCRIBE"));
+    BOOST_CHECK(redis_acl::command_allowed(quiet, "GET"));
+    BOOST_CHECK(redis_acl::command_allowed(only_user("read_only *"), "PUBLISH"));
+}

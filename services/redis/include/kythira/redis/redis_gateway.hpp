@@ -24,6 +24,7 @@
 /// Definitions live in redis_gateway_impl.hpp, this tree's convention.
 
 #include <kythira/redis/redis_acl.hpp>
+#include <kythira/redis/redis_pubsub.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
 #include <kythira/redis/redis_auth_limiter.hpp>
 #include <kythira/redis/redis_call_wire.hpp>
@@ -420,6 +421,17 @@ struct redis_gateway_config {
     /// script, one without keys, one inside `MULTI`); 0 is no limit. A
     /// script in the log has only its deterministic budgets.
     std::chrono::milliseconds _script_time_limit{5000};
+
+    /// Classic pub/sub (redis-general-data-types task 29,
+    /// `CONFIG_REDIS_GATEWAY_PUBSUB`): `SUBSCRIBE`, `PSUBSCRIBE`, their
+    /// `UN` forms, `PUBLISH` and `PUBSUB`. Off, they answer as unknown.
+    bool _pubsub = false;
+    /// Bytes of messages waiting to go to the other gateways; past it a
+    /// message reaches only this gateway's subscribers (at most once).
+    std::size_t _pubsub_outbox_bytes = 64U * 1024U * 1024U;
+    /// The other gateways a `PUBLISH` goes to, in addition to the gateways
+    /// this node knows from `_catalog_peers` and from its groups' members.
+    std::function<std::vector<std::string>()> _pubsub_peers;
 };
 
 /// Counters the gateway keeps for INFO and for the metrics back-end.
@@ -500,6 +512,15 @@ struct redis_gateway_stats {
     std::atomic<std::uint64_t> _scripts_killed{0};
     /// `FCALL`s (task 28).
     std::atomic<std::uint64_t> _functions_called{0};
+    /// Pub/sub (task 29): `PUBLISH`es here, message batches sent to and
+    /// received from other gateways, sends that failed, and subscribers
+    /// disconnected for a full output buffer or a revoked permission.
+    std::atomic<std::uint64_t> _pubsub_published{0};
+    std::atomic<std::uint64_t> _pubsub_forwarded{0};
+    std::atomic<std::uint64_t> _pubsub_received{0};
+    std::atomic<std::uint64_t> _pubsub_forward_failures{0};
+    std::atomic<std::uint64_t> _pubsub_slow_disconnects{0};
+    std::atomic<std::uint64_t> _pubsub_revoked{0};
 };
 
 /// What a disk-backed node adds to the gateway
@@ -718,6 +739,10 @@ protected:
         /// Set by a blocking command that found nothing: the gateway parks
         /// the connection and hands this to `park()`.
         std::shared_ptr<blocked_client> _block;
+        /// A client connection's pub/sub handle (task 29), set once when
+        /// the connection is made and never replaced; null where no
+        /// message can be pushed (a `KYTHIRA.CALL`'s session, a test's).
+        std::shared_ptr<redis_pubsub::subscriber> _subscriber;
     };
 
     /// A parked client (task 24). The gateway sets `_resume` before it
@@ -1208,6 +1233,36 @@ protected:
     auto block_endpoint() -> std::optional<std::string>;
     auto start_blocking() -> void;
     auto stop_blocking() -> void;
+
+    // ---- pub/sub (redis-general-data-types task 29) -----------------------
+
+    /// `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`
+    /// and `PUBSUB`, answered at the connection's gateway.
+    auto handle_pubsub(session& s, std::string_view upper, const resp_command& cmd) -> std::string;
+    /// What a RESP2 connection with subscriptions may not run, refused as
+    /// Redis refuses it; nullopt when `upper` may run.
+    auto subscribed_refusal(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::optional<std::string>;
+    /// `KYTHIRA.PUBLISH <channel> <message> ...` from another gateway:
+    /// delivered to this gateway's subscribers only.
+    auto handle_internal_publish(session& s, const resp_command& cmd) -> std::string;
+    /// Drops a closed connection's subscriptions.
+    auto pubsub_forget(const std::shared_ptr<redis_pubsub::subscriber>& sub) -> void;
+    /// The other gateways' internal addresses, without this one.
+    auto pubsub_peers() -> std::vector<std::string>;
+    auto start_pubsub() -> void;
+    auto stop_pubsub() -> void;
+    /// The sender thread: sends queued messages to the other gateways and
+    /// disconnects subscribers the ACL no longer lets subscribe.
+    auto pubsub_loop() -> void;
+    auto pubsub_revocation_sweep() -> void;
+    redis_pubsub::registry _pubsub;
+    std::unique_ptr<redis_pubsub::outbox> _pubsub_outbox;
+    std::thread _pubsub_thread;
+    std::shared_ptr<const redis_acl_table> _pubsub_acl_seen;
+    /// Names this gateway in the messages it sends, so it can drop one that
+    /// comes back to it under another of its addresses.
+    std::string _pubsub_origin;
     /// The blocking thread: sends wakes, answers timeouts, keeps the watches
     /// registered with the current leaders, and tries the pops.
     auto blocking_loop() -> void;

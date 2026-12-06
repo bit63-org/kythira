@@ -107,3 +107,17 @@ config REDIS_GATEWAY_SCRIPTING
 	  build without it, or with this off, answers the commands as
 	  unknown. See .kiro/specs/redis-general-data-types/ task 26 and
 	  doc/redis-gateway.md.
+
+config REDIS_GATEWAY_PUBSUB
+	bool "Pub/sub in redis_gateway_node (SUBSCRIBE, PSUBSCRIBE, PUBLISH, ...)"
+	default y
+	depends on REDIS_GATEWAY
+	help
+	  Accepts SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH
+	  and PUBSUB. Subscriptions live on the gateway holding the
+	  connection; PUBLISH delivers to its own subscribers and sends the
+	  message to every other gateway it knows, at most once and never
+	  through Raft. Channels need ACL permission (allchannels or
+	  &pattern). Nothing changes on disk or in the log; off, the
+	  commands answer as unknown. See .kiro/specs/
+	  redis-general-data-types/ task 29 and doc/redis-gateway.md.

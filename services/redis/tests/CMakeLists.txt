@@ -71,6 +71,8 @@ kythira_redis_test(multi_raft_txn_snapshot_bank_test
 # snapshot and never under serializable.
 kythira_redis_test(multi_raft_txn_write_skew_test multi_raft_txn_write_skew_test.cpp)
 kythira_redis_test(redis_acl_unit_test redis_acl_unit_test.cpp)
+# Task 29: the gateway's pub/sub tables, encodings and outbound queue.
+kythira_redis_test(redis_pubsub_unit_test redis_pubsub_unit_test.cpp)
 # redis-gateway-module task 1: the log-entry and snapshot bytes of every
 # state machine the daemon can be built with, against golden/redis/.
 # The RESP-reply goldens live in the integration and txn tests below.
@@ -184,6 +186,11 @@ if(TARGET kythira_redis_lua)
     target_link_libraries(redis_script_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     set_tests_properties(redis_script_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 endif()
+# Task 29: classic pub/sub across three gateways, RESP2 subscriber mode and
+# RESP3 pushes, channel ACLs and revocation, slow-subscriber disconnects.
+kythira_redis_test(redis_pubsub_test redis_pubsub_test.cpp)
+target_link_libraries(redis_pubsub_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+set_tests_properties(redis_pubsub_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # The same cases over the disk-backed cache_kv_state_machine
 # (.kiro/specs/disk-backed-build-cache/ Requirement 2.7).
 kythira_redis_test(redis_gateway_disk_store_integration_test
@@ -268,7 +275,8 @@ foreach(_redis_gateway_heavy_test IN ITEMS
         redis_differential_replay_test
         redis_layer_migration_test
         redis_catalog_test
-        redis_blocking_test)
+        redis_blocking_test
+        redis_pubsub_test)
     set_target_properties(${_redis_gateway_heavy_test} PROPERTIES
         JOB_POOL_COMPILE heavy_tu)
 endforeach()
