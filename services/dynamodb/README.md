@@ -19,6 +19,7 @@ configuration `.github/workflows/dynamodb-module.yml` checks.
 | `include/kythira/dynamodb/model/` | the shape tables `scripts/gen_aws_json_shapes.py` generates from them (checked in; a ctest fails when stale) | 1 |
 | `include/kythira/dynamodb/operations.hpp` | target prefixes, the error namespace, and the implemented-operation lists | 1 onward |
 | `doc/unsupported.md` | every modeled operation not implemented yet, why, and the task that adds it | 1 onward |
+| `doc/independent-layers.md` | the gateway, front end, data and segment layers: layouts, which layer holds which secret, sizing and the migration runbook (`.kiro/specs/dynamodb-independent-layers/`) | layers 11 |
 | `evidence/` | what the AWS CLI, boto3, aws-sdk-java-v2, the lock client, KCL 2 and 3 and the Streams adapter send (its README) | 1 |
 | `tools/evidence/` | the recording stub, the client programs, `record.sh` (Docker, rootless Podman or native) and `summarize.py` | 1 |
 | `tools/fetch_models.sh`, `tools/regen_models.sh` | fetch a botocore tag's models; regenerate the shape tables | 1 |
