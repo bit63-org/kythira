@@ -22,6 +22,14 @@
 name: Self-hosted runner baseline
 description: Install the GitHub ubuntu-24.04 tools this repository's jobs assume, on self-hosted runners only
 
+inputs:
+  azure-cli:
+    description: >-
+      Also install the Azure CLI (`az`). Only the Azure real-cloud jobs need
+      it, and it is a few hundred MB, so it is opt-in rather than baseline.
+    required: false
+    default: 'false'
+
 runs:
   using: composite
   steps:
@@ -179,3 +187,30 @@ runs:
           ln -sf "$venv/bin/aws" "$HOME/.local/bin/aws"
           "$HOME/.local/bin/aws" --version
         fi
+
+    # GitHub's image ships the Azure CLI and azure/login shells out to it,
+    # so on bit63 the Azure jobs died at "Unable to locate executable file:
+    # az" (weekly run 47893013687, 2026-12-07, the first week the runner
+    # picker placed them on bit63). Installed from PyPI into a venv, like
+    # the AWS CLI above: the Microsoft apt repository would need its
+    # signing key fetched and trusted first. Only jobs that ask for it pay
+    # for the download.
+    - name: Install the Azure CLI (self-hosted only, on request)
+      if: runner.environment == 'self-hosted' && inputs.azure-cli == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v az >/dev/null 2>&1; then
+          echo "az already present"
+          exit 0
+        fi
+        venv="$HOME/.azure-cli-venv"
+        python3 -m venv "$venv"
+        for attempt in 1 2 3; do
+          "$venv/bin/pip" install -q 'azure-cli>=2.60,<3' && break
+          [ "$attempt" -eq 3 ] && { echo "::error::azure-cli install failed after 3 attempts"; exit 1; }
+          echo "::warning::azure-cli install failed (attempt ${attempt}/3), retrying in 20s"
+          sleep 20
+        done
+        ln -sf "$venv/bin/az" "$HOME/.local/bin/az"
+        "$HOME/.local/bin/az" version --query '"azure-cli"' -o tsv
