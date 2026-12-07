@@ -7,8 +7,13 @@
 render: merge the policies/<bundle>.json fragments named by --bundles into
         the one inline policy document provision-oidc-role.sh puts on the
         CI role, and print it.
---check: lint every fragment in policies/ and render all of them together,
-        without AWS access. Run by CI on every change.
+--check: lint every fragment in policies/ and render all the inline ones
+        together, without AWS access. Run by CI on every change.
+--managed BUNDLE: print one MANAGED_BUNDLES bundle as its own policy
+        document, for the customer-managed policy provision-oidc-role.sh
+        attaches to the CI role beside the inline one.
+--list-managed LIST: print which of the comma-separated bundles are
+        managed.
 --detect-bundles FILE: print the bundles a live inline policy document
         (as `aws iam get-role-policy` returns it) already carries, judged by
         the Sids only that bundle contributes. update-ci-role-policy.sh uses
@@ -54,6 +59,15 @@ ROLE_INLINE_LIMIT = 10240
 # provision-developer-user.sh measures the rendered document as-is, so its
 # check counts whitespace; mirror that rather than the looser IAM rule.
 MANAGED_POLICY_LIMIT = 6144
+# Bundles that live in a customer-managed policy of their own on the CI role
+# (named <role>-<bundle>) instead of in the shared inline one. The inline
+# policy's 10,240 characters ran out in December 2026 at ten bundles; a
+# managed policy has 6,144 of its own and a role may carry ten. Only
+# dispatch-only real-cloud bundles go here: they are the newest, and none of
+# them shares a statement with another bundle, so splitting them out costs
+# no duplicate grants. --bundles leaves them out of the inline document and
+# --detect-bundles never sees them (it reads the inline policy only).
+MANAGED_BUNDLES = frozenset({"dynamodb-layers"})
 
 # Actions that change an existing instance's state or its tags. Tags matter
 # as much as state: every instance condition in policies/ is a tag condition.
@@ -207,8 +221,11 @@ def detect_bundles(policy_path):
 
 
 def check():
-    bundles = sorted(p.stem for p in POLICY_DIR.glob("*.json"))
-    errors = [e for b in bundles for e in lint_bundle(b)]
+    every = sorted(p.stem for p in POLICY_DIR.glob("*.json"))
+    errors = [e for b in every for e in lint_bundle(b)]
+    errors += [f"{b}: listed in MANAGED_BUNDLES but there is no policies/{b}.json"
+               for b in sorted(MANAGED_BUNDLES - set(every))]
+    bundles = [b for b in every if b not in MANAGED_BUNDLES]
     # --detect-bundles can only see a bundle that has a Sid of its own.
     errors += [f"{b}: every Sid is shared with another bundle, so --detect-bundles cannot "
                f"tell whether a role carries it; give one statement a bundle-specific Sid"
@@ -218,7 +235,8 @@ def check():
     except SystemExit as exc:
         errors.append(str(exc))
     else:
-        print(f"all {len(bundles)} bundles merged: {size} of {ROLE_INLINE_LIMIT} characters")
+        print(f"all {len(bundles)} inline bundles merged: {size} of {ROLE_INLINE_LIMIT} "
+              f"characters; managed on their own: {', '.join(sorted(MANAGED_BUNDLES)) or 'none'}")
         if size > ROLE_INLINE_LIMIT:
             errors.append(f"every bundle together renders to {size} characters, over the role "
                           f"inline policy limit of {ROLE_INLINE_LIMIT}")
@@ -235,15 +253,32 @@ def main():
     parser.add_argument("--bucket", default="")
     parser.add_argument("--detect-bundles", metavar="FILE",
                         help="print the bundles the policy document in FILE carries")
+    parser.add_argument("--managed", metavar="BUNDLE",
+                        help="print one managed bundle as its own policy document")
+    parser.add_argument("--list-managed", metavar="LIST",
+                        help="print which of the comma-separated bundles are managed")
     args = parser.parse_args()
     if args.check:
         return check()
+    if args.list_managed is not None:
+        print(",".join(b for b in args.list_managed.split(",") if b in MANAGED_BUNDLES))
+        return 0
+    if args.managed:
+        if args.managed not in MANAGED_BUNDLES:
+            raise SystemExit(f"ERROR: '{args.managed}' is an inline bundle, not a managed one")
+        doc = merge([args.managed], args.account_id, args.bucket)
+        if len(json.dumps(doc)) > MANAGED_POLICY_LIMIT:
+            raise SystemExit(f"ERROR: '{args.managed}' renders over the "
+                             f"{MANAGED_POLICY_LIMIT}-character managed policy limit")
+        print(json.dumps(doc))
+        return 0
     if args.detect_bundles:
         print(",".join(detect_bundles(args.detect_bundles)))
         return 0
     if not args.bundles:
         parser.error("--bundles is required unless --check is given")
-    doc = merge([b for b in args.bundles.split(",") if b], args.account_id, args.bucket)
+    doc = merge([b for b in args.bundles.split(",") if b and b not in MANAGED_BUNDLES],
+                args.account_id, args.bucket)
     size = compact_len(doc)
     if size > ROLE_INLINE_LIMIT:
         raise SystemExit(f"ERROR: the merged policy is {size} characters, over IAM's "

@@ -242,6 +242,40 @@ run aws iam put-role-policy \
     --policy-name "${ROLE_NAME}-policy" \
     --policy-document "${BUNDLE_POLICY}"
 
+# A bundle in render-ci-policy.py's MANAGED_BUNDLES is left out of the
+# inline policy above (whose 10,240 characters every other bundle shares)
+# and gets a customer-managed policy of its own, ${ROLE_NAME}-<bundle>,
+# attached to the role. Re-running replaces its content with a new default
+# version, pruning the oldest when IAM's five-version limit is reached.
+MANAGED=$(python3 "${REPO_ROOT}/scripts/ci-cloud-credentials/aws/render-ci-policy.py" \
+    --list-managed "${BUNDLES}")
+IFS=',' read -ra MANAGED_LIST <<< "${MANAGED}"
+for bundle in "${MANAGED_LIST[@]}"; do
+    MANAGED_NAME="${ROLE_NAME}-${bundle}"
+    MANAGED_ARN="arn:aws:iam::${ACCOUNT_ID}:policy/${MANAGED_NAME}"
+    MANAGED_POLICY=$(python3 "${REPO_ROOT}/scripts/ci-cloud-credentials/aws/render-ci-policy.py" \
+        --managed "${bundle}" --account-id "${ACCOUNT_ID}" --bucket "${BUCKET}")
+    echo "[step] Ensure managed policy: ${MANAGED_NAME}"
+    if aws iam get-policy --policy-arn "${MANAGED_ARN}" > /dev/null 2>&1; then
+        VERSIONS=$(aws iam list-policy-versions --policy-arn "${MANAGED_ARN}" \
+            --query 'length(Versions)' --output text)
+        if [[ "${VERSIONS}" -ge 5 ]]; then
+            OLDEST=$(aws iam list-policy-versions --policy-arn "${MANAGED_ARN}" \
+                --query 'sort_by(Versions[?!IsDefaultVersion], &CreateDate)[0].VersionId' \
+                --output text)
+            run aws iam delete-policy-version --policy-arn "${MANAGED_ARN}" \
+                --version-id "${OLDEST}"
+        fi
+        run aws iam create-policy-version --policy-arn "${MANAGED_ARN}" \
+            --policy-document "${MANAGED_POLICY}" --set-as-default
+    else
+        run aws iam create-policy --policy-name "${MANAGED_NAME}" \
+            --policy-document "${MANAGED_POLICY}" \
+            --description "kythira CI role: the ${bundle} bundle"
+    fi
+    run aws iam attach-role-policy --role-name "${ROLE_NAME}" --policy-arn "${MANAGED_ARN}"
+done
+
 if [[ "${DRY_RUN}" == "1" ]]; then
     echo "[dry-run] done — no changes made"
     exit 0
