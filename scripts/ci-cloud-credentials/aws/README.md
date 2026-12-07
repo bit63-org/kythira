@@ -271,7 +271,9 @@ rendered to 10,224 until the renderer started dropping actions an earlier
 unconditioned `Resource: "*"` statement already grants (every EC2 bundle
 lists `ec2:DescribeInstances` and friends); that changes no permission and
 brought the nine down to about 8,200, leaving room for the AMI pruner's
-grants and roughly one more bundle.
+grants and roughly one more bundle. That bundle was `cloudhsm-interop`
+(9,922 with it); later dispatch-only bundles get a managed policy of their
+own instead (see "The `dynamodb-layers` bundle").
 
 Applying this bundle to the live CI role, and the first real runs, need
 Clark's go-ahead (spec task 7).
@@ -283,6 +285,16 @@ Grants what `services/dynamodb/tools/evidence/layers_on_aws.sh` needs
 tables on real DynamoDB, the Kinesis stream KCL 3.x reads, the stream
 `kinesis_destination_aws.py` makes and deletes, and one AWS KMS key the
 split cluster's table keys come from.
+
+It is the first managed bundle (`MANAGED_BUNDLES` in
+`render-ci-policy.py`): it lives in a customer-managed policy of its own,
+`kythira-ci-real-cloud-tests-dynamodb-layers`, attached to the CI role,
+not in the inline policy, whose 10,240 characters the other ten bundles
+fill (9,922 of them in December 2026). `provision-oidc-role.sh` creates or
+updates that policy and attaches it when the bundle is in `--bundles`;
+`update-ci-role-policy.sh` and its workflow leave it alone, because the
+updater identity may replace only the inline policy. A managed policy has
+6,144 characters of its own, and a role may carry ten.
 
 ```sh
 scripts/ci-cloud-credentials/aws/provision-oidc-role.sh \
