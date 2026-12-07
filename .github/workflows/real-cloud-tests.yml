@@ -2175,6 +2175,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+        with:
+          azure-cli: true
 
       - name: Fail closed if Azure CI identity variables are unset
         if: ${{ vars.AZURE_CI_CLIENT_ID == '' || vars.AZURE_CI_TENANT_ID == '' || vars.AZURE_CI_SUBSCRIPTION_ID == '' }}
@@ -4488,6 +4490,8 @@ jobs:
           persist-credentials: false
       - name: Self-hosted runner baseline
         uses: ./.github/actions/self-hosted-baseline
+        with:
+          azure-cli: true
 
       - name: Fail closed if Azure monitoring variables are unset
         if: ${{ vars.AZURE_CI_CLIENT_ID == '' || vars.AZURE_CI_TENANT_ID == '' || vars.AZURE_CI_SUBSCRIPTION_ID == '' || vars.AZURE_MONITORING_APP_ID == '' }}
