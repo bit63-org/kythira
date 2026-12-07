@@ -307,7 +307,7 @@ waiting for the HSM to become active.
 | `CloudHsmInteropUbuntuAmi` | Canonical's public SSM parameters | The current Ubuntu 24.04 AMI id. |
 | `CloudHsmInteropCreate` | `*` | Create the network, security groups, key pair and instance (each tagged on create by `Ec2TagOnCreate`), and the ENI and security group actions CloudHSM performs with the caller's credentials when it creates the cluster. |
 | `CloudHsmInteropDeleteOwnedOnly` | `*`, conditioned on `aws:ResourceTag/kythira:suite` | Terminate and delete only what carries the suite's tag, which every resource gets in its create request. |
-| `CloudHsmInteropServiceLinkedRole` | `*`, conditioned on `iam:AWSServiceName` | CloudHSM's service-linked role, created on the account's first cluster only. |
+| `CloudHsmInteropServiceLinkedRole` | `*`, unconditioned | CloudHSM's service-linked role. With an `iam:AWSServiceName` condition, `CreateCluster` was refused for want of this permission (runs 47738921611 and 47832311355), so CloudHSM's own permission check evidently does not carry that key. A service-linked role can only be assumed by its own AWS service, so the wider grant gives the CI role nothing it can use. |
 
 Not verified until the first run: whether CloudHSM copies the cluster's
 tags onto its backups (if not, `DeleteBackup` is refused and teardown
