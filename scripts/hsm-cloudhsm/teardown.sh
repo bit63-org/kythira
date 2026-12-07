@@ -75,8 +75,11 @@ for cluster in $(our_clusters | sort -u); do
     cstate=$(cluster_state "$cluster" 2> /dev/null || echo GONE)
     [[ "$cstate" == "DELETED" || "$cstate" == "GONE" || "$cstate" == "None" ]] && continue
     log "cluster $cluster ($cstate)"
+    had_hsm=0
+    [[ -n "$(state hsm)" ]] && had_hsm=1
     for hsm in $(aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
         --query 'Clusters[0].Hsms[].HsmId' --output text); do
+        had_hsm=1
         log "deleting HSM $hsm"
         aws cloudhsmv2 delete-hsm --cluster-id "$cluster" --hsm-id "$hsm" > /dev/null ||
             log "delete-hsm $hsm failed"
@@ -86,8 +89,12 @@ for cluster in $(our_clusters | sort -u); do
         true
     # Billing runs from create-hsm to now. Without provision.sh's record
     # (a sweep, or a lost state dir), the cluster's creation is the bound.
+    # A cluster that never had an HSM bills nothing: create-hsm failed on
+    # every zone (run 47892665502 reported 1 hour for such a cluster).
     started="$(state hsm_created_at)"
-    if ((SWEEP)) || [[ -z "$started" ]]; then
+    if ((!SWEEP && !had_hsm)); then
+        hours_lines+=("| $cluster | 0 (no HSM was created) |")
+    elif ((SWEEP)) || [[ -z "$started" ]]; then
         created=$(aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
             --query 'Clusters[0].CreateTimestamp' --output text)
         started=$(date -u -d "$created" +%s 2> /dev/null || date -u +%s)
