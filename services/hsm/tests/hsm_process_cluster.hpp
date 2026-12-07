@@ -302,6 +302,14 @@ public:
             "KYTHIRA_HSM_PIN_COST_LOG2=10",
             "PATH=/usr/bin:/bin",
         };
+        // Passed through so a node whose libraries were shipped beside it
+        // (the CloudHSM interop instance, scripts/hsm-cloudhsm/) can load
+        // them; that run failed with "libatomic.so.1: cannot open shared
+        // object file" without it.
+        if (const char* ld = std::getenv("LD_LIBRARY_PATH");  // NOLINT(concurrency-mt-unsafe)
+            ld != nullptr && *ld != 0) {
+            env.push_back(std::string("LD_LIBRARY_PATH=") + ld);
+        }
         if (!s.roles.empty()) {
             env.push_back("KYTHIRA_HSM_ROLES=" + s.roles);
         }
