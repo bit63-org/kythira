@@ -105,12 +105,7 @@
     "Sid": "CloudHsmInteropServiceLinkedRole",
     "Effect": "Allow",
     "Action": "iam:CreateServiceLinkedRole",
-    "Resource": "*",
-    "Condition": {
-      "StringEquals": {
-        "iam:AWSServiceName": "cloudhsm.amazonaws.com"
-      }
-    }
+    "Resource": "*"
   },
   {
     "Sid": "Ec2TagOnCreate",
