@@ -932,48 +932,63 @@ public:
     /// The public half of a key pair, given either half: RSA from the key's
     /// own modulus and exponent; EC from the public-key object with the
     /// same CKA_ID (PKCS#11 2.40 private keys carry no point).
+    ///
+    /// Only the attributes PKCS#11 defines for the object's class and key
+    /// type are read. AWS CloudHSM answers a request for one that does not
+    /// apply (CKA_MODULUS of an EC key, CKA_EC_POINT of a private key) with
+    /// CKR_FUNCTION_FAILED rather than CKR_ATTRIBUTE_TYPE_INVALID, so asking
+    /// for all of them and dropping the absent ones fails there.
     [[nodiscard]] auto public_key(CK_OBJECT_HANDLE key) -> public_key_info {
         const std::lock_guard lock(*_mutex);
-        static constexpr std::array<CK_ATTRIBUTE_TYPE, 6> types{
-            CKA_KEY_TYPE, CKA_ID, CKA_MODULUS, CKA_PUBLIC_EXPONENT, CKA_EC_PARAMS, CKA_EC_POINT};
-        auto v = _b->get_attributes(_s, key, types);
-        const auto key_type = as_ulong(v[0]);
+        static constexpr std::array<CK_ATTRIBUTE_TYPE, 3> head_types{CKA_CLASS, CKA_KEY_TYPE,
+                                                                     CKA_ID};
+        auto head = _b->get_attributes(_s, key, head_types);
+        const auto object_class = as_ulong(head[0]);
+        const auto key_type = as_ulong(head[1]);
         if (!key_type) {
             throw error("public_key: the object is not a key", CKR_KEY_HANDLE_INVALID);
         }
         public_key_info out;
         out.key_type = *key_type;
         if (*key_type == CKK_RSA) {
-            if (!v[2] || !v[3]) {
+            static constexpr std::array<CK_ATTRIBUTE_TYPE, 2> rsa_types{CKA_MODULUS,
+                                                                        CKA_PUBLIC_EXPONENT};
+            auto v = _b->get_attributes(_s, key, rsa_types);
+            if (!v[0] || !v[1]) {
                 throw error("public_key: RSA key without modulus or exponent",
                             CKR_KEY_TYPE_INCONSISTENT);
             }
-            out.modulus = std::move(*v[2]);
-            out.public_exponent = std::move(*v[3]);
+            out.modulus = std::move(*v[0]);
+            out.public_exponent = std::move(*v[1]);
             return out;
         }
         if (*key_type != CKK_EC) {
             throw error("public_key: neither RSA nor EC", CKR_KEY_TYPE_INCONSISTENT);
         }
-        if (!v[5] && v[1]) {
+        static constexpr std::array<CK_ATTRIBUTE_TYPE, 2> ec_types{CKA_EC_PARAMS, CKA_EC_POINT};
+        std::vector<std::optional<bytes>> ec(2);
+        if (object_class == CKO_PUBLIC_KEY) {
+            ec = _b->get_attributes(_s, key, ec_types);
+        } else if (head[2]) {
             const std::array<attribute, 3> tmpl{attribute::of_ulong(CKA_CLASS, CKO_PUBLIC_KEY),
                                                 attribute::of_ulong(CKA_KEY_TYPE, CKK_EC),
-                                                attribute::of_bytes(CKA_ID, *v[1])};
+                                                attribute::of_bytes(CKA_ID, *head[2])};
             const auto found = _b->find_objects(_s, tmpl);
             if (found.size() == 1) {
-                static constexpr std::array<CK_ATTRIBUTE_TYPE, 2> pub_types{CKA_EC_PARAMS,
-                                                                            CKA_EC_POINT};
-                auto pv = _b->get_attributes(_s, found.front(), pub_types);
-                v[4] = std::move(pv[0]);
-                v[5] = std::move(pv[1]);
+                ec = _b->get_attributes(_s, found.front(), ec_types);
             }
         }
-        if (!v[4] || !v[5]) {
+        if (object_class != CKO_PUBLIC_KEY && (!ec[0] || !ec[1])) {
+            // No public companion: some libraries keep the point on the
+            // private key itself, as an extension.
+            ec = _b->get_attributes(_s, key, ec_types);
+        }
+        if (!ec[0] || !ec[1]) {
             throw error("public_key: no EC public key with this key's id",
                         CKR_KEY_TYPE_INCONSISTENT);
         }
-        out.ec_params = std::move(*v[4]);
-        out.ec_point = unwrap_point(out.ec_params, std::move(*v[5]));
+        out.ec_params = std::move(*ec[0]);
+        out.ec_point = unwrap_point(out.ec_params, std::move(*ec[1]));
         return out;
     }
 
