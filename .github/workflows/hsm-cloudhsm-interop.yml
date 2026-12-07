@@ -30,6 +30,11 @@ on:
         type: choice
         options: [hsm2m.medium, hsm1.medium]
         default: hsm2m.medium
+      mode:
+        description: "Cluster mode (hsm2m only; hsm1 is always FIPS)"
+        type: choice
+        options: [FIPS, NON_FIPS]
+        default: FIPS
 
 permissions:
   contents: read
@@ -53,6 +58,7 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REAL_CLOUD_TESTS_REGION || 'us-east-1' }}
       KYTHIRA_CLOUDHSM_HSM_TYPE: ${{ inputs.hsm_type }}
+      KYTHIRA_CLOUDHSM_MODE: ${{ inputs.mode }}
     steps:
       - name: Fail closed if AWS_CI_ROLE_ARN is unset
         if: ${{ vars.AWS_CI_ROLE_ARN == '' }}

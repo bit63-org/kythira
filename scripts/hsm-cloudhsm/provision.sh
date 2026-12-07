@@ -8,8 +8,9 @@
 #
 #   1. a VPC with one public subnet, an internet gateway and a route;
 #   2. a CloudHSM cluster in that subnet with ONE HSM (hsm-type from
-#      KYTHIRA_CLOUDHSM_HSM_TYPE, default hsm2m.medium), initialized with a
-#      throwaway CA made here (the cluster's CSR signed by it);
+#      KYTHIRA_CLOUDHSM_HSM_TYPE, default hsm2m.medium; hsm2m clusters also
+#      take a mode from KYTHIRA_CLOUDHSM_MODE, default FIPS), initialized
+#      with a throwaway CA made here (the cluster's CSR signed by it);
 #   3. a key pair and an Ubuntu 24.04 instance in the same subnet, in the
 #      cluster's security group (so it reaches the HSM on 2223-2225) and in
 #      one that admits SSH from this runner only.
@@ -20,12 +21,22 @@
 # the workflow: see .github/workflows/hsm-cloudhsm-interop.yml.
 #
 # Env: AWS_REGION (or the CLI's default), KYTHIRA_CLOUDHSM_HSM_TYPE,
+#      KYTHIRA_CLOUDHSM_MODE (FIPS or NON_FIPS, hsm2m only, default FIPS),
 #      KYTHIRA_CLOUDHSM_INSTANCE_TYPE (default t3.large).
 
 source "$(dirname "$0")/common.sh"
 
 HSM_TYPE="${KYTHIRA_CLOUDHSM_HSM_TYPE:-hsm2m.medium}"
 INSTANCE_TYPE="${KYTHIRA_CLOUDHSM_INSTANCE_TYPE:-t3.large}"
+# hsm2m clusters must be created with a mode (CreateCluster refuses one
+# without it: "Mode is a required argument for this hsm type"); hsm1
+# clusters are always FIPS and take no mode. FIPS is the default because
+# it is what a production cluster runs, and every mechanism the interop
+# test uses (ECDSA P-256, RSA-2048 PKCS #1 v1.5, RSA-OAEP) is allowed in
+# it.
+MODE="${KYTHIRA_CLOUDHSM_MODE:-FIPS}"
+mode_args=()
+[[ "$HSM_TYPE" == hsm2m.* ]] && mode_args=(--mode "$MODE")
 
 # ── Network ────────────────────────────────────────────────────────────────
 az=$(aws ec2 describe-availability-zones --query 'AvailabilityZones[?State==`available`].ZoneName | [0]' --output text)
@@ -52,10 +63,10 @@ aws ec2 create-route --route-table-id "$rt" --destination-cidr-block 0.0.0.0/0 \
 aws ec2 associate-route-table --route-table-id "$rt" --subnet-id "$subnet" > /dev/null
 
 # ── The cluster and its one HSM ────────────────────────────────────────────
-cluster=$(aws cloudhsmv2 create-cluster --hsm-type "$HSM_TYPE" --subnet-ids "$subnet" \
-    --tag-list $(hsm_tags) --query Cluster.ClusterId --output text)
+cluster=$(aws cloudhsmv2 create-cluster --hsm-type "$HSM_TYPE" "${mode_args[@]}" \
+    --subnet-ids "$subnet" --tag-list $(hsm_tags) --query Cluster.ClusterId --output text)
 state cluster "$cluster"
-log "cluster $cluster ($HSM_TYPE)"
+log "cluster $cluster ($HSM_TYPE${mode_args[*]:+, ${mode_args[1]}})"
 wait_for "the cluster to be UNINITIALIZED" 1800 \
     bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].State' --output text) == UNINITIALIZED ]]"
 
