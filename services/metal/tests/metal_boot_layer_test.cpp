@@ -20,6 +20,7 @@
 
 #include <openssl/evp.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -577,7 +578,13 @@ BOOST_AUTO_TEST_CASE(the_boot_surface_serves_from_its_last_snapshot) {
     BOOST_TEST(get(m::image_path(sha256("disc"))).status == 503U);  // not cached
     BOOST_TEST(get(m::image_path(sha256("other"))).status == 404U);
     BOOST_TEST(get("/v1/images/../../etc/passwd").status == 404U);
-    write_file(dir.path / (m::api_detail::hex(w.image_digest) + ".efi"), "tampered bytes!!!");
+    // Same size on purpose, so only the bytes give the tamper away. The
+    // boot layer re-hashes when size or mtime changes; a rewrite within
+    // one filesystem timestamp tick keeps the old mtime, so move it on.
+    const auto image_file = dir.path / (m::api_detail::hex(w.image_digest) + ".efi");
+    const auto before = std::filesystem::last_write_time(image_file);
+    write_file(image_file, "tampered bytes!!!");
+    std::filesystem::last_write_time(image_file, before + std::chrono::seconds{1});
     BOOST_TEST(get(m::image_path(w.image_digest)).status == 503U);
     BOOST_TEST(get("/v1/ipxe/snponly.efi").file.has_value());
     BOOST_TEST(get("/v1/ipxe/other.efi").status == 404U);
