@@ -6,7 +6,8 @@
 # (.kiro/specs/hsm-independent-layers/ task 8, Requirement 10.5), all
 # tagged with the run (common.sh) so teardown.sh removes every piece:
 #
-#   1. a VPC with one public subnet, an internet gateway and a route;
+#   1. a VPC with a public subnet in each zone, an internet gateway and a
+#      route;
 #   2. a CloudHSM cluster in that subnet with ONE HSM (hsm-type from
 #      KYTHIRA_CLOUDHSM_HSM_TYPE, default hsm2m.medium; hsm2m clusters also
 #      take a mode from KYTHIRA_CLOUDHSM_MODE, default FIPS), initialized
@@ -22,6 +23,7 @@
 #
 # Env: AWS_REGION (or the CLI's default), KYTHIRA_CLOUDHSM_HSM_TYPE,
 #      KYTHIRA_CLOUDHSM_MODE (FIPS or NON_FIPS, hsm2m only, default FIPS),
+#      KYTHIRA_CLOUDHSM_AZS (zones to try, default every available one),
 #      KYTHIRA_CLOUDHSM_INSTANCE_TYPE (default t3.large).
 
 source "$(dirname "$0")/common.sh"
@@ -39,18 +41,26 @@ mode_args=()
 [[ "$HSM_TYPE" == hsm2m.* ]] && mode_args=(--mode "$MODE")
 
 # ── Network ────────────────────────────────────────────────────────────────
-az=$(aws ec2 describe-availability-zones --query 'AvailabilityZones[?State==`available`].ZoneName | [0]' --output text)
-state az "$az"
+# CloudHSM is not offered in every zone, and an HSM type can be missing
+# from a zone that has others (run 47892665502: "CloudHSM is not currently
+# available in us-east-1a" for hsm2m.medium). No API lists the zones an
+# HSM type is in, so the VPC gets a public subnet in every available zone
+# (or in KYTHIRA_CLOUDHSM_AZS, space-separated), the cluster spans them
+# all, and create-hsm tries each zone in turn. The instance then goes in
+# the subnet of the zone the HSM landed in.
+if [[ -n "${KYTHIRA_CLOUDHSM_AZS:-}" ]]; then
+    read -r -a azs <<< "$KYTHIRA_CLOUDHSM_AZS"
+else
+    read -r -a azs <<< "$(aws ec2 describe-availability-zones \
+        --filters Name=zone-type,Values=availability-zone \
+        --query 'AvailabilityZones[?State==`available`].ZoneName' --output text)"
+fi
+((${#azs[@]})) || { log "no availability zone to put the cluster in"; exit 1; }
 vpc=$(aws ec2 create-vpc --cidr-block 10.77.0.0/16 \
     --tag-specifications "$(ec2_tags vpc)" --query Vpc.VpcId --output text)
 state vpc "$vpc"
-log "VPC $vpc in $az"
+log "VPC $vpc, subnets in ${azs[*]}"
 aws ec2 modify-vpc-attribute --vpc-id "$vpc" --enable-dns-hostnames
-subnet=$(aws ec2 create-subnet --vpc-id "$vpc" --cidr-block 10.77.1.0/24 \
-    --availability-zone "$az" --tag-specifications "$(ec2_tags subnet)" \
-    --query Subnet.SubnetId --output text)
-state subnet "$subnet"
-aws ec2 modify-subnet-attribute --subnet-id "$subnet" --map-public-ip-on-launch
 igw=$(aws ec2 create-internet-gateway --tag-specifications "$(ec2_tags internet-gateway)" \
     --query InternetGateway.InternetGatewayId --output text)
 state igw "$igw"
@@ -60,21 +70,42 @@ rt=$(aws ec2 create-route-table --vpc-id "$vpc" --tag-specifications "$(ec2_tags
 state route_table "$rt"
 aws ec2 create-route --route-table-id "$rt" --destination-cidr-block 0.0.0.0/0 \
     --gateway-id "$igw" > /dev/null
-aws ec2 associate-route-table --route-table-id "$rt" --subnet-id "$subnet" > /dev/null
+declare -A subnet_in
+for i in "${!azs[@]}"; do
+    sn=$(aws ec2 create-subnet --vpc-id "$vpc" --cidr-block "10.77.$((i + 1)).0/24" \
+        --availability-zone "${azs[$i]}" --tag-specifications "$(ec2_tags subnet)" \
+        --query Subnet.SubnetId --output text)
+    subnet_in[${azs[$i]}]="$sn"
+    aws ec2 modify-subnet-attribute --subnet-id "$sn" --map-public-ip-on-launch
+    aws ec2 associate-route-table --route-table-id "$rt" --subnet-id "$sn" > /dev/null
+done
 
 # ── The cluster and its one HSM ────────────────────────────────────────────
 cluster=$(aws cloudhsmv2 create-cluster --hsm-type "$HSM_TYPE" "${mode_args[@]}" \
-    --subnet-ids "$subnet" --tag-list $(hsm_tags) --query Cluster.ClusterId --output text)
+    --subnet-ids "${subnet_in[@]}" --tag-list $(hsm_tags) --query Cluster.ClusterId --output text)
 state cluster "$cluster"
 log "cluster $cluster ($HSM_TYPE${mode_args[*]:+, ${mode_args[1]}})"
 wait_for "the cluster to be UNINITIALIZED" 1800 \
     bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].State' --output text) == UNINITIALIZED ]]"
 
-state hsm_created_at "$(date -u +%s)"
-hsm=$(aws cloudhsmv2 create-hsm --cluster-id "$cluster" --availability-zone "$az" \
-    --query Hsm.HsmId --output text)
+# hsm_created_at is written before each attempt, so teardown's count is an
+# upper bound even if this script dies between create-hsm and `state hsm`.
+hsm=""
+for az in "${azs[@]}"; do
+    state hsm_created_at "$(date -u +%s)"
+    if hsm=$(aws cloudhsmv2 create-hsm --cluster-id "$cluster" --availability-zone "$az" \
+        --query Hsm.HsmId --output text 2> "$STATE_DIR/create-hsm.err"); then
+        break
+    fi
+    hsm=""
+    log "no HSM in $az: $(tr '\n' ' ' < "$STATE_DIR/create-hsm.err")"
+done
+[[ -n "$hsm" ]] || { log "no zone in ${azs[*]} could take a $HSM_TYPE HSM"; exit 1; }
 state hsm "$hsm"
-log "HSM $hsm created; billing from now"
+state az "$az"
+subnet="${subnet_in[$az]}"
+state subnet "$subnet"
+log "HSM $hsm created in $az; billing from now"
 wait_for "the HSM to be ACTIVE" 2700 \
     bash -c "[[ \$(aws cloudhsmv2 describe-clusters --filters clusterIds=$cluster --query 'Clusters[0].Hsms[0].State' --output text) == ACTIVE ]]"
 hsm_ip=$(aws cloudhsmv2 describe-clusters --filters "clusterIds=$cluster" \
