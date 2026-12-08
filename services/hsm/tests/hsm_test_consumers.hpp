@@ -178,8 +178,11 @@ inline auto crl_of(const std::string& pem) -> std::unique_ptr<X509_CRL, decltype
 /// The cluster CA with its key on the token (raft/pkcs11_signing_key.hpp,
 /// task 13b): a root made through the key, then certificates and a CRL
 /// signed by it, each checked against the root; a key that is not the
-/// root's is refused at once.
-inline void ca_on_token(const p11::module& m, const p11::uri& base, const std::string& pin) {
+/// root's is refused at once. On a `fips` token (see consumer_scenario) the
+/// P-384 key cannot even sign the P-256 root's SHA-256 digest, so the
+/// token refuses it before the certificate check can.
+inline void ca_on_token(const p11::module& m, const p11::uri& base, const std::string& pin,
+                        bool fips = false) {
     for (const std::string label : {"ec256", "ec384", "rsa2048"}) {
         BOOST_TEST_CONTEXT("CA key " << label) {
             auto key_uri = base;
@@ -219,9 +222,22 @@ inline void ca_on_token(const p11::module& m, const p11::uri& base, const std::s
             auto other_uri = key_uri;
             other_uri.object = label == "ec256" ? "ec384" : "ec256";
             const p11::signing_key other(other_uri, [&m] { return m; });
-            BOOST_CHECK_THROW(
-                (void)rt::certificate_authority::from_external(root, other.as_ca_key()),
-                std::invalid_argument);
+            const auto adopt = [&] {
+                (void)rt::certificate_authority::from_external(root, other.as_ca_key());
+            };
+            if (fips && label == "ec256") {
+                bool refused = false;
+                try {
+                    adopt();
+                } catch (const p11::error&) {
+                    refused = true;
+                } catch (const std::invalid_argument&) {
+                    refused = true;
+                }
+                BOOST_TEST(refused);
+            } else {
+                BOOST_CHECK_THROW(adopt(), std::invalid_argument);
+            }
         }
     }
     // A decryption key does not sign.
@@ -485,7 +501,7 @@ inline void consumer_scenario(const p11::module& m, const std::string& token_uri
             again.public_key(key), p11::signature_scheme::ecdsa, p11::hash_algorithm::sha256, d,
             again.sign_digest(key, p11::signature_scheme::ecdsa, p11::hash_algorithm::sha256, d)));
 
-        ca_on_token(m, base, pin);
+        ca_on_token(m, base, pin, fips);
         jws_on_token(m, base, pin);
 
         // No token by that name; a library that is not this one.
