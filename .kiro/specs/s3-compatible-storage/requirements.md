@@ -395,3 +395,29 @@ layouts in both directions without downtime or data loss.
 1. `services/s3/doc/` SHALL cover configuration, the layers and sizing,
    durability and placement, encryption, the compatibility profile,
    unsupported operations, and the migration runbook.
+
+### Requirement 19: Blob nodes on metal hosts and in service VMs
+
+**User Story:** As the operator, I want a blob node to run on a bare-
+metal storage host or in a service VM on a storage VM host, so that I can
+choose per host (metal-host-lifecycle Requirement 17, Clark 2026-12-08).
+
+#### Acceptance Criteria
+
+1. A blob node SHALL run with the same binary on a `linux` `s3_storage`
+   host or in an S3 service VM that hull starts on an antikythera storage
+   host, with its data drives whole by VFIO and its own storage network
+   function (an SR-IOV VF or a whole port), never through oar-net or a
+   VPC.
+2. A blob node SHALL report the metal `host_id` of the machine it runs
+   on, and placement groups SHALL be derived from metal's host, rack and
+   power-domain records, never from the VM, so that a rendezvous choice
+   never puts two copies of a chunk on one physical host.
+3. A host SHALL run at most one blob node, whatever its placement.
+4. The S3 module SHALL add a blob node to the placement map only once
+   metal reports its host `in_service` and its service VM enrolled
+   (metal-host-lifecycle Requirement 8.5), SHALL take no new chunks on a
+   `cordoned` host, and SHALL answer metal's drain ask by moving the
+   node's chunks (Requirement 15.4).
+5. Moving a host's blob node between placements SHALL be a placement
+   change followed by the background move, tested both ways.

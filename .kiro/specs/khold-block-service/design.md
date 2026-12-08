@@ -377,6 +377,21 @@ reporting through helm's acknowledged report queue (`group_status`,
 Outside antikythera (Kythira CI, docker-chaos), `khold_node` runs with
 static certificates and a test controller.
 
+**Placements (Requirement 22).** On antikythera the role runs on a
+storage board or in a **khold service VM**: a VM hull starts from the
+host's signed configuration, with the node's drives by VFIO and its own
+storage VF, and `ak-khold` talking to helm over vsock
+(metal-host-lifecycle Requirement 17, antikythera hull-host-agent
+Requirement 11). On a `linux` host it runs on the Kythira host image.
+Whatever the placement, the node reports its metal `host_id`, and
+placement spreads by host, rack, spine and power domain from metal's
+records. A host carries at most one khold node, so a khold node and an
+S3 blob store in service VMs on one host count as one failure in
+both services' placement. Expected cost of the VM placement: a few
+percent of IOPS and some interrupt latency from VFIO, kTLS NIC offload
+only where the VF supports it, and the cores hull and helm keep; the
+measurement goes in the documentation's measured rows.
+
 Antikythera-side work: helm's role type and relay for `VolumeLayout`,
 inventory capacity fields and the self-test, oar-blk's version 2
 initiator, mirror backend and fault forwarding, hold's mirror source

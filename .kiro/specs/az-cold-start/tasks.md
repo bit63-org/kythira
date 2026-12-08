@@ -111,3 +111,11 @@ noted.
 - [x] 18. Runbook and real-hardware drill procedure
   - `doc/runbooks/az-cold-start.md`; the drill runs only on Clark's go
   - _Requirements: 14.4, 14.6_
+
+- [ ] 19. Service VM nodes in the cold-start graph
+  - Graph entries and CI check rules for khold and S3 service VMs
+    (`metal-host-lifecycle` Requirement 17); tier-0 service VM accepted
+    only with an operator opt-in and local-state dependencies; service VM
+    images in the hull LKG set; a simulated cold-start case with storage
+    in service VMs on tier 1
+  - _Requirements: 1.6, 4.6, 6.6_

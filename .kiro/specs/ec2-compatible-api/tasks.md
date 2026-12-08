@@ -397,3 +397,11 @@ is one PR unless noted.
   - Launch latency and control-plane throughput rows, co-located and
     split; `services/ec2/doc/`
   - _Requirements: 17.7, 18.1_
+
+- [ ] 22. Capacity beside service VMs
+  - Placement from helm's capacity net of service VMs' cores, memory,
+    drives and functions; refusal tests for assigning a held function;
+    a storage `vm_host` with service VMs in the end-to-end harbor case
+    (metal-host-lifecycle Requirement 17, antikythera hull-host-agent
+    task 12)
+  - _Requirements: 5.8_

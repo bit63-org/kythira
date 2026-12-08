@@ -83,6 +83,13 @@ catalog with an epoch. "Co-located" is the map whose members are the
 metadata nodes and whose rule is "replicas of the owning group". Migration
 is a change of map, followed by a background move (Requirement 15.4).
 
+A blob node runs on a `linux` `s3_storage` host or in an S3 service VM on
+an antikythera storage host (Requirement 19, metal-host-lifecycle
+Requirement 17). Either way it names its metal `host_id`, and placement
+groups follow metal's host, rack and power-domain records, so an S3 copy
+and a khold replica in service VMs on one host are one failure, and two
+copies of a chunk never share a host.
+
 ### Strong consistency from the metadata layer
 
 Every read of an object first reads its current version from the metadata

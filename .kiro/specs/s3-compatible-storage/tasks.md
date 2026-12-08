@@ -555,3 +555,14 @@ builds it to that design). Each task is one PR unless noted.
   - Throughput and latency by object size, co-located and split; docs and
     runbook
   - _Requirements: 17.6, 18.1_
+
+## Blob node placements (amendment, 2026-12-08)
+
+- [ ] 24. Blob nodes on metal hosts and in service VMs
+  - Blob node reports its metal `host_id`; placement groups from metal's
+    host, rack and power-domain records; one blob node per host
+  - Join on `in_service` + enrolled, no new chunks while `cordoned`,
+    drain by background move (with metal-host-lifecycle tasks 11, 19)
+  - Migration tests bare metal ↔ service VM (with metal-host-lifecycle
+    task 20)
+  - _Requirements: 19.1-19.5_

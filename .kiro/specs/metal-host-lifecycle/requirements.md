@@ -26,7 +26,10 @@ drives:
 
 - **Storage hosts** have local drives and take one role at a time: a
   khold storage node, an S3 storage node, or a customer VM host whose
-  instances may have instance-store volumes.
+  instances may have instance-store volumes. A storage VM host may also
+  run khold and S3 storage nodes in **service VMs** that own some of its
+  drives (Requirement 17), so one host role can serve customer VMs, EBS
+  blocks and S3 blobs at once.
 - **Diskless hosts** run only customer VMs (internal customers included)
   and keep every volume on the network.
 
@@ -65,6 +68,12 @@ added to the layers. In addition:
 - **Kind**: how the host runs its role: `antikythera` (helm + hull, VMs
   through the mailbox) or `linux` (the Kythira host image running Kythira
   node binaries directly). A `vm_host` is always `antikythera`.
+- **Service VM**: a VM that hull starts on a storage `vm_host` from the
+  host's signed configuration, with no controller, to run one Kythira
+  storage node (`khold` or `s3_storage`) on whole data drives passed to
+  it by VFIO (antikythera `hull-host-agent` Requirement 11).
+- **Service layout**: the service VMs a storage `vm_host` runs, each with
+  its service, drives, cores, memory and storage network function.
 - **Power driver**: the component that powers a host on or off and sets
   its next boot source: `helm`, `redfish`, `ipmi`, `manual` or
   `simulated`.
@@ -92,8 +101,9 @@ nothing joins or leaves the fleet unrecorded.
    role, kind, its rack (Requirement 1.7), the expected identity
    (TPM endorsement key hash, MAC addresses, serial number), power driver
    and its encrypted credentials,
-   state, the image it should boot, its certificate's serial, and an
-   append-only event history.
+   state, the image it should boot, its certificate's serial, its service
+   layout (Requirement 17) where it has one, and an append-only event
+   history.
 2. A host SHALL be in exactly one of these states: `registered`,
    `discovered`, `booting`, `enrolling`, `checking`, `ready`,
    `in_service`, `cordoned`, `draining`, `drained`, `wiping`, `retired`,
@@ -131,7 +141,7 @@ every lifecycle step, so that scripts and people use the same path.
    `metal:`. No AWS API manages a provider's own hosts, so none is
    emulated.
 2. The API SHALL offer `RegisterRack`, `UpdateRack`, `DescribeRacks`,
-   `RegisterHost`, `UpdateHost`, `DescribeHosts`,
+   `RegisterHost`, `UpdateHost`, `UpdateHostLayout`, `DescribeHosts`,
    `DescribeHostEvents`, `OpenEnrollmentWindow`, `ProvisionHost`,
    `ReprovisionHost`, `CordonHost`, `UncordonHost`, `DrainHost`,
    `DeprovisionHost` (drain, wipe and retire), `DeclareHostLost` and
@@ -260,7 +270,12 @@ I approved.
 2. The role SHALL define minimums (for example IOMMU on and Secure Boot
    on for `vm_host`; 25 GbE storage link on a `khold` host, refusable
    down to the 1 GbE floor by an explicit override), and a host below them
-   SHALL go to `failed` with the failing checks listed.
+   SHALL go to `failed` with the failing checks listed. A `vm_host` with
+   a service layout SHALL also meet each service VM's minimums: every
+   drive it names present, healthy and alone in its IOMMU group, the
+   storage network function present (an SR-IOV VF or a whole port) at the
+   service's link minimum, and the cores and memory free after helm and
+   the host's boards take theirs.
 3. `ProvisionHost` with `auto_service = true` SHALL move a `ready` host to
    `in_service`; otherwise the operator moves it.
 
@@ -283,6 +298,10 @@ the service that uses it, and nothing else.
    blobs".
 4. A service SHALL keep authority over its own data: metal never moves a
    volume, replica or blob itself; it asks the owning service and waits.
+5. On a `vm_host` with a service layout, entering `in_service` SHALL
+   also hand each service VM to its service (a khold node, an S3 blob
+   store), and that service SHALL add the node only once both the host is
+   `in_service` and the service VM has enrolled (Requirement 17.5).
 
 ### Requirement 9: Firmware and settings are checked, not changed
 
@@ -320,6 +339,10 @@ it.
    leave a volume, Raft group or object below its replica count with no
    target to move to; a forced drain SHALL list what it left degraded.
 6. A diskless host SHALL reach `drained` when it runs no instances.
+7. A storage `vm_host` with a service layout SHALL be drained as a
+   `vm_host` and, at the same time, as each of its service VMs' services
+   (criteria 3 and 4), and SHALL reach `drained` only when EC2 and every
+   such service report the host empty.
 
 ### Requirement 11: Wipe and retirement
 
@@ -356,7 +379,12 @@ no data and no credentials, so that I can sell or recycle it safely.
    the drain and the new boot.
 3. An image upgrade with the same role SHALL keep data drives, and SHALL
    be refused for a `khold` or `s3_storage` host unless that service
-   reports it can tolerate the host's absence for the reboot.
+   reports it can tolerate the host's absence for the reboot. The same
+   check SHALL apply to each service VM of a `vm_host`.
+4. Moving a storage host between a `linux` `khold` or `s3_storage` role
+   and a `vm_host` running the same service in a service VM SHALL be a
+   role change (criterion 2): the service moves its data off by its own
+   drain, and back on by its own placement, in both directions.
 
 ### Requirement 13: Lost hosts
 
@@ -428,3 +456,72 @@ and co-located by default.
    Secure Boot and `swtpm`.
 5. The `redfish` and `ipmi` drivers SHALL be tested against recorded BMC
    exchanges, and on real hardware only on Clark's go.
+6. Service VMs SHALL be tested end to end in QEMU (nested, with emulated
+   NVMe drives and `swtpm`): a storage `vm_host` with a khold and an S3
+   service VM enrolls both, joins both services, survives a host reboot
+   with no controller running, drains, changes layout and retires; and a
+   host moves from `linux` `khold` to a `vm_host` with a khold service VM
+   and back with no acknowledged write lost.
+
+### Requirement 17: Storage service VMs on VM hosts
+
+**User Story:** As the operator, I want a storage host to have one role
+that hosts customer VMs and also serves EBS blocks and S3 blobs from VMs
+that own some of its drives, so that I can mix the three on any storage
+host without reprovisioning it as a different machine. (Clark,
+2026-12-08.)
+
+#### Acceptance Criteria
+
+1. A storage-class `vm_host` MAY carry a service layout: zero or more
+   service VMs, each naming its service (`khold` or `s3_storage`), the
+   data drives it owns (by serial), its cores and memory, and its storage
+   network function. Drives no service VM names SHALL stay with the
+   host's block role for instance-store volumes. A drive SHALL belong to
+   at most one service VM.
+2. A host SHALL run at most one service VM per service, so that khold
+   and S3 keep counting one host as one server.
+3. The layout SHALL be committed in the host record and rendered into
+   the host's provisioning file as signed hull configuration
+   (antikythera `hull-host-agent` Requirement 11). hull SHALL start every
+   service VM from it at boot, before it opens the mailbox, with no
+   controller, standing record or helm command needed.
+4. A service VM SHALL run the same node binary as a `linux` host of its
+   service, in a VM image built by the same pipeline and signed with the
+   same keys (task 7), and SHALL take its per-host settings from the
+   host's provisioning file, which the host measures before use
+   (Requirement 4.6) and hull passes on.
+5. A khold service VM SHALL run antikythera's khold storage role
+   (`ak-khold` with `khold_node`) as it runs on a storage board, speaking
+   helm's sideband over vsock and enrolling through `cert_request`
+   (ec2-compatible-api Requirement 5.7). An S3 service VM, for which
+   antikythera has no role, SHALL enroll through this module with
+   `trust = tpm`, by a virtual TPM that hull's host TPM proxy backs, with
+   a quote covering the host's firmware, hull, the service VM image and
+   the host's provisioning file; its certificate SHALL name the `host_id` and
+   the service (URI SAN
+   `urn:kythira:metal:host:<host_id>:service:s3_storage`), last at most 7
+   days and renew like a host's. A host without a TPM SHALL NOT be given
+   an S3 service VM.
+6. khold and S3 SHALL place by the physical host: a service VM's node
+   SHALL take its server identity, rack, spine and power domain from the
+   metal records of the host it runs on, never from the VM, so that two
+   services on one host are one failure.
+7. `UpdateHostLayout` SHALL change a host's layout. A service VM that the
+   change removes, or whose drives it takes away, SHALL be drained by its
+   service first (Requirement 10.3, 10.4) and its released drives
+   sanitized (antikythera `hull-host-agent` Requirement 11.6). The new
+   layout SHALL take effect at the host's next boot, which SHALL pass
+   Requirement 12.3's check for the service VMs that stay and publish an
+   EC2 `system-reboot` scheduled event for the host's instances.
+8. EC2 SHALL place customer instances only on the cores, memory and
+   drives the layout leaves, as helm reports them in capacity.
+9. The layout SHALL be optional and the `linux` kind SHALL remain:
+   bare-metal `khold` and `s3_storage` hosts SHALL keep working beside
+   service VMs, and an operator SHALL be able to run a service on either.
+10. In the cold-start graph (`.kiro/specs/az-cold-start/` Requirement 1),
+    a service VM's node SHALL take its service's tier and SHALL depend on
+    the host's LKG image and hull, plus the TPM proxy for S3 and helm for
+    khold (as a khold storage board does). Tier-0 khold
+    replicas (`khold_storage_bootstrap`) SHALL default to the `linux`
+    kind; a service VM MAY carry them where the graph check accepts it.

@@ -608,3 +608,37 @@ soon as khold can do everything hold does, and proven so.
    overcommit settings and alarms, capacity reports, failure handling,
    the migration runbooks (layouts, backends, protocol versions), the
    parity table, and the measured rows.
+
+### Requirement 22: Placements of a khold node
+
+**User Story:** As the operator, I want a khold node to run on a bare-
+metal storage host or in a service VM on a storage VM host, with the
+same guarantees, so that I can choose per host (metal-host-lifecycle
+Requirement 17, Clark 2026-12-08).
+
+#### Acceptance Criteria
+
+1. A khold node SHALL run in one of three placements with the same
+   `khold_node` binary: a `linux` host running the Kythira host image, a
+   storage board under helm (`ak-khold`), or a khold service VM that hull
+   starts on an antikythera storage host (`ak-khold` in the VM, helm's
+   sideband over vsock).
+2. Requirement 5.3's "different servers" SHALL mean different physical
+   hosts: a node SHALL report the metal `host_id` of the machine it runs
+   on, and the controller SHALL take its rack, spine and power domain
+   from metal's host and rack records, never from the VM.
+3. A host SHALL run at most one khold node, whatever its placement.
+4. A khold service VM SHALL own its data drives whole by VFIO and SHALL
+   carry storage traffic on its own network function (an SR-IOV VF or a
+   whole port), never through oar-net or a VPC.
+5. The self-test of Requirement 12.1 SHALL run inside the placement and
+   report what the node can reach there (link speed of its function,
+   per-drive figures through VFIO), so the controller's budgets reflect
+   the virtualized path.
+6. The controller SHALL treat a service VM restart as a node restart and
+   a host fault as the loss of every placement on the host.
+7. Moving a host's khold node between placements SHALL go through
+   evacuate and normal placement (metal-host-lifecycle Requirement 12.4);
+   the migration path SHALL be tested both ways.
+8. The design SHALL record the measured cost of the service VM placement
+   against bare metal at 25 GbE (Requirement 20.6) once hardware allows.
