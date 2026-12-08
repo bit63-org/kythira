@@ -155,10 +155,56 @@ public:
                 std::cerr << "── " << container(i) << " (" << roles_text(i) << ") ──\n"
                           << os::real_exec(os::docker_logs_cmd(container(i), 200)).out;
             }
+            dump_network();
         }
         try {
             os::real_exec(compose_cmd({"down", "-v", "--remove-orphans"}));
         } catch (...) {
+        }
+    }
+
+    /// After a failure: each running node's address, what every node's
+    /// name resolves to inside every running node, and the first failed
+    /// RPCs each node logged (the 200-line tails above are mostly retry
+    /// noise from teardown). A move that never reaches a new store node
+    /// (node 5 "catching up (0 of N)" under Podman, seen twice) needs
+    /// these to tell a name that never resolved from one that resolved
+    /// to the wrong place.
+    void dump_network() const {
+        std::vector<std::size_t> up;
+        for (std::size_t i = 0; i < k_nodes; ++i) {
+            const auto ip = os::real_exec(os::container_ip_cmd(container(i)));
+            if (ip.code == 0) {
+                up.push_back(i);
+                std::cerr << "── " << service(i) << " is at " << ip.out;
+            }
+        }
+        for (const auto from : up) {
+            std::cerr << "── names as " << service(from) << " resolves them ──\n";
+            for (const auto to : up) {
+                const auto r = os::real_exec(
+                    std::vector<std::string>{os::container_runtime(), "exec", container(from),
+                                             "getent", "hosts", service(to)});
+                std::cerr << service(to) << ": " << (r.out.empty() ? "(nothing)\n" : r.out);
+            }
+        }
+        for (const auto i : up) {
+            std::cerr << "── first failed RPCs of " << service(i) << " ──\n";
+            const auto all = os::real_exec(os::container_logs_all_cmd(container(i))).out;
+            std::size_t shown = 0;
+            std::size_t at = 0;
+            while (shown < 20 && at < all.size()) {
+                auto end = all.find('\n', at);
+                if (end == std::string::npos) {
+                    end = all.size();
+                }
+                const std::string_view line(all.data() + at, end - at);
+                if (line.find("RPC failed") != std::string_view::npos) {
+                    std::cerr << line.substr(0, 240) << '\n';
+                    ++shown;
+                }
+                at = end + 1;
+            }
         }
     }
 
