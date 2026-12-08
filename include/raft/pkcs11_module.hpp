@@ -464,18 +464,32 @@ public:
         out.reserve(types.size());
         // One attribute per call: how a library reports one sensitive or
         // unknown attribute among several differs between libraries.
+        //
+        // Each read first offers a buffer instead of asking for the length
+        // with a null pValue: AWS CloudHSM's PKCS#11 library (5.18, on
+        // hsm2m.medium) answered every length query, even for CKA_CLASS,
+        // with CKR_FUNCTION_FAILED (interop run 48088659331). Only a value
+        // longer than the buffer takes the length query and a second read.
+        static constexpr std::size_t k_first_read = 1024;
         for (const auto type : types) {
-            CK_ATTRIBUTE a{type, nullptr, 0};
+            bytes v(k_first_read);
+            CK_ATTRIBUTE a{type, v.data(), static_cast<CK_ULONG>(v.size())};
             auto rv = _f->C_GetAttributeValue(s, o, &a, 1);
+            if (rv == CKR_BUFFER_TOO_SMALL) {
+                a.pValue = nullptr;
+                a.ulValueLen = 0;
+                rv = _f->C_GetAttributeValue(s, o, &a, 1);
+                if (rv == CKR_OK && a.ulValueLen != CK_UNAVAILABLE_INFORMATION) {
+                    v.resize(a.ulValueLen);
+                    a.pValue = v.data();
+                    rv = _f->C_GetAttributeValue(s, o, &a, 1);
+                }
+            }
             if (rv == CKR_ATTRIBUTE_SENSITIVE || rv == CKR_ATTRIBUTE_TYPE_INVALID ||
                 (rv == CKR_OK && a.ulValueLen == CK_UNAVAILABLE_INFORMATION)) {
                 out.emplace_back(std::nullopt);
                 continue;
             }
-            check(rv, detail::attribute_call("length of", type));
-            bytes v(a.ulValueLen);
-            a.pValue = v.data();
-            rv = _f->C_GetAttributeValue(s, o, &a, 1);
             check(rv, detail::attribute_call("value of", type));
             v.resize(a.ulValueLen);
             out.emplace_back(std::move(v));
