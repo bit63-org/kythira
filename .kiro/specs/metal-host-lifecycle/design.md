@@ -45,6 +45,77 @@ no package manager, no writable root) that runs one Kythira node binary
 with its data on the local drives. Building it like hull keeps one
 image pipeline, one measurement scheme and one attestation path.
 
+### Storage service VMs (Requirement 17)
+
+Clark asked (2026-12-08) for a storage host whose single role runs VMs
+with local storage, with EBS and S3 blocks served from VMs. The spec
+keeps the bare-metal `khold` and `s3_storage` roles and adds a **service
+layout** to a storage `vm_host`:
+
+```
+ storage vm_host (hull + helm)
+ ├── helm (card, or helm guest on kvm)
+ ├── storage VM or oar-blk board ── drives 0-1 ── instance-store volumes
+ ├── khold service VM ───────────── drives 2-3 ── khold node, VF on the storage port
+ ├── S3 service VM ──────────────── drives 4-5 ── S3 blob store, VF on the storage port
+ └── customer instances ─────────── cores and memory left over
+```
+
+The choices that keep it small:
+
+- **hull starts service VMs, not EC2.** They follow the pattern the
+  antikythera storage VM set: a signed `hull.conf` entry, an image in the
+  helm disk's boot slot, started before the mailbox opens. So they need
+  no controller, no instance type, no placement group and no standing
+  record, and a host that comes back from a power cut serves blocks as
+  soon as hull is up. EC2 only sees less capacity.
+- **Metal owns the layout.** It is part of the host record, like the
+  role was, and the provisioning file carries it into hull's
+  configuration. khold and S3 never ask EC2 for a VM, and the controller
+  never decides where a storage node runs.
+- **Same node binaries.** The service VM image carries the node binary
+  a `linux` host runs (plus `ak-khold` for khold), built as a VM image by
+  the same pipeline (task 7). The khold and S3 node code cannot tell the
+  placements apart, except through its certificate, which names the
+  host.
+- **Whole drives and a storage VF.** Drives go to the service VM by VFIO
+  (each alone in its IOMMU group) and are driven by its own kernel with
+  `io_uring`; storage traffic leaves on an SR-IOV VF (hull already makes
+  them, antikythera #135) or a whole port, never through oar-net or the
+  VPC overlay. Expected cost against bare metal: a few percent of IOPS
+  and latency from VFIO interrupt delivery, and the cores and memory hull
+  and helm keep (about one to two cores and a few GiB per host).
+- **The host is the failure domain.** khold and S3 take the server
+  identity, rack, spine and power domain from metal, so a khold replica
+  and an S3 copy on one host count as one failure. At most one service VM
+  per service per host keeps "different servers" meaning "different
+  hosts".
+- **khold reuses its antikythera role.** khold already runs on
+  antikythera as `ak-khold`, a storage role helm launches, enrolled by
+  `cert_request` and fed signed `VolumeLayout`s over helm's sideband
+  (antikythera block-volume-service design, "The khold role on
+  antikythera"). A khold service VM is that role in a VM, talking to helm
+  over vsock as the antikythera storage VM does. It answers
+  block-volume-service's open question "hold on a storage board vs a
+  storage manager VM", and needs no new khold code path.
+- **S3 enrolls through metal.** S3 has no antikythera role, so its
+  service VM enrolls here like a `linux` host: a vTPM backed by hull's TPM
+  proxy (antikythera `helm-kvm-guests` Requirement 7, made a hull
+  component for every profile) with its own NV range, a quote over the
+  host's PCRs (firmware, hull, the service VM image hull-init measured,
+  and the host's provisioning file in PCR 15; the VM cannot extend them), and the same exchange as a host's (design "Enrollment wire
+  format") with a certificate that adds `:service:s3_storage` to the host
+  URI.
+
+Trade-offs the operator takes on by choosing a service VM over a `linux`
+host: hull and helm upgrades and faults now touch storage; a layout
+change needs a host reboot (open question 3); tier-0 storage would come
+back through hull rather than a plain boot, which is why
+`khold_storage_bootstrap` defaults to `linux` (Requirement 17.10). In
+return the operator gets one image family and one role for every storage
+host, and can rebalance between customer VMs, khold and S3 per host
+without wiping the whole machine.
+
 ### Signed images only, data on disk only
 
 No host installs an operating system on a drive. Every boot runs the
@@ -215,6 +286,7 @@ Metal never moves data. It cordons, asks, and polls:
 | `khold` | khold `evacuate` | khold reports the node holds no replica |
 | `s3_storage` | S3 re-places the host's blobs | S3 reports every object at its replica count without the host |
 | diskless `vm_host` | as `vm_host`, no local data | no instance |
+| storage `vm_host` with a service layout | as `vm_host`, plus khold `evacuate` for its khold service VM and S3 re-placement for its S3 service VM, all at once | EC2, khold and S3 all report the host empty |
 
 The refusal of Requirement 10.5 is the owning service's own answer to
 "can you lose this node now?", so metal holds no model of replica
@@ -237,7 +309,7 @@ element and its storage roles (`server-provisioning`).
 
 | Prefix | Contents | Group |
 |---|---|---|
-| `h/<host_id>` | host record, workflow step, event history | hash of `host_id` |
+| `h/<host_id>` | host record (with its service layout), workflow step, event history | hash of `host_id` |
 | `r/<rack_id>` | rack: name, network spine | catalog |
 | `i/<image_id>` | image: role, S3 location, digest, expected PCR 11 | catalog |
 | `b/<boot_node_id>` | boot node identity, assigned hosts, last seen | catalog |
@@ -295,3 +367,13 @@ where there is one, Requirement 14).
    function presented by helm; harbor uses OVMF HTTP Boot as a stand-in.
 2. Default drain deadline for `vm_host`: AWS gives about two weeks for
    retirements; 24 hours suits a home lab. Configurable either way.
+3. Can a service layout change without a host reboot? hull reads its
+   configuration at boot, so phase 1 applies a layout at the next boot.
+   A signed hull command that starts and stops service VMs at run time
+   would remove the reboot; it is left until layouts change often enough
+   to matter.
+4. Can a bare-metal khold node's drives be adopted by a khold service VM
+   in place, without evacuating? The node's data format would be the
+   same, but its identity changes (the certificate gains the service) and
+   any key bound to the host's measurements would change with the image.
+   Phase 1 moves the data by drain and re-placement (Requirement 12.4).

@@ -169,7 +169,10 @@ is one PR unless noted.
   - Signed read-only UKI on the hull build pipeline that runs one node
     binary (khold or S3 storage) with data on local drives; init
     measures the provisioning file before reading it
-  - _Requirements: 4.4, 4.6_
+  - The same content built as a service VM image (antikythera image kind
+    `service_vm`), booted by Cloud Hypervisor, signed with the same keys,
+    with expected measurements recorded per image
+  - _Requirements: 4.4, 4.6, 17.4_
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11
@@ -189,6 +192,9 @@ is one PR unless noted.
 
 - [ ] 9. Checks before service
   - Self-check report, per-role minimums, `failed` with the list
+  - Service layout minimums: named drives present, healthy and alone in
+    their IOMMU groups; storage network function at the link minimum;
+    cores and memory left after helm and boards
   - _Requirements: 7.1-7.3_
 
 - [ ] 10. Redfish, IPMI and manual drivers
@@ -201,7 +207,10 @@ is one PR unless noted.
     events with deadlines, stop at the deadline (EC2 module change)
   - khold `evacuate` and S3 re-placement asks with polling; refusals
     and forced drains
-  - _Requirements: 8.1-8.4, 10.1-10.6_
+  - A storage `vm_host` with a service layout drained as a `vm_host` and
+    as each service VM's service at once; service VM nodes handed to
+    khold and S3 only once enrolled
+  - _Requirements: 8.1-8.5, 10.1-10.7_
 
 - [ ] 12. Wipe image and retirement
   - Revoke first; one-use wipe token; per-drive key destruction, NVMe
@@ -210,7 +219,9 @@ is one PR unless noted.
   - _Requirements: 11.1-11.7, 13.1-13.2_
 
 - [ ] 13. Reprovisioning and role changes
-  - _Requirements: 12.1-12.3_
+  - Includes `linux` `khold`/`s3_storage` to a `vm_host` running the same
+    service in a service VM and back
+  - _Requirements: 12.1-12.4_
 
 - [ ] 14. Layer migrations
   - Each layer co-located to independent and back under load in Docker
@@ -232,13 +243,53 @@ is one PR unless noted.
   - OVMF with Secure Boot, `swtpm`, bridge in a network namespace,
     dnsmasq-backed boot node: discover, register, provision, enroll,
     drain, wipe and retire a storage host and a diskless host
-  - _Requirements: 16.4_
+  - A storage `vm_host` with khold and S3 service VMs (nested, emulated
+    NVMe, `swtpm`): both enroll and join, survive a host reboot with no
+    controller, drain, change layout and retire; `linux` khold to a
+    khold service VM and back with no acknowledged write lost
+  - _Requirements: 16.4, 16.6_
 
 - [ ] 16. Helm driver and antikythera hosts
   - The `helm` driver over the EC2 fleet link; enrollment through helm;
     end to end in harbor on tikhov on Clark's go
+  - Required by every storage `vm_host` with a service layout, so it
+    comes before tasks 18-20
   - _Requirements: 5.4, 6.3_
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go
   - _Requirements: 16.5_
+
+Tasks 18-20 come from the storage service VM amendment (Requirement 17,
+Clark 2026-12-08). The merged registry already allows a storage
+`vm_host` (`registry.hpp` `placement_fault`); these add the layout to it.
+
+- [ ] 18. Service layouts in the registry and API
+  - Layout in the host record (service, drive serials, cores, memory,
+    storage network function), appended to the record codec without
+    renumbering; validation (storage class, `vm_host`, TPM present, one
+    service VM per service, a drive in at most one service VM)
+  - `UpdateHostLayout` and layout fields on `RegisterHost` /
+    `ProvisionHost`, IAM action, CLI; property tests extended
+  - Layout rendered into the provisioning file as hull configuration
+    lines, measured with the rest of it (PCR 15)
+  - _Requirements: 1.1, 2.2, 17.1-17.3, 17.7_
+
+- [ ] 19. Service VM enrollment and joining
+  - Enrollment of an S3 service VM through the vTPM with the host's
+    expected PCRs plus the service VM image's; certificate with the
+    `:service:s3_storage` URI; renewal. khold service VMs enroll through
+    `ak-khold`'s `cert_request` and need nothing here. Both nodes take
+    their server identity and failure domains from the host record
+  - Layout change workflow: drain the affected service VMs, sanitize
+    released drives, apply at the next boot with the 12.3 check and an
+    EC2 `system-reboot` event
+  - Simulated driver and container job cases
+  - _Requirements: 8.5, 17.5-17.8_
+
+- [ ] 20. Bare metal to service VM migration tests
+  - `linux` khold host to a `vm_host` with a khold service VM and back,
+    and the same for S3, under load in Docker and rootless Podman with
+    simulated hosts; no lost acknowledged write; cold-start graph entries
+    for service VM nodes
+  - _Requirements: 12.4, 16.6, 17.9, 17.10_

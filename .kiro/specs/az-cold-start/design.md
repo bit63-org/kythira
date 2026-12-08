@@ -17,8 +17,9 @@
                          HSM unseals itself → KMS → CA → IAM →
                          EC2 data + fleet (khold controller) → metal data
    │
- T1  other khold / S3 storage hosts boot LKG; Raft groups elect from what
-     is durable and serve data they hold
+ T1  other khold / S3 storage hosts boot LKG (bare metal, or hull starts
+     their service VMs); Raft groups elect from what is durable and serve
+     data they hold
    │
  T2  rest of the control plane: hosts boot LKG, links come up,
      controller in RECOVERY MODE restarts non-pinned control-plane VMs
@@ -43,6 +44,7 @@ back when a tier-0 host is dead.
 | `PinnedForColdStart`, standing sets, placement across power domains | EC2 module data layer | this spec, Req 2; EC2 |
 | Standing records, sealed store, LKG boot on hull hosts, local power-on policy | helm | antikythera `cold-start` |
 | LKG boot-cache partition on Kythira host image hosts | Kythira host image + metal boot layer | this spec, Req 4; metal |
+| Service VM images in the hull host's LKG set; service VMs started by hull at boot | hull, helm | this spec, Req 1.6, 4.6; antikythera `hull-host-agent` Req 11 |
 | Tier, power domain, slot, power budget, `DescribeRecovery` | metal registry | this spec, Req 5, 13; metal |
 | Recovery mode | EC2 controller, khold controller library, metal | this spec, Req 7; builds on `ec2-controller-scale` mass-silence suspension |
 | Standing attachments | khold | this spec, Req 6.4; khold |

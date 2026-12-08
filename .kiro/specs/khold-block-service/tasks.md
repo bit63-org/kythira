@@ -282,3 +282,15 @@ spec.
     store, its codecs' use in oar-blk, `ak_hold_master` and their tests;
     keep the version 1 codec only while any gateway still translates it
   - _Requirements: 19.4_
+
+## Placements (amendment, 2026-12-08)
+
+- [ ] 32. Placements of a khold node
+  - Node reports its metal `host_id`; the controller library takes rack,
+    spine and power domain from metal; one khold node per host enforced
+    in placement; service VM restart handled as a node restart
+  - Migration tests bare metal ↔ service VM through evacuate (with
+    metal-host-lifecycle task 20); self-test inside the VM
+  - **(antikythera)** `ak-khold` in a service VM over vsock (antikythera
+    hull-host-agent task 12)
+  - _Requirements: 22.1-22.8_

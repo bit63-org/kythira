@@ -131,6 +131,16 @@ create a cycle that only a power outage would reveal.
    declaration is missing or disagrees with the graph.
 5. The graph SHALL be rendered into the runbook (Requirement 14) so the
    documented order is the checked order.
+6. khold and S3 nodes in service VMs (`metal-host-lifecycle`
+   Requirement 17) SHALL be graph components of their service's tier,
+   depending on their host's LKG image and hull, plus helm for a khold
+   service VM and hull's TPM proxy for an S3 service VM. They are started
+   by hull from the host's signed configuration, not by the controller,
+   so they need no standing record and no pinning, and Requirement 2.5
+   does not apply to them. A tier-0 khold node
+   (`khold_storage_bootstrap`) SHALL run on a `linux` host unless the
+   operator opts in, and the CI check SHALL accept a tier-0 service VM
+   only when every dependency above restarts from local state.
 
 ### Requirement 2: The bootstrap tier
 
@@ -226,6 +236,9 @@ netboot storm.
    through the content-addressed boot images and per-cell and per-rack
    caches of `.kiro/specs/fleet-cells/` Requirement 8, never directly from S3 by every
    host.
+6. A hull host's LKG set SHALL include the images of its service VMs
+   (antikythera image kind `service_vm`), so that service VMs restart
+   with the host and without the boot layer.
 
 ### Requirement 5: Staggered power-on
 
@@ -287,7 +300,8 @@ split brain when the whole AZ restarts at once.
    exit because a dependency is not up yet.
 6. S3 and other services' storage hosts SHALL serve reads as soon as
    their own group has quorum; they SHALL NOT need the control plane to
-   serve data they already hold.
+   serve data they already hold. This SHALL hold for nodes in service
+   VMs as for nodes on `linux` hosts.
 
 ### Requirement 7: Recovery mode
 
