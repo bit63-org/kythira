@@ -271,6 +271,16 @@ public:
 
 namespace detail {
 
+/// "C_GetAttributeValue (value of 0x00000003)": names the attribute a
+/// failed read was for, since libraries differ on which ones they refuse
+/// and how (AWS CloudHSM with CKR_FUNCTION_FAILED).
+[[nodiscard]] inline auto attribute_call(std::string_view what, CK_ATTRIBUTE_TYPE type)
+    -> std::string {
+    std::array<char, 24> hex{};
+    std::snprintf(hex.data(), hex.size(), "0x%08lx", static_cast<unsigned long>(type));
+    return "C_GetAttributeValue (" + std::string(what) + " " + hex.data() + ")";
+}
+
 [[nodiscard]] inline auto trimmed(const CK_UTF8CHAR* p, std::size_t n) -> std::string {
     std::string s(reinterpret_cast<const char*>(p), n);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\0')) {
@@ -462,11 +472,11 @@ public:
                 out.emplace_back(std::nullopt);
                 continue;
             }
-            check(rv, "C_GetAttributeValue");
+            check(rv, detail::attribute_call("length of", type));
             bytes v(a.ulValueLen);
             a.pValue = v.data();
             rv = _f->C_GetAttributeValue(s, o, &a, 1);
-            check(rv, "C_GetAttributeValue");
+            check(rv, detail::attribute_call("value of", type));
             v.resize(a.ulValueLen);
             out.emplace_back(std::move(v));
         }
