@@ -258,11 +258,42 @@ inline void jws_on_token(const p11::module& m, const p11::uri& base, const std::
     }
 }
 
+/// Security strength in bits (NIST SP 800-57 part 1, table 2) of a key a
+/// consumer signs with.
+inline auto strength_bits(p11::key_spec spec) -> unsigned {
+    switch (spec) {
+        case p11::key_spec::ec_p384:
+            return 192;
+        case p11::key_spec::rsa_2048:
+            return 112;
+        default:
+            return 128;
+    }
+}
+
+/// Collision-resistance strength in bits of a signature's digest (SP
+/// 800-57 part 1, table 3).
+inline auto strength_bits(p11::hash_algorithm h) -> unsigned {
+    switch (h) {
+        case p11::hash_algorithm::sha1:
+            return 80;
+        case p11::hash_algorithm::sha384:
+            return 192;
+        case p11::hash_algorithm::sha512:
+            return 256;
+        default:
+            return 128;
+    }
+}
+
 /// `token_uri` names a token whose user PIN is `pin`; `oaep` are the
-/// hashes its RSA-OAEP takes.
+/// hashes its RSA-OAEP takes. A `fips` token (AWS CloudHSM in FIPS mode)
+/// refuses to sign a digest weaker than the key, such as SHA-256 with a
+/// P-384 key; on it the scenario expects that refusal instead of a
+/// signature, and every other pairing must still sign and verify.
 inline void consumer_scenario(const p11::module& m, const std::string& token_uri,
                               const std::string& pin, std::string_view tag,
-                              const hashes& oaep = k_all_oaep) {
+                              const hashes& oaep = k_all_oaep, bool fips = false) {
     BOOST_TEST_CONTEXT(tag) {
         const auto base = p11::uri::parse(token_uri);
         auto s = m.open(base, pin);
@@ -318,6 +349,12 @@ inline void consumer_scenario(const p11::module& m, const std::string& token_uri
                              {p11::hash_algorithm::sha256, p11::hash_algorithm::sha384,
                               p11::hash_algorithm::sha512}) {
                             const auto d = digest(h, "message for " + c.label);
+                            if (fips && strength_bits(h) < strength_bits(c.spec)) {
+                                BOOST_TEST_INFO("digest weaker than the key");
+                                const auto weak = [&] { (void)s.sign_digest(key, scheme, h, d); };
+                                BOOST_TEST(rv_of(weak) != CKR_OK);
+                                continue;
+                            }
                             const auto sig = s.sign_digest(key, scheme, h, d);
                             BOOST_TEST(verifies(pub, scheme, h, d, sig));
                             auto other = digest(h, "another message");
