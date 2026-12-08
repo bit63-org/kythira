@@ -46,7 +46,8 @@
         "elasticache:DescribeServerlessCaches",
         "elasticache:DescribeReplicationGroups",
         "elasticache:DescribeCacheSubnetGroups",
-        "elasticache:DescribeCacheParameterGroups"
+        "elasticache:DescribeCacheParameterGroups",
+        "elasticache:DescribeEvents"
       ],
       "Resource": "*"
     },
