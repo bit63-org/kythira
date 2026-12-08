@@ -125,10 +125,30 @@ teardown() {
             --output text 2>/dev/null)" ] && break
         sleep 20
     done
-    aws memorydb delete-acl --acl-name "$prefix" >/dev/null 2>&1
-    aws memorydb delete-user --user-name "$prefix-app" >/dev/null 2>&1
-    aws memorydb delete-user --user-name "$prefix-reader" >/dev/null 2>&1
-    aws memorydb delete-subnet-group --subnet-group-name "$prefix" >/dev/null 2>&1
+    # An ACL stays busy for a while after its cluster goes, and a user in
+    # an ACL cannot be deleted (run 48129912426 left both behind), so
+    # retry until each is gone.
+    deadline=$(($(date +%s) + 900))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        local left=0
+        if aws memorydb describe-acls --acl-name "$prefix" >/dev/null 2>&1; then
+            left=1
+            aws memorydb delete-acl --acl-name "$prefix" >/dev/null 2>&1
+        fi
+        for u in "$prefix-app" "$prefix-reader"; do
+            if aws memorydb describe-users --user-name "$u" >/dev/null 2>&1; then
+                left=1
+                aws memorydb delete-user --user-name "$u" >/dev/null 2>&1
+            fi
+        done
+        if aws memorydb describe-subnet-groups --subnet-group-name "$prefix" \
+            >/dev/null 2>&1; then
+            left=1
+            aws memorydb delete-subnet-group --subnet-group-name "$prefix" >/dev/null 2>&1
+        fi
+        [ "$left" = 0 ] && break
+        sleep 20
+    done
     if [ -n "$instance" ]; then
         aws ec2 wait instance-terminated --instance-ids "$instance"
     fi
@@ -252,13 +272,18 @@ aws elasticache create-serverless-cache --serverless-cache-name "$prefix-redis" 
 log "ElastiCache Serverless caches requested"
 
 # ── ElastiCache cluster mode, Valkey, two shards ────────────────────────────
-# The app user is the Valkey serverless cache's (a user may be in several
-# groups); the reader may read keys under ro: and nothing else.
+# The group gets its own app user rather than sharing the Valkey
+# serverless cache's: adding that user to a second group modifies it and
+# its first group while the serverless cache is still creating, and run
+# 48129912426's Valkey serverless cache then never became available. The
+# reader may read keys under ro: and nothing else.
 reader_access="on ~ro:* -@all +@read +@connection"
+aws elasticache create-user --user-id "$prefix-cm-app" --user-name app --engine valkey \
+    --passwords "$password" --access-string "on ~* &* +@all" --tags "$tags" >/dev/null
 aws elasticache create-user --user-id "$prefix-cm-reader" --user-name reader --engine valkey \
     --passwords "$password" --access-string "$reader_access" --tags "$tags" >/dev/null
 aws elasticache create-user-group --user-group-id "$prefix-cm" --engine valkey \
-    --user-ids "$prefix-valkey-app" "$prefix-cm-reader" --tags "$tags" >/dev/null
+    --user-ids "$prefix-cm-app" "$prefix-cm-reader" --tags "$tags" >/dev/null
 aws elasticache create-cache-subnet-group --cache-subnet-group-name "$prefix" \
     --cache-subnet-group-description "Kythira Redis interop run $tag" \
     --subnet-ids "${subnets[@]}" --tags "$tags" >/dev/null
@@ -284,14 +309,24 @@ log "ElastiCache cluster-mode cache requested"
 wait_for_status() {  # description, wanted status, command printing the status
     local what=$1 wanted=$2
     shift 2
+    local status last=""
     for _ in $(seq 1 120); do
-        local status
         status=$("$@" 2>/dev/null || echo "?")
         [ "$status" = "$wanted" ] && return 0
+        # Log each change so a failure shows where it stuck.
+        [ "$status" != "$last" ] && log "$what: $status"
+        last=$status
+        case $status in *fail*) break ;; esac
         sleep 20
     done
-    echo "::error::$what never became $wanted"
+    echo "::error::$what never became $wanted (last status: $status)"
     return 1
+}
+# What ElastiCache said about this run's resources, for a failed wait.
+elasticache_events() {
+    aws elasticache describe-events --duration 120 --query \
+        "Events[?starts_with(SourceIdentifier, '$prefix')].[Date, SourceIdentifier, Message]" \
+        --output text 2>/dev/null || true
 }
 wait_for() {  # description, command printing the status
     local what=$1
@@ -328,15 +363,23 @@ results_url=$(python3 "$here/aws_helpers.py" presign-put --bucket "$bucket" \
     --key results.tar.gz)
 
 # ── wait for the four endpoints ─────────────────────────────────────────────
+# Wait for all four before failing, so one run reports every stuck one.
+waited=0
 for engine in valkey redis; do
     wait_for "$prefix-$engine" aws elasticache describe-serverless-caches \
         --serverless-cache-name "$prefix-$engine" --query 'ServerlessCaches[0].Status' \
-        --output text
+        --output text || waited=1
 done
 wait_for "$prefix-cm" aws elasticache describe-replication-groups \
-    --replication-group-id "$prefix-cm" --query 'ReplicationGroups[0].Status' --output text
+    --replication-group-id "$prefix-cm" --query 'ReplicationGroups[0].Status' --output text ||
+    waited=1
 wait_for "$prefix (MemoryDB)" aws memorydb describe-clusters --cluster-name "$prefix" \
-    --query 'Clusters[0].Status' --output text
+    --query 'Clusters[0].Status' --output text || waited=1
+if [ "$waited" != 0 ]; then
+    log "ElastiCache events for this run:"
+    elasticache_events
+    exit 1
+fi
 log "all four endpoints available"
 
 targets=""
