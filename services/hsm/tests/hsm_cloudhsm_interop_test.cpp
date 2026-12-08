@@ -40,6 +40,7 @@
 #include <boost/test/unit_test.hpp>
 #include <openssl/evp.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -242,6 +243,64 @@ auto cloudhsm_available() -> boost::test_tools::assertion_result {
 
 BOOST_FIXTURE_TEST_CASE(consumers_on_the_split_virtual_hsm, split_virtual_hsm) {
     consumers_on(token(), "the split virtual HSM");
+}
+
+/// Which attributes CloudHSM answers for each half of an EC and an RSA
+/// pair, one C_GetAttributeValue per attribute, logged rather than
+/// checked: CloudHSM refuses some reads PKCS#11 permits, and a run costs
+/// an HSM-hour, so one run should show the whole map, not just the first
+/// refusal.
+BOOST_AUTO_TEST_CASE(cloudhsm_attribute_map,
+                     *boost::unit_test::precondition([](auto) { return cloudhsm_available(); })) {
+    const auto c = *cloudhsm();
+    const auto m = load(c);
+    const auto lib = m.library();
+    BOOST_TEST_MESSAGE("CloudHSM PKCS#11 library " << lib.description << " "
+                                                   << int{lib.version.major} << "."
+                                                   << int{lib.version.minor});
+    auto s = m.open(p11::uri::parse(t::full_token_uri(m, c.label)), c.pin);
+    auto raw = s.unrestricted();
+    struct probe {
+        CK_ATTRIBUTE_TYPE type;
+        const char* name;
+    };
+    static constexpr std::array<probe, 8> probes{{
+        {CKA_CLASS, "CKA_CLASS"},
+        {CKA_KEY_TYPE, "CKA_KEY_TYPE"},
+        {CKA_ID, "CKA_ID"},
+        {CKA_LABEL, "CKA_LABEL"},
+        {CKA_MODULUS, "CKA_MODULUS"},
+        {CKA_PUBLIC_EXPONENT, "CKA_PUBLIC_EXPONENT"},
+        {CKA_EC_PARAMS, "CKA_EC_PARAMS"},
+        {CKA_EC_POINT, "CKA_EC_POINT"},
+    }};
+    const auto map = [&](CK_OBJECT_HANDLE h, std::string_view what) {
+        for (const auto& p : probes) {
+            const std::array<CK_ATTRIBUTE_TYPE, 1> one{p.type};
+            try {
+                const auto v = raw.b.get_attributes(raw.handle, h, one);
+                BOOST_TEST_MESSAGE("  " << what << " " << p.name << ": "
+                                        << (v[0] ? std::to_string(v[0]->size()) + " bytes"
+                                                 : std::string("absent")));
+            } catch (const p11::error& e) {
+                BOOST_TEST_MESSAGE("  " << what << " " << p.name << ": " << e.what());
+            }
+        }
+    };
+    const std::array<std::uint8_t, 2> ec_id{0x5a, 0x01};
+    const std::array<std::uint8_t, 2> rsa_id{0x5a, 0x02};
+    const auto [ec_pub, ec_priv] =
+        s.generate_key_pair(p11::key_spec::ec_p256, p11::key_usage::sign, "probe-ec", ec_id);
+    const auto [rsa_pub, rsa_priv] =
+        s.generate_key_pair(p11::key_spec::rsa_2048, p11::key_usage::sign, "probe-rsa", rsa_id);
+    map(ec_pub, "EC P-256 public");
+    map(ec_priv, "EC P-256 private");
+    map(rsa_pub, "RSA-2048 public");
+    map(rsa_priv, "RSA-2048 private");
+    for (const auto h : {ec_pub, ec_priv, rsa_pub, rsa_priv}) {
+        raw.b.destroy_object(raw.handle, h);
+    }
+    BOOST_TEST(true);
 }
 
 BOOST_AUTO_TEST_CASE(consumers_on_cloudhsm,
