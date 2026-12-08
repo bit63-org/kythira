@@ -270,7 +270,8 @@ jobs:
           echo "$selected job(s) selected; see the run summary."
 
       # The x86_64 jobs this run starts, in the names the picker hands back.
-      # arm64 legs are always GitHub-hosted, so they are not listed.
+      # arm64 legs and OCI monitoring are always GitHub-hosted, so they are
+      # not listed.
       - name: List the x86_64 jobs to place
         id: plan
         if: env.MASTER == 'true'
@@ -283,7 +284,7 @@ jobs:
           aws_on "$AMI_BUILD" && jobs+=(ami-build)
           for pair in azure:$AZURE gcp:$GCP oci:$OCI alibaba:$ALIBABA \
                       aws-monitoring:$AWS_MONITORING azure-monitoring:$AZURE_MONITORING \
-                      gcp-monitoring:$GCP_MONITORING oci-monitoring:$OCI_MONITORING \
+                      gcp-monitoring:$GCP_MONITORING \
                       alibaba-monitoring:$ALIBABA_MONITORING; do
             [ "${pair#*:}" = true ] && jobs+=("${pair%%:*}")
           done
@@ -4559,7 +4560,12 @@ jobs:
   oci-monitoring:
     needs: run-plan
     name: Monitoring config (OCI Monitoring)
-    runs-on: ${{ fromJSON(needs.run-plan.outputs.runners || '{}')['oci-monitoring'] || ((github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63') }}
+    # Always GitHub-hosted, never placed by the runner picker. The Management
+    # Agent installer registers a systemd/init.d service and aborts without
+    # one ("This Operating System does not have systemd, initd or init.d"),
+    # and the bit63 ARC pods are containers with neither. The picker sent
+    # this job to bit63 on run 48071023139 (2026-12-08) and it failed there.
+    runs-on: ubuntu-24.04
     # The Management Agent's install + registration + first Prometheus
     # scrape cycle dominates; the script's own assertion deadline is 900s.
     timeout-minutes: 45
