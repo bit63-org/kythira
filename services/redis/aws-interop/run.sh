@@ -64,25 +64,32 @@ teardown() {
     set +e
     log "teardown"
     [ -n "$instance" ] && aws ec2 terminate-instances --instance-ids "$instance" >/dev/null
-    for engine in valkey redis; do
-        aws elasticache delete-serverless-cache --serverless-cache-name "$prefix-$engine" \
-            >/dev/null 2>&1
-    done
-    aws elasticache delete-replication-group --replication-group-id "$prefix-cm" \
-        >/dev/null 2>&1
-    aws memorydb delete-cluster --cluster-name "$prefix" >/dev/null 2>&1
     # Users, groups and subnet and parameter groups go once nothing uses
-    # them.
-    local deadline=$(($(date +%s) + 1800))
+    # them. AWS refuses to delete a cache that is still creating, so each
+    # pass asks again for whatever is still there (run 48096438519 asked
+    # once, straight after the create calls, and every delete was
+    # refused while teardown waited for them).
+    local deadline=$(($(date +%s) + 3000))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         local busy=0
         for engine in valkey redis; do
-            aws elasticache describe-serverless-caches --serverless-cache-name "$prefix-$engine" \
-                >/dev/null 2>&1 && busy=1
+            if aws elasticache describe-serverless-caches \
+                --serverless-cache-name "$prefix-$engine" >/dev/null 2>&1; then
+                busy=1
+                aws elasticache delete-serverless-cache \
+                    --serverless-cache-name "$prefix-$engine" >/dev/null 2>&1
+            fi
         done
-        aws elasticache describe-replication-groups --replication-group-id "$prefix-cm" \
-            >/dev/null 2>&1 && busy=1
-        aws memorydb describe-clusters --cluster-name "$prefix" >/dev/null 2>&1 && busy=1
+        if aws elasticache describe-replication-groups --replication-group-id "$prefix-cm" \
+            >/dev/null 2>&1; then
+            busy=1
+            aws elasticache delete-replication-group --replication-group-id "$prefix-cm" \
+                >/dev/null 2>&1
+        fi
+        if aws memorydb describe-clusters --cluster-name "$prefix" >/dev/null 2>&1; then
+            busy=1
+            aws memorydb delete-cluster --cluster-name "$prefix" >/dev/null 2>&1
+        fi
         [ "$busy" = 0 ] && break
         sleep 20
     done
@@ -93,10 +100,30 @@ teardown() {
         >/dev/null 2>&1
     aws elasticache delete-cache-parameter-group --cache-parameter-group-name "$prefix-cm" \
         >/dev/null 2>&1
-    sleep 30
-    for u in "$prefix-valkey-app" "$prefix-valkey-iam" "$prefix-redis-app" "$prefix-redis-iam" \
-        "$prefix-redis-default" "$prefix-cm-reader"; do
+    # A user group takes minutes to delete, and a user still in one cannot
+    # be deleted: wait for the groups to go, then delete every user named
+    # after this run and wait for those too, so the leftovers check below
+    # sees the final state (run 47989532536 left five users behind after a
+    # fixed 30 s pause).
+    deadline=$(($(date +%s) + 900))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        [ -z "$(aws elasticache describe-user-groups \
+            --query "UserGroups[?starts_with(UserGroupId, '$prefix')].UserGroupId" \
+            --output text 2>/dev/null)" ] && break
+        sleep 20
+    done
+    local users
+    users=$(aws elasticache describe-users \
+        --query "Users[?starts_with(UserId, '$prefix')].UserId" --output text 2>/dev/null)
+    for u in $users; do
         aws elasticache delete-user --user-id "$u" >/dev/null 2>&1
+    done
+    deadline=$(($(date +%s) + 600))
+    while [ -n "$users" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+        [ -z "$(aws elasticache describe-users \
+            --query "Users[?starts_with(UserId, '$prefix')].UserId" \
+            --output text 2>/dev/null)" ] && break
+        sleep 20
     done
     aws memorydb delete-acl --acl-name "$prefix" >/dev/null 2>&1
     aws memorydb delete-user --user-name "$prefix-app" >/dev/null 2>&1
@@ -163,9 +190,18 @@ trap teardown EXIT
 # ── network ─────────────────────────────────────────────────────────────────
 vpc=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
     --query 'Vpcs[0].VpcId' --output text)
+# ElastiCache Serverless and MemoryDB are not offered in every zone: in
+# us-east-1 neither takes use1-az3 (us-east-1e), and run 47989532536 failed
+# CreateServerlessCache on its subnet. Zone ids, not names, because names
+# map to different zones in each account. Subnets are sorted by zone so the
+# first three are stable from run to run.
+unsupported_zone_ids=${KYTHIRA_REDIS_UNSUPPORTED_ZONE_IDS:-use1-az3}
 read -r -a subnets <<<"$(aws ec2 describe-subnets \
     --filters "Name=vpc-id,Values=$vpc" Name=default-for-az,Values=true \
-    --query 'Subnets[].SubnetId' --output text)"
+    --query 'sort_by(Subnets, &AvailabilityZone)[].[SubnetId, AvailabilityZoneId]' \
+    --output text | awk -v skip=" $unsupported_zone_ids " 'index(skip, " " $2 " ") == 0 { print $1 }' |
+    tr '\n' ' ')"
+[ "${#subnets[@]}" -ge 2 ] || { log "fewer than two usable default subnets"; exit 1; }
 # The runner goes in a subnet whose zone offers its instance type.
 runner_subnet=""
 for z in $(aws ec2 describe-instance-type-offerings --location-type availability-zone     --filters Name=instance-type,Values=t3.small --query 'InstanceTypeOfferings[].Location'     --output text); do
@@ -245,6 +281,24 @@ aws elasticache create-replication-group --replication-group-id "$prefix-cm" \
     --transit-encryption-enabled --user-group-ids "$prefix-cm" --tags "$tags" >/dev/null
 log "ElastiCache cluster-mode cache requested"
 
+wait_for_status() {  # description, wanted status, command printing the status
+    local what=$1 wanted=$2
+    shift 2
+    for _ in $(seq 1 120); do
+        local status
+        status=$("$@" 2>/dev/null || echo "?")
+        [ "$status" = "$wanted" ] && return 0
+        sleep 20
+    done
+    echo "::error::$what never became $wanted"
+    return 1
+}
+wait_for() {  # description, command printing the status
+    local what=$1
+    shift
+    wait_for_status "$what" available "$@"
+}
+
 # ── MemoryDB, Valkey, one node ──────────────────────────────────────────────
 aws memorydb create-user --user-name "$prefix-app" --access-string "on ~* &* +@all" \
     --authentication-mode "Type=password,Passwords=$password" --tags "$tags" >/dev/null
@@ -252,6 +306,10 @@ aws memorydb create-user --user-name "$prefix-reader" --access-string "$reader_a
     --authentication-mode "Type=password,Passwords=$password" --tags "$tags" >/dev/null
 aws memorydb create-acl --acl-name "$prefix" --user-names "$prefix-app" "$prefix-reader" \
     --tags "$tags" >/dev/null
+# A cluster can only take an ACL that is already active (run 48096438519
+# asked while it was still creating and was refused).
+wait_for_status "MemoryDB ACL $prefix" active aws memorydb describe-acls --acl-name "$prefix" \
+    --query 'ACLs[0].Status' --output text
 aws memorydb create-subnet-group --subnet-group-name "$prefix" --subnet-ids "${subnets[@]}" \
     --tags "$tags" >/dev/null
 aws memorydb create-cluster --cluster-name "$prefix" --node-type db.t4g.small --engine valkey \
@@ -270,18 +328,6 @@ results_url=$(python3 "$here/aws_helpers.py" presign-put --bucket "$bucket" \
     --key results.tar.gz)
 
 # ── wait for the four endpoints ─────────────────────────────────────────────
-wait_for() {  # description, command printing the status
-    local what=$1
-    shift
-    for _ in $(seq 1 120); do
-        local status
-        status=$("$@" 2>/dev/null || echo "?")
-        [ "$status" = available ] && return 0
-        sleep 20
-    done
-    echo "::error::$what never became available"
-    return 1
-}
 for engine in valkey redis; do
     wait_for "$prefix-$engine" aws elasticache describe-serverless-caches \
         --serverless-cache-name "$prefix-$engine" --query 'ServerlessCaches[0].Status' \
