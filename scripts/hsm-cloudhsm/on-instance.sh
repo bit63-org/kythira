@@ -26,6 +26,13 @@ done
 sudo cp customerCA.crt /opt/cloudhsm/etc/customerCA.crt
 sudo /opt/cloudhsm/bin/configure-cli -a "$HSM_IP"
 sudo /opt/cloudhsm/bin/configure-pkcs11 -a "$HSM_IP"
+# Client SDK 5 refuses to use a key until it is on at least two HSMs, and
+# this run's cluster has one: every read of a new key failed with
+# CKR_FUNCTION_FAILED and "Key ... does not meet the availability
+# requirements - The key must be available on at least 2 HSMs" in the
+# library's log (run 48135999517). AWS documents this switch for
+# single-HSM clusters used for development and testing.
+sudo /opt/cloudhsm/bin/configure-pkcs11 --disable-key-availability-check
 # The PKCS#11 library's own log says why a call failed where the return
 # code (CKR_FUNCTION_FAILED) does not; raise it to info and print its tail
 # if the test fails. Older SDKs may not take the flag, so it is optional.
