@@ -26,6 +26,11 @@ done
 sudo cp customerCA.crt /opt/cloudhsm/etc/customerCA.crt
 sudo /opt/cloudhsm/bin/configure-cli -a "$HSM_IP"
 sudo /opt/cloudhsm/bin/configure-pkcs11 -a "$HSM_IP"
+# The PKCS#11 library's own log says why a call failed where the return
+# code (CKR_FUNCTION_FAILED) does not; raise it to info and print its tail
+# if the test fails. Older SDKs may not take the flag, so it is optional.
+sudo /opt/cloudhsm/bin/configure-pkcs11 --log-level info > /dev/null 2>&1 ||
+    echo "configure-pkcs11 --log-level info was refused; keeping the default level" >&2
 
 admin_pw=$(openssl rand -hex 16)
 cu_pw=$(openssl rand -hex 16)
@@ -43,4 +48,10 @@ KYTHIRA_HSM_CLOUDHSM_TOKEN="${KYTHIRA_HSM_CLOUDHSM_TOKEN:-hsm1}" \
 KYTHIRA_HSM_CLOUDHSM_PIN_FILE="$HOME/cu.pin" \
 KYTHIRA_HSM_NODE_PATH="$HOME/hsm_node" \
 KYTHIRA_PKCS11_LIBRARY_PATH="$HOME/libkythira_pkcs11.so" \
-    ./hsm_cloudhsm_interop_test --log_level=message --report_level=detailed
+    ./hsm_cloudhsm_interop_test --log_level=message --report_level=detailed || {
+    rc=$?
+    echo "---- CloudHSM PKCS#11 library log (last 200 lines) ----"
+    sudo sh -c 'tail -n 200 /opt/cloudhsm/run/cloudhsm-pkcs11.log* 2>/dev/null' ||
+        echo "(no log under /opt/cloudhsm/run)"
+    exit "$rc"
+}
