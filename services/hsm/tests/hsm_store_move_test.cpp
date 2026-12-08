@@ -102,6 +102,22 @@ BOOST_AUTO_TEST_CASE(a_follower_replica_moves_in_four_steps) {
     BOOST_TEST((step(g, 3, 4).kind == hsm::move_step::done));
 }
 
+// A catalog's log is shorter than the lag. A learner the leader has never
+// reached (match 0) must still wait: promoting it makes a voter that holds
+// nothing, and the move then removes a replica that did.
+BOOST_AUTO_TEST_CASE(a_learner_at_match_zero_waits_even_on_a_short_log) {
+    fake_group g;
+    g.last = 11;
+    BOOST_TEST((step(g, 3, 4, 16).kind == hsm::move_step::progressed));  // learner
+    g.learner_match = 0;
+    const auto w = step(g, 3, 4, 16);
+    BOOST_TEST((w.kind == hsm::move_step::waiting));
+    BOOST_TEST(w.what == "node 4 is catching up (0 of 11)");
+    g.learner_match = 11;
+    BOOST_TEST((step(g, 3, 4, 16).kind == hsm::move_step::progressed));  // promote
+    BOOST_TEST((g.calls == std::vector<std::string>{"learner 4", "promote 4"}));
+}
+
 BOOST_AUTO_TEST_CASE(the_leaders_replica_hands_leadership_on_first) {
     fake_group g;
     g.learner_match = 100;

@@ -11,7 +11,10 @@
 //
 //   1. add `to` as a learner (it catches up through the snapshot path, which
 //      carries only ciphertext: a store node needs no key to hold it);
-//   2. promote it once it is within `max_lag` entries of the leader's log;
+//   2. promote it once it has acknowledged an entry and is within `max_lag`
+//      entries of the leader's log (a learner at match 0 has proven nothing,
+//      however short the log: a catalog of a dozen entries is shorter than
+//      the default lag);
 //   3. if `from` leads, hand leadership to `to`;
 //   4. remove `from` (a voter, or a learner left by an earlier move).
 //
@@ -173,7 +176,7 @@ template<typename NodeId>
     if (in(learners, to)) {
         const auto m = ops.match_index(to);
         const auto last = ops.last_index();
-        if (!m || (last > *m && last - *m > max_lag)) {
+        if (!m || *m == 0 || (last > *m && last - *m > max_lag)) {
             return {move_step::waiting,
                     describe(to) + " is catching up (" + std::to_string(m.value_or(0)) + " of " +
                         std::to_string(last) + ")",
