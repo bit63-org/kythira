@@ -29,6 +29,9 @@
 //                                  "user:password"
 //   KYTHIRA_HSM_CLOUDHSM_OAEP      the RSA-OAEP hashes to exercise
 //                                  (default sha1,sha256,sha384,sha512)
+//   KYTHIRA_HSM_CLOUDHSM_FIPS      0 for a NON_FIPS cluster; otherwise the
+//                                  token is expected to refuse a signature
+//                                  digest weaker than the key (FIPS mode)
 //
 // Without them every case that needs CloudHSM is skipped and says so;
 // the virtual HSM's case still runs. Not registered in CTest.
@@ -69,6 +72,7 @@ struct token_config {
     std::string label;
     std::string pin;
     t::hashes oaep = t::k_all_oaep;
+    bool fips = false;
 };
 
 auto env(const char* name) -> std::optional<std::string> {
@@ -115,6 +119,7 @@ auto cloudhsm() -> std::optional<token_config> {
     if (const auto oaep = env("KYTHIRA_HSM_CLOUDHSM_OAEP")) {
         c.oaep = parse_hashes(*oaep);
     }
+    c.fips = env("KYTHIRA_HSM_CLOUDHSM_FIPS").value_or("1") != "0";
     return c;
 }
 
@@ -128,7 +133,7 @@ auto load(const token_config& c) -> p11::module {
 void consumers_on(const token_config& c, std::string_view tag) {
     const auto m = load(c);
     BOOST_TEST_MESSAGE(tag << ": " << m.library().manufacturer << " / " << m.library().description);
-    t::consumer_scenario(m, t::full_token_uri(m, c.label), c.pin, tag, c.oaep);
+    t::consumer_scenario(m, t::full_token_uri(m, c.label), c.pin, tag, c.oaep, c.fips);
 }
 
 /// The split virtual HSM, reached through its endpoint by

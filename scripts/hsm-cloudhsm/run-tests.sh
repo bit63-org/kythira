@@ -45,4 +45,4 @@ scp "${ssh_opts[@]}" -q -r "$stage"/* "ubuntu@$ip:"
 # The admin and crypto user passwords exist for this run only, on the
 # instance only (the cluster is deleted at the end of the run).
 ssh "${ssh_opts[@]}" "ubuntu@$ip" \
-    "HSM_IP=$(state hsm_ip) bash ./on-instance.sh"
+    "HSM_IP=$(state hsm_ip) KYTHIRA_CLOUDHSM_MODE=${KYTHIRA_CLOUDHSM_MODE:-FIPS} bash ./on-instance.sh"

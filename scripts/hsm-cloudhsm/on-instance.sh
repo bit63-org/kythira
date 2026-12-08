@@ -8,8 +8,10 @@
 # creates a crypto user, and runs hsm_cloudhsm_interop_test against
 # CloudHSM and the split virtual HSM (whose hsm_node processes run here).
 #
-# Env: HSM_IP, the HSM's ENI address. KYTHIRA_CLOUDHSM_SDK_URL overrides
-# where the Client SDK 5 packages come from.
+# Env: HSM_IP, the HSM's ENI address. KYTHIRA_CLOUDHSM_MODE, the
+# cluster's mode (FIPS by default; NON_FIPS lets the test accept a
+# signature digest weaker than the key). KYTHIRA_CLOUDHSM_SDK_URL
+# overrides where the Client SDK 5 packages come from.
 
 set -euo pipefail
 
@@ -53,6 +55,7 @@ export LD_LIBRARY_PATH="$HOME/lib"
 KYTHIRA_HSM_CLOUDHSM_MODULE=/opt/cloudhsm/lib/libcloudhsm_pkcs11.so \
 KYTHIRA_HSM_CLOUDHSM_TOKEN="${KYTHIRA_HSM_CLOUDHSM_TOKEN:-hsm1}" \
 KYTHIRA_HSM_CLOUDHSM_PIN_FILE="$HOME/cu.pin" \
+KYTHIRA_HSM_CLOUDHSM_FIPS="$([[ "${KYTHIRA_CLOUDHSM_MODE:-FIPS}" == NON_FIPS ]] && echo 0 || echo 1)" \
 KYTHIRA_HSM_NODE_PATH="$HOME/hsm_node" \
 KYTHIRA_PKCS11_LIBRARY_PATH="$HOME/libkythira_pkcs11.so" \
     ./hsm_cloudhsm_interop_test --log_level=message --report_level=detailed || {
