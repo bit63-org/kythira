@@ -465,11 +465,9 @@ public:
         // One attribute per call: how a library reports one sensitive or
         // unknown attribute among several differs between libraries.
         //
-        // Each read first offers a buffer instead of asking for the length
-        // with a null pValue: AWS CloudHSM's PKCS#11 library (5.18, on
-        // hsm2m.medium) answered every length query, even for CKA_CLASS,
-        // with CKR_FUNCTION_FAILED (interop run 48088659331). Only a value
-        // longer than the buffer takes the length query and a second read.
+        // Each read first offers a buffer, which saves the length query for
+        // every attribute that fits; only a longer value takes the length
+        // query and a second read.
         static constexpr std::size_t k_first_read = 1024;
         for (const auto type : types) {
             bytes v(k_first_read);
