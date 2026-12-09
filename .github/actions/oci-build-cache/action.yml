@@ -281,7 +281,13 @@ runs:
         # keeps that from failing a compile. Level order matters: sccache/
         # (read-only) is L0, so a hit there is never copied into sccache-pr/.
         chain="webdav"
-        if [ "${which}" = "pr-writer" ] && [ -n "$REDIS_ENDPOINT" ] \
+        # Keyed on the event, not on ${which}: when the pr user's own
+        # credential is missing, ${which} degrades to read-only, and before
+        # 2026-12-09 that silently disabled this level as well (every PR job
+        # since #1120 logged "Multi-level (2 levels)"). The pr-write user is
+        # a separate credential and needs nothing from the pr user.
+        if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "$same_repo" = true ] \
+           && [ -n "$REDIS_ENDPOINT" ] \
            && [ -n "$PR_WRITE_USER" ] && [ -n "$PR_WRITE_PASSWORD" ]; then
           chain="webdav,redis"
           echo "build cache: pull-request compiler output goes to sccache-pr/ at ${REDIS_ENDPOINT} as ${PR_WRITE_USER}"
@@ -295,7 +301,7 @@ runs:
             echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore"
             echo "VCPKG_KEEP_ENV_VARS=RUSTC_WRAPPER;SCCACHE_WEBDAV_ENDPOINT;SCCACHE_WEBDAV_USERNAME;SCCACHE_WEBDAV_PASSWORD;SCCACHE_WEBDAV_RW_MODE;SCCACHE_REDIS_ENDPOINT;SCCACHE_REDIS_USERNAME;SCCACHE_REDIS_PASSWORD;SCCACHE_REDIS_KEY_PREFIX;SCCACHE_REDIS_RW_MODE;SCCACHE_MULTILEVEL_CHAIN;SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY"
           } >> "$GITHUB_ENV"
-        elif [ "${which}" = "pr-writer" ]; then
+        elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "$same_repo" = true ]; then
           echo "build cache: no pull-request write level (KYTHIRA_BUILD_CACHE_REDIS_ENDPOINT or the pr-write credential is unset); reading only"
         fi
         echo "chain=${chain}" >> "$GITHUB_OUTPUT"
