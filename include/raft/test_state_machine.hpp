@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <raft/apply_deferred.hpp>
 #include <raft/fault_injection.hpp>
 #include <raft/shard_types.hpp>
 #include <raft/splittable_state_machine.hpp>
@@ -44,6 +45,8 @@ public:
     auto apply(const std::vector<std::byte>& command, LogIndex index) -> std::vector<std::byte> {
         fiu_do_on("raft/state_machine/apply",
                   throw std::runtime_error("chaos: state_machine/apply"););
+        fiu_do_on("raft/state_machine/apply_deferred",
+                  throw apply_deferred("chaos: state_machine/apply_deferred"););
         if (command.empty()) {
             throw std::invalid_argument("Empty command");
         }

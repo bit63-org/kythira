@@ -13,8 +13,13 @@ Kythira, for each client named, and fails unless:
     tables before they create them, and wait for them to go after a
     delete), ConditionalCheckFailedException (a write under a condition
     that another write beat: a lease, a lock, boto3's deliberate
-    duplicate), or ResourceInUseException on a CreateTable sent again
-    after one that succeeded (an SDK retry);
+    duplicate), ResourceInUseException on a CreateTable sent again
+    after one that succeeded (an SDK retry), or, on real AWS runs
+    (task 10 of dynamodb-independent-layers), the refusals AWS gives
+    while it applies tags asynchronously: TagResource or UntagResource
+    LimitExceededException and DeleteTable ResourceInUseException whose
+    message says "Table tags are being updated", which boto3_client.py
+    retries;
   * every client created a table (the AWS CLI, boto3, aws-sdk-java-v2, the
     lock client and Terraform also exit non-zero on any error their flows
     do not expect, which fails the run before this check);
@@ -39,6 +44,13 @@ EXPECTED_REFUSALS = {
     ("PutItem", "ConditionalCheckFailedException"),
     ("UpdateItem", "ConditionalCheckFailedException"),
     ("DeleteItem", "ConditionalCheckFailedException"),
+}
+# Matched with the message too, so that Kythira, which applies tags at
+# once, still fails the check if it ever refuses these operations.
+TAGS_SETTLING = {
+    ("TagResource", "LimitExceededException"),
+    ("UntagResource", "LimitExceededException"),
+    ("DeleteTable", "ResourceInUseException"),
 }
 KCL_CLIENTS = {"kcl2", "kcl3", "streams-adapter"}
 LEASE_INDEX = "LeaseOwnerToLeaseKeyIndex"
@@ -72,9 +84,13 @@ def check(path, client):
             and short_type(resp) == "ResourceInUseException"
             and table in created_tables
         )
+        tags_settling = (op, short_type(resp)) in TAGS_SETTLING and (
+            "tags are being updated" in str(resp.get("message", resp.get("Message", "")))
+        )
         if (
             status != 200
             and not retried_create
+            and not tags_settling
             and (op, short_type(resp)) not in EXPECTED_REFUSALS
         ):
             problems.append(

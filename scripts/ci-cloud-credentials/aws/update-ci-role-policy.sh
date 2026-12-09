@@ -82,6 +82,13 @@ if [[ -z "${BUNDLES}" ]]; then
     exit 1
 fi
 echo "  bundles to apply:       ${BUNDLES}"
+# A managed bundle (render-ci-policy.py's MANAGED_BUNDLES) is not part of
+# the inline policy this script replaces, and the updater identity may not
+# write managed policies: provision-oidc-role.sh applies those.
+MANAGED=$(python3 "${RENDER}" --list-managed "${BUNDLES}")
+if [[ -n "${MANAGED}" ]]; then
+    echo "  managed, left to provision-oidc-role.sh: ${MANAGED}"
+fi
 
 python3 "${RENDER}" --bundles "${BUNDLES}" --account-id "${ACCOUNT_ID}" \
     --bucket "${BUCKET}" > "${WORK}/new.json"
