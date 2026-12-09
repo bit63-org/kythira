@@ -399,8 +399,9 @@ is one PR unless noted.
   - _Requirements: 17.7, 18.1_
 
 - [ ] 22. Capacity beside service VMs
-  - Placement from helm's capacity net of service VMs' cores, memory,
-    drives and functions; refusal tests for assigning a held function;
+  - Zero capacity on dedicated storage hosts with service VMs; on mixed
+    hosts, only the tenant socket's capacity; refusal tests for assigning
+    a held function, core or memory node;
     a storage `vm_host` with service VMs in the end-to-end harbor case
     (metal-host-lifecycle Requirement 17, antikythera hull-host-agent
     task 12)
