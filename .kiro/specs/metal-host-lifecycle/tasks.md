@@ -283,9 +283,13 @@ Clark 2026-12-08). The merged registry already allows a storage
     their server identity and failure domains from the host record
   - Layout change workflow: drain the affected service VMs, sanitize
     released drives, apply at the next boot with the 12.3 check and an
-    EC2 `system-reboot` event
+    EC2 `system-reboot` event on mixed hosts
+  - Dedicated by default (EC2 sees zero capacity); `mixed` opt-in
+    validated against the socket split (two sockets, service VMs on the
+    drives' socket, locked node-local memory, strict IOMMU, tenants on
+    the other socket), refused otherwise and rechecked at every boot
   - Simulated driver and container job cases
-  - _Requirements: 8.5, 17.5-17.8_
+  - _Requirements: 8.5, 17.5-17.8, 17.11_
 
 - [ ] 20. Bare metal to service VM migration tests
   - `linux` khold host to a `vm_host` with a khold service VM and back,

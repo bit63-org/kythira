@@ -58,7 +58,8 @@ layout** to a storage `vm_host`:
  ├── storage VM or oar-blk board ── drives 0-1 ── instance-store volumes
  ├── khold service VM ───────────── drives 2-3 ── khold node, VF on the storage port
  ├── S3 service VM ──────────────── drives 4-5 ── S3 blob store, VF on the storage port
- └── customer instances ─────────── cores and memory left over
+ └── customer instances ─────────── none by default (dedicated);
+                                     the other socket only when mixed
 ```
 
 The choices that keep it small:
@@ -68,7 +69,19 @@ The choices that keep it small:
   helm disk's boot slot, started before the mailbox opens. So they need
   no controller, no instance type, no placement group and no standing
   record, and a host that comes back from a power cut serves blocks as
-  soon as hull is up. EC2 only sees less capacity.
+  soon as hull is up. EC2 sees no capacity on the host at all unless the
+  operator opts it into mixing.
+- **Dedicated by default, mixing only with a socket split** (Clark,
+  2026-12-09). With drives passed 1:1 by VFIO on the host's own PCIe (an
+  R740xd, say, with a BF2 for network and helm), nothing like a card
+  stands between the storage stack and the tenants any more; only the
+  hypervisor does. So a storage host with service VMs runs no tenants. An
+  operator who wants to mix sets `mixed` on the layout and must give the
+  service VMs the socket that owns the drives' PCIe lanes (no shared
+  cores, SMT siblings or L3), locked memory from that node, and a strict
+  IOMMU, with tenants on the other socket. Side channels through shared
+  caches and the IOMMU's lazy flushing are what this removes; the
+  hypervisor remains the boundary either way.
 - **Metal owns the layout.** It is part of the host record, like the
   role was, and the provisioning file carries it into hull's
   configuration. khold and S3 never ask EC2 for a VM, and the controller
@@ -113,8 +126,8 @@ change needs a host reboot (open question 3); tier-0 storage would come
 back through hull rather than a plain boot, which is why
 `khold_storage_bootstrap` defaults to `linux` (Requirement 17.10). In
 return the operator gets one image family and one role for every storage
-host, and can rebalance between customer VMs, khold and S3 per host
-without wiping the whole machine.
+host, and can rebalance between khold and S3 per host (and, on a mixed
+two-socket host, customer VMs) without wiping the whole machine.
 
 ### Signed images only, data on disk only
 

@@ -239,11 +239,14 @@ link.
    endpoints' addresses (block-volume-service design "VolumeKey");
    `enrollment` reports SHALL record each helm's secure-element transport
    key.
-8. On a storage server running service VMs (metal-host-lifecycle
-   Requirement 17), placement SHALL use the capacity helm reports net of
-   the cores, memory, drives and network functions the service VMs hold,
-   SHALL never assign one of those to an instance, and SHALL not show
-   service VMs as instances. They are started by hull, not by EC2.
+8. A storage server running service VMs (metal-host-lifecycle
+   Requirement 17) SHALL offer zero instance capacity by default, since
+   such hosts are dedicated (Requirement 17.8). Only on a host the
+   operator opted into mixing (Requirement 17.11) SHALL placement use
+   capacity, and then only the tenant socket's cores and memory as helm
+   reports them, never a device, drive, core or memory node a service VM
+   holds. Service VMs SHALL not appear as instances; hull starts them,
+   not EC2.
 
 ### Requirement 6: Signing
 

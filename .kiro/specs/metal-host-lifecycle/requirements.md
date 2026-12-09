@@ -512,10 +512,15 @@ host without reprovisioning it as a different machine. (Clark,
    service first (Requirement 10.3, 10.4) and its released drives
    sanitized (antikythera `hull-host-agent` Requirement 11.6). The new
    layout SHALL take effect at the host's next boot, which SHALL pass
-   Requirement 12.3's check for the service VMs that stay and publish an
-   EC2 `system-reboot` scheduled event for the host's instances.
-8. EC2 SHALL place customer instances only on the cores, memory and
-   drives the layout leaves, as helm reports them in capacity.
+   Requirement 12.3's check for the service VMs that stay and, on a
+   mixed host (criterion 11), publish an EC2 `system-reboot` scheduled
+   event for the host's instances.
+8. A host with a service layout SHALL be **dedicated** by default: it
+   runs no EC2 tenant instance, and EC2 SHALL see zero instance capacity
+   on it. Its spare drives MAY still be given to service VMs; they SHALL
+   NOT become instance-store volumes. (Clark, 2026-12-09: VFIO-passed
+   drives on the host's PCIe remove the card-versus-host isolation, so a
+   storage host keeps tenants off unless the operator opts in.)
 9. The layout SHALL be optional and the `linux` kind SHALL remain:
    bare-metal `khold` and `s3_storage` hosts SHALL keep working beside
    service VMs, and an operator SHALL be able to run a service on either.
@@ -525,3 +530,19 @@ host without reprovisioning it as a different machine. (Clark,
     khold (as a khold storage board does). Tier-0 khold
     replicas (`khold_storage_bootstrap`) SHALL default to the `linux`
     kind; a service VM MAY carry them where the graph check accepts it.
+11. Mixing EC2 tenants with service VMs on one host SHALL be an explicit
+    per-host opt-in (`mixed = true` in the layout), and SHALL be accepted
+    only with a **socket split**:
+    - the host SHALL have at least two CPU sockets (NUMA nodes);
+    - every service VM SHALL be pinned to the socket whose PCIe root
+      ports own its drives, with its vCPUs, their SMT siblings and that
+      socket's L3 shared with no tenant;
+    - every service VM's memory SHALL be locked, from that socket's
+      node, and never overcommitted or ballooned;
+    - the IOMMU SHALL run in strict mode (no lazy or passthrough
+      invalidation, no ACS override);
+    - tenants SHALL be confined to the other socket's cores and memory,
+      and EC2 SHALL see only that socket's capacity.
+    A layout that asks for mixing without meeting every point SHALL be
+    refused, and the checks of Requirement 7 SHALL fail a host whose
+    reported topology no longer meets them.

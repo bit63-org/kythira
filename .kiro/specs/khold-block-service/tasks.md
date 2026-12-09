@@ -293,4 +293,5 @@ spec.
     metal-host-lifecycle task 20); self-test inside the VM
   - **(antikythera)** `ak-khold` in a service VM over vsock (antikythera
     hull-host-agent task 12)
-  - _Requirements: 22.1-22.8_
+  - Dedicated-or-mixed flag and socket/IOMMU fields in the capacity report
+  - _Requirements: 22.1-22.9_

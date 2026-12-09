@@ -642,3 +642,7 @@ Requirement 17, Clark 2026-12-08).
    the migration path SHALL be tested both ways.
 8. The design SHALL record the measured cost of the service VM placement
    against bare metal at 25 GbE (Requirement 20.6) once hardware allows.
+9. A khold service VM's host SHALL run no EC2 tenants unless the operator
+   opted it into mixing with a socket split (metal-host-lifecycle
+   Requirement 17.8, 17.11); the controller SHALL record which, and the
+   node SHALL report its socket and IOMMU mode in its capacity report.
