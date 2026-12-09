@@ -339,6 +339,35 @@ public:
     [[nodiscard]] auto nodes() const -> const std::vector<std::uint64_t>& { return _nodes; }
     [[nodiscard]] auto fabric() -> message_fabric& { return _fabric; }
 
+    /// @brief Cut `node` off both ways, as a crashed peer would be.
+    ///
+    /// `message_fabric::kill` only drops what is sent TO a node. A killed node
+    /// still campaigns once it stops hearing heartbeats, its RequestVotes still
+    /// arrive, and the replies come back as the results of its own calls, so
+    /// it can win an election. When that node is a transfer's target, its win
+    /// completes the transfer: a slow coverage runner did exactly that inside
+    /// a 300 ms deadline, and the "unreachable target" case saw success
+    /// instead of `leader_transfer_exception` on all three tries
+    /// (2026-12-03, PR #1039).
+    auto isolate(std::uint64_t node) -> void {
+        _fabric.kill(node);
+        for (auto id : _nodes) {
+            if (id != node) {
+                _fabric.partition(node, id);
+            }
+        }
+    }
+
+    /// @brief Undo `isolate`.
+    auto rejoin(std::uint64_t node) -> void {
+        _fabric.revive(node);
+        for (auto id : _nodes) {
+            if (id != node) {
+                _fabric.heal(node, id);
+            }
+        }
+    }
+
 private:
     message_fabric _fabric{6};
     std::vector<std::uint64_t> _nodes;
@@ -481,8 +510,10 @@ BOOST_AUTO_TEST_CASE(the_old_leader_refuses_commands_while_transferring,
     // runner that happened before the next line read the target back (24 CI
     // retries, 2026-11-06..08). An unreachable target fails every TimeoutNow,
     // which the leader retries until the deadline, so the block is still in
-    // place for the checks below. The other two nodes keep a quorum.
-    cluster.fabric().kill(to);
+    // place for the checks below. The other two nodes keep a quorum. The
+    // target is cut off both ways, so it cannot end the transfer early by
+    // winning an election of its own.
+    cluster.isolate(to);
 
     auto transfer = node->transfer_leadership(to, std::chrono::milliseconds{3000});
     BOOST_REQUIRE(node->leadership_transfer_target() == std::optional{to});
@@ -495,7 +526,7 @@ BOOST_AUTO_TEST_CASE(the_old_leader_refuses_commands_while_transferring,
         cluster.settle(node->submit_command(command, std::chrono::milliseconds{500}))));
     BOOST_CHECK(node->leadership_transfer_target() == std::optional{to});
 
-    cluster.fabric().revive(to);
+    cluster.rejoin(to);
     cluster.tick_until([&] { return cluster.leader_of(k_group) == std::optional{to}; },
                        std::chrono::milliseconds{8000});
     // The transfer's own outcome is the previous test's subject; what matters
@@ -576,7 +607,7 @@ BOOST_AUTO_TEST_CASE(a_transfer_to_an_unreachable_target_times_out_and_the_leade
             break;
         }
     }
-    cluster.fabric().kill(target);
+    cluster.isolate(target);
 
     auto* n = cluster.host(leader).group_node(k_group);
     auto transfer = n->transfer_leadership(target, std::chrono::milliseconds{300});
@@ -597,7 +628,7 @@ BOOST_AUTO_TEST_CASE(a_transfer_to_an_unreachable_target_times_out_and_the_leade
     // Commands are accepted again.
     BOOST_CHECK(!n->leadership_transfer_target().has_value());
 
-    cluster.fabric().revive(target);
+    cluster.rejoin(target);
     cluster.stop();
 }
 
