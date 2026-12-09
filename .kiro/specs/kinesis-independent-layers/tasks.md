@@ -413,6 +413,17 @@ every role (7, 8, 10).
   - Measurement row: co-located vs split latency percentiles and
     throughput, co-located against today's row
   - _Requirements: 12.3, 12.4, 15.2, 15.3, 15.5, 15.6_
+  - Status: the container suite's
+    `every_client_runs_against_the_four_way_split` case runs the split
+    as a layout of its own in `services/kinesis/tests/docker/compose.yml`
+    (kin-1..kin-3 with only `data`, three segment nodes, kin-fe, kin-gw,
+    by service name under Docker and rootless Podman): the AWS CLI,
+    boto3, aws-sdk-cpp, KPL through kin-gw read back by KCL 2.x (leases
+    on the cluster's Lease API) and KCL 3.x (leases in Kythira's
+    DynamoDB, no Kinesis gateway beside it), and the differential
+    self-check (kin-gw against kin-fe) and AWS replay through kin-gw.
+    Open: the measurement row (co-located against split percentiles and
+    throughput)
 
 - [ ] 16. Interoperability with real AWS
   - CI (no spend): the recorded AWS Kinesis fixtures replayed against the
