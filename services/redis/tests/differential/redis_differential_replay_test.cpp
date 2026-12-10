@@ -452,8 +452,8 @@ struct engine_split {
 using port_for_fn = std::function<std::uint16_t(std::uint64_t, int)>;
 
 auto replay(const port_for_fn& port_for, const diff::recording& first,
-            const diff::recording* second, replay_result& out, const engine_split* split = nullptr)
-    -> void {
+            const diff::recording* second, replay_result& out, const engine_split* split = nullptr,
+            const std::vector<diff::rule>& extra_rules = {}) -> void {
     if (second != nullptr) {
         BOOST_REQUIRE_EQUAL(first.entries.size(), second->entries.size());
     }
@@ -500,7 +500,7 @@ auto replay(const port_for_fn& port_for, const diff::recording& first,
             }
             const auto kr = diff::parse_one(kraw);
             ++out.compared;
-            const auto v = diff::classify(diff::command{e.argv, e.shape}, rr, vr, kr);
+            const auto v = diff::classify(diff::command{e.argv, e.shape}, rr, vr, kr, extra_rules);
             if (v.result == diff::outcome::same) {
                 continue;
             }
@@ -553,9 +553,10 @@ void replay_all(const port_for_fn& port_for) {
 // Requirement 25.1: what ElastiCache (Valkey and Redis OSS engines) and
 // MemoryDB answered to the generator's hash-tagged streams (recs/aws/,
 // recorded by the dispatch-only real-cloud bundle), replayed against the
-// co-located cluster, each recording compared with the difference table as
-// the only exceptions (and, where Redis and Valkey disagree, the other
-// engine's answer: engine_split). Until the first recording run there is
+// co-located cluster, each recording compared with the difference table and
+// aws_rules() (what AWS itself does unlike Redis) as the only exceptions
+// (and, where Redis and Valkey disagree, the other engine's answer:
+// engine_split). Until the first recording run there is
 // nothing to replay, and the case says so.
 BOOST_AUTO_TEST_CASE(aws_recordings_replay_against_the_gateway, *boost::unit_test::timeout(900)) {
     const auto dir = std::filesystem::path(KYTHIRA_REDIS_DIFF_RECS_DIR) / "aws";
@@ -603,7 +604,7 @@ BOOST_AUTO_TEST_CASE(aws_recordings_replay_against_the_gateway, *boost::unit_tes
             [&c](std::uint64_t seed, int protocol) {
                 return c.port(static_cast<node_id_t>(1 + ((seed + protocol) % k_node_count)));
             },
-            rec, nullptr, result, &split);
+            rec, nullptr, result, &split, diff::aws_rules());
         differs += result.differs;
         report += "## " + rec.server + " " + rec.version + " (" + rec.date + "), seed " +
                   std::to_string(rec.seed) + ": " + std::to_string(result.compared) +

@@ -12,7 +12,7 @@ reply is compared.
 | `redis_differential_replay_test.cpp` | `recs/` replayed against an in-process three-node gateway cluster (snapshot isolation, shards cut at "e"), in CTest: the quick check for a command PR |
 | `redis_differential_test.cpp` | the container run (`docker-redis-differential-tests`): the daemon, live reference servers, Docker and rootless Podman |
 | `recs/` | what Redis 7.2 and Valkey 8 answered to the default streams (seeds 1-3, 600 commands) |
-| `recs/aws/` | what ElastiCache Serverless (Valkey, Redis OSS) and MemoryDB answered to the same streams with hash-tagged keys (Requirement 25.1), from the AWS interop bundle; empty until its first run |
+| `recs/aws/` | what ElastiCache Serverless (Valkey, Redis OSS) and MemoryDB answered to the same streams with hash-tagged keys (Requirement 25.1), from the AWS interop bundle (run 48552291154, 2026-12-10) |
 | `recs/acl/access-strings.json` | what Redis 7.2 and Valkey 8's `ACL DRYRUN` say of each ElastiCache access string and probe in `redis_acl_probes.hpp` (Requirement 25.3) |
 | `redis_acl_probes.hpp` | the access strings, the probes (an argument vector per command) and that recording's format |
 | `redis_differential_record.cpp` | the recorder the AWS bundle runs in the VPC: one endpoint, plaintext or TLS, password or IAM token (`services/redis/aws-interop/`) |
@@ -82,7 +82,11 @@ the same commands, every key in one slot. The replay compares each AWS
 recording alone, with two allowances: the difference table's rules, and,
 where Redis 7.2 and Valkey 8 themselves disagree (the nested `MULTI`
 error), the other engine's answer taken from the local recordings of the
-same seed. Anything else is `DIFFERS`.
+same seed. On top of those, `aws_rules()` lists what AWS itself does
+unlike open-source Redis, so the gateway is right to answer otherwise:
+`A1`, ElastiCache Serverless does not offer `KEYS` or `OBJECT`; `A2`, its
+unknown-command error is worded its own way. Anything else is `DIFFERS`.
+A new AWS-only rule names the run that first showed it.
 
 The access strings are checked by logging in to the in-process cluster as
 a user per string (`user asN <secret> none <access string>`) and sending
