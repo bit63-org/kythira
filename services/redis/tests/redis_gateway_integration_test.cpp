@@ -1159,6 +1159,20 @@ BOOST_AUTO_TEST_CASE(authentication_and_authorization, *boost::unit_test::timeou
         BOOST_CHECK(ops.call({"COMMAND", "INFO", "touch"})
                         .find("*2\r\n$26\r\nrequest_policy:multi_shard\r\n"
                               "$23\r\nresponse_policy:agg_sum\r\n") != std::string::npos);
+        // COMMAND GETKEYS: the key triple, and numkeys for a movable command
+        // (cluster clients ask it before EVAL_RO and FCALL).
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYS", "MSET", "a", "1", "b", "2"}),
+                          "*2\r\n$1\r\na\r\n$1\r\nb\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYS", "LMPOP", "2", "l1", "l2", "LEFT"}),
+                          "*2\r\n$2\r\nl1\r\n$2\r\nl2\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYSANDFLAGS", "GET", "k"}),
+                          "*1\r\n*2\r\n$1\r\nk\r\n*2\r\n+RO\r\n+ACCESS\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYS", "PING"}),
+                          "-ERR The command has no key arguments\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYS", "GET"}),
+                          "-ERR Invalid number of arguments specified for command\r\n");
+        BOOST_CHECK_EQUAL(ops.call({"COMMAND", "GETKEYS", "NOSUCH", "x"}),
+                          "-ERR Invalid command specified\r\n");
     }
 }
 
