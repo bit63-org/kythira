@@ -870,7 +870,10 @@ build with `CONFIG_REDIS_GATEWAY_DATA_TYPES=y` once the cluster has passed
 the format gate; the rest predate that spec. `COMMAND LIST` on a node is
 the authoritative list, and `COMMAND INFO` and `COMMAND DOCS` give each
 command's arity, flags, key positions and ACL categories as Redis 7.2 does.
-The sections after this one describe each group.
+`COMMAND GETKEYS` and `GETKEYSANDFLAGS` name the keys of a given command
+line (from the key positions, or `numkeys` for the scripts, functions,
+`LMPOP`, `BLMPOP` and `SINTERCARD`), which cluster clients ask before
+`EVAL_RO` and `FCALL`. The sections after this one describe each group.
 
 | Group | Commands |
 |---|---|

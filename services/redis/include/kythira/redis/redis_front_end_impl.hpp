@@ -2288,6 +2288,35 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
             }
             return w.map(out);
         }
+        if ((sub == "GETKEYS" || sub == "GETKEYSANDFLAGS") && cmd._argv.size() >= 3) {
+            // The keys a command names, as Redis finds them: redis-py's
+            // cluster client asks before EVAL_RO and FCALL to pick a node.
+            const std::span<const std::string> target(cmd._argv.begin() + 2, cmd._argv.end());
+            const auto* c = lookup(target[0]);
+            if (c == nullptr) {
+                return w.error("ERR Invalid command specified");
+            }
+            const auto n = static_cast<std::int64_t>(target.size());
+            if ((c->arity > 0 && n != c->arity) || (c->arity < 0 && n < -c->arity)) {
+                return w.error("ERR Invalid number of arguments specified for command");
+            }
+            const auto keys = redis_cluster::command_keys(*c, target);
+            if (keys.empty()) {
+                return w.error("ERR The command has no key arguments");
+            }
+            const bool ro = (c->flags & redis_command_flag::readonly) != 0U;
+            std::vector<std::string> out;
+            for (const auto k : keys) {
+                if (sub == "GETKEYS") {
+                    out.push_back(w.bulk(k));
+                } else {
+                    out.push_back(
+                        w.array({w.bulk(k), w.array({w.simple_string(ro ? "RO" : "RW"),
+                                                     w.simple_string(ro ? "ACCESS" : "UPDATE")})}));
+                }
+            }
+            return w.array(out);
+        }
         return w.error("ERR unknown subcommand '" + cmd._argv[1] + "'. Try COMMAND HELP.");
     }
     std::vector<std::string> out;
