@@ -128,7 +128,7 @@
       "Resource": "*",
       "Condition": {
         "StringEquals": {
-          "ec2:CreateAction": ["RunInstances", "CreateSecurityGroup"]
+          "ec2:CreateAction": ["RunInstances", "CreateSecurityGroup", "CreateVpcEndpoint"]
         }
       }
     },
