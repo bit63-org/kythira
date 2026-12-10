@@ -247,6 +247,49 @@ BOOST_AUTO_TEST_CASE(rules_are_named_and_gaps_name_their_task) {
     BOOST_TEST((ids == expected));
 }
 
+// The AWS-only rules cover what the serverless recordings showed and nothing
+// broader: a KEYS that AWS refused may be served, but an error the gateway
+// gives where AWS answered is still a difference, and the unknown-command
+// wording is allowed only when both sides refuse the same command.
+BOOST_AUTO_TEST_CASE(aws_rules_cover_only_what_aws_does_differently) {
+    std::set<std::string> ids;
+    for (const auto& r : diff::aws_rules()) {
+        BOOST_TEST(ids.insert(r.id).second, "duplicate rule " << r.id);
+        BOOST_TEST(r.id.front() == 'A');
+        BOOST_TEST(!r.description.empty());
+    }
+    const std::set<std::string> expected{"A1", "A2"};
+    BOOST_TEST((ids == expected));
+
+    auto err = [](std::string t) {
+        diff::reply r;
+        r.kind = diff::reply_kind::error;
+        r.text = std::move(t);
+        return r;
+    };
+    diff::reply list;
+    list.kind = diff::reply_kind::array;
+    const auto aws_keys = err("ERR unknown command 'keys', with args beginning with: *:{s1}");
+    BOOST_TEST(
+        diff::classify(cmd({"KEYS", "*:{s1}"}), aws_keys, std::nullopt, list, diff::aws_rules())
+            .rule == "A1");
+    BOOST_TEST((diff::classify(cmd({"KEYS", "*:{s1}"}), aws_keys, std::nullopt, list).result ==
+                diff::outcome::differs));
+    BOOST_TEST((diff::classify(cmd({"KEYS", "*:{s1}"}), list, std::nullopt,
+                               err("ERR unknown command 'KEYS'"), diff::aws_rules())
+                    .result == diff::outcome::differs));
+
+    const auto aws_nope = err("ERR unknown command 'kydiffnope', with args beginning with: a:{s2}");
+    const auto gw_nope =
+        err("ERR unknown command 'KYDIFFNOPE', with args beginning with: 'a:{s2}' ");
+    BOOST_TEST(diff::classify(cmd({"KYDIFFNOPE", "a:{s2}"}), aws_nope, std::nullopt, gw_nope,
+                              diff::aws_rules())
+                   .rule == "A2");
+    BOOST_TEST((diff::classify(cmd({"GET", "a"}), err("ERR unknown command 'get'"), std::nullopt,
+                               err("WRONGTYPE Operation"), diff::aws_rules())
+                    .result == diff::outcome::differs));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(recordings)

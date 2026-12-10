@@ -1253,6 +1253,16 @@ inline auto upper(std::string_view s) -> std::string {
     return out;
 }
 
+inline auto lower(std::string_view s) -> std::string {
+    std::string out(s);
+    for (auto& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
 /// Sorted copy of an aggregate's items (pairs kept together for maps).
 inline auto unordered(const reply& r) -> reply {
     reply out = r;
@@ -1406,6 +1416,36 @@ inline auto rules() -> const std::vector<rule>& {
                  return false;
              }
              return detail::unordered(e) == detail::unordered(a);
+         }},
+    };
+    return table;
+}
+
+/// What AWS itself does differently from open-source Redis and Valkey,
+/// applied only when replaying the AWS recordings (recs/aws/). These are not
+/// rows of the gateway's difference table: they say where the recorded AWS
+/// answer is not a Redis answer, so the gateway is right to answer otherwise.
+/// Each was first seen in a recording; the run is named in `reference`.
+inline auto aws_rules() -> const std::vector<rule>& {
+    static const std::vector<rule> table{
+        {"A1", "ElastiCache Serverless, run 48552291154",
+         "ElastiCache Serverless does not offer KEYS or OBJECT and answers them with its "
+         "unknown-command error; the gateway serves both",
+         [](const command& c, const reply& e, const reply& a) {
+             const auto name = detail::upper(c.argv.front());
+             return (name == "KEYS" || name == "OBJECT") && e.kind == reply_kind::error &&
+                    a.kind != reply_kind::error &&
+                    e.text.starts_with("ERR unknown command '" + detail::lower(c.argv.front()) +
+                                       "'");
+         }},
+        {"A2", "ElastiCache Serverless, run 48552291154",
+         "ElastiCache Serverless words the unknown-command error its own way (the name in "
+         "lower case, the arguments unquoted); the gateway words it as Redis 7.2 does",
+         [](const command& c, const reply& e, const reply& a) {
+             const auto quoted = "ERR unknown command '" + detail::lower(c.argv.front()) + "'";
+             return e.kind == reply_kind::error && a.kind == reply_kind::error &&
+                    e.text.starts_with(quoted) &&
+                    detail::lower(a.text).starts_with(detail::lower(quoted));
          }},
     };
     return table;
