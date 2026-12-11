@@ -1,0 +1,12 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Test fixture for compose.yml. "ops" is the differential suite's admin
+# user (../differential/acl.txt), secret "ops-secret". "reader" shares that
+# secret and has the access string the AWS interop bundle gives its reader
+# user on ElastiCache cluster mode and MemoryDB
+# (../../aws-interop/run.sh), for phase2_check.py's --reader-user probes.
+# ops also has every channel, as the bundle's app users do (&*): the
+# library suites and phase 2's pub/sub checks subscribe.
+user ops pbkdf2-sha256$10000$S7/6htTEmS3NS+ziEjosWw==$T2tgLLRkSNWJDvgv1qLlIoMHGjIrYAEHtIX6Zuyw4DY= admin * allchannels
+user reader pbkdf2-sha256$10000$S7/6htTEmS3NS+ziEjosWw==$T2tgLLRkSNWJDvgv1qLlIoMHGjIrYAEHtIX6Zuyw4DY= none on ~ro:* -@all +@read +@connection

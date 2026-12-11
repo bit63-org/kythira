@@ -64,8 +64,13 @@ COPY services/redis/docker/clients/redis-py.txt \
      services/redis/docker/clients/redis-py-cluster.txt \
      services/redis/docker/clients/phase2_check.py \
      services/redis/docker/clients/interop-library.lua \
+     services/redis/docker/clients/phase2_compare.py \
+     services/redis/docker/clients/phase2-expected.txt \
      services/redis/docker/clients/run.sh \
      /opt/kythira/
+# The AWS interop bundle's phase2_check.py answers, which the phase2 suite
+# compares Kythira's with.
+COPY services/redis/tests/differential/recs/aws/phase2/ /opt/kythira/aws-phase2/
 RUN chmod 0755 /opt/kythira/run.sh
 
 ENTRYPOINT ["/opt/kythira/run.sh"]

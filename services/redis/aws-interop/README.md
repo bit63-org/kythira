@@ -105,5 +105,16 @@ PW=ops-secret python3 services/redis/docker/clients/phase2_check.py \
 
 Pass that directory as `KYTHIRA_PHASE2_RESULTS` to `run.sh` (or run
 `aws_helpers.py compare-phase2 <run>/phase2 kythira-phase2` on a
-downloaded artifact). Recording these answers into `recs/aws/` and
-replaying them in CI follows once the phase 2 commands are on main.
+downloaded artifact).
+
+CI does this on every Redis Module run. The answers of run 48552291154
+(2026-12-10) are in `services/redis/tests/differential/recs/aws/phase2/`,
+and `client_suites_test.cpp`'s `phase2_answers_match_aws` case starts the
+three-gateway cluster with `KYTHIRA_REDIS_CLUSTER_MODE=on` (over the
+ordered keyspace) and runs the client image's `phase2` suite:
+`phase2_check.py --cluster --reader-user reader`, then `phase2_compare.py`, which fails the job when Kythira answers
+a check unlike every AWS target and the difference is not listed in
+`services/redis/docker/clients/phase2-expected.txt`. Its rules (one value
+per cluster node, error text without case, topology held to slot coverage
+and state, commands every AWS target blocks) are in its docstring. After a
+new run, copy its `phase2/*.json` over the recorded ones.
