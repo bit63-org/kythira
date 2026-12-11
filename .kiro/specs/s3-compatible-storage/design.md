@@ -155,6 +155,7 @@ the chunk is local.
 | Handlers | `s3_service.hpp` | per operation family |
 | Authorizer glue | `s3_actions.hpp`, `s3_access.hpp` | actions, policies, ownership, BPA |
 | Placement | `s3_placement.hpp`, `s3_placement_mover.hpp` | map, rendezvous, view, move, repair |
+| Migration | `s3_migration.hpp` | admin calls: placement switch, evacuate |
 | Workers | `s3_lifecycle.hpp`, `s3_notifications.hpp`, `s3_replication.hpp`, `s3_sweeps.hpp` | |
 | Daemon | `cmd/s3_gateway_node/` | roles, TLS, endpoints |
 
