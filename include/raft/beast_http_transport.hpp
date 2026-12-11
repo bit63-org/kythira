@@ -53,6 +53,7 @@
 /// backend's default continuation affinity.
 
 #include <raft/types.hpp>
+#include <raft/file_stamp.hpp>
 #include <raft/bounded_resolver.hpp>
 #include <raft/network.hpp>
 #include <raft/http_exceptions.hpp>
@@ -868,8 +869,8 @@ public:
     auto reload_tls_material() -> void;
 
     /// @brief Starts a background thread that polls `client_cert_path`'s
-    ///     mtime every `poll_interval` and calls `reload_tls_material()`
-    ///     when it has changed.
+    ///     stamp (mtime, inode, size) every `poll_interval` and calls
+    ///     `reload_tls_material()` when it has changed.
     auto enable_auto_reload(std::chrono::seconds poll_interval) -> void;
 
     /// @brief Stops the auto-reload background thread cleanly (joined, not
@@ -1023,7 +1024,7 @@ private:
     std::vector<std::weak_ptr<beast_detail::beast_connection>> _all_connections;
     std::uint64_t _tls_generation{0};
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     // Tracks RPCs with a live connect/handshake/send/read still in flight on
     // an io_context worker thread, so the destructor can wait for all of
@@ -1186,7 +1187,7 @@ public:
     ///     previous, still-valid material.
     auto reload_tls_material() -> void;
 
-    /// @brief Starts a background thread that polls `ssl_cert_path`'s mtime
+    /// @brief Starts a background thread that polls `ssl_cert_path`'s stamp
     ///     every `poll_interval` and calls `reload_tls_material()` when it
     ///     has changed. A failed automatic reload is reported via
     ///     `metrics_type` and does not stop the poll loop.
@@ -1351,7 +1352,7 @@ private:
     std::condition_variable _drain_cv;
     std::mutex _mutex;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     auto validate_certificate_files() const -> void;
     auto load_server_certificates() -> void;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <raft/types.hpp>
+#include <raft/file_stamp.hpp>
 #include <raft/network.hpp>
 #include <raft/http_exceptions.hpp>
 #include <raft/metrics.hpp>
@@ -274,8 +275,9 @@ public:
     /// (Requirement 16.4: established sessions are never forcibly dropped).
     auto reload_tls_material() -> void;
 
-    /// Starts a background thread that polls `client_cert_path`'s mtime every
-    /// `poll_interval` and calls `reload_tls_material()` when it has changed.
+    /// Starts a background thread that polls `client_cert_path`'s stamp
+    /// (mtime, inode, size) every `poll_interval` and calls
+    /// `reload_tls_material()` when it has changed.
     auto enable_auto_reload(std::chrono::seconds poll_interval) -> void;
 
     /// Stops the auto-reload background thread cleanly (joined, not detached).
@@ -319,7 +321,7 @@ private:
     metrics_type _metrics;
     mutable std::mutex _mutex;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     // Helper methods
     auto get_base_url(const NodeId& node_id) const -> std::string;
@@ -488,8 +490,9 @@ public:
     /// previous, still-valid material. Requires `enable_ssl` and a running server.
     auto reload_tls_material() -> void;
 
-    /// Starts a background thread that polls `ssl_cert_path`'s mtime every
-    /// `poll_interval` and calls `reload_tls_material()` when it has changed
+    /// Starts a background thread that polls `ssl_cert_path`'s stamp
+    /// (mtime, inode, size) every `poll_interval` and calls
+    /// `reload_tls_material()` when it has changed
     /// since the last successful reload. A failed automatic reload is reported
     /// via `metrics_type` and does not stop the poll loop.
     auto enable_auto_reload(std::chrono::seconds poll_interval) -> void;
@@ -537,7 +540,7 @@ private:
     std::atomic<bool> _running{false};
     mutable std::mutex _mutex;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     // Helper methods
     auto setup_endpoints(httplib::Server& server) -> void;
