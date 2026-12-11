@@ -1,0 +1,212 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: TU inventory (throwaway)
+
+# Cold per-translation-unit compile time and peak RSS for every TU in the
+# ci_full_defconfig tree, for .kiro/specs/heavy-translation-unit-split/
+# task 1 and .kiro/specs/shared-raft-instantiations/ task 1. Lives on the
+# measurement branch only and never reaches main.
+#
+# Three legs, as task 1 asks: clang++-18 and g++-14 on the Folly backend,
+# g++-13 on stdexec (the leg with the largest RSS). Each leg's compile edges
+# are dealt round-robin into six shards, one GitHub-hosted x64 runner each
+# (4 vCPU, 16 GiB + 24 GiB swap), so a cold leg finishes inside the hosted
+# 6-hour job limit and every TU runs on the same runner class. No compiler
+# cache (launcher none) and nothing is linked: only compile edges are built.
+#
+# scripts/tu-inventory/timed-compiler.sh is the compiler; it logs each
+# TU's wall time, CPU time and exact peak RSS, and adds -ftime-trace on
+# clang. Because the RSS is per process, the build keeps its usual -j and
+# heavy_tu pool instead of the -j1 the design suggested for clean readings.
+
+on:
+  push:
+    branches: [claude/project-thread-kckph0-tu-inventory]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tu-inventory-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shard:
+    name: ${{ matrix.leg }} shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        leg: [clang18, gcc14, gcc13-stdexec]
+        shard: [0, 1, 2, 3, 4, 5]
+        include:
+          - leg: clang18
+            compiler: clang++-18
+            vcpkg_cc: clang-18
+            vcpkg_cxx: clang++-18
+            backend: folly
+            jobs: 4
+          - leg: gcc14
+            compiler: g++-14
+            vcpkg_cc: gcc-14
+            vcpkg_cxx: g++-14
+            backend: folly
+            jobs: 3
+          - leg: gcc13-stdexec
+            compiler: g++-13
+            vcpkg_cc: ""
+            vcpkg_cxx: ""
+            backend: stdexec
+            jobs: 3
+    env:
+      SHARDS: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swap headroom
+        uses: ./.github/actions/hosted-swap
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for _ in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 g++-14 clang-18 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold time \
+                 python3-jwt python3-cryptography; then
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+
+      - name: Install kconfiglib
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Same key as ci.yml, so main's entry restores; restore-only so this
+      # branch never writes one.
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc${{ matrix.vcpkg_cxx && format('-{0}', matrix.vcpkg_cxx) || '' }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+        run: |
+          if [ -n "${{ matrix.vcpkg_cxx }}" ]; then
+            export CC="${{ matrix.vcpkg_cc }}"
+            export CXX="${{ matrix.vcpkg_cxx }}"
+            case "$CXX" in
+              clang*) export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state" ;;
+            esac
+          fi
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
+
+      - name: Compiler wrapper
+        run: |
+          mkdir -p "$RUNNER_TEMP/tu-bin"
+          wrapper="$RUNNER_TEMP/tu-bin/${{ matrix.compiler }}"
+          printf '#!/bin/sh\nexec %s %s %s "$@"\n' \
+            "$GITHUB_WORKSPACE/scripts/tu-inventory/timed-compiler.sh" \
+            "$(command -v ${{ matrix.compiler }})" "$RUNNER_TEMP/tu.log" > "$wrapper"
+          chmod +x "$wrapper"
+          echo "TU_CXX=$wrapper" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$TU_CXX" \
+            -DKYTHIRA_DEFAULT_FUTURE_BACKEND=${{ matrix.backend }} \
+            -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=none \
+            -DKYTHIRA_LINKER=mold \
+            -DKYTHIRA_TEST_TIMEOUT_SCALE=4 \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          # The configure's compiler probes are not TUs of the tree.
+          rm -f "$RUNNER_TEMP/tu.log"
+
+      - name: Pick this shard
+        run: scripts/tu-inventory/shard.py build ${{ matrix.shard }} "$SHARDS" out
+
+      - name: Compile this shard
+        run: |
+          set -uo pipefail
+          scripts/sample-build-memory.sh 30 &
+          sampler=$!
+          start=$(date +%s)
+          xargs -a out/objects.txt ninja -C build -k 0 -j${{ matrix.jobs }} || echo "::warning::some compiles failed"
+          echo "compile wall $(( $(date +%s) - start )) s" | tee out/wall.txt
+          kill "$sampler" || true
+          cp "$RUNNER_TEMP/tu.log" out/tu.log || true
+          cp build/.ninja_log out/ninja_log || true
+
+      - name: Summarize time traces
+        if: always() && startsWith(matrix.compiler, 'clang')
+        run: scripts/tu-inventory/summarize-trace.py build out/objects.txt out/traces.jsonl
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tu-${{ matrix.leg }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+
+  report:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: art
+          pattern: tu-*
+      - name: Report
+        run: |
+          scripts/tu-inventory/report.py art report
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tu-inventory-report
+          path: report/
+          retention-days: 30
