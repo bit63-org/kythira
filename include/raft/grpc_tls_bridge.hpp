@@ -385,7 +385,7 @@ public:
         }
         _bridge =
             std::make_unique<grpc_tls_bridge>(r, require_peer_cert, refresh_interval, *current);
-        _loaded_mtimes = file_mtimes();
+        _loaded_stamps = file_stamps();
         if (_source->self_refreshing()) {
             _subscription = _source->subscribe(
                 [this](std::shared_ptr<const tls_material> m, std::uint64_t gen) {
@@ -425,7 +425,7 @@ public:
             _emit("succeeded", 0);
             return;
         }
-        auto before = file_mtimes();
+        auto before = file_stamps();
         try {
             _source->refresh();
         } catch (const std::exception& e) {
@@ -434,7 +434,7 @@ public:
         }
         apply(*_source->current(), _source->generation());
         std::lock_guard<std::mutex> lock(_reload_mutex);
-        _loaded_mtimes = before;
+        _loaded_stamps = before;
     }
 
     /// @brief Polls the certificate files and reloads when one changes.
@@ -466,7 +466,7 @@ public:
                 bool changed = false;
                 {
                     std::lock_guard<std::mutex> lock(_reload_mutex);
-                    changed = file_mtimes() != _loaded_mtimes;
+                    changed = file_stamps() != _loaded_stamps;
                 }
                 if (!changed) {
                     continue;
@@ -475,7 +475,7 @@ public:
                     reload();
                 } catch (const std::exception&) {
                     // Emitted as failed; retried at the next poll because the
-                    // recorded mtimes did not move.
+                    // recorded stamps did not move.
                 }
             }
         });
@@ -561,10 +561,13 @@ private:
         _emit("succeeded", generation);
     }
 
-    using mtime_list = std::vector<std::optional<std::filesystem::file_time_type>>;
+    using stamp_list = std::vector<std::optional<tls_material_detail::file_stamp>>;
 
-    [[nodiscard]] auto file_mtimes() const -> mtime_list {
-        mtime_list out;
+    // Each file's mtime, inode and size (see tls_material_detail::file_stamp).
+    // An mtime alone misses a replacement that lands in the same kernel tick
+    // as the previous one, which on tmpfs left auto-reload blind for good.
+    [[nodiscard]] auto file_stamps() const -> stamp_list {
+        stamp_list out;
         if (!_file_backed) {
             return out;
         }
@@ -574,9 +577,7 @@ private:
             if (p->empty()) {
                 continue;
             }
-            std::error_code ec;
-            auto t = std::filesystem::last_write_time(*p, ec);
-            out.push_back(ec ? std::nullopt : std::optional(t));
+            out.push_back(tls_material_detail::stamp_of(*p));
         }
         return out;
     }
@@ -587,7 +588,7 @@ private:
     std::shared_ptr<tls_material_source> _source;
     std::unique_ptr<grpc_tls_bridge> _bridge;
     std::mutex _reload_mutex;
-    mtime_list _loaded_mtimes;  // Guarded by _reload_mutex.
+    stamp_list _loaded_stamps;  // Guarded by _reload_mutex.
     tls_material_source::subscription _subscription;
     std::jthread _poll_thread;
 };
