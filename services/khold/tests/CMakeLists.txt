@@ -10,6 +10,9 @@
 # exists in a module-off build.
 
 include(kythira_test_helpers)
+# Test targets here compile at KYTHIRA_TEST_OPTIMIZATION's level, and so
+# does every directory below this one (cmake/kythira_test_optimization.cmake).
+kythira_apply_test_optimization()
 
 # Task 1: khold_node links and runs.
 add_test(NAME khold_node_self_test COMMAND khold_node --self-test)

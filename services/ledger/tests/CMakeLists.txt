@@ -4,6 +4,9 @@
 # The ledger module's tests (.kiro/specs/verifiable-ledger/).
 
 include(kythira_test_helpers)
+# Test targets here compile at KYTHIRA_TEST_OPTIMIZATION's level, and so
+# does every directory below this one (cmake/kythira_test_optimization.cmake).
+kythira_apply_test_optimization()
 
 # add_raft_completion_test plus the module's headers. Binaries and working
 # directories go to build/tests/, which the coverage job collects test

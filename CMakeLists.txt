@@ -17,6 +17,13 @@ include(cmake/TestReports.cmake)
 # services/ can include(kythira_test_helpers) without naming core's tree.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+# KYTHIRA_TEST_OPTIMIZATION: the optimisation level of test targets only
+# (.kiro/specs/test-optimization-level/). Included before any
+# add_subdirectory() so every directory starts from these Release flags;
+# kythira_finish_test_optimization() at the end of this file checks that
+# nothing outside the test directories changed.
+include(kythira_test_optimization)
+
 # C++23 standard required
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -3034,3 +3041,7 @@ else()
 endif()
 
 kythira_attach_test_reports()
+
+# Last: performance/benchmark tests keep the Release level, and configure
+# fails if KYTHIRA_TEST_OPTIMIZATION reached a directory that ships.
+kythira_finish_test_optimization()
