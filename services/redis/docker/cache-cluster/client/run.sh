@@ -232,17 +232,27 @@ metric() {
 #
 # A 503 is the cache's "retry" answer (no leader here, or the proposal or
 # commit did not go through), and sccache, vcpkg and rclone all retry it,
-# so this does too, up to KYTHIRA_PUT_ATTEMPTS times with a short pause.
-# The cell still reports every first answer, so refusals stay visible.
+# so this does too: up to KYTHIRA_PUT_ATTEMPTS times (default 6), backing
+# off exponentially from 0.25 s and doubling to at most 4 s, so the last
+# attempt comes about 8 s after the first. A short fixed pause was not
+# enough: a leader election on a loaded CI runner outlasted the old 2 s
+# window, and a few PUTs per run ran out of attempts while the group had
+# no leader (put_no_leader and put_commit_refused in the refusal line).
+# Each pause gets up to a quarter more at random, so writers refused
+# together do not all come back in the same instant. The cell still
+# reports every first answer, so refusals stay visible.
 matrix_put() {
-    local attempt code codes=""
-    for ((attempt = 1; attempt <= ${KYTHIRA_PUT_ATTEMPTS:-4}; attempt++)); do
+    local attempt code codes="" delay_ms=250
+    for ((attempt = 1; attempt <= ${KYTHIRA_PUT_ATTEMPTS:-6}; attempt++)); do
+        if ((attempt > 1)); then
+            sleep "$(awk -v ms="$((delay_ms + RANDOM % (delay_ms / 4 + 1)))" 'BEGIN{printf "%.3f", ms / 1000}')"
+            ((delay_ms = delay_ms * 2 > 4000 ? 4000 : delay_ms * 2))
+        fi
         code=$(head -c "$2" /dev/urandom |
             curl -sS -o /dev/null -w '%{http_code}' -u "${user}:${password}" -T - "$1/$3" \
                 2>/dev/null) || code=000
         codes="${codes:+${codes} }${code}"
         [[ "$code" == 503 ]] || break
-        sleep "0.$((RANDOM % 5 + 1))"
     done
     echo "$codes"
 }
