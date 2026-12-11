@@ -1,8 +1,8 @@
 # Implementation Plan — Optimisation Level for Test Executables
 
-## Status: 0/6 tasks complete
+## Status: 1/6 tasks complete
 
-**Last Updated**: December 4, 2026 (spec written).
+**Last Updated**: December 11, 2026 (task 1, the knob).
 
 ## Overview
 
@@ -35,7 +35,7 @@ Reference material to read before starting:
 
 ## Tasks
 
-- [ ] 1. The knob (Requirement 2, 3.1)
+- [x] 1. The knob (Requirement 2, 3.1)
   - `KYTHIRA_TEST_OPTIMIZATION` cache variable; `kythira_apply_test_optimization()`
     and `kythira_keep_release_opt()` in `cmake/kythira_test_helpers.cmake`;
     called from `tests/` and every `services/*/tests/`.
@@ -44,6 +44,36 @@ Reference material to read before starting:
   - Diff `compile_commands.json` for `default` (identical) and `O1` (only
     test directories change, `-DNDEBUG` everywhere).
   - _Requirements: 2.1-2.5, 3.1, 4.3_
+  - Done December 11, 2026 in `cmake/kythira_test_optimization.cmake`
+    (included by the top-level `CMakeLists.txt` and by
+    `kythira_test_helpers.cmake`), called first in `tests/` and in all 13
+    `services/*/tests/`; their `docker/` subdirectories inherit it.
+    Differences from the design:
+    - The benchmark opt-back runs once, at the end of the top-level
+      `CMakeLists.txt` (`kythira_finish_test_optimization()`), over every
+      test directory's tests labelled `performance` or `benchmark`, instead
+      of inside each registering helper: those labels are set by
+      `set_tests_properties()` in dozens of places, not by one helper.
+    - An opted-back target sets `DISABLE_PRECOMPILE_HEADERS`: g++-13
+      rejects a PCH built at another -O level (`-Winvalid-pch`, "differing
+      settings of '-munroll-only-small-loops'"), and CMake 3.28 cannot
+      unset `PRECOMPILE_HEADERS_REUSE_FROM` once set.
+    - The leak check looks for the test level in non-test directories
+      rather than any flag difference, so a directory with a deliberate
+      flag change of its own would not fail every configure.
+    - The configure check also fails a test directory that defines targets
+      but did not get the level (a new `services/<svc>/tests/` that forgot
+      the call).
+    - `cmd/kythira_node`'s `kythira_node_cluster_test` is a test defined
+      outside the test directories and stays at the Release level.
+    - Checked on a model tree (top-level, `src/`, `tests/` with a shared PCH,
+      a `tests/` subdirectory, `services/foo/{src,tests}`): `default`
+      gives byte-identical compile commands, `O1`/`O2` change only test
+      directories and keep `-DNDEBUG`, a `performance` test gets `-O3` and
+      no PCH, Debug is untouched, `O0` is refused, and a leak or a missed
+      test directory fails configure. The same `compile_commands.json` diff
+      on the real tree runs in task 2's workflow, which configures it
+      anyway.
 
 - [ ] 2. Measure (Requirement 1)
   - Throwaway `test-opt-measure.yml` on a scratch branch; six cold builds

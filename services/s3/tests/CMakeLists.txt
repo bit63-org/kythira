@@ -10,6 +10,9 @@
 # build.
 
 include(kythira_test_helpers)
+# Test targets here compile at KYTHIRA_TEST_OPTIMIZATION's level, and so
+# does every directory below this one (cmake/kythira_test_optimization.cmake).
+kythira_apply_test_optimization()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # The module root, set by ../CMakeLists.txt.
