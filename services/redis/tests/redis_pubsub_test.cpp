@@ -547,6 +547,10 @@ BOOST_AUTO_TEST_CASE(resp3_subscribers_get_pushes_and_run_any_command,
     // RESP3 tells pushes from replies, so the connection is not restricted.
     BOOST_CHECK_EQUAL(sub->call({"SET", "k", "v"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(sub->call({"GET", "k"}), bulk("v"));
+    // NUMSUB stays a flat array in RESP3, as in Redis (redis-py's cluster
+    // client merges the pairs and fails on a map).
+    BOOST_CHECK_EQUAL(sub->call({"PUBSUB", "NUMSUB", "events", "none"}),
+                      arr({bulk("events"), ":1\r\n", bulk("none"), ":0\r\n"}));
     auto publisher = c.client(3);
     BOOST_CHECK_EQUAL(publisher->call({"PUBLISH", "events", "e1"}), ":0\r\n");
     BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
@@ -746,6 +750,13 @@ BOOST_AUTO_TEST_CASE(config_set_turns_keyspace_events_on_cluster_wide,
     BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "notify-keyspace-events"}),
                       arr({bulk("notify-keyspace-events"), bulk("")}));
     BOOST_CHECK_EQUAL(ops->call({"CONFIG", "GET", "nomatch*"}), "*0\r\n");
+    {
+        // RESP3: a map of name to value, the name written once.
+        auto r3 = c.client(1, "ops");
+        BOOST_REQUIRE(r3->call({"HELLO", "3"}).rfind('%', 0) == 0);
+        BOOST_CHECK_EQUAL(r3->call({"CONFIG", "GET", "notify-keyspace-events"}),
+                          "%1\r\n" + bulk("notify-keyspace-events") + bulk(""));
+    }
     BOOST_CHECK_EQUAL(
         ops->call({"CONFIG", "SET", "notify-keyspace-events", "KEq"}),
         "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - "
