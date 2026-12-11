@@ -4,6 +4,7 @@
 #pragma once
 
 #include <raft/types.hpp>
+#include <raft/file_stamp.hpp>
 #include <raft/composite_node_id.hpp>
 #include <raft/future_default.hpp>
 #include <raft/coap_block_option.hpp>
@@ -477,8 +478,9 @@ public:
     /// serving (all-or-nothing).
     auto reload_tls_material() -> void;
 
-    /// Starts a background thread that polls cert_file's mtime every
-    /// poll_interval and calls reload_tls_material() when it has changed.
+    /// Starts a background thread that polls cert_file's stamp (mtime,
+    /// inode, size) every poll_interval and calls reload_tls_material() when
+    /// it has changed.
     auto enable_auto_reload(std::chrono::seconds poll_interval) -> void;
 
     /// Stops the auto-reload background thread cleanly (joined, not detached).
@@ -532,7 +534,7 @@ private:
     metrics_type _metrics;
     mutable logger_type _logger;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
     // The PEM bytes libcoap's PKI setup currently points into. libcoap reads
     // them on each new DTLS handshake, so a reload installs a fresh set and
     // retires (never frees) the old one: a handshake racing the reload may
@@ -903,8 +905,9 @@ public:
     /// the context or any existing DTLS association (Requirement 16.2).
     auto reload_tls_material() -> void;
 
-    /// Starts a background thread that polls cert_file's mtime every
-    /// poll_interval and calls reload_tls_material() when it has changed.
+    /// Starts a background thread that polls cert_file's stamp (mtime,
+    /// inode, size) every poll_interval and calls reload_tls_material() when
+    /// it has changed.
     auto enable_auto_reload(std::chrono::seconds poll_interval) -> void;
 
     /// Stops the auto-reload background thread cleanly (joined, not detached).
@@ -958,7 +961,7 @@ private:
     metrics_type _metrics;
     mutable logger_type _logger;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
     // The PEM bytes libcoap's PKI setup currently points into. libcoap reads
     // them on each new DTLS handshake, so a reload installs a fresh set and
     // retires (never frees) the old one: a handshake racing the reload may

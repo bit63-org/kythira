@@ -271,6 +271,36 @@ BOOST_AUTO_TEST_CASE(auto_reload_picks_up_file_change, *boost::unit_test::timeou
     server->stop();
 }
 
+// A rotation whose files keep the old mtime, as two atomic replacements in
+// the same kernel tick do on tmpfs, is still picked up: the poll compares the
+// certificate's inode and size too (raft/file_stamp.hpp). With an mtime-only
+// check this server never reloaded.
+BOOST_AUTO_TEST_CASE(auto_reload_picks_up_a_rotation_with_an_unchanged_mtime,
+                     *boost::unit_test::timeout(30)) {
+    ca_test_fixture fixture;
+    typename test_types::metrics_type metrics;
+    const std::uint16_t port = kythira::testing::free_port();
+    const auto& files = fixture.bootstrap_client("same-mtime", {"localhost"}, {"127.0.0.1"});
+    auto ca_cert_path = write_ca_file(fixture.root_certificate_pem());
+    auto server = make_server(files, ca_cert_path, port, metrics);
+    server->start();
+
+    server->enable_auto_reload(std::chrono::seconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto cert_mtime = std::filesystem::last_write_time(files.cert_path());
+    const auto key_mtime = std::filesystem::last_write_time(files.key_path());
+    (void)fixture.renew("same-mtime");
+    std::filesystem::last_write_time(files.cert_path(), cert_mtime);
+    std::filesystem::last_write_time(files.key_path(), key_mtime);
+    auto new_fingerprint = pem_file_fingerprint(files.cert_path());
+
+    BOOST_TEST(wait_for_presented(port, new_fingerprint, std::chrono::seconds(10)) ==
+               new_fingerprint);
+
+    server->disable_auto_reload();
+    server->stop();
+}
+
 // A failed automatic reload is reported through metrics rather than thrown or
 // swallowed, and the server keeps serving its previous material
 // (Requirement 16.7).

@@ -561,9 +561,9 @@ private:
         _emit("succeeded", generation);
     }
 
-    using stamp_list = std::vector<std::optional<tls_material_detail::file_stamp>>;
+    using stamp_list = std::vector<std::optional<file_stamp>>;
 
-    // Each file's mtime, inode and size (see tls_material_detail::file_stamp).
+    // Each file's mtime, inode and size (see raft/file_stamp.hpp).
     // An mtime alone misses a replacement that lands in the same kernel tick
     // as the previous one, which on tmpfs left auto-reload blind for good.
     [[nodiscard]] auto file_stamps() const -> stamp_list {
@@ -577,7 +577,7 @@ private:
             if (p->empty()) {
                 continue;
             }
-            out.push_back(tls_material_detail::stamp_of(*p));
+            out.push_back(file_stamp_of(*p));
         }
         return out;
     }
