@@ -1047,12 +1047,11 @@ auto proxygen_client<Types, NodeId>::enable_auto_reload(std::chrono::seconds pol
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.client_cert_path, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.client_cert_path);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception&) {
                     auto metric = _metrics;
                     metric.set_metric_name("proxygen_http.client.tls_reload.failed");
@@ -2077,7 +2076,7 @@ auto proxygen_server<Types, NodeId>::reload_tls_material() -> void {
     //
     //  1. It returns before the reload has happened, so a caller that
     //     rotates material and then retires the old files (or, in
-    //     enable_auto_reload's case, records _last_reloaded_cert_mtime as
+    //     enable_auto_reload's case, records _last_reloaded_cert_stamp as
     //     though the reload took effect) races the queued task. When the
     //     task finally runs, it re-reads a path whose file is already gone
     //     and logs "Failed to re-configure TLS ... will keep old config" --
@@ -2131,12 +2130,11 @@ auto proxygen_server<Types, NodeId>::enable_auto_reload(std::chrono::seconds pol
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.ssl_cert_path, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.ssl_cert_path);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception&) {
                     auto metric = _metrics;
                     metric.set_metric_name("proxygen_http.server.tls_reload.failed");
