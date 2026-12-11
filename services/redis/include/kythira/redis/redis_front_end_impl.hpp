@@ -2204,6 +2204,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_command(session& s, const re
                 flags.push_back(w.simple_string(flag_names[i]));
             }
         }
+        // Redis flags every pub/sub command `pubsub`, exactly the commands
+        // in the @pubsub category; redis-py's cluster client reads the flag
+        // to route PUBLISH by its channel (without it, "Missing key").
+        if ((c.acl_categories & redis_acl_category::pubsub) != 0U) {
+            flags.push_back(w.simple_string("pubsub"));
+        }
         std::vector<std::string> categories;
         for (std::size_t i = 0; i < category_names.size(); ++i) {
             if ((c.acl_categories & (1U << i)) != 0U) {
@@ -10539,12 +10545,16 @@ auto redis_front_end<Host, Logger, Metrics>::handle_pubsub(session& s, std::stri
             return s._writer.array(out);
         }
         if (sub == "NUMSUB" || sub == "SHARDNUMSUB") {
-            std::vector<std::pair<std::string, std::string>> out;
+            // A flat channel, count, channel, count array in RESP3 too, as
+            // Redis sends it: redis-py's cluster client merges the pairs and
+            // fails on a map.
+            std::vector<std::string> out;
             for (std::size_t i = 2; i < a.size(); ++i) {
                 const auto n = sub == "NUMSUB" ? _pubsub.numsub(a[i]) : _pubsub.shard_numsub(a[i]);
-                out.emplace_back(a[i], s._writer.integer(static_cast<std::int64_t>(n)));
+                out.push_back(s._writer.bulk(a[i]));
+                out.push_back(s._writer.integer(static_cast<std::int64_t>(n)));
             }
-            return s._writer.map(out);
+            return s._writer.array(out);
         }
         if (sub == "NUMPAT" && a.size() == 2) {
             return s._writer.integer(static_cast<std::int64_t>(_pubsub.numpat()));
@@ -11109,7 +11119,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_config(session& s, const res
         refresh_notify_flags(true);
         const auto value = redis_notify::format_flags(_notify_text_flags.load());
         if (s._writer.version() >= 3) {
-            return s._writer.map({{s._writer.bulk(name), s._writer.bulk(value)}});
+            return s._writer.map({{name, s._writer.bulk(value)}});
         }
         return s._writer.array({s._writer.bulk(name), s._writer.bulk(value)});
     }
