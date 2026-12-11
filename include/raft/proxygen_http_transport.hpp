@@ -40,6 +40,7 @@
 /// concepts sharing one name in the same namespace).
 
 #include <raft/types.hpp>
+#include <raft/file_stamp.hpp>
 #include <raft/network.hpp>
 #include <raft/http_exceptions.hpp>
 #include <raft/metrics.hpp>
@@ -712,7 +713,7 @@ private:
     std::unordered_map<NodeId, proxygen_detail::pooled_connection> _connections;
     std::vector<std::shared_ptr<folly::SSLContext>> _retired_ssl_contexts;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     auto validate_certificate_files() const -> void;
     auto build_ssl_context() -> std::shared_ptr<folly::SSLContext>;
@@ -979,7 +980,7 @@ private:
 
     std::mutex _mutex;
     std::jthread _auto_reload_thread;
-    std::filesystem::file_time_type _last_reloaded_cert_mtime{};
+    std::optional<file_stamp> _last_reloaded_cert_stamp;
 
     auto validate_certificate_files() const -> void;
     auto build_ssl_context_config() -> wangle::SSLContextConfig;

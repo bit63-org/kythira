@@ -1068,12 +1068,11 @@ auto cpp_httplib_client<Types, NodeId>::enable_auto_reload(std::chrono::seconds 
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.client_cert_path, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.client_cert_path);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception& e) {
                     auto metric = _metrics;
                     metric.set_metric_name("http.client.tls_reload.failed");
@@ -2135,12 +2134,11 @@ auto cpp_httplib_server<Types, NodeId>::enable_auto_reload(std::chrono::seconds 
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.ssl_cert_path, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.ssl_cert_path);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception& e) {
                     // A failed automatic reload is reported, not fatal: a rotation
                     // source that doesn't replace files atomically may transiently
