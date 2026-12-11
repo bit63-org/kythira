@@ -139,9 +139,20 @@ set_target_properties(redis_gateway_node PROPERTIES
 # EXCLUDE_FROM_ALL, so only that image's target pays for its compile.
 add_executable(redis_gateway_node_snapshot EXCLUDE_FROM_ALL ${_REDIS_GATEWAY_SOURCES})
 _kythira_redis_gateway_settings(redis_gateway_node_snapshot PRIVATE)
+# It carries the options Kconfig turns on by default as well (blocking
+# lists, scripts, replicated ACL, cluster mode and pub/sub), so the images
+# built from it serve the same commands a default build does: the client
+# suites' phase 2 case needs cluster mode, scripts and pub/sub. Each only
+# changes what is accepted (cluster mode and the catalog ACL stay off until
+# a node asks), so the chaos and differential suites see no difference.
 target_compile_definitions(redis_gateway_node_snapshot PRIVATE
     KYTHIRA_REDIS_GATEWAY_TRANSACTIONS
     KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION
+    KYTHIRA_REDIS_GATEWAY_BLOCKING
+    KYTHIRA_REDIS_GATEWAY_SCRIPTING
+    KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL
+    KYTHIRA_REDIS_GATEWAY_CLUSTER
+    KYTHIRA_REDIS_GATEWAY_PUBSUB
 )
 set_target_properties(redis_gateway_node_snapshot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

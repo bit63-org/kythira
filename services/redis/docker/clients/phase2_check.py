@@ -98,6 +98,9 @@ def error_code(exc):
         return "error:" + code + (" " + " ".join(words[:4]) if code == "ERR" else "")
     if isinstance(exc, redis.exceptions.ResponseError):
         return "error:ERR " + " ".join(words[:4])
+    # Not a server reply (a client-side failure): the type is the answer,
+    # and the message goes to the log, where it says what broke.
+    print(f"{type(exc).__name__}: {text}", file=sys.stderr)
     return "error:" + type(exc).__name__
 
 

@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# phase2_compare.py's list of checks Kythira answers unlike every AWS
+# target, one `<check>: <reason>` per line. Each line is a decision: a
+# difference nobody listed fails the client-suite job, and so does a line
+# whose check now matches.
+
+cluster.countkeysinslot: needs the slot keyspace (KYTHIRA_REDIS_KEYSPACE=slot); the phase 2 case runs the ordered keyspace, where a slot's keys are spread over every group
+acl.reader.whoami: Kythira answers ACL WHOAMI (and CAT and GENPASS) for every authenticated user; Redis and Valkey check acl|whoami's @slow category, so a -@all +@read +@connection user gets NOPERM. It only names the caller
+acl.cat_pubsub: Kythira's ACL rules treat a container command whole (PUBSUB), so ACL CAT lists it rather than pubsub|channels and its other subcommands

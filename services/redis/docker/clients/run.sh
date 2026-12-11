@@ -17,7 +17,12 @@
 #                           for the AWS interop bundle)
 #   KYTHIRA_CLIENT_SUITES   which to run (default "redis-py go-redis ioredis");
 #                           also redis-py-cluster, redis-py's cluster-mode
-#                           tests, against a cluster-mode endpoint
+#                           tests, against a cluster-mode endpoint, and
+#                           phase2, phase2_check.py against the cluster
+#                           and phase2_compare.py against the AWS answers
+#                           (client_suites_test.cpp runs it; the AWS bundle
+#                           runs phase2_check.py by itself)
+#   KYTHIRA_REDIS_READER    for phase2: the read-only user (default reader)
 #   KYTHIRA_REDIS_CLUSTER_NODES  for redis-py-cluster: how many nodes the
 #                           cluster has, primaries and replicas (redis-py
 #                           waits until it sees them all)
@@ -82,6 +87,24 @@ run_redis_py_cluster() {
         $ids
 }
 
+run_phase2() {
+    echo "== phase 2 checks against the AWS answers"
+    mkdir -p "$out/phase2"
+    tls_flag=""
+    [ "$tls" = 1 ] && tls_flag=--tls
+    # shellcheck disable=SC2086
+    KYTHIRA_PHASE2_PASSWORD="$password" /opt/redis-py-venv/bin/python \
+        "$lists/phase2_check.py" --cluster $tls_flag --host "$host" --port "$port" \
+        --user "$user" --password-env KYTHIRA_PHASE2_PASSWORD \
+        --reader-user "${KYTHIRA_REDIS_READER:-reader}" \
+        --out "$out/phase2/kythira.json" || return 1
+    python3 "$lists/phase2_compare.py" "$lists/aws-phase2" "$out/phase2/kythira.json" \
+        --expected "$lists/phase2-expected.txt" >"$out/phase2/compare.md"
+    status=$?
+    cat "$out/phase2/compare.md"
+    return $status
+}
+
 run_go_redis() {
     echo "== go-redis"
     cd /opt/go-redis || return 1
@@ -123,6 +146,7 @@ for suite in $suites; do
         redis-py-cluster) run_redis_py_cluster || failed="$failed $suite" ;;
         go-redis) run_go_redis || failed="$failed $suite" ;;
         ioredis) run_ioredis || failed="$failed $suite" ;;
+        phase2) run_phase2 || failed="$failed $suite" ;;
         *) echo "unknown suite '$suite'" >&2; failed="$failed $suite" ;;
     esac
 done

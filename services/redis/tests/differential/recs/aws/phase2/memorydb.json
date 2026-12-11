@@ -1,0 +1,253 @@
+{
+ "acl.cat": [
+  "admin",
+  "bitmap",
+  "blocking",
+  "connection",
+  "dangerous",
+  "fast",
+  "geo",
+  "hash",
+  "hyperloglog",
+  "json",
+  "keyspace",
+  "list",
+  "pubsub",
+  "read",
+  "scripting",
+  "search",
+  "set",
+  "slow",
+  "sortedset",
+  "stream",
+  "string",
+  "transaction",
+  "write"
+ ],
+ "acl.cat_pubsub": [
+  "psubscribe",
+  "publish",
+  "pubsub|channels",
+  "pubsub|numpat",
+  "pubsub|numsub",
+  "pubsub|shardchannels",
+  "pubsub|shardnumsub",
+  "punsubscribe",
+  "spublish",
+  "ssubscribe",
+  "subscribe",
+  "sunsubscribe",
+  "unsubscribe"
+ ],
+ "acl.deluser": "error:ERR unknown command 'ACL'",
+ "acl.dryrun": "OK",
+ "acl.reader.eval": "error:NOPERM",
+ "acl.reader.get_allowed": null,
+ "acl.reader.get_other_key": "error:NOPERM",
+ "acl.reader.publish": "error:NOPERM",
+ "acl.reader.set_allowed_key": "error:NOPERM",
+ "acl.reader.whoami": "error:NOPERM",
+ "acl.setuser": "error:ERR unknown command 'ACL'",
+ "acl.whoami": "kyt-ri-48552291154-app",
+ "cluster.countkeysinslot": true,
+ "cluster.info": {
+  "cluster_known_nodes": "1",
+  "cluster_size": "1",
+  "cluster_slots_assigned": "16384",
+  "cluster_slots_ok": "16384",
+  "cluster_state": "ok"
+ },
+ "cluster.keyslot": [
+  15495,
+  12182,
+  7752,
+  3443,
+  15257,
+  10595,
+  3300
+ ],
+ "cluster.moved": "one shard",
+ "cluster.myid_length": 40,
+ "cluster.nodes": {
+  "lines": 1,
+  "min_fields": 9,
+  "myself": 1
+ },
+ "cluster.shards": {
+  "node_shapes": [
+   [
+    {
+     "fields": [
+      "endpoint",
+      "health",
+      "hostname",
+      "id",
+      "ip",
+      "replication-offset",
+      "role",
+      "tls-port"
+     ],
+     "health": "online",
+     "role": "master"
+    }
+   ]
+  ],
+  "shards": 1,
+  "slots_covered": 16384
+ },
+ "cluster.slots": {
+  "covered": 16384,
+  "nodes_per_range": [
+   1
+  ],
+  "ranges": 1
+ },
+ "eval.call_wrong_type": "error:WRONGTYPE",
+ "eval.cjson": "[1,2,3]",
+ "eval.conversions": [
+  1,
+  "two",
+  3,
+  1,
+  null,
+  "after-false"
+ ],
+ "eval.cross_slot": "error:CROSSSLOT",
+ "eval.error_reply": "error:INTEROP",
+ "eval.integer_float": 42,
+ "eval.multi_key": [
+  "one",
+  "two"
+ ],
+ "eval.nested": [
+  1,
+  [
+   2,
+   [
+    3,
+    "x"
+   ]
+  ],
+  []
+ ],
+ "eval.no_writes_flag": "error:ERR Write commands are not",
+ "eval.pcall_wrong_type": [
+  "table",
+  "WRONGTYPE"
+ ],
+ "eval.sha1hex": "20b709614df333ac28adfaceb6fa2ebc772f8004",
+ "eval.status_reply": "FINE",
+ "eval.unknown_command": "error:ERR Unknown Redis command called",
+ "eval_ro.read": "three",
+ "eval_ro.write": "error:ERR Write commands are not",
+ "evalsha.multi_key": [
+  "three",
+  "four"
+ ],
+ "evalsha.unknown": "error:NOSCRIPT",
+ "fcall.after_delete": "error:ERR Function not found",
+ "fcall.conversions": [
+  1,
+  "two",
+  3,
+  1,
+  null,
+  "after-false"
+ ],
+ "fcall.counter": [
+  5,
+  3
+ ],
+ "fcall.fails": "error:INTEROP",
+ "fcall.hash_fill": 2,
+ "fcall.kv_set": "v1",
+ "fcall.unknown": "error:ERR Function not found",
+ "fcall.wrong_type": "error:WRONGTYPE",
+ "fcall_ro.kv_get": "v1",
+ "fcall_ro.kv_set": "error:ERR Can not execute a",
+ "function.delete": true,
+ "function.list": [
+  {
+   "engine": "LUA",
+   "functions": [
+    [
+     "conversions",
+     [
+      "no-writes"
+     ]
+    ],
+    [
+     "counter",
+     []
+    ],
+    [
+     "fails",
+     []
+    ],
+    [
+     "hash_fill",
+     []
+    ],
+    [
+     "kv_get",
+     [
+      "no-writes"
+     ]
+    ],
+    [
+     "kv_set",
+     []
+    ],
+    [
+     "wrong_type",
+     []
+    ]
+   ],
+   "library_name": "kythira_interop"
+  }
+ ],
+ "function.load": "kythira_interop",
+ "function.load_again": "error:ERR Library 'kythira_interop' already exists",
+ "notify.config_get": "error:ERR unknown command 'CONFIG', with",
+ "notify.config_set": "error:ERR unknown command 'CONFIG', with",
+ "notify.events": [],
+ "pubsub.fanout": [
+  {
+   "count": 50,
+   "in_order": true
+  },
+  {
+   "count": 50,
+   "in_order": true
+  },
+  {
+   "count": 50,
+   "in_order": true
+  }
+ ],
+ "pubsub.numsub": [
+  [
+   "fanout",
+   2
+  ]
+ ],
+ "pubsub.publish_counts": [
+  3
+ ],
+ "pubsub.sharded": {
+  "delivered_in_order": [
+   true,
+   true
+  ],
+  "spublish": [
+   2
+  ]
+ },
+ "readonly": true,
+ "readwrite": true,
+ "script.exists": [
+  true,
+  false
+ ],
+ "script.load_sha": "62d30bf90fd7a09bae1bb14637dd13e4324eff43"
+}

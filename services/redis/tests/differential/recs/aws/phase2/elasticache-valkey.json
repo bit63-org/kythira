@@ -1,0 +1,164 @@
+{
+ "acl.cat": [
+  "admin",
+  "bitmap",
+  "blocking",
+  "bloom",
+  "connection",
+  "dangerous",
+  "fast",
+  "geo",
+  "hash",
+  "hyperloglog",
+  "json",
+  "keyspace",
+  "list",
+  "pubsub",
+  "read",
+  "scripting",
+  "set",
+  "slow",
+  "sortedset",
+  "stream",
+  "string",
+  "transaction",
+  "write"
+ ],
+ "acl.cat_pubsub": [
+  "psubscribe",
+  "publish",
+  "pubsub|channels",
+  "pubsub|numpat",
+  "pubsub|numsub",
+  "pubsub|shardchannels",
+  "pubsub|shardnumsub",
+  "punsubscribe",
+  "spublish",
+  "ssubscribe",
+  "subscribe",
+  "sunsubscribe",
+  "unsubscribe"
+ ],
+ "acl.deluser": "error:ERR unknown subcommand 'deluser'. Try",
+ "acl.dryrun": "error:ERR unknown subcommand 'dryrun'. Try",
+ "acl.setuser": "error:ERR unknown subcommand 'setuser'. Try",
+ "acl.whoami": "app",
+ "cluster.countkeysinslot": true,
+ "cluster.info": {
+  "cluster_known_nodes": "2",
+  "cluster_size": "1",
+  "cluster_slots_assigned": "16384",
+  "cluster_slots_ok": "16384",
+  "cluster_state": "ok"
+ },
+ "cluster.keyslot": [
+  15495,
+  12182,
+  7752,
+  3443,
+  15257,
+  10595,
+  3300
+ ],
+ "cluster.moved": "one shard",
+ "cluster.myid_length": 40,
+ "cluster.nodes": {
+  "lines": 2,
+  "min_fields": 8,
+  "myself": 1
+ },
+ "cluster.shards": {
+  "node_shapes": [
+   [
+    {
+     "fields": [
+      "endpoint",
+      "health",
+      "hostname",
+      "id",
+      "ip",
+      "replication-offset",
+      "role",
+      "tls-port"
+     ],
+     "health": "online",
+     "role": "master"
+    },
+    {
+     "fields": [
+      "endpoint",
+      "health",
+      "hostname",
+      "id",
+      "ip",
+      "replication-offset",
+      "role",
+      "tls-port"
+     ],
+     "health": "online",
+     "role": "replica"
+    }
+   ]
+  ],
+  "shards": 1,
+  "slots_covered": 16384
+ },
+ "cluster.slots": {
+  "covered": 16384,
+  "nodes_per_range": [
+   2
+  ],
+  "ranges": 1
+ },
+ "eval.call_wrong_type": "error:WRONGTYPE",
+ "eval.cjson": "error:ERR Lua scripts without any",
+ "eval.conversions": "error:ERR Lua scripts without any",
+ "eval.cross_slot": "error:CROSSSLOT",
+ "eval.error_reply": "error:ERR Lua scripts without any",
+ "eval.integer_float": "error:ERR Lua scripts without any",
+ "eval.multi_key": [
+  "one",
+  "two"
+ ],
+ "eval.nested": "error:ERR Lua scripts without any",
+ "eval.no_writes_flag": "error:ERR Write commands are not",
+ "eval.pcall_wrong_type": [
+  "table",
+  "WRONGTYPE"
+ ],
+ "eval.sha1hex": "error:ERR Lua scripts without any",
+ "eval.status_reply": "error:ERR Lua scripts without any",
+ "eval.unknown_command": "error:ERR Lua scripts without any",
+ "eval_ro.read": "three",
+ "eval_ro.write": "error:ERR Write commands are not",
+ "evalsha.multi_key": [
+  "three",
+  "four"
+ ],
+ "evalsha.unknown": "error:ERR Lua scripts without any",
+ "fcall.after_delete": "error:FCALL",
+ "fcall.conversions": "error:FCALL",
+ "fcall.counter": "error:FCALL",
+ "fcall.fails": "error:FCALL",
+ "fcall.hash_fill": "error:FCALL",
+ "fcall.kv_set": "error:FCALL",
+ "fcall.unknown": "error:FCALL",
+ "fcall.wrong_type": "error:FCALL",
+ "fcall_ro.kv_get": "error:FCALL_RO",
+ "fcall_ro.kv_set": "error:FCALL_RO",
+ "function.delete": "error:ERR unknown command 'function', with",
+ "function.list": "error:ERR unknown command 'function', with",
+ "function.load": "error:ERR unknown command 'function', with",
+ "function.load_again": "error:ERR unknown command 'function', with",
+ "notify.config_get": "error:ERR unknown command 'config', with",
+ "notify.config_set": "error:ERR unknown command 'config', with",
+ "notify.events": "error:ERR unknown command 'psubscribe', with",
+ "pubsub.aborted": "error:ERR unknown command 'psubscribe', with",
+ "readonly": true,
+ "readwrite": true,
+ "script.exists": [
+  true,
+  false
+ ],
+ "script.load_sha": "62d30bf90fd7a09bae1bb14637dd13e4324eff43"
+}

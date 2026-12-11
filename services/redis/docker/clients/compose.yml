@@ -14,13 +14,17 @@ x-gateway: &gateway
   image: kythira-txn-chaos:dev
   env_file: kythira.env
   volumes:
-    - ../differential/acl.txt:/etc/kythira/acl.txt:ro
+    - ./acl.txt:/etc/kythira/acl.txt:ro
   networks:
     - clients_net
 
 x-gateway-env: &gateway-env
   KYTHIRA_PEERS: "1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000"
   KYTHIRA_REDIS_PEER_GATEWAYS: "1=kv1:6379,2=kv2:6379,3=kv3:6379"
+  # The phase 2 case (client_suites_test.cpp) turns on the Redis Cluster
+  # protocol, as the AWS interop bundle's endpoints all speak it; the
+  # client-library case keeps it off.
+  KYTHIRA_REDIS_CLUSTER_MODE: ${KYTHIRA_CLIENTS_CLUSTER_MODE:-off}
 
 services:
   kv1:

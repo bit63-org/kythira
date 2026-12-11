@@ -401,8 +401,9 @@ is extended as the rest land.
   - Built so far: the real-cloud half (cluster-mode ElastiCache cache,
     MemoryDB and cluster-mode reader users, redis-py's cluster-mode tests,
     `phase2_check.py` with `interop-library.lua`, compared in the run's
-    report). Left: record its answers into `recs/aws/` and replay them in
-    CI once the phase 2 commands are on main
+    report; run 48552291154 passed 2026-12-10). Its answers are recorded
+    in `recs/aws/phase2/` and the client-suite job compares Kythira's with
+    them (`phase2_compare.py`, `phase2-expected.txt`)
   - _Requirements: 26.3, 36.1, 36.2_
 
 - [ ] 36. Phase 2 documentation
