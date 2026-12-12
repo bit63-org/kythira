@@ -772,6 +772,9 @@ builds it to that design). Each task is one PR unless noted.
 
 - [ ] 22. Interoperability with real Amazon S3
   - CI (no spend): recorded S3 responses replayed as differential fixtures
+    (built: `services/s3/tests/differential/`, doc/differential.md; the
+    replay self-checks both layouts until the first recordings, which
+    need Clark's go, are checked in)
   - Real-cloud bundle (dispatch-only, repo-variable switch): `s3-tests`
     against S3 and Kythira compared; `aws s3 sync` both ways with
     checksums and metadata checked; replication to a real S3 bucket;
