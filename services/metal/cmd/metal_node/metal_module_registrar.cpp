@@ -6,7 +6,7 @@
 // library whole-archive (KYTHIRA_NODE_MODULES), so the registrar below runs
 // and KYTHIRA_SERVICES=metal finds the module; nothing names it.
 
-#include "metal_module.hpp"
+#include "metal_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -18,7 +18,7 @@ namespace {
 namespace sn = kythira::service_node;
 
 const sn::module_registrar<sn::kythira_node_host> k_metal_registrar("metal", [] {
-    return std::make_unique<kythira::metal_node::metal_module<sn::kythira_node_host>>(false);
+    return kythira::metal_node::make_metal_module(false);
 });
 
 }  // namespace
