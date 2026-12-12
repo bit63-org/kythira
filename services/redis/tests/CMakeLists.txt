@@ -28,6 +28,18 @@ function(kythira_redis_test test_name source_file)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 endfunction()
 
+# .kiro/specs/shared-raft-instantiations/ task 4: the Redis gateway tests'
+# group node<>, catalog node<> and gateway over the in-process fabric,
+# compiled once here instead of in each of the six tests that link it
+# (support/redis_raft_bundles.hpp). Same include directories, definitions
+# and optimization level as the tests, so the instantiation matches theirs.
+add_library(kythira_redis_test_raft_instantiations STATIC
+    support/instantiate_fabric_redis_kv.cpp)
+target_include_directories(kythira_redis_test_raft_instantiations PRIVATE
+    "${KYTHIRA_REDIS_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(kythira_redis_test_raft_instantiations PUBLIC
+    kythira_test_raft_instantiations kythira_test_support kythira_build_version kythira_redis)
+
 # redis-compatible-kv spec: the RESP gateway over multi_raft for sccache's
 # redis backend. The two codecs and the state machine have no dependency the
 # tree does not already require, but they are gated together with the gateway
@@ -194,6 +206,7 @@ endif()
 # redis-general-data-types task 19: moving a data node's replicas to
 # other data nodes (KYTHIRA.EVACUATE) and back, under writes.
 kythira_redis_test(redis_layer_migration_test redis_layer_migration_test.cpp)
+target_link_libraries(redis_layer_migration_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_layer_migration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_layer_migration_test PROPERTIES
     LABELS "multi-raft;redis" TIMEOUT 600)
@@ -201,11 +214,13 @@ set_tests_properties(redis_layer_migration_test PROPERTIES
 # every node reads and writes, survives its leader's loss and moves with
 # KYTHIRA.EVACUATE.
 kythira_redis_test(redis_catalog_test redis_catalog_test.cpp)
+target_link_libraries(redis_catalog_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_catalog_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_catalog_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # Task 24: clients blocked on one node woken by pushes on another, in
 # arrival order, through a group leader's loss.
 kythira_redis_test(redis_blocking_test redis_blocking_test.cpp)
+target_link_libraries(redis_blocking_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_blocking_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_blocking_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # Task 26: scripts as one log entry from any node, EVALSHA's per-front-end
@@ -222,17 +237,20 @@ endif()
 # Task 30: sharded channels through the leader, and keyspace notifications
 # with CONFIG SET in the catalog.
 kythira_redis_test(redis_pubsub_test redis_pubsub_test.cpp)
+target_link_libraries(redis_pubsub_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_pubsub_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_pubsub_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # Task 31: the replicated ACL -- the file imported into the catalog once,
 # ACL SETUSER/DELUSER/LOAD/SAVE in force on every gateway before the reply,
 # ACL LOG, and a saved catalog running a file-mode cluster.
 kythira_redis_test(redis_acl_replicated_test redis_acl_replicated_test.cpp)
+target_link_libraries(redis_acl_replicated_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_acl_replicated_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_acl_replicated_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # Task 32: the Cluster protocol compatibility mode -- CLUSTER answers per
 # gateway, an announced address, the one-slot rule, and the mode off.
 kythira_redis_test(redis_cluster_mode_test redis_cluster_mode_test.cpp)
+target_link_libraries(redis_cluster_mode_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_cluster_mode_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_cluster_mode_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 kythira_redis_test(redis_keyspace_migration_test redis_keyspace_migration_test.cpp)

@@ -116,8 +116,24 @@ Reference material to read before starting:
     Constraining those members with `requires` clauses would let the whole
     class be shared; that belongs with task 5's production bundles. Locally
     on clang++-18 (boost backend) the thirteen went from 767 s of CPU to
-    302 s plus 47 s for the instantiation (55% less). Still to do: the
-    Redis gateway and transactional bundles.
+    302 s plus 47 s for the instantiation (55% less).
+  - Second group December 12, 2026: `fabric_redis_kv` (`fabric_kv` with
+    the Redis key-value state machine) for six Redis gateway tests
+    (`redis_pubsub`, `acl_replicated`, `catalog`, `blocking`,
+    `layer_migration`, `cluster_mode`), in
+    `services/redis/tests/support/redis_raft_bundles.hpp`. Here the
+    gateway itself, `redis_gateway<fabric_redis_kv_host, console_logger,
+    noop_metrics>`, explicitly instantiates cleanly, so
+    `kythira_redis_test_raft_instantiations` holds it with the group
+    `node<>` and the Redis catalog group's `node<>`. Locally on clang++-18
+    (boost backend) the six went from 814 s of CPU to 419 s plus 132 s for
+    the instantiation (32% less; the rest is each test's own gateway
+    calls and fixtures). Still to do: the four snapshot-variant Redis
+    gateway tests. The five "transactional" definitions are not one
+    bundle after all: their `state_machine_type` is a TU-local `txn_sm`
+    alias over different state machines (two core tests over the test KV
+    machine and a bank machine, three Redis tests over the MVCC machine),
+    so the three Redis MVCC tests are the only group, and a small one.
 
 - [ ] 5. Production bundles (Requirement 4)
   - Bundles used by two or more TUs under `cmd/`, `src/`, `services/*/cmd`;
