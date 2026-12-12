@@ -722,7 +722,7 @@ builds it to that design). Each task is one PR unless noted.
 
 ### Phase 4: conformance and interoperability
 
-- [ ] 21. Conformance suites and clients in CI
+- [x] 21. Conformance suites and clients in CI
   - Ceph `s3-tests` and MinIO `mint` on co-located and split layouts with
     a shrinking expected-failure list; CLI, SDK, rclone, Mountpoint and
     Kythira's own S3 client suites
@@ -756,8 +756,19 @@ builds it to that design). Each task is one PR unless noted.
     closed while the gateway was still sending the body. The client got
     the gateway's 500 instead of the refusal, and minio-js retried it for
     20 minutes. The front end now reads the rest of the body before it
-    answers, which also fixed s3-tests' one split-only failure. The
-    client suites remain.
+    answers, which also fixed s3-tests' one split-only failure.
+  - The clients run too (`run_clients.sh`, s3-module.yml's clients job).
+    The AWS CLI v2, boto3, aws-sdk-java-v2, aws-sdk-go-v2,
+    aws-sdk-js-v3, rclone and Mountpoint each run their wire-evidence
+    scenario (task 1) against both layouts and all pass. A scenario makes
+    a bucket, uploads small and multipart objects, reads them back
+    byte-compared, lists, copies, presigns and deletes. boto3's default
+    presigned URL is SigV2, which Kythira refuses as S3 does for buckets
+    made since 2020, so under the conformance run its scenario checks the
+    400 instead. Kythira's own `aws_s3_client.hpp` runs the
+    object-persistence suite real S3 gets, pointed at each layout through
+    `KYTHIRA_AWS_S3_ENDPOINT` (`run_kythira_client.sh`, in the build job,
+    which has the AWS SDK).
 
 - [ ] 22. Interoperability with real Amazon S3
   - CI (no spend): recorded S3 responses replayed as differential fixtures
