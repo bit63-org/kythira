@@ -25,7 +25,7 @@ name: TU measure (throwaway)
 
 on:
   push:
-    branches: [claude/project-thread-kckph0-tu-measure]
+    branches: [claude/project-thread-kckph0-tu-measure2]
   workflow_dispatch:
 
 permissions:
@@ -67,7 +67,7 @@ jobs:
             jobs: 3
     env:
       SHARDS: 1
-      TU_FILTER: '^services/redis/cmd/redis_gateway_node/CMakeFiles/(?!redis_gateway_node_snapshot)'
+      TU_FILTER: '^services/(redis/cmd/redis_gateway_node/CMakeFiles/(?!redis_gateway_node_snapshot)|iam/cmd/|kinesis/cmd/|sns/cmd/|metal/cmd/|sqs/cmd/)'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
