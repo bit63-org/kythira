@@ -44,14 +44,24 @@ if(TARGET network_simulator AND TARGET kythira_host_node_id
         OpenSSL::SSL            # the listener, forwarding and deliveries
         Threads::Threads)
 
+    # sns_module<kythira_node_host>, compiled once for sns_node and
+    # kythira_node (sns_node/sns_module_factory.hpp;
+    # .kiro/specs/heavy-translation-unit-split/ task 3). An OBJECT library,
+    # so its object goes straight into sns_node and into
+    # kythira_sns_module's archive. Pooled: it is the whole SNS stack.
+    add_library(kythira_sns_module_stack OBJECT sns_node/sns_module_kythira_node.cpp)
+    target_link_libraries(kythira_sns_module_stack PRIVATE kythira_sns_node_common)
+    target_compile_features(kythira_sns_module_stack PRIVATE cxx_std_23)
+    set_target_properties(kythira_sns_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    # The registrar alone; the module itself is kythira_sns_module_stack.
     add_library(kythira_sns_module STATIC sns_node/sns_module_registrar.cpp)
     target_link_libraries(kythira_sns_module PUBLIC kythira_sns_node_common)
+    target_link_libraries(kythira_sns_module PRIVATE kythira_sns_module_stack)
     target_compile_features(kythira_sns_module PUBLIC cxx_std_23)
-    set_target_properties(kythira_sns_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_sns_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES sns)
 
-    target_link_libraries(sns_node PRIVATE kythira_sns_node_common)
+    target_link_libraries(sns_node PRIVATE kythira_sns_node_common kythira_sns_module_stack)
     target_compile_definitions(sns_node PRIVATE KYTHIRA_SNS_NODE_DURABLE=1)
     set_target_properties(sns_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_SNS_MODULE_AVAILABLE ON PARENT_SCOPE)
