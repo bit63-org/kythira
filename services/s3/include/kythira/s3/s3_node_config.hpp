@@ -174,6 +174,10 @@ struct node_config {
     std::chrono::seconds worker_interval{60};
     /// How long a chunk stays unreferenced before the sweeper deletes it.
     std::chrono::seconds sweep_grace{3600};
+    /// How long stopping waits for the requests in flight on each
+    /// listener to be answered before it cuts their connections: longer
+    /// than a front end's calls to its metadata nodes may take (30 s).
+    std::chrono::seconds drain_timeout{45};
 };
 
 inline constexpr std::string_view node_env_help =
@@ -239,7 +243,9 @@ inline constexpr std::string_view node_env_help =
     "  KYTHIRA_S3_BLOB_ENDPOINTS      id=https://host:port,... of the blob\n"
     "                                 nodes' internal listeners\n"
     "  KYTHIRA_S3_WORKER_INTERVAL_SECONDS  how often each worker runs (60)\n"
-    "  KYTHIRA_S3_SWEEP_GRACE_SECONDS      unreferenced chunk grace (3600)\n";
+    "  KYTHIRA_S3_SWEEP_GRACE_SECONDS      unreferenced chunk grace (3600)\n"
+    "  KYTHIRA_S3_DRAIN_SECONDS            on stop, how long requests in flight\n"
+    "                                      have to be answered (45)\n";
 
 namespace node_config_detail {
 
@@ -578,7 +584,8 @@ template<typename Get>
 
     for (const auto& [name, field] : {std::pair<std::string_view, std::chrono::seconds*>{
                                           "KYTHIRA_S3_WORKER_INTERVAL_SECONDS", &c.worker_interval},
-                                      {"KYTHIRA_S3_SWEEP_GRACE_SECONDS", &c.sweep_grace}}) {
+                                      {"KYTHIRA_S3_SWEEP_GRACE_SECONDS", &c.sweep_grace},
+                                      {"KYTHIRA_S3_DRAIN_SECONDS", &c.drain_timeout}}) {
         if (auto v = get(name)) {
             auto n = d::parse_count(*v);
             if (!n || *n == 0) {

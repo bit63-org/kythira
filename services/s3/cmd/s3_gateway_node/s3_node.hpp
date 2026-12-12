@@ -463,10 +463,24 @@ public:
         return _last_pass->placed && used == voters;
     }
 
-    /// Stops taking requests (the workers and every listener).
+    /// Stops taking requests (the workers and every listener). Each
+    /// listener first drains: the requests it is answering finish, up to
+    /// `KYTHIRA_S3_DRAIN_SECONDS`, before their connections are cut. A
+    /// front end cut mid-call would go on committing a write whose gateway
+    /// already answered 500, and the client's retry would then be
+    /// overwritten by the first attempt landing late. The API and website
+    /// listeners drain first, while the internal one still serves their
+    /// calls' hops.
     void stop() {
         if (_workers) {
             _workers->stop();
+        }
+        for (auto* s : {_website.get(), _api.get(), _internal.get()}) {
+            if (s != nullptr && !s->drain(_cfg.drain_timeout)) {
+                log_line(true, "stopping with requests still in flight after " +
+                                   std::to_string(_cfg.drain_timeout.count()) + " s (" +
+                                   std::to_string(s->in_flight()) + ")");
+            }
         }
         for (auto* s : {_website.get(), _api.get(), _internal.get()}) {
             if (s != nullptr) {
@@ -682,6 +696,9 @@ private:
         // A gateway's call streams through the body handler, framed.
         sc.max_streamed_body_bytes = wire_limit(_cfg.max_request_bytes);
         sc.io_timeout = std::chrono::seconds(300);
+        // A gateway fails over to another front end on this answer: while
+        // this node drains, the call has not run here.
+        sc.draining_body = std::string(s3::front_end_api::not_executed_body);
         _internal = std::make_unique<https::server>(
             sc,
             [this](const https::request& req, const https::request_context& ctx) {
