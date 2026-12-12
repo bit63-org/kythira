@@ -554,3 +554,28 @@ Nothing in this document is needed to build this project. A developer's
 machine uses ccache, which `-DKYTHIRA_COMPILER_LAUNCHER=auto` picks by
 default. `DEPENDENCIES.md` has the read-only recipe if you want to pull CI's
 objects instead.
+
+## Test optimization level
+
+`KYTHIRA_TEST_OPTIMIZATION` (`default`, `O2`, `O1`;
+`cmake/kythira_test_optimization.cmake`) lowers the `-O` level of every
+target defined in `tests/` and `services/*/tests/` and nothing else,
+keeping `-DNDEBUG`. Tests labelled `performance` or `benchmark` keep the
+Release level. `default` changes no flag, and every CI job builds with it.
+
+It was measured on December 12, 2026 and not adopted
+(`.kiro/specs/test-optimization-level/design.md`): compiling every test TU
+cold, with all three levels on the same runner, -O1 cut the summed CPU by
+10.9% on clang++-18 and 30.9% on g++-14, and -O2 by 1.8% and 6.6%, with
+peak memory unchanged. The adoption gate was 25% on both compilers.
+
+It stays for local use, where a faster test rebuild may be worth more than
+matching CI:
+
+```sh
+cmake -B build-o1 -G Ninja -DCMAKE_BUILD_TYPE=Release -DKYTHIRA_TEST_OPTIMIZATION=O1 ...
+```
+
+A test that fails only in such a build is still a bug (a race or undefined
+behaviour that -O3 happens to hide or expose differently); reproduce a CI
+failure in a tree configured as CI is, with the knob left at `default`.
