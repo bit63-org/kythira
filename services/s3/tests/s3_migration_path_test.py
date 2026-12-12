@@ -301,13 +301,21 @@ class Workload:
         return True
 
     def complete(self, upload):
+        """CompleteMultipartUpload. When the node that took the first
+        attempt answered 5xx after running it (it was stopping, or the
+        answer was lost on the way back), the retry finds the upload
+        completed already and gets NoSuchUpload: that is the first
+        attempt's success, as an S3 SDK's retry sees it, provided the
+        object reads back whole (each upload has a key of its own, so
+        nothing else could have written those bytes)."""
         uid = urllib.parse.quote(upload["id"], safe="")
         doc = "<CompleteMultipartUpload>" + "".join(
             f"<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>"
             for n, etag, _ in upload["parts"]) + "</CompleteMultipartUpload>"
         status, _, data = self.call("POST", f"/{self.bucket}/{upload['key']}?uploadId={uid}",
                                     doc.encode())
-        if status != 200 or b"<Error>" in data:
+        again = status == 404 and b"NoSuchUpload" in data
+        if not again and (status != 200 or b"<Error>" in data):
             self.violation(f"CompleteMultipartUpload {upload['key']} answered {status}: "
                            f"{data[:300]!r}")
             return False
@@ -315,7 +323,8 @@ class Workload:
         want = b"".join(body_of(f"{upload['key']}#{n}", size) for n, _, size in upload["parts"])
         if status != 200 or got != want:
             self.violation(f"the completed upload {upload['key']} reads {status} with "
-                           f"{len(got)} bytes, {len(want)} expected")
+                           f"{len(got)} bytes, {len(want)} expected"
+                           + (" (its completion answered NoSuchUpload)" if again else ""))
             return False
         self._count("multipart")
         return True
