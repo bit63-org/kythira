@@ -619,6 +619,18 @@ jobs:
           services/s3/tests/conformance/run_clients.sh \
             "$RUNNER_TEMP/bin/s3_gateway_node" "${{ matrix.layout }}" "$RUNNER_TEMP/clients"
 
+      # Task 22 (Requirement 17.5): the seeded operation mix twice against
+      # the layout (both runs must answer alike), then every recording of
+      # real Amazon S3 in services/s3/tests/differential/recordings/
+      # replayed and compared step by step.
+      - name: Replay the differential against Amazon S3's recordings
+        if: ${{ !cancelled() }}
+        env:
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: |
+          services/s3/tests/differential/run_replay.sh \
+            "$RUNNER_TEMP/bin/s3_gateway_node" "${{ matrix.layout }}" "$RUNNER_TEMP/differential"
+
       - name: Upload the clients' logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -627,5 +639,6 @@ jobs:
           path: |
             ${{ runner.temp }}/clients/*.log
             ${{ runner.temp }}/clients/layout-clients-${{ matrix.layout }}/*.log
+            ${{ runner.temp }}/differential/layout-diff-${{ matrix.layout }}/*.log
           retention-days: 7
           if-no-files-found: warn

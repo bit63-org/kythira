@@ -51,6 +51,13 @@ add_test(NAME s3_wire_evidence
             "${_s3_dir}model/s3-2006-03-01.json"
             "${_s3_dir}tests/evidence/data")
 
+# Task 22: the differential tool's normaliser and comparison, offline (the
+# replay against a layout runs in s3-module.yml's clients job).
+add_test(NAME s3_differential_tool
+    COMMAND "${Python3_EXECUTABLE}" "${_s3_dir}tests/differential/test_s3_differential.py")
+set_tests_properties(s3_differential_tool PROPERTIES
+    LABELS "unit;s3;s3-module" TIMEOUT 60)
+
 # Task 1: s3_gateway_node links and runs. Task 16: it serves, co-located
 # and split (s3_gateway_node_test.py, standard-library SigV4, openssl for
 # the split layout's layer identity certificates). The daemon needs a
