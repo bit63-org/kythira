@@ -6,7 +6,7 @@
 // library whole-archive (KYTHIRA_NODE_MODULES), so the registrar below runs
 // and KYTHIRA_SERVICES=kinesis finds the module; nothing names it.
 
-#include "kinesis_module.hpp"
+#include "kinesis_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -18,7 +18,7 @@ namespace {
 namespace sn = kythira::service_node;
 
 const sn::module_registrar<sn::kythira_node_host> k_kinesis_registrar("kinesis", [] {
-    return std::make_unique<kythira::kinesis_node::kinesis_module<sn::kythira_node_host>>(false);
+    return kythira::kinesis_node::make_kinesis_module(false);
 });
 
 }  // namespace
