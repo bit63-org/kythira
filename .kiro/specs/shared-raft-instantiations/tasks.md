@@ -1,8 +1,8 @@
 # Implementation Plan — Shared Raft Instantiations
 
-## Status: 0/7 tasks complete
+## Status: 2/7 tasks complete
 
-**Last Updated**: December 12, 2026 (task 1 measurement half).
+**Last Updated**: December 12, 2026 (task 2 gate passed; task 3 started).
 
 ## Overview
 
@@ -49,20 +49,57 @@ Reference material to read before starting:
     group, 15 tests' `test_raft_types` plus `chaos_raft_types`, is
     `sim_kv`. The comparison is by normalised text rather than the AST,
     which is equivalent here because the bundles name only qualified types
-    (the ones that name a TU-local type are counted as distinct).
+    (corrected in task 3: groups that name a TU-local type, such as each
+    test's own `preset_peer_discovery`, are equal only once that type is
+    shared too, which each migration checks).
 
-- [ ] 2. Pilot and gate (Requirement 1.3, 1.4)
+- [x] 2. Pilot and gate (Requirement 1.3, 1.4)
   - `tests/support/raft_bundles.hpp` with the most common bundle only, its
     `extern template`, and `kythira_test_raft_instantiations` with one TU.
   - Move 10 tests that use it; cold compile before/after on clang++-18 and
     g++-14 x64. Stop here if under 25% on both, and record why.
   - _Requirements: 1.3, 1.4, 2.1, 3.1, 3.2_
+  - Done December 12, 2026 (#1168). Gate PASSED on both compilers. Cold
+    compile of the ten pilot test objects, user+sys CPU, base and pilot
+    built one object at a time on the same hosted x64 runner (Folly
+    backend, `-O3`):
+
+    | Compiler | Before | After (tests) | Instantiation | Net cut |
+    |---|---|---|---|---|
+    | clang++-18 | 225 s | 70 s | 24 s | 58% |
+    | g++-14 | 240 s | 84 s | 29 s | 53% |
+
+    Per-test peak RSS also drops (g++-14 about 1.6 GiB to 1.0 GiB). The
+    instantiation is paid once per build, so each further test that joins
+    a bundle saves its whole `node<>` share.
 
 - [ ] 3. Migrate `node` test bundles (Requirement 2, 3)
   - Remaining canonical `node` bundles and the tests equivalent to them, a
     few PRs grouped by bundle. Tests with deliberate differences stay as they
     are.
   - _Requirements: 2.1, 2.3, 2.4, 3.1-3.4_
+  - First group December 12, 2026: the other five `sim_kv` tests, and
+    `sim_kv_discovery` (with the shared `preset_peer_discovery`) for the
+    seven bootstrap and membership-change tests whose discovery class and
+    bundle were identical (`instantiate_sim_kv_discovery.cpp`). Locally on
+    clang++-18 (boost backend) the twelve went from 587 s of CPU to 186 s,
+    the new instantiation's 57 s included. The chaos tests' identical
+    `chaos_raft_types` stays: they compile with `FIU_ENABLE`, which turns
+    on fault points inside `raft.hpp`, so their `node<>` is not the same
+    code.
+  - Second group December 12, 2026: `sim_kv_learner` (adds the no-op quorum
+    manager) for four `learner_*` tests and `sim_kv_catch_up` (adds the
+    static peer-to-peer replicator) for three `peer2peer_catch_up_*` tests,
+    both derived from `sim_kv_discovery`; `peer2peer_catch_up_property_test`'s
+    second bundle is `sim_kv_discovery` itself. Their discovery classes were
+    variants of `preset_peer_discovery` (no peer-list constructor), but every
+    one was default-constructed, where all variants return no peers, so the
+    shared class behaves the same. Locally on clang++-18 (boost backend) the
+    seven went from 405 s of CPU to 67 s plus 111 s for the two new
+    instantiations (56% less). Left alone: `learner_promotion_capacity_test`
+    (its own adjustable quorum manager) and
+    `peer2peer_catch_up_membership_sync_property_test` (replicator and quorum
+    manager together, a bundle used once).
 
 - [ ] 4. Migrate `multi_raft` test bundles (Requirement 2.2, 3)
   - `tests/support/multi_raft_bundles.hpp`, the instantiations, and the

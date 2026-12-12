@@ -1272,14 +1272,19 @@ add_raft_completion_test(raft_remove_server_implementation_property_test raft_re
 # Membership-change (joint consensus) tests
 add_raft_completion_test(membership_change_unit_test membership_change_unit_test.cpp)
 add_raft_completion_test(membership_change_add_server_property_test membership_change_add_server_property_test.cpp)
+target_link_libraries(membership_change_add_server_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(raft_safe_server_addition_test raft_safe_server_addition_test.cpp)
+target_link_libraries(raft_safe_server_addition_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(membership_change_remove_server_property_test membership_change_remove_server_property_test.cpp)
+target_link_libraries(membership_change_remove_server_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(membership_change_leader_crash_property_test membership_change_leader_crash_property_test.cpp)
+target_link_libraries(membership_change_leader_crash_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(membership_change_joint_safety_test membership_change_joint_safety_test.cpp)
 add_raft_completion_test(membership_change_leave_rpc_unit_test membership_change_leave_rpc_unit_test.cpp)
 add_raft_completion_test(membership_change_leave_rpc_property_test membership_change_leave_rpc_property_test.cpp)
 add_raft_completion_test(node_recovery_unit_test node_recovery_unit_test.cpp)
 add_raft_completion_test(raft_snapshot_boundary_replication_test raft_snapshot_boundary_replication_test.cpp)
+target_link_libraries(raft_snapshot_boundary_replication_test PRIVATE kythira_test_raft_instantiations)
 # .kiro/specs/batched-durable-writes/: which persistence calls a running
 # cluster makes — a follower's run in one call, term before vote, "no vote"
 # stored after a term change.
@@ -2105,10 +2110,13 @@ endif()
 # Peer-to-peer log replication (gossip catch-up) — .kiro/specs/peer2peer-log-replication/
 add_raft_completion_test(peer2peer_replication_unit_test peer2peer_replication_unit_test.cpp)
 add_raft_completion_test(peer2peer_catch_up_property_test peer2peer_catch_up_property_test.cpp)
+target_link_libraries(peer2peer_catch_up_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(peer2peer_catch_up_partition_reconnect_property_test
                          peer2peer_catch_up_partition_reconnect_property_test.cpp)
+target_link_libraries(peer2peer_catch_up_partition_reconnect_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(peer2peer_catch_up_stale_source_safety_property_test
                          peer2peer_catch_up_stale_source_safety_property_test.cpp)
+target_link_libraries(peer2peer_catch_up_stale_source_safety_property_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(peer2peer_catch_up_membership_sync_property_test
                          peer2peer_catch_up_membership_sync_property_test.cpp)
 
@@ -2122,11 +2130,15 @@ add_raft_completion_test(tcp_rpc_peer_catch_up_test tcp_rpc_peer_catch_up_test.c
 
 # Learner (non-voting node) tests — .kiro/specs/non-voting-nodes/
 add_raft_completion_test(learner_mechanism_unit_test learner_mechanism_unit_test.cpp)
+target_link_libraries(learner_mechanism_unit_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(learner_admission_capacity_test learner_admission_capacity_test.cpp)
+target_link_libraries(learner_admission_capacity_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(learner_promotion_capacity_test learner_promotion_capacity_test.cpp)
 add_raft_completion_test(quorum_promotion_capacity_fallback_test quorum_promotion_capacity_fallback_test.cpp)
 add_raft_completion_test(learner_promotion_retry_test learner_promotion_retry_test.cpp)
+target_link_libraries(learner_promotion_retry_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(learner_capacity_decoupling_test learner_capacity_decoupling_test.cpp)
+target_link_libraries(learner_capacity_decoupling_test PRIVATE kythira_test_raft_instantiations)
 
 # HTTP transport tests
 add_network_test(http_exceptions_test http_exceptions_test.cpp)
@@ -3790,7 +3802,12 @@ set_tests_properties(raft_install_snapshot_handler_test PROPERTIES
 # the bundle (support/raft_bundles.hpp declares it `extern`;
 # .kiro/specs/shared-raft-instantiations/ task 2, the pilot). Built here so
 # it has the tests' flags, optimization level and future backend.
-add_library(kythira_test_raft_instantiations STATIC support/instantiate_sim_kv.cpp)
+add_library(kythira_test_raft_instantiations STATIC
+    support/instantiate_sim_kv.cpp
+    support/instantiate_sim_kv_discovery.cpp
+    support/instantiate_sim_kv_learner.cpp
+    support/instantiate_sim_kv_catch_up.cpp
+)
 target_link_libraries(kythira_test_raft_instantiations PUBLIC
     network_simulator
     boost_json
@@ -3989,6 +4006,7 @@ endif()
 # Bootstrap property tests
 add_executable(bootstrap_property_test bootstrap_property_test.cpp)
 target_link_libraries(bootstrap_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4011,6 +4029,7 @@ set_tests_properties(bootstrap_property_test PROPERTIES
 # Bootstrap unit tests
 add_executable(bootstrap_unit_test bootstrap_unit_test.cpp)
 target_link_libraries(bootstrap_unit_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4061,6 +4080,7 @@ add_test(NAME raft_commit_implies_replication_property_test COMMAND raft_commit_
 # State machine safety property test
 add_executable(raft_state_machine_safety_property_test raft_state_machine_safety_property_test.cpp)
 target_link_libraries(raft_state_machine_safety_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4116,6 +4136,7 @@ add_test(NAME raft_duplicate_detection_property_test COMMAND raft_duplicate_dete
 # Snapshot preserves state property test
 add_executable(raft_snapshot_preserves_state_property_test raft_snapshot_preserves_state_property_test.cpp)
 target_link_libraries(raft_snapshot_preserves_state_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4143,6 +4164,7 @@ add_test(NAME raft_joint_consensus_majority_property_test COMMAND raft_joint_con
 # State transition logging property test
 add_executable(raft_state_transition_logging_property_test raft_state_transition_logging_property_test.cpp)
 target_link_libraries(raft_state_transition_logging_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -5205,6 +5227,7 @@ set_tests_properties(commit_waiter_coverage_test PROPERTIES
 )
 
 add_raft_completion_test(raft_node_rpc_handler_test raft_node_rpc_handler_test.cpp)
+target_link_libraries(raft_node_rpc_handler_test PRIVATE kythira_test_raft_instantiations)
 set_tests_properties(raft_node_rpc_handler_test PROPERTIES
     TIMEOUT 60
     LABELS "unit;coverage;raft"
@@ -5218,6 +5241,7 @@ set_tests_properties(simulator_network_coverage_test PROPERTIES
 )
 
 add_raft_completion_test(raft_rpc_handler_coverage_test raft_rpc_handler_coverage_test.cpp)
+target_link_libraries(raft_rpc_handler_coverage_test PRIVATE kythira_test_raft_instantiations)
 set_tests_properties(raft_rpc_handler_coverage_test PROPERTIES
     TIMEOUT 60
     LABELS "unit;coverage;raft"
