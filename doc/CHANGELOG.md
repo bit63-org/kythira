@@ -16,6 +16,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
   and doubling to 4 s with a little jitter, as sccache and vcpkg do; every
   first answer is still reported.
 
+- **`KYTHIRA_TEST_OPTIMIZATION`.** A cache variable (`default`, `O2`,
+  `O1`) that, in a Release build, compiles test targets in `tests/` and
+  `services/*/tests/` at the chosen level while keeping `-DNDEBUG`.
+  `default` leaves every compile command as it was; nothing that ships
+  changes at any level, and configure fails if the level reaches a
+  non-test directory or misses a test directory. Tests labelled
+  `performance` or `benchmark` keep the Release level. CI does not use it
+  yet: .kiro/specs/test-optimization-level/ measures it first.
+
 ### What Changed (December 9, 2026)
 
 - **The Kinesis destination, the ledger client and `kythira-iam` keep

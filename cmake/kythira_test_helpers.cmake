@@ -15,6 +15,10 @@
 # include()d per directory, not once: functions are global, but the
 # variables below are set in the including directory's scope.
 
+# kythira_apply_test_optimization() and kythira_keep_release_opt(); the
+# top-level CMakeLists.txt has already included it, so this is a no-op there.
+include(kythira_test_optimization)
+
 # boost_json, resolved the same way the rest of the project does. Read by
 # add_docker_chaos_scenario_test from the including directory's scope.
 if(EXISTS "${CMAKE_SOURCE_DIR}/vcpkg_installed/${KYTHIRA_VCPKG_TRIPLET}/lib/libboost_json.a")

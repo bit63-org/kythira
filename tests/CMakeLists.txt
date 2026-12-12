@@ -4,6 +4,12 @@
 # Test configuration
 find_package(Boost REQUIRED COMPONENTS unit_test_framework)
 
+# Every target in this directory and below it, the shared PCH included,
+# compiles at KYTHIRA_TEST_OPTIMIZATION's level (default: the Release flags;
+# cmake/kythira_test_optimization.cmake). services/<svc>/tests/ call it too,
+# so their REUSE_FROM kythira_test_pch targets match the PCH's level.
+kythira_apply_test_optimization()
+
 # ── Shared precompiled header ──────────────────────────────────────────────────
 # One PCH compilation is shared across all test executables via REUSE_FROM.
 # pch_stub.cpp is an empty TU that gives CMake somewhere to attach the PCH.

@@ -6,6 +6,9 @@
 # task 4) with their names, labels and timeouts unchanged.
 
 include(kythira_test_helpers)
+# Test targets here compile at KYTHIRA_TEST_OPTIMIZATION's level, and so
+# does every directory below this one (cmake/kythira_test_optimization.cmake).
+kythira_apply_test_optimization()
 
 # add_raft_completion_test, plus the module's headers and the in-process test
 # fabric (multi_raft_test_fabric.hpp and friends, by name). The binary and
