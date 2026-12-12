@@ -44,7 +44,7 @@
 
 #include "config.hpp"
 #include "convert_data_dir.hpp"
-#include "iam_module.hpp"
+#include "iam_module_factory.hpp"
 
 #include <kythira/iam/iam_raft.hpp>
 
@@ -72,6 +72,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -83,6 +84,9 @@ namespace sn = kythira::service_node;
 
 using host_type =
     sn::node_host<iam::iam_raft_stack::client_type, iam::iam_raft_stack::server_type, node_id_type>;
+// The module is built once, for kythira_node's host (iam_module_factory.hpp).
+static_assert(std::is_same_v<host_type, sn::kythira_node_host>,
+              "iam_node's host must be kythira_node_host to share its IAM module");
 
 std::atomic<bool> g_stop{false};
 std::mutex g_stop_mu;
@@ -156,7 +160,7 @@ auto run(const iam_node::config& cfg, std::string passphrase) -> int {
     host_type host(node, cfg.node_id, stack.client(), stack.server());
 
     sn::module_plan<host_type> plan;
-    plan.modules.push_back(std::make_unique<iam_node::iam_module<host_type>>(
+    plan.modules.push_back(iam_node::make_iam_module(
         cfg, std::move(passphrase), [trust](const node_id_type& id, const iam::replica_record&) {
             if (trust) {
                 trust->add(id);

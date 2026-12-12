@@ -6,7 +6,7 @@
 // library whole-archive (KYTHIRA_NODE_MODULES), so the registrar below runs
 // and KYTHIRA_SERVICES=iam finds the module; nothing names it.
 
-#include "iam_module.hpp"
+#include "iam_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -18,7 +18,7 @@ namespace {
 namespace sn = kythira::service_node;
 
 const sn::module_registrar<sn::kythira_node_host> k_iam_registrar("iam", [] {
-    return std::make_unique<iam_node::iam_module<sn::kythira_node_host>>();
+    return iam_node::make_iam_module();
 });
 
 }  // namespace
