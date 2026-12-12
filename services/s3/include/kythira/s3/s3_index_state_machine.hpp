@@ -1392,11 +1392,27 @@ private:
             return no_such_bucket();
         }
         const auto b = codec::decode_bucket(*existing);
-        for (const auto space : {keys::object_space, keys::upload_space}) {
-            const auto prefix = keys::bucket_space(space, b.id);
-            if (first_in(prefix, keys::prefix_end(prefix))) {
-                return fail(409, "BucketNotEmpty", "The bucket you tried to delete is not empty");
+        const auto objects = keys::bucket_space(keys::object_space, b.id);
+        if (first_in(objects, keys::prefix_end(objects))) {
+            return fail(409, "BucketNotEmpty", "The bucket you tried to delete is not empty");
+        }
+        // Multipart uploads in progress do not keep a general purpose
+        // bucket (S3 asks that only of directory buckets): they are aborted
+        // with it, their parts' chunks released as AbortMultipartUpload
+        // releases them.
+        const auto uploads = keys::bucket_space(keys::upload_space, b.id);
+        std::vector<std::pair<std::string, std::string>> open;
+        engine().scan(column_family::data, key_range{uploads, keys::prefix_end(uploads)},
+                      scan_direction::forward, [&](std::string_view k, std::string_view v) {
+                          open.emplace_back(std::string(k), std::string(v));
+                          return true;
+                      });
+        for (const auto& [upload_key, value] : open) {
+            const auto u = codec::decode_upload(value);
+            for (const auto& [n, p] : u.parts) {
+                ref(t, p.manifest, false, c.now_ms);
             }
+            t.erase(upload_key);
         }
         t.erase(key);
         index_result r;
