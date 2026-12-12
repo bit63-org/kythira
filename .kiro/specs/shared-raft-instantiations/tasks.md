@@ -2,7 +2,7 @@
 
 ## Status: 0/7 tasks complete
 
-**Last Updated**: December 4, 2026 (spec written).
+**Last Updated**: December 12, 2026 (task 1 measurement half).
 
 ## Overview
 
@@ -39,6 +39,11 @@ Reference material to read before starting:
   - Type-level bundle equivalence; choose the canonical sets for `node` and
     `multi_raft`. Record both in `design.md`.
   - _Requirements: 1.1, 1.2, 4.1_
+  - Measurement half done December 11, 2026 with
+    `heavy-translation-unit-split` task 1's inventory: about 7% of test
+    compile time (lower bound) is `node<>`/`multi_raft<>`; the bundle
+    counts are in `design.md`. Still to do: the type-level equivalence of
+    the anonymous-namespace bundles (step 3) and the canonical sets.
 
 - [ ] 2. Pilot and gate (Requirement 1.3, 1.4)
   - `tests/support/raft_bundles.hpp` with the most common bundle only, its
