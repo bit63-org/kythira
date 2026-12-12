@@ -11,8 +11,8 @@ Usage: diff-compile-commands.py BASE DEFAULT O2 O1   (build directories)
 
 Checks, printing every violation and exiting 1 on any:
 - DEFAULT's commands are byte-identical to BASE's (no knob given);
-- in O2 and O1, a command differs from BASE's only for a source in a test
-  directory (tests/ or services/<svc>/tests/), every changed command keeps
+- in O2 and O1, a command differs from BASE's only for an object built in a
+  test directory (tests/ or services/<svc>/tests/), every changed command keeps
   -DNDEBUG, and carries the level's -O flag;
 - the set of sources is the same in every tree.
 Also prints, per level, how many commands changed and how many test-
@@ -30,16 +30,19 @@ TEST_DIR = re.compile(r"^(tests/|services/[^/]+/tests/)")
 def load(build_dir: str) -> dict:
     with open(os.path.join(build_dir, "compile_commands.json"), encoding="utf-8") as fh:
         entries = json.load(fh)
-    root = os.getcwd() + "/"
+    bdir = os.path.abspath(build_dir)
     out = {}
     for e in entries:
-        src = e["file"]
-        if src.startswith(root):
-            src = src[len(root):]
+        # Keyed by the object, relative to the build directory: the object's
+        # directory is the target's, which is what the knob scopes by (a
+        # test target may compile a source that lives outside tests/).
+        obj = e.get("output", "")
+        if obj.startswith(bdir + "/"):
+            obj = obj[len(bdir) + 1:]
         cmd = e.get("command") or " ".join(e["arguments"])
         # Build directories differ by name only; normalise them.
-        cmd = cmd.replace(os.path.abspath(build_dir), "@B@")
-        out[(src, e.get("output", ""))] = cmd
+        cmd = cmd.replace(bdir, "@B@")
+        out[(obj, e["file"])] = cmd
     return out
 
 
@@ -50,14 +53,15 @@ def main() -> int:
     for name, d in (("default", default_dir), ("O2", o2_dir), ("O1", o1_dir)):
         tree = load(d)
         if set(tree) != set(base):
-            print(f"{name}: source set differs ({len(set(tree) ^ set(base))} entries)")
+            diff = sorted(set(tree) ^ set(base))
+            print(f"{name}: entry set differs ({len(diff)} entries), e.g. {diff[:4]}")
             bad += 1
         changed = kept_o3 = tests = 0
         for key, cmd in tree.items():
             if key not in base:
                 continue
             src = key[0]
-            in_tests = bool(TEST_DIR.match(src))
+            in_tests = bool(TEST_DIR.match(src))  # the object's directory
             tests += in_tests
             if cmd == base[key]:
                 if in_tests and name != "default":
