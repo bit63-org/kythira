@@ -603,6 +603,12 @@ struct answer_writer {
 /// to `out`. A call that cannot be read is the route's 400. False when
 /// the answer could not be written whole: the caller cuts the connection
 /// rather than end it.
+///
+/// A call answered before its body was read (refused by a check on its
+/// headers, say) has the rest of its body read and dropped before the
+/// answer goes: the gateway sends the whole body before it reads the
+/// answer, so a front end that answered and closed would cut its write,
+/// and the client would get the gateway's 500 in place of this answer.
 [[nodiscard]] inline auto serve_call(body_source raw, const call_executor& execute,
                                      const answer_writer& out) -> bool {
     auto reader = std::make_shared<call_reader>(std::move(raw));
@@ -614,6 +620,14 @@ struct answer_writer {
     auto answer = execute(
         *call, [reader, body](std::string& o) { return body(o); },
         [reader] { return reader->trailers(); });
+    std::string dropped;
+    while (!reader->ended()) {
+        dropped.clear();
+        const auto more = body(dropped);
+        if (!more || !*more) {
+            break;  // cut or malformed: the gateway gets what it can read
+        }
+    }
     return out.start(200) && write_answer(std::move(answer), out.write);
 }
 
