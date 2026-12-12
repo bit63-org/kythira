@@ -2125,6 +2125,32 @@ endif()
 # transport stack -- or, in the tests' case, Beast, Proxygen and cpp-httplib
 # together -- and stdexec's sender types multiply what that costs.
 #
+# ── Module stacks compiled once (December 12, 2026) ─────────────────────────
+#
+# The table above is the stdexec diagnosis of September and is not
+# re-measured. The cold inventory of December 11
+# (.kiro/specs/heavy-translation-unit-split/inventory-2026-12-11.md) found
+# that a daemon serving the CBOR wire and its kythira_node registrar
+# instantiated the SAME module type, so each pair compiled the stack twice
+# in this pool. Each such stack is now one pooled OBJECT library linked by
+# both, and the daemon's main.cpp and the registrar left the pool:
+#
+#     clang++-18, cold (run 48925589768)        shared   was (daemon + registrar)
+#       kythira_iam_module_stack                 290 s    375 + 371 s
+#       kythira_kinesis_module_stack             238 s    279 + 277 s
+#       kythira_sns_module_stack                 200 s    234 + 237 s
+#       kythira_metal_module_stack               149 s    187 + 177 s
+#       redis_gateway_shared_stacks' largest, run_cbor_file.cpp (run
+#       48923125921): 532 s / 5.6 GiB, 744 s / 14.5 GiB on g++-13 stdexec
+#
+# The daemons' main.cpp now take 24-128 s, the registrars 35-41 s, and
+# Redis's config.cpp and main.cpp 1.95 and 1.85 GiB on g++-13 stdexec, all
+# under the 3 GiB budget that keeps a TU out of this pool. SQS's shared
+# stack is RocksDB-only and not in ci_full. DynamoDB's in-process cluster
+# tests share run_cluster<memory_storage> the same way
+# (kythira_dynamodb_run_cluster_memory, 402 s / 4.2 GiB clang), but each test
+# still peaks near 3 GiB and stays pooled.
+#
 # ── The four that were never in the table (September 9, 2026) ────────────────
 #
 # multi_raft_http_benchmark_test, multi_raft_performance_report and

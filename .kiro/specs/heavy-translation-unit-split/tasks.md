@@ -1,8 +1,9 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 1/8 tasks complete
+## Status: 2/8 tasks complete
 
-**Last Updated**: December 12, 2026 (task 1, the inventory).
+**Last Updated**: December 12, 2026 (tasks 3 and 4: the daemons and the
+Redis gateway share their module stacks; task 5 started).
 
 ## Overview
 
@@ -75,8 +76,35 @@ Reference material to read before starting:
     instantiation in a `services/<svc>/` library where they match, and say
     in this file where they do not.
   - _Requirements: 3.2, 3.3, 3.4, 4.1, 4.2, 5.1, 5.3_
+  - In progress December 12, 2026. The comparison found that wherever a
+    daemon serves the CBOR wire, its host type
+    (`standalone_host<cbor_wire>`: `node_host` over the Beast client and
+    server of `host_transport_types<cbor_rpc_serializer>` with
+    `host_node_id`) IS `service_node::kythira_node_host`, so the daemon's
+    `main.cpp` and the module registrar compiled the same module stack
+    twice. Each such service now has `<svc>_module_factory.hpp` and
+    `<svc>_module_kythira_node.cpp` (`make_<svc>_module()`, with a
+    `static_assert` that the types match), built once as the pooled
+    `OBJECT` library `kythira_<svc>_module_stack` and linked by both; the
+    daemon's `main.cpp` and the registrar leave the pool. One PR each:
+    IAM #1160, Kinesis #1161, SNS #1162, metal #1163, SQS #1164 (SQS's
+    durable stack is built only with RocksDB, so ci_full does not see
+    it). Measured cold on clang++-18 (run 48925589768), daemon + registrar
+    + shared stack against the old daemon / registrar:
+    - IAM: 71 + 41 + 290 s, was 375 / 371 s.
+    - Kinesis (`run_host.cpp`): 24 + 35 + 238 s, was 279 / 277 s.
+    - SNS: 128 + 36 + 200 s, was 234 / 237 s.
+    - metal: 24 + 36 + 149 s, was 187 / 177 s.
+    Together about 14 minutes less clang compile work per cold build, and
+    21 minutes less in the serial `heavy_tu` chain, since `main.cpp` and
+    the registrars now compile beside it.
+  - Not shareable, because the daemon speaks the JSON wire and the module
+    the node's CBOR wire: DynamoDB, ledger and S3. Their daemons stay as
+    they are; DynamoDB's in-process cluster tests are covered by task 5.
+    HSM and KMS can share the same way but have no TU over 60 s, so they
+    are left until a measurement says otherwise.
 
-- [ ] 4. Redis gateway (Requirement 3.3, 4)
+- [x] 4. Redis gateway (Requirement 3.3, 4)
   - Measure `run_cbor_*`, `run_json`, `redis_module_registrar`; share stacks
     between `redis_gateway_node` and `kythira_redis_module` where the types
     match; move cheap TUs (`config.cpp`, `main.cpp`, `iam_auth.cpp`) out of
@@ -86,6 +114,21 @@ Reference material to read before starting:
     `redis_gateway_node_snapshot` keeps its own copies, since its defines
     differ.
   - _Requirements: 3.3, 4.1, 4.2_
+  - Done December 12, 2026, PR #1159. `run_cbor.cpp`, `run_cbor_file.cpp`,
+    `run_cbor_engine.cpp` and the CBOR membership and catalog groups are
+    the same types in `redis_gateway_node` and `kythira_redis_module`
+    (`static_assert` in `serving_factories.hpp`), so they and
+    `layer_capacity_docker.cpp` and `iam_auth.cpp` are built once, in the
+    pooled `OBJECT` library `redis_gateway_shared_stacks`; the registrar's
+    own copies (`redis_module_memory/file/engine.cpp`,
+    `membership/catalog_group_node.cpp`) are gone. `config.cpp` and
+    `main.cpp` left the pool (1.95 and 1.85 GiB on g++-13 stdexec). The
+    daemon-only JSON stacks and `run_cbor_node.cpp` stay pooled in
+    `redis_gateway_node_stacks`. Measured cold (run 48923125921): the
+    gateway's pooled chain is 30 min on clang++-18, 33 on g++-14 and 46 on
+    g++-13 stdexec; the largest member is still `run_cbor_file.cpp`
+    (532 s / 5.6 GiB clang, 744 s / 14.5 GiB g++-13 stdexec), which a
+    split by stack cannot make smaller since it is one stack.
 
 - [ ] 5. Heavy test TUs (Requirement 3.5)
   - `three_way_http_transport_equivalence_test`: one transport per TU in the
@@ -96,6 +139,15 @@ Reference material to read before starting:
     `.kiro/specs/shared-raft-instantiations/` so it is done once).
   - ctest names unchanged.
   - _Requirements: 3.5, 4.1, 5.2_
+  - DynamoDB done December 12, 2026, PR #1165: the five in-process cluster
+    tests all instantiated `run_cluster<memory_storage>`; it is now
+    declared `extern template` in `run_cluster.hpp` and defined once in
+    `run_cluster_memory.cpp` (`kythira_dynamodb_run_cluster_memory`, built
+    in `services/dynamodb/tests/` so it has the tests' flags). Locally on
+    clang++-18, `dynamodb_gateway_cluster_test` went from 456 s / 4.3 GiB
+    to 270 s / 3.0 GiB, against 402 s once for the shared TU; the tests
+    stay pooled. `three_way_http_transport_equivalence_test` and the Redis
+    tests remain.
 
 - [ ] 6. Slow-TU report (Requirement 2.3)
   - `scripts/report-slow-tus.py`: misses from the sccache server log joined
