@@ -1869,4 +1869,15 @@ auto run_cluster(
     stack.shutdown();
 }
 
+/// The in-process cluster tests all run the memory engine, so that one
+/// instantiation is compiled once, in `run_cluster_memory.cpp`
+/// (`kythira_dynamodb_run_cluster_memory`), instead of in each of them
+/// (.kiro/specs/heavy-translation-unit-split/ task 5). A TU that calls it
+/// links that library.
+extern template auto run_cluster<memory_storage>(
+    const ddb::gateway_config& cfg, std::shared_ptr<memory_storage::engine_type> engine,
+    const std::function<memory_storage::persistence_engine_type(std::uint64_t)>& store_factory,
+    const std::function<void(bool, std::string_view)>& log, const std::function<void()>& wait,
+    std::optional<host_storage<memory_storage>> strong) -> void;
+
 }  // namespace dynamodb_gateway

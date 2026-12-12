@@ -114,12 +114,27 @@ set_tests_properties(dynamodb_forward_link_test PROPERTIES
 # ports, requests on every node crossing the forward link (task 7). Only
 # where the daemon itself builds.
 if(TARGET dynamodb_gateway_node)
+    # run_cluster<memory_storage>, which every test below runs, compiled
+    # once here instead of in each of them: run_cluster.hpp declares it
+    # `extern` (.kiro/specs/heavy-translation-unit-split/ task 5). It is
+    # built in this directory, so it gets the tests' flags and optimization
+    # level, and links what the tests link. Measured on clang++-18 (-O3):
+    # dynamodb_gateway_cluster_test 456 s / 4.3 GiB -> 270 s / 3.0 GiB,
+    # this TU 402 s / 4.2 GiB, so it stays in `heavy_tu` and so do they.
+    add_library(kythira_dynamodb_run_cluster_memory OBJECT
+        "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node/run_cluster_memory.cpp")
+    target_include_directories(kythira_dynamodb_run_cluster_memory PUBLIC
+        "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
+    target_link_libraries(kythira_dynamodb_run_cluster_memory PUBLIC
+        kythira_test_pch kythira_dynamodb kythira_host_node_id)
+    set_target_properties(kythira_dynamodb_run_cluster_memory PROPERTIES
+        JOB_POOL_COMPILE heavy_tu)
     kythira_dynamodb_test(dynamodb_gateway_cluster_test dynamodb_gateway_cluster_test.cpp)
     target_include_directories(dynamodb_gateway_cluster_test PRIVATE
         "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
     # kythira_test_support: tests/test_ports.hpp.
     target_link_libraries(dynamodb_gateway_cluster_test PRIVATE
-        kythira_test_support kythira_host_node_id)
+        kythira_test_support kythira_host_node_id kythira_dynamodb_run_cluster_memory)
     set_target_properties(dynamodb_gateway_cluster_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_gateway_cluster_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 300)
@@ -129,7 +144,7 @@ if(TARGET dynamodb_gateway_node)
     target_include_directories(dynamodb_strong_cluster_test PRIVATE
         "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
     target_link_libraries(dynamodb_strong_cluster_test PRIVATE
-        kythira_test_support kythira_host_node_id)
+        kythira_test_support kythira_host_node_id kythira_dynamodb_run_cluster_memory)
     set_target_properties(dynamodb_strong_cluster_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_strong_cluster_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 600)
@@ -141,7 +156,7 @@ if(TARGET dynamodb_gateway_node)
     target_include_directories(dynamodb_migration_test PRIVATE
         "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
     target_link_libraries(dynamodb_migration_test PRIVATE
-        kythira_test_support kythira_host_node_id)
+        kythira_test_support kythira_host_node_id kythira_dynamodb_run_cluster_memory)
     set_target_properties(dynamodb_migration_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_migration_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 900)
@@ -152,7 +167,7 @@ if(TARGET dynamodb_gateway_node)
     target_include_directories(dynamodb_segment_layer_test PRIVATE
         "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
     target_link_libraries(dynamodb_segment_layer_test PRIVATE
-        kythira_test_support kythira_host_node_id)
+        kythira_test_support kythira_host_node_id kythira_dynamodb_run_cluster_memory)
     set_target_properties(dynamodb_segment_layer_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_segment_layer_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 600)
@@ -162,7 +177,7 @@ if(TARGET dynamodb_gateway_node)
     target_include_directories(dynamodb_migration_paths_test PRIVATE
         "${KYTHIRA_DYNAMODB_SOURCE_DIR}/cmd/dynamodb_gateway_node")
     target_link_libraries(dynamodb_migration_paths_test PRIVATE
-        kythira_test_support kythira_host_node_id)
+        kythira_test_support kythira_host_node_id kythira_dynamodb_run_cluster_memory)
     set_target_properties(dynamodb_migration_paths_test PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_tests_properties(dynamodb_migration_paths_test PROPERTIES
         LABELS "integration;dynamodb;dynamodb-module" TIMEOUT 1200)
