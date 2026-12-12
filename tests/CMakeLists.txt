@@ -3786,9 +3786,24 @@ set_tests_properties(raft_install_snapshot_handler_test PROPERTIES
     LABELS "unit;raft;snapshot;install_snapshot"
 )
 
+# node<kythira::test_bundles::sim_kv>, compiled once for the tests that use
+# the bundle (support/raft_bundles.hpp declares it `extern`;
+# .kiro/specs/shared-raft-instantiations/ task 2, the pilot). Built here so
+# it has the tests' flags, optimization level and future backend.
+add_library(kythira_test_raft_instantiations STATIC support/instantiate_sim_kv.cpp)
+target_link_libraries(kythira_test_raft_instantiations PUBLIC
+    network_simulator
+    boost_json
+)
+if(TARGET Folly::folly)
+    target_link_libraries(kythira_test_raft_instantiations PUBLIC Folly::folly)
+endif()
+target_compile_features(kythira_test_raft_instantiations PUBLIC cxx_std_23)
+
 # Election safety property test
 add_executable(raft_election_safety_property_test raft_election_safety_property_test.cpp)
 target_link_libraries(raft_election_safety_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -3802,6 +3817,7 @@ add_test(NAME raft_election_safety_property_test COMMAND raft_election_safety_pr
 # Higher term follower transition property test
 add_executable(raft_higher_term_follower_property_test raft_higher_term_follower_property_test.cpp)
 target_link_libraries(raft_higher_term_follower_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -3841,6 +3857,7 @@ add_test(NAME raft_log_convergence_property_test COMMAND raft_log_convergence_pr
 # Heartbeat test
 add_executable(raft_heartbeat_test raft_heartbeat_test.cpp)
 target_link_libraries(raft_heartbeat_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -3854,6 +3871,7 @@ add_test(NAME raft_heartbeat_test COMMAND raft_heartbeat_test)
 # Direct node unit tests (exercises raft.hpp code paths)
 add_executable(raft_node_unit_test raft_node_unit_test.cpp)
 target_link_libraries(raft_node_unit_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4015,6 +4033,7 @@ set_tests_properties(bootstrap_unit_test PROPERTIES
 # Leader append-only property test
 add_executable(raft_leader_append_only_property_test raft_leader_append_only_property_test.cpp)
 target_link_libraries(raft_leader_append_only_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4028,6 +4047,7 @@ add_test(NAME raft_leader_append_only_property_test COMMAND raft_leader_append_o
 # Commit implies replication property test
 add_executable(raft_commit_implies_replication_property_test raft_commit_implies_replication_property_test.cpp)
 target_link_libraries(raft_commit_implies_replication_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4054,6 +4074,7 @@ add_test(NAME raft_state_machine_safety_property_test COMMAND raft_state_machine
 # Leader completeness property test
 add_executable(raft_leader_completeness_property_test raft_leader_completeness_property_test.cpp)
 target_link_libraries(raft_leader_completeness_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4067,6 +4088,7 @@ add_test(NAME raft_leader_completeness_property_test COMMAND raft_leader_complet
 # Linearizable operations property test
 add_executable(raft_linearizable_operations_property_test raft_linearizable_operations_property_test.cpp)
 target_link_libraries(raft_linearizable_operations_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4080,6 +4102,7 @@ add_test(NAME raft_linearizable_operations_property_test COMMAND raft_linearizab
 # Duplicate detection property test
 add_executable(raft_duplicate_detection_property_test raft_duplicate_detection_property_test.cpp)
 target_link_libraries(raft_duplicate_detection_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json
@@ -4106,6 +4129,7 @@ add_test(NAME raft_snapshot_preserves_state_property_test COMMAND raft_snapshot_
 # Joint consensus majority property test
 add_executable(raft_joint_consensus_majority_property_test raft_joint_consensus_majority_property_test.cpp)
 target_link_libraries(raft_joint_consensus_majority_property_test PRIVATE
+    kythira_test_raft_instantiations
     network_simulator
     Boost::unit_test_framework
     boost_json

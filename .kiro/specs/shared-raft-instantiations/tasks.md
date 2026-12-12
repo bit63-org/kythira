@@ -33,7 +33,7 @@ Reference material to read before starting:
 
 ## Tasks
 
-- [ ] 1. Measure (Requirement 1.1, 1.2)
+- [x] 1. Measure (Requirement 1.1, 1.2)
   - `-ftime-trace` over every test TU; per-TU and total time attributed to
     `node<...>` and `multi_raft<...>`.
   - Type-level bundle equivalence; choose the canonical sets for `node` and
@@ -44,6 +44,12 @@ Reference material to read before starting:
     compile time (lower bound) is `node<>`/`multi_raft<>`; the bundle
     counts are in `design.md`. Still to do: the type-level equivalence of
     the anonymous-namespace bundles (step 3) and the canonical sets.
+  - Done December 12, 2026: 108 bundle definitions, 50 distinct; the
+    canonical sets are in `design.md` ("Bundle equivalence"). The largest
+    group, 15 tests' `test_raft_types` plus `chaos_raft_types`, is
+    `sim_kv`. The comparison is by normalised text rather than the AST,
+    which is equivalent here because the bundles name only qualified types
+    (the ones that name a TU-local type are counted as distinct).
 
 - [ ] 2. Pilot and gate (Requirement 1.3, 1.4)
   - `tests/support/raft_bundles.hpp` with the most common bundle only, its
