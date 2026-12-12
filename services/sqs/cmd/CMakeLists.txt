@@ -44,14 +44,24 @@ if(TARGET raft_rocksdb_engine AND TARGET network_simulator AND TARGET kythira_ho
         OpenSSL::SSL            # the listener and forwarding
         Threads::Threads)
 
+    # sqs_module<kythira_node_host>, compiled once for sqs_node and
+    # kythira_node (sqs_node/sqs_module_factory.hpp;
+    # .kiro/specs/heavy-translation-unit-split/ task 3). An OBJECT library,
+    # so its object goes straight into sqs_node and into
+    # kythira_sqs_module's archive. Pooled: it is the whole SQS stack.
+    add_library(kythira_sqs_module_stack OBJECT sqs_node/sqs_module_kythira_node.cpp)
+    target_link_libraries(kythira_sqs_module_stack PRIVATE kythira_sqs_node_common)
+    target_compile_features(kythira_sqs_module_stack PRIVATE cxx_std_23)
+    set_target_properties(kythira_sqs_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    # The registrar alone; the module itself is kythira_sqs_module_stack.
     add_library(kythira_sqs_module STATIC sqs_node/sqs_module_registrar.cpp)
     target_link_libraries(kythira_sqs_module PUBLIC kythira_sqs_node_common)
+    target_link_libraries(kythira_sqs_module PRIVATE kythira_sqs_module_stack)
     target_compile_features(kythira_sqs_module PUBLIC cxx_std_23)
-    set_target_properties(kythira_sqs_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_sqs_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES sqs)
 
-    target_link_libraries(sqs_node PRIVATE kythira_sqs_node_common)
+    target_link_libraries(sqs_node PRIVATE kythira_sqs_node_common kythira_sqs_module_stack)
     target_compile_definitions(sqs_node PRIVATE KYTHIRA_SQS_NODE_DURABLE=1)
     set_target_properties(sqs_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_SQS_MODULE_AVAILABLE ON PARENT_SCOPE)
