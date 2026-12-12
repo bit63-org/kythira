@@ -524,6 +524,41 @@ BOOST_AUTO_TEST_CASE(a_cut_or_forged_call_is_refused) {
     BOOST_TEST(s3::serve_call(s3::memory_body("junk"), {}).first == 400U);
 }
 
+BOOST_AUTO_TEST_CASE(a_call_answered_before_its_body_still_reads_the_body) {
+    s3::authenticated_call c;
+    c.method = "PUT";
+    c.target = "/b/k";
+    c.auth = s3::auth_kind::header;
+    c.who = az::principal_context{};
+    const std::string body(2 * s3::front_end_api::max_frame_bytes + 5, 'y');
+    const auto wire = s3::encode_call(c, body);
+
+    // The source counts what was pulled from it; the executor refuses the
+    // call without reading a byte of its body.
+    std::size_t pulled = 0;
+    std::size_t at = 0;
+    s3::body_source raw = [&](std::string& out) -> kythira::aws_rest_xml::result<bool> {
+        const auto n = std::min<std::size_t>(4096, wire.size() - at);
+        out.append(wire, at, n);
+        at += n;
+        pulled += n;
+        return at < wire.size();
+    };
+    const s3::call_executor refuse = [](const s3::authenticated_call&, s3::body_source,
+                                        const std::function<s3::header_list()>&) {
+        s3::s3_response r;
+        r.status = 400;
+        r.body = "refused";
+        return r;
+    };
+    const auto [status, answer] = s3::serve_call(std::move(raw), refuse);
+    BOOST_TEST(status == 200U);
+    BOOST_TEST(pulled == wire.size());
+    const auto decoded = s3::decode_answer(answer);
+    BOOST_TEST_REQUIRE(decoded.has_value());
+    BOOST_TEST(decoded->status == 400U);
+}
+
 BOOST_AUTO_TEST_CASE(only_gateways_may_hand_calls_to_front_ends) {
     kythira::layers::route_guard guard({"s3", "c", s3::internal_route_rules(), {}, {}});
     const auto* rule = guard.rule_for(std::string(s3::front_end_api::call_path));
