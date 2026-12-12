@@ -254,20 +254,41 @@ BOOST_AUTO_TEST_CASE(only_empty_buckets_are_deleted) {
     del.bucket = "b1";
     BOOST_TEST(r.apply(del).error == "BucketNotEmpty");
     r.del("b1", "k");
-    // An upload in progress keeps the bucket too.
+    // Uploads in progress do not keep a general purpose bucket (S3 asks
+    // that only of directory buckets): they go with it, and their parts'
+    // chunks are released as an abort releases them.
     index_command up;
     up.op = kind::create_upload;
     up.target = r.ref("b1");
     up.key = "big";
     const auto id = r.apply(up).upload_id;
-    BOOST_TEST(r.apply(del).error == "BucketNotEmpty");
+    up.key = "other";
+    BOOST_TEST(r.apply(up).ok());
+    index_command part;
+    part.op = kind::upload_part;
+    part.target = r.ref("b1");
+    part.key = "big";
+    part.upload_id = id;
+    part.part.number = 1;
+    part.part.etag = "0123456789abcdef0123456789abcdef";
+    part.part.manifest = content_of({7, 8}).manifest;
+    BOOST_TEST(r.apply(part).ok());
+    BOOST_TEST(r.count(7) == 1U);
+    const auto ref = r.ref("b1");
+    BOOST_TEST(r.apply(del).ok());
+    BOOST_TEST(r.count(7) == 0U);
+    BOOST_TEST(r.count(8) == 0U);
+    // The uploads went with the bucket, and a bucket made again under the
+    // same name has none of them.
     index_command abort;
     abort.op = kind::abort_upload;
-    abort.target = r.ref("b1");
+    abort.target = ref;
     abort.key = "big";
     abort.upload_id = id;
-    BOOST_TEST(r.apply(abort).ok());
-    BOOST_TEST(r.apply(del).ok());
+    BOOST_TEST(r.apply(abort).error == "NoSuchUpload");
+    r.create("b1");
+    abort.target = r.ref("b1");
+    BOOST_TEST(r.apply(abort).error == "NoSuchUpload");
 }
 
 BOOST_AUTO_TEST_CASE(bucket_configuration_versioning_and_object_lock) {
