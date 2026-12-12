@@ -23,6 +23,7 @@
 #include <boost/beast/ssl.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <cstdint>
@@ -370,6 +371,75 @@ BOOST_AUTO_TEST_CASE(stop_ends_open_connections_promptly) {
     srv->stop();
     const bool prompt = std::chrono::steady_clock::now() - t0 < 5s;
     BOOST_TEST(prompt);
+}
+
+BOOST_AUTO_TEST_CASE(drain_answers_requests_in_flight_and_refuses_new_ones) {
+    pki p;
+    auto cfg = config_for(p);
+    cfg.idle_timeout = std::chrono::seconds{60};
+    std::atomic<bool> started{false};
+    auto srv = std::make_unique<kythira::https::server>(
+        cfg, [&started](const request& req, const request_context& ctx) {
+            if (req.target() == "/slow") {
+                started = true;
+                std::this_thread::sleep_for(500ms);
+            }
+            return echo(req, ctx);
+        });
+    srv->start();
+    client idle(srv->port(), {.ca = p.ca_path});
+    BOOST_TEST(idle.get("/").result_int() == 200U);
+
+    std::optional<unsigned> slow_status;
+    std::thread slow([&] {
+        client c(srv->port(), {.ca = p.ca_path});
+        slow_status = c.get("/slow").result_int();
+    });
+    while (!started) {
+        std::this_thread::sleep_for(5ms);
+    }
+    BOOST_TEST(srv->in_flight() == 1U);
+    const bool drained = srv->drain(5s);
+    slow.join();
+    BOOST_TEST(drained);
+    // The request in flight was answered, not cut.
+    BOOST_TEST(slow_status.value_or(0) == 200U);
+    BOOST_TEST(srv->in_flight() == 0U);
+    // A request on a connection already open is refused, and nothing new
+    // is accepted.
+    BOOST_TEST(idle.get("/").result_int() == 503U);
+    srv->stop();
+}
+
+BOOST_AUTO_TEST_CASE(drain_gives_up_after_its_budget) {
+    pki p;
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    auto srv = std::make_unique<kythira::https::server>(
+        config_for(p), [&](const request& req, const request_context& ctx) {
+            started = true;
+            while (!release) {
+                std::this_thread::sleep_for(5ms);
+            }
+            return echo(req, ctx);
+        });
+    srv->start();
+    std::thread stuck([&] {
+        try {
+            client c(srv->port(), {.ca = p.ca_path});
+            (void)c.get("/");
+        } catch (const std::exception&) {
+            // Cut by stop: expected.
+        }
+    });
+    while (!started) {
+        std::this_thread::sleep_for(5ms);
+    }
+    BOOST_TEST(!srv->drain(100ms));
+    BOOST_TEST(srv->in_flight() == 1U);
+    release = true;
+    srv->stop();
+    stuck.join();
 }
 
 namespace {
