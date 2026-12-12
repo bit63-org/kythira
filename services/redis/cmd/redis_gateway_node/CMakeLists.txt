@@ -17,17 +17,50 @@ endif()
 
 # One multi_raft stack per translation unit — cmd/multi_raft_node's lesson:
 # run_cbor*.cpp and run_json.cpp each instantiate one serving stack
-# (redis_serving.hpp); run_cbor_node.cpp and main.cpp none.
-set(_REDIS_GATEWAY_SOURCES
-    main.cpp
-    config.cpp
+# (redis_serving.hpp), the *_group_*.cpp files one group host each;
+# run_cbor_node.cpp and main.cpp none.
+#
+# .kiro/specs/heavy-translation-unit-split/ task 4 sorts them by who uses
+# them and by what they cost, because the heavy_tu pool compiles its
+# members one at a time:
+#   - _REDIS_GATEWAY_SHARED_STACKS: the CBOR wire's stacks and group hosts.
+#     The daemon's CBOR host IS kythira_node's host (serving_factories.hpp
+#     checks it), so kythira_redis_module links these same objects instead
+#     of compiling five files of its own that instantiated exactly the same
+#     code (about 21 min of a cold clang++-18 build, 40 under g++-13
+#     stdexec: inventory-2026-12-11.md beside that spec). Pooled.
+#   - _REDIS_GATEWAY_SHARED_HEAVY: layer_capacity_docker.cpp and, with
+#     CONFIG_REDIS_GATEWAY_IAM, iam_auth.cpp (the IAM replica's Raft stack,
+#     8.9 GiB under g++-13 stdexec); both targets compiled each of them
+#     before, with the same definitions. Pooled.
+#   - _REDIS_GATEWAY_SHARED_LIGHT: config.cpp, the option table and its
+#     parsers, shared the same way. Outside the pool.
+#   - _REDIS_GATEWAY_DAEMON_STACKS: what only the daemon has, the JSON
+#     wire's stack and group hosts and run_cbor_node.cpp (3.2 GiB under
+#     g++-13 stdexec). Pooled.
+#   - main.cpp: option parsing and process setup only. Outside the pool.
+set(_REDIS_GATEWAY_SHARED_STACKS
     run_cbor.cpp
     run_cbor_file.cpp
+    membership_group_cbor.cpp
+    catalog_group_cbor.cpp
+)
+set(_REDIS_GATEWAY_SHARED_HEAVY layer_capacity_docker.cpp)
+set(_REDIS_GATEWAY_SHARED_LIGHT config.cpp)
+set(_REDIS_GATEWAY_DAEMON_STACKS
     run_cbor_node.cpp
     run_json.cpp
-    membership_group_standalone.cpp
-    catalog_group_standalone.cpp
-    layer_capacity_docker.cpp
+    membership_group_json.cpp
+    catalog_group_json.cpp
+)
+# Every source, for the snapshot variant below, which compiles all of them
+# again with its own definitions.
+set(_REDIS_GATEWAY_SOURCES
+    main.cpp
+    ${_REDIS_GATEWAY_SHARED_LIGHT}
+    ${_REDIS_GATEWAY_SHARED_STACKS}
+    ${_REDIS_GATEWAY_SHARED_HEAVY}
+    ${_REDIS_GATEWAY_DAEMON_STACKS}
 )
 
 # IAM authentication (.kiro/specs/iam-compatible-auth/ task 21): the
@@ -66,7 +99,6 @@ function(_kythira_redis_gateway_settings target scope)
     )
     target_compile_definitions(${target} ${scope} KYTHIRA_BENCH_HAS_BEAST)
     target_compile_features(${target} ${scope} cxx_std_23)
-    set_target_properties(${target} PROPERTIES JOB_POOL_COMPILE heavy_tu)
 endfunction()
 
 # The Kconfig-selected build: CONFIG_REDIS_GATEWAY_TRANSACTIONS wraps the KV
@@ -108,7 +140,6 @@ function(_kythira_redis_gateway_kconfig target scope)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_CLUSTER)
     endif()
     if(_REDIS_GATEWAY_IAM)
-        target_sources(${target} PRIVATE iam_auth.cpp)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_IAM)
         # kythira_iam is defined by services/iam/, which the top level
         # enters after this module; CMake resolves the name when it
@@ -122,12 +153,37 @@ function(_kythira_redis_gateway_kconfig target scope)
     endif()
 endfunction()
 
-add_executable(redis_gateway_node ${_REDIS_GATEWAY_SOURCES})
+# What the daemon and the module share, compiled once with the Kconfig
+# choices both of them carry. OBJECT libraries, so their objects go
+# straight into redis_gateway_node and into kythira_redis_module's archive
+# (and through it, whole-archive, into kythira_node) exactly as when each
+# target listed its own files.
+add_library(redis_gateway_shared_stacks OBJECT ${_REDIS_GATEWAY_SHARED_STACKS}
+                                               ${_REDIS_GATEWAY_SHARED_HEAVY})
+if(_REDIS_GATEWAY_IAM)
+    target_sources(redis_gateway_shared_stacks PRIVATE iam_auth.cpp)
+endif()
+if(KCONFIG_REDIS_GATEWAY_ENGINE)
+    target_sources(redis_gateway_shared_stacks PRIVATE run_cbor_engine.cpp)
+endif()
+add_library(redis_gateway_shared_light OBJECT ${_REDIS_GATEWAY_SHARED_LIGHT})
+# What only the daemon has.
+add_library(redis_gateway_node_stacks OBJECT ${_REDIS_GATEWAY_DAEMON_STACKS})
+foreach(_part redis_gateway_shared_stacks redis_gateway_shared_light redis_gateway_node_stacks)
+    _kythira_redis_gateway_settings(${_part} PRIVATE)
+    _kythira_redis_gateway_kconfig(${_part} PRIVATE)
+endforeach()
+set_target_properties(redis_gateway_shared_stacks redis_gateway_node_stacks PROPERTIES
+    JOB_POOL_COMPILE heavy_tu)
+
+add_executable(redis_gateway_node main.cpp)
 _kythira_redis_gateway_settings(redis_gateway_node PRIVATE)
 _kythira_redis_gateway_kconfig(redis_gateway_node PRIVATE)
-if(KCONFIG_REDIS_GATEWAY_ENGINE)
-    target_sources(redis_gateway_node PRIVATE run_cbor_engine.cpp)
-endif()
+target_link_libraries(redis_gateway_node PRIVATE
+    redis_gateway_node_stacks
+    redis_gateway_shared_stacks
+    redis_gateway_shared_light
+)
 set_target_properties(redis_gateway_node PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
@@ -139,6 +195,7 @@ set_target_properties(redis_gateway_node PROPERTIES
 # EXCLUDE_FROM_ALL, so only that image's target pays for its compile.
 add_executable(redis_gateway_node_snapshot EXCLUDE_FROM_ALL ${_REDIS_GATEWAY_SOURCES})
 _kythira_redis_gateway_settings(redis_gateway_node_snapshot PRIVATE)
+set_target_properties(redis_gateway_node_snapshot PROPERTIES JOB_POOL_COMPILE heavy_tu)
 # It carries the options Kconfig turns on by default as well (blocking
 # lists, scripts, replicated ACL, cluster mode and pub/sub), so the images
 # built from it serve the same commands a default build does: the client
@@ -165,20 +222,17 @@ set_target_properties(redis_gateway_node_snapshot PROPERTIES
 # coverage build, which has no kythira_node to link it into.
 if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_FUTURE_BACKEND_AVAILABLE
    AND NOT ENABLE_COVERAGE)
-    add_library(kythira_redis_module STATIC
-        config.cpp
-        redis_module_registrar.cpp
-        redis_module_memory.cpp
-        redis_module_file.cpp
-        membership_group_node.cpp
-        catalog_group_node.cpp
-        layer_capacity_docker.cpp
-    )
+    # Its own source is the registrar alone (3.2 GiB under g++-13 stdexec,
+    # pooled); the stacks, group hosts, configuration and IAM wiring are
+    # the shared objects above.
+    add_library(kythira_redis_module STATIC redis_module_registrar.cpp)
     _kythira_redis_gateway_settings(kythira_redis_module PUBLIC)
     _kythira_redis_gateway_kconfig(kythira_redis_module PUBLIC)
-    if(KCONFIG_REDIS_GATEWAY_ENGINE)
-        target_sources(kythira_redis_module PRIVATE redis_module_engine.cpp)
-    endif()
+    target_link_libraries(kythira_redis_module PRIVATE
+        redis_gateway_shared_stacks
+        redis_gateway_shared_light
+    )
+    set_target_properties(kythira_redis_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_redis_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES redis)
 endif()

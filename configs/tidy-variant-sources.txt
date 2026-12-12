@@ -65,7 +65,6 @@ ion services/ledger/cmd/ledger_node/export_store.cpp
 ion services/ledger/cmd/ledger_node/ledger_module_registrar.cpp
 ion src/rocksdb_kv_engine.cpp
 ion tests/rocksdb_kv_engine_test.cpp
-ion services/redis/cmd/redis_gateway_node/redis_module_engine.cpp
 ion services/redis/cmd/redis_gateway_node/run_cbor_engine.cpp
 ion services/redis/tests/bench_rows/persistence_engine_rocksdb.cpp
 ion services/ledger/tests/ion_hash_test.cpp
