@@ -1,8 +1,8 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 0/8 tasks complete
+## Status: 1/8 tasks complete
 
-**Last Updated**: December 4, 2026 (spec written).
+**Last Updated**: December 12, 2026 (task 1, the inventory).
 
 ## Overview
 
@@ -33,7 +33,7 @@ Reference material to read before starting:
 
 ## Tasks
 
-- [ ] 1. Cold inventory (Requirement 1)
+- [x] 1. Cold inventory (Requirement 1)
   - Throwaway workflow on a scratch branch: cold builds of `main` with
     `ci_full_defconfig` on clang++-18 and g++-14 x64 (Folly), and g++-13 x64
     (stdexec) for RSS; Ninja, compiler launcher `none`, the memory sampler at
@@ -43,6 +43,22 @@ Reference material to read before starting:
   - Record the table in `design.md`, replacing the candidate list, and
     re-order tasks 2-5 by cost.
   - _Requirements: 1.1, 1.2, 1.3_
+  - Done December 11, 2026: run 48850132762, table and findings in
+    `design.md` ("Measured inventory"), full report in
+    `inventory-2026-12-11.md`. Hosted runners instead of bit63, exact
+    per-process RSS instead of the sampler. Link time is not measured (the
+    run builds compile edges only); mold link time was measured by
+    `.kiro/specs/mold-linker/`.
+  - **Order of tasks 2-5 by measured cost:** 4 (Redis gateway: the most
+    pooled clang time of any service, including the
+    `EXCLUDE_FROM_ALL` snapshot variant's copies; see design.md finding 2), then 3 (service daemons
+    and registrars, in the order IAM, DynamoDB, Kinesis, SNS, metal, SQS;
+    KMS, HSM and ledger have no daemon TU over 60 s), then 5 (heavy tests, DynamoDB
+    cluster tests first), then 2 (`ca_cluster_node/main.cpp`, now 111 s and
+    under the g++-14 budget). Each stack's cost is
+    mostly optimizer and code generation over everything it instantiates
+    (design.md finding 1), so compiling a stack once for every target that
+    uses it saves more than splitting one stack across files.
 
 - [ ] 2. Split `cmd/ca_cluster_node/main.cpp` (Requirement 3.1, 3.2, 4)
   - `run_ca_cluster_node.hpp` (declaration + `extern template`),
@@ -65,6 +81,10 @@ Reference material to read before starting:
     between `redis_gateway_node` and `kythira_redis_module` where the types
     match; move cheap TUs (`config.cpp`, `main.cpp`, `iam_auth.cpp`) out of
     the pool.
+  - Compile `iam_auth.cpp`, `config.cpp` and `layer_capacity_docker.cpp`
+    once for both targets (the inventory's only same-define duplicates);
+    `redis_gateway_node_snapshot` keeps its own copies, since its defines
+    differ.
   - _Requirements: 3.3, 4.1, 4.2_
 
 - [ ] 5. Heavy test TUs (Requirement 3.5)

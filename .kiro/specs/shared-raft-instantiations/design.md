@@ -25,6 +25,56 @@ whether the rest is worth doing.
    today). Before/after cold compile summed over those 10, on clang++-18 and
    g++-14 x64. Gate in Requirement 1.4.
 
+### Measured cost (task 1, first half, December 11, 2026)
+
+From the cold translation-unit inventory of
+`.kiro/specs/heavy-translation-unit-split/` (run 48850132762, `712f9fe`,
+clang++-18, Folly; method in that spec's `design.md`, full tables in its
+`inventory-2026-12-11.md`). Steps 1 and 2 above, with two differences:
+granularity 200 us instead of 500, and time is the **union** of the matching
+events' intervals per TU, so nested events are not counted twice. The
+optimizer's per-function events are matched by mangled name; machine code
+generation has no per-function events in clang 18's trace and is not
+attributed, so these are lower bounds.
+
+| TUs | Summed compile | `node<>` | `multi_raft<>` |
+|---|---|---|---|
+| test TUs (under `tests/` and `services/*/tests/`) | 555 min | 28 min | 12 min |
+| non-test | 188 min | 9 min | 6 min |
+
+So the attributable Raft instantiation is about 7% of test compile time on
+clang. Individual tests run higher: `raft_batched_durable_writes_test` 31%,
+`cmd/chaos_node/run_node_prometheus.cpp` 23%, `ca_cluster_node/main.cpp`
+18%, `kythira_node_host_test` 23% (both templates). In the heaviest TUs most of
+the time is the optimizer and code generation over the whole stack, the
+Beast transport's Asio operations included, rather than any one template
+(heavy-translation-unit-split design.md, finding 1).
+
+Most common bundles, by the number of TUs instantiating `node<>` with them:
+
+| TUs | Bundle (as clang names it) |
+|---|---|
+| 47 | `group_scoped_types<(anonymous namespace)::host_types, unsigned long, multi_group_network_server<testing::fabric_server>>` (the `multi_raft` fabric tests) |
+| 24 | `(anonymous namespace)::test_types` |
+| 18 | `(anonymous namespace)::test_raft_types` |
+| 10 | `kythira::chaos::chaos_raft_types` |
+| 8 | IAM's `group_scoped_types<iam::iam_host_types<boost_beast_client<...cbor...>>...>` (2 tests, 6 production) |
+| 6 | DynamoDB's gateway `host_types` over Beast/JSON (5 tests) |
+| 6 | `kythira::test::membership::test_types` |
+| 6 | `redis_catalog::group_types<..., fabric_client, fabric_server, memory_persistence_engine<...>>` |
+
+The anonymous-namespace bundles are distinct types in each TU, so whether
+they are *equivalent* still needs step 3's AST comparison (the second half
+of task 1). Two bundles are already shared by name and need no header move:
+`chaos::chaos_raft_types` (10 tests) and `test::membership::test_types`
+(6), which makes them the cheapest pilot candidates.
+
+What this means for the gate (Requirement 1.4): a 25% saving on the 10
+pilot tests needs pilot tests whose Raft share is high. The suite average
+(about 7%, lower bound) is well under that, so the pilot should pick from
+the simulator-driven raft tests (`test_types`, `test_raft_types`,
+`chaos_raft_types`), whose share is highest, and the gate will decide.
+
 ## Component 1: Bundle headers (Requirement 2)
 
 ```cpp
