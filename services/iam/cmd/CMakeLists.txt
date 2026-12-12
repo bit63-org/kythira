@@ -17,17 +17,28 @@
 # with OpenSSL, a future backend and the Beast transport.
 if(TARGET certificate_authority AND KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT
    AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
+    # iam_module<kythira_node_host>, compiled once for iam_node and
+    # kythira_node (iam_node/iam_module_factory.hpp;
+    # .kiro/specs/heavy-translation-unit-split/ task 3). An OBJECT library,
+    # so its object goes straight into iam_node and into kythira_iam_module's
+    # archive, as when each compiled the module itself. Pooled: it is the
+    # whole IAM stack.
+    add_library(kythira_iam_module_stack OBJECT iam_node/iam_module_kythira_node.cpp)
     add_executable(iam_node iam_node/main.cpp)
-    target_include_directories(iam_node PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/iam_node")
-    target_link_libraries(iam_node PRIVATE
-        kythira_iam            # <kythira/iam/...> and the core headers
-        certificate_authority  # KYTHIRA_HAS_OPENSSL, network_simulator (future backend)
-        boost_json
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        kythira_host_node_id   # KYTHIRA_NODE_ID_KIND
-    )
-    target_compile_features(iam_node PRIVATE cxx_std_23)
+    foreach(_iam_target kythira_iam_module_stack iam_node)
+        target_include_directories(${_iam_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/iam_node")
+        target_link_libraries(${_iam_target} PRIVATE
+            kythira_iam            # <kythira/iam/...> and the core headers
+            certificate_authority  # KYTHIRA_HAS_OPENSSL, network_simulator (future backend)
+            boost_json
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            kythira_host_node_id   # KYTHIRA_NODE_ID_KIND
+        )
+        target_compile_features(${_iam_target} PRIVATE cxx_std_23)
+    endforeach()
+    target_link_libraries(iam_node PRIVATE kythira_iam_module_stack)
+    set_target_properties(kythira_iam_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_target_properties(iam_node PROPERTIES
         JOB_POOL_COMPILE heavy_tu
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -38,6 +49,7 @@ if(TARGET certificate_authority AND KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT
     # instantiates the IAM group on the node's multi-raft host over the
     # node's Beast transport, so it is built where kythira_node is.
     if(NOT ENABLE_COVERAGE)
+        # The registrar alone; the module itself is kythira_iam_module_stack.
         add_library(kythira_iam_module STATIC iam_node/iam_module_registrar.cpp)
         target_include_directories(kythira_iam_module PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/iam_node")
@@ -49,8 +61,8 @@ if(TARGET certificate_authority AND KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT
             OpenSSL::Crypto
             kythira_host_node_id
         )
+        target_link_libraries(kythira_iam_module PRIVATE kythira_iam_module_stack)
         target_compile_features(kythira_iam_module PRIVATE cxx_std_23)
-        set_target_properties(kythira_iam_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
         set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_iam_module)
         set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES iam)
     endif()
