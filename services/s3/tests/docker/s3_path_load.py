@@ -276,7 +276,29 @@ def evacuate(services, src, dst):
     status, answer = admin(at, "POST", "evacuate", body)
     if status != 200 or not isinstance(answer, dict) or not answer.get("started"):
         raise path.Failure(f"POST evacuate {src} onto {dst} through {at}: {status} {answer}")
-    log(f"evacuating {src} onto {dst} through {at} (voters were {before})")
+    log(f"evacuating {src} onto {dst} through {at} (voters were {before}, "
+        f"passed to {answer.get('passed_to')})")
+
+    # Each member keeps the job in memory, passed on by the node that took
+    # the call, and only the group's leader acts on it. A member the
+    # pass-on missed never runs it if leadership moves there: under rootless
+    # Podman the target's name may not resolve yet when the call arrives
+    # (aardvark-dns learns a new container late), and the resolve stalls
+    # the leader long enough to lose leadership to that very target. So
+    # every member and the target must hold the job; one that does not
+    # gets the call itself, without passing it on.
+    for svc in [s for s in services if s != at] + [dst]:
+        def holds(svc=svc):
+            status, st = admin(svc, "GET", "evacuate")
+            if status == 200 and isinstance(st, dict):
+                voters = st.get("voters", [])
+                # Holds the job, or has seen the move finish already.
+                if st.get("job") or (dst_id in voters and src_id not in voters):
+                    return True
+            admin(svc, "POST", "evacuate", dict(body, fan_out=False))
+            return False
+
+        until(f"{svc} holds the evacuation of {src}", holds, 60)
 
     seen = []
 
