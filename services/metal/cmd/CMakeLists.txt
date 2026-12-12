@@ -34,14 +34,24 @@ if(TARGET network_simulator AND TARGET kythira_host_node_id AND TARGET OpenSSL::
         OpenSSL::SSL            # the admin API listener
         Threads::Threads)
 
+    # metal_module<kythira_node_host>, compiled once for metal_node and
+    # kythira_node (metal_node/metal_module_factory.hpp;
+    # .kiro/specs/heavy-translation-unit-split/ task 3). An OBJECT library,
+    # so its object goes straight into metal_node and into
+    # kythira_metal_module's archive. Pooled: it is the whole METAL stack.
+    add_library(kythira_metal_module_stack OBJECT metal_node/metal_module_kythira_node.cpp)
+    target_link_libraries(kythira_metal_module_stack PRIVATE kythira_metal_node_common)
+    target_compile_features(kythira_metal_module_stack PRIVATE cxx_std_23)
+    set_target_properties(kythira_metal_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    # The registrar alone; the module itself is kythira_metal_module_stack.
     add_library(kythira_metal_module STATIC metal_node/metal_module_registrar.cpp)
     target_link_libraries(kythira_metal_module PUBLIC kythira_metal_node_common)
+    target_link_libraries(kythira_metal_module PRIVATE kythira_metal_module_stack)
     target_compile_features(kythira_metal_module PUBLIC cxx_std_23)
-    set_target_properties(kythira_metal_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_metal_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES metal)
 
-    target_link_libraries(metal_node PRIVATE kythira_metal_node_common)
+    target_link_libraries(metal_node PRIVATE kythira_metal_node_common kythira_metal_module_stack)
     target_compile_definitions(metal_node PRIVATE KYTHIRA_METAL_NODE_DAEMON=1)
     set_target_properties(metal_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_METAL_MODULE_AVAILABLE ON PARENT_SCOPE)
