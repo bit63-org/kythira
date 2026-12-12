@@ -3,6 +3,28 @@
 Chronological log of notable changes to Kythira, newest first. For the
 current list of outstanding work, see [TODO.md](TODO.md).
 
+### What Changed (December 12, 2026)
+
+- **Daemons and kythira_node compile each module stack once.** A
+  service daemon that serves the CBOR wire runs its module on
+  `standalone_host<cbor_wire>`, which is the same type as
+  `service_node::kythira_node_host`, so the daemon's `main.cpp` and the
+  module's registrar each instantiated and optimized the whole module.
+  Redis, IAM, Kinesis, SNS, metal and SQS now build that instantiation
+  once, in a pooled `OBJECT` library both link, and their `main.cpp` and
+  registrar compile outside the one-at-a-time `heavy_tu` pool. On a cold
+  clang++-18 build that takes about 21 minutes out of the pool's serial
+  chain; IAM's daemon alone went from 375 s to 71 s plus a 290 s shared
+  stack. DynamoDB, ledger and S3 daemons speak the JSON wire, so theirs
+  differ and stay as they are
+  (`.kiro/specs/heavy-translation-unit-split/` tasks 3 and 4).
+- **The DynamoDB cluster tests share one daemon stack.** Five in-process
+  cluster tests each instantiated `run_cluster<memory_storage>`; it is
+  now compiled once in `kythira_dynamodb_run_cluster_memory` and
+  declared `extern` for them, which took
+  `dynamodb_gateway_cluster_test` from 456 s to 270 s on clang++-18
+  (task 5).
+
 ### What Changed (December 11, 2026)
 
 - **The build cache's write-throughput matrix rides out a leader
