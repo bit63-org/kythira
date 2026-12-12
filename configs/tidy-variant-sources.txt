@@ -109,6 +109,7 @@ rocksdb services/kms/tests/kythira_node_kms_consumers_test.cpp
 rocksdb services/kms/tests/kms_node_migration_test.cpp
 rocksdb services/hsm/tests/hsm_tpm2_sealer_test.cpp
 rocksdb services/sqs/cmd/sqs_node/sqs_module_registrar.cpp
+rocksdb services/sqs/cmd/sqs_node/sqs_module_kythira_node.cpp
 rocksdb services/sqs/tests/sqs_module_test.cpp
 rocksdb services/sqs/tests/sqs_migration_test.cpp
 rocksdb services/sqs/tests/docker/sqs_path_scenario_test.cpp

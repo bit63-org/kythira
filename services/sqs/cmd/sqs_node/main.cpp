@@ -39,7 +39,7 @@
 #include <raft/static_keys_file.hpp>
 
 #ifdef KYTHIRA_SQS_NODE_DURABLE
-#include "sqs_module.hpp"
+#include "sqs_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/node_core.hpp>
@@ -373,9 +373,7 @@ auto serve_durable(char* program_name) -> int {
         host_type host(config, sn::kythira_node_stack::parse_id(config.node_id), stack.client(),
                        stack.server());
         sn::module_plan<host_type> plan;
-        plan.modules.push_back(
-            std::make_unique<kythira::sqs_node::sqs_module<host_type, kythira::rocksdb_kv_engine>>(
-                true));
+        plan.modules.push_back(kythira::sqs_node::make_sqs_module(true));
         plan.spaces.push_back(sn::group_space::standalone(sn::module_numbers::sqs));
         sn::node_runner<host_type> runner(
             std::move(plan), config, [](bool error, std::string_view line) {
