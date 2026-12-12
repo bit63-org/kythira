@@ -37,7 +37,11 @@
 #     whole migration path from co-located to the four-way split and back,
 #     with a node of every layer killed, under rootful Docker and rootless
 #     Podman (CLAUDE.md, "Container runtime compatibility"; Requirements
-#     1.5 and 17.4), on the s3_gateway_node the build job made.
+#     1.5 and 17.4), on the s3_gateway_node the build job made;
+#   - conformance (services/s3/tests/conformance/, task 21): Ceph
+#     s3-tests and MinIO mint, pinned, against that daemon co-located and
+#     split, each checked against an expected-failures list that may only
+#     shrink.
 
 name: S3 Module
 
@@ -307,9 +311,9 @@ jobs:
           BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: ctest --test-dir build -L '^s3$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error --parallel "$(nproc)"
 
-      # The daemon, with the index on Raft, for the container job: uploaded
-      # even when a module test failed, so that job still runs and a flaky
-      # test does not hide its answer.
+      # The daemon, with the index on Raft, for the container and
+      # conformance jobs: uploaded even when a module test failed, so those
+      # jobs still run and a flaky test does not hide their answers.
       - name: Upload s3_gateway_node
         if: ${{ !cancelled() && steps.module-tests.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -477,3 +481,64 @@ jobs:
       - name: Leftover containers
         if: always()
         run: ${{ matrix.runtime }} ps -a
+
+  conformance:
+    # Task 21 (Requirement 17.2): Ceph s3-tests and MinIO mint, pinned,
+    # against the build job's s3_gateway_node in the co-located layout and
+    # in the four-way split over mutual TLS
+    # (services/s3/tests/conformance/layout.py). Each passes when the tests
+    # that fail are exactly those its expected-failures file lists for the
+    # layout, so a regression fails it and a fix must take its test off the
+    # list: the lists only shrink. mint runs on rootful Docker, the runner's
+    # runtime (run_mint.sh honours KYTHIRA_CONTAINER_RUNTIME).
+    name: S3 conformance, s3-tests and mint (${{ matrix.layout }})
+    needs: build
+    # Runs when the build job's tests failed too (the daemon is uploaded
+    # whenever it built); without the daemon its download fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [co-located, split]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch s3_gateway_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: s3-gateway-node
+          path: ${{ runner.temp }}/bin
+
+      - name: Run s3-tests
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/s3_gateway_node"
+          services/s3/tests/conformance/run_s3tests.sh \
+            "$RUNNER_TEMP/bin/s3_gateway_node" "${{ matrix.layout }}" "$RUNNER_TEMP/conformance"
+
+      # MinIO's mint, in a container that reaches the layout through the
+      # runtime's host-gateway address (run_mint.sh).
+      - name: Run mint
+        if: ${{ !cancelled() }}
+        run: |
+          services/s3/tests/conformance/run_mint.sh \
+            "$RUNNER_TEMP/bin/s3_gateway_node" "${{ matrix.layout }}" "$RUNNER_TEMP/conformance"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-tests-${{ matrix.layout }}
+          path: |
+            ${{ runner.temp }}/conformance/s3-tests-${{ matrix.layout }}.xml
+            ${{ runner.temp }}/conformance/s3-tests-${{ matrix.layout }}.log
+            ${{ runner.temp }}/conformance/layout-${{ matrix.layout }}/*.log
+            ${{ runner.temp }}/conformance/mint-${{ matrix.layout }}.txt
+            ${{ runner.temp }}/conformance/mint-${{ matrix.layout }}/
+            ${{ runner.temp }}/conformance/layout-mint-${{ matrix.layout }}/*.log
+          retention-days: 7
+          if-no-files-found: warn

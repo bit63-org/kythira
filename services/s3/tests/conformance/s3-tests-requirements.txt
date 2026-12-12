@@ -1,0 +1,32 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The Python packages Ceph s3-tests runs with (run_s3tests.sh), pinned so
+# a new release upstream cannot move the expected failures.
+boto3==1.44.23
+botocore==1.44.23
+certifi==2026.11.20
+charset-normalizer==3.5.3
+gevent==26.9.0
+greenlet==3.5.6
+httplib2==0.32.1
+idna==3.22
+iniconfig==2.3.1
+isodate==0.7.2
+jmespath==1.1.0
+lxml==6.2.1
+munch==4.0.0
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+pyparsing==3.3.3
+pytest==9.2.0
+python-dateutil==2.9.0.post0
+pytz==2026.6
+PyYAML==6.0.4
+requests==2.34.2
+s3transfer==0.19.3
+six==1.17.0
+urllib3==2.8.0
+zope.event==6.2
+zope.interface==8.7

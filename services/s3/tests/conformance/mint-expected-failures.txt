@@ -1,0 +1,33 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# MinIO mint checks that fail on Kythira today (run_mint.sh, task 21).
+# One `suite:function` per line, with `[layout]` when it fails in that
+# layout only, then why. The list only shrinks, as for s3-tests.
+#
+# Most suites stop at their first failure, so fixing one can uncover the
+# next: add it here in the same change. "to look at" marks a failure not
+# yet traced to its cause.
+
+aws-sdk-go-v2:PresignedPut  # a tampered presigned PUT answers InvalidArgument, not SignatureDoesNotMatch
+aws-sdk-php:abortMultipartupload  # AbortMultipartUpload of an unknown upload id: the test expects success; S3 answers NoSuchUpload as Kythira does
+aws-sdk-ruby:presignedPut  # the presigned PUT sends x-amz-acl: public-read (ACLs disabled)
+awscli:aws_--endpoint-url_s3_presign  # aws s3 presign signs with SigV2, which Kythira refuses like buckets made since 2020 on S3
+mc:test_cat_stdin  # mc cat with stdin: follows from the earlier mc steps (to look at)
+minio-go:_testFunctional:SetBucketPolicy  # a public read policy (Block Public Access on by default)
+minio-java:getBucketEncryption  # minio-java cannot parse BucketKeyEnabled, which S3 also returns
+minio-js:"after_all"_hook_for_"Remove_Object_post_select_of_content  # cleanup after the S3 Select test failed
+minio-js:"after_all"_hook_in_"Force_Deletion_of_objects_with_versions"  # MinIO's force delete (a MinIO extension; to confirm)
+minio-js:"after_all"_hook_in_"Force_Deletion_of_prefix"  # MinIO's force delete (a MinIO extension; to confirm)
+minio-js:"after_all"_hook_in_"Force_Deletion_of_prefix_with_versions"  # MinIO's force delete (a MinIO extension; to confirm)
+minio-js:"after_all"_hook_in_"functional_tests"  # cleanup: the suite's bucket still holds objects from failed steps
+minio-js:Set_tags_on_a_bucket  # PutBucketTagging answer differs (to look at)
+minio-js:extensions.listObjectsV2WithMetadata  # MinIO listing extension (tags and metadata in ListObjectsV2)
+minio-js:fPutObject  # the client saw EPIPE while sending the body (to look at)
+minio-js:listObjects  # objects left behind by the failed steps before it
+minio-js:listenBucketNotification  # MinIO ListenBucketNotification extension
+minio-js:putObject  # a streamed upload of unknown length: NoSuchUpload during its multipart steps (to look at)
+minio-js:selectObjectContent  # S3 Select is outside the spec
+minio-js:setBucketPolicy  # a public policy (Block Public Access on by default)
+minio-py:test_set_bucket_policy_readonly  # a public read policy (Block Public Access on by default)
+versioning:/mint/build/versioning/legalhold.go:87:_main.testLockingLegalhold  # PUT with a legal hold answers InvalidRequest (to look at)

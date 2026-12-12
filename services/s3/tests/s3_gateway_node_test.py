@@ -423,8 +423,8 @@ def openssl(*args, cwd):
 
 
 def make_certs(work, identities=(("meta", "data,segments"), ("front", "gateway,front_end"),
-                                 ("gw", "gateway")), cluster="test"):
-    """A CA and one certificate per layer identity, valid for 127.0.0.1."""
+                                 ("gw", "gateway")), cluster="test", ips=("127.0.0.1",)):
+    """A CA and one certificate per layer identity, valid for `ips`."""
     d = os.path.join(work, "pki-" + cluster)
     os.makedirs(d)
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -439,7 +439,8 @@ def make_certs(work, identities=(("meta", "data,segments"), ("front", "gateway,f
             # A section, since the roles' commas would split an inline list.
             f.write("subjectAltName=@alt\n"
                     "extendedKeyUsage=serverAuth,clientAuth\n"
-                    f"[alt]\nIP.1=127.0.0.1\nURI.1={uri}\n")
+                    "[alt]\n" + "".join(f"IP.{i}={ip}\n" for i, ip in enumerate(ips, 1))
+                    + f"URI.1={uri}\n")
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                 "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}", cwd=d)
         openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
