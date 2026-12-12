@@ -104,6 +104,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -145,6 +146,9 @@ struct server_config {
     std::uint64_t max_body_bytes{std::uint64_t{1024} * 1024};
     std::chrono::seconds header_timeout{10};
     std::chrono::seconds idle_timeout{60};
+    /// The body of the 503 a request gets while the server drains
+    /// (`server::drain`): a caller that fails over on it can match it.
+    std::string draining_body{"server shutting down\n"};
     std::chrono::seconds io_timeout{60};
     std::chrono::seconds handshake_timeout{10};
     /// Also speak HTTP/2 (see the file comment). Ignored, with a warning
@@ -431,6 +435,30 @@ public:
         _acceptors.clear();
     }
 
+    /// Stops accepting and waits, up to `budget`, for the requests being
+    /// answered to finish; a request that arrives meanwhile on an open
+    /// connection is refused with 503 and its connection closed, and a
+    /// connection closes after the answer it is writing. Whether every
+    /// request in flight finished. `stop` afterwards ends what is left.
+    ///
+    /// For a server whose handlers commit what a request asks (a write
+    /// forwarded to a Raft group): `stop` alone cuts every connection at
+    /// once while their handlers run on, so a client loses the answer to
+    /// a write that still commits, retries it, and the first attempt can
+    /// land after writes the client made since.
+    auto drain(std::chrono::milliseconds budget) -> bool {
+        stop_accepting();
+        std::unique_lock lock(_busy_mu);
+        _draining = true;
+        return _busy_cv.wait_for(lock, budget, [this] { return _busy == 0; });
+    }
+
+    /// Requests being answered now.
+    [[nodiscard]] auto in_flight() const -> std::uint64_t {
+        const std::scoped_lock lock(_busy_mu);
+        return _busy;
+    }
+
     /// Stops accepting, ends every connection and joins every thread.
     void stop() {
         _tls_subscription.reset();
@@ -489,6 +517,43 @@ private:
     using plain_stream = boost::beast::tcp_stream;
     using tls_stream = boost::beast::ssl_stream<boost::beast::tcp_stream>;
 
+    /// A request being answered, counted for `drain`; `admitted` is
+    /// false once the server drains, and the request is refused.
+    class busy_slot {
+    public:
+        explicit busy_slot(server& s) : _s(s) {
+            const std::scoped_lock lock(_s._busy_mu);
+            admitted = !_s._draining;
+            if (admitted) {
+                ++_s._busy;
+            }
+        }
+        ~busy_slot() {
+            if (!admitted) {
+                return;
+            }
+            {
+                const std::scoped_lock lock(_s._busy_mu);
+                --_s._busy;
+            }
+            _s._busy_cv.notify_all();
+        }
+        busy_slot(const busy_slot&) = delete;
+        auto operator=(const busy_slot&) -> busy_slot& = delete;
+        busy_slot(busy_slot&&) = delete;
+        auto operator=(busy_slot&&) -> busy_slot& = delete;
+
+        bool admitted = false;
+
+    private:
+        server& _s;
+    };
+
+    [[nodiscard]] auto draining() const -> bool {
+        const std::scoped_lock lock(_busy_mu);
+        return _draining;
+    }
+
     struct connection {
         boost::asio::io_context ioc{1};
         std::thread thread;
@@ -497,6 +562,13 @@ private:
         int fd = -1;  // for stop(); -1 once the stream no longer owns it
         http_detail::connection_gate::slot slot;
     };
+
+    /// The answer to a request that arrives while the server drains.
+    template<typename Stream> void refuse_draining(connection& c, Stream& stream) {
+        auto res = detail::plain_reply(503, _config.draining_body);
+        res.set(boost::beast::http::field::retry_after, "1");
+        (void)write(c, stream, std::move(res));
+    }
 
     /// Builds a server context from the source's material or the files.
     [[nodiscard]] auto build_ssl_context() const -> std::shared_ptr<boost::asio::ssl::context> {
@@ -780,10 +852,15 @@ private:
                 if (ec) {
                     break;
                 }
+                const busy_slot slot(*this);
+                if (!slot.admitted) {
+                    refuse_draining(c, stream);
+                    break;
+                }
                 bool keep = false;
                 const auto taken = serve_streamed(c, stream, buffer, head_parser, ctx, keep);
                 if (taken) {
-                    if (!keep) {
+                    if (!keep || draining()) {
                         break;
                     }
                     continue;
@@ -795,7 +872,7 @@ private:
                     break;
                 }
                 parser.body_limit(_config.max_body_bytes);
-                if (!serve_whole(c, stream, buffer, parser, ctx)) {
+                if (!serve_whole(c, stream, buffer, parser, ctx) || draining()) {
                     break;
                 }
                 continue;
@@ -817,7 +894,12 @@ private:
             if (ec) {
                 break;  // closed, timed out, or not HTTP
             }
-            if (!serve_whole(c, stream, buffer, parser, ctx)) {
+            const busy_slot slot(*this);
+            if (!slot.admitted) {
+                refuse_draining(c, stream);
+                break;
+            }
+            if (!serve_whole(c, stream, buffer, parser, ctx) || draining()) {
                 break;
             }
         }
@@ -1333,6 +1415,10 @@ private:
     std::shared_ptr<http_detail::connection_gate> _gate;
     std::mutex _acceptors_mu;
     std::atomic<bool> _accepting{false};
+    mutable std::mutex _busy_mu;
+    std::condition_variable _busy_cv;
+    std::uint64_t _busy = 0;
+    bool _draining = false;
     std::vector<std::shared_ptr<tcp::acceptor>> _acceptors;
     std::vector<std::thread> _accept_threads;
     std::mutex _connections_mu;
