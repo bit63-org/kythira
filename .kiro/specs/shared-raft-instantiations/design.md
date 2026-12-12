@@ -82,8 +82,12 @@ Every struct in `tests/` and `services/*/tests/` that defines both
 compared by its normalised text (comments and whitespace dropped, struct
 name ignored). A bundle whose members name only qualified types
 (`kythira::...`, `std::...`) and nested aliases is the same type wherever
-it is written, so equal text means equal instantiations; bundles that name
-a TU-local type are equal only if that type is, and are counted apart.
+it is written, so equal text means equal instantiations. A bundle that
+names a TU-local type is equal to another only if that type is too; the
+text comparison does not see this, so it was checked by hand for each
+group a task migrates (corrected in task 3: the 8, 4 and 3 groups below
+name each test's own `preset_peer_discovery`, and the fabric groups each
+test's `using kythira::testing::fabric_client`).
 
 108 bundle definitions reduce to 50 distinct ones. The largest groups:
 
@@ -91,7 +95,7 @@ a TU-local type are equal only if that type is, and are counted apart.
 |---|---|---|
 | 16 | simulator network, JSON-RPC, memory persistence, test KV state machine | 15 tests' `test_raft_types` and `tests/chaos/chaos_test_types.hpp`'s `chaos_raft_types` |
 | 13 | the multi_raft fabric `host_types` (`fabric_client` is `kythira::testing::fabric_client` in each) | `multi_raft_*`, `leader_transfer_test`, `admin_entry_unit_test`, `elastic_capacity_fabric_test` and others |
-| 8 | as the first, plus peer-discovery and cluster-join types | `bootstrap_*`, `membership_change_*`, `raft_safe_server_addition_test`, `raft_snapshot_boundary_replication_test`, `peer2peer_catch_up_property_test` |
+| 8 | as the first, plus a TU-local `preset_peer_discovery` and the cluster-join types | `bootstrap_*`, `membership_change_*`, `raft_safe_server_addition_test`, `raft_snapshot_boundary_replication_test`, `peer2peer_catch_up_property_test` |
 | 6 | Redis gateway `host_types` | `redis_acl_replicated`, `blocking`, `catalog`, `cluster_mode`, `layer_migration`, `pubsub` tests |
 | 5 | transactional multi_raft `host_types` | `multi_raft_txn_*` |
 | 5 | Redis gateway `host_types` (snapshot variant) | `redis_differential_replay`, `gateway_snapshot`, `gateway_txn`, `keyspace_migration`, `layer_paths` |
