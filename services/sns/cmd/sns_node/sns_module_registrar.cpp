@@ -7,7 +7,7 @@
 // the registrar below runs and KYTHIRA_SERVICES=sns finds the module;
 // nothing names it. The topics live in one Raft group of the node's host.
 
-#include "sns_module.hpp"
+#include "sns_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -19,7 +19,7 @@ namespace {
 namespace sn = kythira::service_node;
 
 const sn::module_registrar<sn::kythira_node_host> k_sns_registrar("sns", [] {
-    return std::make_unique<kythira::sns_node::sns_module<sn::kythira_node_host>>();
+    return kythira::sns_node::make_sns_module(false);
 });
 
 }  // namespace
