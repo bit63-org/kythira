@@ -24,6 +24,7 @@
 #include <raft/future_default.hpp>
 #include <raft/metrics.hpp>
 #include <raft/multi_raft_impl.hpp>
+#include "support/multi_raft_bundles.hpp"
 #include <raft/persistence.hpp>
 #include <raft/test_state_machine.hpp>
 
@@ -72,49 +73,7 @@ using key_type = std::string;
 using group_id_type = std::uint64_t;
 using node_id_t = std::uint64_t;
 
-struct host_types {
-    using future_type = kythira::future_default<std::vector<std::byte>>;
-    using promise_type = kythira::promise_default<std::vector<std::byte>>;
-    using try_type = kythira::try_default<std::vector<std::byte>>;
-
-    using node_id_type = std::uint64_t;
-    using term_id_type = std::uint64_t;
-    using log_index_type = std::uint64_t;
-    using group_id_type = std::uint64_t;
-
-    using serialized_data_type = std::vector<std::byte>;
-    using serializer_type = kythira::json_rpc_serializer<serialized_data_type>;
-
-    using network_client_type = fabric_client;
-    using network_server_type = fabric_server;
-
-    using persistence_engine_type =
-        kythira::memory_persistence_engine<node_id_type, term_id_type, log_index_type>;
-    using logger_type = kythira::console_logger;
-    using metrics_type = kythira::noop_metrics;
-    using membership_manager_type = kythira::default_membership_manager<node_id_type>;
-    using state_machine_type = kythira::test_key_value_state_machine<log_index_type>;
-
-    using configuration_type = kythira::raft_configuration;
-
-    using log_entry_type = kythira::log_entry<term_id_type, log_index_type>;
-    using cluster_configuration_type = kythira::cluster_configuration<node_id_type>;
-    using snapshot_type = kythira::snapshot<node_id_type, term_id_type, log_index_type>;
-
-    using request_vote_request_type =
-        kythira::request_vote_request<node_id_type, term_id_type, log_index_type, group_id_type>;
-    using request_vote_response_type = kythira::request_vote_response<term_id_type, group_id_type>;
-    using append_entries_request_type =
-        kythira::append_entries_request<node_id_type, term_id_type, log_index_type, log_entry_type,
-                                        group_id_type>;
-    using append_entries_response_type =
-        kythira::append_entries_response<term_id_type, log_index_type, group_id_type>;
-    using install_snapshot_request_type =
-        kythira::install_snapshot_request<node_id_type, term_id_type, log_index_type,
-                                          group_id_type>;
-    using install_snapshot_response_type =
-        kythira::install_snapshot_response<term_id_type, group_id_type>;
-};
+using host_types = kythira::test_bundles::fabric_kv;
 
 using host_type = multi_raft<host_types, key_type, group_id_type>;
 using config_type = multi_raft_config<host_types, key_type, group_id_type>;
