@@ -1,0 +1,265 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Ceph s3-tests that fail on Kythira today (run_s3tests.sh, task 21).
+# One test per line, with `[layout]` when it fails in that layout only,
+# then why. The list only shrinks: a listed test that passes fails the
+# check, so a fix takes its test off here in the same change.
+#
+# The biggest groups are AWS defaults Kythira keeps and Ceph does not:
+# ACLs disabled (Object Ownership BucketOwnerEnforced) and Block Public
+# Access on new buckets. SSE-KMS needs a KMS endpoint the layouts do not
+# run. The rest are gaps to close.
+
+test_100_continue                                                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_private_object_publicread                            # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_private_object_publicreadwrite                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_private_objectv2_publicread                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_private_objectv2_publicreadwrite                     # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicread_object_private                            # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicread_object_publicread                         # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicread_object_publicreadwrite                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicreadwrite_object_private                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicreadwrite_object_publicread                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_access_bucket_publicreadwrite_object_publicreadwrite               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_block_public_object_canned_acls                                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_block_public_put_bucket_acls                                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_block_public_restrict_public_buckets                               # public bucket policies refused (Block Public Access on by default)
+test_bucket_acl_canned                                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_acl_canned_authenticatedread                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_acl_canned_publicreadwrite                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_acl_grant_nonexist_user                                     # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_concurrent_set_canned_acl                                   # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_create_bad_authorization_empty                              # the hook runs before signing, so the request is still signed and succeeds
+test_bucket_create_bad_authorization_none                               # the hook runs before signing, so the request is still signed and succeeds
+test_bucket_create_bad_contentlength_empty                              # bad Content-Length closes the connection instead of a 400
+test_bucket_create_bad_contentlength_negative                           # bad Content-Length closes the connection instead of a 400
+test_bucket_get_location                                                # location constraint handling differs
+test_bucket_list_encoding_basic                                         # list results' URL encoding differs
+test_bucket_list_maxkeys_zero                                           # max-keys=0 lists one key
+test_bucket_list_objects_anonymous                                      # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_list_prefix_unreadable                                      # list results' URL encoding differs
+test_bucket_listv2_continuationtoken_empty                              # an empty continuation-token is refused with InvalidArgument
+test_bucket_listv2_encoding_basic                                       # list results' URL encoding differs
+test_bucket_listv2_maxkeys_zero                                         # max-keys=0 lists one key
+test_bucket_listv2_objects_anonymous                                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_policy                                                      # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_acl                                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_policy_allow_notprincipal                                   # NotPrincipal with Allow: 403 not 400 MalformedPolicy
+test_bucket_policy_another_bucket                                       # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_different_tenant                                     # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_get_obj_acl_existing_tag                             # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_policy_get_obj_existing_tag                                 # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_get_obj_tagging_existing_tag                         # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_multipart                                            # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_put_obj_acl                                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_policy_put_obj_copy_source                                  # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_put_obj_copy_source_meta                             # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_put_obj_grant                                        # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_put_obj_kms_noenc                                    # SSE-KMS needs a KMS endpoint, none in this layout
+test_bucket_policy_put_obj_kms_s3                                       # policy conditions on the SSE header: KMS-only policy lets SSE-S3 through
+test_bucket_policy_put_obj_request_obj_tag                              # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_put_obj_s3_incorrect_algo_sse_s3                     # a bad SSE algorithm answers 400 before the policy denies 403
+test_bucket_policy_put_obj_s3_kms                                       # SSE-KMS refused with 400 before the policy denies 403
+test_bucket_policy_put_obj_s3_noenc                                     # policy conditions on the SSE header: a PUT without it is let through
+test_bucket_policy_put_obj_tagging_existing_tag                         # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_set_condition_operator_end_with_IfExists             # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_tenanted_bucket                                      # public bucket policies refused (Block Public Access on by default)
+test_bucket_policy_upload_part_copy                                     # public bucket policies refused (Block Public Access on by default)
+test_bucket_recreate_new_acl                                            # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucket_recreate_overwrite_acl                                      # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucketv2_policy                                                    # public bucket policies refused (Block Public Access on by default)
+test_bucketv2_policy_acl                                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_bucketv2_policy_another_bucket                                     # public bucket policies refused (Block Public Access on by default)
+test_copy_enc[sse-c-sse-kms-STANDARD-STANDARD-1024]                     # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-c-sse-kms-STANDARD-STANDARD-1048576]                  # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-c-sse-kms-STANDARD-STANDARD-1]                        # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-c-sse-kms-STANDARD-STANDARD-8388608]                  # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-c-STANDARD-STANDARD-1024]                     # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-c-STANDARD-STANDARD-1048576]                  # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-c-STANDARD-STANDARD-1]                        # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-c-STANDARD-STANDARD-8388608]                  # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-kms-STANDARD-STANDARD-1024]                   # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-kms-STANDARD-STANDARD-1048576]                # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-kms-STANDARD-STANDARD-1]                      # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-kms-STANDARD-STANDARD-8388608]                # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-s3-STANDARD-STANDARD-1024]                    # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-s3-STANDARD-STANDARD-1048576]                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-s3-STANDARD-STANDARD-1]                       # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-kms-sse-s3-STANDARD-STANDARD-8388608]                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-s3-sse-kms-STANDARD-STANDARD-1024]                    # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-s3-sse-kms-STANDARD-STANDARD-1048576]                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-s3-sse-kms-STANDARD-STANDARD-1]                       # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_enc[sse-s3-sse-kms-STANDARD-STANDARD-8388608]                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]               # SSE-C error codes or bucket-policy enforcement differ
+test_copy_part_enc[sse-c-sse-kms-STANDARD-STANDARD-8388608]             # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_part_enc[sse-kms-sse-c-STANDARD-STANDARD-8388608]             # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_part_enc[sse-kms-sse-kms-STANDARD-STANDARD-8388608]           # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_part_enc[sse-kms-sse-s3-STANDARD-STANDARD-8388608]            # SSE-KMS needs a KMS endpoint, none in this layout
+test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]              # SSE-C error codes or bucket-policy enforcement differ
+test_copy_part_enc[sse-s3-sse-kms-STANDARD-STANDARD-8388608]            # SSE-KMS needs a KMS endpoint, none in this layout
+test_cors_header_option                                                 # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_origin_response                                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_origin_wildcard                                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_get_object                                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_get_object_tenant                                   # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_get_object_tenant_v2                                # CORS with SigV2 presigned URLs (SigV2 not supported)
+test_cors_presigned_get_object_v2                                       # CORS with SigV2 presigned URLs (SigV2 not supported)
+test_cors_presigned_put_object                                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_put_object_tenant                                   # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_put_object_tenant_v2                                # CORS with SigV2 presigned URLs (SigV2 not supported)
+test_cors_presigned_put_object_tenant_with_acl                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_cors_presigned_put_object_v2                                       # CORS with SigV2 presigned URLs (SigV2 not supported)
+test_cors_presigned_put_object_with_acl                                 # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_create_bucket_bucket_owner_enforced                                # public bucket policies refused (Block Public Access on by default)
+test_create_bucket_bucket_owner_preferred                               # public bucket policies refused (Block Public Access on by default)
+test_create_bucket_object_writer                                        # public bucket policies refused (Block Public Access on by default)
+test_delete_bucket_encryption_kms                                       # bucket default encryption answers differ
+test_delete_bucket_encryption_s3                                        # bucket default encryption answers differ
+test_delete_marker_nonversioned                                         # versioning answers differ on unversioned buckets
+test_delete_tags_obj_public                                             # public bucket policies refused (Block Public Access on by default)
+test_encryption_sse_c_deny_algo_with_bucket_policy                      # SSE-C error codes or bucket-policy enforcement differ
+test_encryption_sse_c_enforced_with_bucket_policy                       # SSE-C error codes or bucket-policy enforcement differ
+test_encryption_sse_c_multipart_bad_download                            # SSE-C error codes or bucket-policy enforcement differ
+test_encryption_sse_c_multipart_invalid_chunks_1                        # a part under another SSE-C key: 403 not 400
+test_encryption_sse_c_other_key                                         # SSE-C error codes or bucket-policy enforcement differ
+test_encryption_sse_c_post_object_authenticated_request                 # SSE-C error codes or bucket-policy enforcement differ
+test_expected_bucket_owner                                              # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_get_authpublic_acl_bucket_policy_status                            # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_get_bucket_encryption_kms                                          # bucket default encryption answers differ
+test_get_bucket_encryption_s3                                           # bucket default encryption answers differ
+test_get_bucket_policy_status                                           # public bucket policies refused (Block Public Access on by default)
+test_get_multipart_checksum_object_attributes                           # checksum type / object attributes details missing
+test_get_multipart_object_attributes                                    # checksum type / object attributes details missing
+test_get_nonpublicpolicy_acl_bucket_policy_status                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_get_object_torrent                                                 # GetObjectTorrent answers 501 NotImplemented, not 404
+test_get_paginated_multipart_object_attributes                          # checksum type / object attributes details missing
+test_get_public_acl_bucket_policy_status                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_get_public_block_deny_bucket_policy                                # a public-access block does not stop an anonymous GET the policy allows
+test_get_publicpolicy_acl_bucket_policy_status                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_get_single_multipart_object_attributes                             # checksum type / object attributes details missing
+test_get_sse_c_encrypted_object_attributes                              # SSE-C error codes or bucket-policy enforcement differ
+test_get_tags_acl_public                                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_head_object_404_with_policy_prefix                                 # public bucket policies refused (Block Public Access on by default)
+test_ignore_public_acls                                                 # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_list_multipart_upload_owner                                        # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_multipart_checksum_sha256                                          # checksum type / object attributes details missing
+test_multipart_get_part                                                 # multipart edge case differs
+test_multipart_put_current_object_if_match                              # conditional writes (If-Match on PUT/complete) not implemented
+test_multipart_put_current_object_if_none_match                         # conditional writes (If-Match on PUT/complete) not implemented
+test_multipart_put_object_if_match                                      # conditional writes (If-Match on PUT/complete) not implemented
+test_multipart_resend_first_finishes_last                               # multipart edge case differs
+test_multipart_reupload_checksum_and_etag                               # checksum type / object attributes details missing
+test_multipart_single_get_part                                          # multipart edge case differs
+test_multipart_sse_c_get_part                                           # SSE-C error codes or bucket-policy enforcement differ
+test_multipart_upload                                                   # multipart edge case differs
+test_multipart_upload_on_a_bucket_with_policy                           # public bucket policies refused (Block Public Access on by default)
+test_multipart_upload_small                                             # multipart edge case differs
+test_multipart_use_cksum_helper_crc32                                   # checksum type / object attributes details missing
+test_multipart_use_cksum_helper_crc32c                                  # checksum type / object attributes details missing
+test_multipart_use_cksum_helper_crc64nvme                               # checksum type / object attributes details missing
+test_multipart_use_cksum_helper_sha1                                    # checksum type / object attributes details missing
+test_multipart_use_cksum_helper_sha256                                  # checksum type / object attributes details missing
+test_non_multipart_get_part                                             # multipart edge case differs
+test_non_multipart_sse_c_get_part                                       # SSE-C error codes or bucket-policy enforcement differ
+test_object_acl_canned                                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_canned_authenticatedread                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_canned_bucketownerfullcontrol                           # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_canned_bucketownerread                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_canned_during_create                                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_canned_publicreadwrite                                  # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_create_contentlength_none                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_acl_full_control_verify_attributes                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_anon_put_write_access                                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_checksum_crc64nvme                                          # checksum type / object attributes details missing
+test_object_checksum_sha256                                             # checksum type / object attributes details missing
+test_object_content_encoding_aws_chunked                                # list results' URL encoding differs
+test_object_copy_canned_acl                                             # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_copy_not_owned_object_bucket                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_create_amz_date_and_no_date                                 # Date/x-amz-date checks differ
+test_object_create_bad_authorization_empty                              # the hook runs before signing, so the request is still signed and succeeds
+test_object_create_bad_authorization_none                               # the hook runs before signing, so the request is still signed and succeeds
+test_object_create_bad_contentlength_empty                              # bad Content-Length closes the connection instead of a 400
+test_object_create_bad_contentlength_negative                           # bad Content-Length closes the connection instead of a 400
+test_object_create_bad_contentlength_none                               # bad Content-Length closes the connection instead of a 400
+test_object_create_date_and_amz_date                                    # Date/x-amz-date checks differ
+test_object_delete_key_bucket_gone                                      # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_lock_changing_mode_from_governance_without_bypass           # object lock error codes differ
+test_object_lock_delete_multipart_object_with_legal_hold_on             # checksum type / object attributes details missing
+test_object_lock_delete_multipart_object_with_retention                 # checksum type / object attributes details missing
+test_object_lock_put_obj_lock_invalid_days                              # object lock error codes differ
+test_object_lock_put_obj_lock_invalid_years                             # object lock error codes differ
+test_object_raw_authenticated                                           # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_authenticated_bucket_acl                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_authenticated_bucket_gone                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_authenticated_object_acl                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_authenticated_object_gone                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get                                                     # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_bucket_acl                                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_bucket_gone                                         # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_object_acl                                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_object_gone                                         # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_x_amz_expires_not_expired                           # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_x_amz_expires_not_expired_tenant                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_x_amz_expires_out_max_range                         # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_x_amz_expires_out_positive_range                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_get_x_amz_expires_out_range_zero                        # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_object_raw_put_authenticated_expired                               # presigned URL expiry handling differs
+test_object_read_unreadable                                             # a key with an unprintable byte answers 404, not 400
+test_object_set_get_unicode_metadata                                    # non-ASCII user metadata not decoded
+test_post_object_anonymous_request                                      # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_authenticated_no_content_type                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_authenticated_request                                  # browser POST uploads (POST Object) not served
+test_post_object_authenticated_request_bad_access_key                   # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_case_insensitive_condition_fields                      # browser POST uploads (POST Object) not served
+test_post_object_escaped_field_values                                   # browser POST uploads (POST Object) not served
+test_post_object_expired_policy                                         # browser POST uploads (POST Object) not served
+test_post_object_ignored_header                                         # browser POST uploads (POST Object) not served
+test_post_object_invalid_access_key                                     # browser POST uploads (POST Object) not served
+test_post_object_invalid_request_field_value                            # browser POST uploads (POST Object) not served
+test_post_object_invalid_signature                                      # browser POST uploads (POST Object) not served
+test_post_object_missing_policy_condition                               # browser POST uploads (POST Object) not served
+test_post_object_request_missing_policy_specified_field                 # browser POST uploads (POST Object) not served
+test_post_object_set_invalid_success_code                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_set_key_from_filename                                  # browser POST uploads (POST Object) not served
+test_post_object_set_success_code                                       # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_success_redirect_action                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_tags_anonymous_request                                 # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_post_object_tags_authenticated_request                             # browser POST uploads (POST Object) not served
+test_post_object_upload_checksum                                        # browser POST uploads (POST Object) not served
+test_post_object_upload_larger_than_chunk                               # browser POST uploads (POST Object) not served
+test_post_object_upload_size_rgw_chunk_size_bug                         # browser POST uploads (POST Object) not served
+test_post_object_user_specified_header                                  # browser POST uploads (POST Object) not served
+test_post_object_wrong_bucket                                           # browser POST uploads (POST Object) not served
+test_put_bucket_acl_grant_group_read                                    # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_put_bucket_ownership_bucket_owner_enforced                         # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_put_bucket_ownership_bucket_owner_preferred                        # public bucket policies refused (Block Public Access on by default)
+test_put_bucket_ownership_object_writer                                 # public bucket policies refused (Block Public Access on by default)
+test_put_current_object_if_match                                        # conditional writes (If-Match on PUT/complete) not implemented
+test_put_current_object_if_none_match                                   # conditional writes (If-Match on PUT/complete) not implemented
+test_put_excess_tags                                                    # tagging checks differ
+test_put_obj_with_tags                                                  # tagging checks differ
+test_put_object_current_if_match                                        # conditional writes (If-Match on PUT/complete) not implemented
+test_put_object_if_match                                                # conditional writes (If-Match on PUT/complete) not implemented
+test_put_tags_acl_public                                                # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_set_get_del_bucket_policy                                          # public bucket policies refused (Block Public Access on by default)
+test_sse_kms_default_post_object_authenticated_request                  # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_default_upload_1b                                          # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_default_upload_1kb                                         # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_default_upload_1mb                                         # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_default_upload_8mb                                         # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_method_head                                                # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_multipart_invalid_chunks_1                                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_multipart_invalid_chunks_2                                 # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_multipart_upload                                           # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_post_object_authenticated_request                          # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_present                                                    # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_transfer_13b                                               # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_transfer_1MB                                               # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_transfer_1b                                                # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_kms_transfer_1kb                                               # SSE-KMS needs a KMS endpoint, none in this layout
+test_sse_s3_default_post_object_authenticated_request                   # browser POST uploads (POST Object) not served
+test_versioned_object_acl                                               # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_versioned_object_acl_no_version_specified                          # ACLs disabled (Object Ownership BucketOwnerEnforced, the AWS default)
+test_versioning_bucket_atomic_upload_return_version_id                  # checksum type / object attributes details missing
+test_versioning_bucket_multipart_upload_return_version_id               # versioning answers differ on unversioned buckets

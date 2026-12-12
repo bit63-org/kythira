@@ -727,6 +727,37 @@ builds it to that design). Each task is one PR unless noted.
     a shrinking expected-failure list; CLI, SDK, rclone, Mountpoint and
     Kythira's own S3 client suites
   - _Requirements: 17.1-17.3_
+  - Progress: Ceph `s3-tests` is in (`services/s3/tests/conformance/`,
+    s3-module.yml's conformance job), pinned to one commit and run with
+    the markers for features outside the spec left out (IAM, STS, SNS,
+    S3 Select, bucket logging, append, cloud transition and restore,
+    lifecycle timing, SigV2). Both layouts run 614 tests and 362 pass in
+    each. The 252 that fail are listed with the reason in
+    `s3-tests-expected-failures.txt`,
+    and the check fails on a new failure and on a listed test that
+    passes. About 150 failures are AWS defaults Kythira keeps and Ceph
+    does not: ACLs disabled and Block Public Access on new buckets. Most
+    of the rest are SSE-KMS without a KMS endpoint in the layouts, POST
+    Object, conditional writes and checksum details. The first runs
+    found two bugs, both fixed. DeleteBucket refused a bucket that had
+    uploads in progress, which S3 allows for general purpose buckets, and
+    Nagle's algorithm was left on for the internal hops. That made every
+    call in the split layout about 100 ms slower: each small write after
+    the first waited for the peer's delayed ACK at each hop.
+  - MinIO `mint` is in too (`run_mint.sh`, the same job): the image pinned
+    by digest, every suite but MinIO's health check and S3 Select, run in
+    a container that reaches the layout through the runtime's
+    host-gateway address. 168 checks pass in both layouts and the 22 that
+    fail are listed in `mint-expected-failures.txt`: public policies,
+    ACL headers, SigV2 presigning, MinIO extensions, and four marked to
+    look at. Most suites stop at their first failure, so a fix can uncover
+    the next. Its first split run found that a front end which answered a
+    call before reading its body (refusing an upload on its headers)
+    closed while the gateway was still sending the body. The client got
+    the gateway's 500 instead of the refusal, and minio-js retried it for
+    20 minutes. The front end now reads the rest of the body before it
+    answers, which also fixed s3-tests' one split-only failure. The
+    client suites remain.
 
 - [ ] 22. Interoperability with real Amazon S3
   - CI (no spend): recorded S3 responses replayed as differential fixtures
