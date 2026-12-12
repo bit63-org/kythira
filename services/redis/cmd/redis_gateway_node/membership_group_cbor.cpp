@@ -1,0 +1,19 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The layer membership group's host on the CBOR wire (redis-general-data-
+// types task 18), in a translation unit of its own. cbor_host is
+// kythira_node_host (serving_factories.hpp checks it), so this one
+// instantiation serves both redis_gateway_node and kythira_redis_module
+// (.kiro/specs/heavy-translation-unit-split/ task 4).
+
+#include "redis_membership_group_impl.hpp"
+#include "serving_factories.hpp"
+
+namespace kythira::redis_node {
+
+template auto make_membership_group<cbor_host>(const node_options&, cbor_host&, std::uint64_t,
+                                               cbor_host::view_type)
+    -> std::unique_ptr<membership_group>;
+
+}  // namespace kythira::redis_node
