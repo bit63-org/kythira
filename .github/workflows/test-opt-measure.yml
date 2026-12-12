@@ -1,0 +1,277 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Test optimization measure (throwaway)
+
+# .kiro/specs/test-optimization-level/ task 2, compile half: the cold
+# compile time and peak RSS of every test-directory translation unit at
+# KYTHIRA_TEST_OPTIMIZATION=default, O2 and O1, on clang++-18 and g++-14
+# x64 (Folly, ci_full_defconfig). Lives on a measurement branch only and
+# never reaches main.
+#
+# Built from the heavy-translation-unit-split inventory workflow: each
+# leg's test compile edges (objects under tests/ and services/*/tests/,
+# TU_FILTER) are dealt round-robin into four shards on GitHub-hosted x64
+# runners, no compiler cache, nothing linked. Per-TU lines are printed to
+# the job log (artifact downloads are blocked from the measuring session).
+# The clang wrapper's -ftime-trace is turned off (TU_NO_TRACE) so the
+# levels are compared on plain compiles.
+#
+# The flags job configures the whole tree three times and diffs
+# compile_commands.json: default must be identical to a configure without
+# the knob, and O1/O2 may change only test directories, keeping -DNDEBUG
+# (task 1's owed full-tree check).
+
+on:
+  push:
+    branches: [claude/project-thread-kckph0-test-opt-measure]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-opt-measure-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shard:
+    name: ${{ matrix.leg }} ${{ matrix.level }} shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        leg: [clang18, gcc14]
+        level: [default, O2, O1]
+        shard: [0, 1, 2, 3]
+        include:
+          - leg: clang18
+            compiler: clang++-18
+            vcpkg_cc: clang-18
+            vcpkg_cxx: clang++-18
+            backend: folly
+            jobs: 4
+          - leg: gcc14
+            compiler: g++-14
+            vcpkg_cc: gcc-14
+            vcpkg_cxx: g++-14
+            backend: folly
+            jobs: 3
+    env:
+      SHARDS: 4
+      TU_FILTER: '^(tests/|services/[^/]+/tests/)'
+      TU_NO_TRACE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swap headroom
+        uses: ./.github/actions/hosted-swap
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for _ in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 g++-14 clang-18 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold time \
+                 python3-jwt python3-cryptography; then
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+
+      - name: Install kconfiglib
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Same key as ci.yml, so main's entry restores; restore-only so this
+      # branch never writes one.
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc${{ matrix.vcpkg_cxx && format('-{0}', matrix.vcpkg_cxx) || '' }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+        run: |
+          if [ -n "${{ matrix.vcpkg_cxx }}" ]; then
+            export CC="${{ matrix.vcpkg_cc }}"
+            export CXX="${{ matrix.vcpkg_cxx }}"
+            case "$CXX" in
+              clang*) export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state" ;;
+            esac
+          fi
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
+
+      - name: Compiler wrapper
+        run: |
+          mkdir -p "$RUNNER_TEMP/tu-bin"
+          wrapper="$RUNNER_TEMP/tu-bin/${{ matrix.compiler }}"
+          printf '#!/bin/sh\nexec %s %s %s "$@"\n' \
+            "$GITHUB_WORKSPACE/scripts/tu-inventory/timed-compiler.sh" \
+            "$(command -v ${{ matrix.compiler }})" "$RUNNER_TEMP/tu.log" > "$wrapper"
+          chmod +x "$wrapper"
+          echo "TU_CXX=$wrapper" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$TU_CXX" \
+            -DKYTHIRA_DEFAULT_FUTURE_BACKEND=${{ matrix.backend }} \
+            -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=none \
+            -DKYTHIRA_LINKER=mold \
+            -DKYTHIRA_TEST_TIMEOUT_SCALE=4 \
+            -DKYTHIRA_TEST_OPTIMIZATION=${{ matrix.level }} \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          # The configure's compiler probes are not TUs of the tree.
+          rm -f "$RUNNER_TEMP/tu.log"
+
+      - name: Pick this shard
+        run: scripts/tu-inventory/shard.py build ${{ matrix.shard }} "$SHARDS" out
+
+      - name: Compile this shard
+        run: |
+          set -uo pipefail
+          scripts/sample-build-memory.sh 30 &
+          sampler=$!
+          start=$(date +%s)
+          xargs -a out/objects.txt ninja -C build -k 0 -j${{ matrix.jobs }} || echo "::warning::some compiles failed"
+          echo "compile wall $(( $(date +%s) - start )) s" | tee out/wall.txt
+          kill "$sampler" || true
+          cp "$RUNNER_TEMP/tu.log" out/tu.log || true
+          cp build/.ninja_log out/ninja_log || true
+          echo "== tu.log (object elapsed user sys maxrss_kib rc)"
+          cat out/tu.log || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tu-${{ matrix.leg }}-${{ matrix.level }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+
+  flags:
+    name: compile_commands diff (clang18)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swap headroom
+        uses: ./.github/actions/hosted-swap
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for _ in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 g++-14 clang-18 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold time \
+                 python3-jwt python3-cryptography; then
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+
+      - name: Install kconfiglib
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Same key as ci.yml, so main's entry restores; restore-only so this
+      # branch never writes one.
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc${{ matrix.vcpkg_cxx && format('-{0}', matrix.vcpkg_cxx) || '' }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+        run: |
+          if [ -n "clang++-18" ]; then
+            export CC="clang-18"
+            export CXX="clang++-18"
+            case "$CXX" in
+              clang*) export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state" ;;
+            esac
+          fi
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
+
+      - name: Configure four ways and diff
+        run: |
+          set -euo pipefail
+          for level in none default O2 O1; do
+            extra=()
+            [ "$level" = none ] || extra=(-DKYTHIRA_TEST_OPTIMIZATION=$level)
+            cmake -B "b-$level" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_COMPILER=clang++-18 \
+              -DKYTHIRA_DEFAULT_FUTURE_BACKEND=folly \
+              -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+              -DKYTHIRA_KCONFIG_STRICT=ON \
+              -DKYTHIRA_COMPILER_LAUNCHER=none \
+              -DKYTHIRA_LINKER=mold \
+              -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "${extra[@]}" > "cfg-$level.log"
+          done
+          scripts/tu-inventory/diff-compile-commands.py b-none b-default b-O2 b-O1
