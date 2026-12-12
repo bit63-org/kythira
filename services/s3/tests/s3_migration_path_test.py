@@ -752,7 +752,10 @@ class Cluster:
             status, st = self.admin(self.any_member(), "GET", "placement")
             return status == 200 and isinstance(st, dict) and not st["moving"]
 
-        until("the move finishes", finished, budget=240)
+        # The chunk count grows with the workload, and CI runs the five
+        # paths side by side on a few cores: the move back from the pool
+        # took over 240 s there (PR #1169).
+        until("the move finishes", finished, budget=600)
 
     def blobs_out(self):
         self.blob_nodes = True
@@ -789,7 +792,7 @@ class Cluster:
             return (status == 200 and isinstance(st, dict) and st.get("done") and
                     sorted(st["voters"]) == want)
 
-        until(f"the index group moves from {src} onto {dst} (voters {want})", moved, budget=180)
+        until(f"the index group moves from {src} onto {dst} (voters {want})", moved, budget=300)
         self.group = [n if n != src else dst for n in self.group]
         self.joining.remove(dst)
 
