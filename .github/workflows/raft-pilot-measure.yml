@@ -1,0 +1,171 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Raft pilot measure (throwaway)
+
+# .kiro/specs/shared-raft-instantiations/ task 2's gate: cold compile CPU
+# of the ten pilot tests before (origin/main) and after (this branch's
+# parent, the pilot), plus the shared instantiation TU, on clang++-18 and
+# g++-14 x64 with Folly and ci_full_defconfig. Both trees are configured
+# and compiled on the same runner, alternating test by test, so runner
+# speed cancels out. Measurement branch only, never merged.
+
+on:
+  push:
+    branches: [claude/project-thread-kckph0-raft-pilot-measure]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raft-pilot-measure-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shard:
+    name: ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        leg: [clang18, gcc14]
+        include:
+          - leg: clang18
+            compiler: clang++-18
+            vcpkg_cc: clang-18
+            vcpkg_cxx: clang++-18
+            backend: folly
+            jobs: 4
+          - leg: gcc14
+            compiler: g++-14
+            vcpkg_cc: gcc-14
+            vcpkg_cxx: g++-14
+            backend: folly
+            jobs: 3
+    env:
+      TU_NO_TRACE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Swap headroom
+        uses: ./.github/actions/hosted-swap
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for _ in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 g++-14 clang-18 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold time \
+                 python3-jwt python3-cryptography; then
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+
+      - name: Install kconfiglib
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Same key as ci.yml, so main's entry restores; restore-only so this
+      # branch never writes one.
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc${{ matrix.vcpkg_cxx && format('-{0}', matrix.vcpkg_cxx) || '' }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+        run: |
+          if [ -n "${{ matrix.vcpkg_cxx }}" ]; then
+            export CC="${{ matrix.vcpkg_cc }}"
+            export CXX="${{ matrix.vcpkg_cxx }}"
+            case "$CXX" in
+              clang*) export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state" ;;
+            esac
+          fi
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
+
+      - name: Runner CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz' || true
+
+      - name: Base tree
+        run: git worktree add ../base origin/main
+
+      - name: Compiler wrappers
+        run: |
+          for v in base pilot; do
+            mkdir -p "$RUNNER_TEMP/tu-bin-$v"
+            wrapper="$RUNNER_TEMP/tu-bin-$v/${{ matrix.compiler }}"
+            printf '#!/bin/sh\nexec %s %s %s "$@"\n' \
+              "$GITHUB_WORKSPACE/scripts/tu-inventory/timed-compiler.sh" \
+              "$(command -v ${{ matrix.compiler }})" "$RUNNER_TEMP/tu-$v.log" > "$wrapper"
+            chmod +x "$wrapper"
+          done
+
+      - name: Configure both trees
+        run: |
+          for v in base pilot; do
+            src=.; [ "$v" = base ] && src=../base
+            cmake -S "$src" -B "b-$v" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_COMPILER="$RUNNER_TEMP/tu-bin-$v/${{ matrix.compiler }}" \
+              -DKYTHIRA_DEFAULT_FUTURE_BACKEND=${{ matrix.backend }} \
+              -DKYTHIRA_KCONFIG="$(realpath $src)/configs/ci_full_defconfig" \
+              -DKYTHIRA_KCONFIG_STRICT=ON \
+              -DKYTHIRA_COMPILER_LAUNCHER=none \
+              -DKYTHIRA_LINKER=mold \
+              -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux" > "cfg-$v.log"
+          done
+
+      # Dependencies of the objects (generated headers) first, so the timed
+      # edges are the TUs themselves.
+      - name: Compile, alternating trees
+        run: |
+          set -uo pipefail
+          tests="raft_commit_implies_replication_property_test raft_duplicate_detection_property_test
+            raft_election_safety_property_test raft_heartbeat_test raft_higher_term_follower_property_test
+            raft_joint_consensus_majority_property_test raft_leader_append_only_property_test
+            raft_leader_completeness_property_test raft_linearizable_operations_property_test raft_node_unit_test"
+          for t in $tests; do
+            for v in base pilot; do
+              ninja -C "b-$v" -j1 "tests/CMakeFiles/$t.dir/$t.cpp.o" > /dev/null || echo "::warning::$v $t failed"
+            done
+          done
+          ninja -C b-pilot -j1 tests/CMakeFiles/kythira_test_raft_instantiations.dir/support/instantiate_sim_kv.cpp.o > /dev/null
+          for v in base pilot; do
+            echo "== tu.log $v (object elapsed user sys maxrss_kib rc)"
+            cat "$RUNNER_TEMP/tu-$v.log" || true
+          done
+
