@@ -678,7 +678,7 @@ builds it to that design). Each task is one PR unless noted.
     `KYTHIRA_S3_METADATA_ENDPOINTS` (and front ends' endpoints) should be
     updated for their next restart.
 
-- [ ] 20. Migration path tests
+- [x] 20. Migration path tests
   - One test per path in both directions under PUT, GET, multipart and
     list load: gateway role, front-end role, metadata role, blobs to the
     pool and back, and the whole co-located to four-way path and back
@@ -698,8 +698,27 @@ builds it to that design). Each task is one PR unless noted.
     whole path goes halfway, stops, turns back, then goes all the way to
     the four-way split and back. Its first run found that back-to-back
     evacuations could remove the last old co-located replica before repair
-    copied its chunks; task 19's evacuation now waits for them. Left: the
-    docker-chaos scenario.
+    copied its chunks; task 19's evacuation now waits for them.
+  - The docker-chaos scenario is in too (`services/s3/tests/docker/`,
+    `s3_path_scenario_test`; s3-module.yml's container job runs it under
+    rootful Docker and rootless Podman). Three co-located containers move
+    the blobs to a three-node pool, the gateways and front ends out, and
+    the index group onto three metadata nodes, then everything back onto
+    three new co-located nodes in reverse, every node addressed by service
+    name. A gateway, a front end, a blob node (during the move to the pool)
+    and a new metadata member are killed with SIGKILL on the way out, and a
+    new co-located member on the way back. `s3_path_load.py` runs the
+    in-process test's workload against whichever nodes serve clients and
+    holds an upload and presigned URLs across every step, so 16.4 is
+    checked the same way in both. Two things the containers showed that
+    fixed endpoint lists must respect, which the in-process test's
+    restarts hid: a front end apart from the metadata nodes takes its
+    metadata endpoints as co-located placement's replicas (so the split's
+    front ends serve only while the chunks are on the pool), and a Raft
+    member's sweeper lists the chunks of every member it names, which a
+    metadata node without the blobs role cannot answer (so the new
+    co-located members are restarted naming only each other before the
+    chunks move back).
 
 ### Phase 4: conformance and interoperability
 

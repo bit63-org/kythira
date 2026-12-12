@@ -1,0 +1,376 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The S3 migration path in containers (.kiro/specs/s3-compatible-storage/
+# task 20, Requirements 16.1-16.4 and 17.4), driven by s3_path_scenario_test:
+# three co-located nodes split four ways (gateways, front ends, blob nodes,
+# metadata nodes) and folded back onto three new co-located nodes, under
+# load, with one node of every layer killed on the way.
+#
+#   s3-1..3   every role, the index group's founders
+#   fe-1, -2  front ends (profile `split`)
+#   gw-1, -2  gateways, handing calls to fe-1 and fe-2 (profile `split`)
+#   b-1..3    blob nodes, the pool b1@r1,b2@r2,b3@r3 (profile `split`)
+#   s3-4..6   metadata only, joining the group (profile `split`)
+#   s3-7..9   every role, joining on the way back (profile `back`)
+#   clients   pki, the load and the admin calls, s3_path_load.py
+#             (profile `clients`)
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** No `ipam`, no `ipv4_address`; rootless Podman drops
+#     them silently. Raft, the internal listeners and every client address
+#     nodes by **service name**, which each node's certificate carries as
+#     its DNS name (s3_path_load.py pki).
+#   * **No runtime named anywhere.** The scenario test drives this file
+#     through `container_runtime()` / `compose_prefix()`
+#     (tests/docker_chaos/os_faults.hpp), honouring
+#     $KYTHIRA_CONTAINER_RUNTIME and $KYTHIRA_COMPOSE_COMMAND.
+#   * **No capabilities, no privileged or host networking.**
+#
+# The S3 API is plain HTTP inside this private network (the gateway's TLS
+# has its own tests); the internal listeners and Raft are mutual TLS with
+# layer identities, as in production, because every internal route is
+# authorized by them. Nothing is published on the host, so two stacks never
+# contend for a port. Every node that keeps data has a named volume, so a
+# killed node starts again where it stopped and `down -v` is a clean slate.
+#
+# A node's endpoint lists are fixed for its life, so they name what it may
+# need over the whole path, and the path is ordered so that each list is
+# right while it matters:
+#
+#   * front ends list every metadata node (one that is stopped or not a
+#     member yet fails or answers 503, and the next is tried). A front end
+#     apart from the metadata nodes also takes that list as the replicas of
+#     co-located placement (s3_node.hpp replicas()), so the split's front
+#     ends serve only while the chunks are on the blob pool: the blobs move
+#     out first and back last;
+#   * every node that reads or writes chunks lists the blob nodes;
+#   * a joining node's Raft peers and metadata endpoints are every metadata
+#     node of the group it joins and of its own generation (s3-4..6 name
+#     1-6, s3-7..9 name 4-9): a leader must know the Raft address of every
+#     member it replicates to, and a node joining later is told only its
+#     own. A Raft member's sweeper also lists the chunks of every member it
+#     names, and a metadata node without the blobs role has none to list,
+#     so the chunks cannot move back onto s3-7..9 while they name s3-4..6.
+#     Once those have left the group the scenario restarts s3-7..9 one at a
+#     time with $S3_BACK_RAFT_PEERS and $S3_BACK_METADATA_ENDPOINTS naming
+#     7-9 only, as an operator relists a member after a move (a recreate
+#     reads them; nothing else does).
+
+name: kythira-s3-scenario
+
+x-env: &env
+  KYTHIRA_S3_CLUSTER: scenario
+  KYTHIRA_S3_INTERNAL_LISTEN: 0.0.0.0:9443
+  KYTHIRA_S3_INTERNAL_TLS_CA: /pki/ca.pem
+  KYTHIRA_S3_DATA_DIR: /var/lib/s3
+  KYTHIRA_S3_WORKER_INTERVAL_SECONDS: "1"
+  # A short grace makes the longest write short too, so a move ends within
+  # a minute (s3_node.hpp max_write_ms), as in s3_migration_path_test.py.
+  KYTHIRA_S3_SWEEP_GRACE_SECONDS: "30"
+  KYTHIRA_S3_BLOB_ENDPOINTS: "b1=https://b-1:9443,b2=https://b-2:9443,b3=https://b-3:9443"
+
+x-api: &api
+  KYTHIRA_S3_LISTEN: 0.0.0.0:9000
+  KYTHIRA_S3_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_S3_DOMAINS: s3.kythira.test
+  KYTHIRA_S3_STATIC_KEYS_FILE: /pki/keys
+
+# A front end routes each call again from its Host and authenticates it, so
+# it takes the gateways' domains and keys, without their listener.
+x-front: &front
+  KYTHIRA_S3_DOMAINS: s3.kythira.test
+  KYTHIRA_S3_STATIC_KEYS_FILE: /pki/keys
+
+services:
+  s3-1:
+    image: kythira-s3-node:dev
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "1"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-1.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-1.key
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-1-data:/var/lib/s3
+
+  s3-2:
+    image: kythira-s3-node:dev
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "2"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-2.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-2.key
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-2-data:/var/lib/s3
+
+  s3-3:
+    image: kythira-s3-node:dev
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "3"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-3.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-3.key
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-3-data:/var/lib/s3
+
+  fe-1:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *front]
+      KYTHIRA_S3_NODE_ID: "f1"
+      KYTHIRA_S3_ROLES: front_end
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/fe-1.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/fe-1.key
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443,4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443,7=https://s3-7:9443,8=https://s3-8:9443,9=https://s3-9:9443"
+    volumes:
+      - s3-pki:/pki:ro
+
+  fe-2:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *front]
+      KYTHIRA_S3_NODE_ID: "f2"
+      KYTHIRA_S3_ROLES: front_end
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/fe-2.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/fe-2.key
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443,4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443,7=https://s3-7:9443,8=https://s3-8:9443,9=https://s3-9:9443"
+    volumes:
+      - s3-pki:/pki:ro
+
+  gw-1:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "g1"
+      KYTHIRA_S3_ROLES: gateway
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/gw-1.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/gw-1.key
+      KYTHIRA_S3_FRONT_END_ENDPOINTS: "f1=https://fe-1:9443,f2=https://fe-2:9443"
+    volumes:
+      - s3-pki:/pki:ro
+
+  gw-2:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "g2"
+      KYTHIRA_S3_ROLES: gateway
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/gw-2.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/gw-2.key
+      KYTHIRA_S3_FRONT_END_ENDPOINTS: "f1=https://fe-1:9443,f2=https://fe-2:9443"
+    volumes:
+      - s3-pki:/pki:ro
+
+  b-1:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "b1"
+      KYTHIRA_S3_ROLES: blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/b-1.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/b-1.key
+      KYTHIRA_S3_PLACEMENT: "pool"
+    volumes:
+      - s3-pki:/pki:ro
+      - b-1-data:/var/lib/s3
+
+  b-2:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "b2"
+      KYTHIRA_S3_ROLES: blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/b-2.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/b-2.key
+      KYTHIRA_S3_PLACEMENT: "pool"
+    volumes:
+      - s3-pki:/pki:ro
+      - b-2-data:/var/lib/s3
+
+  b-3:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "b3"
+      KYTHIRA_S3_ROLES: blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/b-3.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/b-3.key
+      KYTHIRA_S3_PLACEMENT: "pool"
+    volumes:
+      - s3-pki:/pki:ro
+      - b-3-data:/var/lib/s3
+
+  s3-4:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "4"
+      KYTHIRA_S3_ROLES: metadata
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-4.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-4.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000,4=s3-4:7000,5=s3-5:7000,6=s3-6:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443,4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443"
+      KYTHIRA_S3_PLACEMENT: "pool"
+      KYTHIRA_S3_BLOB_POOL: "b1@r1,b2@r2,b3@r3"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-4-data:/var/lib/s3
+
+  s3-5:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "5"
+      KYTHIRA_S3_ROLES: metadata
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-5.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-5.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000,4=s3-4:7000,5=s3-5:7000,6=s3-6:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443,4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443"
+      KYTHIRA_S3_PLACEMENT: "pool"
+      KYTHIRA_S3_BLOB_POOL: "b1@r1,b2@r2,b3@r3"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-5-data:/var/lib/s3
+
+  s3-6:
+    image: kythira-s3-node:dev
+    profiles: [split]
+    networks: [s3_net]
+    environment:
+      <<: *env
+      KYTHIRA_S3_NODE_ID: "6"
+      KYTHIRA_S3_ROLES: metadata
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-6.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-6.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "1=s3-1:7000,2=s3-2:7000,3=s3-3:7000,4=s3-4:7000,5=s3-5:7000,6=s3-6:7000"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "1=https://s3-1:9443,2=https://s3-2:9443,3=https://s3-3:9443,4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443"
+      KYTHIRA_S3_PLACEMENT: "pool"
+      KYTHIRA_S3_BLOB_POOL: "b1@r1,b2@r2,b3@r3"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-6-data:/var/lib/s3
+
+  s3-7:
+    image: kythira-s3-node:dev
+    profiles: [back]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "7"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-7.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-7.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "${S3_BACK_RAFT_PEERS:-4=s3-4:7000,5=s3-5:7000,6=s3-6:7000,7=s3-7:7000,8=s3-8:7000,9=s3-9:7000}"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "${S3_BACK_METADATA_ENDPOINTS:-4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443,7=https://s3-7:9443,8=https://s3-8:9443,9=https://s3-9:9443}"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-7-data:/var/lib/s3
+
+  s3-8:
+    image: kythira-s3-node:dev
+    profiles: [back]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "8"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-8.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-8.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "${S3_BACK_RAFT_PEERS:-4=s3-4:7000,5=s3-5:7000,6=s3-6:7000,7=s3-7:7000,8=s3-8:7000,9=s3-9:7000}"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "${S3_BACK_METADATA_ENDPOINTS:-4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443,7=https://s3-7:9443,8=https://s3-8:9443,9=https://s3-9:9443}"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-8-data:/var/lib/s3
+
+  s3-9:
+    image: kythira-s3-node:dev
+    profiles: [back]
+    networks: [s3_net]
+    environment:
+      <<: [*env, *api]
+      KYTHIRA_S3_NODE_ID: "9"
+      KYTHIRA_S3_ROLES: gateway,front_end,metadata,blobs
+      KYTHIRA_S3_INTERNAL_TLS_CERT: /pki/s3-9.pem
+      KYTHIRA_S3_INTERNAL_TLS_KEY: /pki/s3-9.key
+      KYTHIRA_S3_RAFT_JOIN: "1"
+      KYTHIRA_S3_RAFT_PEERS: "${S3_BACK_RAFT_PEERS:-4=s3-4:7000,5=s3-5:7000,6=s3-6:7000,7=s3-7:7000,8=s3-8:7000,9=s3-9:7000}"
+      KYTHIRA_S3_METADATA_ENDPOINTS: "${S3_BACK_METADATA_ENDPOINTS:-4=https://s3-4:9443,5=https://s3-5:9443,6=https://s3-6:9443,7=https://s3-7:9443,8=https://s3-8:9443,9=https://s3-9:9443}"
+    volumes:
+      - s3-pki:/pki:ro
+      - s3-9-data:/var/lib/s3
+
+  clients:
+    image: kythira-s3-clients:dev
+    profiles: [clients]
+    networks: [s3_net]
+    volumes:
+      - s3-pki:/pki
+
+networks:
+  s3_net: {}
+
+volumes:
+  s3-pki: {}
+
+  s3-1-data: {}
+
+  s3-2-data: {}
+
+  s3-3-data: {}
+
+  b-1-data: {}
+
+  b-2-data: {}
+
+  b-3-data: {}
+
+  s3-4-data: {}
+
+  s3-5-data: {}
+
+  s3-6-data: {}
+
+  s3-7-data: {}
+
+  s3-8-data: {}
+
+  s3-9-data: {}

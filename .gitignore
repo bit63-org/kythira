@@ -74,6 +74,7 @@ services/iam/docker/conformance/dist/
 services/kinesis/docker/kinesis_gateway_node/dist/
 services/dynamodb/docker/dynamodb_gateway_node/dist/
 services/sqs/docker/sqs_node/dist/
+services/s3/docker/s3_node/dist/
 docker/mtls_chaos/dist/
 docker/cairn/tool_server/dist/
 
