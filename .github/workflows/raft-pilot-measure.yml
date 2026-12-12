@@ -121,7 +121,11 @@ jobs:
         run: lscpu | grep -E 'Model name|^CPU\(s\)|MHz' || true
 
       - name: Base tree
-        run: git worktree add ../base origin/main
+        run: |
+          # The commit before the pilot, 1645ed03.
+          git worktree add ../base 1645ed03~1
+          # Imported vcpkg targets name paths under the source tree.
+          ln -s "$GITHUB_WORKSPACE/vcpkg_installed" ../base/vcpkg_installed
 
       - name: Compiler wrappers
         run: |
