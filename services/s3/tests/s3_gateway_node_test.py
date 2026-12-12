@@ -423,8 +423,10 @@ def openssl(*args, cwd):
 
 
 def make_certs(work, identities=(("meta", "data,segments"), ("front", "gateway,front_end"),
-                                 ("gw", "gateway")), cluster="test", ips=("127.0.0.1",)):
-    """A CA and one certificate per layer identity, valid for `ips`."""
+                                 ("gw", "gateway")), cluster="test", ips=("127.0.0.1",),
+               dns=()):
+    """A CA and one certificate per layer identity, valid for `ips` and
+    the host names `dns`."""
     d = os.path.join(work, "pki-" + cluster)
     os.makedirs(d)
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
@@ -440,6 +442,7 @@ def make_certs(work, identities=(("meta", "data,segments"), ("front", "gateway,f
             f.write("subjectAltName=@alt\n"
                     "extendedKeyUsage=serverAuth,clientAuth\n"
                     "[alt]\n" + "".join(f"IP.{i}={ip}\n" for i, ip in enumerate(ips, 1))
+                    + "".join(f"DNS.{i}={n}\n" for i, n in enumerate(dns, 1))
                     + f"URI.1={uri}\n")
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                 "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}", cwd=d)

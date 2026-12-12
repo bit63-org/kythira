@@ -20,6 +20,12 @@
 //
 // Requires: KYTHIRA_AWS_S3_BUCKET, KYTHIRA_AWS_REGION. Credentials come from
 // the SDK's own chain, exactly as the engine takes them.
+//
+// KYTHIRA_AWS_S3_ENDPOINT, when set, points the client at another
+// S3-compatible endpoint (aws_client_config::endpoint_override). The S3
+// service's conformance job uses it to run this suite against Kythira S3
+// (services/s3/tests/conformance/run_kythira_client.sh, Requirement 17.3
+// of the s3-compatible-storage spec).
 
 using namespace kythira;
 namespace obj = kythira::object_real;
@@ -57,6 +63,7 @@ constexpr const char* k_provider = "s3";
 struct RealS3Fixture {
     std::string bucket{obj::env("KYTHIRA_AWS_S3_BUCKET")};
     std::string region{obj::env("KYTHIRA_AWS_REGION")};
+    std::string endpoint{obj::env("KYTHIRA_AWS_S3_ENDPOINT")};
     std::string prefix{obj::unique_prefix()};
 
     RealS3Fixture() {
@@ -69,6 +76,7 @@ struct RealS3Fixture {
     [[nodiscard]] auto client() const -> aws_s3_client {
         aws_client_config cfg;
         cfg.region = region;
+        cfg.endpoint_override = endpoint;
         return aws_s3_client{cfg};
     }
 };

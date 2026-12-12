@@ -13,7 +13,9 @@ argument with the client's default addressing and checksum settings.
 """
 
 import io
+import os
 import sys
+import urllib.error
 import urllib.request
 
 import boto3
@@ -46,8 +48,17 @@ def main() -> int:
     s3.copy_object(Bucket=BUCKET, Key="copy.txt", CopySource={"Bucket": BUCKET, "Key": "hello.txt"})
     url = s3.generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": "copy.txt"},
                                     ExpiresIn=3600)
-    with urllib.request.urlopen(url) as r:  # noqa: S310 (the recorder, over HTTPS)
-        assert r.read() == SMALL
+    if os.environ.get("EVIDENCE_SIGV2") == "refused":
+        # Kythira, like S3 for every bucket made since June 2020, refuses
+        # SigV2 with 400 InvalidRequest (conformance/run_clients.sh).
+        try:
+            urllib.request.urlopen(url)  # noqa: S310
+            raise AssertionError("a SigV2 presigned GET was served")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400 and b"InvalidRequest" in e.read(), e
+    else:
+        with urllib.request.urlopen(url) as r:  # noqa: S310 (the recorder, over HTTPS)
+            assert r.read() == SMALL
     # The default above is what boto3 chooses for this endpoint; SigV4 query
     # signing has to be asked for.
     v4 = boto3.client("s3", endpoint_url=endpoint,

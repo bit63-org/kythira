@@ -41,7 +41,9 @@
 #   - conformance (services/s3/tests/conformance/, task 21): Ceph
 #     s3-tests and MinIO mint, pinned, against that daemon co-located and
 #     split, each checked against an expected-failures list that may only
-#     shrink.
+#     shrink; the clients job runs the AWS CLI, the SDKs, rclone and
+#     Mountpoint against both layouts, and the build job Kythira's own S3
+#     client.
 
 name: S3 Module
 
@@ -323,6 +325,25 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      # Kythira's own S3 client (aws_s3_client.hpp) against the daemon just
+      # built, co-located and split (task 21, Requirement 17.3): the
+      # object-persistence suite real S3 gets, pointed at the layout. Here
+      # rather than in the conformance job because it needs this build's
+      # AWS SDK.
+      - name: Run Kythira's S3 client against both layouts
+        if: ${{ !cancelled() && steps.module-tests.outcome == 'success' }}
+        run: |
+          if ! ninja -C build -t targets all | grep -q '^aws_s3_object_persistence_real_test:'; then
+            echo "::error::aws_s3_object_persistence_real_test is not configured (AWS SDK or CONFIG_AWS_S3_PERSISTENCE off)"
+            exit 1
+          fi
+          ninja -C build aws_s3_object_persistence_real_test
+          echo '127.0.0.1 s3.kythira.test evidence.s3.kythira.test' | sudo tee -a /etc/hosts
+          for layout in co-located split; do
+            services/s3/tests/conformance/run_kythira_client.sh build/s3_gateway_node "$layout" \
+              "$RUNNER_TEMP/kythira-client" build/tests/aws_s3_object_persistence_real_test
+          done
+
       - name: Configure (module off, ci_no_s3_defconfig, strict)
         run: |
           cmake -B build-off -G Ninja \
@@ -540,5 +561,71 @@ jobs:
             ${{ runner.temp }}/conformance/mint-${{ matrix.layout }}.txt
             ${{ runner.temp }}/conformance/mint-${{ matrix.layout }}/
             ${{ runner.temp }}/conformance/layout-mint-${{ matrix.layout }}/*.log
+          retention-days: 7
+          if-no-files-found: warn
+
+  clients:
+    # Task 21 (Requirement 17.3): the real clients' scenarios (the wire
+    # evidence's, services/s3/tests/evidence/clients/) against the build
+    # job's daemon, co-located and split: the AWS CLI v2, boto3,
+    # aws-sdk-java-v2, aws-sdk-go-v2, aws-sdk-js-v3, rclone and Mountpoint
+    # each make a bucket, upload and read back (byte-compared), list, copy,
+    # presign and delete through Kythira S3.
+    name: S3 clients (${{ matrix.layout }})
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [co-located, split]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch s3_gateway_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: s3-gateway-node
+          path: ${{ runner.temp }}/bin
+
+      # The versions services/s3/tests/evidence/README.md records; the
+      # runner's AWS CLI v2, Java 17, Maven, Go and Node are used as
+      # installed.
+      - name: Install rclone, Mountpoint and boto3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o rclone.zip \
+            https://github.com/rclone/rclone/releases/download/v1.71.2/rclone-v1.71.2-linux-amd64.zip
+          unzip -q rclone.zip
+          sudo install rclone-v1.71.2-linux-amd64/rclone /usr/local/bin/rclone
+          curl -fsSL -o mount-s3.deb \
+            https://s3.amazonaws.com/mountpoint-s3-release/1.25.0/x86_64/mount-s3-1.25.0-x86_64.deb
+          sudo apt-get install -y -q ./mount-s3.deb
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r "$GITHUB_WORKSPACE/services/s3/tests/evidence/requirements.txt"
+          echo '127.0.0.1 s3.kythira.test evidence.s3.kythira.test' | sudo tee -a /etc/hosts
+          aws --version; rclone version | head -n1; mount-s3 --version; java -version 2>&1 | head -n1
+          go version; node --version
+
+      - name: Run the clients
+        env:
+          EVIDENCE_PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/s3_gateway_node"
+          services/s3/tests/conformance/run_clients.sh \
+            "$RUNNER_TEMP/bin/s3_gateway_node" "${{ matrix.layout }}" "$RUNNER_TEMP/clients"
+
+      - name: Upload the clients' logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-clients-${{ matrix.layout }}
+          path: |
+            ${{ runner.temp }}/clients/*.log
+            ${{ runner.temp }}/clients/layout-clients-${{ matrix.layout }}/*.log
           retention-days: 7
           if-no-files-found: warn

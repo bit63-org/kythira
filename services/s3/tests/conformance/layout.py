@@ -46,12 +46,14 @@ def api_env(work, port, keys):
 
     KYTHIRA_LAYOUT_API_HOST is the address the API listens on (127.0.0.1;
     0.0.0.0 for clients in containers) and KYTHIRA_LAYOUT_API_IPS more
-    addresses, comma-separated, the certificate is valid for. The served
+    addresses, comma-separated, the certificate is valid for, besides
+    127.0.0.1 and the S3 domain with its virtual-hosted names. The served
     chain ends with the CA, so a client that trusts what the server sends
     (mint does) can verify it."""
     ips = ["127.0.0.1"] + [ip for ip in os.environ.get("KYTHIRA_LAYOUT_API_IPS", "").split(",")
                            if ip]
-    ca, certs = base.make_certs(work, (("api", "gateway"),), cluster="api", ips=tuple(ips))
+    ca, certs = base.make_certs(work, (("api", "gateway"),), cluster="api", ips=tuple(ips),
+                                dns=(DOMAIN, f"*.{DOMAIN}"))
     with open(ca) as f:
         ca_pem = f.read()
     with open(os.path.join(work, "api-ca.pem"), "w") as out:
