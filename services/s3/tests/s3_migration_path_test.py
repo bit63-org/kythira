@@ -821,7 +821,17 @@ def run_step(cl, wl, step, fn):
     before = wl.counts()
     started = time.time()
     fn()
+    # A step can be over in a couple of seconds (the gateway-out restarts
+    # take ~0.3 s each), shorter than one call of a loop that is waiting
+    # out the restart it just met. So the check allows the calls started
+    # during the step a little time to finish: the load went on if each
+    # loop's count moves within STEP_GRACE after the step.
+    deadline = time.time() + STEP_GRACE
     after = wl.counts()
+    while (time.time() < deadline and
+           any(after[k] <= before[k] for k in ("put", "get", "overwrite"))):
+        time.sleep(0.2)
+        after = wl.counts()
     for kind in ("put", "get", "overwrite"):
         check(after[kind] > before[kind],
               f"{step}: {kind} calls went on during the step ({after[kind] - before[kind]})")
@@ -831,6 +841,10 @@ def run_step(cl, wl, step, fn):
     print(f"  [{cl.tag}] {step} took {time.time() - started:.0f} s; now running "
           f"{', '.join(cl.serving())}")
 
+
+# How long after a step its load must show progress (run_step): a
+# call that started during the step ends within its budget.
+STEP_GRACE = CALL_BUDGET
 
 COLOCATED = ["1", "2", "3"]
 FOUR_WAY = ["4", "5", "6", "b1", "b2", "b3", "f1", "f2", "g1", "g2"]
