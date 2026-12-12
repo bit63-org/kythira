@@ -27,14 +27,52 @@ spend.
 
 | Compiler | Level | Test-TU compile (sum) | Other compile (sum) | Build | Test | Failures/retries |
 |---|---|---|---|---|---|---|
-| clang++-18 | O3 (today) | | | | | |
-| clang++-18 | O2 | | | | | |
-| clang++-18 | O1 | | | | | |
-| g++-14 | O3 (today) | | | | | |
-| g++-14 | O2 | | | | | |
-| g++-14 | O1 | | | | | |
+| clang++-18 | O3 (today) | 512 min CPU | unchanged | - | - | - |
+| clang++-18 | O2 | 502 min (-1.8%) | unchanged | - | - | - |
+| clang++-18 | O1 | 456 min (-10.9%) | unchanged | - | - | - |
+| g++-14 | O3 (today) | 592 min CPU | unchanged | - | - | - |
+| g++-14 | O2 | 553 min (-6.6%) | unchanged | - | - | - |
+| g++-14 | O1 | 409 min (-30.9%) | unchanged | - | - | - |
 
-### Expected result (to be replaced by the measurement)
+### Measured result (task 2, December 12, 2026)
+
+Measured on GitHub-hosted x64 runners instead of bit63, by the compile half
+only, in run 48987968488 on the scratch branch
+`claude/project-thread-kckph0-test-opt-measure`:
+
+- Every test-directory compile edge of the `ci_full_defconfig` tree (1,036
+  on clang, 1,037 on g++-14, PCH edges included), cold, no compiler cache,
+  nothing linked, dealt into 12 shards per compiler. Each shard configured
+  all three levels and compiled every chunk of ten TUs at each level in turn,
+  so every comparison is the same TU on the same runner. The figures are
+  summed user + system CPU per compile.
+- A first run that gave each level its own runners (run 48974554811) is
+  discarded: hosted runners in one run were five different CPU models
+  (EPYC 7763 and 9V45, Xeon 8573C, 6973P-C, 6975P-C), and the same shard's
+  TUs took 118 to 202 CPU-minutes depending on where they landed. In the
+  paired run the per-shard reduction stayed within 1-3% (clang -O2), 8-12%
+  (clang -O1), 5-8% (g++ -O2) and 24-33% (g++ -O1).
+- On the TUs of 60 s or more (129 on clang, 148 on g++-14) the cuts are
+  slightly larger: clang -O2 3.0%, -O1 11.9%; g++-14 -O2 8.8%, -O1 33.7%.
+- Peak RSS is unchanged at every level (4.33 GiB clang, 10.32 GiB g++-14):
+  the largest TUs are bounded by the front end, so a lower level does not
+  let anything leave `heavy_tu`.
+- "Other compile" is unchanged by construction: a configure without the
+  knob and at `default` give identical `compile_commands.json`, and at
+  `O2`/`O1` exactly the 1,017 objects of test-directory targets change,
+  all keeping `-DNDEBUG` (the run's flags job; the only other differences
+  are the generated `kythira_build_version.cpp` paths, which name the
+  build directory).
+
+The expectation below was right for g++-14 and wrong for clang. Why was
+not traced; a likely reason is that clang's -O2 pipeline is nearly its -O3
+one and its -O1 still inlines and generates most of the same code, unlike
+g++'s. Either way clang misses the
+Requirement 1.5 gate (25% on both compilers) by a wide margin before the
+Test step is measured. The Build and Test columns were therefore not
+measured.
+
+### Expected result (written before the measurement)
 
 Backend is 70% of a test TU's compile time. Typical compiler behaviour puts
 -O1 code generation at roughly half of -O3's for template-heavy C++, and -O2

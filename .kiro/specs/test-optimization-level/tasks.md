@@ -1,8 +1,10 @@
 # Implementation Plan — Optimisation Level for Test Executables
 
-## Status: 1/6 tasks complete
+## Status: CLOSED — 3/6 tasks complete, 3 not needed
 
-**Last Updated**: December 11, 2026 (task 1, the knob).
+**Last Updated**: December 12, 2026. The gate failed on clang++-18 and Clark
+chose to close the spec with the knob at `default` (tasks 2 and 5 done;
+3, 4 and 6 apply only to an adoption).
 
 ## Overview
 
@@ -75,18 +77,27 @@ Reference material to read before starting:
       on the real tree runs in task 2's workflow, which configures it
       anyway.
 
-- [ ] 2. Measure (Requirement 1)
+- [x] 2. Measure (Requirement 1)
   - Throwaway `test-opt-measure.yml` on a scratch branch; six cold builds
     (clang++-18 and g++-14 x64 at default, O2, O1), each suite run three
     times. Fill in `design.md`'s table. Decide the gate.
   - _Requirements: 1.1-1.5_
+  - Compile half done December 12, 2026 (run 48987968488, results and
+    method in `design.md`): -O1 cuts test-TU compile CPU by 10.9% on
+    clang++-18 and 30.9% on g++-14; -O2 by 1.8% and 6.6%. The gate
+    (25% on both compilers) fails on clang, so the Test step was not
+    measured. Full-tree `compile_commands.json` check (owed by task 1)
+    passed in the same run. Whether the g++ legs alone should move to -O1
+    is Clark's call, since Requirement 1.5 asks for both compilers.
+  - Closed December 12, 2026: Clark chose not to adopt -O1 on the g++
+    legs alone, so the Test step is not measured.
 
-- [ ] 3. Tests that fail only at the lower level (Requirement 4)
+- [ ] 3. (Not needed: no level adopted.) Tests that fail only at the lower level (Requirement 4)
   - Investigate each; fix real races and undefined behaviour; opt back only
     tests that genuinely need speed, with a comment.
   - _Requirements: 4.1, 4.2_
 
-- [ ] 4. Adopt in CI, if the gate passed (Requirement 5.1, 5.2, 3.2)
+- [ ] 4. (Not needed: the gate failed.) Adopt in CI, if the gate passed (Requirement 5.1, 5.2, 3.2)
   - Pass the level in `Build & Test`, `no-folly`, `config-variants`,
     `future-backend-compat` (keeping one `future-backend-compat` leg at
     `default` if the matrix allows); `--expect` it in
@@ -94,13 +105,15 @@ Reference material to read before starting:
   - Land as one commit so each leg rewarms its cache once.
   - _Requirements: 3.2, 5.1, 5.2_
 
-- [ ] 5. Documentation (Requirement 5.3, 5.4)
+- [x] 5. Documentation (Requirement 5.3, 5.4)
   - Describe the knob, the measurement and local reproduction in the build
     docs; record the outcome in `doc/TODO.md`. If the gate failed, close the
     spec here with the knob at `default`.
   - _Requirements: 5.3, 5.4_
+  - Done December 12, 2026: "Test optimization level" in
+    `doc/ci_build_cache.md`; outcome in `doc/TODO.md`; spec closed here.
 
-- [ ] 6. Confirm on `main`
+- [ ] 6. (Not needed: nothing adopted.) Confirm on `main`
   - First warm `main` run after adoption: Build and Test step times per leg
     against the run before the switch; record here.
   - _Requirements: 1.5_
