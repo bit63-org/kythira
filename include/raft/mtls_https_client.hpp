@@ -113,6 +113,16 @@ public:
     virtual auto read(std::string& out, std::size_t max) -> std::optional<bool> = 0;
 };
 
+/// Turns off Nagle's algorithm on a connected socket. A call writes its
+/// head, its body and (over TLS) its records separately, so with Nagle on
+/// each small write after the first waits for the peer's delayed ACK, about
+/// 40 ms on Linux, at every hop. Best effort: a socket that refuses keeps
+/// working, only slower.
+inline void set_no_delay(boost::asio::ip::tcp::socket& socket) {
+    boost::system::error_code ec;
+    (void)socket.set_option(boost::asio::ip::tcp::no_delay(true), ec);
+}
+
 /// One blocking HTTPS request per call, with this side's certificate:
 /// TLS 1.3 only, the server's certificate checked against `ca_path` and
 /// the host dialled.
@@ -295,6 +305,7 @@ private:
                 kythira::net_resolve::mark_unreachable(e.host, e.port, SOCK_STREAM, dialled_at);
                 return false;
             }
+            set_no_delay(lowest().socket());
             return true;
         }
 
@@ -316,6 +327,7 @@ private:
                     kythira::net_resolve::mark_unreachable(e.host, e.port, SOCK_STREAM, dialled_at);
                     return false;
                 }
+                set_no_delay(lowest().socket());
                 return !kythira::beast_deadline::run(_ioc, [&](auto h) {
                     _stream.async_handshake(ssl::stream_base::client, std::move(h));
                 });
@@ -548,6 +560,7 @@ private:
             kythira::net_resolve::mark_unreachable(e.host, e.port, SOCK_STREAM, dialled_at);
             return std::nullopt;
         }
+        set_no_delay(stream.socket());
         auto out = send(ioc, stream, req, written);
         boost::beast::error_code ec;
         (void)stream.socket().shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
@@ -590,6 +603,7 @@ private:
             kythira::net_resolve::mark_unreachable(e.host, e.port, SOCK_STREAM, dialled_at);
             return std::nullopt;
         }
+        set_no_delay(lowest.socket());
         if (run(ioc,
                 [&](auto h) { stream.async_handshake(ssl::stream_base::client, std::move(h)); })) {
             return std::nullopt;
