@@ -14,7 +14,8 @@
 // - root rotation changes which clients the server accepts
 // - a client's reloaded identity is what its cached channel presents on the
 //   next handshake
-// - auto-reload picks up atomically replaced files, and stops when disabled
+// - auto-reload picks up atomically replaced files, even ones whose mtime
+//   did not move, and stops when disabled
 // - one material source feeds a server and a client
 // - an issuing source (certificate-provider hook) can back a server
 // - the configuration and logic errors the spec requires
@@ -46,6 +47,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -355,6 +357,40 @@ BOOST_AUTO_TEST_CASE(server_auto_reload_follows_files_until_disabled) {
 
     // stop() turns auto-reload off too, and the destructor copes either way.
     server.enable_auto_reload(1s);
+    server.stop();
+}
+
+// A replacement whose mtime equals the last one, as happens when two land in
+// the same kernel tick on tmpfs, is still picked up: the poll compares each
+// file's inode and size too. With an mtime-only check this server never
+// reloaded, which is how server_auto_reload_follows_files_until_disabled
+// failed on fast runners.
+BOOST_AUTO_TEST_CASE(server_auto_reload_sees_a_replacement_with_an_unchanged_mtime) {
+    raft::testing::certificate_authority ca;
+    auto gen1 = issue(ca, "server-1", true, false);
+    auto gen2 = issue(ca, "server-2", true, false);
+    cert_dir files;
+    files.write(gen1, ca.root_certificate_pem());
+    const std::vector<std::string> paths{files.cert(), files.key(), files.ca()};
+    std::vector<std::filesystem::file_time_type> pinned;
+    for (const auto& p : paths) {
+        pinned.push_back(std::filesystem::last_write_time(p));
+    }
+
+    folly::CPUThreadPoolExecutor exec(2);
+    recording_metrics metrics;
+    server_t server("127.0.0.1", 0, file_server_config(files, false), metrics, exec);
+    server.register_request_vote_handler(vote_handler);
+    server.start();
+    server.enable_auto_reload(1s);
+
+    files.write(gen2, ca.root_certificate_pem());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        std::filesystem::last_write_time(paths[i], pinned[i]);
+    }
+    BOOST_TEST(eventually(
+        [&] { return handshake(server.bound_port()).serial == serial_of(gen2.certificate_pem); }));
+    BOOST_TEST(metrics.recorder()->count_named("grpc.server.tls_reload.succeeded") >= 1U);
     server.stop();
 }
 

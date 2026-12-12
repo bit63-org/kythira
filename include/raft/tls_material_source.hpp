@@ -95,6 +95,35 @@ inline auto read_private_key(const std::string& pem) -> std::unique_ptr<EVP_PKEY
         PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
 }
 
+/// What a poll compares to tell that a file changed: its mtime, device,
+/// inode and size. The mtime alone is not enough on filesystems whose
+/// timestamps only advance once per kernel tick (tmpfs among them): two
+/// atomic replacements in the same tick leave it unchanged, but each rename
+/// brings a new inode, and usually a new size.
+struct file_stamp {
+    std::int64_t mtime_ns = 0;
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::int64_t size = 0;
+    auto operator==(const file_stamp&) const -> bool = default;
+};
+
+/// The stamp of @p path, or nullopt when it is empty or cannot be stat()ed.
+inline auto stamp_of(const std::string& path) -> std::optional<file_stamp> {
+    if (path.empty()) {
+        return std::nullopt;
+    }
+    struct ::stat st = {};
+    if (::stat(path.c_str(), &st) != 0) {
+        return std::nullopt;
+    }
+    return file_stamp{.mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
+                                  st.st_mtim.tv_nsec,
+                      .device = static_cast<std::uint64_t>(st.st_dev),
+                      .inode = static_cast<std::uint64_t>(st.st_ino),
+                      .size = static_cast<std::int64_t>(st.st_size)};
+}
+
 }  // namespace tls_material_detail
 
 /// @brief Throws `std::invalid_argument` unless @p pem holds a PEM certificate.
@@ -427,13 +456,7 @@ public:
     }
 
 private:
-    struct file_stamp {
-        std::int64_t mtime_ns = 0;
-        std::uint64_t device = 0;
-        std::uint64_t inode = 0;
-        std::int64_t size = 0;
-        auto operator==(const file_stamp&) const -> bool = default;
-    };
+    using file_stamp = tls_material_detail::file_stamp;
 
     struct stamps {
         std::optional<file_stamp> chain, key, roots;
@@ -453,22 +476,8 @@ private:
         return contents.str();
     }
 
-    static auto stamp_of(const std::string& path) -> std::optional<file_stamp> {
-        if (path.empty()) {
-            return std::nullopt;
-        }
-        struct ::stat st = {};
-        if (::stat(path.c_str(), &st) != 0) {
-            return std::nullopt;
-        }
-        return file_stamp{.mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 +
-                                      st.st_mtim.tv_nsec,
-                          .device = static_cast<std::uint64_t>(st.st_dev),
-                          .inode = static_cast<std::uint64_t>(st.st_ino),
-                          .size = static_cast<std::int64_t>(st.st_size)};
-    }
-
     auto current_stamps() const -> stamps {
+        using tls_material_detail::stamp_of;
         return {stamp_of(_paths.certificate_chain_path), stamp_of(_paths.private_key_path),
                 stamp_of(_paths.root_certificates_path)};
     }
