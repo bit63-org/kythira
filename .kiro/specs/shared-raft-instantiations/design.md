@@ -75,6 +75,40 @@ pilot tests needs pilot tests whose Raft share is high. The suite average
 the simulator-driven raft tests (`test_types`, `test_raft_types`,
 `chaos_raft_types`), whose share is highest, and the gate will decide.
 
+### Bundle equivalence (task 1, second half, December 12, 2026)
+
+Every struct in `tests/` and `services/*/tests/` that defines both
+`append_entries_request_type` and `state_machine_type` (a Raft bundle) was
+compared by its normalised text (comments and whitespace dropped, struct
+name ignored). A bundle whose members name only qualified types
+(`kythira::...`, `std::...`) and nested aliases is the same type wherever
+it is written, so equal text means equal instantiations; bundles that name
+a TU-local type are equal only if that type is, and are counted apart.
+
+108 bundle definitions reduce to 50 distinct ones. The largest groups:
+
+| Definitions | Bundle | Where |
+|---|---|---|
+| 16 | simulator network, JSON-RPC, memory persistence, test KV state machine | 15 tests' `test_raft_types` and `tests/chaos/chaos_test_types.hpp`'s `chaos_raft_types` |
+| 13 | the multi_raft fabric `host_types` (`fabric_client` is `kythira::testing::fabric_client` in each) | `multi_raft_*`, `leader_transfer_test`, `admin_entry_unit_test`, `elastic_capacity_fabric_test` and others |
+| 8 | as the first, plus peer-discovery and cluster-join types | `bootstrap_*`, `membership_change_*`, `raft_safe_server_addition_test`, `raft_snapshot_boundary_replication_test`, `peer2peer_catch_up_property_test` |
+| 6 | Redis gateway `host_types` | `redis_acl_replicated`, `blocking`, `catalog`, `cluster_mode`, `layer_migration`, `pubsub` tests |
+| 5 | transactional multi_raft `host_types` | `multi_raft_txn_*` |
+| 5 | Redis gateway `host_types` (snapshot variant) | `redis_differential_replay`, `gateway_snapshot`, `gateway_txn`, `keyspace_migration`, `layer_paths` |
+| 4 | learner test bundle | `learner_*` |
+| 3 | peer-to-peer catch-up bundle | `peer2peer_catch_up_*` |
+
+The other 42 are used once or twice: CoAP variants (each pins its own
+transport), the object-store and khold clusters, and single-test bundles.
+
+Canonical sets, in order:
+- `node`: `sim_kv` (the first row, 16 definitions plus the chaos tests'
+  shared name), then the membership bundle (8), learner (4), catch-up (3).
+- `multi_raft`: the fabric `host_types` (13), then the two Redis gateway
+  bundles (6 and 5) and the transactional one (5).
+
+The pilot (task 2) uses `sim_kv`.
+
 ## Component 1: Bundle headers (Requirement 2)
 
 ```cpp
