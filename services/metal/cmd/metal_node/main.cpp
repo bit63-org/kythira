@@ -14,7 +14,7 @@
 #include <raft/service_module.hpp>
 
 #if defined(KYTHIRA_METAL_NODE_DAEMON)
-#include "metal_module.hpp"
+#include "metal_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/node_core.hpp>
@@ -118,8 +118,7 @@ auto serve() -> int {
         host_type host(config, sn::kythira_node_stack::parse_id(config.node_id), stack.client(),
                        stack.server());
         sn::module_plan<host_type> plan;
-        plan.modules.push_back(
-            std::make_unique<kythira::metal_node::metal_module<host_type>>(true));
+        plan.modules.push_back(kythira::metal_node::make_metal_module(true));
         plan.spaces.push_back(sn::group_space::standalone(sn::module_numbers::metal));
         sn::node_runner<host_type> runner(
             std::move(plan), config, [](bool error, std::string_view line) {
