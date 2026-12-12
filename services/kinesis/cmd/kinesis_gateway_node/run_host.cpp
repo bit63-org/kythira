@@ -13,7 +13,7 @@
 /// ids, variables and data directory are exactly the daemon's before.
 
 #include "config.hpp"
-#include "kinesis_module.hpp"
+#include "kinesis_module_factory.hpp"
 #include "stop_signal.hpp"
 
 #include <raft/beast_http_transport_impl.hpp>
@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -110,6 +111,10 @@ struct beast_stack {
 
 using standalone_host = service_node::node_host<beast_stack::client_type, beast_stack::server_type,
                                                 kythira::host_node_id>;
+// The module is built once, for kythira_node's host
+// (kinesis_module_factory.hpp).
+static_assert(std::is_same_v<standalone_host, service_node::kythira_node_host>,
+              "the daemon's host must be kythira_node_host to share its Kinesis module");
 
 }  // namespace
 
@@ -124,7 +129,7 @@ auto run(const node_options& opt) -> int {
     standalone_host host(node, opt._node_id, *stack._client, stack._server);
 
     service_node::module_plan<standalone_host> plan;
-    plan.modules.push_back(std::make_unique<kinesis_module<standalone_host>>(true));
+    plan.modules.push_back(make_kinesis_module(true));
     plan.spaces.push_back(
         service_node::group_space::standalone(service_node::module_numbers::kinesis));
     service_node::node_runner<standalone_host> runner(
