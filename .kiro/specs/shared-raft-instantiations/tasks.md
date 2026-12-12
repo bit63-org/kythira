@@ -1,8 +1,8 @@
 # Implementation Plan — Shared Raft Instantiations
 
-## Status: 2/7 tasks complete
+## Status: 3/7 tasks complete
 
-**Last Updated**: December 12, 2026 (task 2 gate passed; task 3 started).
+**Last Updated**: December 12, 2026 (task 3 done in #1170; task 4 started).
 
 ## Overview
 
@@ -73,7 +73,7 @@ Reference material to read before starting:
     instantiation is paid once per build, so each further test that joins
     a bundle saves its whole `node<>` share.
 
-- [ ] 3. Migrate `node` test bundles (Requirement 2, 3)
+- [x] 3. Migrate `node` test bundles (Requirement 2, 3)
   - Remaining canonical `node` bundles and the tests equivalent to them, a
     few PRs grouped by bundle. Tests with deliberate differences stay as they
     are.
@@ -105,6 +105,19 @@ Reference material to read before starting:
   - `tests/support/multi_raft_bundles.hpp`, the instantiations, and the
     tests (including `services/*/tests` where the host types match).
   - _Requirements: 2.2, 2.3, 2.4, 3.1-3.4_
+  - First group December 12, 2026: `fabric_kv` (the in-process test
+    fabric bundle, word for word the `host_types` of thirteen tests) and
+    `fabric_kv_host`. Only the per-group `node<group_scoped_types<...>>`
+    is instantiated once (`instantiate_fabric_kv.cpp`); `multi_raft<>`
+    itself cannot be explicitly instantiated for this bundle, because its
+    transaction and timestamp-oracle members are unconstrained and do not
+    compile with the plain test state machine (explicit instantiation
+    compiles every member, implicit instantiation only the used ones).
+    Constraining those members with `requires` clauses would let the whole
+    class be shared; that belongs with task 5's production bundles. Locally
+    on clang++-18 (boost backend) the thirteen went from 767 s of CPU to
+    302 s plus 47 s for the instantiation (55% less). Still to do: the
+    Redis gateway and transactional bundles.
 
 - [ ] 5. Production bundles (Requirement 4)
   - Bundles used by two or more TUs under `cmd/`, `src/`, `services/*/cmd`;

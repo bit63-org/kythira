@@ -1468,12 +1468,16 @@ add_raft_completion_test(group_storage_unit_test group_storage_unit_test.cpp)
 add_raft_completion_test(striped_executor_unit_test striped_executor_unit_test.cpp)
 add_raft_completion_test(multi_raft_host_unit_test multi_raft_host_unit_test.cpp)
 add_raft_completion_test(multi_raft_routing_unit_test multi_raft_routing_unit_test.cpp)
+target_link_libraries(multi_raft_routing_unit_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(multi_raft_static_cluster_integration_test
                          multi_raft_static_cluster_integration_test.cpp)
+target_link_libraries(multi_raft_static_cluster_integration_test PRIVATE kythira_test_raft_instantiations)
 # A group's own quorum loop never acts on a silent voter: no learner
 # promotion, no provision_node calls (and their error log) per assessment.
 add_raft_completion_test(multi_raft_group_quorum_loop_test multi_raft_group_quorum_loop_test.cpp)
+target_link_libraries(multi_raft_group_quorum_loop_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(admin_entry_unit_test admin_entry_unit_test.cpp)
+target_link_libraries(admin_entry_unit_test PRIVATE kythira_test_raft_instantiations)
 add_raft_completion_test(splittable_state_machine_unit_test splittable_state_machine_unit_test.cpp)
 add_raft_completion_test(shard_commands_unit_test shard_commands_unit_test.cpp)
 # Cross-shard transactions (.kiro/specs/multi-raft-transactions/ task 1): the
@@ -1529,12 +1533,15 @@ target_compile_definitions(multi_raft_merge_integration_persistent_test PRIVATE
 target_link_libraries(multi_raft_merge_integration_persistent_test PRIVATE OpenSSL::Crypto)
 add_raft_completion_test(split_merge_policy_unit_test split_merge_policy_unit_test.cpp)
 add_raft_completion_test(multi_raft_arbiter_unit_test multi_raft_arbiter_unit_test.cpp)
+target_link_libraries(multi_raft_arbiter_unit_test PRIVATE kythira_test_raft_instantiations)
 # .kiro/specs/multi-raft-load-buckets/ tasks 3-5: buckets wired into the host.
 add_raft_completion_test(multi_raft_load_buckets_test multi_raft_load_buckets_test.cpp)
+target_link_libraries(multi_raft_load_buckets_test PRIVATE kythira_test_raft_instantiations)
 # elastic-shard-capacity spec, tasks 1-2: the quorum-manager shadow, the split
 # capacity gate, the allocation-suggestion counter, operator feedback and the
 # empty-registry heartbeat.
 add_raft_completion_test(multi_raft_capacity_host_test multi_raft_capacity_host_test.cpp)
+target_link_libraries(multi_raft_capacity_host_test PRIVATE kythira_test_raft_instantiations)
 # elastic-shard-capacity spec, tasks 3-4: the capacity value types, the
 # capacity_policy concept and threshold_capacity_policy. Pure and clock-free.
 add_raft_completion_test(capacity_policy_unit_test capacity_policy_unit_test.cpp)
@@ -1567,20 +1574,24 @@ add_raft_completion_test(elastic_shard_placement_driver_test
 # elastic-shard-capacity spec, task 14: a machine admitted end to end onto
 # real multi-Raft hosts over the in-process message fabric.
 add_raft_completion_test(elastic_capacity_fabric_test elastic_capacity_fabric_test.cpp)
+target_link_libraries(elastic_capacity_fabric_test PRIVATE kythira_test_raft_instantiations)
 # kinesis-independent-layers task 13: a node's replicas evacuated to a new
 # node and back over the placement operators, on real multi-Raft hosts over
 # the in-process message fabric, under writes.
 add_raft_completion_test(replica_evacuation_test replica_evacuation_test.cpp)
+target_link_libraries(replica_evacuation_test PRIVATE kythira_test_raft_instantiations)
 # elastic-shard-capacity spec, task 15: seeded property runs, lease-holder
 # failover in every intent state, and provider chaos. Manual clock only.
 add_raft_completion_test(elastic_capacity_failover_test elastic_capacity_failover_test.cpp)
 add_raft_completion_test(multi_raft_invariant_property_test
                          multi_raft_invariant_property_test.cpp)
+target_link_libraries(multi_raft_invariant_property_test PRIVATE kythira_test_raft_instantiations)
 # Task 34 of .kiro/specs/multi-raft/: 1000 groups across three simulated nodes.
 # Slow by construction, so it carries a `scale` label and is excluded from the
 # default run with `ctest -LE scale` — a slow test that runs on every commit
 # gets ignored, and an ignored test is worse than none.
 add_raft_completion_test(multi_raft_scale_test multi_raft_scale_test.cpp)
+target_link_libraries(multi_raft_scale_test PRIVATE kythira_test_raft_instantiations)
 # In the `heavy_tu` pool, and pooled here rather than by a helper because
 # add_raft_completion_test() has ~200 other callers and almost all of them are
 # cheap. MEASURED at 4,044 MiB under stdexec on reliant (g++-14, Release, no
@@ -2035,6 +2046,7 @@ add_raft_completion_test(latency_digest_unit_test latency_digest_unit_test.cpp)
 add_raft_completion_test(composite_policy_unit_test composite_policy_unit_test.cpp)
 add_raft_completion_test(shard_placement_driver_unit_test shard_placement_driver_unit_test.cpp)
 add_raft_completion_test(multi_raft_placement_driver_test multi_raft_placement_driver_test.cpp)
+target_link_libraries(multi_raft_placement_driver_test PRIVATE kythira_test_raft_instantiations)
 # .kiro/specs/multi-raft-message-batching/ tasks 2, 4 and 5: the AppendEntries
 # batcher and the demultiplexer's batch handler over fakes, then the four
 # multi-raft integration suites a second time with batched AppendEntries on
@@ -2047,6 +2059,7 @@ foreach(_suite multi_raft_static_cluster_integration_test multi_raft_split_integ
     set_tests_properties(${_suite}_batching PROPERTIES ENVIRONMENT "KYTHIRA_TEST_BATCHING=1")
 endforeach()
 add_raft_completion_test(leader_transfer_test leader_transfer_test.cpp)
+target_link_libraries(leader_transfer_test PRIVATE kythira_test_raft_instantiations)
 # .kiro/specs/http-coap-pre-vote-timeout-now/ tasks 5.4 and 6: PreVote and
 # TimeoutNow end to end over cpp-httplib, three multi_raft hosts on real
 # sockets. Gated on cpp-httplib because the cluster is served over it.
@@ -3807,6 +3820,7 @@ add_library(kythira_test_raft_instantiations STATIC
     support/instantiate_sim_kv_discovery.cpp
     support/instantiate_sim_kv_learner.cpp
     support/instantiate_sim_kv_catch_up.cpp
+    support/instantiate_fabric_kv.cpp
 )
 target_link_libraries(kythira_test_raft_instantiations PUBLIC
     network_simulator
