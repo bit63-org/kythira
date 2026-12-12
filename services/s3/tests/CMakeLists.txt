@@ -80,6 +80,11 @@ if(TARGET s3_gateway_node)
     endforeach()
     # Co-located to four-way and back, with a reversal midway.
     set_tests_properties(s3_migration_path_whole PROPERTIES TIMEOUT 1800)
+
+    # Task 20: the whole path again, in containers under Docker and rootless
+    # Podman, with a node of every layer killed on the way (docker/; its
+    # targets are docker-s3-node-image and docker-s3-node-tests).
+    add_subdirectory(docker)
 endif()
 
 # Task 3: S3's route table over the core REST-XML router. Every request the

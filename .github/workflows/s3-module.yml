@@ -31,11 +31,13 @@
 # configs/ci_dynamodb_defconfig (ci_full_defconfig plus the RocksDB
 # engine), so the daemon runs its index on Raft (task 16a) and the test
 # adds three Raft members; ci.yml's ci_full build has no RocksDB and runs
-# the test without them. The container job, which runs the
-# module's compose scenario under rootful Docker and rootless Podman
-# (CLAUDE.md, "Container runtime compatibility"; Requirement 1.5), joins
-# with task 20's docker-chaos scenario, the first that needs several
-# daemons in containers.
+# the test without them.
+#
+#   - the container scenario (services/s3/tests/docker/, task 20): the
+#     whole migration path from co-located to the four-way split and back,
+#     with a node of every layer killed, under rootful Docker and rootless
+#     Podman (CLAUDE.md, "Container runtime compatibility"; Requirements
+#     1.5 and 17.4), on the s3_gateway_node the build job made.
 
 name: S3 Module
 
@@ -75,6 +77,8 @@ on:
       - "include/raft/beast_http_transport_impl.hpp"
       - "include/raft/rocksdb_kv_engine.hpp"
       - "src/rocksdb_kv_engine.cpp"
+      # The container scenario's harness (task 20).
+      - "tests/docker_chaos/os_faults.hpp"
   pull_request:
     branches: ['**']
     # Keep in step with the push list above.
@@ -111,6 +115,8 @@ on:
       - "include/raft/beast_http_transport_impl.hpp"
       - "include/raft/rocksdb_kv_engine.hpp"
       - "src/rocksdb_kv_engine.cpp"
+      # The container scenario's harness (task 20).
+      - "tests/docker_chaos/os_faults.hpp"
   workflow_dispatch:
 
 permissions:
@@ -301,6 +307,18 @@ jobs:
           BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: ctest --test-dir build -L '^s3$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error --parallel "$(nproc)"
 
+      # The daemon, with the index on Raft, for the container job: uploaded
+      # even when a module test failed, so that job still runs and a flaky
+      # test does not hide its answer.
+      - name: Upload s3_gateway_node
+        if: ${{ !cancelled() && steps.module-tests.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-gateway-node
+          path: build/s3_gateway_node
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Configure (module off, ci_no_s3_defconfig, strict)
         run: |
           cmake -B build-off -G Ninja \
@@ -332,3 +350,130 @@ jobs:
             rc=1
           fi
           exit $rc
+
+  container:
+    # Task 20 (Requirements 16.1-16.4, 17.4): the whole migration path in
+    # containers, addressed by service name only. The build job's
+    # s3_gateway_node is staged into the node image, and the scenario
+    # harness, which needs only Boost.Test and Boost.JSON, is compiled here
+    # against Ubuntu's Boost, so this job builds nothing of Kythira itself.
+    # The docker-s3-node-tests target runs the same scenario locally.
+    name: S3 migration path in containers (${{ matrix.runtime }})
+    needs: build
+    # Runs when the build job's tests failed too (the daemon is uploaded
+    # whenever it built); without the daemon its download fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, podman]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch s3_gateway_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: s3-gateway-node
+          path: services/s3/docker/s3_node/dist
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++ libboost-test-dev libboost-json-dev; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      # Rootless Podman as sqs-module.yml's container job sets it up:
+      # netavark and aardvark-dns so service names resolve, and `podman
+      # compose` driving the runner's docker-compose through Podman's API
+      # socket. This scenario shapes no traffic, so no kernel modules are
+      # loaded.
+      - name: Set up rootless Podman
+        if: matrix.runtime == 'podman'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            podman netavark aardvark-dns slirp4netns uidmap
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          provider=""
+          for p in /usr/libexec/docker/cli-plugins/docker-compose \
+                   /usr/local/lib/docker/cli-plugins/docker-compose \
+                   "$(command -v docker-compose || true)"; do
+            if [ -n "$p" ] && [ -x "$p" ]; then provider="$p"; break; fi
+          done
+          test -n "$provider"
+          mkdir -p ~/.config/containers
+          cat > ~/.config/containers/containers.conf <<EOF
+          [network]
+          network_backend = "netavark"
+
+          [engine]
+          compose_providers = ["$provider"]
+          compose_warning_logs = false
+          EOF
+          if ! podman unshare true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            podman unshare true
+          fi
+          podman system reset --force
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          test "$(podman info --format '{{.Host.NetworkBackend}}')" = netavark
+          sock="$(podman info --format '{{.Host.RemoteSocket.Path}}')"
+          mkdir -p "$(dirname "$sock")"
+          setsid nohup podman system service --time=0 "unix://$sock" \
+            > "$RUNNER_TEMP/podman-service.log" 2>&1 < /dev/null &
+          for _ in $(seq 1 30); do [ -S "$sock" ] && break; sleep 1; done
+          test -S "$sock"
+
+      - name: Verify the container runtime
+        run: |
+          ${{ matrix.runtime }} version
+          ${{ matrix.runtime }} compose version
+
+      # What docker-s3-node-image does, with the artifact for the build.
+      - name: Build the node and client images
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          chmod +x services/s3/docker/s3_node/dist/s3_gateway_node
+          format=()
+          if [ "$RUNTIME" = podman ]; then format=(--format docker); fi
+          "$RUNTIME" build "${format[@]}" --file services/s3/docker/s3_node/Dockerfile \
+            --tag kythira-s3-node:dev .
+          "$RUNTIME" build "${format[@]}" --file services/s3/docker/s3_clients/Dockerfile \
+            --tag kythira-s3-clients:dev .
+
+      - name: Build the scenario
+        run: |
+          g++ -std=c++23 -O1 -DBOOST_TEST_DYN_LINK -Itests/docker_chaos \
+            services/s3/tests/docker/s3_path_scenario_test.cpp \
+            -o "$RUNNER_TEMP/s3_path_scenario_test" \
+            -lboost_unit_test_framework -lboost_json
+
+      - name: Run the migration-path scenario
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+          KYTHIRA_S3_COMPOSE_FILE: services/s3/tests/docker/compose.yml
+        run: |
+          "$RUNNER_TEMP/s3_path_scenario_test" --log_level=message
+
+      - name: Podman service log
+        if: always() && matrix.runtime == 'podman'
+        run: tail -n 200 "$RUNNER_TEMP/podman-service.log" || true
+
+      - name: Leftover containers
+        if: always()
+        run: ${{ matrix.runtime }} ps -a
