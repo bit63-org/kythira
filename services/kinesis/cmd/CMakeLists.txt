@@ -39,12 +39,26 @@ target_link_libraries(kythira_kinesis_node_common PUBLIC
 target_compile_definitions(kythira_kinesis_node_common PUBLIC KYTHIRA_BENCH_HAS_BEAST)
 target_compile_features(kythira_kinesis_node_common PUBLIC cxx_std_23)
 
-# One multi_raft stack per translation unit: run_host.cpp alone holds it.
+# kinesis_module<kythira_node_host>, compiled once for the daemon and
+# kythira_node (kinesis_gateway_node/kinesis_module_factory.hpp;
+# .kiro/specs/heavy-translation-unit-split/ task 3): the daemon's host is
+# that same type. An OBJECT library, so its object goes straight into the
+# daemon and into kythira_kinesis_module's archive. Pooled: it is the
+# whole Kinesis stack.
+add_library(kythira_kinesis_module_stack OBJECT
+    kinesis_gateway_node/kinesis_module_kythira_node.cpp)
+target_link_libraries(kythira_kinesis_module_stack PRIVATE kythira_kinesis_node_common)
+set_target_properties(kythira_kinesis_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+
+# run_host.cpp holds the daemon's node and runner, main.cpp the options.
 add_executable(kinesis_gateway_node
     kinesis_gateway_node/main.cpp
     kinesis_gateway_node/run_host.cpp
 )
-target_link_libraries(kinesis_gateway_node PRIVATE kythira_kinesis_node_common)
+target_link_libraries(kinesis_gateway_node PRIVATE
+    kythira_kinesis_module_stack
+    kythira_kinesis_node_common
+)
 set_target_properties(kinesis_gateway_node PROPERTIES
     JOB_POOL_COMPILE heavy_tu
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -140,9 +154,10 @@ endif()
 # (cmd/kythira_node/CMakeLists.txt). It instantiates the module over the
 # node's Beast transport.
 if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT)
+    # The registrar alone; the module itself is kythira_kinesis_module_stack.
     add_library(kythira_kinesis_module STATIC kinesis_gateway_node/kinesis_module_registrar.cpp)
     target_link_libraries(kythira_kinesis_module PUBLIC kythira_kinesis_node_common)
-    set_target_properties(kythira_kinesis_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    target_link_libraries(kythira_kinesis_module PRIVATE kythira_kinesis_module_stack)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_kinesis_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES kinesis)
 endif()
