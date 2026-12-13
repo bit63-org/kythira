@@ -16,7 +16,11 @@
 # entries for the layout from the run instead of checking.
 #
 # Environment: S3TESTS_FILTER, a pytest -k expression to run a subset
-# (the check then only judges the tests that ran).
+# (the check then only judges the tests that ran). S3TESTS_EXTERNAL_CONF,
+# an s3tests.conf for an endpoint already running (the AWS interop bundle,
+# services/s3/aws-interop/, points it at Amazon S3): no layout is started,
+# <s3_gateway_node> is ignored, <layout> only names the results file, and
+# the results are not checked, since the expected failures are Kythira's.
 
 set -euo pipefail
 
@@ -72,33 +76,40 @@ AKIAALTTESTER0000002 altsecretaltsecretaltsecretaltsecretalt0 222222222222 alt a
 AKIATENANTTESTER0003 tenantsecrettenantsecrettenantsecretten 333333333333 tenant admin
 EOF
 
-rm -rf "$work/layout-$layout"
-fifo="$work/layout-$layout.out"
-rm -f "$fifo"
-python3 "$here/layout.py" "$binary" "$layout" "$work/layout-$layout" "$keys" >"$fifo" 2>&1 &
-layout_pid=$!
-stop_layout() {
-    kill -TERM "$layout_pid" 2>/dev/null || true
-    wait "$layout_pid" 2>/dev/null || true
-}
-trap stop_layout EXIT
+external=${S3TESTS_EXTERNAL_CONF:-}
+layout_pid=
+if [[ -z "$external" ]]; then
+    rm -rf "$work/layout-$layout"
+    fifo="$work/layout-$layout.out"
+    rm -f "$fifo"
+    python3 "$here/layout.py" "$binary" "$layout" "$work/layout-$layout" "$keys" >"$fifo" 2>&1 &
+    layout_pid=$!
+    stop_layout() {
+        kill -TERM "$layout_pid" 2>/dev/null || true
+        wait "$layout_pid" 2>/dev/null || true
+    }
+    trap stop_layout EXIT
 
-endpoint=
-for _ in $(seq 1 600); do
-    endpoint=$(sed -n 's/^endpoint //p' "$fifo" | head -n1)
-    [[ -n "$endpoint" ]] && break
-    if ! kill -0 "$layout_pid" 2>/dev/null; then
-        cat "$fifo"
-        echo "run_s3tests: layout $layout did not start" >&2
-        exit 1
-    fi
-    sleep 0.1
-done
-[[ -n "$endpoint" ]] || { cat "$fifo"; echo "run_s3tests: no endpoint" >&2; exit 1; }
-port=${endpoint##*:}
+    endpoint=
+    for _ in $(seq 1 600); do
+        endpoint=$(sed -n 's/^endpoint //p' "$fifo" | head -n1)
+        [[ -n "$endpoint" ]] && break
+        if ! kill -0 "$layout_pid" 2>/dev/null; then
+            cat "$fifo"
+            echo "run_s3tests: layout $layout did not start" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    [[ -n "$endpoint" ]] || { cat "$fifo"; echo "run_s3tests: no endpoint" >&2; exit 1; }
+    port=${endpoint##*:}
+fi
 
 conf="$work/s3tests-$layout.conf"
-cat >"$conf" <<EOF
+if [[ -n "$external" ]]; then
+    cp "$external" "$conf"
+else
+    cat >"$conf" <<EOF
 [DEFAULT]
 host = 127.0.0.1
 port = $port
@@ -154,6 +165,7 @@ account_id = 222222222222
 user_id = 222222222222
 email = alt@kythira.test
 EOF
+fi
 
 markers=$(printf ' and not %s' "${EXCLUDED_MARKERS[@]}")
 markers=${markers# and }
@@ -167,6 +179,13 @@ fi
 # The layout's CA for the tests that use requests or ssl directly. boto3
 # itself does not verify (ssl_verify = False above): with verify on it
 # reads certifi's bundle and ignores AWS_CA_BUNDLE.
+if [[ -n "$external" ]]; then
+    # A public endpoint: the system's CAs.
+    (cd "$work/s3-tests" && S3TEST_CONF="$conf" "$work/venv/bin/pytest" "${pytest_args[@]}") \
+        >"$work/s3-tests-$layout.log" 2>&1 || true
+    tail -n 3 "$work/s3-tests-$layout.log"
+    exit 0
+fi
 ca="$work/layout-$layout/api-ca.pem"
 (cd "$work/s3-tests" && S3TEST_CONF="$conf" AWS_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" \
     SSL_CERT_FILE="$ca" "$work/venv/bin/pytest" "${pytest_args[@]}") \

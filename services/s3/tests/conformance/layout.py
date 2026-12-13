@@ -24,6 +24,10 @@ Layouts:
               a process of its own, the internal hops over mutual TLS with
               layer identities.
 
+KYTHIRA_LAYOUT_ENV_FILE names a file of `NAME=value` lines added to every
+node's environment (the AWS interop bundle passes the outbound
+credentials this way, since nodes do not inherit KYTHIRA_S3_* variables).
+
 The keys file is the daemon's (KYTHIRA_S3_STATIC_KEYS_FILE): one key per
 line, `access-key-id secret account name role`; every account the suite
 uses is in it.
@@ -126,6 +130,21 @@ def split(work, keys):
 LAYOUTS = {"co-located": co_located, "split": split}
 
 
+def extra_env():
+    """KYTHIRA_LAYOUT_ENV_FILE's `NAME=value` lines (blank and # lines skipped)."""
+    path = os.environ.get("KYTHIRA_LAYOUT_ENV_FILE")
+    if not path:
+        return {}
+    out = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                name, _, value = line.partition("=")
+                out[name] = value
+    return out
+
+
 def main():
     if len(sys.argv) != 5 or sys.argv[2] not in LAYOUTS:
         print(__doc__)
@@ -136,6 +155,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     api, nodes = LAYOUTS[layout](work, os.path.abspath(keys))
+    extra = extra_env()
+    nodes = [(name, {**env, **extra}, port) for name, env, port in nodes]
     procs = {}
     status = 0
     try:

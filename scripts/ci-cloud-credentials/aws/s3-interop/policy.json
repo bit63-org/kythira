@@ -1,0 +1,88 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "S3InteropBuckets",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::kyt-s3i-*", "arn:aws:s3:::kyt-s3i-*/*"]
+    },
+    {
+      "Sid": "S3InteropListBuckets",
+      "Effect": "Allow",
+      "Action": "s3:ListAllMyBuckets",
+      "Resource": "*"
+    },
+    {
+      "Sid": "S3InteropQueues",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:CreateQueue",
+        "sqs:DeleteQueue",
+        "sqs:GetQueueUrl",
+        "sqs:GetQueueAttributes",
+        "sqs:SetQueueAttributes",
+        "sqs:TagQueue",
+        "sqs:SendMessage",
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage"
+      ],
+      "Resource": "arn:aws:sqs:*:{{ACCOUNT_ID}}:kyt-s3i-*"
+    },
+    {
+      "Sid": "S3InteropListQueues",
+      "Effect": "Allow",
+      "Action": "sqs:ListQueues",
+      "Resource": "*"
+    },
+    {
+      "Sid": "S3InteropCreateTaggedKey",
+      "Effect": "Allow",
+      "Action": ["kms:CreateKey", "kms:TagResource"],
+      "Resource": "*",
+      "Condition": {"StringLike": {"aws:RequestTag/kythira:s3-interop": "*"}}
+    },
+    {
+      "Sid": "S3InteropUseTaggedKey",
+      "Effect": "Allow",
+      "Action": [
+        "kms:DescribeKey",
+        "kms:GenerateDataKey",
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:ScheduleKeyDeletion"
+      ],
+      "Resource": "arn:aws:kms:*:{{ACCOUNT_ID}}:key/*",
+      "Condition": {"StringLike": {"aws:ResourceTag/kythira:s3-interop": "*"}}
+    },
+    {
+      "Sid": "S3InteropFindKeys",
+      "Effect": "Allow",
+      "Action": ["kms:ListKeys", "kms:ListResourceTags"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "S3InteropUsersWithBoundary",
+      "Effect": "Allow",
+      "Action": ["iam:CreateUser", "iam:PutUserPolicy"],
+      "Resource": "arn:aws:iam::{{ACCOUNT_ID}}:user/kyt-s3i-*",
+      "Condition": {"StringEquals": {
+        "iam:PermissionsBoundary": "arn:aws:iam::{{ACCOUNT_ID}}:policy/kyt-s3i-user-boundary"
+      }}
+    },
+    {
+      "Sid": "S3InteropUserKeys",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetUser",
+        "iam:CreateAccessKey",
+        "iam:ListAccessKeys",
+        "iam:DeleteAccessKey",
+        "iam:ListUserPolicies",
+        "iam:DeleteUserPolicy",
+        "iam:DeleteUser"
+      ],
+      "Resource": "arn:aws:iam::{{ACCOUNT_ID}}:user/kyt-s3i-*"
+    }
+  ]
+}

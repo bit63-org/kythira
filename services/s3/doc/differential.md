@@ -88,11 +88,15 @@ offline.
 
 ## Recordings
 
-Recording against real S3 needs Clark's go each time
-(`tests/differential/recordings/README.md` has the command). Until the
+Recording against real S3 needs Clark's go each time. The AWS interop
+bundle (`../aws-interop/`, `.github/workflows/s3-aws-interop.yml`)
+records seeds 1-3 on every run and leaves them in its artifact; by hand,
+`tests/differential/recordings/README.md` has the command. Until the
 first recordings are checked in, CI runs the self-check only.
 
-The rest of task 22, the real-cloud bundle (s3-tests against S3 and
-Kythira compared, `aws s3 sync` both ways, replication to a real bucket,
-SSE-KMS with real keys, notifications to a real SQS queue), is
-dispatch-only behind a repository variable and is not built yet.
+The rest of task 22 is that bundle: s3-tests against S3 and Kythira
+compared, `aws s3 sync` both ways with checksums and metadata, replication
+from Kythira to a real bucket, SSE-KMS with a real key and notifications to
+a real SQS queue. It is dispatch-only behind the `S3_AWS_INTEROP_ENABLED`
+variable and the `s3-aws-interop` environment, and each run needs Clark's
+go (`../aws-interop/README.md`).
