@@ -533,3 +533,142 @@ BOOST_AUTO_TEST_CASE(a_replaced_volume_gets_the_open_stream_back_from_a_peer) {
     BOOST_TEST(stranded.applied_index() == before);
     BOOST_TEST(!lonely.last_seq(key).has_value());
 }
+
+BOOST_AUTO_TEST_CASE(a_write_retried_after_its_store_failed_is_logged_once) {
+    // The migration scenario's "puts inserted twice in the stream" (main
+    // runs 47845041091 and 48987822924, around the SIGKILL of a segment
+    // node). A write's records reach the volume, then its barrier fails (or
+    // the append's answer is lost): nothing reaches the engine, and the
+    // halted group retries the entry. The retry must find the change log
+    // as the engine has it, and the volume without the first attempt's
+    // records, so the write is logged once, at the sequence every peer
+    // gives it, and the replicas' bytes stay identical.
+    replica peer("retry-peer");
+    replica node("retry-node", false);
+    const auto seg_dir = node.dir / "segment-node";
+    kythira::segment_volume_service volumes(
+        kythira::segment_volume_service_options{.data_dir = seg_dir, .store = {}});
+    int fail_barriers = 0;
+    int lose_appends = 0;
+    const kythira::segment_volume_transport transport =
+        [&](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+        kythira::volume_wire::reader rd(request);
+        (void)rd.array();
+        const auto o = static_cast<kythira::volume_wire::op>(rd.uint());
+        if (o == kythira::volume_wire::op::barrier && fail_barriers > 0) {
+            --fail_barriers;
+            return std::nullopt;
+        }
+        auto reply = volumes.handle(request);
+        if (o == kythira::volume_wire::op::append && lose_appends > 0) {
+            --lose_appends;
+            return std::nullopt;
+        }
+        return reply;
+    };
+    kythira::remote_segment_store::assign(transport, "dynamodb-2", 2);
+    kythira::remote_segment_store volume(transport, "dynamodb-2", 2);
+    item_sm sm;
+    sm.set_change_log(&volume);
+    sm.open(node.engine, ddb::table_range(k_table));
+
+    std::uint64_t index = 0;
+    const auto put = [&](const char* it, bool fails_once) {
+        const auto c = replica::command(ddb::item_command::kind::put, it, "{}", k_now);
+        const auto entry = bytes_of(ddb::encode_item_command(c));
+        ++index;
+        if (fails_once) {
+            BOOST_CHECK_THROW((void)sm.apply(entry, index), kythira::record_segment_error);
+            BOOST_TEST(sm.applied_index() == index - 1);
+        }
+        (void)sm.apply(entry, index);
+        BOOST_TEST(sm.applied_index() == index);
+        (void)peer.run(c);
+    };
+    put(k_a1, false);
+    fail_barriers = 1;
+    put(R"({"pk":{"S":"b"},"sk":{"N":"1"}})", true);
+    lose_appends = 1;
+    put(R"({"pk":{"S":"c"},"sk":{"N":"1"}})", true);
+    put(R"({"pk":{"S":"d"},"sk":{"N":"1"}})", false);
+
+    const auto got = sm.read_changes(1);
+    BOOST_REQUIRE(got.size() == 4U);
+    const char* const keys[] = {k_a1, R"({"pk":{"S":"b"},"sk":{"N":"1"}})",
+                                R"({"pk":{"S":"c"},"sk":{"N":"1"}})",
+                                R"({"pk":{"S":"d"},"sk":{"N":"1"}})"};
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        BOOST_TEST(got[i].first == i + 1);
+        BOOST_TEST((got[i].second.event == ddb::change_event::insert));
+        BOOST_TEST((got[i].second.keys == json_item(keys[i])));
+    }
+    const auto key = sm.change_log()->current.key;
+    BOOST_TEST(sm.change_log()->current.last_seq == 4U);
+    BOOST_TEST((sm.change_log() == peer.sm.change_log()));
+    BOOST_TEST((volume.describe(key, 1) == peer.store->describe(key, 1)));
+}
+
+BOOST_AUTO_TEST_CASE(a_retried_write_whose_failed_append_rolled_a_segment_keeps_it_sealed) {
+    // The failed attempt's append sealed the active segment (its record is
+    // a second past the segment's first) before its barrier failed. The
+    // retry finds that segment sealed and nothing active: the state takes
+    // the sealed segment, as the append's result would have given it, so
+    // it matches a replica whose append never failed.
+    replica scratch("roll", false);
+    kythira::record_segment_store_options opts;
+    opts._max_segment_age_ms = 1000;
+    opts._barriers_enabled = false;
+    kythira::segment_volume_service flaky_node(
+        kythira::segment_volume_service_options{.data_dir = scratch.dir / "flaky", .store = opts});
+    kythira::segment_volume_service clean_node(
+        kythira::segment_volume_service_options{.data_dir = scratch.dir / "clean", .store = opts});
+    int fail_barriers = 0;
+    const kythira::segment_volume_transport flaky =
+        [&](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+        kythira::volume_wire::reader rd(request);
+        (void)rd.array();
+        if (static_cast<kythira::volume_wire::op>(rd.uint()) == kythira::volume_wire::op::barrier &&
+            fail_barriers > 0) {
+            --fail_barriers;
+            return std::nullopt;
+        }
+        return flaky_node.handle(request);
+    };
+    const kythira::segment_volume_transport clean =
+        [&](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+        return clean_node.handle(request);
+    };
+    kythira::remote_segment_store::assign(flaky, "dynamodb-1", 1);
+    kythira::remote_segment_store::assign(clean, "dynamodb-1", 1);
+    kythira::remote_segment_store flaky_volume(flaky, "dynamodb-1", 1);
+    kythira::remote_segment_store clean_volume(clean, "dynamodb-1", 1);
+    memory_kv_engine flaky_engine;
+    memory_kv_engine clean_engine;
+    item_sm node;
+    item_sm reference;
+    node.set_change_log(&flaky_volume);
+    reference.set_change_log(&clean_volume);
+    node.open(flaky_engine, ddb::table_range(k_table));
+    reference.open(clean_engine, ddb::table_range(k_table));
+
+    const auto first = bytes_of(ddb::encode_item_command(
+        replica::command(ddb::item_command::kind::put, k_a1, "{}", k_now)));
+    const auto second = bytes_of(ddb::encode_item_command(replica::command(
+        ddb::item_command::kind::put, R"({"pk":{"S":"b"},"sk":{"N":"1"}})", "{}", k_now + 2000)));
+    (void)node.apply(first, 1);
+    (void)reference.apply(first, 1);
+    fail_barriers = 1;
+    BOOST_CHECK_THROW((void)node.apply(second, 2), kythira::record_segment_error);
+    (void)node.apply(second, 2);
+    (void)reference.apply(second, 2);
+
+    const auto& st = node.change_log();
+    BOOST_REQUIRE(st.has_value());
+    BOOST_REQUIRE(st->current.sealed.size() == 1U);
+    BOOST_TEST(st->current.sealed.front()._last_seq == 1U);
+    BOOST_TEST(st->current.last_seq == 2U);
+    BOOST_TEST((node.change_log() == reference.change_log()));
+    BOOST_TEST(node.read_changes(1).size() == 2U);
+    const auto key = st->current.key;
+    BOOST_TEST((flaky_volume.describe(key, 2) == clean_volume.describe(key, 2)));
+}
