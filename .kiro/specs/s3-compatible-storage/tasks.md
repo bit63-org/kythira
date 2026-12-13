@@ -787,9 +787,16 @@ builds it to that design). Each task is one PR unless noted.
     schedules key deletion
   - _Requirements: 17.5_
 
-- [ ] 23. Measurement and documentation
+- [x] 23. Measurement and documentation
   - Throughput and latency by object size, co-located and split; docs and
     runbook
+  - Built: `services/s3/tools/measure/` (`s3_measure.py`,
+    `measure_layouts.sh`), the row in `services/s3/doc/layers.md`, and
+    `services/s3/doc/` configuration, layers and sizing, durability and
+    placement, encryption, compatibility profile and migration runbook
+    (unsupported.md was already there). The row names two gains left:
+    reusing internal mTLS connections (a split request pays a handshake per
+    hop) and acknowledging chunk writes at the quorum
   - _Requirements: 17.6, 18.1_
 
 ## Blob node placements (amendment, 2026-12-08)
