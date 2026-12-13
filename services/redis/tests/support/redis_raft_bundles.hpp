@@ -15,6 +15,7 @@
 #include <kythira/redis/redis_catalog_group.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <raft/txn_state_machine.hpp>
 
 namespace kythira::test_bundles {
 
@@ -25,6 +26,16 @@ struct fabric_redis_kv : fabric_kv {
 };
 
 using fabric_redis_kv_host = kythira::multi_raft<fabric_redis_kv, std::string, std::uint64_t>;
+
+/// fabric_kv with the transactional state machine over the Redis key-value
+/// one: the `host_types` of the transactional Redis gateway tests.
+struct fabric_redis_txn : fabric_kv {
+    using state_machine_type =
+        kythira::transactional_state_machine<kythira::redis_kv_state_machine<std::uint64_t>,
+                                             std::string, kythira::redis_kv_partitioner>;
+};
+
+using fabric_redis_txn_host = kythira::multi_raft<fabric_redis_txn, std::string, std::uint64_t>;
 
 /// The Redis catalog group over the same fabric and persistence.
 using fabric_redis_catalog =
@@ -37,4 +48,7 @@ using fabric_redis_catalog =
 extern template class kythira::node<kythira::test_bundles::fabric_redis_kv_host::group_types>;
 extern template class kythira::node<kythira::test_bundles::fabric_redis_catalog>;
 extern template class kythira::redis_gateway<kythira::test_bundles::fabric_redis_kv_host,
+                                             kythira::console_logger, kythira::noop_metrics>;
+extern template class kythira::node<kythira::test_bundles::fabric_redis_txn_host::group_types>;
+extern template class kythira::redis_gateway<kythira::test_bundles::fabric_redis_txn_host,
                                              kythira::console_logger, kythira::noop_metrics>;
