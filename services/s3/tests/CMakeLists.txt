@@ -65,6 +65,13 @@ add_test(NAME s3_aws_interop_tool
 set_tests_properties(s3_aws_interop_tool PROPERTIES
     LABELS "unit;s3;s3-module" TIMEOUT 60)
 
+# Task 23: the measurement tool's arithmetic, offline (measure_layouts.sh
+# runs the load by hand; the last run is in doc/layers.md).
+add_test(NAME s3_measure_tool
+    COMMAND "${Python3_EXECUTABLE}" "${_s3_dir}tools/measure/test_s3_measure.py")
+set_tests_properties(s3_measure_tool PROPERTIES
+    LABELS "unit;s3;s3-module" TIMEOUT 60)
+
 # Task 1: s3_gateway_node links and runs. Task 16: it serves, co-located
 # and split (s3_gateway_node_test.py, standard-library SigV4, openssl for
 # the split layout's layer identity certificates). The daemon needs a
