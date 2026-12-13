@@ -765,6 +765,10 @@ public:
         std::vector<node_id_type> voters;
         std::vector<node_id_type> learners;
         bool joint{false};
+        /// A joint configuration's outgoing voters (C_old); empty when not
+        /// joint. `voters` is C_new, so a voter being removed is listed
+        /// only here until C_new commits.
+        std::vector<node_id_type> old_voters{};
     };
 
     /// @brief A copy of the configuration this replica currently runs under,
@@ -3780,9 +3784,13 @@ auto node<Types>::leadership_history() const -> std::vector<leadership_record> {
 
 template<raft_types Types> auto node<Types>::current_membership() const -> membership_view {
     std::lock_guard<std::mutex> lock(_mutex);
+    const bool joint = _configuration.is_joint_consensus();
     return membership_view{.voters = _configuration.nodes(),
                            .learners = _configuration.learners(),
-                           .joint = _configuration.is_joint_consensus()};
+                           .joint = joint,
+                           .old_voters = joint && _configuration.old_nodes()
+                                             ? *_configuration.old_nodes()
+                                             : std::vector<node_id_type>{}};
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

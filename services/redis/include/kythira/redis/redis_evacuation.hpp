@@ -560,7 +560,9 @@ public:
                 continue;
             }
             const auto m = n->current_membership();
-            for (const auto* ids : {&m.voters, &m.learners}) {
+            // C_old too: an evacuee whose removal has not committed is
+            // still a member the merge must hear from or wait on.
+            for (const auto* ids : {&m.voters, &m.learners, &m.old_voters}) {
                 for (const auto& id : *ids) {
                     members.insert(text(id));
                 }
@@ -820,7 +822,10 @@ private:
             auto* n = _host.group_node(g);
             if (n != nullptr && n->is_leader()) {
                 const auto m = n->current_membership();
-                if (std::find(m.voters.begin(), m.voters.end(), self) != m.voters.end()) {
+                const auto in = [&](const auto& ids) {
+                    return std::find(ids.begin(), ids.end(), self) != ids.end();
+                };
+                if (in(m.voters) || in(m.old_voters)) {
                     return answer::error("ERR this node still leads group " + std::to_string(g));
                 }
             }

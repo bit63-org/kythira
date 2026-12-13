@@ -341,6 +341,24 @@ BOOST_AUTO_TEST_CASE(nothing_starts_while_a_change_is_in_flight) {
     BOOST_TEST((s._action == evacuation_action::wait));
 }
 
+BOOST_AUTO_TEST_CASE(a_removal_that_has_not_committed_is_not_done) {
+    // remove_server() puts C_old,new in place at once: C_new lists the
+    // evacuee nowhere, but until C_new commits a leader change can drop
+    // the joint entry and leave it a voter. Calling that "done" let the
+    // operator cancel the job with the evacuee still in the group.
+    const auto s =
+        step({._voters = {2, 3, 4}, ._changing = true, ._leader = 2, ._old_voters = {1, 2, 3, 4}},
+             1, {4});
+    BOOST_TEST((s._action == evacuation_action::wait));
+}
+
+BOOST_AUTO_TEST_CASE(an_unrelated_joint_change_still_reports_done) {
+    const auto s =
+        step({._voters = {2, 3, 4, 5}, ._changing = true, ._leader = 2, ._old_voters = {2, 3, 4}},
+             1, {5});
+    BOOST_TEST((s._action == evacuation_action::done));
+}
+
 BOOST_AUTO_TEST_CASE(an_evacuee_that_is_only_a_learner_is_removed_at_once) {
     const auto s = step({._voters = {2, 3, 4}, ._learners = {1}, ._leader = 2}, 1, {});
     BOOST_TEST((s._action == evacuation_action::remove_replica));
