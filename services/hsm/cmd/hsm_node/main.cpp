@@ -18,7 +18,7 @@
 // transport) it is the self-test only.
 
 #if defined(KYTHIRA_HSM_NODE_DAEMON)
-#include "hsm_module.hpp"
+#include "hsm_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -93,7 +93,7 @@ auto env_lookup() -> sn::env_lookup {
 auto hsm_catalog() -> const sn::module_catalog<host_type>& {
     static const sn::module_catalog<host_type> catalog = [] {
         sn::module_catalog<host_type> c;
-        c.add("hsm", [] { return std::make_unique<kythira::hsm_node::hsm_module<host_type>>(); });
+        c.add("hsm", [] { return kythira::hsm_node::make_hsm_module(); });
         return c;
     }();
     return catalog;

@@ -29,9 +29,19 @@ if(TARGET raft_rocksdb_engine AND TARGET certificate_authority
         target_link_libraries(kythira_hsm_node_common PUBLIC boost_json)  # the admin API
     endif()
 
+    # hsm_module<kythira_node_host>, compiled once (hsm_module_factory.hpp)
+    # and linked by both the kythira_node registrar below and hsm_node,
+    # which each instantiated the whole module before
+    # (.kiro/specs/shared-raft-instantiations/ task 5). The one heavy TU, so
+    # it stays in the heavy_tu pool; the registrar and hsm_node's main.cpp
+    # only call make_hsm_module().
+    add_library(kythira_hsm_module_stack OBJECT hsm_node/hsm_module_kythira_node.cpp)
+    target_link_libraries(kythira_hsm_module_stack PUBLIC kythira_hsm_node_common)
+    set_target_properties(kythira_hsm_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+
     add_library(kythira_hsm_module STATIC hsm_node/hsm_module_registrar.cpp)
     target_link_libraries(kythira_hsm_module PUBLIC kythira_hsm_node_common)
-    set_target_properties(kythira_hsm_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    target_link_libraries(kythira_hsm_module PRIVATE kythira_hsm_module_stack)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_hsm_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES hsm)
 endif()
@@ -50,12 +60,12 @@ if(TARGET kythira_hsm_node_common AND TARGET boost_json AND NOT ENABLE_COVERAGE
    AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND Boost_FOUND AND OpenSSL_FOUND)
     target_link_libraries(hsm_node PRIVATE
         kythira_hsm_node_common
+        kythira_hsm_module_stack
         kythira_core_headers
         boost_json
         OpenSSL::SSL
         OpenSSL::Crypto)
     target_compile_definitions(hsm_node PRIVATE KYTHIRA_HSM_NODE_DAEMON=1)
-    set_target_properties(hsm_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_HSM_NODE_DAEMON ON PARENT_SCOPE)
     message(STATUS "hsm_node: the daemon (kythira_node with only the HSM module)")
 else()

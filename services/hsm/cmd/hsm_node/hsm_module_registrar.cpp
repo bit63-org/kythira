@@ -6,7 +6,7 @@
 // (KYTHIRA_NODE_MODULES), so the registrar below runs and
 // KYTHIRA_SERVICES=hsm finds the module; nothing names it.
 
-#include "hsm_module.hpp"
+#include "hsm_module_factory.hpp"
 
 #include <raft/kythira_node_host.hpp>
 #include <raft/module_registry.hpp>
@@ -18,7 +18,7 @@ namespace {
 namespace sn = kythira::service_node;
 
 const sn::module_registrar<sn::kythira_node_host> k_hsm_registrar("hsm", [] {
-    return std::make_unique<kythira::hsm_node::hsm_module<sn::kythira_node_host>>();
+    return kythira::hsm_node::make_hsm_module();
 });
 
 }  // namespace
