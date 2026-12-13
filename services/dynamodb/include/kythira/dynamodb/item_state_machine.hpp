@@ -647,6 +647,41 @@ public:
         }
     }
 
+    /// Drops the records a failed entry left in the store past the open
+    /// stream's state. Its append reached the store, then its barrier, the
+    /// append's answer or the engine write failed: the engine never took
+    /// the entry, and the halted group retries it, appending the same
+    /// records at the same sequences again. A segment the failed append
+    /// sealed by rolling stays sealed; the state takes it, as the append's
+    /// result would have given it. Throws when the store cannot be reached,
+    /// and is tried again with the next entry.
+    auto drop_stray_tail() -> void {
+        if (!_tail_stray) {
+            return;
+        }
+        if (_log != nullptr) {
+            if (!_log_state) {
+                // The group's first logged write failed: nothing names its
+                // stream yet.
+                _log->truncate_after(change_stream_key(_range.start, 0), std::nullopt);
+            } else {
+                auto& cur = _log_state->current;
+                const auto first = active_first_seq(cur);
+                _log->truncate_after(cur.key, cur.last_seq >= cur.first_seq
+                                                  ? std::optional<std::uint64_t>(cur.last_seq)
+                                                  : std::nullopt);
+                if (cur.last_seq >= first) {
+                    if (auto d = _log->describe(cur.key, first);
+                        d && d->_sealed && d->_last_seq == cur.last_seq) {
+                        cur.sealed.push_back(std::move(*d));
+                        cur.active.reset();
+                    }
+                }
+            }
+        }
+        _tail_stray = false;
+    }
+
     /// How this group seals and opens item values (KMS task 16): the
     /// node's table key ring. Without one, a sealed write or a sealed
     /// value throws `table_key_unavailable`.
@@ -720,21 +755,44 @@ public:
 
     /// Writes `batch` with the applied index `index`.
     auto commit_staged(kythira::write_batch& batch, LogIndex index) -> void {
-        // Records the store lost with a replaced volume come back first:
-        // appending past them would leave a hole no reader could see.
-        if (!_staged_changes.empty() && _tail_missing) {
-            repair_change_tail();
+        // A failed attempt may have left records past the state in the
+        // store; they go before anything else touches it.
+        drop_stray_tail();
+        const bool touches_log = !_staged_changes.empty() || _staged_trim != 0;
+        // The change log state as the engine has it, put back if this entry
+        // fails before the engine takes its batch: the halted group retries
+        // the entry from scratch, and must number its records again from
+        // where the engine is, not past the attempt that failed.
+        std::optional<change_log_state> before;
+        if (touches_log) {
+            before = _log_state;
         }
-        if (!_staged_changes.empty()) {
-            append_changes(batch);
-        }
+        kythira::engine_sequence seq{};
         std::vector<std::pair<std::string, std::uint64_t>> trims;
-        if (_staged_trim != 0) {
-            trims = trim_change_log(_staged_trim, batch);
-            _staged_trim = 0;
+        try {
+            // Records the store lost with a replaced volume come back first:
+            // appending past them would leave a hole no reader could see.
+            if (!_staged_changes.empty() && _tail_missing) {
+                repair_change_tail();
+            }
+            if (!_staged_changes.empty()) {
+                append_changes(batch);
+            }
+            if (_staged_trim != 0) {
+                trims = trim_change_log(_staged_trim, batch);
+                _staged_trim = 0;
+            }
+            put_applied(batch, index);
+            seq = engine().write(batch);
+        } catch (...) {
+            if (touches_log) {
+                _log_state = std::move(before);
+                // The append may have reached the store before its barrier
+                // (or its answer, or the engine) failed.
+                _tail_stray = _log != nullptr;
+            }
+            throw;
         }
-        put_applied(batch, index);
-        const auto seq = engine().write(batch);
         // The segments go once no state names them; a crash before this
         // leaves files nothing reads.
         if (_log != nullptr) {
@@ -909,6 +967,7 @@ public:
                 i + 1 < cuts.size() ? std::optional<std::string>(cuts[i + 1]) : _range.end});
             put_applied_at(batch, cuts[i], _applied);
         }
+        drop_stray_tail();
         if (_log_state) {
             // Sealing the open stream needs its records here.
             repair_change_tail();
@@ -937,6 +996,7 @@ public:
         if (_range.contains(range)) {
             return;
         }
+        drop_stray_tail();
         kythira::write_batch batch;
         const auto old_start = _range.start;
         std::optional<change_log_state> other;
@@ -2029,6 +2089,8 @@ private:
         _log->truncate_after(cur.key, cur.last_seq >= cur.first_seq
                                           ? std::optional<std::uint64_t>(cur.last_seq)
                                           : std::nullopt);
+        // That took whatever a failed entry left past the state too.
+        _tail_stray = false;
         if (installed && active && active->_stream == cur.key &&
             active->_last_seq == cur.last_seq && !_log->has_segment(*active)) {
             if (!_fetch) {
@@ -2241,6 +2303,9 @@ private:
     change_log_tail_fetcher _fetch_tail;
     /// The store lacks records of the open stream (`repair_change_tail`).
     bool _tail_missing = false;
+    /// The store may hold records past the open stream's state: an entry
+    /// failed after its append (`drop_stray_tail`).
+    bool _tail_stray = false;
     std::optional<change_log_state> _log_state;
     /// The change records of the open batch, appended at commit.
     std::vector<change_record> _staged_changes;
