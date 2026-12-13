@@ -1,6 +1,6 @@
 # Implementation Plan — Shared Raft Instantiations
 
-## Status: 6/7 tasks complete
+## Status: 7/7 tasks complete
 
 **Last Updated**: December 13, 2026 (tasks 5 and 6 done).
 
@@ -194,7 +194,26 @@ Reference material to read before starting:
     `// raft-bundle-check: allow` marker. Steering: "Raft Type Bundles"
     in `.kiro/steering/test-execution-standards.md`.
 
-- [ ] 7. After measurement
+- [x] 7. After measurement
   - Cold build summed test-TU compile time, clang++-18 and g++-14 x64,
     against task 1's baseline. Record here and in `doc/TODO.md`.
   - _Requirements: 1.1_
+  - Result (December 13, 2026, scratch workflow run 49057768107): the
+    51 migrated test objects (42 core, 9 Redis) compiled one at a time
+    on the same runner from the pre-pilot tree (`1645ed03~1`) and from
+    main after task 4 (`af16d833`), Folly backend, `-O3`, user + system
+    CPU seconds. "After" includes all seven shared instantiation
+    objects, each compiled once.
+
+    | Compiler | Before | After: tests | After: instantiations | After: total | Saved |
+    |---|---|---|---|---|---|
+    | clang++-18 | 3,209 s | 1,493 s | 459 s | 1,952 s | 39% |
+    | g++-14 | 2,375 s | 1,204 s | 387 s | 1,591 s | 33% |
+
+    The core 42 tests save more than the Redis 9: their bundles are
+    the whole cost of the TU, while each Redis test still compiles its
+    own Beast client and fixtures (Redis tests: clang 1,418 s to
+    775 s before the 274 s of Redis instantiations). Peak test-TU RSS
+    fell too (clang 1.76 to 1.64 GiB, g++-14 4.36 to 3.60 GiB). The
+    HSM module stack (task 5) is measured separately: 568 s to 395 s
+    on clang locally, RocksDB builds only.
