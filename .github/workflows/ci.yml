@@ -4311,6 +4311,16 @@ jobs:
         run: python3 scripts/tests/test_cancel_stale_runs.py -v
       - name: Every services/ module uses only Kythira's public surface
         run: python3 scripts/check_module_boundaries.py
+      # .kiro/specs/shared-raft-instantiations/ Requirement 6.2: a test that
+      # copies a canonical Raft bundle instead of using it compiles node<>
+      # (and for the multi_raft ones the group node<> and Redis gateway)
+      # again. Warns with an annotation and never fails the job. Lives here
+      # rather than in the clang-tidy static-analysis job because it needs no
+      # build; fixture tests first, as above.
+      - name: Raft bundle drift checker passes its tests
+        run: python3 scripts/tests/test_check_duplicate_raft_bundles.py -v
+      - name: No test copies a canonical Raft bundle (warning only)
+        run: python3 scripts/check_duplicate_raft_bundles.py
       # .kiro/specs/az-cold-start/ Requirements 1 and 14.5: the cold-start
       # dependency graph has no cycle and no tier inversion, every module
       # declares its needs in services/<m>/cold_start.yaml and agrees with

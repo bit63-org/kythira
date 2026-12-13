@@ -432,6 +432,37 @@ if ! ctest --output-on-failure -j$(nproc); then
 fi
 ```
 
+### ✅ Raft Type Bundles: Start From a Canonical One
+
+A test that builds a Raft `node<>` or `multi_raft<>` needs a type bundle (the
+`test_types` / `host_types` struct). Do not copy one into the test: use a
+canonical bundle, which links one shared instantiation instead of compiling
+the whole of `node<>` (and, for the multi_raft ones, the group `node<>` and
+the Redis gateway) again in every test
+(`.kiro/specs/shared-raft-instantiations/`).
+
+| Bundle | Header | For |
+|---|---|---|
+| `sim_kv` | `tests/support/raft_bundles.hpp` | simulator network, JSON-RPC, memory persistence, test KV state machine |
+| `sim_kv_discovery` | same | `sim_kv` plus preset peer discovery and cluster join |
+| `sim_kv_learner`, `sim_kv_catch_up` | same | plus the no-op quorum manager / the static peer-to-peer replicator |
+| `fabric_kv` | `tests/support/multi_raft_bundles.hpp` | multi_raft over the in-process test fabric |
+| `fabric_redis_kv`, `fabric_redis_txn` | `services/redis/tests/support/redis_raft_bundles.hpp` | the Redis gateway over the fabric, plain or transactional |
+
+```cpp
+// CORRECT
+#include <raft/raft.hpp>
+#include "support/raft_bundles.hpp"
+using test_raft_types = kythira::test_bundles::sim_kv;
+// and in CMake: target_link_libraries(<test> PRIVATE kythira_test_raft_instantiations)
+```
+
+Write your own bundle only when a member really differs, and if the bundle
+must stay separate although it matches a canonical one (it is compiled with
+other definitions, such as `FIU_ENABLE`), mark it with
+`// raft-bundle-check: allow <reason>` on the line before the `struct`.
+`scripts/check_duplicate_raft_bundles.py` warns in CI on any other copy.
+
 ## Enforcement
 
 ### Code Review Requirements
