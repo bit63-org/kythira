@@ -1,8 +1,8 @@
 # Implementation Plan — Shared Raft Instantiations
 
-## Status: 3/7 tasks complete
+## Status: 4/7 tasks complete
 
-**Last Updated**: December 12, 2026 (task 3 done in #1170; task 4 started).
+**Last Updated**: December 13, 2026 (task 4 done).
 
 ## Overview
 
@@ -101,7 +101,7 @@ Reference material to read before starting:
     `peer2peer_catch_up_membership_sync_property_test` (replicator and quorum
     manager together, a bundle used once).
 
-- [ ] 4. Migrate `multi_raft` test bundles (Requirement 2.2, 3)
+- [x] 4. Migrate `multi_raft` test bundles (Requirement 2.2, 3)
   - `tests/support/multi_raft_bundles.hpp`, the instantiations, and the
     tests (including `services/*/tests` where the host types match).
   - _Requirements: 2.2, 2.3, 2.4, 3.1-3.4_
@@ -128,12 +128,26 @@ Reference material to read before starting:
     `node<>` and the Redis catalog group's `node<>`. Locally on clang++-18
     (boost backend) the six went from 814 s of CPU to 419 s plus 132 s for
     the instantiation (32% less; the rest is each test's own gateway
-    calls and fixtures). Still to do: the four snapshot-variant Redis
-    gateway tests. The five "transactional" definitions are not one
+    calls and fixtures). The five "transactional" definitions are not one
     bundle after all: their `state_machine_type` is a TU-local `txn_sm`
     alias over different state machines (two core tests over the test KV
-    machine and a bank machine, three Redis tests over the MVCC machine),
-    so the three Redis MVCC tests are the only group, and a small one.
+    machine and a bank machine, three Redis tests over the MVCC machine).
+  - Third group December 13, 2026: the "snapshot-variant" Redis group of
+    four was likewise three bundles' worth of one alias, `txn_sm_type`.
+    Three tests (`redis_gateway_txn`, `keyspace_migration`, `layer_paths`)
+    share `fabric_redis_txn` (the transactional state machine over the
+    Redis key-value one) with its group `node<>` and gateway in
+    `instantiate_fabric_redis_txn.cpp`; each test keeps a `static_assert`
+    that its own `txn_sm_type` is the bundle's. `redis_gateway_snapshot`
+    uses the multi-version variant and stays. Locally on clang++-18 the
+    three went from 412 s of CPU to 194 s plus 111 s for the instantiation
+    (26% less).
+  - Done: every group of three or more equivalent definitions now shares
+    one instantiation (13 fabric, 6 + 3 Redis gateway). What is left are
+    pairs and single-use bundles, where an instantiation library saves
+    nothing; the three Redis MVCC transaction tests are a group of three
+    but over a small state machine, so they are left for the drift check
+    (task 6) to revisit.
 
 - [ ] 5. Production bundles (Requirement 4)
   - Bundles used by two or more TUs under `cmd/`, `src/`, `services/*/cmd`;

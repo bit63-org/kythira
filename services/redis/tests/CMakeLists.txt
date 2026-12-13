@@ -30,11 +30,13 @@ endfunction()
 
 # .kiro/specs/shared-raft-instantiations/ task 4: the Redis gateway tests'
 # group node<>, catalog node<> and gateway over the in-process fabric,
-# compiled once here instead of in each of the six tests that link it
+# and the transactional variant's group node<> and gateway, compiled once
+# here instead of in each of the nine tests that link it
 # (support/redis_raft_bundles.hpp). Same include directories, definitions
 # and optimization level as the tests, so the instantiation matches theirs.
 add_library(kythira_redis_test_raft_instantiations STATIC
-    support/instantiate_fabric_redis_kv.cpp)
+    support/instantiate_fabric_redis_kv.cpp
+    support/instantiate_fabric_redis_txn.cpp)
 target_include_directories(kythira_redis_test_raft_instantiations PRIVATE
     "${KYTHIRA_REDIS_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(kythira_redis_test_raft_instantiations PUBLIC
@@ -254,12 +256,14 @@ target_link_libraries(redis_cluster_mode_test PRIVATE kythira_redis_test_raft_in
 target_link_libraries(redis_cluster_mode_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_cluster_mode_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 kythira_redis_test(redis_keyspace_migration_test redis_keyspace_migration_test.cpp)
+target_link_libraries(redis_keyspace_migration_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_keyspace_migration_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_keyspace_migration_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 # redis-general-data-types task 20: one cluster walked from co-located
 # to three-way split and back under a write workload, checking every
 # acknowledged write after each step.
 kythira_redis_test(redis_layer_paths_test redis_layer_paths_test.cpp)
+target_link_libraries(redis_layer_paths_test PRIVATE kythira_redis_test_raft_instantiations)
 target_link_libraries(redis_layer_paths_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 set_tests_properties(redis_layer_paths_test PROPERTIES
     LABELS "multi-raft;redis" TIMEOUT 900)
@@ -302,6 +306,7 @@ set_tests_properties(cache_http_front_end_test PROPERTIES
 # .kiro/specs/multi-raft-transactions/ task 9: the gateway's
 # transaction surface over a wrapped KV state machine.
 kythira_redis_test(redis_gateway_txn_test redis_gateway_txn_test.cpp)
+target_link_libraries(redis_gateway_txn_test PRIVATE kythira_redis_test_raft_instantiations)
 target_compile_definitions(redis_gateway_txn_test PRIVATE
     KYTHIRA_REDIS_GOLDEN_DIR="${KYTHIRA_REDIS_GOLDEN_DIR}")
 target_link_libraries(redis_gateway_txn_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
