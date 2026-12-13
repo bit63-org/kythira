@@ -1,8 +1,8 @@
 # Implementation Plan — Shared Raft Instantiations
 
-## Status: 4/7 tasks complete
+## Status: 6/7 tasks complete
 
-**Last Updated**: December 13, 2026 (task 4 done).
+**Last Updated**: December 13, 2026 (tasks 5 and 6 done).
 
 ## Overview
 
@@ -149,18 +149,50 @@ Reference material to read before starting:
     but over a small state machine, so they are left for the drift check
     (task 6) to revisit.
 
-- [ ] 5. Production bundles (Requirement 4)
+- [x] 5. Production bundles (Requirement 4)
   - Bundles used by two or more TUs under `cmd/`, `src/`, `services/*/cmd`;
     one explicit instantiation each. Coordinate with
     `heavy-translation-unit-split` task 3.
   - Check `multi_raft_bench` rows against `main` (Requirement 5.2).
   - _Requirements: 4.1, 4.2, 4.3, 5.2_
+  - Done December 13, 2026. Survey of every production header that
+    instantiates `multi_raft<>` (`cmd/`, `services/*/cmd/`) and the TUs
+    that include it: after `heavy-translation-unit-split` task 3 (#1159 to
+    #1164) the IAM, Kinesis, SNS, metal, SQS and Redis module stacks are
+    each compiled once, Redis's serving, catalog and membership stacks and
+    `chaos_node`'s `run_node` are one explicit instantiation per TU
+    already, `multi_raft_node`'s six `run_*` TUs are six different
+    transports, and the DynamoDB, ledger and S3 daemons use a JSON wire
+    where their modules use CBOR, so their two TUs hold different bundles.
+    One duplicate was left: `hsm_node`'s `main.cpp` and the HSM registrar
+    both instantiated `hsm_module<kythira_node_host>`. It now follows the
+    task 3 pattern (`hsm_module_factory.hpp`, `make_hsm_module()` in
+    `hsm_module_kythira_node.cpp`, OBJECT library
+    `kythira_hsm_module_stack` in the heavy_tu pool, linked by
+    `kythira_hsm_module` and `hsm_node`). Local clang++-18: main 285 s to
+    103 s, registrar 283 s to 22 s, plus 270 s once for the stack (568 s to
+    395 s, and two pooled TUs become one). The HSM daemon needs RocksDB, so
+    this affects RocksDB builds only. No core header changed, so the
+    `multi_raft_bench` check (Requirement 5.2) has nothing to compare.
 
-- [ ] 6. Drift check and steering (Requirement 6)
+- [x] 6. Drift check and steering (Requirement 6)
   - `scripts/check_duplicate_raft_bundles.py` as a warning in
     `static-analysis`; a paragraph in
     `.kiro/steering/test-execution-standards.md`.
   - _Requirements: 6.1, 6.2_
+  - Done December 13, 2026. `scripts/check_duplicate_raft_bundles.py`
+    compares every bundle under `tests/` and `services/*/tests/` with the
+    canonical ones by member map (base classes merged, file-level aliases
+    substituted, `kythira::`/`kythira::testing::` qualifiers dropped;
+    bundles with a preprocessor choice inside are skipped) and prints a
+    `::warning` annotation per copy, exit 0. It runs in the `kconfig-check`
+    job beside `check_module_boundaries.py`, after its fixture tests
+    (`scripts/tests/test_check_duplicate_raft_bundles.py`), rather than in
+    the clang-tidy `static-analysis` job, because it needs no build. On
+    the tree it finds nothing; `chaos_raft_types` is textually `sim_kv` but
+    built with `FIU_ENABLE`, so it carries the
+    `// raft-bundle-check: allow` marker. Steering: "Raft Type Bundles"
+    in `.kiro/steering/test-execution-standards.md`.
 
 - [ ] 7. After measurement
   - Cold build summed test-TU compile time, clang++-18 and g++-14 x64,

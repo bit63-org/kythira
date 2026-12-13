@@ -37,6 +37,9 @@ namespace kythira::chaos {
 
 // Type bundle matching default_raft_types but using the simulator network.
 // When compiled with FIU_ENABLE the instrumented methods become live fault points.
+// It is textually kythira::test_bundles::sim_kv, but its node<> is compiled with
+// FIU_ENABLE, so it must not share sim_kv's instantiation (one-definition rule).
+// raft-bundle-check: allow compiled with FIU_ENABLE
 struct chaos_raft_types {
     using future_type = kythira::future_default<std::vector<std::byte>>;
     using promise_type = kythira::promise_default<std::vector<std::byte>>;
