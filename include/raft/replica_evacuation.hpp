@@ -53,7 +53,8 @@
 namespace kythira {
 
 enum class evacuation_action : std::uint8_t {
-    /// The evacuee holds no replica of the group.
+    /// The evacuee holds no replica of the group: it is in no voting set
+    /// (C_new nor, while a change is joint, C_old) and no learner.
     done,
     /// A configuration change is in flight; look again next pass.
     wait,
@@ -98,6 +99,10 @@ template<typename NodeId> struct evacuation_view {
     /// A joint configuration, or a change this host has in flight.
     bool _changing = false;
     NodeId _leader{};
+    /// A joint configuration's outgoing voters (C_old). `_voters` is C_new,
+    /// so an evacuee whose removal has started but not committed is listed
+    /// only here.
+    std::vector<NodeId> _old_voters{};
 };
 
 namespace detail::evacuation {
@@ -120,9 +125,14 @@ template<typename NodeId>
     using detail::evacuation::contains;
     const bool voter = contains(view._voters, evacuee);
     const bool learner = contains(view._learners, evacuee);
-    if (!voter && !learner) {
+    const bool leaving = contains(view._old_voters, evacuee);
+    if (!voter && !learner && !leaving) {
         return {evacuation_action::done, std::nullopt};
     }
+    // A removal that has started but not committed (the evacuee still in
+    // C_old) is not done: a leader change before C_new commits can drop
+    // the joint entry, leaving the evacuee a voter with nobody left to
+    // remove it once the job is cancelled on the word "done".
     if (view._changing) {
         return {evacuation_action::wait, std::nullopt};
     }
@@ -293,6 +303,16 @@ public:
 private:
     using group_node_type = typename Host::group_node_type;
 
+    /// C_old of a joint configuration, for a group node that reports it.
+    template<typename Membership>
+    static auto old_voters_of(const Membership& m) -> std::vector<node_id_type> {
+        if constexpr (requires { m.old_voters; }) {
+            return m.old_voters;
+        } else {
+            return {};
+        }
+    }
+
     struct in_flight {
         future_type _future;
         evacuation_action _action;
@@ -326,7 +346,8 @@ private:
         evacuation_view<node_id_type> view{._voters = m.voters,
                                            ._learners = m.learners,
                                            ._changing = m.joint,
-                                           ._leader = _host.node_id()};
+                                           ._leader = _host.node_id(),
+                                           ._old_voters = old_voters_of(m)};
         auto next =
             next_evacuation_step<node_id_type>(view, j._evacuee, j._targets, j._replicas,
                                                [&held](const node_id_type& t) { return held[t]; });
