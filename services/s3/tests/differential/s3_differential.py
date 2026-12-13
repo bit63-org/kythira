@@ -584,8 +584,8 @@ def make_client(endpoint, region):
     return boto3.client("s3", region_name=region, config=cfg)
 
 
-def run_mix(endpoint, region, seed, steps):
-    prefix = "%s-%d-%s" % (BUCKET_PREFIX, seed, os.urandom(3).hex())
+def run_mix(endpoint, region, seed, steps, bucket_prefix=BUCKET_PREFIX):
+    prefix = "%s-%d-%s" % (bucket_prefix, seed, os.urandom(3).hex())
     client = make_client(endpoint, region)
     return Mix(client, seed, steps, prefix, endpoint or client.meta.endpoint_url).run()
 
@@ -611,6 +611,9 @@ def main(argv=None):
     r.add_argument("--seed", type=int, required=True)
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--out", required=True)
+    # The AWS interop bundle's role may only touch kyt-s3i-* buckets; the
+    # prefix is normalised to <prefix>, so recordings do not depend on it.
+    r.add_argument("--bucket-prefix", default=BUCKET_PREFIX)
     c = sub.add_parser("compare")
     c.add_argument("--endpoint", required=True)
     c.add_argument("--region", default="us-east-1")
@@ -629,7 +632,7 @@ def main(argv=None):
             p.error("give exactly one of --endpoint or --real-aws")
         if a.real_aws and a.region != "us-east-1":
             p.error("recordings are made in us-east-1 (no LocationConstraint in the mix)")
-        steps = run_mix(a.endpoint, a.region, a.seed, a.steps)
+        steps = run_mix(a.endpoint, a.region, a.seed, a.steps, a.bucket_prefix)
         import botocore
 
         rec = {"version": TOOL_VERSION, "seed": a.seed, "steps_requested": a.steps,

@@ -1,0 +1,229 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: S3 AWS Interop
+
+# Kythira's S3 against real Amazon S3 (.kiro/specs/s3-compatible-storage/
+# task 22, Requirement 17.5): s3-tests run against both and compared,
+# aws s3 sync both ways with checksums and metadata checked, replication
+# from Kythira to a real S3 bucket, SSE-KMS with a real AWS KMS key,
+# notifications to a real SQS queue, and the differential's seeds
+# recorded against S3 and replayed against Kythira (the recordings are the
+# run's artifact; they go under services/s3/tests/differential/recordings/
+# in a pull request of their own). Everything the run makes is deleted,
+# including on failure, and the KMS key is scheduled for deletion.
+# services/s3/aws-interop/README.md has the details.
+#
+# Dispatch only, never scheduled, and it spends money: each run needs
+# Clark's go in his own words. Three switches: the S3_AWS_INTEROP_ENABLED
+# repository variable, the s3-aws-interop environment (Clark is its
+# required reviewer) and the role it assumes, AWS_S3_INTEROP_ROLE_ARN
+# (scripts/ci-cloud-credentials/aws/s3-interop/provision-role.sh).
+# Estimated cost per run: well under $0.50 (the job writes cost.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_by:
+        description: "Whose go this run has, and where it was given"
+        type: string
+        required: true
+      s3tests:
+        description: "Run s3-tests against S3 too (about an hour)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s3-aws-interop
+  cancel-in-progress: false
+
+jobs:
+  # The daemon, built as s3-module.yml's build job builds it (the index on
+  # Raft), so the bundle does not depend on an artifact that expires in a
+  # day. No spend: it runs before the environment's approval is asked for.
+  build:
+    name: Build s3_gateway_node
+    if: vars.S3_AWS_INTEROP_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          # autoconf & co. are for vcpkg's gperf port, needed only on a cold
+          # vcpkg cache; see ci.yml's build-and-test job.
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 clang-18 cmake ninja-build libfiu-dev \
+                 autoconf autoconf-archive automake libtool mold; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Install kconfiglib
+        run: pip3 install --user -r scripts/kconfig/requirements.txt
+
+      # Only reached on a cold vcpkg cache: the edhoc feature builds the
+      # lakers overlay port from Rust source.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: Resolve vcpkg triplet
+        id: triplet
+        run: echo "value=x64-linux" >> "$GITHUB_OUTPUT"
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: ${{ steps.triplet.outputs.value }}
+          rw-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RW_ACCESS_KEY_ID }}
+          rw-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RW_SECRET_ACCESS_KEY }}
+          pr-access-key-id: ${{ secrets.OCI_BUILD_CACHE_PR_ACCESS_KEY_ID }}
+          pr-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_PR_SECRET_ACCESS_KEY }}
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Byte-identical to ci.yml's x64 clang++-18 rocksdb key (and to
+      # dynamodb-module.yml's), so this job reuses their tree.
+      - name: Cache vcpkg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-rocksdb-clang++-18-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "vcpkg binary cache: ${VCPKG_BINARY_SOURCES:-<none>}"
+          # clang-built ports, for mold: see ci.yml's build-and-test vcpkg step.
+          export CC=clang-18 CXX=clang++-18
+          export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state"
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc --x-feature=rocksdb
+        env:
+          VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
+
+      - name: Start sccache
+        id: sccache
+        if: steps.buildcache.outputs.enabled == 'true'
+        run: scripts/oci-build-cache/start-sccache.sh
+
+      # ci_full_defconfig plus the RocksDB engine (configs/
+      # ci_dynamodb_defconfig), as in s3-module.yml.
+      - name: Configure (module on, ci_dynamodb_defconfig, strict)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DKYTHIRA_KCONFIG=configs/ci_dynamodb_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
+
+      - name: Build s3_gateway_node
+        run: cmake --build build -j"$(nproc)" --target s3_gateway_node
+
+      - name: Upload s3_gateway_node
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-gateway-node-interop
+          path: build/s3_gateway_node
+          retention-days: 1
+          if-no-files-found: error
+
+  interop:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: s3-aws-interop
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OUT: ${{ github.workspace }}/s3-aws-interop-out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record the approval
+        env:
+          APPROVED_BY: ${{ inputs.approved_by }}
+        run: |
+          mkdir -p "$OUT"
+          printf 'Approved by: %s\nDispatched by: %s\n' "$APPROVED_BY" "$GITHUB_ACTOR" \
+            | tee "$OUT/approval.txt"
+
+      - name: Download s3_gateway_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: s3-gateway-node-interop
+          path: ${{ runner.temp }}/bin
+
+      - name: Install the evidence boto3
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/s3_gateway_node"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r services/s3/tests/evidence/requirements.txt
+          aws --version
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_S3_INTEROP_ROLE_ARN }}
+          role-duration-seconds: 10800
+          aws-region: us-east-1
+
+      - name: Run the interop bundle
+        env:
+          RUN_TAG: ${{ github.run_id }}
+          S3_GATEWAY_NODE: ${{ runner.temp }}/bin/s3_gateway_node
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+          SKIP_S3TESTS: ${{ inputs.s3tests && '0' || '1' }}
+        run: services/s3/aws-interop/run.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          for f in report.md cost.md leftovers.txt; do
+            [ -s "$OUT/$f" ] && cat "$OUT/$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+          true
+
+      # The recordings go under services/s3/tests/differential/recordings/
+      # in a pull request of their own; the run's credentials and the
+      # s3-tests users' keys never leave the run.
+      - name: Upload the recordings and reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-aws-interop-${{ github.run_id }}
+          path: |
+            ${{ env.OUT }}/recs/
+            ${{ env.OUT }}/*.md
+            ${{ env.OUT }}/*.txt
+            ${{ env.OUT }}/*.json
+            ${{ env.OUT }}/*.xml
+          if-no-files-found: ignore

@@ -58,6 +58,13 @@ add_test(NAME s3_differential_tool
 set_tests_properties(s3_differential_tool PROPERTIES
     LABELS "unit;s3;s3-module" TIMEOUT 60)
 
+# Task 22: the AWS interop bundle's pure parts, offline (the bundle itself
+# runs only in s3-aws-interop.yml, on Clark's go).
+add_test(NAME s3_aws_interop_tool
+    COMMAND "${Python3_EXECUTABLE}" "${_s3_dir}aws-interop/test_interop.py")
+set_tests_properties(s3_aws_interop_tool PROPERTIES
+    LABELS "unit;s3;s3-module" TIMEOUT 60)
+
 # Task 1: s3_gateway_node links and runs. Task 16: it serves, co-located
 # and split (s3_gateway_node_test.py, standard-library SigV4, openssl for
 # the split layout's layer identity certificates). The daemon needs a

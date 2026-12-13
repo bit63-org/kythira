@@ -779,6 +779,10 @@ builds it to that design). Each task is one PR unless noted.
     against S3 and Kythira compared; `aws s3 sync` both ways with
     checksums and metadata checked; replication to a real S3 bucket;
     SSE-KMS with real AWS KMS keys; notifications to a real SQS queue
+    (built: `services/s3/aws-interop/`, `.github/workflows/s3-aws-interop.yml`,
+    role in `scripts/ci-cloud-credentials/aws/s3-interop/`; it also
+    records the differential's seeds; first run waits for Clark's go and
+    the role's setup)
   - Each run needs Clark's go, reports cost, deletes buckets, queues and
     schedules key deletion
   - _Requirements: 17.5_
