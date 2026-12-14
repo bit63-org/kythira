@@ -19,8 +19,14 @@
 ///   (`src/proto/server_identity.hpp` in bit63-org/antikythera), which
 ///   require exactly one such URI.
 ///
+/// A service VM's certificate (task 19b, Requirement 17.5) names only
+/// `urn:kythira:metal:host:<host_id>:service:<service>`: the host it runs on
+/// and the service, never the host alone or the antikythera server, so it
+/// can act for its service and for nothing the host does.
+///
 /// The subject is the CSR's, which `check_csr` already pinned to
-/// `CN=kythira-metal-host-<host_id>`. Validity is at most 7 days by
+/// `CN=kythira-metal-host-<host_id>` (with `-service-<service>` for a
+/// service VM). Validity is at most 7 days by
 /// default; the host renews with a fresh quote well before that.
 ///
 /// Kept apart from `enrollment.hpp` so the verifier compiles without
@@ -50,6 +56,10 @@ inline constexpr std::string_view server_uri_prefix = "urn:antikythera:server:";
 [[nodiscard]] inline auto server_uri(std::uint64_t server_id) -> std::string {
     return std::string(server_uri_prefix) + std::to_string(server_id);
 }
+[[nodiscard]] inline auto service_vm_uri(std::uint64_t host_id, std::string_view service)
+    -> std::string {
+    return host_uri(host_id) + ":service:" + std::string(service);
+}
 
 /// What to issue for an accepted enrollment or renewal.
 struct host_certificate_request {
@@ -58,6 +68,8 @@ struct host_certificate_request {
     /// The accepted verdict's `csr_pem`.
     std::string csr_pem;
     std::chrono::seconds validity = host_certificate_validity;
+    /// The verdict's session's service; empty for the host itself.
+    std::string service;
 };
 
 /// Signs `request.csr_pem` with `ca`. Throws `std::invalid_argument` for a
@@ -72,14 +84,25 @@ struct host_certificate_request {
         request.validity > host_certificate_validity) {
         throw std::invalid_argument("host certificate validity must be within 7 days");
     }
-    auto csr = check_csr(request.csr_pem, host_common_name(request.host_id));
+    if (!request.service.empty() && !enrolls_here(request.service)) {
+        throw std::invalid_argument("no service VM of service " + request.service +
+                                    " enrolls with metal");
+    }
+    auto csr =
+        check_csr(request.csr_pem, request.service.empty()
+                                       ? host_common_name(request.host_id)
+                                       : service_common_name(request.host_id, request.service));
     if (!csr) {
         throw std::invalid_argument("host CSR: " + csr.error());
     }
     raft::testing::csr_signing_options options;
-    options.uri_names.push_back(host_uri(request.host_id));
-    if (request.kind == host_kind::antikythera) {
-        options.uri_names.push_back(server_uri(request.host_id));
+    if (!request.service.empty()) {
+        options.uri_names.push_back(service_vm_uri(request.host_id, request.service));
+    } else {
+        options.uri_names.push_back(host_uri(request.host_id));
+        if (request.kind == host_kind::antikythera) {
+            options.uri_names.push_back(server_uri(request.host_id));
+        }
     }
     // A host is a client of the data layer and the fleet link, and a server
     // to its peers (khold replicas, S3 storage, helm's management port).
