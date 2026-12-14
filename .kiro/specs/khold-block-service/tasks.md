@@ -153,7 +153,7 @@ spec.
     transfer gave up. Test: `tests/raft_read_lease_test.cpp`
   - _Requirements: 2.5, 2.6, 6.2-6.6, 8.1-8.3, 13.1_
 
-- [ ] 8. Simulation
+- [x] 8. Simulation
   - `khold_sim`: simulated clock, network (loss, delay, reordering,
     symmetric and asymmetric partitions), disks (crash drops unsynced
     data, EIO, slow), clock drift within the bound; a reference
@@ -163,6 +163,36 @@ spec.
   - First named cases: `leader_crash`, `follower_crash`, `witness_crash`,
     `all_crash`, `asymmetric_leader_cut`, `no_up_to_date_replica`
   - ctest runs a few hundred seeds in its budget; a nightly job runs more
+  - Done: `services/khold/tests/khold_sim/`. One stripe group (two data
+    replicas and a witness, read leases on) under real Raft nodes over
+    the network simulator; guests speak hold wire v2 through
+    antikythera's codecs and resend on `not_leader`, `io_suspended`,
+    `repairing`, `throttled` and `stale_epoch`; faults are crashes with
+    power loss (unsynced data dropped), stops and restarts, symmetric
+    and one-way cuts, lossy links with latency, and initiator cuts. Each
+    run checks Wing-Gong linearizability per block (the final reads are
+    in the history, so a lost acknowledged write fails it), at most one
+    lease holder, and byte-equal data replicas after healing. The six
+    named cases run plus 200 random seeds by default
+    (`KYTHIRA_KHOLD_SIM_SEEDS`, `KYTHIRA_KHOLD_SIM_FIRST_SEED`; about 2 s
+    a seed). Deviations: time is real, not simulated, because the Raft
+    core has no clock seam (it reads `steady_clock` and times out on the
+    future backends' timers), so a seed fixes the workload and the fault
+    schedule but not every interleaving, and clock drift is not
+    injected; EIO and slow disks wait for task 10, whose leadership
+    transfer lets a run with a failed leader store quiesce; no nightly
+    job was added (scheduled runs need Clark). Guests never keep two
+    writes to one block in flight, like the file systems they model,
+    because a resent write may apply twice. Writing it found three gaps
+    in task 7's recovery, fixed with it: a leader reconciled its own
+    suspect blocks from its own content (now `ReconcilePlan::needs_peer`
+    and `StripeGroup::copy_out` take them from an up-to-date member);
+    entries pending before a restart were not marked suspect when later
+    truncated or overwritten (recovery re-registers them, and an append
+    at an existing index counts as a truncation); and a reconcile
+    replayed after a restart cleared ranges that newer pending entries
+    had made suspect. Recovery now checks each restored block against
+    its newest descriptor's CRC and marks only mismatches
   - _Requirements: 20.1, 20.2_
 
 - [ ] 9. Gateway function, co-located

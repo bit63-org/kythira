@@ -1,0 +1,1291 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// khold_sim (.kiro/specs/khold-block-service/ task 8, Requirements 20.1 and
+// 20.2): one stripe group (two data replicas and a witness) under real
+// Raft nodes over the network simulator, driven by a reference initiator
+// that speaks hold wire version 2 through antikythera's codecs, with
+// seeded faults, and checked for per-block linearizability, no lost
+// acknowledged write, no two leaders holding read leases at once, and
+// convergence of the data replicas once the run quiesces.
+//
+// Time is real, not simulated: the Raft core reads std::chrono::steady_clock
+// and its futures time out on the backend's timers, so a seed fixes the
+// workload and the fault schedule but not every interleaving, and clock
+// drift cannot be injected. A failing seed reproduces often, not always.
+//
+// `Front` stands in for what khold_node and the gateway (tasks 9 and 13)
+// will do on a member: answer frames from the group's leader, reconcile
+// after an election, and learn members' suspect ranges. It reads members'
+// suspect ranges straight from their objects, where khold_node will report
+// them over the wire. Store failures (EIO) and space exhaustion are not
+// injected yet: a leader whose store fails keeps leading until task 10's
+// leadership transfer, so a run could not quiesce.
+
+#include "../khold_raft_group.hpp"
+#include "../khold_test_layout.hpp"
+
+#include <kythira/khold/khold_proto.hpp>
+
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <set>
+#include <span>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace khold_sim {
+
+namespace kh = kythira::khold;
+namespace proto = ak::proto;
+namespace krg = khold_raft_group;
+using namespace std::chrono_literals;
+using clock_type = std::chrono::steady_clock;
+using Bytes = std::vector<std::byte>;
+
+inline constexpr std::uint32_t bs = krg::block_size;
+inline constexpr std::uint32_t stripe_unit = 64U << 10U;  // 16 blocks
+inline constexpr std::uint64_t unit_blocks = stripe_unit / bs;
+inline constexpr std::uint64_t layout_epoch = 1;
+// The checker's memo is a 64-bit mask per block. Guests leave a block
+// alone once it has `workload_ops_per_block` operations, keeping room for
+// the final read, so a fast machine runs more blocks, not longer ones.
+inline constexpr std::size_t max_ops_per_block = 64;
+inline constexpr std::size_t workload_ops_per_block = max_ops_per_block - 4;
+
+// The Raft timings of every member: leases on, as khold groups run.
+inline auto sim_config(kythira::raft_configuration& cfg) -> void {
+    cfg._election_timeout_min = 150ms;
+    cfg._election_timeout_max = 300ms;
+    cfg._heartbeat_interval = 25ms;
+    cfg._rpc_timeout = 100ms;
+    cfg._read_lease = true;
+    cfg._clock_drift_bound = 25ms;
+    cfg._member_deadline = 200ms;
+}
+
+// ── workload stamps ────────────────────────────────────────────────────────
+
+// Every block a write carries begins with (op id, lba, magic) and the rest
+// is derived from them, so a read names the one write it returns and any
+// torn or foreign block shows.
+inline constexpr std::uint64_t stamp_magic = 0x6B686F6C645F7331ULL;  // "khold_s1"
+
+inline auto stamp(std::span<std::byte> block, std::uint64_t op, std::uint64_t lba) -> void {
+    std::array<std::uint64_t, 3> head{op, lba, stamp_magic};
+    std::memcpy(block.data(), head.data(), sizeof(head));
+    for (std::size_t i = sizeof(head); i < block.size(); ++i) {
+        block[i] = std::byte{static_cast<std::uint8_t>((op * 31U) + (lba * 7U) + i)};
+    }
+}
+
+// The op whose stamp `block` holds (0: all zeros, never written), or
+// nullopt for anything else.
+inline auto writer_of(std::span<const std::byte> block, std::uint64_t lba)
+    -> std::optional<std::uint64_t> {
+    if (std::ranges::all_of(block, [](std::byte b) { return b == std::byte{0}; })) {
+        return 0;
+    }
+    std::array<std::uint64_t, 3> head{};
+    std::memcpy(head.data(), block.data(), sizeof(head));
+    if (head[1] != lba || head[2] != stamp_magic || head[0] == 0) {
+        return std::nullopt;
+    }
+    Bytes expect(block.size());
+    stamp(expect, head[0], lba);
+    if (!std::ranges::equal(expect, block)) {
+        return std::nullopt;
+    }
+    return head[0];
+}
+
+inline auto crc_bytes(std::span<const std::byte> data) -> Bytes {
+    const std::size_t n = data.size() / bs;
+    Bytes out(n * proto::hold_block_crc_size);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto c = ak::crc32c::of(data.subspan(i * bs, bs));
+        for (std::size_t b = 0; b < 4; ++b) {
+            out[(i * 4) + b] = std::byte{static_cast<std::uint8_t>(c >> (8U * b))};
+        }
+    }
+    return out;
+}
+
+inline auto crc_at(std::span<const std::byte> crcs, std::size_t i) -> std::uint32_t {
+    std::uint32_t c = 0;
+    for (std::size_t b = 0; b < 4; ++b) {
+        c |= std::to_integer<std::uint32_t>(crcs[(i * 4) + b]) << (8U * b);
+    }
+    return c;
+}
+
+// ── history ────────────────────────────────────────────────────────────────
+
+struct Op {
+    std::uint64_t id{0};
+    bool write{false};
+    std::uint64_t lba{0};
+    std::uint32_t blocks{0};
+    clock_type::time_point invoked{};
+    std::optional<clock_type::time_point> completed;  // nullopt: no answer
+    // A write that failed after one of its attempts reached a leader's
+    // log may still take effect: it is indeterminate, not failed.
+    bool maybe_applied{false};
+    bool ok{false};
+    std::vector<std::optional<std::uint64_t>> got;  // reads: writer per block
+};
+
+// Per-block linearizability (Wing and Gong's search, memoised): every
+// block is a register whose writes carry unique values. Completed writes
+// and reads must all take effect inside their intervals in an order that
+// explains every read; an indeterminate write may take effect any time
+// after its invocation, or never. Returns a description of the first
+// block that has no such order.
+class LinearizabilityChecker {
+public:
+    auto add(const Op& op) -> void { _ops.push_back(op); }
+
+    [[nodiscard]] auto check() const -> std::optional<std::string> {
+        std::map<std::uint64_t, std::vector<Event>> per_block;
+        for (const auto& op : _ops) {
+            if (op.write && !op.ok && !op.maybe_applied) {
+                continue;  // rejected before any log: never took effect
+            }
+            if (!op.write && !op.ok) {
+                continue;  // a failed read returned nothing
+            }
+            for (std::uint32_t b = 0; b < op.blocks; ++b) {
+                Event e;
+                e.op = op.id;
+                e.write = op.write;
+                e.begin = op.invoked;
+                e.end = op.ok && op.completed ? *op.completed : clock_type::time_point::max();
+                e.required = op.ok;
+                if (op.write) {
+                    e.value = op.id;
+                } else {
+                    if (!op.got[b]) {
+                        return "read " + std::to_string(op.id) + " block " +
+                               std::to_string(op.lba + b) + " returned torn or foreign data";
+                    }
+                    e.value = *op.got[b];
+                }
+                per_block[op.lba + b].push_back(e);
+            }
+        }
+        for (auto& [lba, events] : per_block) {
+            if (events.size() > max_ops_per_block) {
+                return "block " + std::to_string(lba) + " has more than " +
+                       std::to_string(max_ops_per_block) + " operations";
+            }
+            if (!linearizable(events)) {
+                std::ostringstream why;
+                why << "block " << lba << " is not linearizable:";
+                const auto t0 = events.front().begin;
+                for (const auto& e : events) {
+                    why << "\n  " << (e.write ? "W" : "R") << " op " << e.op << " value " << e.value
+                        << " ["
+                        << std::chrono::duration_cast<std::chrono::milliseconds>(e.begin - t0)
+                               .count()
+                        << ", "
+                        << (e.end == clock_type::time_point::max()
+                                ? std::string{"inf"}
+                                : std::to_string(
+                                      std::chrono::duration_cast<std::chrono::milliseconds>(e.end -
+                                                                                            t0)
+                                          .count()))
+                        << "] ms" << (e.required ? "" : " (indeterminate)");
+                }
+                return why.str();
+            }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] auto size() const -> std::size_t { return _ops.size(); }
+
+private:
+    struct Event {
+        std::uint64_t op{0};
+        bool write{false};
+        std::uint64_t value{0};
+        clock_type::time_point begin{};
+        clock_type::time_point end{};
+        bool required{true};
+    };
+
+    static auto linearizable(std::vector<Event>& events) -> bool {
+        std::ranges::sort(events, {}, &Event::begin);
+        const auto n = events.size();
+        std::uint64_t required = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (events[i].required) {
+                required |= std::uint64_t{1} << i;
+            }
+        }
+        std::unordered_set<std::pair<std::uint64_t, std::uint64_t>, PairHash> seen;
+        return search(events, required, 0, 0, seen);
+    }
+
+    struct PairHash {
+        auto operator()(const std::pair<std::uint64_t, std::uint64_t>& p) const noexcept
+            -> std::size_t {
+            return std::hash<std::uint64_t>{}(p.first * 0x9E3779B97F4A7C15ULL ^ p.second);
+        }
+    };
+
+    // `done`: events already linearized; `value`: the register now.
+    static auto search(const std::vector<Event>& ev, std::uint64_t required, std::uint64_t done,
+                       std::uint64_t value,
+                       std::unordered_set<std::pair<std::uint64_t, std::uint64_t>, PairHash>& seen)
+        -> bool {
+        if ((done & required) == required) {
+            return true;
+        }
+        if (!seen.insert({done, value}).second) {
+            return false;
+        }
+        // An event may go next only if it began before every other pending
+        // required event ended.
+        auto horizon = clock_type::time_point::max();
+        for (std::size_t i = 0; i < ev.size(); ++i) {
+            if ((done >> i & 1U) == 0 && ev[i].required) {
+                horizon = std::min(horizon, ev[i].end);
+            }
+        }
+        for (std::size_t i = 0; i < ev.size(); ++i) {
+            if ((done >> i & 1U) != 0 || ev[i].begin > horizon) {
+                continue;
+            }
+            const auto& e = ev[i];
+            if (!e.write && e.value != value) {
+                continue;
+            }
+            if (search(ev, required, done | (std::uint64_t{1} << i), e.write ? e.value : value,
+                       seen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<Op> _ops;
+};
+
+// ── the world ──────────────────────────────────────────────────────────────
+
+struct Fault {
+    enum class Kind : std::uint8_t {
+        crash,         // process restart; `power_loss` also drops unsynced data
+        isolate,       // cut a node from both peers
+        cut_one_way,   // drop a -> b only
+        lossy,         // a <-> b drops some messages and adds latency
+        heal,          // every link back, clean
+        stop,          // the node stays down until heal_all()
+        start,         // a stopped node starts again
+        cut_initiator  // the initiator can no longer reach a node
+    };
+    Kind kind{Kind::heal};
+    std::uint64_t node{0};
+    std::uint64_t other{0};
+    bool power_loss{false};
+};
+
+struct Params {
+    std::uint64_t seed{1};
+    clock_type::duration workload{1500ms};
+    std::size_t guests{4};
+    std::uint64_t blocks{64};  // the volume: four stripe units
+    double write_ratio{0.6};
+    clock_type::duration op_deadline{2s};
+    clock_type::duration attempt_timeout{400ms};
+    // Random faults: one every `fault_every` on average; none when empty.
+    std::optional<clock_type::duration> fault_every{250ms};
+    // Scheduled faults, by offset from the workload's start.
+    std::vector<std::pair<clock_type::duration, Fault>> schedule;
+};
+
+struct Outcome {
+    std::size_t ops{0};
+    std::size_t acked_writes{0};
+    std::size_t ok_reads{0};
+    std::size_t faults{0};
+    std::size_t elections{0};
+};
+
+class World {
+public:
+    explicit World(Params p) : _p(std::move(p)), _rng(_p.seed), _cluster(sim_config) {
+        _cluster.sim.set_multi_hop(false);
+        _layout = khold_test::layout(layout_epoch, _p.blocks, bs, stripe_unit, 1);
+        _fronts.resize(3);
+        _live.fill(true);
+        _initiator_link.fill(true);
+    }
+
+    // Close the inbox before the members go: their late callbacks drop.
+    ~World() { _inbox->close(); }
+    World(const World&) = delete;
+    World(World&&) = delete;
+    auto operator=(const World&) -> World& = delete;
+    auto operator=(World&&) -> World& = delete;
+
+    // Runs the workload and the faults, quiesces, and checks everything.
+    auto run() -> Outcome {
+        BOOST_TEST_MESSAGE("khold_sim seed " << _p.seed);
+        commit_layout();
+        const auto t0 = clock_type::now();
+        _t0 = t0;
+        auto next_fault = _p.fault_every ? t0 + random_gap() : clock_type::time_point::max();
+        std::size_t schedule_at = 0;
+        _guests_state.resize(_p.guests);
+        while (clock_type::now() - t0 < _p.workload) {
+            step();
+            const auto now = clock_type::now();
+            while (schedule_at < _p.schedule.size() && now - t0 >= _p.schedule[schedule_at].first) {
+                inject(_p.schedule[schedule_at++].second);
+            }
+            if (_p.fault_every && now >= next_fault) {
+                inject(random_fault());
+                next_fault = now + random_gap();
+            }
+            for (std::size_t g = 0; g < _guests_state.size(); ++g) {
+                if (!_guests_state[g].busy) {
+                    start_op(g);
+                }
+            }
+        }
+        // Let every guest finish its op, with the faults still standing.
+        drain(_p.op_deadline + 500ms);
+        heal_all();
+        quiesce();
+        final_reads();
+        check();
+        return _out;
+    }
+
+    [[nodiscard]] auto cluster() -> krg::cluster& { return _cluster; }
+
+private:
+    // One front per member: answers frames while its node leads.
+    struct Front {
+        std::uint64_t reconciled_term{0};
+        bool reconciling{false};
+        std::size_t reconcile_outstanding{0};
+        std::uint64_t incarnation{0};
+        clock_type::time_point next_reconcile{};
+        std::set<std::uint64_t> counted_term_elections;
+    };
+
+    struct Attempt {
+        std::uint64_t op{0};
+        std::uint64_t node{0};
+        Bytes request;
+        clock_type::time_point sent{};
+    };
+
+    struct Guest {
+        bool busy{false};
+        std::uint64_t op{0};
+        std::uint64_t target{1};
+        std::optional<Attempt> attempt;
+        clock_type::time_point retry_at{};
+        Bytes data;                                      // the write's blocks, or the read's buffer
+        std::optional<proto::HoldV2Status> last_status;  // for failure messages
+    };
+
+    // Deferred work from future callbacks, run on the driving thread. The
+    // inbox outlives the World: a Raft future can complete after the seed
+    // ends (its node threads are still stopping), and posting into a
+    // closed inbox drops the work instead of touching a freed World.
+    struct Inbox {
+        std::mutex mu;
+        std::deque<std::function<void()>> work;
+        bool closed{false};
+
+        auto post(std::function<void()> fn) -> void {
+            const std::lock_guard lock{mu};
+            if (!closed) {
+                work.push_back(std::move(fn));
+            }
+        }
+
+        auto close() -> void {
+            std::deque<std::function<void()>> dropped;
+            const std::lock_guard lock{mu};
+            closed = true;
+            dropped.swap(work);
+        }
+    };
+
+    auto post(std::function<void()> fn) -> void { _inbox->post(std::move(fn)); }
+
+    auto run_inbox() -> void {
+        std::deque<std::function<void()>> work;
+        {
+            const std::lock_guard lock{_inbox->mu};
+            work.swap(_inbox->work);
+        }
+        for (auto& fn : work) {
+            fn();
+        }
+    }
+
+    [[nodiscard]] auto attempt_ms() const -> std::chrono::milliseconds {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(_p.attempt_timeout);
+    }
+
+    auto node(std::uint64_t id) -> krg::node_t* { return _cluster.nodes[id - 1].get(); }
+    auto group(std::uint64_t id) -> kh::StripeGroup* {
+        return _cluster.members[id - 1].group.get();
+    }
+
+    // One turn of the world: Raft ticks, deferred callbacks, leader duties,
+    // the initiator's timeouts and retries, and the lease invariant.
+    auto step() -> void {
+        _cluster.tick();
+        run_inbox();
+        std::size_t lease_holders = 0;
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            auto* n = node(id);
+            if (n == nullptr) {
+                continue;
+            }
+            if (n->holds_read_lease()) {
+                ++lease_holders;
+            }
+            if (n->is_leader()) {
+                BOOST_REQUIRE_MESSAGE(id != krg::witness_id, "the witness leads");
+                lead(id);
+            }
+        }
+        BOOST_REQUIRE_MESSAGE(lease_holders <= 1, "two leaders hold read leases at once");
+        tick_guests();
+        std::this_thread::sleep_for(2ms);
+    }
+
+    // ── leader duties ─────────────────────────────────────────────────────
+
+    // After an election, and whenever a member reports suspect ranges: the
+    // leader reconciles them, copying its own suspect blocks from the other
+    // data replica once that replica's log matches its own. Until every
+    // block is settled, reads there answer `repairing`.
+    auto lead(std::uint64_t id) -> void {
+        auto& f = _fronts[id - 1];
+        auto* n = node(id);
+        auto* g = group(id);
+        const auto term = n->get_current_term();
+        const auto now = clock_type::now();
+        if (f.reconciling || now < f.next_reconcile) {
+            return;
+        }
+        // Members' suspect ranges (khold_node reports them; read here).
+        bool member_suspect = false;
+        for (std::uint64_t m = 1; m <= 3; ++m) {
+            if (m != id && group(m) != nullptr && _live[m - 1] && reachable(id, m)) {
+                auto s = group(m)->suspect();
+                if (!s.empty()) {
+                    g->add_member_suspect(s);
+                    member_suspect = true;
+                }
+            }
+        }
+        if (f.reconciled_term == term && !member_suspect && g->suspect().empty()) {
+            return;
+        }
+        if (f.reconciled_term != term && !f.counted_term_elections.contains(term)) {
+            f.counted_term_elections.insert(term);
+            ++_out.elections;
+        }
+        auto plan = g->begin_reconcile();
+        if (!plan) {
+            return;  // a failed store: task 10
+        }
+        auto commands = std::move(plan->commands);
+        bool complete = true;
+        if (!plan->needs_peer.empty()) {
+            const auto peer = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
+            const bool peer_ready = group(peer) != nullptr && _live[peer - 1] &&
+                                    reachable(id, peer) &&
+                                    _cluster.log_tail(peer) == _cluster.log_tail(id);
+            for (const auto& r : plan->needs_peer) {
+                for (auto at = r.lba; at < r.end(); ++at) {
+                    auto c = peer_ready ? group(peer)->copy_out({at, 1}) : std::nullopt;
+                    if (c) {
+                        commands.push_back(std::move(*c));
+                    } else {
+                        complete = false;
+                    }
+                }
+            }
+        }
+        f.next_reconcile = now + 50ms;
+        f.reconciling = true;
+        f.reconcile_outstanding = commands.size();
+        const auto incarnation = f.incarnation;
+        if (commands.empty()) {
+            finish_reconcile(id, term, incarnation, complete);
+            return;
+        }
+        auto ok = std::make_shared<bool>(complete);
+        for (const auto& cmd : commands) {
+            n->submit_command(kh::encode_command(cmd), 1s)
+                .thenValue([inbox = _inbox, this, id, term, incarnation, ok](auto&&) {
+                    inbox->post([this, id, term, incarnation, ok] {
+                        if (--_fronts[id - 1].reconcile_outstanding == 0) {
+                            finish_reconcile(id, term, incarnation, *ok);
+                        }
+                    });
+                })
+                .thenError(
+                    [inbox = _inbox, this, id, term, incarnation, ok](const std::exception_ptr&) {
+                        inbox->post([this, id, term, incarnation, ok] {
+                            *ok = false;
+                            if (--_fronts[id - 1].reconcile_outstanding == 0) {
+                                finish_reconcile(id, term, incarnation, *ok);
+                            }
+                        });
+                    })
+                .detach();
+        }
+    }
+
+    auto finish_reconcile(std::uint64_t id, std::uint64_t term, std::uint64_t incarnation, bool ok)
+        -> void {
+        auto& f = _fronts[id - 1];
+        if (f.incarnation != incarnation) {
+            return;
+        }
+        f.reconciling = false;
+        auto* n = node(id);
+        if (ok && n != nullptr && n->is_leader() && n->get_current_term() == term) {
+            group(id)->end_reconcile();
+            f.reconciled_term = term;
+        } else if (n == nullptr || !n->is_leader() || n->get_current_term() != term) {
+            if (group(id) != nullptr) {
+                group(id)->end_reconcile();  // the next term starts over
+            }
+        }
+        // Otherwise blocks still wait for a peer: they stay under reconcile
+        // (reads answer `repairing`) and the next turn tries again.
+    }
+
+    // ── the member side: frames in, frames out ────────────────────────────
+
+    auto reply(std::uint64_t guest, std::uint64_t op, proto::HoldV2Header h,
+               proto::HoldV2Status status, proto::HoldV2Payload payload = std::monostate{})
+        -> void {
+        h.flags = proto::hold_flags::response;
+        h.status = status;
+        auto bytes = proto::encode_hold_v2_frame({.header = h, .payload = std::move(payload)});
+        BOOST_REQUIRE(bytes.has_value());
+        post([this, guest, op, b = std::move(*bytes)]() mutable {
+            deliver(guest, op, std::move(b));
+        });
+    }
+
+    auto serve(std::uint64_t id, std::uint64_t guest, std::uint64_t op, const Bytes& request)
+        -> void {
+        auto frame = proto::decode_hold_v2_frame(request);
+        BOOST_REQUIRE(frame.has_value());
+        const auto h = frame->header;
+        auto* n = node(id);
+        auto* g = group(id);
+        if (n == nullptr || g == nullptr) {
+            return;  // a dead server answers nothing
+        }
+        if (!n->is_leader() || g->is_witness()) {
+            reply(guest, op, h, proto::HoldV2Status::not_leader);
+            return;
+        }
+        const bool write = h.opcode == proto::HoldV2Opcode::write;
+        const auto admitted = g->admit(h.epoch, h.attachment_id, h.generation,
+                                       write ? kh::Access::write : kh::Access::read);
+        if (admitted != proto::HoldV2Status::ok) {
+            reply(guest, op, h, admitted);
+            return;
+        }
+        const auto geo = g->geometry();
+        const auto col = geo ? geo->to_column(h.lba, h.blocks) : std::nullopt;
+        if (!col) {
+            reply(guest, op, h, proto::HoldV2Status::range);
+            return;
+        }
+        const auto term = n->get_current_term();
+        const auto incarnation = _fronts[id - 1].incarnation;
+        if (write) {
+            if (!g->check_space(*col, h.blocks)) {
+                reply(guest, op, h, proto::HoldV2Status::no_space);
+                return;
+            }
+            const auto& d = std::get<proto::BlockData>(frame->payload);
+            kh::GroupCommand c;
+            c.kind = kh::CommandKind::write;
+            c.lba = *col;
+            c.blocks = h.blocks;
+            c.generation = h.generation;
+            c.epoch = h.epoch;
+            c.attachment_id = h.attachment_id;
+            c.payload.assign(d.data.begin(), d.data.end());
+            for (std::uint32_t i = 0; i < h.blocks; ++i) {
+                c.crcs.push_back(crc_at(d.crcs, i));
+            }
+            n->submit_command(kh::encode_command(c), attempt_ms())
+                .thenValue([inbox = _inbox, this, guest, op, h](auto&&) {
+                    inbox->post(
+                        [this, guest, op, h] { reply(guest, op, h, proto::HoldV2Status::ok); });
+                })
+                .thenError([inbox = _inbox, this, guest, op, h](const std::exception_ptr&) {
+                    // Proposed, outcome unknown: may still commit.
+                    inbox->post([this, guest, op, h] {
+                        reply(guest, op, h, proto::HoldV2Status::io_suspended);
+                    });
+                })
+                .detach();
+            return;
+        }
+        n->read_state(attempt_ms())
+            .thenValue(
+                [inbox = _inbox, this, id, guest, op, h, col = *col, term, incarnation](auto&&) {
+                    inbox->post([this, id, guest, op, h, col, term, incarnation] {
+                        finish_read(id, guest, op, h, col, term, incarnation,
+                                    clock_type::now() + _p.attempt_timeout);
+                    });
+                })
+            .thenError([inbox = _inbox, this, guest, op, h](const std::exception_ptr&) {
+                inbox->post(
+                    [this, guest, op, h] { reply(guest, op, h, proto::HoldV2Status::not_leader); });
+            })
+            .detach();
+    }
+
+    // Leadership confirmed at `term`: wait out overlapping uncommitted
+    // writes, read, and answer only if this node still leads in `term`
+    // (no other leader's entries can have reached its store meanwhile).
+    auto finish_read(std::uint64_t id, std::uint64_t guest, std::uint64_t op, proto::HoldV2Header h,
+                     std::uint64_t col, std::uint64_t term, std::uint64_t incarnation,
+                     clock_type::time_point deadline) -> void {
+        auto* n = node(id);
+        auto* g = group(id);
+        const auto still = [&] {
+            return n != nullptr && g != nullptr && _fronts[id - 1].incarnation == incarnation &&
+                   n->is_leader() && n->get_current_term() == term;
+        };
+        if (!still()) {
+            reply(guest, op, h, proto::HoldV2Status::not_leader);
+            return;
+        }
+        const auto gate = g->read_gate(col, h.blocks);
+        if (gate.status != proto::HoldV2Status::ok) {
+            reply(guest, op, h, gate.status);
+            return;
+        }
+        if (gate.wait_for_index != 0 && g->apply_mark() < gate.wait_for_index) {
+            if (clock_type::now() > deadline) {
+                reply(guest, op, h, proto::HoldV2Status::io_suspended);
+                return;
+            }
+            _deferred.push_back([this, id, guest, op, h, col, term, incarnation, deadline] {
+                finish_read(id, guest, op, h, col, term, incarnation, deadline);
+            });
+            return;
+        }
+        auto data = std::make_shared<Bytes>(std::size_t{h.blocks} * bs);
+        std::vector<std::uint32_t> crcs(h.blocks);
+        auto bad = g->read(col, *data, crcs);
+        if (!bad || !bad->empty()) {
+            reply(guest, op, h, proto::HoldV2Status::checksum);
+            return;
+        }
+        if (!still()) {
+            reply(guest, op, h, proto::HoldV2Status::not_leader);
+            return;
+        }
+        auto crc = std::make_shared<Bytes>(crc_bytes(*data));
+        // BlockData holds spans: keep the buffers alive through the encode.
+        h.flags = proto::hold_flags::response;
+        h.status = proto::HoldV2Status::ok;
+        auto bytes = proto::encode_hold_v2_frame(
+            {.header = h,
+             .payload = proto::BlockData{.block_size = bs, .crcs = *crc, .data = *data}});
+        BOOST_REQUIRE(bytes.has_value());
+        post([this, guest, op, b = std::move(*bytes)]() mutable {
+            deliver(guest, op, std::move(b));
+        });
+    }
+
+    // ── the initiator ─────────────────────────────────────────────────────
+
+    auto start_op(std::size_t gi) -> void {
+        auto& g = _guests_state[gi];
+        Op op;
+        op.id = _next_op++;
+        std::uniform_real_distribution<double> coin(0.0, 1.0);
+        op.write = coin(_rng) < _p.write_ratio;
+        std::uniform_int_distribution<std::uint64_t> pick_unit(0, (_p.blocks / unit_blocks) - 1);
+        std::uniform_int_distribution<std::uint64_t> pick_len(1, 4);
+        op.blocks = static_cast<std::uint32_t>(pick_len(_rng));
+        std::uniform_int_distribution<std::uint64_t> pick_off(0, unit_blocks - op.blocks);
+        op.lba = (pick_unit(_rng) * unit_blocks) + pick_off(_rng);
+        for (std::uint64_t b = op.lba; b < op.lba + op.blocks; ++b) {
+            if (_block_ops[b] >= workload_ops_per_block) {
+                return;  // that block has enough history; pick again next turn
+            }
+        }
+        for (std::uint64_t b = op.lba; b < op.lba + op.blocks; ++b) {
+            ++_block_ops[b];
+        }
+        if (op.write && write_in_flight(op.lba, op.blocks)) {
+            // Guests, like the file systems they run, never keep two
+            // writes to one block in flight: an initiator resends a write
+            // after a lost answer, so overlapping writes may each apply
+            // more than once, in any order (the device gives no ordering
+            // between them). Reads may overlap anything.
+            op.write = false;
+        }
+        op.invoked = clock_type::now();
+        g.busy = true;
+        g.op = op.id;
+        g.data.assign(std::size_t{op.blocks} * bs, std::byte{0});
+        if (op.write) {
+            for (std::uint32_t b = 0; b < op.blocks; ++b) {
+                stamp(std::span{g.data}.subspan(std::size_t{b} * bs, bs), op.id, op.lba + b);
+            }
+        }
+        _ops[op.id] = std::move(op);
+        _op_guest[g.op] = gi;
+        send(gi);
+    }
+
+    [[nodiscard]] auto write_in_flight(std::uint64_t lba, std::uint32_t blocks) const -> bool {
+        return std::ranges::any_of(_guests_state, [&](const Guest& other) {
+            if (!other.busy) {
+                return false;
+            }
+            const auto& o = _ops.at(other.op);
+            return o.write && o.lba < lba + blocks && lba < o.lba + o.blocks;
+        });
+    }
+
+    auto send(std::size_t gi) -> void {
+        auto& g = _guests_state[gi];
+        const auto& op = _ops.at(g.op);
+        proto::HoldV2Header h;
+        h.opcode = op.write ? proto::HoldV2Opcode::write : proto::HoldV2Opcode::read;
+        h.request_id = (g.op << 8U) | (_attempts++ & 0xFFU);
+        h.volume_id = khold_test::volume_id;
+        h.epoch = layout_epoch;
+        h.attachment_id = khold_test::attachment_id;
+        h.generation = khold_test::generation;
+        h.blocks = op.blocks;
+        h.lba = op.lba;
+        h.group_id = khold_test::first_group_id;
+        proto::HoldV2Payload payload = std::monostate{};
+        Bytes crcs;
+        if (op.write) {
+            crcs = crc_bytes(g.data);
+            payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = g.data};
+        }
+        auto bytes = proto::encode_hold_v2_frame({.header = h, .payload = payload});
+        BOOST_REQUIRE(bytes.has_value());
+        g.attempt = Attempt{
+            .op = g.op, .node = g.target, .request = std::move(*bytes), .sent = clock_type::now()};
+        if (_initiator_link[g.target - 1]) {
+            serve(g.target, gi, g.op, g.attempt->request);
+        }
+    }
+
+    // The member's answer reaches the initiator (if its link is up).
+    auto deliver(std::uint64_t gi, std::uint64_t op, Bytes frame) -> void {
+        auto& g = _guests_state[gi];
+        if (!g.busy || g.op != op || !g.attempt) {
+            return;  // an answer to an attempt already given up on
+        }
+        if (!_initiator_link[g.attempt->node - 1]) {
+            return;
+        }
+        auto f = proto::decode_hold_v2_frame(frame);
+        BOOST_REQUIRE(f.has_value());
+        BOOST_REQUIRE(proto::is_response(f->header));
+        auto& o = _ops.at(op);
+        const auto status = f->header.status;
+        g.last_status = status;
+        if (status == proto::HoldV2Status::ok) {
+            if (!o.write) {
+                const auto& d = std::get<proto::BlockData>(f->payload);
+                for (std::uint32_t b = 0; b < o.blocks; ++b) {
+                    const auto block = d.data.subspan(std::size_t{b} * bs, bs);
+                    BOOST_REQUIRE_MESSAGE(ak::crc32c::of(block) == crc_at(d.crcs, b),
+                                          "a read returned a block whose CRC does not match");
+                    o.got.push_back(writer_of(block, o.lba + b));
+                }
+            }
+            complete(gi, true);
+            return;
+        }
+        switch (status) {
+            case proto::HoldV2Status::io_suspended:
+                if (o.write) {
+                    o.maybe_applied = true;
+                }
+                [[fallthrough]];
+            case proto::HoldV2Status::not_leader:
+                g.target = g.target == 1 ? 2 : 1;
+                [[fallthrough]];
+            case proto::HoldV2Status::stale_epoch:
+                // A member that has not yet applied the layout's entry
+                // (fresh from a restart) refuses it; the guest's helm
+                // already holds the newest layout, so it resends
+                // (design: "waits for its helm's layout; resends").
+            case proto::HoldV2Status::repairing:
+            case proto::HoldV2Status::throttled:
+                g.attempt.reset();
+                g.retry_at = clock_type::now() + 20ms;
+                return;
+            default:
+                BOOST_ERROR("op " << op << " failed with status " << static_cast<int>(status));
+                complete(gi, false);
+        }
+    }
+
+    auto complete(std::size_t gi, bool ok) -> void {
+        auto& g = _guests_state[gi];
+        auto& o = _ops.at(g.op);
+        o.ok = ok;
+        o.completed = clock_type::now();
+        ++_out.ops;
+        if (ok) {
+            ++(o.write ? _out.acked_writes : _out.ok_reads);
+        }
+        g.busy = false;
+        g.attempt.reset();
+    }
+
+    auto tick_guests() -> void {
+        const auto now = clock_type::now();
+        for (std::size_t gi = 0; gi < _guests_state.size(); ++gi) {
+            auto& g = _guests_state[gi];
+            if (!g.busy) {
+                continue;
+            }
+            auto& o = _ops.at(g.op);
+            if (now - o.invoked > _p.op_deadline) {
+                if (o.write && g.attempt) {
+                    o.maybe_applied = true;  // its last attempt may yet commit
+                }
+                complete(gi, false);
+                continue;
+            }
+            if (g.attempt && now - g.attempt->sent > _p.attempt_timeout + 100ms) {
+                if (o.write) {
+                    o.maybe_applied = true;
+                }
+                g.target = g.target == 1 ? 2 : 1;
+                g.attempt.reset();
+                g.retry_at = now;
+            }
+            if (!g.attempt && now >= g.retry_at) {
+                send(gi);
+            }
+        }
+        // Reads waiting for an overlapping write to apply.
+        auto deferred = std::move(_deferred);
+        _deferred.clear();
+        for (auto& fn : deferred) {
+            fn();
+        }
+    }
+
+    auto drain(clock_type::duration budget) -> void {
+        const auto end = clock_type::now() + budget;
+        while (clock_type::now() < end &&
+               std::ranges::any_of(_guests_state, [](const Guest& g) { return g.busy; })) {
+            step();
+        }
+        BOOST_REQUIRE_MESSAGE(
+            std::ranges::none_of(_guests_state, [](const Guest& g) { return g.busy; }),
+            "an op outlived its deadline");
+    }
+
+    // ── faults ────────────────────────────────────────────────────────────
+
+    auto random_gap() -> clock_type::duration {
+        std::exponential_distribution<double> gap(1.0);
+        const auto mean = std::chrono::duration<double>(*_p.fault_every);
+        return std::chrono::duration_cast<clock_type::duration>(mean * gap(_rng));
+    }
+
+    auto random_fault() -> Fault {
+        std::uniform_int_distribution<int> kind(0, 6);
+        std::uniform_int_distribution<std::uint64_t> pick(1, 3);
+        Fault f;
+        f.node = pick(_rng);
+        f.other = f.node % 3 + 1;
+        switch (kind(_rng)) {
+            case 0:
+                f.kind = Fault::Kind::crash;
+                f.power_loss = std::bernoulli_distribution{0.5}(_rng);
+                break;
+            case 1:
+                f.kind = Fault::Kind::isolate;
+                break;
+            case 2:
+                f.kind = Fault::Kind::cut_one_way;
+                break;
+            case 3:
+                f.kind = Fault::Kind::lossy;
+                break;
+            case 4:
+                f.kind = Fault::Kind::cut_initiator;
+                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                break;
+            default:
+                f.kind = Fault::Kind::heal;
+                break;
+        }
+        return f;
+    }
+
+    auto reachable(std::uint64_t a, std::uint64_t b) const -> bool {
+        return !_cut.contains({a, b}) && !_cut.contains({b, a});
+    }
+
+    // Node 0 in a fault means "whoever leads now" (node 1 when nobody
+    // does), and the same node again for a later fault that names 0;
+    // `other` 0 in a one-way cut means every other member.
+    auto inject(Fault f) -> void {
+        ++_out.faults;
+        if (f.node == 0) {
+            if (f.kind == Fault::Kind::start && _last_aimed != 0) {
+                f.node = _last_aimed;
+            } else {
+                auto* l = _cluster.leader();
+                f.node = l != nullptr ? l->get_node_id() : 1;
+                _last_aimed = f.node;
+            }
+        }
+        if (f.kind == Fault::Kind::cut_one_way && f.other == 0) {
+            for (std::uint64_t o = 1; o <= 3; ++o) {
+                if (o != f.node) {
+                    cut(f.node, o);
+                }
+            }
+            return;
+        }
+        _fault_log.push_back(describe(f));
+        switch (f.kind) {
+            case Fault::Kind::crash:
+                restart(f.node, f.power_loss);
+                break;
+            case Fault::Kind::stop:
+                if (!_live[f.node - 1]) {
+                    break;
+                }
+                _cluster.crash(f.node);
+                ++_fronts[f.node - 1].incarnation;
+                _fronts[f.node - 1].reconciling = false;
+                _live[f.node - 1] = false;
+                if (f.power_loss) {
+                    _cluster.members[f.node - 1].files.crash(_rng());
+                }
+                break;
+            case Fault::Kind::start:
+                if (!_live[f.node - 1]) {
+                    start(f.node);
+                }
+                break;
+            case Fault::Kind::isolate:
+                for (std::uint64_t o = 1; o <= 3; ++o) {
+                    if (o != f.node) {
+                        cut(f.node, o);
+                        cut(o, f.node);
+                    }
+                }
+                break;
+            case Fault::Kind::cut_one_way:
+                cut(f.node, f.other);
+                break;
+            case Fault::Kind::lossy:
+                _cluster.sim.add_edge(krg::name(f.node), krg::name(f.other),
+                                      network_simulator::NetworkEdge{5ms, 0.8});
+                _cluster.sim.add_edge(krg::name(f.other), krg::name(f.node),
+                                      network_simulator::NetworkEdge{3ms, 0.9});
+                break;
+            case Fault::Kind::cut_initiator:
+                _initiator_link[f.node - 1] = false;
+                break;
+            case Fault::Kind::heal:
+                heal_links();
+                break;
+        }
+    }
+
+    [[nodiscard]] auto describe(const Fault& f) const -> std::string {
+        static constexpr std::array<const char*, 8> names = {
+            "crash", "isolate", "cut_one_way", "lossy", "heal", "stop", "start", "cut_initiator"};
+        std::ostringstream os;
+        os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
+           << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
+        if (f.kind == Fault::Kind::cut_one_way || f.kind == Fault::Kind::lossy) {
+            os << "->" << f.other;
+        }
+        if (f.power_loss) {
+            os << " power_loss";
+        }
+        return os.str();
+    }
+
+    auto cut(std::uint64_t a, std::uint64_t b) -> void {
+        _cluster.sim.remove_edge(krg::name(a), krg::name(b));
+        _cut.insert({a, b});
+    }
+
+    auto heal_links() -> void {
+        _cluster.heal();
+        _cut.clear();
+        _initiator_link.fill(true);
+    }
+
+    auto restart(std::uint64_t id, bool power_loss) -> void {
+        ++_fronts[id - 1].incarnation;
+        _fronts[id - 1].reconciling = false;
+        _fronts[id - 1].reconciled_term = 0;
+        _cluster.restart(id, power_loss ? std::optional<std::uint64_t>{_rng()} : std::nullopt);
+        _live[id - 1] = true;
+    }
+
+    auto start(std::uint64_t id) -> void {
+        ++_fronts[id - 1].incarnation;
+        _fronts[id - 1].reconciled_term = 0;
+        _cluster.nodes[id - 1] = _cluster.make_node(id);
+        _cluster.nodes[id - 1]->start();
+        _live[id - 1] = true;
+    }
+
+    auto heal_all() -> void {
+        heal_links();
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            if (!_live[id - 1]) {
+                start(id);
+            }
+        }
+    }
+
+    // ── setup and the end of a run ────────────────────────────────────────
+
+    auto commit_layout() -> void {
+        krg::node_t* l = nullptr;
+        BOOST_REQUIRE(krg::wait_until([&] {
+            step();
+            l = _cluster.leader();
+            return l != nullptr;
+        }));
+        kh::GroupCommand c;
+        c.kind = kh::CommandKind::layout;
+        c.payload = khold_test::frame(_layout);
+        BOOST_REQUIRE(_cluster.submit(*l, kh::encode_command(c)));
+        BOOST_REQUIRE(krg::wait_until([&] {
+            step();
+            for (std::uint64_t id = 1; id <= 3; ++id) {
+                if (group(id) == nullptr || group(id)->layout_epoch() != layout_epoch) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+    }
+
+    // Every member up and linked, one leader that has reconciled, both
+    // data replicas applied to the leader's commit and nothing suspect.
+    auto quiesce() -> void {
+        const bool settled = krg::wait_until(
+            [&] {
+                step();
+                auto* l = _cluster.leader();
+                if (l == nullptr || l->get_node_id() == krg::witness_id) {
+                    return false;
+                }
+                const auto id = l->get_node_id();
+                if (_fronts[id - 1].reconciled_term != l->get_current_term() ||
+                    _fronts[id - 1].reconciling) {
+                    return false;
+                }
+                // Both data replicas hold the leader's whole log and have
+                // applied all of it: comparing apply marks alone passed
+                // while the leader still had uncommitted entries that the
+                // other replica, slow to come back after a long partition
+                // (Raft's retry backoff), had not received. (The apply
+                // mark counts group commands only, so "nothing pending"
+                // comes from the read gate over the whole column.)
+                const auto other = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
+                const auto n = group(id)->geometry()->column_blocks();
+                const auto idle = [&](std::uint64_t m) {
+                    return group(m)->read_gate(0, n).wait_for_index == 0;
+                };
+                return group(id)->suspect().empty() && group(other)->suspect().empty() &&
+                       group(krg::witness_id)->suspect().empty() &&
+                       _cluster.log_tail(other) == _cluster.log_tail(id) &&
+                       group(other)->apply_mark() == group(id)->apply_mark() && idle(id) &&
+                       idle(other);
+            },
+            15s);
+        BOOST_REQUIRE_MESSAGE(settled, "the group did not quiesce after healing");
+    }
+
+    // One read of every block after the faults: lost acknowledged writes
+    // show here, as reads that return something older.
+    auto final_reads() -> void {
+        for (std::uint64_t lba = 0; lba < _p.blocks; lba += unit_blocks) {
+            for (std::uint64_t at = lba; at < lba + unit_blocks; at += 4) {
+                auto& g = _guests_state.front();
+                BOOST_REQUIRE(!g.busy);
+                Op op;
+                op.id = _next_op++;
+                op.write = false;
+                op.lba = at;
+                op.blocks = 4;
+                op.invoked = clock_type::now();
+                g.busy = true;
+                g.op = op.id;
+                g.data.assign(std::size_t{4} * bs, std::byte{0});
+                _ops[op.id] = std::move(op);
+                send(0);
+                drain(_p.op_deadline + 500ms);
+                BOOST_REQUIRE_MESSAGE(
+                    _ops.at(g.op).ok,
+                    "seed " << _p.seed << ": the final read at " << at << " failed; last status "
+                            << (g.last_status ? static_cast<int>(*g.last_status) : -1)
+                            << ", target " << g.target << ", leader "
+                            << (_cluster.leader() ? _cluster.leader()->get_node_id() : 0));
+            }
+        }
+    }
+
+    auto check() -> void {
+        LinearizabilityChecker checker;
+        for (const auto& [_, op] : _ops) {
+            checker.add(op);
+        }
+        const auto bad = checker.check();
+        BOOST_REQUIRE_MESSAGE(!bad, "seed " << _p.seed << ": " << bad.value_or(""));
+
+        // The data replicas hold the same bytes, every block.
+        const auto geo = group(1)->geometry();
+        BOOST_REQUIRE(geo.has_value());
+        const auto n = geo->column_blocks();
+        Bytes a(n * bs);
+        Bytes b(n * bs);
+        std::vector<std::uint32_t> ca(n);
+        std::vector<std::uint32_t> cb(n);
+        auto ra = group(1)->read(0, a, ca);
+        auto rb = group(2)->read(0, b, cb);
+        BOOST_REQUIRE(ra.has_value() && rb.has_value());
+        BOOST_CHECK_MESSAGE(ra->empty() && rb->empty(), "seed " << _p.seed << ": bad blocks");
+        for (std::uint64_t blk = 0; blk < n; ++blk) {
+            const auto x = std::span{a}.subspan(blk * bs, bs);
+            const auto y = std::span{b}.subspan(blk * bs, bs);
+            BOOST_CHECK_MESSAGE(std::ranges::equal(x, y), "seed " << _p.seed
+                                                                  << ": replicas differ at block "
+                                                                  << blk << diagnose(blk));
+        }
+    }
+
+    // Everything that explains a column block: each member's store copy,
+    // apply mark, log tail and the log entries that touch it, and the
+    // faults of the run. Only built for a failure.
+    auto diagnose(std::uint64_t blk) -> std::string {
+        const auto geo = group(1)->geometry();
+        const auto vol = geo->to_volume(blk);
+        std::ostringstream os;
+        os << " (volume block " << vol << ")";
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            auto* g = group(id);
+            if (g == nullptr) {
+                continue;
+            }
+            const auto tail = _cluster.log_tail(id);
+            os << "\n  member " << id << ": apply mark " << g->apply_mark() << ", log tail "
+               << tail.first << "@" << tail.second;
+            if (!g->is_witness()) {
+                Bytes block(bs);
+                std::vector<std::uint32_t> crc(1);
+                auto r = g->read(blk, block, crc);
+                const auto w = writer_of(block, vol);
+                os << ", store holds op " << (w ? std::to_string(*w) : "?") << " crc " << crc[0]
+                   << (r && !r->empty() ? " (bad)" : "");
+            }
+            auto& log = *_cluster.members[id - 1].log;
+            const std::lock_guard lock(log.mu);
+            const auto last = log.state.get_last_log_index();
+            for (auto i = krg::seed_index + 1; i <= last; ++i) {
+                auto e = log.state.get_log_entry(i);
+                if (!e || e->type() != kythira::entry_type::normal) {
+                    continue;
+                }
+                auto c = kh::decode_command(e->command(), bs);
+                if (!c || !c->touches_blocks() || blk < c->lba || blk >= c->lba + c->blocks) {
+                    continue;
+                }
+                const auto at = blk - c->lba;
+                os << "\n    " << i << "@" << e->term() << " kind " << static_cast<int>(c->kind)
+                   << " flags " << c->flags;
+                if (at < c->crcs.size()) {
+                    os << " crc " << c->crcs[at];
+                }
+                if (!c->is_descriptor() && c->carries_blocks() &&
+                    c->payload.size() >= (at + 1) * bs) {
+                    const auto w = writer_of(std::span{c->payload}.subspan(at * bs, bs), vol);
+                    os << " op " << (w ? std::to_string(*w) : "?");
+                }
+            }
+        }
+        os << "\n  faults:";
+        for (const auto& f : _fault_log) {
+            os << " [" << f << "]";
+        }
+        return os.str();
+    }
+
+    std::shared_ptr<Inbox> _inbox{std::make_shared<Inbox>()};
+    Params _p;
+    std::mt19937_64 _rng;
+    krg::cluster _cluster;
+    proto::VolumeLayout _layout;
+    std::vector<Front> _fronts;
+    std::array<bool, 3> _live{};
+    std::array<bool, 3> _initiator_link{};
+    std::set<std::pair<std::uint64_t, std::uint64_t>> _cut;
+    std::vector<Guest> _guests_state;
+    std::map<std::uint64_t, Op> _ops;
+    std::map<std::uint64_t, std::size_t> _op_guest;
+    std::map<std::uint64_t, std::size_t> _block_ops;  // workload ops per volume block
+    std::uint64_t _next_op{1};
+    std::uint64_t _attempts{0};
+    std::uint64_t _last_aimed{0};
+    std::vector<std::function<void()>> _deferred;
+    std::vector<std::string> _fault_log;
+    clock_type::time_point _t0{};
+    Outcome _out;
+};
+
+}  // namespace khold_sim

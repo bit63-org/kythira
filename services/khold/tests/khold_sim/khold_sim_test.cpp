@@ -1,0 +1,170 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// khold_sim (.kiro/specs/khold-block-service/ task 8, Requirements 20.1
+// and 20.2): seeded runs of one stripe group under a reference initiator
+// and random faults, and the named failure cases of design "Failure cases"
+// that this stage of khold can run. Every run checks per-block
+// linearizability (Wing-Gong), no lost acknowledged write (the final reads
+// are part of the history), that no two members hold read leases at once,
+// and that the data replicas converge once healed.
+//
+// KYTHIRA_KHOLD_SIM_SEEDS sets how many random seeds run (default 200,
+// about 2 s each); KYTHIRA_KHOLD_SIM_FIRST_SEED where they start, to repeat
+// one. See khold_sim.hpp for what is simulated and what is not yet.
+#define BOOST_TEST_MODULE khold_sim_test
+#include <boost/test/unit_test.hpp>
+
+#include "khold_sim.hpp"
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <folly/init/Init.h>
+#endif
+
+#include <cstdint>
+#include <cstdlib>
+#include <optional>
+#include <string>
+
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+struct FollyInitFixture {
+    FollyInitFixture() {
+        int argc = 1;
+        char* argv0[] = {const_cast<char*>("khold_sim_test"), nullptr};
+        char** argv = argv0;
+        _init = std::make_unique<folly::Init>(&argc, &argv);
+    }
+    std::unique_ptr<folly::Init> _init;
+};
+BOOST_GLOBAL_FIXTURE(FollyInitFixture);
+#endif
+
+using namespace khold_sim;
+using K = Fault::Kind;
+
+namespace {
+
+auto env_number(const char* name) -> std::optional<std::uint64_t> {
+    const char* v = std::getenv(name);  // NOLINT(concurrency-mt-unsafe): read before threads
+    if (v == nullptr || *v == '\0') {
+        return std::nullopt;
+    }
+    return std::stoull(v);
+}
+
+constexpr std::uint64_t default_seeds = 200;
+constexpr std::uint64_t first_named_seed = 1'000'000;
+
+auto quiet(std::uint64_t seed) -> Params {
+    Params p;
+    p.seed = seed;
+    p.fault_every = std::nullopt;
+    p.workload = 1500ms;
+    return p;
+}
+
+// The current leader's id, read from a fresh world before the schedule
+// runs: the named cases aim at whoever leads when they fire, so they name
+// node 0 and let the world pick (see `aim`).
+constexpr std::uint64_t leader = 0;
+
+auto at(std::chrono::milliseconds t, Fault f) -> std::pair<clock_type::duration, Fault> {
+    return {t, f};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_quiet_run_is_linearizable, *boost::unit_test::timeout(120)) {
+    World w{quiet(first_named_seed)};
+    const auto out = w.run();
+    BOOST_TEST_MESSAGE("quiet: " << out.ops << " ops, " << out.acked_writes << " writes acked");
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+    BOOST_CHECK_GT(out.ok_reads, 10U);
+}
+
+// Design "Failure cases", the rows this stage of khold can run.
+
+BOOST_AUTO_TEST_CASE(leader_crash, *boost::unit_test::timeout(120)) {
+    for (const bool power_loss : {false, true}) {
+        auto p = quiet(first_named_seed + 1 + static_cast<std::uint64_t>(power_loss));
+        p.schedule = {at(400ms, {.kind = K::crash, .node = leader, .power_loss = power_loss})};
+        World w{p};
+        const auto out = w.run();
+        BOOST_CHECK_GE(out.elections, 2U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(follower_crash, *boost::unit_test::timeout(120)) {
+    auto p = quiet(first_named_seed + 3);
+    p.schedule = {at(300ms, {.kind = K::stop, .node = 2, .power_loss = true}),
+                  at(900ms, {.kind = K::start, .node = 2})};
+    World w{p};
+    (void)w.run();
+}
+
+BOOST_AUTO_TEST_CASE(witness_crash, *boost::unit_test::timeout(120)) {
+    auto p = quiet(first_named_seed + 4);
+    p.schedule = {at(300ms, {.kind = K::stop, .node = krg::witness_id}),
+                  at(1000ms, {.kind = K::start, .node = krg::witness_id})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.acked_writes, 10U);  // writes go on without the witness
+}
+
+BOOST_AUTO_TEST_CASE(all_crash, *boost::unit_test::timeout(180)) {
+    auto p = quiet(first_named_seed + 5);
+    p.schedule = {at(500ms, {.kind = K::stop, .node = 1, .power_loss = true}),
+                  at(500ms, {.kind = K::stop, .node = 2, .power_loss = true}),
+                  at(500ms, {.kind = K::stop, .node = 3, .power_loss = true}),
+                  at(800ms, {.kind = K::start, .node = 1}),
+                  at(800ms, {.kind = K::start, .node = 2}),
+                  at(800ms, {.kind = K::start, .node = 3})};
+    World w{p};
+    (void)w.run();
+}
+
+BOOST_AUTO_TEST_CASE(asymmetric_leader_cut, *boost::unit_test::timeout(120)) {
+    // The leader still reaches the initiator and hears its followers, but
+    // what it sends them is lost: it must stop serving reads at lease end
+    // and the others elect a new leader.
+    auto p = quiet(first_named_seed + 6);
+    p.schedule = {at(400ms, {.kind = K::cut_one_way, .node = leader, .other = 0})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.elections, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(no_up_to_date_replica, *boost::unit_test::timeout(180)) {
+    // The follower is cut off and falls behind (recorded lagging), then
+    // the leader stops: only the lagging replica and the witness remain,
+    // and the witness, holding entries the lagging replica lacks, refuses
+    // it. The group suspends I/O until the leader returns, and loses
+    // nothing.
+    auto p = quiet(first_named_seed + 7);
+    p.schedule = {at(200ms, {.kind = K::isolate, .node = 2}), at(700ms, {.kind = K::heal}),
+                  at(700ms, {.kind = K::stop, .node = leader, .power_loss = false}),
+                  at(1200ms, {.kind = K::start, .node = leader})};
+    World w{p};
+    (void)w.run();
+}
+
+BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
+    const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
+    const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);
+    Outcome total;
+    for (auto seed = first; seed < first + count; ++seed) {
+        Params p;
+        p.seed = seed;
+        World w{p};
+        const auto out = w.run();
+        total.ops += out.ops;
+        total.acked_writes += out.acked_writes;
+        total.faults += out.faults;
+        total.elections += out.elections;
+    }
+    BOOST_TEST_MESSAGE("random seeds " << first << ".." << first + count - 1 << ": " << total.ops
+                                       << " ops, " << total.acked_writes << " writes acked, "
+                                       << total.faults << " faults, " << total.elections
+                                       << " elections");
+    BOOST_CHECK_GT(total.acked_writes, 0U);
+}

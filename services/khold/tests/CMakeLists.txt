@@ -57,4 +57,15 @@ kythira_khold_test(khold_stripe_group_test khold_stripe_group_test.cpp)
 kythira_khold_test(khold_stripe_group_raft_test khold_stripe_group_raft_test.cpp)
 set_tests_properties(khold_stripe_group_raft_test PROPERTIES TIMEOUT 300)
 
+# Task 8, Requirements 20.1 and 20.2: the khold simulation. Three members
+# of one stripe group with read leases on, guests issuing reads and writes through the hold-wire v2 codec, and
+# seeded crashes, cuts (one-way included), lossy links and restarts; every
+# block's history must be linearizable, the data replicas must converge,
+# and at most one member may hold a lease. Seeds run on real time (the Raft
+# core has no clock seam yet), so a failure names its seed for a rerun:
+# KYTHIRA_KHOLD_SIM_SEEDS (default 200, about 2 s each) and
+# KYTHIRA_KHOLD_SIM_FIRST_SEED.
+kythira_khold_test(khold_sim_test khold_sim/khold_sim_test.cpp)
+set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
+
 kythira_scale_test_timeouts()
