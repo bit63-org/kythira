@@ -4,10 +4,11 @@
 #pragma once
 
 /// @file registry.hpp
-/// @brief The host registry: host, image, boot-node and unclaimed records,
-///        the lifecycle state machine, the never-reused `host_id`
+/// @brief The host registry: host, image, boot-node, rack and unclaimed
+///        records, the lifecycle state machine, the never-reused `host_id`
 ///        allocator, event history and tombstones
-///        (.kiro/specs/metal-host-lifecycle/ task 2, Requirements 1.1-1.6).
+///        (.kiro/specs/metal-host-lifecycle/ tasks 2 and 2b, Requirements
+///        1.1-1.7).
 ///
 /// One `registry_state_machine` is the data layer's replicated state. It
 /// satisfies `kythira::state_machine`: the registry is small (a few KB per
@@ -559,8 +560,26 @@ struct host_record {
     host_step step;
     std::int64_t created_ms = 0;
     std::vector<host_event> events;
+    /// The rack it stands in (Requirement 1.7); empty for none named. Set
+    /// by the operator, never inferred.
+    std::string rack;
 
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
+};
+
+/// Requirement 1.7: a rack and the failure domains above the host it
+/// stands for. Every field but the id is optional and operator-set.
+struct rack_record {
+    std::string id;
+    /// The network spine its top-of-rack switches uplink to.
+    std::string spine;
+    /// The power feed the rack hangs off (Requirement 17.6 names it among
+    /// the levels khold and S3 take from metal).
+    std::string power_domain;
+    std::uint64_t version = 0;
+    std::int64_t created_ms = 0;
+
+    friend auto operator==(const rack_record&, const rack_record&) -> bool = default;
 };
 
 struct image_record {
@@ -636,6 +655,9 @@ struct register_host_command {
     power_settings power;
     std::uint64_t image_id = 0;
     std::string boot_node;
+    /// Appended after the fields above (task 2b); absent in entries written
+    /// before it, which decode as none.
+    std::string rack;
 
     friend auto operator==(const register_host_command&, const register_host_command&)
         -> bool = default;
@@ -662,6 +684,8 @@ struct update_host_command {
     std::optional<power_settings> power;
     std::optional<std::uint64_t> image_id;
     std::optional<std::string> boot_node;
+    /// Empty clears it. Appended (task 2b), like `register_host_command`'s.
+    std::optional<std::string> rack;
 
     friend auto operator==(const update_host_command&, const update_host_command&)
         -> bool = default;
@@ -810,12 +834,35 @@ struct discard_unclaimed_command {
         -> bool = default;
 };
 
+/// RegisterRack. Applying the same rack again answers `existing`; a rack
+/// of that id with other fields answers `exists`.
+struct register_rack_command {
+    std::string id;
+    std::string spine;
+    std::string power_domain;
+
+    friend auto operator==(const register_rack_command&, const register_rack_command&)
+        -> bool = default;
+};
+
+/// UpdateRack: an absent field is left as it is, an empty one cleared.
+struct update_rack_command {
+    std::string id;
+    std::uint64_t expected_version = 0;
+    std::optional<std::string> spine;
+    std::optional<std::string> power_domain;
+
+    friend auto operator==(const update_rack_command&, const update_rack_command&)
+        -> bool = default;
+};
+
 using registry_operation =
     std::variant<register_host_command, update_host_command, transition_command,
                  set_certificate_command, put_image_command, delete_image_command,
                  put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
                  report_unclaimed_command, discard_unclaimed_command, set_goal_command,
-                 open_window_command, begin_step_command, step_power_command, report_step_command>;
+                 open_window_command, begin_step_command, step_power_command, report_step_command,
+                 register_rack_command, update_rack_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -917,7 +964,7 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                     .u8(static_cast<std::uint8_t>(c.kind));
                 put(w, c.identity);
                 put(w, c.power);
-                w.u64(c.image_id).str(c.boot_node);
+                w.u64(c.image_id).str(c.boot_node).str(c.rack);
             } else if constexpr (std::is_same_v<T, update_host_command>) {
                 w.u64(c.host_id).u64(c.expected_version);
                 w.boolean(c.placement.has_value());
@@ -941,6 +988,10 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.boolean(c.boot_node.has_value());
                 if (c.boot_node) {
                     w.str(*c.boot_node);
+                }
+                w.boolean(c.rack.has_value());
+                if (c.rack) {
+                    w.str(*c.rack);
                 }
             } else if constexpr (std::is_same_v<T, transition_command>) {
                 w.u64(c.host_id);
@@ -982,6 +1033,17 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.u64(c.host_id).u64(c.seq).u8(static_cast<std::uint8_t>(c.phase)).str(c.detail);
             } else if constexpr (std::is_same_v<T, report_step_command>) {
                 w.u64(c.host_id).u64(c.seq).boolean(c.ok).str(c.detail);
+            } else if constexpr (std::is_same_v<T, register_rack_command>) {
+                w.str(c.id).str(c.spine).str(c.power_domain);
+            } else if constexpr (std::is_same_v<T, update_rack_command>) {
+                w.str(c.id).u64(c.expected_version).boolean(c.spine.has_value());
+                if (c.spine) {
+                    w.str(*c.spine);
+                }
+                w.boolean(c.power_domain.has_value());
+                if (c.power_domain) {
+                    w.str(*c.power_domain);
+                }
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -1001,6 +1063,11 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.power = get_power(r);
             c.image_id = r.u64();
             c.boot_node = r.str(registry_limits::name);
+            // The operation ends the command, so a field appended later is
+            // present exactly when bytes remain.
+            if (!r.rest().empty()) {
+                c.rack = r.str(registry_limits::name);
+            }
             return c;
         }
         case 2: {
@@ -1025,6 +1092,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             }
             if (r.boolean()) {
                 c.boot_node = r.str(registry_limits::name);
+            }
+            if (!r.rest().empty() && r.boolean()) {
+                c.rack = r.str(registry_limits::name);
             }
             return c;
         }
@@ -1121,6 +1191,25 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.detail = r.str(registry_limits::reason);
             return c;
         }
+        case 17: {
+            register_rack_command c;
+            c.id = r.str(registry_limits::name);
+            c.spine = r.str(registry_limits::name);
+            c.power_domain = r.str(registry_limits::name);
+            return c;
+        }
+        case 18: {
+            update_rack_command c;
+            c.id = r.str(registry_limits::name);
+            c.expected_version = r.u64();
+            if (r.boolean()) {
+                c.spine = r.str(registry_limits::name);
+            }
+            if (r.boolean()) {
+                c.power_domain = r.str(registry_limits::name);
+            }
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -1176,9 +1265,11 @@ enum class registry_status : std::uint8_t {
     token_mismatch,
     /// The unclaimed table is full.
     full,
+    /// A rack of that id exists with different fields.
+    exists,
 };
 inline constexpr std::uint8_t last_registry_status =
-    static_cast<std::uint8_t>(registry_status::full);
+    static_cast<std::uint8_t>(registry_status::exists);
 
 struct registry_result {
     registry_status status = registry_status::ok;
@@ -1319,6 +1410,10 @@ public:
             w.raw(t.result);
             w.i64(t.at_ms);
         }
+        w.u32(static_cast<std::uint32_t>(_racks.size()));
+        for (const auto& [id, rk] : _racks) {
+            w.str(rk.id).str(rk.spine).str(rk.power_domain).u64(rk.version).i64(rk.created_ms);
+        }
         return w.take();
     }
 
@@ -1371,13 +1466,21 @@ public:
     [[nodiscard]] auto boot_nodes() const -> const std::map<std::string, boot_node_record>& {
         return _boot_nodes;
     }
+    [[nodiscard]] auto rack(const std::string& id) const -> const rack_record* {
+        auto it = _racks.find(id);
+        return it == _racks.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] auto racks() const -> const std::map<std::string, rack_record>& { return _racks; }
     [[nodiscard]] auto unclaimed() const -> const std::map<std::string, unclaimed_report>& {
         return _unclaimed;
     }
     [[nodiscard]] auto client_token_count() const noexcept -> std::size_t { return _tokens.size(); }
 
 private:
-    static constexpr std::uint8_t snapshot_version = 1;
+    /// 2 added racks (task 2b): each host's rack after its events, and the
+    /// rack section after the client tokens. Version 1 still restores.
+    static constexpr std::uint8_t snapshot_version = 2;
+    static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
     struct token_entry {
@@ -1498,6 +1601,9 @@ private:
         if (!h.boot_node.empty() && boot_node(h.boot_node) == nullptr) {
             return "no boot node " + h.boot_node;
         }
+        if (!h.rack.empty() && rack(h.rack) == nullptr) {
+            return "no rack " + h.rack;
+        }
         return std::nullopt;
     }
 
@@ -1528,6 +1634,7 @@ private:
         h.power = op.power;
         h.image_id = op.image_id;
         h.boot_node = op.boot_node;
+        h.rack = op.rack;
         if (auto f = record_fault(h)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -1604,6 +1711,12 @@ private:
         if (op.boot_node && *op.boot_node != cur.boot_node) {
             next.boot_node = *op.boot_node;
             changed.emplace_back("boot node " + (next.boot_node.empty() ? "none" : next.boot_node));
+        }
+        // Where a machine stands can change in any state: moving it is the
+        // operator's to record (Requirement 1.7).
+        if (op.rack && *op.rack != cur.rack) {
+            next.rack = *op.rack;
+            changed.emplace_back("rack " + (next.rack.empty() ? "none" : next.rack));
         }
         if (changed.empty()) {
             auto r = host_result(cur);
@@ -2099,6 +2212,79 @@ private:
         return {};
     }
 
+    [[nodiscard]] static auto domain_fault(const std::string& what, const std::string& v)
+        -> std::optional<registry_result> {
+        if (!v.empty() && !valid_node_id(v)) {
+            return fail(registry_status::invalid_parameter,
+                        "a " + what + " is lower-case letters, digits, '-' and '.'");
+        }
+        return std::nullopt;
+    }
+
+    auto apply_one(const registry_command& c, const register_rack_command& op) -> registry_result {
+        (void)c;
+        if (!valid_node_id(op.id)) {
+            return fail(registry_status::invalid_parameter,
+                        "a rack id is lower-case letters, digits, '-' and '.'");
+        }
+        if (auto f = domain_fault("spine", op.spine)) {
+            return *f;
+        }
+        if (auto f = domain_fault("power domain", op.power_domain)) {
+            return *f;
+        }
+        auto [it, inserted] = _racks.try_emplace(op.id);
+        auto& rk = it->second;
+        if (inserted) {
+            rk = {.id = op.id,
+                  .spine = op.spine,
+                  .power_domain = op.power_domain,
+                  .version = 1,
+                  .created_ms = _clock_ms};
+            return {.version = rk.version};
+        }
+        if (rk.spine == op.spine && rk.power_domain == op.power_domain) {
+            return {.version = rk.version, .existing = true};
+        }
+        auto r = fail(registry_status::exists, "rack " + op.id + " exists with other fields");
+        r.version = rk.version;
+        return r;
+    }
+
+    auto apply_one(const registry_command& c, const update_rack_command& op) -> registry_result {
+        (void)c;
+        auto it = _racks.find(op.id);
+        if (it == _racks.end()) {
+            return fail(registry_status::not_found, "no rack " + op.id);
+        }
+        auto& rk = it->second;
+        if (op.expected_version != 0 && op.expected_version != rk.version) {
+            auto r = fail(registry_status::version_mismatch,
+                          "rack is at version " + std::to_string(rk.version));
+            r.version = rk.version;
+            return r;
+        }
+        auto next = rk;
+        if (op.spine) {
+            if (auto f = domain_fault("spine", *op.spine)) {
+                return *f;
+            }
+            next.spine = *op.spine;
+        }
+        if (op.power_domain) {
+            if (auto f = domain_fault("power domain", *op.power_domain)) {
+                return *f;
+            }
+            next.power_domain = *op.power_domain;
+        }
+        if (next == rk) {
+            return {.version = rk.version, .existing = true};
+        }
+        ++next.version;
+        rk = std::move(next);
+        return {.version = rk.version};
+    }
+
     auto apply_one(const registry_command& c, const report_unclaimed_command& op)
         -> registry_result {
         (void)c;
@@ -2176,9 +2362,10 @@ private:
             detail::put_state(w, e.to);
             w.str(e.actor).str(e.detail);
         }
+        w.str(h.rack);
     }
 
-    static auto get_host(registry_codec::reader& r) -> host_record {
+    static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
         constexpr std::size_t any = static_cast<std::size_t>(1) << 24U;
         host_record h;
         h.host_id = r.u64();
@@ -2223,13 +2410,17 @@ private:
             e.detail = r.str(any);
             h.events.push_back(std::move(e));
         }
+        if (version >= 2) {
+            h.rack = r.str(registry_limits::name);
+        }
         return h;
     }
 
     auto deserialize(std::span<const std::byte> in) -> void {
         constexpr std::size_t any = static_cast<std::size_t>(1) << 24U;
         registry_codec::reader r(in);
-        if (r.u8() != snapshot_version) {
+        const auto version = r.u8();
+        if (version < first_snapshot_version || version > snapshot_version) {
             throw registry_codec_error("metal registry: unknown snapshot version");
         }
         _next_host_id = r.u64();
@@ -2238,7 +2429,7 @@ private:
         _last_prune_ms = r.i64();
         auto n = r.count(16, any);
         for (std::uint32_t i = 0; i < n; ++i) {
-            auto h = get_host(r);
+            auto h = get_host(r, version);
             if (h.host_id == 0 || h.host_id >= _next_host_id) {
                 throw registry_codec_error("metal registry: host id past the allocator");
             }
@@ -2303,6 +2494,21 @@ private:
             t.at_ms = r.i64();
             _tokens.emplace(std::move(token), std::move(t));
         }
+        if (version >= 2) {
+            n = r.count(28, any);
+            for (std::uint32_t k = 0; k < n; ++k) {
+                rack_record rk;
+                rk.id = r.str(registry_limits::name);
+                rk.spine = r.str(registry_limits::name);
+                rk.power_domain = r.str(registry_limits::name);
+                rk.version = r.u64();
+                rk.created_ms = r.i64();
+                auto id = rk.id;
+                if (!_racks.emplace(std::move(id), std::move(rk)).second) {
+                    throw registry_codec_error("metal registry: duplicate rack");
+                }
+            }
+        }
         r.expect_end("snapshot");
     }
 
@@ -2316,6 +2522,7 @@ private:
     std::map<std::string, boot_node_record> _boot_nodes;
     std::map<std::string, unclaimed_report> _unclaimed;
     std::map<std::string, token_entry> _tokens;
+    std::map<std::string, rack_record> _racks;
     // Rebuilt from _hosts on restore.
     std::map<bytes, std::uint64_t> _by_ek;
     std::map<std::string, std::uint64_t> _by_mac;

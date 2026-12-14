@@ -19,6 +19,7 @@
 
 #include <kythira/metal/registry.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -631,6 +632,110 @@ BOOST_AUTO_TEST_CASE(images_and_boot_nodes) {
     BOOST_TEST(h.run(img).id == image_id + 1);
 }
 
+// Task 2b, Requirement 1.7: racks name a spine and a power domain; a host
+// names its rack in any state, and only a rack that exists.
+BOOST_AUTO_TEST_CASE(racks_name_the_failure_domains_above_a_host) {
+    harness h;
+    BOOST_TEST((h.run(m::register_rack_command{.id = "Rack 1"}).status ==
+                m::registry_status::invalid_parameter));
+    BOOST_TEST((h.run(m::register_rack_command{.id = "r1", .spine = "Spine A"}).status ==
+                m::registry_status::invalid_parameter));
+    auto r =
+        h.run(m::register_rack_command{.id = "r1", .spine = "spine-a", .power_domain = "pdu-1"});
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(r.version == 1U);
+    r = h.run(m::register_rack_command{.id = "r1", .spine = "spine-a", .power_domain = "pdu-1"});
+    BOOST_TEST((r.ok() && r.existing && r.version == 1U));
+    BOOST_TEST((h.run(m::register_rack_command{.id = "r1", .spine = "spine-b"}).status ==
+                m::registry_status::exists));
+    BOOST_TEST(h.run(m::register_rack_command{.id = "r2"}).ok());
+
+    // A host names a rack that exists, at registration or later.
+    m::register_host_command reg;
+    reg.identity = identity_of(1);
+    reg.power = {.driver = m::power_driver::simulated};
+    reg.rack = "r9";
+    BOOST_TEST((h.run(reg).status == m::registry_status::invalid_parameter));
+    reg.rack = "r1";
+    r = h.run(reg);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    const auto id = r.id;
+    BOOST_TEST(h.sm.host(id)->rack == "r1");
+
+    // Moving the machine is recorded in any state, in its history.
+    h.walk(id, {discovered, booting, enrolling, checking, ready, in_service});
+    m::update_host_command move{.host_id = id};
+    move.rack = "r2";
+    BOOST_TEST_REQUIRE(h.run(move).ok());
+    BOOST_TEST(h.sm.host(id)->rack == "r2");
+    BOOST_TEST(h.sm.host(id)->events.back().detail == "rack r2");
+    BOOST_TEST(h.run(move).existing);
+    move.rack = "";
+    BOOST_TEST_REQUIRE(h.run(move).ok());
+    BOOST_TEST(h.sm.host(id)->rack.empty());
+
+    // The spine changes under every host in the rack at once.
+    m::update_rack_command spine{.id = "r1", .expected_version = 1};
+    spine.spine = "spine-c";
+    r = h.run(spine);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST(r.version == 2U);
+    BOOST_TEST(h.sm.rack("r1")->spine == "spine-c");
+    BOOST_TEST(h.sm.rack("r1")->power_domain == "pdu-1");
+    BOOST_TEST((h.run(spine).status == m::registry_status::version_mismatch));
+    spine.expected_version = 0;
+    BOOST_TEST(h.run(spine).existing);
+    spine.spine = "Spine";
+    BOOST_TEST((h.run(spine).status == m::registry_status::invalid_parameter));
+    BOOST_TEST((h.run(m::update_rack_command{.id = "r7"}).status == m::registry_status::not_found));
+
+    // Racks and the host's rack survive a snapshot.
+    sm_type restored;
+    restored.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((restored.get_state() == h.sm.get_state()));
+    BOOST_TEST(restored.racks().size() == 2U);
+}
+
+// Entries written before task 2b carry no rack field; they still decode,
+// as naming no rack, and a version-1 snapshot still restores.
+BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
+    m::register_host_command reg;
+    reg.identity = identity_of(1);
+    reg.power = {.driver = m::power_driver::simulated};
+    const m::registry_command c{.now_ms = 5, .actor = "me", .op = reg};
+    auto bytes = m::encode_command(c);
+    // The rack is the last field: an empty string's four length bytes.
+    bytes.resize(bytes.size() - 4);
+    BOOST_TEST((m::decode_command(bytes) == c));
+    m::update_host_command upd{.host_id = 1};
+    upd.boot_node = "bn";
+    const m::registry_command u{.now_ms = 5, .actor = "me", .op = upd};
+    bytes = m::encode_command(u);
+    bytes.resize(bytes.size() - 1);  // the absent rack's flag
+    BOOST_TEST((m::decode_command(bytes) == u));
+
+    // One host, no token, image, boot node, unclaimed report or rack: a
+    // version-2 snapshot ends with the host's empty rack and five empty
+    // counts, all zero bytes; version 1 has neither the rack nor the last
+    // count.
+    harness h;
+    const auto id = h.register_machine(1).id;
+    h.walk(id, {discovered});
+    const auto v2 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v2.size() > 24U);
+    BOOST_TEST_REQUIRE(
+        std::all_of(v2.end() - 24, v2.end(), [](std::byte b) { return b == std::byte{0}; }));
+    std::vector<std::byte> v1(v2.begin(), v2.end() - 24);
+    v1.resize(v1.size() + 16, std::byte{0});
+    v1[0] = std::byte{1};
+    sm_type old;
+    old.restore_from_snapshot(v1, h.index);
+    BOOST_TEST((old.get_state() == v2));
+    BOOST_TEST(old.host(id)->state == discovered);
+    v1[0] = std::byte{3};
+    BOOST_CHECK_THROW(old.restore_from_snapshot(v1, h.index), m::registry_codec_error);
+}
+
 BOOST_AUTO_TEST_CASE(unclaimed_reports_expire_and_are_bounded) {
     harness h;
     const auto host = h.register_machine(1).id;
@@ -709,6 +814,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                  .certificate_pin = hash_of(3)};
     reg.image_id = 4;
     reg.boot_node = "bn";
+    reg.rack = "r1";
     ops.emplace_back(reg);
     m::update_host_command upd{.host_id = 3, .expected_version = 9};
     upd.placement = m::host_placement{};
@@ -716,6 +822,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     upd.power = reg.power;
     upd.image_id = 0;
     upd.boot_node = "";
+    upd.rack = "r2";
     ops.emplace_back(upd);
     ops.emplace_back(m::update_host_command{.host_id = 1});
     ops.emplace_back(m::transition_command{.host_id = 3,
@@ -755,7 +862,13 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     ops.emplace_back(m::step_power_command{
         .host_id = 3, .seq = 2, .phase = m::power_phase::failed, .detail = "BMC timeout"});
     ops.emplace_back(m::report_step_command{.host_id = 3, .seq = 2, .ok = false, .detail = "x"});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 1);
+    ops.emplace_back(
+        m::register_rack_command{.id = "r1", .spine = "spine-a", .power_domain = "pdu-1"});
+    m::update_rack_command rk{.id = "r1", .expected_version = 3};
+    rk.spine = "spine-b";
+    ops.emplace_back(rk);
+    ops.emplace_back(m::update_rack_command{.id = "r1"});
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 2);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -768,10 +881,18 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         BOOST_TEST((m::decode_command(bytes) == c));
         // Every truncation, and seeded mutations, decode to `invalid` or
         // apply; nothing throws, and two replicas agree.
+        // The one exception: a register or update cut just before the
+        // fields task 2b appended is an entry from before them, and valid.
+        std::size_t older = bytes.size() + 1;
+        if (const auto* g = std::get_if<m::register_host_command>(&op)) {
+            older = bytes.size() - 4 - g->rack.size();
+        } else if (const auto* u = std::get_if<m::update_host_command>(&op)) {
+            older = bytes.size() - 1 - (u->rack ? 4 + u->rack->size() : 0);
+        }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
             std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));
             const auto r = m::decode_result(a.apply(t, ++index));
-            BOOST_TEST((r.status == m::registry_status::invalid));
+            BOOST_TEST(((r.status == m::registry_status::invalid) == (cut != older)));
             b.apply(t, index);
             ++invalid;
         }
@@ -825,7 +946,24 @@ public:
             c.power = {.driver = c.kind == m::host_kind::antikythera && pick(2) == 0
                                      ? m::power_driver::helm
                                      : m::power_driver::simulated};
+            if (pick(2) == 0) {
+                c.rack = rack_name();  // may not exist yet: refused then
+            }
             return c;
+        }
+        // Racks (task 2b): registered again, re-spined, and named by hosts.
+        if (roll >= 93 && roll < 97) {
+            if (pick(2) == 0) {
+                return m::register_rack_command{.id = rack_name(),
+                                                .spine = "spine-" + std::to_string(pick(2)),
+                                                .power_domain = pick(2) == 0 ? "" : "pdu-1"};
+            }
+            m::update_rack_command u{.id = rack_name()};
+            u.spine = "spine-" + std::to_string(pick(3));
+            if (const auto* rk = view.rack(u.id); rk != nullptr && pick(2) == 0) {
+                u.expected_version = rk->version;
+            }
+            return u;
         }
         const auto id = live[pick(live.size())];
         const auto& h = *view.host(id);
@@ -844,6 +982,9 @@ public:
             if (pick(5) == 0) {
                 u.identity = identity_of(1 + pick(machines));
             }
+            if (pick(3) == 0) {
+                u.rack = pick(4) == 0 ? "" : rack_name();
+            }
             return u;
         }
         if (roll < 87) {
@@ -854,7 +995,7 @@ public:
             return m::put_boot_node_command{.id = "bn-" + std::to_string(pick(2)),
                                             .certificate_fingerprint = hash_of(pick(2))};
         }
-        if (roll < 95) {
+        if (roll < 93) {
             return m::report_unclaimed_command{.mac = mac_of(1 + pick(machines * 2))};
         }
         return m::boot_node_seen_command{.id = "bn-" + std::to_string(pick(3))};
@@ -864,6 +1005,8 @@ public:
 
 private:
     static constexpr std::size_t machines = 24;
+
+    auto rack_name() -> std::string { return "r" + std::to_string(pick(4)); }
 
     auto transition(const m::host_record& h) -> m::transition_command {
         std::vector<m::host_state> targets;
@@ -1136,6 +1279,14 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
             }
             const auto ident = identity_fault(view);
             BOOST_TEST(!ident.has_value(), ident.value_or(""));
+            // A host only ever names a rack that exists, and some do.
+            std::size_t racked = 0;
+            for (const auto& [id, h] : view.hosts()) {
+                BOOST_TEST((h.rack.empty() || view.rack(h.rack) != nullptr));
+                racked += h.rack.empty() ? 0 : 1;
+            }
+            BOOST_TEST(racked > 0U);
+            BOOST_TEST(!view.racks().empty());
         }
     }
 
