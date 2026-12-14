@@ -217,9 +217,17 @@ struct layout_cluster : process_cluster {
     }
 };
 
-/// Members 4-6 are data-only nodes.
+/// Members 4-6 are data-only nodes. Members 1-3 take their seats back
+/// after running without the data role, so every data node lists them
+/// (doc/kms.md, "Moving between layouts", step 1): member 1 restarts as a
+/// data node before members 2 and 3 do, and must still reach either once
+/// it leads the catalog.
 struct data_move_cluster : layout_cluster {
-    data_move_cluster() : layout_cluster({"data", "data", "data"}) {}
+    data_move_cluster() : layout_cluster({"data", "data", "data"}) {
+        for (std::size_t i = 0; i < 3; ++i) {
+            spec(i).listed_as_data = true;
+        }
+    }
 };
 
 /// Member 4 is a gateway alone.

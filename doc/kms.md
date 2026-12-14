@@ -44,9 +44,14 @@ says otherwise (`.kiro/specs/kms-independent-layers/`):
 | `data` | a catalog replica and vote, the members' forwarding routes, the catalog API for front ends without a replica | the catalog (key metadata, no key material) |
 
 - `KYTHIRA_KMS_API_URLS` lists the catalog members, the data nodes, and a
-  node is listed exactly when it runs `data`. A front end without `data`
-  reads and proposes through those URLs, failing over between them, and
-  opens no Raft group.
+  node is listed exactly when it runs `data`. A data node may also list
+  nodes that will take a catalog seat later (see "Moving between
+  layouts"), with `KYTHIRA_KMS_VOTERS` set, since the founding voters
+  default to every listed node. It forwards reads and writes to the
+  catalog's leader by these URLs, so it serves nothing while an unlisted
+  node leads, and logs `is not in KYTHIRA_KMS_API_URLS` when that
+  happens. A front end without `data` reads and proposes through those
+  URLs, failing over between them, and opens no Raft group.
 - A data node admits the front ends whose certificate identities are in
   `KYTHIRA_KMS_PEER_IDENTITIES`, alongside the members.
 - A node without `front_end` refuses a PIN file and never loads a PKCS#11
