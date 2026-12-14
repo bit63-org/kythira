@@ -26,14 +26,18 @@
 #include <raft/memory_kv_engine.hpp>
 #include <raft/persistent_state_machine.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,6 +49,71 @@ namespace kythira::s3 {
 class metadata_unavailable : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+/// How long a proposal may still be submitted to the index group
+/// (Requirement 16.4).
+///
+/// A proposal that a hop gave up on (a call that timed out, a connection
+/// that dropped, an answer lost on the way back) may still be running on
+/// the node it reached, and a node that is slow to submit it would put it
+/// in the log after every write acknowledged in the meantime: once the
+/// caller has retried and gone on, that late entry overwrites the newer
+/// ones, and a read after an acknowledged write sees an older version.
+/// So every proposal carries a deadline, `budget` after the front end
+/// started it, on the front end's wall clock: no node submits it after the
+/// deadline, and a caller that does not know whether a hop submitted it
+/// reports the failure only once `clock_skew` more has passed, when no
+/// node, its clock up to `clock_skew` behind, can still submit it. An entry
+/// submitted in time commits in log order, before anything the caller
+/// writes next, so only the submission needs the bound, not the commit.
+struct proposal_timing {
+    std::chrono::milliseconds budget{10'000};
+    /// How far apart two nodes' wall clocks may be (the sweeper's
+    /// allowance, `chunk_clock_skew_ms`).
+    std::chrono::milliseconds clock_skew{chunk_clock_skew_ms};
+    /// Wall clock in Unix milliseconds; empty means the system clock.
+    std::function<std::uint64_t()> now_ms;
+
+    [[nodiscard]] auto now() const -> std::uint64_t {
+        if (now_ms) {
+            return now_ms();
+        }
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    /// A new proposal's deadline.
+    [[nodiscard]] auto deadline() const -> std::uint64_t {
+        return now() + static_cast<std::uint64_t>(budget.count());
+    }
+
+    /// Whether a proposal with this deadline may no longer be submitted;
+    /// 0 is no deadline (a sender that predates them).
+    [[nodiscard]] auto expired(std::uint64_t deadline_ms) const -> bool {
+        return deadline_ms != 0 && now() > deadline_ms;
+    }
+
+    /// Blocks until no node can submit a proposal with this deadline any
+    /// more.
+    void settle(std::uint64_t deadline_ms) const {
+        if (deadline_ms == 0) {
+            return;
+        }
+        const auto until = deadline_ms + static_cast<std::uint64_t>(clock_skew.count());
+        for (auto t = now(); t < until; t = now()) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds{std::min<std::uint64_t>(until - t, 50)});
+        }
+    }
+};
+
+/// A `metadata_access` that takes a proposal's deadline from its caller
+/// (`proposal_timing`) instead of starting one.
+template<typename M>
+concept deadline_propose = requires(M& m, const index_command& c, std::uint64_t deadline_ms) {
+    { m.propose_by(c, deadline_ms) } -> std::same_as<index_result>;
 };
 
 template<typename M>

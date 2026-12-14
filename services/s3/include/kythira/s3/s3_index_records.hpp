@@ -179,6 +179,8 @@ public:
     }
     /// How many bytes have been read.
     [[nodiscard]] auto position() const noexcept -> std::size_t { return _p; }
+    /// Whether every byte has been read (an optional trailing field).
+    [[nodiscard]] auto at_end() const noexcept -> bool { return _p == _in.size(); }
     void done(std::string_view what) const {
         if (_p != _in.size()) {
             throw index_format_error("s3 index: trailing bytes in " + std::string(what));
