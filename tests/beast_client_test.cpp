@@ -15,8 +15,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <optional>
 #include <random>
 #include <string>
 #include <sys/socket.h>
@@ -269,6 +272,179 @@ BOOST_AUTO_TEST_CASE(client_concurrent_rpcs_to_one_target, *boost::unit_test::ti
     BOOST_CHECK_MESSAGE(arm.failed == 0, "concurrent RPCs to one target failed ("
                                              << arm.failed << "/" << arm.attempted
                                              << "): " << arm.first_error);
+}
+
+// A Raft leader sends heartbeats from its tick, one peer after another. A
+// peer whose name has no answer yet (a container aardvark-dns does not know
+// about yet) must not hold that thread: under rootless Podman a one-second
+// cold lookup on the tick stalled leader s3-5's heartbeats and cost it the
+// leadership. The send returns at once, the heartbeat to a live peer goes
+// out and is answered while the lookup is still running, and the slow
+// peer's RPC goes ahead once its name resolves.
+namespace {
+
+struct slow_name_fixture {
+    boost::asio::io_context ioc;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work =
+        boost::asio::make_work_guard(ioc);
+    std::vector<std::thread> io_threads;
+    std::uint16_t port = reserve_loopback_port();
+    std::optional<kythira::boost_beast_server<test_transport_types>> server;
+    // Shared with the stand-in lookup, which runs on a detached thread that
+    // can outlive the fixture (the destructor test leaves one sleeping).
+    std::shared_ptr<std::atomic<int>> slow_lookups = std::make_shared<std::atomic<int>>(0);
+    std::optional<kythira::net_resolve::testing::scoped_lookup> stand_in;
+
+    // `slow_host` resolves to the server after `delay`; anything else does
+    // not resolve.
+    slow_name_fixture(std::string slow_host, std::chrono::milliseconds delay) {
+        for (int i = 0; i < 2; ++i) {
+            io_threads.emplace_back([this] { ioc.run(); });
+        }
+        server.emplace(ioc, "127.0.0.1", port, kythira::boost_beast_server_config{},
+                       kythira::noop_metrics{});
+        server->register_append_entries_handler(
+            [](const kythira::append_entries_request<>& req) -> kythira::append_entries_response<> {
+                kythira::append_entries_response<> resp{};
+                resp._term = req.term();
+                resp._success = true;
+                return resp;
+            });
+        server->start();
+        stand_in.emplace([lookups = slow_lookups, slow_host = std::move(slow_host), delay](
+                             const std::string& host, const std::string& service,
+                             int socktype) -> kythira::net_resolve::lookup_outcome {
+            if (host != slow_host) {
+                return {std::nullopt, false};
+            }
+            ++*lookups;
+            std::this_thread::sleep_for(delay);
+            return {kythira::net_resolve::detail::run_getaddrinfo("127.0.0.1", service, socktype,
+                                                                  AI_NUMERICHOST)
+                        .addresses,
+                    false};
+        });
+    }
+
+    ~slow_name_fixture() {
+        stand_in.reset();
+        server->stop();
+        work.reset();
+        ioc.stop();
+        for (auto& t : io_threads) {
+            t.join();
+        }
+    }
+
+    [[nodiscard]] auto url(const std::string& host) const -> std::string {
+        return "http://" + host + ":" + std::to_string(port);
+    }
+};
+
+auto heartbeat(std::uint64_t term) -> kythira::append_entries_request<> {
+    kythira::append_entries_request<> req{};
+    req._term = term;
+    req._leader_id = 9;
+    return req;
+}
+
+// Whether waiting for `f` ends in an exception.
+template<typename Future> auto fails(Future f) -> bool {
+    try {
+        (void)std::move(f).get();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+auto ms_since(std::chrono::steady_clock::time_point start) -> long long {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 start)
+        .count();
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(client_cold_name_does_not_delay_other_heartbeats,
+                     *boost::unit_test::timeout(60)) {
+    slow_name_fixture f("slow-peer.kythira.test", std::chrono::milliseconds{600});
+    std::unordered_map<std::uint64_t, std::string> urls{{1, f.url("127.0.0.1")},
+                                                        {2, f.url("slow-peer.kythira.test")}};
+    kythira::boost_beast_client<test_transport_types> client(
+        f.ioc, urls, kythira::boost_beast_client_config{}, kythira::noop_metrics{});
+
+    // Warm the live peer's connection, as a running leader's would be.
+    BOOST_REQUIRE(std::move(client.send_append_entries(1, heartbeat(1), std::chrono::seconds{5}))
+                      .get()
+                      .success());
+
+    // One tick: the cold peer first, then the live one, from one thread.
+    const auto tick = std::chrono::steady_clock::now();
+    auto to_slow = client.send_append_entries(2, heartbeat(2), std::chrono::seconds{5});
+    const auto slow_send_ms = ms_since(tick);
+    auto to_live = client.send_append_entries(1, heartbeat(3), std::chrono::seconds{5});
+    const auto live = std::move(to_live).get();
+    const auto live_answered_ms = ms_since(tick);
+
+    BOOST_TEST_MESSAGE("send to the cold peer returned after "
+                       << slow_send_ms << " ms; live heartbeat answered after " << live_answered_ms
+                       << " ms");
+    BOOST_CHECK_LT(slow_send_ms, 100);
+    BOOST_CHECK(live.success());
+    BOOST_CHECK_EQUAL(live.term(), 3u);
+    // Answered while the 600 ms lookup was still running.
+    BOOST_CHECK_LT(live_answered_ms, 400);
+
+    // The cold peer's RPC went ahead from the lookup's completion.
+    const auto slow = std::move(to_slow).get();
+    BOOST_CHECK(slow.success());
+    BOOST_CHECK_EQUAL(slow.term(), 2u);
+    BOOST_CHECK_GE(ms_since(tick), 500);
+    BOOST_CHECK_EQUAL(f.slow_lookups->load(), 1);
+}
+
+// A lookup slower than the resolver's cold-wait cap fails the RPC at the
+// cap, without the caller ever waiting, and the next RPC after the lookup
+// finishes goes through. The client's destructor does not wait for DNS.
+BOOST_AUTO_TEST_CASE(client_name_slower_than_the_cap_fails_without_blocking,
+                     *boost::unit_test::timeout(60)) {
+    slow_name_fixture f("slower-peer.kythira.test", std::chrono::milliseconds{2500});
+    std::unordered_map<std::uint64_t, std::string> urls{{2, f.url("slower-peer.kythira.test")}};
+    kythira::boost_beast_client<test_transport_types> client(
+        f.ioc, urls, kythira::boost_beast_client_config{}, kythira::noop_metrics{});
+
+    const auto start = std::chrono::steady_clock::now();
+    auto first = client.send_append_entries(2, heartbeat(1), std::chrono::seconds{5});
+    BOOST_CHECK_LT(ms_since(start), 100);
+    const bool first_failed = fails(std::move(first));
+    BOOST_CHECK(first_failed);
+    const auto failed_ms = ms_since(start);
+    BOOST_TEST_MESSAGE("RPC failed after " << failed_ms << " ms");
+    BOOST_CHECK_GE(failed_ms, 900);
+    BOOST_CHECK_LT(failed_ms, 2000);
+
+    // Once the lookup is done the name answers at once.
+    std::this_thread::sleep_for(std::chrono::milliseconds{2000});
+    auto second =
+        std::move(client.send_append_entries(2, heartbeat(2), std::chrono::seconds{5})).get();
+    BOOST_CHECK(second.success());
+    BOOST_CHECK_EQUAL(f.slow_lookups->load(), 1);
+}
+
+// Destroying a client with an RPC still waiting for a name fails that RPC
+// at once instead of waiting for DNS.
+BOOST_AUTO_TEST_CASE(client_destructor_does_not_wait_for_a_name, *boost::unit_test::timeout(60)) {
+    slow_name_fixture f("stuck-peer.kythira.test", std::chrono::milliseconds{3000});
+    std::unordered_map<std::uint64_t, std::string> urls{{2, f.url("stuck-peer.kythira.test")}};
+    std::optional<kythira::boost_beast_client<test_transport_types>> client;
+    client.emplace(f.ioc, urls, kythira::boost_beast_client_config{}, kythira::noop_metrics{});
+    auto pending = client->send_append_entries(2, heartbeat(1), std::chrono::seconds{30});
+    const auto start = std::chrono::steady_clock::now();
+    client.reset();
+    BOOST_CHECK_LT(ms_since(start), 500);
+    const bool pending_failed = fails(std::move(pending));
+    BOOST_CHECK(pending_failed);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

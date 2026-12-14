@@ -14,7 +14,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -232,6 +234,101 @@ BOOST_AUTO_TEST_CASE(a_cold_name_waits_no_longer_than_the_cap) {
     BOOST_CHECK_GE(waited.count(), 100);
     BOOST_CHECK_LT(waited.count(), 1000);
     BOOST_CHECK_EQUAL(runs.load(), 1);
+}
+
+// A Raft leader resolves from its tick, where even the one-second cold wait
+// is a second with no heartbeats sent. resolve_or_notify_using() never
+// waits: a cold name comes back pending at once, the callback runs when the
+// lookup finishes, and the next call has the answer.
+BOOST_AUTO_TEST_CASE(a_cold_name_is_pending_and_notifies_when_resolved) {
+    std::atomic<int> runs{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool notified = false;
+    auto lookup = [&runs] {
+        ++runs;
+        std::this_thread::sleep_for(300ms);
+        return found(address(4242));
+    };
+    auto start = clock_type::now();
+    auto first = nr::resolve_or_notify_using("notify-cold", lookup, [&] {
+        std::lock_guard lock(mu);
+        notified = true;
+        cv.notify_all();
+    });
+    BOOST_CHECK_LT(elapsed_since(start).count(), 100);
+    BOOST_CHECK(first.pending);
+    BOOST_CHECK(!first.addresses.has_value());
+    {
+        std::unique_lock lock(mu);
+        BOOST_REQUIRE(cv.wait_for(lock, 5s, [&] { return notified; }));
+    }
+    auto second = nr::resolve_or_notify_using("notify-cold", lookup, {});
+    BOOST_CHECK(!second.pending);
+    BOOST_REQUIRE(second.addresses.has_value());
+    BOOST_CHECK_EQUAL(port_of(second.addresses->front()), 4242);
+    BOOST_CHECK_EQUAL(runs.load(), 1);
+}
+
+// Every caller of a name in flight is told, not just the one that started
+// the lookup, and each comes back at once.
+BOOST_AUTO_TEST_CASE(every_pending_caller_is_notified) {
+    std::atomic<int> runs{0};
+    std::atomic<int> notified{0};
+    auto lookup = [&runs] {
+        ++runs;
+        std::this_thread::sleep_for(200ms);
+        return found(address(4243));
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto start = clock_type::now();
+        auto r = nr::resolve_or_notify_using("notify-shared", lookup, [&] { ++notified; });
+        BOOST_CHECK_LT(elapsed_since(start).count(), 100);
+        BOOST_CHECK(r.pending);
+    }
+    for (int i = 0; i < 100 && notified.load() < 3; ++i) {
+        std::this_thread::sleep_for(20ms);
+    }
+    BOOST_CHECK_EQUAL(notified.load(), 3);
+    BOOST_CHECK_EQUAL(runs.load(), 1);
+}
+
+// A name with an answer is not pending and never calls back, even when the
+// answer is old enough to be refreshed in the background.
+BOOST_AUTO_TEST_CASE(a_known_name_answers_without_a_callback) {
+    std::atomic<int> runs{0};
+    std::atomic<int> notified{0};
+    auto lookup = [&runs] {
+        ++runs;
+        return found(address(4244));
+    };
+    BOOST_REQUIRE(nr::resolve_using("notify-known", 2s, lookup).has_value());
+    auto r = nr::resolve_or_notify_using("notify-known", lookup, [&] { ++notified; }, 0ms);
+    BOOST_CHECK(!r.pending);
+    BOOST_REQUIRE(r.addresses.has_value());
+    BOOST_CHECK_EQUAL(port_of(r.addresses->front()), 4244);
+    std::this_thread::sleep_for(100ms);  // the background refresh
+    BOOST_CHECK_EQUAL(notified.load(), 0);
+    BOOST_CHECK_EQUAL(runs.load(), 2);
+}
+
+// resolve() and resolve_or_notify() go through a test's stand-in lookup
+// while one is installed, and back to getaddrinfo() after.
+BOOST_AUTO_TEST_CASE(a_scoped_lookup_stands_in_for_getaddrinfo) {
+    {
+        nr::testing::scoped_lookup stand_in(
+            [](const std::string& host, const std::string& service, int) -> nr::lookup_outcome {
+                if (host == "stand-in.kythira.test" && service == "4245") {
+                    return found(address(4245));
+                }
+                return {std::nullopt, false};
+            });
+        auto r = nr::resolve("stand-in.kythira.test", "4245", SOCK_STREAM, 2s);
+        BOOST_REQUIRE(r.has_value());
+        BOOST_CHECK_EQUAL(port_of(r->front()), 4245);
+    }
+    auto r = nr::resolve("localhost", "4246", SOCK_STREAM, 2s);
+    BOOST_CHECK(r.has_value());
 }
 
 // Podman gives a restarted container a new address. Once the dialler has

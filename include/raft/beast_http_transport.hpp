@@ -900,13 +900,18 @@ private:
 
     /// @brief Where a target lives, resolved for each new connection.
     ///
-    /// Resolution runs on the RPC's calling thread but outside `_mutex`, and
-    /// is bounded by the RPC's timeout (net_resolve::resolve()): a peer whose
-    /// name takes seconds to fail, as a stopped container's does under
-    /// rootless Podman, used to hold `_mutex` for that long and stall every
-    /// RPC to every other peer behind it. The resolver remembers each answer
-    /// and refreshes it in the background, so this client keeps no cache of
-    /// its own: one here outlived a peer that restarted at a new address.
+    /// Resolution never waits on the RPC's calling thread
+    /// (net_resolve::resolve_or_notify()). That thread is often a Raft
+    /// tick: a leader that resolved a cold name there, bounded by the
+    /// resolver's one-second cold wait, sent nobody a heartbeat for that
+    /// second, and under rootless Podman's aardvark-dns that was enough to
+    /// lose the leadership. `send_rpc` instead waits for a cold name off the
+    /// calling thread (`wait_for_name`) and carries on from the lookup's
+    /// completion. Before that, resolution held `_mutex` for as long as a
+    /// stopped container's name took to fail and stalled every RPC to every
+    /// other peer behind it. The resolver remembers each answer and
+    /// refreshes it in the background, so this client keeps no cache of its
+    /// own: one here outlived a peer that restarted at a new address.
     struct resolved_target {
         /// Every address the target's host resolved to, tried in order.
         std::vector<net::ip::tcp::endpoint> endpoints;
@@ -1021,6 +1026,23 @@ private:
     /// connection — absent from `_idle_connections` by definition — is closed
     /// too, which is what makes the drain below terminate.
     std::vector<std::weak_ptr<beast_detail::beast_connection>> _all_connections;
+    /// Whether the client is still alive, for an RPC that resumes after a
+    /// name wait. Such a continuation cannot hold an in_flight_guard while
+    /// it waits: a future backend that runs continuations lazily (stdexec)
+    /// keeps it, and the guard with it, until the caller waits on the
+    /// future, which a caller destroying the client may never do, and the
+    /// destructor's drain then never ends. The continuation instead takes a
+    /// guard under `mu` only if `client` is still set, and the destructor
+    /// clears it before it drains.
+    struct lifetime_token {
+        std::mutex mu;
+        boost_beast_client* client{nullptr};
+    };
+    std::shared_ptr<lifetime_token> _lifetime = std::make_shared<lifetime_token>();
+    struct name_wait;
+    /// RPCs waiting for a cold name, weakly: the destructor fails them so
+    /// its drain does not wait for DNS.
+    std::vector<std::weak_ptr<name_wait>> _name_waits;
     std::uint64_t _tls_generation{0};
     std::jthread _auto_reload_thread;
     std::filesystem::file_time_type _last_reloaded_cert_mtime{};
@@ -1053,19 +1075,59 @@ private:
     /// dangling-reference crash — the old signature returned
     /// `pooled_connection&`, and any concurrent teardown erased the map node
     /// underneath it.
-    auto acquire_connection(const NodeId& target, std::chrono::milliseconds timeout)
-        -> pooled_connection;
+    auto acquire_connection(const NodeId& target) -> pooled_connection;
     /// @brief Return a leased connection. Pooled only when `reusable` and the
     /// TLS generation still matches; dropped otherwise.
     auto release_connection(const NodeId& target, pooled_connection conn, bool reusable) -> void;
     /// @brief Build a fresh connection to `target`. Caller must NOT hold
-    /// `_mutex`: resolving the target can block for up to `timeout`.
-    auto make_connection(const NodeId& target, std::chrono::milliseconds timeout)
-        -> pooled_connection;
+    /// `_mutex`.
+    auto make_connection(const NodeId& target) -> pooled_connection;
 
-    /// @brief Where `target` lives, resolved within `timeout` and without
-    /// `_mutex`. Throws when the name does not resolve in time.
-    auto resolve_target(const NodeId& target, std::chrono::milliseconds timeout) -> resolved_target;
+    /// @brief Where `target` lives, from what the resolver can say without
+    /// waiting. Throws when the name does not resolve, or has no answer yet
+    /// (`wait_for_name` is how `send_rpc` avoids that).
+    auto resolve_target(const NodeId& target) -> resolved_target;
+
+    /// @brief Whether `_idle_connections` holds a connection for `target`,
+    /// which an RPC can use without resolving anything.
+    auto has_idle_connection(const NodeId& target) const -> bool;
+
+    /// @brief One RPC waiting, off its caller's thread, for a cold name.
+    ///
+    /// Finished exactly once, by whichever comes first: the lookup (from
+    /// its own thread), a timer on `_ioc` at the resolver's cold-wait cap
+    /// or the RPC's timeout, or the destructor. None of them touches the
+    /// client, so a late one is harmless.
+    struct name_wait {
+        std::mutex mu;
+        bool done{false};
+        kythira::promise_default<kythira::unit> promise;
+        std::optional<net::steady_timer> timer;
+
+        /// Fulfils `promise` (with `error` when non-null) unless already
+        /// done. Runs the RPC's continuation on the calling thread.
+        auto finish(std::exception_ptr error) -> void {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (done) {
+                    return;
+                }
+                done = true;
+            }
+            if (error) {
+                promise.setException(error);
+            } else {
+                promise.setValue(kythira::unit{});
+            }
+        }
+    };
+
+    /// @brief A future that completes when `target`'s name has an answer
+    /// to collect, or `nullopt` when it has one now (or never will: an
+    /// unknown node or a name that does not resolve fails in the ordinary
+    /// path). Never waits on the calling thread.
+    auto wait_for_name(const NodeId& target, std::chrono::milliseconds timeout)
+        -> std::optional<kythira::future_default<kythira::unit>>;
 
     /// @param attempted Media types already refused by this peer for this call.
     ///        Empty on the caller's first entry; the 415 retry path re-enters
@@ -1083,10 +1145,15 @@ private:
     ///        information this function does not have. Re-deriving here silently
     ///        discarded that and walked the preference list blind; the only
     ///        symptom was one extra round trip, which nothing observed.
+    /// @param name_waited This call is the continuation of a `wait_for_name`
+    ///        wait, and goes ahead with whatever the resolver now says instead
+    ///        of waiting again: a lookup slower than the wait fails this
+    ///        attempt rather than holding it for as long as DNS takes.
     template<typename Request, typename Response>
     auto send_rpc(NodeId target, std::string_view endpoint, const Request& request,
                   std::chrono::milliseconds timeout, std::vector<std::string> attempted = {},
-                  std::string chosen_media_type = {}) -> future_template<Response>;
+                  std::string chosen_media_type = {}, bool name_waited = false)
+        -> future_template<Response>;
 };
 
 /// @brief `network_server` implementation backed by Boost.Beast's

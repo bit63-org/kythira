@@ -612,6 +612,7 @@ boost_beast_client<Types, NodeId>::boost_beast_client(
           std::make_shared<beast_detail::url_table<NodeId>>(std::move(node_id_to_url_map))),
       _config(std::move(config)),
       _metrics(std::move(metrics)) {
+    _lifetime->client = this;
     validate_certificate_files();
     if (_node_id_to_url->any_https()) {
         _ssl_ctx.emplace(build_ssl_context());
@@ -644,6 +645,31 @@ boost_beast_client<Types, NodeId>::~boost_beast_client() {
     // in_flight_guard) before letting _connections/_ssl_ctx destruct --
     // mirrors boost_beast_server::stop()'s Property 8 drain on the client
     // side.
+    // No RPC resumes from a name wait from here on (see lifetime_token);
+    // one that already resumed holds an in_flight_guard the drain waits for.
+    {
+        std::lock_guard<std::mutex> lock(_lifetime->mu);
+        _lifetime->client = nullptr;
+    }
+
+    // RPCs still waiting for a name fail now rather than when DNS answers,
+    // which the drain below would otherwise wait for. Outside _mutex: a
+    // failure runs the caller's continuations here.
+    std::vector<std::shared_ptr<name_wait>> waits;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        for (auto& weak : _name_waits) {
+            if (auto w = weak.lock()) {
+                waits.push_back(std::move(w));
+            }
+        }
+        _name_waits.clear();
+    }
+    for (auto& w : waits) {
+        w->finish(std::make_exception_ptr(
+            std::runtime_error("boost_beast_client destroyed while resolving a peer")));
+    }
+
     {
         std::lock_guard<std::mutex> lock(_mutex);
         // Through the weak registry rather than the idle pool: a connection
@@ -841,9 +867,7 @@ auto boost_beast_client<Types, NodeId>::peer_seen_handler() const
 
 template<typename Types, typename NodeId>
 requires kythira::future_default_transport_types<Types>
-auto boost_beast_client<Types, NodeId>::resolve_target(const NodeId& target,
-                                                       std::chrono::milliseconds timeout)
-    -> resolved_target {
+auto boost_beast_client<Types, NodeId>::resolve_target(const NodeId& target) -> resolved_target {
     // The table has its own lock; _mutex is not held here.
     const auto found = _node_id_to_url->find(target);
     if (!found) {
@@ -853,9 +877,15 @@ auto boost_beast_client<Types, NodeId>::resolve_target(const NodeId& target,
     const std::string& url = *found;
     auto [host, port_str] = beast_detail::authority_of(url);
 
-    // Synchronous, on the calling thread, but outside _mutex and bounded by
-    // the RPC's own timeout; see resolved_target.
-    auto results = kythira::net_resolve::resolve(host, port_str, SOCK_STREAM, timeout);
+    // Never waits: send_rpc() already waited for a cold name off the
+    // calling thread (wait_for_name()), and a name whose lookup outlasted
+    // that wait fails this attempt rather than holding the caller.
+    auto attempt = kythira::net_resolve::resolve_or_notify(host, port_str, SOCK_STREAM, {});
+    if (attempt.pending) {
+        throw std::runtime_error(
+            std::format("Failed to resolve {}:{} (lookup still running)", host, port_str));
+    }
+    auto& results = attempt.addresses;
     if (!results) {
         throw std::runtime_error(std::format("Failed to resolve {}:{}", host, port_str));
     }
@@ -875,10 +905,8 @@ auto boost_beast_client<Types, NodeId>::resolve_target(const NodeId& target,
 
 template<typename Types, typename NodeId>
 requires kythira::future_default_transport_types<Types>
-auto boost_beast_client<Types, NodeId>::make_connection(const NodeId& target,
-                                                        std::chrono::milliseconds timeout)
-    -> pooled_connection {
-    auto where = resolve_target(target, timeout);
+auto boost_beast_client<Types, NodeId>::make_connection(const NodeId& target) -> pooled_connection {
+    auto where = resolve_target(target);
     const bool is_https = _node_id_to_url->find(target).value_or("").starts_with("https://");
 
     std::lock_guard<std::mutex> lock(_mutex);
@@ -926,8 +954,7 @@ auto boost_beast_client<Types, NodeId>::make_connection(const NodeId& target,
 
 template<typename Types, typename NodeId>
 requires kythira::future_default_transport_types<Types>
-auto boost_beast_client<Types, NodeId>::acquire_connection(const NodeId& target,
-                                                           std::chrono::milliseconds timeout)
+auto boost_beast_client<Types, NodeId>::acquire_connection(const NodeId& target)
     -> pooled_connection {
     {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -961,7 +988,57 @@ auto boost_beast_client<Types, NodeId>::acquire_connection(const NodeId& target,
         }
     }
 
-    return make_connection(target, timeout);
+    return make_connection(target);
+}
+
+template<typename Types, typename NodeId>
+requires kythira::future_default_transport_types<Types>
+auto boost_beast_client<Types, NodeId>::has_idle_connection(const NodeId& target) const -> bool {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto it = _idle_connections.find(target);
+    return it != _idle_connections.end() && !it->second.empty();
+}
+
+template<typename Types, typename NodeId>
+requires kythira::future_default_transport_types<Types>
+auto boost_beast_client<Types, NodeId>::wait_for_name(const NodeId& target,
+                                                      std::chrono::milliseconds timeout)
+    -> std::optional<kythira::future_default<kythira::unit>> {
+    const auto found = _node_id_to_url->find(target);
+    if (!found) {
+        return std::nullopt;  // the ordinary path reports it
+    }
+    auto [host, port_str] = beast_detail::authority_of(*found);
+
+    auto wait = std::make_shared<name_wait>();
+    auto future = wait->promise.getFuture();
+    auto attempt = kythira::net_resolve::resolve_or_notify(host, port_str, SOCK_STREAM,
+                                                           [weak = std::weak_ptr<name_wait>(wait)] {
+                                                               if (auto w = weak.lock()) {
+                                                                   w->finish(nullptr);
+                                                               }
+                                                           });
+    if (!attempt.pending) {
+        return std::nullopt;
+    }
+
+    // As long as resolve() would have let the caller wait, and no longer:
+    // the lookup keeps running and a later RPC collects its answer.
+    auto cap = kythira::net_resolve::default_cold_wait;
+    if (timeout.count() > 0 && timeout < cap) {
+        cap = timeout;
+    }
+    wait->timer.emplace(_ioc);
+    wait->timer->expires_after(cap);
+    // The timer's handler owns the wait until it fires, so the lookup's
+    // callback (which holds it weakly) cannot outlive it unnoticed.
+    wait->timer->async_wait([wait](const boost::system::error_code&) { wait->finish(nullptr); });
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        std::erase_if(_name_waits, [](const auto& weak) { return weak.expired(); });
+        _name_waits.push_back(wait);
+    }
+    return std::optional<kythira::future_default<kythira::unit>>{std::move(future)};
 }
 
 template<typename Types, typename NodeId>
@@ -1017,7 +1094,7 @@ auto boost_beast_client<Types, NodeId>::send_rpc(NodeId target, std::string_view
                                                  const Request& request,
                                                  std::chrono::milliseconds timeout,
                                                  std::vector<std::string> attempted,
-                                                 std::string chosen_media_type)
+                                                 std::string chosen_media_type, bool name_waited)
     -> future_template<Response> {
     std::string rpc_type;
     bool extension_rpc = false;
@@ -1049,8 +1126,40 @@ auto boost_beast_client<Types, NodeId>::send_rpc(NodeId target, std::string_view
         // can wait until this RPC's own connect/handshake/send/read has
         // truly finished before it lets the pool/_ssl_ctx destruct.
         auto in_flight = std::make_shared<in_flight_guard>(this);
-        auto lease = std::make_shared<connection_lease>(
-            this, target, acquire_connection(target, timeout), in_flight);
+
+        // A new connection needs the target's address. When its name has
+        // no answer yet, wait for one here, off the calling thread, and
+        // send from the lookup's completion: the caller may be a Raft tick
+        // with heartbeats for every other peer still to send.
+        if (!name_waited && !has_idle_connection(target)) {
+            if (auto ready = wait_for_name(target, timeout)) {
+                return std::move(*ready).thenValue(
+                    [lifetime = _lifetime, target, endpoint = std::string(endpoint), request,
+                     timeout, attempted = std::move(attempted),
+                     chosen_media_type =
+                         std::move(chosen_media_type)](kythira::unit) -> future_template<Response> {
+                        boost_beast_client* self = nullptr;
+                        std::shared_ptr<in_flight_guard> resuming;
+                        {
+                            std::lock_guard<std::mutex> lock(lifetime->mu);
+                            self = lifetime->client;
+                            if (self != nullptr) {
+                                resuming = std::make_shared<in_flight_guard>(self);
+                            }
+                        }
+                        if (self == nullptr) {
+                            return beast_exceptional_future<Response>(
+                                std::make_exception_ptr(std::runtime_error(
+                                    "boost_beast_client destroyed while resolving a peer")));
+                        }
+                        return self->template send_rpc<Request, Response>(
+                            target, endpoint, request, timeout, attempted, chosen_media_type, true);
+                    });
+            }
+        }
+
+        auto lease =
+            std::make_shared<connection_lease>(this, target, acquire_connection(target), in_flight);
         lease->connection()->set_timeout(timeout);  // Property 4: bounds the
                                                     // whole chain below, not
                                                     // each step individually.
