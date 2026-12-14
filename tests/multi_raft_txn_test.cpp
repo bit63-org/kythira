@@ -382,6 +382,68 @@ private:
 
 static_assert(kythira::txn_participant_client<stale_route_client, key_type>);
 
+/// A client that reads in batches (`txn_batch_read_client`), counting its
+/// batched and its single-key reads.
+class batch_counting_client {
+public:
+    using group_id_type = ::group_id_type;
+
+    explicit batch_counting_client(client_type& inner) : _inner(inner) {}
+
+    [[nodiscard]] auto resolve(const key_type& key) -> std::optional<group_id_type> {
+        return _inner.resolve(key);
+    }
+    [[nodiscard]] auto send(const std::vector<key_type>& keys, const std::vector<std::byte>& env,
+                            std::chrono::milliseconds timeout) -> client_type::send_future {
+        return _inner.send(keys, env, timeout);
+    }
+    [[nodiscard]] auto refresh(std::exception_ptr error) -> bool {
+        return _inner.refresh(std::move(error));
+    }
+    [[nodiscard]] auto read(const key_type& key, std::chrono::milliseconds timeout)
+        -> kythira::txn_read_result<key_type> {
+        ++_single_reads;
+        return _inner.read(key, timeout);
+    }
+    [[nodiscard]] auto read_many(const std::vector<key_type>& keys,
+                                 std::chrono::milliseconds timeout)
+        -> std::vector<kythira::txn_read_result<key_type>> {
+        ++_batches;
+        std::vector<kythira::txn_read_result<key_type>> out;
+        for (const auto& k : keys) {
+            out.push_back(_inner.read(k, timeout));
+        }
+        return out;
+    }
+    [[nodiscard]] auto now_ms() const -> std::uint64_t { return _inner.now_ms(); }
+
+    int _batches = 0;
+    int _single_reads = 0;
+
+private:
+    client_type& _inner;
+};
+
+static_assert(kythira::txn_batch_read_client<batch_counting_client, key_type>);
+static_assert(!kythira::txn_batch_read_client<stale_route_client, key_type>);
+
+/// Commits apple and zebra under a crash after prepare, leaving an intent on
+/// each whose TTL is `ttl`.
+auto leave_intents(cluster& c, std::chrono::milliseconds ttl) -> void {
+    kythira::txn_options o = fast_options();
+    o.lock_ttl = ttl;
+    kythira::transaction_coordinator<client_type, key_type> writer(c.client(), o);
+    writer.set_crash_hook([](txn_step s) {
+        if (s == txn_step::prepared) {
+            throw coordinator_crashed{};
+        }
+    });
+    writer.begin();
+    writer.put("apple", kv_put("apple", "new"));
+    writer.put("zebra", kv_put("zebra", "new"));
+    BOOST_CHECK_THROW(writer.commit(), coordinator_crashed);
+}
+
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(multi_raft_txn)
@@ -761,6 +823,79 @@ BOOST_AUTO_TEST_CASE(finished_records_are_cleaned_up_after_retention,
     // The data stays.
     BOOST_TEST(c.value("apple") == std::optional<std::string>("a"));
     BOOST_TEST(c.value("zebra") == std::optional<std::string>("z"));
+}
+
+// get_many: one batched read for every key under read_committed, which
+// reads past another transaction's intent as get does.
+BOOST_AUTO_TEST_CASE(get_many_reads_every_key_in_one_batch, *boost::unit_test::timeout(60)) {
+    cluster c;
+    BOOST_REQUIRE(c.await_leaders());
+    {
+        coordinator_type setup(c.client(), fast_options());
+        setup.begin();
+        setup.put("apple", kv_put("apple", "old"));
+        setup.put("banana", kv_put("banana", "b"));
+        setup.put("zebra", kv_put("zebra", "z"));
+        BOOST_REQUIRE(setup.commit()._kind == txn_outcome_kind::committed);
+    }
+    leave_intents(c, std::chrono::seconds{30});
+
+    batch_counting_client batching(c.client());
+    kythira::transaction_coordinator<batch_counting_client, key_type> reader(
+        batching, fast_options(txn_isolation::read_committed));
+    reader.begin();
+    const auto values = reader.get_many({"apple", "none", "zebra", "banana", "apple"});
+    reader.rollback();
+    BOOST_REQUIRE_EQUAL(values.size(), 5U);
+    BOOST_TEST(as_string(values[0]) == std::optional<std::string>("old"));
+    BOOST_TEST(!values[1].has_value());
+    BOOST_TEST(as_string(values[2]) == std::optional<std::string>("z"));
+    BOOST_TEST(as_string(values[3]) == std::optional<std::string>("b"));
+    BOOST_TEST(as_string(values[4]) == std::optional<std::string>("old"));
+    BOOST_TEST(batching._batches == 1);
+    BOOST_TEST(batching._single_reads == 0);
+
+    // A client without read_many reads key by key, to the same answer.
+    coordinator_type plain(c.client(), fast_options(txn_isolation::read_committed));
+    plain.begin();
+    const auto again = plain.get_many({"apple", "none", "zebra"});
+    plain.rollback();
+    BOOST_REQUIRE_EQUAL(again.size(), 3U);
+    BOOST_TEST(as_string(again[0]) == std::optional<std::string>("old"));
+    BOOST_TEST(!again[1].has_value());
+    BOOST_TEST(as_string(again[2]) == std::optional<std::string>("z"));
+}
+
+// Under read_committed_wait a held key leaves the batch and is waited for
+// (here: resolved once its TTL passes) on its own; the others come from the
+// batch.
+BOOST_AUTO_TEST_CASE(get_many_waits_for_held_keys_alone, *boost::unit_test::timeout(60)) {
+    cluster c;
+    BOOST_REQUIRE(c.await_leaders());
+    {
+        coordinator_type setup(c.client(), fast_options());
+        setup.begin();
+        setup.put("banana", kv_put("banana", "b"));
+        BOOST_REQUIRE(setup.commit()._kind == txn_outcome_kind::committed);
+    }
+    leave_intents(c, std::chrono::milliseconds{300});
+    BOOST_REQUIRE(c.intent_on("zebra"));
+
+    batch_counting_client batching(c.client());
+    kythira::transaction_coordinator<batch_counting_client, key_type> reader(
+        batching, fast_options(txn_isolation::read_committed_wait));
+    reader.begin();
+    const auto values = reader.get_many({"banana", "zebra", "apple"});
+    reader.rollback();
+    BOOST_REQUIRE_EQUAL(values.size(), 3U);
+    BOOST_TEST(as_string(values[0]) == std::optional<std::string>("b"));
+    // The crashed transaction never reached its commit point.
+    BOOST_TEST(!values[1].has_value());
+    BOOST_TEST(!values[2].has_value());
+    BOOST_TEST(batching._batches == 1);
+    // Each held key (apple, zebra) re-read alone until resolved; banana not.
+    BOOST_TEST(batching._single_reads >= 2);
+    BOOST_TEST(!c.intent_on("zebra"));
 }
 
 BOOST_AUTO_TEST_CASE(an_isolation_the_build_lacks_is_refused_at_begin) {
