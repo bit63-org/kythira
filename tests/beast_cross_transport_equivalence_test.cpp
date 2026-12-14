@@ -21,6 +21,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/beast_transport_bundles.hpp"
+#include "support/http_transport_bundles.hpp"
+
 // Task 15 / Property 9 (design.md): cpp_httplib_client/server and
 // boost_beast_client/server, run against the *same* RPC sequence, must
 // produce equivalent externally-observable results even though their
@@ -40,12 +43,8 @@ const std::uint16_t httplib_error_port = kythira::testing::free_port();
 const std::uint16_t beast_error_port = kythira::testing::free_port();
 constexpr std::uint64_t test_node_id = 1;
 
-using httplib_transport_types =
-    kythira::http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                  kythira::executor_default>;
-using beast_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
+using httplib_transport_types = kythira::test_bundles::httplib_json;
+using beast_transport_types = kythira::test_bundles::beast_json;
 
 // Deliberately not the trivial identity/echo the other beast_transport_test.cpp
 // cases use -- a handler whose output depends on more than one input field

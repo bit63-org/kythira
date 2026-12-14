@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/beast_transport_bundles.hpp"
+
 // Client-focused slice of the one-file-per-concern split of what used to be
 // tests/beast_transport_test.cpp -- one-to-one with tests/http_client_*,
 // covering client-only concerns (construction, concept compliance, TLS
@@ -36,9 +38,7 @@ namespace {
 constexpr const char* test_server_url = "http://127.0.0.1:18099";
 constexpr std::uint64_t test_node_id = 1;
 
-using test_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
+using test_transport_types = kythira::test_bundles::beast_json;
 
 // Generates a real, valid self-signed cert/key pair via the `openssl` CLI
 // (not a mocked or placeholder PEM) so the reload test below exercises

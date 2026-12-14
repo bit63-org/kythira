@@ -28,12 +28,13 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "support/proxygen_transport_bundles.hpp"
+
 namespace {
 
 using namespace kythira::testing::textual_ids;
 
-using transport_types = kythira::future_default_proxygen_transport_types<
-    kythira::json_serializer, kythira::noop_metrics, kythira::executor_default>;
+using transport_types = kythira::test_bundles::proxygen_json;
 
 template<typename NodeId> using client_t = kythira::proxygen_client<transport_types, NodeId>;
 template<typename NodeId> using server_t = kythira::proxygen_server<transport_types, NodeId>;

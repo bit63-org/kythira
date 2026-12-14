@@ -58,6 +58,9 @@
 #include <cstdint>
 #include <thread>
 
+#include "support/beast_transport_bundles.hpp"
+#include "support/http_transport_bundles.hpp"
+
 namespace {
 
 using kythira::testing::exercise_all_three;
@@ -70,12 +73,8 @@ using kythira::testing::register_interop_handlers;
 const std::uint16_t beast_server_port = kythira::testing::free_port();
 const std::uint16_t httplib_server_port = kythira::testing::free_port();
 
-using httplib_transport_types =
-    kythira::http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                  kythira::executor_default>;
-using beast_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
+using httplib_transport_types = kythira::test_bundles::httplib_json;
+using beast_transport_types = kythira::test_bundles::beast_json;
 
 }  // namespace
 
