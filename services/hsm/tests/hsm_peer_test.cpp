@@ -384,6 +384,30 @@ BOOST_AUTO_TEST_CASE(a_forward_that_never_left_is_unreached) {
     BOOST_TEST(host.proposals == 0);
 }
 
+// A token read answers the seal state the member holds once the token's
+// barrier is done, not the one from before it: a rekey that commits while
+// the barrier waits must not reach a crypto node already unsealed under
+// it as the older generation, which would seal that node again.
+BOOST_AUTO_TEST_CASE(a_token_read_answers_the_seal_state_after_its_barrier) {
+    struct rekeyed_meanwhile : fake_host {
+        std::uint64_t generation = 2;
+        auto read_barrier(std::uint64_t) -> hsm::ck_result<void> {
+            generation = 3;  // a rekey committed while the barrier ran
+            return {};
+        }
+        [[nodiscard]] auto catalog() const -> std::optional<hsm::catalog_record> {
+            hsm::catalog_record c;
+            c.generation = generation;
+            return c;
+        }
+    };
+    rekeyed_meanwhile host;
+    const auto a = hsm::serve_store_read(host, 1, hsm::store_read_request{});
+    BOOST_TEST((a.status == hsm::store_read_status::ok));
+    BOOST_REQUIRE(a.seal_state.has_value());
+    BOOST_TEST(a.seal_state->generation == 3U);
+}
+
 BOOST_AUTO_TEST_CASE(plaintext_works_only_when_both_sides_ask_for_it) {
     hsm::test::test_pki pki;
     const auto unused = pki.issue("node-2", k_server_sans);
