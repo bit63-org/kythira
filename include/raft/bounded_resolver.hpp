@@ -63,6 +63,15 @@
 // learners joining during an aardvark stall otherwise parked four pool
 // threads for the full 5 s AppendEntries timeout each.
 //
+// Even that one second is too long on some threads. A Raft leader sends
+// its heartbeats from its tick, and a tick parked on a cold name for a
+// second is a tick that sends nobody anything: under aardvark-dns a
+// learner's name that did not resolve yet stalled leader s3-5 for ~1 s and
+// cost it the leadership. resolve_or_notify() never waits at all. It hands
+// out what resolve() would hand out without waiting, and otherwise starts
+// (or joins) the lookup and calls back when it finishes, so the caller can
+// carry on with the RPC from there instead of from its own thread.
+//
 // Finally, DNS is not the only way to learn where a peer is: a peer that
 // sends us an RPC has told us its address. That matters because of one
 // more aardvark-dns habit, measured with Podman 4.9's aardvark-dns 1.4:
@@ -89,6 +98,8 @@
 #include <cstdint>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -118,6 +129,9 @@ struct lookup {
     std::condition_variable cv;
     bool done{false};
     std::optional<std::vector<resolved_address>> result;
+    // Called once, on the lookup's thread, when it finishes: callers of
+    // resolve_or_notify() that chose not to wait (see there).
+    std::vector<std::function<void()>> on_done;
 };
 
 }  // namespace detail
@@ -290,6 +304,121 @@ inline auto learn(const std::string& host, const std::string& service, int sockt
     learn(detail::key_for(host, service, socktype), std::vector<resolved_address>{from});
 }
 
+namespace detail {
+
+// What one call found before any waiting: an answer it can hand out now,
+// and the lookup it started or joined, if the name needs one.
+struct claim {
+    // Engaged: hand this out (a failed name is an engaged nullopt).
+    std::optional<std::optional<std::vector<resolved_address>>> answer;
+    std::shared_ptr<lookup> pending;
+    // This call created `pending` and must launch() it.
+    bool start{false};
+};
+
+inline auto claim_for(const std::string& key, std::chrono::milliseconds max_age) -> claim {
+    claim c;
+    auto& reg = the_registry();
+    std::lock_guard lock(reg.mu);
+    bool refresh = true;
+    if (auto it = reg.known.find(key); it != reg.known.end()) {
+        const auto& k = it->second;
+        if (!k.suspect) {
+            c.answer = k.result;
+            // learn() marks a never-resolved entry with time_point::min(),
+            // and now() - min() overflows (it wrapped negative, so the
+            // name was never looked up): test for it before subtracting.
+            refresh = k.at == std::chrono::steady_clock::time_point::min() ||
+                      std::chrono::steady_clock::now() - k.at >= max_age;
+        }
+        if ((k.suspect || !k.result) && k.hint && k.hint_at > k.unreachable_at) {
+            c.answer = k.hint;  // DNS has nothing usable; the peer said where it is
+        }
+    }
+    if (refresh) {
+        auto& slot = reg.inflight[key];
+        if (!slot) {
+            slot = std::make_shared<lookup>();
+            c.start = true;
+        }
+        c.pending = slot;
+    }
+    return c;
+}
+
+// Runs `run` (returning a lookup_outcome) for `key` on a detached thread,
+// records its answer and wakes everyone waiting on `l`.
+template<typename Lookup>
+auto launch(const std::shared_ptr<lookup>& l, const std::string& key, Lookup run) -> void {
+    auto work = [l, key, run = std::move(run)] {
+        lookup_outcome outcome = run();
+        std::optional<std::vector<resolved_address>> result = std::move(outcome.addresses);
+        {
+            auto& reg = the_registry();
+            std::lock_guard lock(reg.mu);
+            if (auto it = reg.inflight.find(key); it != reg.inflight.end() && it->second == l) {
+                reg.inflight.erase(it);
+            }
+            auto& known = reg.known[key];
+            if (!result && outcome.transient && known.result && !known.suspect) {
+                result = known.result;  // keep the address that resolved before
+            }
+            known.result = result;
+            known.at = std::chrono::steady_clock::now();
+            known.suspect = false;
+        }
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard lock(l->mu);
+            l->result = std::move(result);
+            l->done = true;
+            callbacks.swap(l->on_done);
+        }
+        l->cv.notify_all();
+        for (auto& callback : callbacks) {
+            try {
+                callback();
+            } catch (...) {  // NOLINT(bugprone-empty-catch)
+                // A detached thread has nowhere to report it; the caller's
+                // own deadline covers a callback that failed to resume it.
+            }
+        }
+    };
+    try {
+        std::thread(work).detach();
+    } catch (const std::system_error&) {
+        work();  // no thread to spare: resolve here, unbounded, as before
+    }
+}
+
+// A test's stand-in for getaddrinfo() (testing::scoped_lookup), or empty.
+using lookup_function =
+    std::function<lookup_outcome(const std::string& host, const std::string& service, int)>;
+
+inline auto lookup_override() -> lookup_function& {
+    static auto* f = new lookup_function;  // NOLINT(cppcoreguidelines-owning-memory)
+    return *f;
+}
+
+// What resolve() and resolve_or_notify() run for a name: getaddrinfo(), or
+// the test's stand-in when one is installed as the lookup starts.
+inline auto name_lookup(const std::string& host, const std::string& service, int socktype) {
+    return [host, service, socktype]() -> lookup_outcome {
+        lookup_function override;
+        {
+            auto& reg = the_registry();
+            std::lock_guard lock(reg.mu);
+            override = lookup_override();
+        }
+        if (override) {
+            return override(host, service, socktype);
+        }
+        return run_getaddrinfo(host, service, socktype, 0);
+    };
+}
+
+}  // namespace detail
+
 // What resolve() runs off the calling thread: `lookup()` returning a
 // lookup_outcome. Separate so a test can stand in a lookup that blocks or
 // fails, which a real resolver only does on a misconfigured network.
@@ -298,73 +427,15 @@ auto resolve_using(const std::string& key, std::chrono::milliseconds timeout, Lo
                    std::chrono::milliseconds max_age = default_max_age,
                    std::chrono::milliseconds cold_wait = default_cold_wait)
     -> std::optional<std::vector<resolved_address>> {
-    std::shared_ptr<detail::lookup> l;
-    bool start = false;
-    std::optional<std::optional<std::vector<resolved_address>>> answer;
-    {
-        auto& reg = detail::the_registry();
-        std::lock_guard lock(reg.mu);
-        bool refresh = true;
-        if (auto it = reg.known.find(key); it != reg.known.end()) {
-            const auto& k = it->second;
-            if (!k.suspect) {
-                answer = k.result;
-                // learn() marks a never-resolved entry with time_point::min(),
-                // and now() - min() overflows (it wrapped negative, so the
-                // name was never looked up): test for it before subtracting.
-                refresh = k.at == std::chrono::steady_clock::time_point::min() ||
-                          std::chrono::steady_clock::now() - k.at >= max_age;
-            }
-            if ((k.suspect || !k.result) && k.hint && k.hint_at > k.unreachable_at) {
-                answer = k.hint;  // DNS has nothing usable; the peer said where it is
-            }
-        }
-        if (refresh) {
-            auto& slot = reg.inflight[key];
-            if (!slot) {
-                slot = std::make_shared<detail::lookup>();
-                start = true;
-            }
-            l = slot;
-        }
+    auto c = detail::claim_for(key, max_age);
+    if (c.start) {
+        detail::launch(c.pending, key, std::move(lookup));
     }
-
-    if (start) {
-        auto work = [l, key, lookup = std::move(lookup)] {
-            lookup_outcome outcome = lookup();
-            std::optional<std::vector<resolved_address>> result = std::move(outcome.addresses);
-            {
-                auto& reg = detail::the_registry();
-                std::lock_guard lock(reg.mu);
-                if (auto it = reg.inflight.find(key); it != reg.inflight.end() && it->second == l) {
-                    reg.inflight.erase(it);
-                }
-                auto& known = reg.known[key];
-                if (!result && outcome.transient && known.result && !known.suspect) {
-                    result = known.result;  // keep the address that resolved before
-                }
-                known.result = result;
-                known.at = std::chrono::steady_clock::now();
-                known.suspect = false;
-            }
-            {
-                std::lock_guard lock(l->mu);
-                l->result = std::move(result);
-                l->done = true;
-            }
-            l->cv.notify_all();
-        };
-        try {
-            std::thread(work).detach();
-        } catch (const std::system_error&) {
-            work();  // no thread to spare: resolve here, unbounded, as before
-        }
+    if (c.answer) {
+        return *c.answer;
     }
-
-    if (answer) {
-        return *answer;
-    }
-    if (!start) {
+    auto& l = c.pending;
+    if (!c.start) {
         // A lookup is already running and someone is (or was) waiting on
         // it. Waiting here too would park this thread as well: with two
         // dead peers and two joining learners, callers parked one second
@@ -389,6 +460,40 @@ auto resolve_using(const std::string& key, std::chrono::milliseconds timeout, Lo
     return l->result;
 }
 
+// What resolve_or_notify() found without waiting.
+struct attempt {
+    // A lookup is running and the name has no usable answer yet: `ready`
+    // will be called when the lookup finishes, and `addresses` is empty.
+    bool pending{false};
+    // The answer, when not pending: nullopt when the name does not resolve.
+    std::optional<std::vector<resolved_address>> addresses;
+};
+
+// resolve_using() for a caller that must never wait: whatever resolve_using()
+// would hand out at once, or, for a name with no usable answer, `pending`
+// with `ready` to be called (once, on the lookup's thread) when the lookup
+// it started or joined finishes. A later call then collects the answer.
+// `ready` is not called when the result is not pending.
+template<typename Lookup>
+auto resolve_or_notify_using(const std::string& key, Lookup lookup, std::function<void()> ready,
+                             std::chrono::milliseconds max_age = default_max_age) -> attempt {
+    auto c = detail::claim_for(key, max_age);
+    if (c.start) {
+        detail::launch(c.pending, key, std::move(lookup));
+    }
+    if (c.answer) {
+        return attempt{false, *std::move(c.answer)};
+    }
+    std::lock_guard lock(c.pending->mu);
+    if (c.pending->done) {
+        return attempt{false, c.pending->result};
+    }
+    if (ready) {
+        c.pending->on_done.push_back(std::move(ready));
+    }
+    return attempt{true, std::nullopt};
+}
+
 // Every address `host` resolves to for `service`, in getaddrinfo() order, or
 // nullopt when the name does not resolve. Address literals are converted on
 // the calling thread and never touch DNS. A name answers at once from its
@@ -406,9 +511,48 @@ inline auto resolve(const std::string& host, const std::string& service, int soc
         literal.addresses) {
         return literal.addresses;
     }
-    return resolve_using(
-        detail::key_for(host, service, socktype), timeout,
-        [host, service, socktype] { return detail::run_getaddrinfo(host, service, socktype, 0); });
+    return resolve_using(detail::key_for(host, service, socktype), timeout,
+                         detail::name_lookup(host, service, socktype));
 }
+
+// resolve() for a thread that must not wait on DNS, such as a Raft tick
+// sending heartbeats: the answer resolve() would give without waiting, or
+// `pending`, in which case `ready` runs on the lookup's thread once the
+// lookup finishes and the next call answers at once. Address literals are
+// never pending.
+inline auto resolve_or_notify(const std::string& host, const std::string& service, int socktype,
+                              std::function<void()> ready) -> attempt {
+    if (auto literal = detail::run_getaddrinfo(host, service, socktype, AI_NUMERICHOST);
+        literal.addresses) {
+        return attempt{false, std::move(literal.addresses)};
+    }
+    return resolve_or_notify_using(detail::key_for(host, service, socktype),
+                                   detail::name_lookup(host, service, socktype), std::move(ready));
+}
+
+namespace testing {
+
+// Stands `lookup` in for getaddrinfo() in resolve() and resolve_or_notify()
+// while it lives, so a test can make a name slow or unresolvable. Names it
+// looks up are remembered like any other: use names no other test uses.
+class scoped_lookup {
+public:
+    explicit scoped_lookup(detail::lookup_function lookup) {
+        auto& reg = detail::the_registry();
+        std::lock_guard lock(reg.mu);
+        detail::lookup_override() = std::move(lookup);
+    }
+    ~scoped_lookup() {
+        auto& reg = detail::the_registry();
+        std::lock_guard lock(reg.mu);
+        detail::lookup_override() = nullptr;
+    }
+    scoped_lookup(const scoped_lookup&) = delete;
+    auto operator=(const scoped_lookup&) -> scoped_lookup& = delete;
+    scoped_lookup(scoped_lookup&&) = delete;
+    auto operator=(scoped_lookup&&) -> scoped_lookup& = delete;
+};
+
+}  // namespace testing
 
 }  // namespace kythira::net_resolve
