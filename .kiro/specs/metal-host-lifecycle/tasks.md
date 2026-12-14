@@ -175,6 +175,29 @@ is one PR unless noted.
     boot-only `metal_node`
   - _Requirements: 4.4, 4.5, 14.5, 15.2_
 
+- [x] 5b-1. The uplink, the last copy and the image cache
+  - Done: `boot_uplink_wire.hpp`. The data layer's two uplink calls
+    (`serve_boot_uplink`: `GET /kythira-metal/v1/boot/snapshot` and
+    `POST /kythira-metal/v1/boot/discovery`), which know the caller only
+    by its client certificate's registered fingerprint (403 otherwise),
+    serve each boot node its own snapshot, and record it as seen at most
+    once a minute; `remote_uplink`, the boot node's `boot_uplink` over a
+    mutual-TLS transport; `boot_snapshot_cache`, the last copy sealed
+    with AES-256-GCM under the boot node's own key with its id as
+    associated data, replaced atomically and read back at start; and
+    `s3_image_cache`, which fetches a missing image from S3 and moves it
+    into the cache only once its SHA-256 matches the record.
+    `metal_boot_uplink_test`
+  - _Requirements: 4.4, 4.5, 14.5_
+
+- [ ] 5b-2. The boot node daemon
+  - Mount the uplink calls on the data layer's internal mTLS listener
+    and the boot surface on an HTTPS listener on the LAN; the boot
+    agent's power steps over the uplink so the boot role can run apart
+    from data; dnsmasq as a supervised child with the generated
+    configuration; a boot-only `metal_node` and its container case
+  - _Requirements: 4.5, 15.2, 15.3_
+
 - [ ] 6. iPXE build and discovery image
   - iPXE `snponly.efi` with embedded CA and script, built reproducibly;
     a signed discovery UKI that reports hardware and powers off
