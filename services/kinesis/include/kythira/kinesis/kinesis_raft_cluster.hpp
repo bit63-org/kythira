@@ -11,9 +11,14 @@
 ///   the leader, the command goes to the leader's gateway through the
 ///   forwarder (`kinesis_forward.hpp`); without a leader hint or a
 ///   forwarder it fails as unavailable, and the client retries.
-/// - `propose_local` is what the forwarding endpoint calls: it never
-///   forwards again, so a leadership change mid-flight cannot bounce a
-///   command around the cluster.
+/// - `propose_local` and `propose_here` never forward again, so a
+///   leadership change mid-flight cannot bounce a command around the
+///   cluster. The forwarding endpoint calls `propose_here`.
+/// - Every proposal `propose` makes has a deadline (`proposal_timing`):
+///   nothing is submitted, here or by the leader it is forwarded to, after
+///   it, and a forward whose outcome is unknown fails only once the leader
+///   can no longer submit it, so a client retrying the 503 is never
+///   overtaken by its first attempt.
 /// - Write admission (`admission::shard_limits`) happens only where the
 ///   command is proposed: tokens a non-leader took are refunded before it
 ///   forwards, and the leader admits the forwarded command itself.
@@ -26,6 +31,7 @@
 /// `stream_state_machine`.
 
 #include <kythira/kinesis/kinesis_cluster.hpp>
+#include <kythira/kinesis/kinesis_forward.hpp>
 #include <kythira/kinesis/kinesis_stream_state_machine.hpp>
 #include <kythira/kinesis/kinesis_throttle.hpp>
 
@@ -53,11 +59,11 @@ template<typename Host> class raft_stream_cluster {
 public:
     using node_id_type = typename Host::node_id_type;
     using group_id_type = typename Host::group_id_type;
-    /// Sends `command` for `key` to `leader`'s gateway; the decoded result,
-    /// or nullopt when the leader could not be reached or did not commit.
-    using forwarder = std::function<std::optional<apply_result>(
+    /// Sends `command` for `key` to `leader`'s gateway, which must submit
+    /// it nowhere after `deadline_ms` (0: no deadline); what it came to.
+    using forwarder = std::function<forward_answer(
         const node_id_type& leader, const std::string& key, const std::vector<std::byte>& command,
-        admission mode)>;
+        admission mode, std::uint64_t deadline_ms)>;
 
     raft_stream_cluster(Host& host, forwarder forward,
                         std::chrono::milliseconds timeout = std::chrono::seconds{5},
@@ -68,14 +74,20 @@ public:
           _throttle(throttle),
           _guard(guard) {}
 
+    /// The deadline a proposal made here gets, and the clock and skew
+    /// every deadline is judged by. Set before the first proposal.
+    void set_proposal_timing(proposal_timing timing) { _timing = std::move(timing); }
+    [[nodiscard]] auto timing() const -> const proposal_timing& { return _timing; }
+
+    /// Proposes with a deadline of its own (`proposal_timing`).
     auto propose(const std::string& key, std::vector<std::byte> command,
                  admission mode = admission::none) -> std::optional<apply_result> {
-        return submit(key, command, mode, true);
+        return submit(key, command, mode, true, _timing.deadline());
     }
 
     auto propose_local(const std::string& key, const std::vector<std::byte>& command,
                        admission mode = admission::none) -> std::optional<apply_result> {
-        return submit(key, command, mode, false);
+        return submit(key, command, mode, false, 0);
     }
 
     /// How `propose_here` went.
@@ -91,6 +103,9 @@ public:
         /// Proposed but not seen committed in time, or refused for another
         /// reason: the outcome is unknown.
         failed,
+        /// The deadline passed before it was submitted. Nothing was
+        /// proposed, and nothing will be.
+        expired,
     };
 
     struct here_result {
@@ -105,9 +120,18 @@ public:
     /// hint) and "no replica here" apart from an unknown outcome, so a
     /// front end that is not a Raft member can refresh its route and try
     /// the leader, which it must never do after an ambiguous failure.
+    ///
+    /// `deadline_ms` is the sender's (0: none): nothing is submitted after
+    /// it, and a proposal that arrives after it answers `expired`.
     auto propose_here(const std::string& key, const std::vector<std::byte>& command,
-                      admission mode = admission::none) -> here_result {
+                      admission mode = admission::none, std::uint64_t deadline_ms = 0)
+        -> here_result {
         here_result out;
+        if (_timing.expired(deadline_ms)) {
+            ++_expired;
+            out._kind = here_kind::expired;
+            return out;
+        }
         if (auto refused = refuse_when_full(_guard, command)) {
             out._kind = here_kind::committed;
             out._result = std::move(refused);
@@ -115,9 +139,12 @@ public:
         }
         try {
             out._result = propose_admitted(_throttle, mode, command, [&](const auto& bytes) {
-                return std::optional{decode_result(submit_unlocked(key, bytes))};
+                return std::optional{decode_result(submit_unlocked(key, bytes, deadline_ms))};
             });
             out._kind = out._result ? here_kind::committed : here_kind::failed;
+        } catch (const deadline_passed&) {
+            ++_expired;
+            out._kind = here_kind::expired;
         } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
             out._kind = here_kind::not_leader;
             if (e.leader_hint() && *e.leader_hint() != _host.node_id()) {
@@ -289,6 +316,10 @@ public:
 
     [[nodiscard]] auto forwarded_count() const -> std::uint64_t { return _forwarded; }
 
+    /// Proposals this node did not submit or forward because their
+    /// deadline had passed (its own, or one a forwarding node sent).
+    [[nodiscard]] auto expired_count() const -> std::uint64_t { return _expired; }
+
 private:
     /// The coordinator's view of the participant shards
     /// (`txn_participant_client`), over this cluster.
@@ -350,16 +381,25 @@ private:
     write_throttle* _throttle;
     disk_guard* _guard;
     txn_forwarder _txn_forward;
+    proposal_timing _timing;
     std::atomic<std::uint64_t> _forwarded{0};
+    std::atomic<std::uint64_t> _expired{0};
+
+    /// Thrown before a submission past the proposal's deadline.
+    struct deadline_passed {};
 
     /// `submit_command`, waiting out a reshard transaction that holds the
     /// key: its locks last one commit round trip, and the host's resolver
-    /// clears an abandoned one after its TTL.
-    auto submit_unlocked(const std::string& key, const std::vector<std::byte>& bytes)
-        -> std::vector<std::byte> {
+    /// clears an abandoned one after its TTL. Never submits after
+    /// `deadline_ms` (`deadline_passed`).
+    auto submit_unlocked(const std::string& key, const std::vector<std::byte>& bytes,
+                         std::uint64_t deadline_ms) -> std::vector<std::byte> {
         const auto deadline = std::chrono::steady_clock::now() + _timeout;
         auto backoff = std::chrono::milliseconds{2};
         for (;;) {
+            if (_timing.expired(deadline_ms)) {
+                throw deadline_passed{};
+            }
             if constexpr (k_transactional) {
                 try {
                     return _host.submit_command(key, bytes, _timeout).get();
@@ -376,23 +416,46 @@ private:
         }
     }
 
+    /// Nothing is submitted, here or by the leader, after `deadline_ms`
+    /// (0: none). A command this node submitted and then lost track of (a
+    /// commit timeout) is in the log, where it commits before anything
+    /// submitted after it, so that fails at once; a forwarded one whose
+    /// fate is unknown may still be submitted by the leader until the
+    /// deadline, so that failure waits for it (`proposal_timing::settle`).
     auto submit(const std::string& key, const std::vector<std::byte>& command, admission mode,
-                bool may_forward) -> std::optional<apply_result> {
+                bool may_forward, std::uint64_t deadline_ms) -> std::optional<apply_result> {
         // Here, and again on the leader a forwarded append reaches.
         if (auto refused = refuse_when_full(_guard, command)) {
             return refused;
         }
         try {
             return propose_admitted(_throttle, mode, command, [&](const auto& bytes) {
-                return std::optional{decode_result(submit_unlocked(key, bytes))};
+                return std::optional{decode_result(submit_unlocked(key, bytes, deadline_ms))};
             });
+        } catch (const deadline_passed&) {
+            ++_expired;
+            return std::nullopt;
         } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
             if (!may_forward || !_forward || !e.leader_hint() ||
                 *e.leader_hint() == _host.node_id()) {
                 return std::nullopt;
             }
+            if (_timing.expired(deadline_ms)) {
+                ++_expired;
+                return std::nullopt;
+            }
             ++_forwarded;
-            return _forward(*e.leader_hint(), key, command, mode);
+            auto a = _forward(*e.leader_hint(), key, command, mode, deadline_ms);
+            switch (a._kind) {
+                case forward_answer::kind::committed:
+                    return std::move(a._result);
+                case forward_answer::kind::not_proposed:
+                    return std::nullopt;
+                case forward_answer::kind::unknown:
+                    _timing.settle(deadline_ms);
+                    return std::nullopt;
+            }
+            return std::nullopt;
         } catch (const std::exception&) {
             // Unrouted key, no local replica, timeout, frozen shard: all
             // "not now" to the client, which retries.

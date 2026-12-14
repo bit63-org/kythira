@@ -26,6 +26,7 @@
 
 #include <boost/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -122,6 +123,8 @@ struct node {
     std::unique_ptr<kin::kinesis_service<kin::local_stream_cluster>> _service;
     std::unique_ptr<gateway_type> _gateway;
     std::unique_ptr<https::server> _server;
+    /// The deadline the last forwarded proposal came with.
+    std::atomic<std::uint64_t> _last_deadline{0};
 
     explicit node(std::string secret = std::string(k_secret), const pki* tls = nullptr) {
         kythira::record_segment_store_options o;
@@ -132,8 +135,13 @@ struct node {
         _service->register_with(_fe);
         _gateway = std::make_unique<gateway_type>(
             _fe,
-            [this](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode) {
-                return _cluster->propose(key, cmd, mode);
+            [this](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode,
+                   std::uint64_t deadline_ms) {
+                _last_deadline = deadline_ms;
+                auto r = _cluster->propose(key, cmd, mode);
+                return r ? kin::forward_answer{._kind = kin::forward_answer::kind::committed,
+                                               ._result = r}
+                         : kin::forward_answer{._kind = kin::forward_answer::kind::unknown};
             },
             _store.get(), std::move(secret));
         https::server_config sc;
@@ -203,28 +211,36 @@ BOOST_AUTO_TEST_CASE(a_signed_forwarded_write_commits_and_answers_its_result) {
     auto forward = kin::make_http_forwarder<std::string>(
         c, std::string(k_secret),
         [&address](const std::string&) { return std::optional<std::string>(address); });
-    const auto r = forward("leader", "k", create("s"), kin::admission::none);
+    const auto r = forward("leader", "k", create("s"), kin::admission::none, 0)._result;
     BOOST_TEST_REQUIRE(r.has_value());
     BOOST_TEST((r->_status == kin::apply_status::ok));
     BOOST_TEST(n._gateway->stats()._forwarded_in == 1U);
+    BOOST_TEST(n._last_deadline.load() == 0U);
     // Applied exactly once: the second create is a conflict, answered too.
-    const auto again = forward("leader", "k", create("s"), kin::admission::none);
+    // The deadline travels with the proposal, to the leader's proposer.
+    const auto again =
+        forward("leader", "k", create("s"), kin::admission::none, 1'900'000'000'123)._result;
     BOOST_TEST_REQUIRE(again.has_value());
     BOOST_TEST((again->_status == kin::apply_status::already_exists));
+    BOOST_TEST(n._last_deadline.load() == 1'900'000'000'123U);
 
     // A wrong secret, a stale clock, or an unknown leader reach nothing.
     auto wrong = kin::make_http_forwarder<std::string>(
         c, "other", [&address](const std::string&) { return std::optional<std::string>(address); });
-    BOOST_TEST(!wrong("leader", "k", create("t"), kin::admission::none).has_value());
+    // Refused before anything was proposed: the forwarder knows.
+    BOOST_TEST((wrong("leader", "k", create("t"), kin::admission::none, 0)._kind ==
+                kin::forward_answer::kind::not_proposed));
     auto stale = kin::make_http_forwarder<std::string>(
         c, std::string(k_secret),
         [&address](const std::string&) { return std::optional<std::string>(address); },
         [] { return std::chrono::system_clock::now() - std::chrono::minutes{5}; });
-    BOOST_TEST(!stale("leader", "k", create("t"), kin::admission::none).has_value());
+    BOOST_TEST((stale("leader", "k", create("t"), kin::admission::none, 0)._kind ==
+                kin::forward_answer::kind::not_proposed));
     auto nowhere = kin::make_http_forwarder<std::string>(
         c, std::string(k_secret),
         [](const std::string&) -> std::optional<std::string> { return std::nullopt; });
-    BOOST_TEST(!nowhere("leader", "k", create("t"), kin::admission::none).has_value());
+    BOOST_TEST((nowhere("leader", "k", create("t"), kin::admission::none, 0)._kind ==
+                kin::forward_answer::kind::not_proposed));
     BOOST_TEST(n._gateway->stats()._forward_refused == 2U);
 
     // Nothing proposed by the refused ones.
@@ -261,7 +277,7 @@ BOOST_AUTO_TEST_CASE(a_node_without_the_gateway_role_serves_only_its_peers) {
     auto forward = kin::make_http_forwarder<std::string>(
         c, std::string(k_secret),
         [&address](const std::string&) { return std::optional<std::string>(address); });
-    const auto r = forward("leader", "k", create("s"), kin::admission::none);
+    const auto r = forward("leader", "k", create("s"), kin::admission::none, 0)._result;
     BOOST_TEST_REQUIRE(r.has_value());
     BOOST_TEST((r->_status == kin::apply_status::ok));
 }
@@ -275,8 +291,11 @@ BOOST_AUTO_TEST_CASE(a_front_end_reaches_the_data_layer_api_over_the_listener) {
     kin::local_data_access<kin::local_stream_cluster> local(*n._cluster);
     kin::data_api_deps deps;
     deps._local = &local;
-    deps._propose_here = [&n](const std::string& key, const std::vector<std::byte>& command,
-                              kin::admission mode) {
+    std::atomic<std::uint64_t> deadline_seen{0};
+    deps._propose_here = [&n, &deadline_seen](const std::string& key,
+                                              const std::vector<std::byte>& command,
+                                              kin::admission mode, std::uint64_t deadline_ms) {
+        deadline_seen = deadline_ms;
         kin::data_node_proposal p;
         p._result = n._cluster->propose(key, command, mode);
         p._kind = p._result ? kin::data_node_proposal::kind::committed
@@ -333,6 +352,13 @@ BOOST_AUTO_TEST_CASE(a_front_end_reaches_the_data_layer_api_over_the_listener) {
     }
     BOOST_TEST_REQUIRE(r.has_value());
     BOOST_TEST((r->_status == kin::apply_status::ok));
+    // The propose's deadline crossed the listener: about ten seconds out.
+    const auto now_ms =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count());
+    BOOST_TEST(deadline_seen.load() > now_ms);
+    BOOST_TEST(deadline_seen.load() <= now_ms + 10'000U);
     const auto found = remote.find_stream(k_account, "s");
     BOOST_TEST_REQUIRE(found.has_value());
     BOOST_TEST_REQUIRE(found->has_value());
@@ -386,7 +412,9 @@ BOOST_AUTO_TEST_CASE(an_unavailable_leader_answers_503_and_the_forwarder_gives_u
     auto forward = kin::make_http_forwarder<std::string>(
         c, std::string(k_secret),
         [&address](const std::string&) { return std::optional<std::string>(address); });
-    BOOST_TEST(!forward("leader", "k", create("s"), kin::admission::none).has_value());
+    // Submitted and not committed: the outcome is unknown to the sender.
+    BOOST_TEST((forward("leader", "k", create("s"), kin::admission::none, 0)._kind ==
+                kin::forward_answer::kind::unknown));
 
     // Raw: the status is 503.
     auto body = kin::forward::encode_body({._key = "k", ._command = create("s")});

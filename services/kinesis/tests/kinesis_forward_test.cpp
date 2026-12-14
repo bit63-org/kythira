@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -130,6 +131,8 @@ struct fake_host {
     kin::stream_state_machine<std::uint64_t> _sm;
     std::uint64_t _index = 0;
     std::vector<std::string> _submitted;
+    /// Runs as each submission starts (a test moving its clock).
+    std::function<void()> _on_submit;
 
     [[nodiscard]] auto node_id() const -> const std::string& { return _self; }
 
@@ -148,6 +151,9 @@ struct fake_host {
 
     auto submit_command(const std::string& key, const std::vector<std::byte>& command,
                         std::chrono::milliseconds /*timeout*/) -> settled {
+        if (_on_submit) {
+            _on_submit();
+        }
         _submitted.push_back(key);
         if (_throw_other) {
             return {._value = {},
@@ -172,15 +178,19 @@ struct forward_log {
     std::vector<std::string> _leaders;
     std::vector<kin::admission> _modes;
     std::vector<std::vector<std::byte>> _commands;
-    std::optional<kin::apply_result> _answer = kin::apply_result{._id = 99};
+    std::vector<std::uint64_t> _deadlines;
+    kin::forward_answer _answer{._kind = kin::forward_answer::kind::committed,
+                                ._result = kin::apply_result{._id = 99}};
 };
 
 auto make_forwarder(forward_log& log) {
     return [&log](const std::string& leader, const std::string& /*key*/,
-                  const std::vector<std::byte>& command, kin::admission mode) {
+                  const std::vector<std::byte>& command, kin::admission mode,
+                  std::uint64_t deadline_ms) {
         log._leaders.push_back(leader);
         log._modes.push_back(mode);
         log._commands.push_back(command);
+        log._deadlines.push_back(deadline_ms);
         return log._answer;
     };
 }
@@ -217,7 +227,7 @@ BOOST_AUTO_TEST_CASE(a_follower_forwards_to_the_hinted_leader) {
     BOOST_TEST(log._leaders[0] == "n2");
     BOOST_TEST(c.forwarded_count() == 1U);
     // An unreachable leader is "not now".
-    log._answer.reset();
+    log._answer = {};
     BOOST_TEST(!c.propose("k", create("s")).has_value());
 }
 
@@ -419,6 +429,181 @@ BOOST_AUTO_TEST_CASE(a_batch_answers_throttled_parts_in_place) {
     BOOST_TEST((r->_parts[1]._status == kin::apply_status::throttled));
     BOOST_TEST((r->_parts[2]._status == kin::apply_status::ok));
     BOOST_TEST(r->_parts[2]._last_counter == 10U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Proposal deadlines: a forwarded proposal held up on its way to the
+// leader must never be submitted after its caller gave up, retried and
+// wrote on (the S3 index's v708-after-v750 stale read, kythira #1186, in
+// Kinesis terms).
+BOOST_AUTO_TEST_SUITE(deadlines)
+
+namespace {
+
+using clock_type = std::chrono::steady_clock;
+
+auto wall_ms() -> std::uint64_t {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+/// Real time, short enough that waiting a deadline out keeps tests quick.
+auto quick_timing() -> kin::proposal_timing {
+    kin::proposal_timing t;
+    t.budget = std::chrono::milliseconds{300};
+    t.clock_skew = std::chrono::milliseconds{150};
+    return t;
+}
+
+auto tags(const std::string& stream, std::uint64_t id, const std::string& value)
+    -> std::vector<std::byte> {
+    return kin::encode_command(kin::tag_stream_command{
+        ._account = "111122223333", ._name = stream, ._id = id, ._set = {{"env", value}}});
+}
+
+auto tag_of(const fake_host& host, const std::string& stream) -> std::string {
+    const auto* rec = host._sm.find_stream("111122223333", stream);
+    BOOST_REQUIRE(rec != nullptr);
+    const auto it = rec->_tags.find("env");
+    return it == rec->_tags.end() ? std::string() : it->second;
+}
+
+/// A forward that reached the leader's network but not its proposer yet:
+/// the sender's call timed out (the outcome is unknown to it).
+struct held_forward {
+    std::string _key;
+    std::vector<std::byte> _command;
+    kin::admission _mode = kin::admission::none;
+    std::uint64_t _deadline_ms = 0;
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_forward_held_up_past_its_deadline_never_overwrites_a_newer_write) {
+    fake_host leader_host;
+    leader_host._self = "n2";
+    leader_host._leader = "n2";
+    fake_host follower_host;
+    follower_host._self = "n1";
+    follower_host._leader = "n2";
+
+    kin::raft_stream_cluster<fake_host> leader(leader_host, {});
+    leader.set_proposal_timing(quick_timing());
+    std::vector<held_forward> in_flight;
+    kin::raft_stream_cluster<fake_host> follower(
+        follower_host, [&in_flight](const std::string&, const std::string& key,
+                                    const std::vector<std::byte>& command, kin::admission mode,
+                                    std::uint64_t deadline_ms) {
+            in_flight.push_back({key, command, mode, deadline_ms});
+            return kin::forward_answer{._kind = kin::forward_answer::kind::unknown};
+        });
+    follower.set_proposal_timing(quick_timing());
+
+    const auto created = leader.propose("k", create("s"));
+    BOOST_TEST_REQUIRE(created.has_value());
+    const auto id = created->_id;
+
+    // AddTagsToStream env=v1 through the follower: the forward hangs, so
+    // the client gets a 503. It fails only once the leader can no longer
+    // submit it: deadline plus the clock allowance.
+    BOOST_TEST(!follower.propose("k", tags("s", id, "v1")).has_value());
+    const auto failed_at = wall_ms();
+    BOOST_TEST_REQUIRE(in_flight.size() == 1U);
+    const auto held = in_flight.front();
+    BOOST_TEST(held._deadline_ms != 0U);
+    BOOST_TEST(failed_at >= held._deadline_ms + 150U);
+
+    // The client retries v1 at the leader, then writes v2: both acknowledged.
+    BOOST_TEST_REQUIRE(leader.propose("k", tags("s", id, "v1")).has_value());
+    BOOST_TEST_REQUIRE(leader.propose("k", tags("s", id, "v2")).has_value());
+    BOOST_TEST(tag_of(leader_host, "s") == "v2");
+    const auto submitted = leader_host._submitted.size();
+
+    // Now the held forward reaches the leader's proposer. It is past its
+    // deadline: refused, nothing submitted, and v2 stays the newest.
+    using here = kin::raft_stream_cluster<fake_host>::here_kind;
+    const auto late = leader.propose_here(held._key, held._command, held._mode, held._deadline_ms);
+    BOOST_TEST((late._kind == here::expired));
+    BOOST_TEST(!late._result.has_value());
+    BOOST_TEST(leader_host._submitted.size() == submitted);
+    BOOST_TEST(leader.expired_count() == 1U);
+    BOOST_TEST(tag_of(leader_host, "s") == "v2");
+
+    // Without a deadline (a sender that predates them) the same late
+    // delivery is what overwrote the newer write.
+    const auto legacy = leader.propose_here(held._key, held._command, held._mode, 0);
+    BOOST_TEST((legacy._kind == here::committed));
+    BOOST_TEST(tag_of(leader_host, "s") == "v1");
+}
+
+BOOST_AUTO_TEST_CASE(a_forward_carries_a_deadline_its_budget_after_the_proposal_started) {
+    std::uint64_t now = 1'800'000'000'000;
+    fake_host host;
+    host._leader = "n2";
+    forward_log log;
+    kin::raft_stream_cluster<fake_host> c(host, make_forwarder(log));
+    kin::proposal_timing t;
+    t.now_ms = [&now] { return now; };
+    c.set_proposal_timing(t);
+    BOOST_TEST(c.propose("k", create("s")).has_value());
+    BOOST_TEST_REQUIRE(log._deadlines.size() == 1U);
+    BOOST_TEST(log._deadlines[0] == now + 10'000U);
+    // A proposal another node forwarded here never forwards again, and
+    // `propose_local` starts no deadline of its own.
+    BOOST_TEST(!c.propose_local("k", create("s")).has_value());
+    BOOST_TEST(log._deadlines.size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(nothing_is_forwarded_once_the_deadline_has_passed) {
+    std::uint64_t now = 1'800'000'000'000;
+    fake_host host;
+    host._leader = "n2";
+    // The local attempt takes longer than the whole budget.
+    host._on_submit = [&now] { now += 11'000; };
+    forward_log log;
+    kin::raft_stream_cluster<fake_host> c(host, make_forwarder(log));
+    kin::proposal_timing t;
+    t.now_ms = [&now] { return now; };
+    c.set_proposal_timing(t);
+    BOOST_TEST(!c.propose("k", create("s")).has_value());
+    BOOST_TEST(log._leaders.empty());
+    BOOST_TEST(c.expired_count() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_proposal_that_arrives_late_is_never_submitted_here) {
+    std::uint64_t now = 1'800'000'000'000;
+    fake_host host;
+    forward_log log;
+    kin::raft_stream_cluster<fake_host> c(host, make_forwarder(log));
+    kin::proposal_timing t;
+    t.now_ms = [&now] { return now; };
+    c.set_proposal_timing(t);
+    using here = kin::raft_stream_cluster<fake_host>::here_kind;
+    BOOST_TEST(
+        (c.propose_here("k", create("s"), kin::admission::none, now - 1)._kind == here::expired));
+    BOOST_TEST(host._submitted.empty());
+    // At the deadline it may still go in.
+    BOOST_TEST(
+        (c.propose_here("k", create("s"), kin::admission::none, now)._kind == here::committed));
+    BOOST_TEST(host._submitted.size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_forward_that_proposed_nothing_fails_at_once) {
+    fake_host host;
+    host._leader = "n2";
+    forward_log log;
+    log._answer = {._kind = kin::forward_answer::kind::not_proposed};
+    kin::raft_stream_cluster<fake_host> c(host, make_forwarder(log));
+    kin::proposal_timing t;
+    t.budget = std::chrono::seconds{30};
+    c.set_proposal_timing(t);
+    const auto start = clock_type::now();
+    BOOST_TEST(!c.propose("k", create("s")).has_value());
+    // No deadline to wait out: the leader said nothing was submitted.
+    BOOST_TEST((clock_type::now() - start < std::chrono::seconds{5}));
+    BOOST_TEST(log._leaders.size() == 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

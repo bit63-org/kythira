@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -115,7 +116,8 @@ public:
     };
 
     [[nodiscard]] auto holds(const std::string& key) const -> bool;
-    auto serve(std::string_view target, std::string_view body) -> kin::data_api_answer;
+    auto serve(std::string_view target, std::string_view body, std::uint64_t deadline_ms = 0)
+        -> kin::data_api_answer;
 
     std::string _name;
     layout& _layout;
@@ -161,6 +163,17 @@ public:
         _groups.push_back(std::move(g));
     }
 
+    /// Leadership moves to `owner` (an election): the routes still name
+    /// the old leader.
+    void move_leader(std::uint64_t id, const std::string& owner) {
+        const std::scoped_lock lock(_mutex);
+        for (auto& g : _groups) {
+            if (g._route._group_id == id) {
+                g._owner = owner;
+            }
+        }
+    }
+
     /// A range change: the group's epoch moves on (as a split would) and
     /// its leader hint becomes right.
     void bump(std::uint64_t id) {
@@ -202,16 +215,17 @@ public:
 
     /// The in-process transport: "name:port" reaches that node's API.
     auto transport() -> kin::data_transport {
-        return [this](const std::string& address, std::string_view target,
-                      std::string body) -> std::optional<std::pair<unsigned, std::string>> {
-            const auto name = address.substr(0, address.find(':'));
-            const auto it = _nodes.find(name);
-            if (it == _nodes.end() || it->second->_down) {
-                return std::nullopt;
-            }
-            const auto a = it->second->serve(target, body);
-            return std::pair{a._status, a._body};
-        };
+        return
+            [this](const std::string& address, std::string_view target, std::string body,
+                   std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
+                const auto name = address.substr(0, address.find(':'));
+                const auto it = _nodes.find(name);
+                if (it == _nodes.end() || it->second->_down) {
+                    return std::nullopt;
+                }
+                const auto a = it->second->serve(target, body, deadline_ms);
+                return std::pair{a._status, a._body};
+            };
     }
 
     std::vector<std::string> seeds() const {
@@ -247,7 +261,7 @@ data_node::data_node(std::string name, layout& l, const std::int64_t& clock)
       _cluster(_store.get(), [&clock] { return clock; }) {
     _deps._local = &_local;
     _deps._propose_here = [this](const std::string& key, const std::vector<std::byte>& command,
-                                 kin::admission mode) {
+                                 kin::admission mode, std::uint64_t deadline_ms) {
         kin::data_node_proposal p;
         const auto g = _layout.group_of(key);
         if (!g) {
@@ -258,6 +272,12 @@ data_node::data_node(std::string name, layout& l, const std::int64_t& clock)
             // A voter that does not lead: names the leader, proposes nothing.
             p._kind = kin::data_node_proposal::kind::not_leader;
             p._leader = g->_owner;
+            return p;
+        }
+        // As `raft_stream_cluster::propose_here`: nothing after the
+        // deadline.
+        if (kin::proposal_timing{}.expired(deadline_ms)) {
+            p._kind = kin::data_node_proposal::kind::expired;
             return p;
         }
         ++_proposals_here;
@@ -290,9 +310,10 @@ auto data_node::holds(const std::string& key) const -> bool {
     return g && g->_owner == _name;
 }
 
-auto data_node::serve(std::string_view target, std::string_view body) -> kin::data_api_answer {
+auto data_node::serve(std::string_view target, std::string_view body, std::uint64_t deadline_ms)
+    -> kin::data_api_answer {
     ++_served;
-    auto a = kin::serve_data_api(_deps, true, "POST", target, body);
+    auto a = kin::serve_data_api(_deps, true, "POST", target, body, deadline_ms);
     BOOST_REQUIRE(a.has_value());
     return std::move(*a);
 }
@@ -336,6 +357,20 @@ auto service_config(kin::key_provider kms = {}) -> kin::kinesis_service_config {
     return c;
 }
 
+/// Proposal deadlines short enough that waiting one out keeps tests quick.
+auto quick_options() -> kin::remote_data_options {
+    kin::remote_data_options o;
+    o._proposals.budget = std::chrono::milliseconds{300};
+    o._proposals.clock_skew = std::chrono::milliseconds{150};
+    return o;
+}
+
+auto wall_ms() -> std::uint64_t {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
 /// A front end with no replica: the service and the Lease API over the
 /// remote access.
 struct front_end_only {
@@ -346,7 +381,7 @@ struct front_end_only {
     kin::lease_api<kin::remote_data_access, allow_all> leases;
 
     explicit front_end_only(layout& l, kin::key_provider kms = {})
-        : data(l.seeds(), l.transport()),
+        : data(l.seeds(), l.transport(), quick_options()),
           service(data, service_config(std::move(kms))),
           leases(data, auth, kin::front_end_config{}) {
         service.register_with(fe);
@@ -619,15 +654,17 @@ BOOST_AUTO_TEST_CASE(a_write_that_may_have_committed_is_not_retried) {
     std::vector<std::string> failures;
     kin::remote_data_options opts;
     opts._on_failure = [&](std::string_view line) { failures.emplace_back(line); };
+    opts._proposals.budget = std::chrono::milliseconds{200};
+    opts._proposals.clock_skew = std::chrono::milliseconds{100};
     kin::remote_data_access flaky(
         {"d1:4567"},
-        [&](const std::string& address, std::string_view target,
-            std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+        [&](const std::string& address, std::string_view target, std::string body,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
             if (target == kin::data_api::k_propose_path) {
                 ++calls;
                 return std::pair{503U, std::string("not committed here")};
             }
-            return l.transport()(address, target, std::move(body));
+            return l.transport()(address, target, std::move(body), deadline_ms);
         },
         opts);
     const kin::stream_command c = kin::shard_tip_command{kin::routing_key(rec._id, 0)};
@@ -655,12 +692,12 @@ BOOST_AUTO_TEST_CASE(a_call_no_replica_answers_says_what_each_target_said) {
     opts._on_failure = [&](std::string_view line) { failures.emplace_back(line); };
     kin::remote_data_access lost(
         {"d1:4567"},
-        [&](const std::string& address, std::string_view target,
-            std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+        [&](const std::string& address, std::string_view target, std::string body,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
             if (target == kin::data_api::k_shard_path) {
                 return std::pair{404U, std::string("no such group here")};
             }
-            return l.transport()(address, target, std::move(body));
+            return l.transport()(address, target, std::move(body), deadline_ms);
         },
         opts);
     BOOST_TEST(!lost.shard(kin::routing_key(rec._id, 0)).has_value());
@@ -769,7 +806,8 @@ struct cluster_stub {
         committed,
         not_leader,
         no_replica,
-        failed
+        failed,
+        expired
     };
     struct here_result {
         here_kind _kind = here_kind::failed;
@@ -777,7 +815,7 @@ struct cluster_stub {
         std::optional<kythira::host_node_id> _leader;
     };
     auto propose_here(const std::string& /*key*/, const std::vector<std::byte>& /*command*/,
-                      kin::admission /*mode*/) -> here_result {
+                      kin::admission /*mode*/, std::uint64_t /*deadline_ms*/) -> here_result {
         return {};
     }
 };
@@ -798,9 +836,10 @@ BOOST_AUTO_TEST_CASE(routes_name_the_replicas_a_group_has_now_not_the_ones_it_wa
     host._replicas[7] =
         replica_stub{._membership = {.voters = {id(2), id(3), id(4)}}, ._leader = false};
     cluster_stub cluster;
-    kin::remote_data_access local({}, [](const std::string&, std::string_view, std::string) {
-        return std::optional<std::pair<unsigned, std::string>>{};
-    });
+    kin::remote_data_access local(
+        {}, [](const std::string&, std::string_view, std::string, std::uint64_t) {
+            return std::optional<std::pair<unsigned, std::string>>{};
+        });
     const auto deps = kin::data_api_deps_over(
         host, cluster, local, [](const kythira::host_node_id& n) -> std::optional<std::string> {
             return "kin-" + kythira::host_node_id_text(n) + ":4567";
@@ -852,9 +891,10 @@ BOOST_AUTO_TEST_CASE(a_follower_names_the_leader_it_knows_and_where_it_is) {
     host._replicas[7] = replica_stub{
         ._membership = {.voters = {id(1), id(2), id(3)}, .joint = true}, ._known_leader = id(4)};
     cluster_stub cluster;
-    kin::remote_data_access local({}, [](const std::string&, std::string_view, std::string) {
-        return std::optional<std::pair<unsigned, std::string>>{};
-    });
+    kin::remote_data_access local(
+        {}, [](const std::string&, std::string_view, std::string, std::uint64_t) {
+            return std::optional<std::pair<unsigned, std::string>>{};
+        });
     const auto deps = kin::data_api_deps_over(
         host, cluster, local, [](const kythira::host_node_id& n) -> std::optional<std::string> {
             return "kin-" + kythira::host_node_id_text(n) + ":4567";
@@ -905,4 +945,157 @@ BOOST_AUTO_TEST_CASE(a_write_follows_a_not_leader_hint_to_a_suspect_leader) {
     BOOST_TEST(put().status == 200U);
     BOOST_TEST(d3._proposals_here.load() == d3_before + 1U);
     BOOST_TEST(f.data.stats()._unreachable == unreachable);
+}
+
+// A propose a data node got and answered, whose answer never came back
+// (a timeout), while leadership moved to another replica. The front end
+// used to take the silence for an unreachable node and send the write to
+// the next replica, the new leader, which proposed it a second time.
+// Now it is sent nowhere else, and the call fails only once the first
+// node can no longer submit it, so the client's retry cannot be
+// overtaken by it.
+BOOST_AUTO_TEST_CASE(a_write_with_no_answer_is_never_sent_to_another_node) {
+    std::int64_t clock = 1'762'776'000'000;
+    layout l(clock);
+    auto& d1 = l.add_node("d1");
+    auto& d2 = l.add_node("d2");
+    l.add_group(1, range(std::nullopt, std::nullopt), "d1", {"d1", "d2"}, "d1");
+    front_end_only f(l);
+    f.ok("CreateStream", {{"StreamName", "s"}, {"ShardCount", 1}});
+    const auto rec = **f.data.find_stream(k_account, "s");
+
+    std::vector<std::string> proposed_at;
+    std::uint64_t deadline = 0;
+    std::vector<std::string> failures;
+    auto opts = quick_options();
+    opts._on_failure = [&](std::string_view line) { failures.emplace_back(line); };
+    kin::remote_data_access lossy(
+        l.seeds(),
+        [&](const std::string& address, std::string_view target, std::string body,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
+            if (target != kin::data_api::k_propose_path) {
+                return l.transport()(address, target, std::move(body), deadline_ms);
+            }
+            proposed_at.push_back(address);
+            deadline = deadline_ms;
+            auto a = l.transport()(address, target, std::move(body), deadline_ms);
+            if (address.starts_with("d1:")) {
+                l.move_leader(1, "d2");
+                return std::pair{kin::data_api::k_no_answer, std::string()};
+            }
+            return a;
+        },
+        opts);
+    const auto d1_before = d1._proposals_here.load();
+    const kin::stream_command c = kin::tag_stream_command{
+        ._account = std::string(k_account), ._name = "s", ._id = rec._id, ._set = {{"env", "v1"}}};
+    BOOST_TEST(!lossy.propose(kin::command_key(c), kin::encode_command(c), kin::admission::none));
+    const auto failed_at = wall_ms();
+    BOOST_TEST_REQUIRE(proposed_at.size() == 1U);
+    BOOST_TEST(proposed_at[0].starts_with("d1:"));
+    BOOST_TEST(d1._proposals_here.load() == d1_before + 1U);
+    BOOST_TEST(d2._proposals_here.load() == 0U);
+    BOOST_TEST(deadline != 0U);
+    BOOST_TEST(failed_at >= deadline + 150U);
+    BOOST_REQUIRE(failures.size() == 1U);
+    BOOST_TEST(failures[0].find("no answer") != std::string::npos, failures[0]);
+}
+
+// A propose that reaches a data node after its deadline (held up on the
+// way, its sender long gone) is refused with 410 and proposes nothing;
+// one with no deadline (a front end that predates them) is served.
+BOOST_AUTO_TEST_CASE(a_propose_that_reaches_a_data_node_late_is_refused) {
+    std::int64_t clock = 1'762'776'000'000;
+    layout l(clock);
+    auto& d1 = l.add_node("d1");
+    l.add_group(1, range(std::nullopt, std::nullopt), "d1", {"d1"}, "d1");
+    front_end_only f(l);
+    f.ok("CreateStream", {{"StreamName", "s"}, {"ShardCount", 1}});
+    const auto rec = **f.data.find_stream(k_account, "s");
+
+    const kin::stream_command c = kin::tag_stream_command{
+        ._account = std::string(k_account), ._name = "s", ._id = rec._id, ._set = {{"env", "v1"}}};
+    const auto key = kin::command_key(c);
+
+    // The body a front end sends, and the deadline it sends with it.
+    std::string sent;
+    std::uint64_t sent_deadline = 0;
+    kin::remote_data_access capture(
+        l.seeds(),
+        [&](const std::string& address, std::string_view target, std::string b,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
+            if (target == kin::data_api::k_propose_path) {
+                sent = b;
+                sent_deadline = deadline_ms;
+            }
+            return l.transport()(address, target, std::move(b), deadline_ms);
+        },
+        quick_options());
+    const auto before = wall_ms();
+    BOOST_TEST_REQUIRE(
+        capture.propose(key, kin::encode_command(c), kin::admission::none).has_value());
+    BOOST_TEST(sent_deadline >= before + 300U);
+    BOOST_TEST(sent_deadline <= wall_ms() + 300U);
+    const auto proposals = d1._proposals_here.load();
+
+    const auto late = d1.serve(kin::data_api::k_propose_path, sent, wall_ms() - 1);
+    BOOST_TEST(late._status == kin::data_api::k_expired);
+    BOOST_TEST(d1._proposals_here.load() == proposals);
+    const auto legacy = d1.serve(kin::data_api::k_propose_path, sent, 0);
+    BOOST_TEST(legacy._status == kin::data_api::k_ok);
+    BOOST_TEST(d1._proposals_here.load() == proposals + 1U);
+}
+
+// A data node that answers 410 proposed nothing: the front end fails the
+// call at once (no deadline to wait out) and sends it nowhere else; and a
+// call whose deadline passed while it was being routed goes to no node.
+BOOST_AUTO_TEST_CASE(a_write_past_its_deadline_goes_to_no_node) {
+    std::int64_t clock = 1'762'776'000'000;
+    layout l(clock);
+    l.add_node("d1");
+    l.add_node("d2");
+    l.add_group(1, range(std::nullopt, std::nullopt), "d2", {"d1", "d2"}, "d1");
+    front_end_only f(l);
+    f.ok("CreateStream", {{"StreamName", "s"}, {"ShardCount", 1}});
+    const auto rec = **f.data.find_stream(k_account, "s");
+    const kin::stream_command c = kin::shard_tip_command{kin::routing_key(rec._id, 0)};
+
+    std::uint64_t now = 1'800'000'000'000;
+    auto opts = quick_options();
+    opts._proposals.budget = std::chrono::seconds{10};
+    opts._proposals.clock_skew = std::chrono::seconds{60};  // never waited out here
+    opts._proposals.now_ms = [&now] { return now; };
+    int proposes = 0;
+    kin::remote_data_access slow(
+        l.seeds(),
+        [&](const std::string& address, std::string_view target, std::string body,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
+            if (target == kin::data_api::k_propose_path) {
+                ++proposes;
+                // d1 says "not leader, d2 leads" (nothing proposed) only
+                // after the whole budget went by.
+                now += 11'000;
+            }
+            return l.transport()(address, target, std::move(body), deadline_ms);
+        },
+        opts);
+    BOOST_TEST(!slow.propose(kin::command_key(c), kin::encode_command(c), kin::admission::none));
+    BOOST_TEST(proposes == 1);
+    BOOST_TEST(slow.stats()._expired == 1U);
+
+    int gone = 0;
+    kin::remote_data_access refused(
+        l.seeds(),
+        [&](const std::string& address, std::string_view target, std::string body,
+            std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
+            if (target == kin::data_api::k_propose_path) {
+                ++gone;
+                return std::pair{kin::data_api::k_expired, std::string("late")};
+            }
+            return l.transport()(address, target, std::move(body), deadline_ms);
+        },
+        opts);
+    BOOST_TEST(!refused.propose(kin::command_key(c), kin::encode_command(c), kin::admission::none));
+    BOOST_TEST(gone == 1);
+    BOOST_TEST(refused.stats()._expired == 1U);
 }

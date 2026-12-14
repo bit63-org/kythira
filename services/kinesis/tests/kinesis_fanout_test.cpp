@@ -519,8 +519,12 @@ BOOST_AUTO_TEST_CASE(gateway_streams_events_over_chunked_http) {
 
     kin::gateway<front_end_type> gw(
         f.fe,
-        [&f](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode) {
-            return f.cluster.propose(key, cmd, mode);
+        [&f](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode,
+             std::uint64_t /*deadline_ms*/) {
+            auto r = f.cluster.propose(key, cmd, mode);
+            return r ? kin::forward_answer{._kind = kin::forward_answer::kind::committed,
+                                           ._result = r}
+                     : kin::forward_answer{._kind = kin::forward_answer::kind::unknown};
         },
         f.store.get(), "a-forwarding-secret-of-some-length");
     https::server_config sc;
@@ -616,8 +620,12 @@ BOOST_AUTO_TEST_CASE(gateway_streams_events_over_http2) {
 
     kin::gateway<front_end_type> gw(
         f.fe,
-        [&f](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode) {
-            return f.cluster.propose(key, cmd, mode);
+        [&f](const std::string& key, const std::vector<std::byte>& cmd, kin::admission mode,
+             std::uint64_t /*deadline_ms*/) {
+            auto r = f.cluster.propose(key, cmd, mode);
+            return r ? kin::forward_answer{._kind = kin::forward_answer::kind::committed,
+                                           ._result = r}
+                     : kin::forward_answer{._kind = kin::forward_answer::kind::unknown};
         },
         f.store.get(), "a-forwarding-secret-of-some-length");
     https::server_config sc;

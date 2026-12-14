@@ -71,8 +71,8 @@ template<typename FrontEnd>
 auto make_gateway(FrontEnd& fe, std::string secret) -> std::unique_ptr<gateway<FrontEnd>> {
     return std::make_unique<gateway<FrontEnd>>(
         fe,
-        [](const std::string&, const std::vector<std::byte>&, admission) {
-            return std::optional<apply_result>{};
+        [](const std::string&, const std::vector<std::byte>&, admission, std::uint64_t) {
+            return forward_answer{};
         },
         nullptr, std::move(secret));
 }

@@ -140,10 +140,33 @@ inline constexpr std::string_view k_metrics_path = "/metrics";
 /// The node's role set, on `/healthz` and on a refusal for want of one.
 inline constexpr std::string_view k_roles_header = "x-kythira-roles";
 
-/// Proposes a forwarded command on this node without forwarding it again
-/// (`raft_stream_cluster::propose_local`).
-using local_proposer = std::function<std::optional<apply_result>(
-    const std::string& key, const std::vector<std::byte>& command, admission mode)>;
+/// Proposes a forwarded command on this node without forwarding it again,
+/// submitting it nowhere after `deadline_ms` (0: no deadline), and says
+/// whether anything was proposed (`raft_stream_cluster::propose_here`,
+/// through `forwarded_proposal`).
+using local_proposer =
+    std::function<forward_answer(const std::string& key, const std::vector<std::byte>& command,
+                                 admission mode, std::uint64_t deadline_ms)>;
+
+/// `local_proposer` over a `raft_stream_cluster`.
+template<typename RaftCluster>
+[[nodiscard]] auto forwarded_proposal(RaftCluster& cluster, const std::string& key,
+                                      const std::vector<std::byte>& command, admission mode,
+                                      std::uint64_t deadline_ms) -> forward_answer {
+    using here = typename RaftCluster::here_kind;
+    auto r = cluster.propose_here(key, command, mode, deadline_ms);
+    switch (r._kind) {
+        case here::committed:
+            return {._kind = forward_answer::kind::committed, ._result = std::move(r._result)};
+        case here::not_leader:
+        case here::no_replica:
+        case here::expired:
+            return {._kind = forward_answer::kind::not_proposed};
+        case here::failed:
+            break;
+    }
+    return {._kind = forward_answer::kind::unknown};
+}
 
 namespace gateway_detail {
 
@@ -794,8 +817,10 @@ private:
         const auto id_it = req.find(k_request_id_header);
         const scoped_request_id request_scope(
             id_it == req.end() ? std::string() : sanitized_request_id(id_it->value()));
+        const auto d = req.find(forward::k_deadline_header);
         const auto a = serve_data_api(*_data_api, signed_ok || identity_ok,
-                                      std::string_view(req.method_string()), path, req.body());
+                                      std::string_view(req.method_string()), path, req.body(),
+                                      d == req.end() ? 0 : forward::parse_deadline(d->value()));
         if (!a) {
             return gateway_detail::reply(req, 404, "not found\n", "text/plain");
         }
@@ -837,14 +862,23 @@ private:
             return refuse(req, 400, "malformed proposal");
         }
         ++_stats._forwarded_in;
-        const auto r = _propose ? _propose(p->_key, p->_command, p->_admission) : std::nullopt;
-        if (!r) {
-            // Not the leader any more, or no commit in time: the first node
-            // fails the write as unavailable and the client retries.
-            return refuse(req, 503, "not committed here");
+        const auto d = req.find(forward::k_deadline_header);
+        const auto deadline_ms = d == req.end() ? 0 : forward::parse_deadline(d->value());
+        const auto r = _propose ? _propose(p->_key, p->_command, p->_admission, deadline_ms)
+                                : forward_answer{};
+        if (r._kind == forward_answer::kind::committed && r._result) {
+            return gateway_detail::reply(req, 200,
+                                         gateway_detail::to_string(encode_result(*r._result)),
+                                         "application/octet-stream");
         }
-        return gateway_detail::reply(req, 200, gateway_detail::to_string(encode_result(*r)),
-                                     "application/octet-stream");
+        if (r._kind == forward_answer::kind::not_proposed) {
+            // Not the leader, no replica here, or past its deadline: nothing
+            // was submitted, so the first node may fail the write at once.
+            return refuse(req, 409, "not proposed here");
+        }
+        // Submitted and not seen committed in time: the first node waits
+        // out the deadline before it fails the write as unavailable.
+        return refuse(req, 503, "not committed here");
     }
 
     auto txn(const https::request& req) -> https::response {
@@ -899,7 +933,10 @@ private:
 };
 
 /// The forwarder `raft_stream_cluster` takes: posts the command to the
-/// leader's gateway, found by `address_of`.
+/// leader's gateway, found by `address_of`, with its deadline. A 200 is
+/// the result; a request never sent, or answered with anything but a 503,
+/// proposed nothing; a 503, or no answer to a request that was sent, may
+/// have (a gateway without deadlines answers 503 to everything).
 template<typename NodeId>
 [[nodiscard]] auto make_http_forwarder(
     const peer_client& client, std::string secret,
@@ -909,28 +946,42 @@ template<typename NodeId>
     }) {
     return [&client, secret = std::move(secret), address_of = std::move(address_of),
             clock = std::move(clock)](const NodeId& leader, const std::string& key,
-                                      const std::vector<std::byte>& command,
-                                      admission mode) -> std::optional<apply_result> {
+                                      const std::vector<std::byte>& command, admission mode,
+                                      std::uint64_t deadline_ms) -> forward_answer {
+        using kind = forward_answer::kind;
         if (secret.empty()) {
-            return std::nullopt;
+            return {};
         }
         const auto address = address_of(leader);
         if (!address) {
-            return std::nullopt;
+            return {};
         }
         auto body = forward::encode_body({._key = key, ._command = command, ._admission = mode});
         const auto signature = forward::sign(secret, body, clock());
-        const auto res = client.request(*address, boost::beast::http::verb::post, forward::k_path,
-                                        {{std::string(forward::k_header), signature},
-                                         {"Content-Type", "application/octet-stream"}},
-                                        std::move(body));
-        if (!res || res->_status != 200) {
-            return std::nullopt;
+        std::vector<std::pair<std::string, std::string>> headers = {
+            {std::string(forward::k_header), signature},
+            {"Content-Type", "application/octet-stream"}};
+        if (deadline_ms != 0) {
+            headers.emplace_back(std::string(forward::k_deadline_header),
+                                 std::to_string(deadline_ms));
+        }
+        const auto out = client.exchange(*address, boost::beast::http::verb::post, forward::k_path,
+                                         headers, std::move(body));
+        if (!out._response) {
+            return {._kind = out._sent ? kind::unknown : kind::not_proposed};
+        }
+        if (out._response->_status == 503) {
+            return {._kind = kind::unknown};
+        }
+        if (out._response->_status != 200) {
+            return {};
         }
         try {
-            return decode_result(gateway_detail::to_bytes(res->_body));
+            return {._kind = kind::committed,
+                    ._result = decode_result(gateway_detail::to_bytes(out._response->_body))};
         } catch (const std::exception&) {
-            return std::nullopt;
+            // A 200 means it committed; its answer did not survive.
+            return {._kind = kind::unknown};
         }
     };
 }

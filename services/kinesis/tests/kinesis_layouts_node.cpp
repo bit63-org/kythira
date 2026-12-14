@@ -50,7 +50,7 @@ struct loopback_data_node::impl {
         data_api_deps deps;
         deps._local = &_local;
         deps._propose_here = [this](const std::string& key, const std::vector<std::byte>& command,
-                                    admission mode) {
+                                    admission mode, std::uint64_t /*deadline_ms*/) {
             data_node_proposal p;
             p._result = _view.propose(key, command, mode);
             p._kind =
@@ -73,8 +73,11 @@ struct loopback_data_node::impl {
         };
         _gateway = std::make_unique<gateway_type>(
             _fe,
-            [this](const std::string& key, const std::vector<std::byte>& command, admission mode) {
-                return _view.propose(key, command, mode);
+            [this](const std::string& key, const std::vector<std::byte>& command, admission mode,
+                   std::uint64_t /*deadline_ms*/) {
+                auto r = _view.propose(key, command, mode);
+                return r ? forward_answer{._kind = forward_answer::kind::committed, ._result = r}
+                         : forward_answer{._kind = forward_answer::kind::unknown};
             },
             nullptr, std::string(layout_detail::k_secret));
         _gateway->set_roles(layers::role_set::parse("data,segments"));
