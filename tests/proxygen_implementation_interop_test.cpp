@@ -64,6 +64,10 @@
 #include <memory>
 #include <thread>
 
+#include "support/beast_transport_bundles.hpp"
+#include "support/http_transport_bundles.hpp"
+#include "support/proxygen_transport_bundles.hpp"
+
 // Initialize Folly exactly once for the whole module, for the same reason
 // three_way_http_transport_equivalence_test.cpp does: this binary combines the
 // Beast (boost::asio) and Proxygen (Folly) transports in one process, and
@@ -108,14 +112,9 @@ const std::uint16_t proxygen_server_port_for_httplib_client = kythira::testing::
 // socket being accepted on.
 constexpr std::chrono::milliseconds server_settle_time{200};
 
-using httplib_transport_types =
-    kythira::http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                  kythira::executor_default>;
-using beast_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
-using proxygen_transport_types = kythira::future_default_proxygen_transport_types<
-    kythira::json_serializer, kythira::noop_metrics, kythira::executor_default>;
+using httplib_transport_types = kythira::test_bundles::httplib_json;
+using beast_transport_types = kythira::test_bundles::beast_json;
+using proxygen_transport_types = kythira::test_bundles::proxygen_json;
 
 }  // namespace
 

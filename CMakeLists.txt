@@ -2151,6 +2151,19 @@ endif()
 # (kythira_dynamodb_run_cluster_memory, 402 s / 4.2 GiB clang), but each test
 # still peaks near 3 GiB and stays pooled.
 #
+# ── HTTP transports compiled once for their tests (December 14, 2026) ───────
+#
+# The pooled Beast and Proxygen tests each instantiated the same transport
+# client and server types. kythira_test_beast_instantiations and
+# kythira_test_proxygen_instantiations (tests/support/) now compile them once,
+# pooled, and ten tests link them; kythira_test_httplib_instantiations does
+# the same for cpp-httplib unpooled. Locally on clang++-18 (-O2, Boost
+# backend) beast_integration_test, beast_cross_transport_equivalence_test and
+# http_implementation_interop_test went from 97 + 135 + 129 s to
+# 36 + 46 + 42 s, against 120 s once for the Beast instantiation and 38 s for
+# the httplib one. The tests stay pooled until the after measurement
+# (heavy-translation-unit-split task 8) gives their new RSS.
+#
 # ── The four that were never in the table (September 9, 2026) ────────────────
 #
 # multi_raft_http_benchmark_test, multi_raft_performance_report and

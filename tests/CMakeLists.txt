@@ -246,21 +246,65 @@ endfunction()
 # tasks.md Known Follow-ups). Each file picks its own disjoint port range, so
 # these can safely run concurrently under `ctest -j` alongside each other and
 # alongside beast_cross_transport_equivalence_test below.
+# The HTTP transports' client and server over the canonical test bundles
+# (support/*_transport_bundles.hpp, which declare them `extern`), compiled
+# once for the tests that name them instead of in each
+# (.kiro/specs/heavy-translation-unit-split/ task 5). Built here so they have
+# the tests' flags, optimization level and future backend, and declared in
+# this first section so the pooled ones are scheduled early like the tests
+# that link them. The Beast and Proxygen ones are pooled for the same reason
+# as add_beast_test()/add_proxygen_test(): each is one of those tests' worth
+# of compiler RSS.
+if(TARGET httplib::httplib)
+    add_library(kythira_test_httplib_instantiations STATIC support/instantiate_httplib_json.cpp)
+    target_link_libraries(kythira_test_httplib_instantiations PUBLIC kythira_test_pch)
+endif()
+if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT)
+    add_library(kythira_test_beast_instantiations STATIC support/instantiate_beast_json.cpp)
+    set_target_properties(kythira_test_beast_instantiations PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    target_link_libraries(kythira_test_beast_instantiations PUBLIC kythira_test_pch Boost::beast)
+    if(TARGET OpenSSL::SSL)
+        target_link_libraries(kythira_test_beast_instantiations PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # See add_beast_test().
+        target_link_libraries(kythira_test_beast_instantiations PUBLIC atomic)
+    endif()
+endif()
+if(KYTHIRA_BUILD_PROXYGEN_TRANSPORT)
+    add_library(kythira_test_proxygen_instantiations STATIC support/instantiate_proxygen_json.cpp)
+    set_target_properties(kythira_test_proxygen_instantiations PROPERTIES JOB_POOL_COMPILE heavy_tu)
+    target_link_libraries(kythira_test_proxygen_instantiations PUBLIC kythira_test_pch
+        proxygen::proxygen proxygen::proxygenhttpserver Folly::folly)
+    if(TARGET OpenSSL::SSL)
+        target_link_libraries(kythira_test_proxygen_instantiations PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # See add_proxygen_test().
+        target_link_libraries(kythira_test_proxygen_instantiations PUBLIC atomic)
+    endif()
+endif()
+
 if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT)
     # Requirement 7.3's 415 retry, over Beast. Each transport implements the
     # retry itself, so each needs its own runtime evidence; Beast's is the chain
     # where the retry sits outside the connection-teardown handler.
     add_beast_test(beast_negotiation_retry_test beast_negotiation_retry_test.cpp)
     add_beast_test(beast_client_test beast_client_test.cpp)
+    target_link_libraries(beast_client_test PRIVATE kythira_test_beast_instantiations)
     add_beast_test(beast_server_test beast_server_test.cpp)
+    target_link_libraries(beast_server_test PRIVATE kythira_test_beast_instantiations)
     add_beast_test(beast_integration_test beast_integration_test.cpp)
+    target_link_libraries(beast_integration_test PRIVATE kythira_test_beast_instantiations)
     add_beast_test(beast_ssl_test beast_ssl_test.cpp)
+    target_link_libraries(beast_ssl_test PRIVATE kythira_test_beast_instantiations)
     # Textual and composite node ids (.kiro/specs/cloud-composite-node-ids/
     # tasks 6.2, 6.5): every RPC to a std::string and an aws_ec2_node_id
     # target, and the HTTPS host binding with a textual target. Its
     # certificates come from the test CA.
     if(TARGET certificate_authority)
         add_beast_test(beast_textual_node_id_test beast_textual_node_id_test.cpp)
+        target_link_libraries(beast_textual_node_id_test PRIVATE kythira_test_beast_instantiations)
         target_link_libraries(beast_textual_node_id_test PRIVATE certificate_authority)
     else()
         message(STATUS "beast_textual_node_id_test: skipped (requires certificate_authority)")
@@ -285,12 +329,16 @@ endif()
 if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND TARGET httplib::httplib)
     add_beast_test(beast_cross_transport_equivalence_test
         beast_cross_transport_equivalence_test.cpp)
+    target_link_libraries(beast_cross_transport_equivalence_test PRIVATE
+        kythira_test_beast_instantiations kythira_test_httplib_instantiations)
     # The interop axis the equivalence test above does *not* cover: one
     # implementation's client against a different implementation's server.
     # Both suites instantiate both transports; only this one pairs them
     # off-diagonal. Same dependency pair, so it is gated identically.
     add_beast_test(http_implementation_interop_test
         http_implementation_interop_test.cpp)
+    target_link_libraries(http_implementation_interop_test PRIVATE
+        kythira_test_beast_instantiations kythira_test_httplib_instantiations)
     # Both are in the `heavy_tu` pool, as every add_beast_test() target now
     # is. These two were pooled first and individually: measuring said the
     # pair are 4,422 MiB and 4,420 MiB -- two MiB apart, gated by the same
@@ -310,6 +358,7 @@ if(KYTHIRA_BUILD_PROXYGEN_TRANSPORT)
     # certificates come from the test CA.
     if(TARGET certificate_authority)
         add_proxygen_test(proxygen_textual_node_id_test proxygen_textual_node_id_test.cpp)
+        target_link_libraries(proxygen_textual_node_id_test PRIVATE kythira_test_proxygen_instantiations)
         target_link_libraries(proxygen_textual_node_id_test PRIVATE certificate_authority)
     else()
         message(STATUS "proxygen_textual_node_id_test: skipped (requires certificate_authority)")
@@ -346,6 +395,9 @@ if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_BUILD_PROXYGEN_TRANSPORT)
         JOB_POOL_COMPILE heavy_tu)
     target_link_libraries(three_way_http_transport_equivalence_test PRIVATE kythira_test_pch
         Boost::beast proxygen::proxygen proxygen::proxygenhttpserver Folly::folly)
+    target_link_libraries(three_way_http_transport_equivalence_test PRIVATE
+        kythira_test_httplib_instantiations kythira_test_beast_instantiations
+        kythira_test_proxygen_instantiations)
     if(TARGET OpenSSL::SSL)
         target_link_libraries(three_way_http_transport_equivalence_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
@@ -379,6 +431,9 @@ if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_BUILD_PROXYGEN_TRANSPORT)
         JOB_POOL_COMPILE heavy_tu)
     target_link_libraries(proxygen_implementation_interop_test PRIVATE kythira_test_pch
         Boost::beast proxygen::proxygen proxygen::proxygenhttpserver Folly::folly)
+    target_link_libraries(proxygen_implementation_interop_test PRIVATE
+        kythira_test_httplib_instantiations kythira_test_beast_instantiations
+        kythira_test_proxygen_instantiations)
     if(TARGET OpenSSL::SSL)
         target_link_libraries(proxygen_implementation_interop_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()

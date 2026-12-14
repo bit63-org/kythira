@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/beast_transport_bundles.hpp"
+
 // Full client+server round-trip slice of the one-file-per-concern split of
 // what used to be tests/beast_transport_test.cpp -- one-to-one with
 // tests/http_integration_test.cpp: real RPCs against a real
@@ -31,9 +33,7 @@ const std::uint16_t test_bind_port = kythira::testing::free_port();
 const std::string test_server_url = "http://127.0.0.1:" + std::to_string(test_bind_port);
 constexpr std::uint64_t test_node_id = 1;
 
-using test_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
+using test_transport_types = kythira::test_bundles::beast_json;
 
 auto register_echo_handlers(kythira::boost_beast_server<test_transport_types>& server) -> void {
     server.register_request_vote_handler(

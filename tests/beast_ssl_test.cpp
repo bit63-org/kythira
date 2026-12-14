@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/beast_transport_bundles.hpp"
+
 // TLS-focused slice of the one-file-per-concern split of what used to be
 // tests/beast_transport_test.cpp -- one-to-one with tests/http_ssl_*:
 // genuine end-to-end TLS handshakes (server-only and mutual), using a real
@@ -39,9 +41,7 @@ constexpr const char* test_bind_address = "127.0.0.1";
 const std::uint16_t test_bind_port_base = kythira::testing::free_port_block(11);
 constexpr std::uint64_t test_node_id = 1;
 
-using test_transport_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
+using test_transport_types = kythira::test_bundles::beast_json;
 
 auto register_echo_handlers(kythira::boost_beast_server<test_transport_types>& server) -> void {
     server.register_request_vote_handler(
