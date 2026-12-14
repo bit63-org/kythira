@@ -17,7 +17,7 @@
 /// Host operations act on `arn:<partition>:metal:<region>:<account>:host/<id>`
 /// (the caller's account: hosts belong to the provider, so the account is
 /// whose policy decides, not an owner). `RegisterHost`, `DescribeHosts`
-/// and the catalog operations act on `*`.
+/// and the catalog operations (images, boot nodes, racks) act on `*`.
 
 #include <raft/aws_request_authorizer.hpp>
 #include <raft/static_key_authorizer.hpp>
@@ -59,6 +59,11 @@ enum class api_operation : std::uint8_t {
     describe_boot_nodes,
     describe_unclaimed_hosts,
     discard_unclaimed_host,
+    // Requirement 1.7, task 2b: racks, in the catalog. Appended so the
+    // table above keeps its positions.
+    register_rack,
+    update_rack,
+    describe_racks,
 };
 
 struct api_operation_info {
@@ -70,7 +75,7 @@ struct api_operation_info {
     bool on_host;
 };
 
-inline constexpr std::array<api_operation_info, 21> api_operations = {{
+inline constexpr std::array<api_operation_info, 24> api_operations = {{
     {api_operation::register_host, "RegisterHost", true, false},
     {api_operation::update_host, "UpdateHost", true, true},
     {api_operation::describe_hosts, "DescribeHosts", false, false},
@@ -92,7 +97,20 @@ inline constexpr std::array<api_operation_info, 21> api_operations = {{
     {api_operation::describe_boot_nodes, "DescribeBootNodes", false, false},
     {api_operation::describe_unclaimed_hosts, "DescribeUnclaimedHosts", false, false},
     {api_operation::discard_unclaimed_host, "DiscardUnclaimedHost", true, false},
+    {api_operation::register_rack, "RegisterRack", true, false},
+    {api_operation::update_rack, "UpdateRack", true, false},
+    {api_operation::describe_racks, "DescribeRacks", false, false},
 }};
+
+// `info` indexes the table by the enum: every entry sits at its own value.
+static_assert([] {
+    for (std::size_t i = 0; i < api_operations.size(); ++i) {
+        if (static_cast<std::size_t>(api_operations[i].op) != i) {
+            return false;
+        }
+    }
+    return true;
+}());
 
 [[nodiscard]] constexpr auto find_operation(std::string_view name) noexcept
     -> std::optional<api_operation_info> {
@@ -129,7 +147,8 @@ inline constexpr std::string_view host_arn_template =
 }
 
 /// Static-key roles: `read_only` describes; `read_write` also runs the
-/// host lifecycle; the catalog (images, boot nodes) needs `admin`.
+/// host lifecycle (naming a host's rack included); the catalog (images,
+/// boot nodes, racks) needs `admin`.
 [[nodiscard]] inline auto metal_static_roles() -> aws_auth::static_role_table {
     aws_auth::static_role_table t;
     t.service_prefix = std::string(api_service);

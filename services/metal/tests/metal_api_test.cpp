@@ -295,6 +295,73 @@ BOOST_AUTO_TEST_CASE(enrollment_windows_and_unclaimed_reports) {
     BOOST_TEST(f.send("DiscardUnclaimedHost", {{"Mac", "02:00:00:00:09:09"}}).status == 404);
 }
 
+// Task 2b, Requirement 1.7: racks in the catalog (admin only), a host's
+// rack set by the operator, and the failure domains a host shows.
+BOOST_AUTO_TEST_CASE(racks_and_the_failure_domains_a_host_shows) {
+    fixture f;
+    auto r =
+        f.send("RegisterRack", {{"RackId", "r1"}, {"Spine", "spine-a"}, {"PowerDomain", "pdu-1"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Version").to_number<std::uint64_t>() == 1U);
+    BOOST_TEST(!r.body.at("Existing").as_bool());
+    r = f.send("RegisterRack", {{"RackId", "r1"}, {"Spine", "spine-a"}, {"PowerDomain", "pdu-1"}});
+    BOOST_TEST(r.body.at("Existing").as_bool());
+    r = f.send("RegisterRack", {{"RackId", "r1"}, {"Spine", "spine-b"}});
+    BOOST_TEST(r.status == 409);
+    BOOST_TEST(type_of(r) == "ResourceExistsException");
+    BOOST_TEST(f.send("RegisterRack", {{"RackId", "Rack One"}}).status == 400);
+    // Racks are catalog: an operator key may name one, not make one.
+    BOOST_TEST(f.send("RegisterRack", {{"RackId", "r2"}}, "AKIAOPS", "ops-secret").status == 403);
+
+    const auto id = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    auto h = f.host(id);
+    BOOST_TEST(!h.contains("Rack"));
+    BOOST_TEST(!h.contains("FailureDomain"));
+    r = f.send("UpdateHost", {{"HostId", id}, {"Rack", "r9"}}, "AKIAOPS", "ops-secret");
+    BOOST_TEST(r.status == 400);
+    r = f.send("UpdateHost", {{"HostId", id}, {"Rack", "r1"}}, "AKIAOPS", "ops-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    h = f.host(id);
+    BOOST_TEST(h.at("Rack").as_string() == "r1");
+    const auto& fd = h.at("FailureDomain").as_object();
+    BOOST_TEST(fd.at("Rack").as_string() == "r1");
+    BOOST_TEST(fd.at("Spine").as_string() == "spine-a");
+    BOOST_TEST(fd.at("PowerDomain").as_string() == "pdu-1");
+
+    // A re-spined rack moves every host in it.
+    r = f.send("UpdateRack", {{"RackId", "r1"}, {"ExpectedVersion", 1}, {"Spine", "spine-c"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Version").to_number<std::uint64_t>() == 2U);
+    BOOST_TEST(f.host(id).at("FailureDomain").as_object().at("Spine").as_string() == "spine-c");
+    r = f.send("UpdateRack", {{"RackId", "r1"}, {"ExpectedVersion", 1}, {"Spine", "spine-d"}});
+    BOOST_TEST(r.status == 409);
+    r = f.send("UpdateRack", {{"RackId", "r1"}, {"PowerDomain", ""}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!f.host(id).at("FailureDomain").as_object().contains("PowerDomain"));
+    BOOST_TEST(f.send("UpdateRack", {{"RackId", "r7"}}).status == 404);
+
+    r = f.send("DescribeRacks", {}, "AKIAREAD", "read-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto& racks = r.body.at("Racks").as_array();
+    BOOST_TEST_REQUIRE(racks.size() == 1U);
+    BOOST_TEST(racks.front().as_object().at("Hosts").to_number<std::uint64_t>() == 1U);
+    BOOST_TEST(f.send("DescribeRacks", {{"RackIds", json::array{"r2"}}})
+                   .body.at("Racks")
+                   .as_array()
+                   .empty());
+
+    // A host registered straight into a rack.
+    json::object body{{"Class", "storage"},
+                      {"Role", "s3_storage"},
+                      {"Rack", "r1"},
+                      {"Identity", {{"Macs", json::array{"02:00:00:00:02:02"}}}},
+                      {"Power", {{"Driver", "manual"}}}};
+    r = f.send("RegisterHost", body);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(r.body.at("HostId").to_number<std::uint64_t>()).at("Rack").as_string() ==
+               "r1");
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();

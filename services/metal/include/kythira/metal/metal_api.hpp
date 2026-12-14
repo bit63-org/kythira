@@ -282,8 +282,26 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     return static_cast<double>(ms) / 1000.0;
 }
 
-/// A host as the API shows it: never its BMC credentials.
-[[nodiscard]] inline auto host_json(const host_record& h, std::string_view arn) -> json::object {
+/// A rack as the API shows it, with how many live hosts name it.
+[[nodiscard]] inline auto rack_json(const rack_record& rk, std::size_t hosts) -> json::object {
+    json::object o{{"RackId", rk.id},
+                   {"Version", rk.version},
+                   {"Hosts", hosts},
+                   {"CreatedAt", static_cast<double>(rk.created_ms) / 1000.0}};
+    if (!rk.spine.empty()) {
+        o["Spine"] = rk.spine;
+    }
+    if (!rk.power_domain.empty()) {
+        o["PowerDomain"] = rk.power_domain;
+    }
+    return o;
+}
+
+/// A host as the API shows it: never its BMC credentials. `rack` is the
+/// record its rack names, when it names one: the host then shows its
+/// failure domains (Requirement 1.7), which EC2, khold and S3 place by.
+[[nodiscard]] inline auto host_json(const host_record& h, std::string_view arn,
+                                    const rack_record* rack = nullptr) -> json::object {
     json::array macs;
     for (const auto& m : h.identity.macs) {
         macs.emplace_back(m);
@@ -336,6 +354,17 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     }
     if (h.window_expires_ms != 0) {
         o["EnrollmentWindowExpiresAt"] = seconds(h.window_expires_ms);
+    }
+    if (!h.rack.empty()) {
+        o["Rack"] = h.rack;
+        json::object fd{{"Rack", h.rack}};
+        if (rack != nullptr && !rack->spine.empty()) {
+            fd["Spine"] = rack->spine;
+        }
+        if (rack != nullptr && !rack->power_domain.empty()) {
+            fd["PowerDomain"] = rack->power_domain;
+        }
+        o["FailureDomain"] = std::move(fd);
     }
     return o;
 }
@@ -507,6 +536,8 @@ private:
                 return error(400, "IdempotentParameterMismatchException", r.detail);
             case registry_status::full:
                 return error(429, "LimitExceededException", r.detail);
+            case registry_status::exists:
+                return error(409, "ResourceExistsException", r.detail);
             case registry_status::invalid:
                 break;
         }
@@ -711,6 +742,12 @@ private:
                 return describe_unclaimed(c);
             case api_operation::discard_unclaimed_host:
                 return discard_unclaimed(c);
+            case api_operation::register_rack:
+                return register_rack(c);
+            case api_operation::update_rack:
+                return update_rack(c);
+            case api_operation::describe_racks:
+                return describe_racks(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -755,6 +792,7 @@ private:
         }
         op.image_id = c.in.has("ImageId") ? c.in.u64("ImageId") : 0;
         op.boot_node = c.in.string("BootNode", false);
+        op.rack = c.in.string("Rack", false);
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -809,6 +847,9 @@ private:
         if (c.in.has("BootNode")) {
             op.boot_node = c.in.string("BootNode");
         }
+        if (c.in.has("Rack")) {
+            op.rack = c.in.string("Rack");
+        }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -860,7 +901,7 @@ private:
                         h.state == host_state::retired) {
                         continue;  // tombstones only when asked for
                     }
-                    hosts.emplace_back(api_detail::host_json(h, arn(c, id)));
+                    hosts.emplace_back(api_detail::host_json(h, arn(c, id), sm.rack(h.rack)));
                 }
             })) {
             return error(503, "ServiceUnavailableException", "the registry is unreachable");
@@ -1142,6 +1183,73 @@ private:
         }
         return commit(c, discard_unclaimed_command{.mac = *mac}, "",
                       [](const registry_result&) { return boost::json::object{}; });
+    }
+
+    [[nodiscard]] auto register_rack(call& c) -> api_response {
+        register_rack_command op;
+        op.id = c.in.string("RackId");
+        op.spine = c.in.string("Spine", false);
+        op.power_domain = c.in.string("PowerDomain", false);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        auto id = op.id;
+        return commit(c, std::move(op), "", [&](const registry_result& r) {
+            return boost::json::object{
+                {"RackId", id}, {"Version", r.version}, {"Existing", r.existing}};
+        });
+    }
+
+    [[nodiscard]] auto update_rack(call& c) -> api_response {
+        update_rack_command op;
+        op.id = c.in.string("RackId");
+        op.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (c.in.has("Spine")) {
+            op.spine = c.in.string("Spine");
+        }
+        if (c.in.has("PowerDomain")) {
+            op.power_domain = c.in.string("PowerDomain");
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        auto id = op.id;
+        return commit(c, std::move(op), "", [&](const registry_result& r) {
+            return boost::json::object{{"RackId", id}, {"Version", r.version}};
+        });
+    }
+
+    [[nodiscard]] auto describe_racks(call& c) -> api_response {
+        std::set<std::string> ids;
+        if (c.in.has("RackIds")) {
+            if (const auto* a = c.in.array("RackIds")) {
+                for (const auto& v : *a) {
+                    if (!v.is_string()) {
+                        return invalid("RackIds holds something other than a rack id");
+                    }
+                    ids.emplace(v.as_string());
+                }
+            }
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, rk] : sm.racks()) {
+                    if (!ids.empty() && !ids.contains(id)) {
+                        continue;
+                    }
+                    std::size_t hosts = 0;
+                    for (const auto& [hid, h] : sm.hosts()) {
+                        hosts += h.state != host_state::retired && h.rack == id ? 1 : 0;
+                    }
+                    out.emplace_back(api_detail::rack_json(rk, hosts));
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"Racks", std::move(out)}});
     }
 
     Authorizer& _auth;

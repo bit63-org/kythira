@@ -42,7 +42,7 @@ is one PR unless noted.
     built and are task 2b.
   - _Requirements: 1.1-1.6_
 
-- [ ] 2b. Rack records
+- [x] 2b. Rack records
   - `r/<rack_id>` records naming the network spine, in the catalog
     group; a host names its rack (optional, operator-set, never
     inferred); `RegisterRack`, `UpdateRack`, `DescribeRacks` with
@@ -50,6 +50,21 @@ is one PR unless noted.
     host's rack and spine and follows an operator's change
   - Property tests extended with rack operations
   - _Requirements: 1.1, 1.7, 2.2, 8.1_
+  - Done: `rack_record` (id, spine, power domain) in the registry's
+    catalog, `register_rack_command` / `update_rack_command`, and a
+    `rack` on the host record, set at registration or by `UpdateHost` in
+    any state and recorded in its history; a host may name only a rack
+    that exists. The power domain is on the rack because Requirement 17.6
+    has khold and S3 take it from metal and no record held it. Host
+    commands carry the rack as a field appended after the old ones, so
+    entries written before it still decode (as no rack), and the snapshot
+    is version 2 with version 1 still restoring. `RegisterRack` and
+    `UpdateRack` are catalog calls (admin keys); `DescribeHosts` shows a
+    racked host's `FailureDomain` (rack, spine, power domain), which is
+    what EC2, khold and S3 read. The EC2 server record half waits for
+    EC2's server records (ec2-compatible-api tasks 5 and 7); task 11's
+    join hands the host's failure domains to the owning service and
+    re-sends them when the operator changes them.
 
 - [x] 3. Admin API, action table and CLI
   - JSON over HTTPS, SigV4, `metal:` actions, client tokens, every call
