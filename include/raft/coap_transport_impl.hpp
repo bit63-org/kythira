@@ -1953,12 +1953,11 @@ auto coap_client<Types, NodeId>::enable_auto_reload(std::chrono::seconds poll_in
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.cert_file, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.cert_file);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception&) {
                     auto metric = _metrics;
                     metric.set_metric_name("coap.client.tls_reload.failed");
@@ -4411,12 +4410,11 @@ auto coap_server<Types, NodeId>::enable_auto_reload(std::chrono::seconds poll_in
     disable_auto_reload();
     _auto_reload_thread = std::jthread([this, poll_interval](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(_config.cert_file, ec);
-            if (!ec && mtime != _last_reloaded_cert_mtime) {
+            auto stamp = file_stamp_of(_config.cert_file);
+            if (stamp && stamp != _last_reloaded_cert_stamp) {
                 try {
                     reload_tls_material();
-                    _last_reloaded_cert_mtime = mtime;
+                    _last_reloaded_cert_stamp = stamp;
                 } catch (const std::exception&) {
                     // A failed automatic reload is reported, not fatal — the next
                     // poll retries (Requirement 16.7).
