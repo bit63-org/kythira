@@ -10,8 +10,10 @@
 // write and leaves every reference count equal to a recount; the workers
 // run on the leader only and follow it; change log cursors move with
 // leadership; a member cut off throws metadata_unavailable (503 on the
-// metadata route); restarted members keep their replicas; and a member
-// brought back by a snapshot fetches the change log segment it names.
+// metadata route); restarted members keep their replicas; a member
+// brought back by a snapshot fetches the change log segment it names; and
+// a proposal held up past its deadline is never submitted, so it cannot
+// land after a newer write (Requirement 16.4).
 
 #define BOOST_TEST_MODULE s3_raft_metadata_test
 #include <boost/test/unit_test.hpp>
@@ -198,10 +200,21 @@ struct member {
     std::thread driver;
 };
 
+/// The members' proposal deadlines unless a case picks its own: shorter
+/// than a deployment's, so a case whose member cannot reach the leader
+/// waits less before its write fails (`proposal_timing::settle`).
+auto fixture_timing() -> proposal_timing {
+    proposal_timing t;
+    t.budget = std::chrono::milliseconds{2000};
+    t.clock_skew = std::chrono::milliseconds{500};
+    return t;
+}
+
 class cluster {
 public:
-    explicit cluster(std::uint64_t snapshot_threshold_bytes = 0)
-        : _snapshot_threshold(snapshot_threshold_bytes) {
+    explicit cluster(std::uint64_t snapshot_threshold_bytes = 0,
+                     proposal_timing timing = fixture_timing())
+        : _snapshot_threshold(snapshot_threshold_bytes), _timing(std::move(timing)) {
         for (std::uint64_t id = 1; id <= k_members; ++id) {
             auto m = std::make_unique<member>();
             m->id = id;
@@ -218,10 +231,37 @@ public:
     }
 
     ~cluster() {
+        for (auto& t : _late) {
+            t.join();
+        }
         for (auto& m : _members) {
             close(*m);
         }
         _fabric.shutdown();
+    }
+
+    /// The next forwarded proposal is held up for `delay` on its way to the
+    /// leader, and its sender waits for the answer (a slow hop).
+    void hold_next_proposal(std::chrono::milliseconds delay) {
+        const std::lock_guard lock(_cut_mutex);
+        _hold = delay;
+        _lose = false;
+    }
+
+    /// The next forwarded proposal reaches the leader `delay` later, but
+    /// its sender is told at once that no answer came (a lost answer).
+    void lose_next_answer(std::chrono::milliseconds delay) {
+        const std::lock_guard lock(_cut_mutex);
+        _hold = delay;
+        _lose = true;
+    }
+
+    /// Whether a held or lost proposal has reached the hook.
+    [[nodiscard]] auto proposal_caught() const -> bool { return _caught.load(); }
+    /// What the leader answered the held or lost proposal.
+    [[nodiscard]] auto late_answer() const -> std::optional<metadata::reply_type::status> {
+        const std::lock_guard lock(_cut_mutex);
+        return _late_answer;
     }
 
     cluster(const cluster&) = delete;
@@ -309,9 +349,35 @@ private:
 
     auto forwarder(std::uint64_t self) -> metadata::forwarder {
         metadata::forwarder f;
-        f.propose = [this, self](const std::uint64_t& to, const std::vector<std::byte>& cmd) {
+        f.propose = [this, self](const std::uint64_t& to, const std::vector<std::byte>& cmd,
+                                 std::uint64_t deadline_ms) {
             reach(self, to);
-            return meta(to).serve_propose(cmd);
+            std::optional<std::chrono::milliseconds> hold;
+            bool lose = false;
+            {
+                const std::lock_guard lock(_cut_mutex);
+                std::swap(hold, _hold);
+                lose = _lose;
+            }
+            if (!hold) {
+                return meta(to).serve_propose(cmd, deadline_ms);
+            }
+            _caught = true;
+            auto late = [this, to, cmd, deadline_ms, delay = *hold] {
+                std::this_thread::sleep_for(delay);
+                const auto r = meta(to).serve_propose(cmd, deadline_ms);
+                const std::lock_guard lock(_cut_mutex);
+                _late_answer = r.result;
+                return r;
+            };
+            if (!lose) {
+                return late();
+            }
+            {
+                const std::lock_guard lock(_cut_mutex);
+                _late.emplace_back([late] { (void)late(); });
+            }
+            return metadata::reply_type{};  // unavailable: the answer was lost
         };
         f.read_index = [this, self](const std::uint64_t& to) {
             reach(self, to);
@@ -367,6 +433,7 @@ private:
         o.members = ids;
         o.group = k_group;
         o.timeout = std::chrono::milliseconds{3000};
+        o.proposals = _timing;
         o.forward = std::move(fwd);
         o.change_log = m.changes.get();
         auto meta = std::make_unique<metadata>(*m.raft, std::move(o));
@@ -400,8 +467,14 @@ private:
     std::uint64_t _snapshot_threshold;
     message_fabric _fabric;
     std::vector<std::unique_ptr<member>> _members;
-    std::mutex _cut_mutex;
+    proposal_timing _timing;
+    mutable std::mutex _cut_mutex;
     std::set<std::pair<std::uint64_t, std::uint64_t>> _cut;
+    std::optional<std::chrono::milliseconds> _hold;
+    bool _lose = false;
+    std::atomic<bool> _caught{false};
+    std::optional<metadata::reply_type::status> _late_answer;
+    std::vector<std::thread> _late;
 };
 
 // ---- index entries --------------------------------------------------------
@@ -434,6 +507,38 @@ auto put(metadata& m, const bucket_ref& b, const std::string& key) -> index_resu
     c.content = content_of(key);
     c.now_ms = ++g_now;
     return m.propose(c);
+}
+
+/// A PUT of `key` whose content is tagged `tag` (its etag is "e-<tag>").
+auto put_as(metadata& m, const bucket_ref& b, const std::string& key, const std::string& tag)
+    -> index_result {
+    index_command c;
+    c.op = kind::put_object;
+    c.target = b;
+    c.key = key;
+    c.owner = "111122223333";
+    c.content = content_of(tag);
+    c.now_ms = ++g_now;
+    return m.propose(c);
+}
+
+/// The etag of `key`'s current version as member `m` reads it.
+auto latest(metadata& m, const bucket_ref& b, const std::string& key) -> std::string {
+    const auto v = m.version(b.id, key, std::nullopt);
+    return v ? v->content.etag : std::string("(none)");
+}
+
+/// Wall-clock milliseconds, as `proposal_timing` reads them.
+auto wall_ms() -> std::uint64_t {
+    return proposal_timing{}.now();
+}
+
+/// Short deadlines, so the cases that wait them out stay quick.
+auto quick_timing() -> proposal_timing {
+    proposal_timing t;
+    t.budget = std::chrono::milliseconds{600};
+    t.clock_skew = std::chrono::milliseconds{200};
+    return t;
 }
 
 /// Every chunk's count, recounted from the versions and parts naming it.
@@ -776,4 +881,140 @@ BOOST_AUTO_TEST_CASE(a_member_restored_from_a_snapshot_fetches_its_change_log) {
         served += c.meta(id).stats().segments_served;
     }
     BOOST_TEST(served > 0U);
+}
+
+// The 2026-12-13 podman path run: a front end's PUT of v708 was held up on
+// its way to the index group's leader for about as long as an internal
+// call's 30 s timeout, the client retried and went on writing, and the
+// held-up proposal was submitted after v750, so the counter read back
+// v708. A proposal that reaches the leader after its deadline is refused
+// instead, and the newer write stays the newest.
+BOOST_AUTO_TEST_CASE(a_proposal_held_up_past_its_deadline_never_lands_after_a_newer_write) {
+    const auto timing = quick_timing();
+    cluster c(0, timing);
+    const auto l = c.await_leader();
+    const auto f = c.follower();
+    BOOST_REQUIRE(create_bucket(c.meta(l), "b").ok());
+    const auto b = ref(c.meta(f), "b");
+    BOOST_REQUIRE(put_as(c.meta(l), b, "counter", "v1").ok());
+
+    // The old write's forward is held up well past its deadline and skew.
+    c.hold_next_proposal(timing.budget + timing.clock_skew + std::chrono::milliseconds{900});
+    std::atomic<int> outcome{0};  // 1 acknowledged, 2 refused
+    std::thread old_write([&] {
+        try {
+            outcome = put_as(c.meta(f), b, "counter", "old").ok() ? 1 : 3;
+        } catch (const metadata_unavailable&) {
+            outcome = 2;
+        }
+    });
+    BOOST_REQUIRE(await([&] { return c.proposal_caught(); }));
+    // The caller has given up on it by now (its deadline and the clock
+    // allowance have passed) and writes on.
+    std::this_thread::sleep_for(timing.budget + timing.clock_skew);
+    BOOST_REQUIRE(put_as(c.meta(l), b, "counter", "new").ok());
+    old_write.join();
+
+    BOOST_TEST(outcome.load() == 2);
+    BOOST_TEST_REQUIRE(c.late_answer().has_value());
+    BOOST_TEST((*c.late_answer() == metadata::reply_type::status::expired));
+    BOOST_TEST(c.meta(l).stats().proposals_expired >= 1U);
+    for (std::uint64_t id = 1; id <= k_members; ++id) {
+        BOOST_TEST_CONTEXT("member " << id) {
+            BOOST_TEST(latest(c.meta(id), b, "counter") == "e-new");
+        }
+    }
+}
+
+// A member whose forwarded proposal got no answer does not know whether
+// the leader will still submit it, so it fails only once the deadline and
+// the clock allowance have passed: a caller that retries and writes on
+// after that cannot be overtaken by the first attempt.
+BOOST_AUTO_TEST_CASE(a_lost_answer_fails_only_once_the_proposal_can_no_longer_land) {
+    const auto timing = quick_timing();
+    cluster c(0, timing);
+    const auto l = c.await_leader();
+    const auto f = c.follower();
+    BOOST_REQUIRE(create_bucket(c.meta(l), "b").ok());
+    const auto b = ref(c.meta(f), "b");
+
+    // The proposal reaches the leader in time; only its answer is lost.
+    c.lose_next_answer(std::chrono::milliseconds{100});
+    const auto started = wall_ms();
+    BOOST_CHECK_THROW((void)put_as(c.meta(f), b, "k", "first"), metadata_unavailable);
+    const auto waited = wall_ms() - started;
+    BOOST_TEST(waited >= static_cast<std::uint64_t>((timing.budget + timing.clock_skew).count()));
+    BOOST_REQUIRE(await([&] { return c.late_answer().has_value(); }));
+    BOOST_TEST((*c.late_answer() == metadata::reply_type::status::ok));
+    // The retry the caller makes now is the newest version.
+    BOOST_REQUIRE(put_as(c.meta(f), b, "k", "retry").ok());
+    BOOST_TEST(latest(c.meta(l), b, "k") == "e-retry");
+
+    // One that reaches the leader too late is refused there.
+    c.lose_next_answer(timing.budget + timing.clock_skew + std::chrono::milliseconds{300});
+    BOOST_CHECK_THROW((void)put_as(c.meta(f), b, "k", "too-late"), metadata_unavailable);
+    BOOST_REQUIRE(await([&] { return c.late_answer() == metadata::reply_type::status::expired; }));
+    BOOST_TEST(latest(c.meta(l), b, "k") == "e-retry");
+}
+
+// On the metadata route a front end's deadline travels with the entry: one
+// that arrives late is refused with 503 and not submitted, and a body
+// without a deadline (a front end that predates them) is still served.
+BOOST_AUTO_TEST_CASE(the_metadata_route_refuses_a_proposal_past_its_deadline) {
+    cluster c;
+    const auto f = c.follower();
+    BOOST_REQUIRE(create_bucket(c.meta(f), "b").ok());
+    const auto b = ref(c.meta(f), "b");
+    metadata_server server(c.meta(f));
+    const auto body = [&](const std::string& tag, std::optional<std::uint64_t> deadline_ms) {
+        index_command cmd;
+        cmd.op = kind::put_object;
+        cmd.target = b;
+        cmd.key = "k";
+        cmd.owner = "111122223333";
+        cmd.content = content_of(tag);
+        cmd.now_ms = ++g_now;
+        auto w = metadata_wire::begin();
+        w.str(metadata_wire::bytes_of(codec::encode(cmd)));
+        if (deadline_ms) {
+            w.u64(*deadline_ms);
+        }
+        return w.take();
+    };
+    const auto route = std::string(metadata_route_prefix) + "propose";
+    BOOST_TEST(server.handle("POST", route, body("in-time", wall_ms() + 10'000)).first == 200U);
+    BOOST_TEST(latest(c.meta(f), b, "k") == "e-in-time");
+    BOOST_TEST(server.handle("POST", route, body("late", wall_ms() - 1)).first == 503U);
+    BOOST_TEST(latest(c.meta(f), b, "k") == "e-in-time");
+    BOOST_TEST(server.handle("POST", route, body("legacy", std::nullopt)).first == 200U);
+    BOOST_TEST(latest(c.meta(f), b, "k") == "e-legacy");
+}
+
+// The remote side: a proposal carries its deadline on the wire, and a
+// failed one is reported only once no metadata node can still submit it.
+BOOST_AUTO_TEST_CASE(a_remote_proposal_carries_its_deadline_and_waits_out_a_failure) {
+    const auto timing = quick_timing();
+    std::string sent;
+    remote_metadata remote(
+        [&](std::string_view call,
+            const std::string& b) -> std::optional<std::pair<unsigned, std::string>> {
+            BOOST_TEST(call == "propose");
+            sent = b;
+            return std::nullopt;  // no node answered
+        },
+        timing);
+    index_command cmd;
+    cmd.op = kind::create_bucket;
+    cmd.bucket = "b";
+    cmd.now_ms = ++g_now;
+    const auto started = wall_ms();
+    BOOST_CHECK_THROW((void)remote.propose(cmd), metadata_unavailable);
+    const auto waited = wall_ms() - started;
+    BOOST_TEST(waited >= static_cast<std::uint64_t>((timing.budget + timing.clock_skew).count()));
+    auto r = metadata_wire::open(sent, "sent");
+    (void)r.str();
+    const auto deadline_ms = r.u64();
+    r.done("sent");
+    BOOST_TEST(deadline_ms >= started + static_cast<std::uint64_t>(timing.budget.count()));
+    BOOST_TEST(deadline_ms <= wall_ms());
 }

@@ -23,7 +23,13 @@
 ///    timeout, a lost connection) may have committed, so it throws
 ///    `metadata_unavailable`, which the pipeline answers with 503 (a client
 ///    retrying a 503 is what S3 allows for: every entry is idempotent or
-///    makes a new version).
+///    makes a new version). Every proposal carries a deadline
+///    (`proposal_timing`): no member submits it, or forwards it, after the
+///    deadline, the leader refuses a forwarded one that arrives late
+///    (`expired`), and a member that does not know whether a forwarded
+///    proposal went in waits until none can before it answers. A proposal
+///    held up somewhere along the way therefore never lands in the log
+///    after a newer write its caller went on to make (Requirement 16.4).
 ///  - **Reads.** Each read first takes a read barrier: the leader runs a
 ///    read-index round; a follower asks the leader for one
 ///    (`forwarder::read_index`) and waits until its replica has applied as
@@ -44,7 +50,7 @@
 ///
 /// | Request | Answer |
 /// |---|---|
-/// | `POST /_kythira/s3/group/v1/propose`, the encoded entry | status, index, leader, the result |
+/// | `POST /_kythira/s3/group/v1/propose`, entry, deadline | status, index, leader, result |
 /// | `POST /_kythira/s3/group/v1/read_index` | status, index, leader |
 /// | `POST /_kythira/s3/group/v1/segment`, stream, first sequence, length | the segment's bytes, or
 /// 404 |
@@ -94,6 +100,9 @@ template<typename NodeId> struct group_reply {
         not_leader = 1,
         /// The request failed and may or may not have taken effect.
         unavailable = 2,
+        /// A proposal that reached this node after its deadline: nothing
+        /// was submitted, and nothing will be.
+        expired = 3,
     };
     status result = status::unavailable;
     /// The leader's applied index after the round or the entry's apply.
@@ -107,7 +116,10 @@ template<typename NodeId> struct group_reply {
 /// How a member reaches another. Each call blocks until it answers; a
 /// transport failure answers `unavailable` (or no bytes, for a segment).
 template<typename NodeId> struct group_forwarder {
-    std::function<group_reply<NodeId>(const NodeId& leader, const std::vector<std::byte>& command)>
+    /// `deadline_ms`: when the leader must stop submitting it
+    /// (`proposal_timing`); 0 is none.
+    std::function<group_reply<NodeId>(const NodeId& leader, const std::vector<std::byte>& command,
+                                      std::uint64_t deadline_ms)>
         propose;
     std::function<group_reply<NodeId>(const NodeId& leader)> read_index;
     std::function<std::optional<std::vector<std::byte>>(
@@ -164,6 +176,9 @@ struct raft_metadata_stats {
     std::uint64_t read_indexes_served = 0;
     std::uint64_t segments_served = 0;
     std::uint64_t unavailable = 0;
+    /// Proposals refused, here or by the leader, because their deadline
+    /// passed before they were submitted.
+    std::uint64_t proposals_expired = 0;
 };
 
 /// `metadata_access` (and `change_log_access`) over the index group on
@@ -188,6 +203,9 @@ public:
         std::chrono::milliseconds timeout{5000};
         /// Pause between attempts while there is no leader to reach.
         std::chrono::milliseconds retry_interval{20};
+        /// The deadline a proposal made here gets, and the clock and skew
+        /// every deadline is judged by.
+        proposal_timing proposals;
         forwarder forward;
         /// This node's change log store (segments served to peers).
         segment_store* change_log = nullptr;
@@ -265,13 +283,21 @@ public:
 
     [[nodiscard]] auto stats() const -> raft_metadata_stats {
         return {_forwarded.load(),       _barriers_forwarded.load(), _served.load(),
-                _barriers_served.load(), _segments_served.load(),    _unavailable.load()};
+                _barriers_served.load(), _segments_served.load(),    _unavailable.load(),
+                _expired.load()};
     }
 
     // ---- metadata_access ------------------------------------------------
 
+    /// Proposes `c` with a deadline of its own (`options::proposals`).
     auto propose(const index_command& c) -> index_result {
-        return codec::decode_result(submit(codec::encode(c)));
+        return propose_by(c, _opts.proposals.deadline());
+    }
+
+    /// Proposes `c`, submitting it nowhere after `deadline_ms` (a remote
+    /// front end's, `metadata_server`); 0 is no deadline.
+    auto propose_by(const index_command& c, std::uint64_t deadline_ms) -> index_result {
+        return codec::decode_result(submit(codec::encode(c), deadline_ms));
     }
 
     [[nodiscard]] auto bucket(std::string_view name) const -> std::optional<bucket_descriptor> {
@@ -350,13 +376,22 @@ public:
     // ---- the leader's side of forwarding ----------------------------------
 
     /// Submits a member's entry, which this node must lead; never
-    /// forwarded again, so a stale hint cannot loop.
-    auto serve_propose(const std::vector<std::byte>& command) -> reply_type {
+    /// forwarded again, so a stale hint cannot loop. One that arrives after
+    /// its deadline is refused (`expired`) without being submitted: the
+    /// member that sent it has given up on it, and its caller may have
+    /// written newer entries since.
+    auto serve_propose(const std::vector<std::byte>& command, std::uint64_t deadline_ms = 0)
+        -> reply_type {
         reply_type out;
         auto* node = _host->group_node(_opts.group);
         if (node == nullptr || !node->is_leader()) {
             out.result = reply_type::status::not_leader;
             out.leader = node == nullptr ? std::nullopt : node->known_leader();
+            return out;
+        }
+        if (_opts.proposals.expired(deadline_ms)) {
+            ++_expired;
+            out.result = reply_type::status::expired;
             return out;
         }
         ++_served;
@@ -427,10 +462,21 @@ private:
 
     void pause() const { std::this_thread::sleep_for(_opts.retry_interval); }
 
-    /// The entry's encoded result, applied by the leader.
-    auto submit(const std::vector<std::byte>& command) -> std::vector<std::byte> {
+    /// The entry's encoded result, applied by the leader. Nothing is
+    /// submitted or forwarded after `deadline_ms`. An entry this node
+    /// submitted and then lost track of (a commit timeout) is in the log,
+    /// where it commits before anything submitted after it, so failing at
+    /// once is safe; a forwarded one whose fate is unknown may still be
+    /// submitted by the leader until the deadline, so the failure waits for
+    /// that (`proposal_timing::settle`).
+    auto submit(const std::vector<std::byte>& command, std::uint64_t deadline_ms)
+        -> std::vector<std::byte> {
         const auto deadline = clock::now() + _opts.timeout;
         for (; clock::now() < deadline; pause()) {
+            if (_opts.proposals.expired(deadline_ms)) {
+                ++_expired;
+                unavailable("the entry's deadline passed before it was submitted");
+            }
             auto* node = _host->group_node(_opts.group);
             if (node == nullptr) {
                 continue;
@@ -452,11 +498,16 @@ private:
                 continue;
             }
             ++_forwarded;
-            auto r = call([&] { return _opts.forward.propose(*to, command); });
+            auto r = call([&] { return _opts.forward.propose(*to, command, deadline_ms); });
             if (r.result == reply_type::status::ok) {
                 return std::move(r.reply);
             }
+            if (r.result == reply_type::status::expired) {
+                ++_expired;
+                unavailable("the entry reached the leader after its deadline; not submitted");
+            }
             if (r.result == reply_type::status::unavailable) {
+                _opts.proposals.settle(deadline_ms);
                 unavailable("the leader did not answer; the entry may or may not have committed");
             }
         }
@@ -537,6 +588,7 @@ private:
     Host* _host;
     options _opts;
     mutable std::atomic<std::uint64_t> _forwarded{0};
+    std::atomic<std::uint64_t> _expired{0};
     mutable std::atomic<std::uint64_t> _barriers_forwarded{0};
     std::atomic<std::uint64_t> _served{0};
     std::atomic<std::uint64_t> _barriers_served{0};
@@ -599,8 +651,11 @@ public:
             r.expect_format(group_wire::format, "group request");
             if (call == "propose") {
                 const auto command = r.str();
+                // The deadline is absent from a member that predates them.
+                const std::uint64_t deadline_ms = r.at_end() ? 0 : r.u64();
                 r.done("propose");
-                return {200, answer(_meta.serve_propose(group_wire::to_bytes(command)))};
+                return {200,
+                        answer(_meta.serve_propose(group_wire::to_bytes(command), deadline_ms))};
             }
             if (call == "read_index") {
                 r.done("read_index");
@@ -661,7 +716,7 @@ template<typename NodeId>
         detail::reader r(res->second);
         r.expect_format(group_wire::format, "group answer");
         const auto status = r.u8();
-        if (status > 2) {
+        if (status > 3) {
             return out;
         }
         out.result = static_cast<typename reply::status>(status);
@@ -677,9 +732,13 @@ template<typename NodeId>
         return std::string(group_route_prefix) + std::string(call);
     };
     group_forwarder<NodeId> f;
-    f.propose = [send, decode, target](const NodeId& to, const std::vector<std::byte>& command) {
+    f.propose = [send, decode, target](const NodeId& to, const std::vector<std::byte>& command,
+                                       std::uint64_t deadline_ms) {
         detail::writer w;
         w.u8(group_wire::format).str(group_wire::to_string(command));
+        if (deadline_ms != 0) {
+            w.u64(deadline_ms);
+        }
         return decode(send(to, target("propose"), w.take()));
     };
     f.read_index = [send, decode, target](const NodeId& to) {

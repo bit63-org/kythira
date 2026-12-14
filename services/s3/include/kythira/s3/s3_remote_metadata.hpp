@@ -54,6 +54,14 @@
 /// copy, and a member of a Raft group (`s3_raft_metadata.hpp`) takes a read
 /// barrier at the leader first, so a read sees every write before it
 /// (Requirement 7.2). A member that cannot reach a leader answers 503.
+///
+/// **Late proposals.** A `propose` carries the front end's deadline after
+/// its entry (`proposal_timing`, in `s3_metadata.hpp`): the metadata node
+/// submits nothing after it, so the transport may try the next node when
+/// one does not answer. When none answers, the front end reports the
+/// failure only once no node can still submit the entry, so a client that
+/// retries and writes on never has an older entry land after its newer
+/// one (Requirement 16.4).
 
 #include <kythira/s3/s3_change_log.hpp>
 #include <kythira/s3/s3_index_records.hpp>
@@ -171,8 +179,9 @@ public:
     /// `ready`: whether this node may answer now (it leads the group);
     /// empty means always. A node that may not answers 503, so the caller
     /// tries the next endpoint.
-    explicit metadata_server(M& meta, std::function<bool()> ready = {})
-        : _meta(meta), _ready(std::move(ready)) {}
+    /// `timing` judges a proposal's deadline when `M` takes none itself.
+    explicit metadata_server(M& meta, std::function<bool()> ready = {}, proposal_timing timing = {})
+        : _meta(meta), _ready(std::move(ready)), _timing(std::move(timing)) {}
 
     /// Whether `target` (path, any query) is a metadata route.
     [[nodiscard]] static auto owns(std::string_view target) -> bool {
@@ -221,8 +230,20 @@ private:
         auto w = mw::begin();
         if (call == "propose") {
             const auto bytes = r.str();
+            // The deadline is absent from a front end that predates them.
+            const std::uint64_t deadline_ms = r.at_end() ? 0 : r.u64();
             r.done("propose");
-            const auto res = _meta.propose(codec::decode_command(mw::vector_of(bytes)));
+            const auto command = codec::decode_command(mw::vector_of(bytes));
+            index_result res;
+            if constexpr (deadline_propose<M>) {
+                res = _meta.propose_by(command, deadline_ms);
+            } else {
+                if (_timing.expired(deadline_ms)) {
+                    throw metadata_unavailable(
+                        "the entry arrived after its deadline; not submitted");
+                }
+                res = _meta.propose(command);
+            }
             w.str(mw::bytes_of(codec::encode(res)));
         } else if (call == "bucket") {
             const auto name = r.str();
@@ -381,6 +402,7 @@ private:
 
     M& _meta;
     std::function<bool()> _ready;
+    proposal_timing _timing;
     std::atomic<std::uint64_t> _served{0};
 };
 
@@ -434,16 +456,30 @@ private:
 /// `metadata_access` over the internal transport.
 class remote_metadata {
 public:
-    explicit remote_metadata(metadata_transport transport) : _transport(std::move(transport)) {
+    /// `timing`: each proposal's deadline, and how long a failed one waits
+    /// before it is reported.
+    explicit remote_metadata(metadata_transport transport, proposal_timing timing = {})
+        : _transport(std::move(transport)), _timing(std::move(timing)) {
         if (!_transport) {
             throw std::invalid_argument("s3 remote metadata: needs a transport");
         }
     }
 
+    /// Proposes `c` with a deadline of its own. A failure, whatever it
+    /// was, is reported only once no metadata node can still submit the
+    /// entry: an answer that did not arrive (or a 503, or a 500) leaves the
+    /// entry's fate open until the deadline has passed on every clock.
     auto propose(const index_command& c) -> index_result {
+        const auto deadline_ms = _timing.deadline();
         auto w = metadata_wire::begin();
-        w.str(metadata_wire::bytes_of(codec::encode(c)));
-        const auto answer = call("propose", w.take());
+        w.str(metadata_wire::bytes_of(codec::encode(c))).u64(deadline_ms);
+        std::string answer;
+        try {
+            answer = call("propose", w.take());
+        } catch (const metadata_unavailable&) {
+            _timing.settle(deadline_ms);
+            throw;
+        }
         auto r = metadata_wire::open(answer, "metadata answer");
         auto out = codec::decode_result(metadata_wire::vector_of(r.str()));
         r.done("propose answer");
@@ -661,6 +697,7 @@ private:
     }
 
     metadata_transport _transport;
+    proposal_timing _timing;
 };
 
 static_assert(metadata_access<remote_metadata>);
