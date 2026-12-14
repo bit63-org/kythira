@@ -11,6 +11,12 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `DescribeHosts` shows a racked host's failure domains, which EC2, khold
   and S3 will place by. Registry entries and snapshots written before
   still load (`.kiro/specs/metal-host-lifecycle/` task 2b).
+- **Storage VM hosts carry a service layout.** A storage `vm_host` may
+  name the khold and S3 service VMs hull starts on its drives (service,
+  drive serials, pinned CPUs, memory, storage network function, and the
+  `mixed` opt-in), through `RegisterHost`, `ProvisionHost` and the new
+  `UpdateHostLayout`. The layout is rendered into the host's measured
+  provisioning file as hull's `service-vm` lines (task 18).
 
 - **`ca_cluster_node` compiles its two Raft stacks apart from
   `main.cpp`.** The plain-TCP and mutual-TLS instantiations of

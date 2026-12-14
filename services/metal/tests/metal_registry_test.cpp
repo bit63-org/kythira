@@ -71,6 +71,21 @@ auto identity_of(std::uint64_t machine) -> m::host_identity {
             .serial = "SN-" + std::to_string(machine)};
 }
 
+/// A khold and an S3 service VM on drives no other host names.
+auto sample_layout() -> m::service_layout {
+    return {.vms = {{.service = m::service_kind::khold,
+                     .drives = {"S1", "S2"},
+                     .cpus = "8-10",
+                     .memory_mib = 8192,
+                     .net = "vf 0000:41:00.0/3"},
+                    {.service = m::service_kind::s3_storage,
+                     .drives = {"S3"},
+                     .cpus = "11,12",
+                     .memory_mib = 6144,
+                     .net = "port 0000:42:00.1"}},
+            .mixed = false};
+}
+
 /// A registry and a clock, applying commands one log entry at a time.
 struct harness {
     sm_type sm;
@@ -696,6 +711,92 @@ BOOST_AUTO_TEST_CASE(racks_name_the_failure_domains_above_a_host) {
     BOOST_TEST(restored.racks().size() == 2U);
 }
 
+// Task 18, Requirements 17.1-17.3 and 17.7: a service layout belongs to a
+// storage vm_host, follows the rules a record alone can check, and changes
+// only where nothing runs it until task 19's workflow.
+BOOST_AUTO_TEST_CASE(service_layouts_follow_their_rules) {
+    harness h;
+    auto reg = [&](std::uint64_t machine, m::host_class cls, m::host_role role,
+                   m::service_layout layout, bool tpm = true) {
+        m::register_host_command c;
+        c.cls = cls;
+        c.role = role;
+        c.kind =
+            role == m::host_role::vm_host ? m::host_kind::antikythera : m::host_kind::linux_host;
+        c.identity = identity_of(machine);
+        if (!tpm) {
+            c.identity.ek_hash.clear();
+        }
+        c.power = {.driver = m::power_driver::simulated};
+        c.layout = std::move(layout);
+        return h.run(c);
+    };
+    using enum m::host_class;
+    const auto layout = sample_layout();
+    BOOST_TEST((reg(1, storage, m::host_role::khold, layout).status ==
+                m::registry_status::invalid_parameter));
+    BOOST_TEST((reg(1, diskless, m::host_role::vm_host, layout).status ==
+                m::registry_status::invalid_parameter));
+    // An S3 service VM needs the host's TPM; a khold one does not.
+    BOOST_TEST((reg(1, storage, m::host_role::vm_host, layout, false).status ==
+                m::registry_status::invalid_parameter));
+    auto khold_only = layout;
+    khold_only.vms.pop_back();
+    BOOST_TEST(reg(2, storage, m::host_role::vm_host, khold_only, false).ok());
+
+    // The layout's own rules.
+    auto bad = [&](auto mutate) {
+        auto l = sample_layout();
+        mutate(l);
+        return reg(3, storage, m::host_role::vm_host, l).status ==
+               m::registry_status::invalid_parameter;
+    };
+    BOOST_TEST(bad([](auto& l) { l.vms[1].service = m::service_kind::khold; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].drives = {"S2"}; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].drives.clear(); }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].drives = {"S 3"}; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].cpus = "10-12"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].cpus = "12,11"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].cpus = "11,"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].cpus = "011"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].memory_mib = 100; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].net = "vf 0000:41:00.0/3"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].net = "port 41:00.1"; }));
+    BOOST_TEST(bad([](auto& l) { l.vms[1].net = "vf 0000:41:00.0"; }));
+    BOOST_TEST(bad([](auto& l) {
+        l.vms.clear();
+        l.mixed = true;
+    }));
+
+    auto r = reg(4, storage, m::host_role::vm_host, layout);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    const auto id = r.id;
+    BOOST_TEST((h.sm.host(id)->layout == layout));
+
+    // Before enrollment it changes freely; in service it does not yet.
+    m::update_host_command u{.host_id = id};
+    u.layout = khold_only;
+    BOOST_TEST_REQUIRE(h.run(u).ok());
+    BOOST_TEST(h.sm.host(id)->events.back().detail == "layout khold (2 drives)");
+    h.walk(id, {discovered, booting, enrolling, checking, ready, in_service});
+    u.layout = layout;
+    BOOST_TEST((h.run(u).status == m::registry_status::wrong_state));
+    h.walk(id, {cordoned, draining, drained});
+    BOOST_TEST_REQUIRE(h.run(u).ok());
+    // A role change away from vm_host must drop the layout too.
+    m::update_host_command role{.host_id = id};
+    role.placement = m::host_placement{
+        .cls = storage, .role = m::host_role::khold, .kind = m::host_kind::linux_host};
+    BOOST_TEST((h.run(role).status == m::registry_status::invalid_parameter));
+    role.layout = m::service_layout{};
+    BOOST_TEST_REQUIRE(h.run(role).ok());
+    BOOST_TEST(h.sm.host(id)->layout.empty());
+
+    sm_type restored;
+    restored.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((restored.get_state() == h.sm.get_state()));
+}
+
 // Entries written before task 2b carry no rack field; they still decode,
 // as naming no rack, and a version-1 snapshot still restores.
 BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
@@ -704,36 +805,47 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     reg.power = {.driver = m::power_driver::simulated};
     const m::registry_command c{.now_ms = 5, .actor = "me", .op = reg};
     auto bytes = m::encode_command(c);
-    // The rack is the last field: an empty string's four length bytes.
+    // The rack and the layout are the last fields: an empty string's four
+    // length bytes, then an empty layout's flag and count.
+    bytes.resize(bytes.size() - 5);
+    BOOST_TEST((m::decode_command(bytes) == c));
     bytes.resize(bytes.size() - 4);
     BOOST_TEST((m::decode_command(bytes) == c));
     m::update_host_command upd{.host_id = 1};
     upd.boot_node = "bn";
     const m::registry_command u{.now_ms = 5, .actor = "me", .op = upd};
     bytes = m::encode_command(u);
+    bytes.resize(bytes.size() - 1);  // the absent layout's flag
+    BOOST_TEST((m::decode_command(bytes) == u));
     bytes.resize(bytes.size() - 1);  // the absent rack's flag
     BOOST_TEST((m::decode_command(bytes) == u));
 
-    // One host, no token, image, boot node, unclaimed report or rack: a
-    // version-2 snapshot ends with the host's empty rack and five empty
-    // counts, all zero bytes; version 1 has neither the rack nor the last
-    // count.
+    // One host, no token, image, boot node, unclaimed report, rack or
+    // layout: a version-3 snapshot ends with the host's empty rack (4),
+    // empty layout (5) and five empty counts (20), all zero bytes. Version 2
+    // has no layout; version 1 has neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v2 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v2.size() > 24U);
+    const auto v3 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v3.size() > 29U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v2.end() - 24, v2.end(), [](std::byte b) { return b == std::byte{0}; }));
-    std::vector<std::byte> v1(v2.begin(), v2.end() - 24);
+        std::all_of(v3.end() - 29, v3.end(), [](std::byte b) { return b == std::byte{0}; }));
+    std::vector<std::byte> v2(v3.begin(), v3.end() - 29);
+    v2.resize(v2.size() + 24, std::byte{0});
+    v2[0] = std::byte{2};
+    std::vector<std::byte> v1(v3.begin(), v3.end() - 29);
     v1.resize(v1.size() + 16, std::byte{0});
     v1[0] = std::byte{1};
-    sm_type old;
-    old.restore_from_snapshot(v1, h.index);
-    BOOST_TEST((old.get_state() == v2));
-    BOOST_TEST(old.host(id)->state == discovered);
-    v1[0] = std::byte{3};
-    BOOST_CHECK_THROW(old.restore_from_snapshot(v1, h.index), m::registry_codec_error);
+    for (const auto* old_bytes : {&v1, &v2}) {
+        sm_type old;
+        old.restore_from_snapshot(*old_bytes, h.index);
+        BOOST_TEST((old.get_state() == v3));
+        BOOST_TEST(old.host(id)->state == discovered);
+    }
+    v1[0] = std::byte{4};
+    sm_type none;
+    BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
 
 BOOST_AUTO_TEST_CASE(unclaimed_reports_expire_and_are_bounded) {
@@ -815,6 +927,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     reg.image_id = 4;
     reg.boot_node = "bn";
     reg.rack = "r1";
+    reg.layout = sample_layout();
     ops.emplace_back(reg);
     m::update_host_command upd{.host_id = 3, .expected_version = 9};
     upd.placement = m::host_placement{};
@@ -823,6 +936,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     upd.image_id = 0;
     upd.boot_node = "";
     upd.rack = "r2";
+    upd.layout = m::service_layout{};
     ops.emplace_back(upd);
     ops.emplace_back(m::update_host_command{.host_id = 1});
     ops.emplace_back(m::transition_command{.host_id = 3,
@@ -881,18 +995,27 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         BOOST_TEST((m::decode_command(bytes) == c));
         // Every truncation, and seeded mutations, decode to `invalid` or
         // apply; nothing throws, and two replicas agree.
-        // The one exception: a register or update cut just before the
-        // fields task 2b appended is an entry from before them, and valid.
-        std::size_t older = bytes.size() + 1;
+        // The exceptions: a register or update cut just before the fields
+        // task 2b (rack) or task 18 (layout) appended is an entry from
+        // before them, and valid.
+        std::set<std::size_t> older;
+        auto layout_bytes = [](const m::service_layout& l) {
+            m::registry_codec::writer w;
+            put(w, l);
+            return w.view().size();
+        };
         if (const auto* g = std::get_if<m::register_host_command>(&op)) {
-            older = bytes.size() - 4 - g->rack.size();
+            const auto before_layout = bytes.size() - layout_bytes(g->layout);
+            older = {before_layout, before_layout - 4 - g->rack.size()};
         } else if (const auto* u = std::get_if<m::update_host_command>(&op)) {
-            older = bytes.size() - 1 - (u->rack ? 4 + u->rack->size() : 0);
+            const auto before_layout =
+                bytes.size() - 1 - (u->layout ? layout_bytes(*u->layout) : 0);
+            older = {before_layout, before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
             std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));
             const auto r = m::decode_result(a.apply(t, ++index));
-            BOOST_TEST(((r.status == m::registry_status::invalid) == (cut != older)));
+            BOOST_TEST(((r.status == m::registry_status::invalid) == !older.contains(cut)));
             b.apply(t, index);
             ++invalid;
         }
@@ -949,6 +1072,9 @@ public:
             if (pick(2) == 0) {
                 c.rack = rack_name();  // may not exist yet: refused then
             }
+            if (pick(3) == 0) {
+                c.layout = random_layout();  // refused unless a storage vm_host
+            }
             return c;
         }
         // Racks (task 2b): registered again, re-spined, and named by hosts.
@@ -985,6 +1111,9 @@ public:
             if (pick(3) == 0) {
                 u.rack = pick(4) == 0 ? "" : rack_name();
             }
+            if (pick(4) == 0) {
+                u.layout = random_layout();
+            }
             return u;
         }
         if (roll < 87) {
@@ -1007,6 +1136,24 @@ private:
     static constexpr std::size_t machines = 24;
 
     auto rack_name() -> std::string { return "r" + std::to_string(pick(4)); }
+
+    /// None, the sample, the sample's khold VM alone, or one that breaks a
+    /// rule (two khold VMs).
+    auto random_layout() -> m::service_layout {
+        auto l = sample_layout();
+        switch (pick(4)) {
+            case 0:
+                return {};
+            case 1:
+                l.vms.pop_back();
+                return l;
+            case 2:
+                l.vms[1].service = m::service_kind::khold;
+                return l;
+            default:
+                return l;
+        }
+    }
 
     auto transition(const m::host_record& h) -> m::transition_command {
         std::vector<m::host_state> targets;
@@ -1139,6 +1286,7 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
     std::size_t retried_twice_committed = 0;
     std::size_t restores = 0;
     std::size_t retired_hosts = 0;
+    std::size_t laid_out_total = 0;
     for (std::uint64_t seed = 1; seed <= 16; ++seed) {
         BOOST_TEST_CONTEXT("seed " << seed) {
             operation_generator gen(seed);
@@ -1286,6 +1434,17 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
                 racked += h.rack.empty() ? 0 : 1;
             }
             BOOST_TEST(racked > 0U);
+            // A layout only ever stands on a storage vm_host, by its rules.
+            std::size_t laid_out = 0;
+            for (const auto& [id, h] : view.hosts()) {
+                if (!h.layout.empty()) {
+                    ++laid_out;
+                    BOOST_TEST(
+                        (h.cls == m::host_class::storage && h.role == m::host_role::vm_host));
+                    BOOST_TEST(!m::layout_fault(h.layout).has_value());
+                }
+            }
+            laid_out_total += laid_out;
             BOOST_TEST(!view.racks().empty());
         }
     }
@@ -1317,4 +1476,5 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
     BOOST_TEST(retried_twice_committed > 50U);
     BOOST_TEST(restores > 50U);
     BOOST_TEST(retired_hosts > 5U);
+    BOOST_TEST(laid_out_total > 0U);
 }

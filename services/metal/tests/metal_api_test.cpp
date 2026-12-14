@@ -362,6 +362,80 @@ BOOST_AUTO_TEST_CASE(racks_and_the_failure_domains_a_host_shows) {
                "r1");
 }
 
+// Task 18, Requirements 2.2 and 17.1-17.7: layouts through RegisterHost,
+// UpdateHostLayout and ProvisionHost, and shown by DescribeHosts.
+BOOST_AUTO_TEST_CASE(service_layouts_through_the_api) {
+    fixture f;
+    const json::object khold_vm{{"Service", "khold"},
+                                {"Drives", json::array{"NVME-A", "NVME-B"}},
+                                {"Cpus", "8-10"},
+                                {"MemoryMiB", 8192},
+                                {"NetworkFunction", "vf 0000:41:00.0/3"}};
+    const json::object s3_vm{{"Service", "s3_storage"},
+                             {"Drives", json::array{"NVME-C"}},
+                             {"Cpus", "11-12"},
+                             {"MemoryMiB", 6144},
+                             {"NetworkFunction", "vf 0000:41:00.0/4"}};
+    json::object body{
+        {"Class", "storage"},
+        {"Role", "vm_host"},
+        {"Identity",
+         {{"EkHash", std::string(64, 'e')}, {"Macs", json::array{"02:00:00:00:03:03"}}}},
+        {"Power", {{"Driver", "helm"}}},
+        {"Layout", {{"ServiceVms", json::array{khold_vm}}}}};
+    auto r = f.send("RegisterHost", body);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    auto layout = f.host(id).at("Layout").as_object();
+    BOOST_TEST(layout.at("ServiceVms").as_array().size() == 1U);
+    BOOST_TEST(!layout.at("Mixed").as_bool());
+    BOOST_TEST(layout.at("ServiceVms").as_array().front().as_object().at("Cpus").as_string() ==
+               "8-10");
+
+    // The registry's rules come back as 400s.
+    r = f.send("UpdateHostLayout",
+               {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{khold_vm, khold_vm}}}}});
+    BOOST_TEST(r.status == 400);
+    r = f.send("UpdateHostLayout",
+               {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{{{"Service", "redis"}}}}}}});
+    BOOST_TEST(r.status == 400);
+
+    // An operator may change the layout; a reader may not.
+    r = f.send("UpdateHostLayout",
+               {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{khold_vm, s3_vm}}}}},
+               "AKIAREAD", "read-secret");
+    BOOST_TEST(r.status == 403);
+    r = f.send("UpdateHostLayout",
+               {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{khold_vm, s3_vm}}}}},
+               "AKIAOPS", "ops-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(id).at("Layout").as_object().at("ServiceVms").as_array().size() == 2U);
+
+    // ProvisionHost may carry the layout it should come up with.
+    r = f.send("ProvisionHost",
+               {{"HostId", id},
+                {"ClientToken", "p1"},
+                {"Layout", {{"ServiceVms", json::array{s3_vm}}, {"Mixed", true}}}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    auto h = f.host(id);
+    BOOST_TEST(h.at("Goal").as_string() == "in_service");
+    BOOST_TEST(h.at("Layout").as_object().at("Mixed").as_bool());
+    const auto version = h.at("Version").to_number<std::uint64_t>();
+    // A retry with the token repeats neither entry.
+    r = f.send("ProvisionHost",
+               {{"HostId", id},
+                {"ClientToken", "p1"},
+                {"Layout", {{"ServiceVms", json::array{s3_vm}}, {"Mixed", true}}}});
+    BOOST_TEST(r.status == 200);
+    BOOST_TEST(f.host(id).at("Version").to_number<std::uint64_t>() == version);
+
+    // In service, the layout waits for the layout-change workflow.
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking, m::host_state::ready, m::host_state::in_service});
+    r = f.send("UpdateHostLayout", {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{}}}}});
+    BOOST_TEST(r.status == 409);
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();

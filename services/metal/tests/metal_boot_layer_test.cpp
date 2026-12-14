@@ -438,6 +438,72 @@ BOOST_AUTO_TEST_CASE(the_data_layer_computes_the_measured_provisioning_file) {
     BOOST_TEST((w.pcr15(id) == expected));
 }
 
+// Task 18, Requirement 17.3: a storage vm_host's service layout is in its
+// provisioning file as hull's `service-vm` lines, so PCR 15 covers it.
+BOOST_AUTO_TEST_CASE(a_service_layout_is_rendered_into_the_measured_file) {
+    world w;
+    m::register_host_command c;
+    c.cls = m::host_class::storage;
+    c.role = m::host_role::vm_host;
+    c.kind = m::host_kind::antikythera;
+    c.identity = {.ek_hash = m::bytes(32, 7), .macs = {"02:00:00:00:0e:02"}, .serial = "R740"};
+    c.power.driver = m::power_driver::simulated;
+    c.boot_node = "bn-1";
+    c.image_id = w.put(m::put_image_command{.name = "hull-1",
+                                            .role = m::host_role::vm_host,
+                                            .kind = m::host_kind::antikythera,
+                                            .s3_bucket = "images",
+                                            .s3_key = "hull/hull-1.efi",
+                                            .digest = sha256("hull image bytes"),
+                                            .pcr11 = m::bytes(32, 0x12)})
+                     .id;
+    c.layout = {.vms = {{.service = m::service_kind::khold,
+                         .drives = {"NVME-A", "NVME-B"},
+                         .cpus = "8-10",
+                         .memory_mib = 8192,
+                         .net = "vf 0000:41:00.0/3"},
+                        {.service = m::service_kind::s3_storage,
+                         .drives = {"NVME-C"},
+                         .cpus = "11-12",
+                         .memory_mib = 6144,
+                         .net = "vf 0000:41:00.0/4"}},
+                .mixed = true};
+    const auto id = w.put(c).id;
+    w.move(id, host_state::registered, host_state::discovered);
+    w.move(id, host_state::discovered, host_state::booting);
+    const auto file = *m::provisioning_for(w.snapshot(), {}, "02:00:00:00:0e:02");
+    BOOST_TEST(file.ends_with(
+        "service-vm khold cpus 8-10 mem 8192M drives NVME-A,NVME-B net vf 0000:41:00.0/3\n"
+        "service-vm s3_storage cpus 11-12 mem 6144M drives NVME-C net vf 0000:41:00.0/4\n"
+        "service-vm-mixed\n"));
+    const auto with_layout = w.pcr15(id);
+    BOOST_TEST((with_layout == m::provisioning_pcr_value(as_bytes(file))));
+
+    // Another layout is another measurement: a host cannot quote one and
+    // run the other. (Changed here while drained, as the registry allows.)
+    for (auto [from, to] : {std::pair{host_state::booting, host_state::enrolling},
+                            {host_state::enrolling, host_state::checking},
+                            {host_state::checking, host_state::ready},
+                            {host_state::ready, host_state::in_service},
+                            {host_state::in_service, host_state::cordoned},
+                            {host_state::cordoned, host_state::draining},
+                            {host_state::draining, host_state::drained}}) {
+        m::transition_command t{.host_id = id, .from = from, .to = to, .reason = "test"};
+        if (to == host_state::checking) {
+            t.certificate_serial = "01";
+        }
+        w.put(t);
+    }
+    m::update_host_command u{.host_id = id};
+    u.layout = c.layout;
+    u.layout->mixed = false;
+    w.put(u);
+    w.move(id, host_state::drained, host_state::booting);
+    const auto again = *m::provisioning_for(w.snapshot(), {}, "02:00:00:00:0e:02");
+    BOOST_TEST(again.find("service-vm-mixed") == std::string::npos);
+    BOOST_TEST((w.pcr15(id) != with_layout));
+}
+
 // ---- snapshots and dnsmasq -----------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(snapshots_round_trip_and_refuse_damage) {
