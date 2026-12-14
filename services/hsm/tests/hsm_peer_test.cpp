@@ -12,6 +12,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include "hsm_test_pki.hpp"
+#include "test_ports.hpp"
 
 #include <kythira/hsm/hsm_host.hpp>
 #include <kythira/hsm/hsm_peer.hpp>
@@ -338,8 +339,11 @@ BOOST_AUTO_TEST_CASE(strangers_and_wrong_schemes_never_reach_the_host) {
     fake_host host;
     host.propose_answer.result = reply::status::ok;
     listener l(host, policy(), server_cert, pki.ca_path());
+    // Refused one way or the other: `unavailable` when the listener
+    // answered no, `unreached` when the handshake or the dial never let the
+    // request out. Neither reaches the host.
     const auto expect_refused = [&](const hsm::peer_client& c, const std::string& url) {
-        BOOST_TEST((c.propose(url, 1, bytes_of("cmd")).result == wire::status::unavailable));
+        BOOST_TEST((c.propose(url, 1, bytes_of("cmd")).result != wire::status::ok));
     };
     // The members' CA, but an identity that is not a member: 403.
     const auto intruder = pki.issue("intruder", "URI:spiffe://hsm/intruder");
@@ -357,6 +361,29 @@ BOOST_AUTO_TEST_CASE(strangers_and_wrong_schemes_never_reach_the_host) {
     BOOST_TEST(host.proposals == 0);
 }
 
+// A forward that never left the member says so, so the member asks again
+// instead of reporting a proposal that cannot have gone in as failed (the
+// HSM layer migration test's 503 on main, December 2026: a just-restarted
+// member's first forward to the new catalog leader failed at the resolver).
+// One the listener refused after reading it stays `unavailable`.
+BOOST_AUTO_TEST_CASE(a_forward_that_never_left_is_unreached) {
+    hsm::test::test_pki pki;
+    const auto member = pki.issue("node-1", "URI:" + k_member);
+    const hsm::peer_client client({member.cert, member.key, pki.ca_path()});
+    const auto nobody = "https://127.0.0.1:" + std::to_string(kythira::testing::free_port());
+    BOOST_TEST((client.propose(nobody, 1, bytes_of("cmd")).result == wire::status::unreached));
+    BOOST_TEST((client.read_index(nobody, 1).result == wire::status::unreached));
+
+    const auto server_cert = pki.issue("node-2", k_server_sans);
+    fake_host host;
+    host.propose_answer.result = reply::status::ok;
+    listener l(host, policy(), server_cert, pki.ca_path());
+    const auto intruder = pki.issue("intruder", "URI:spiffe://hsm/intruder");
+    const hsm::peer_client stranger({intruder.cert, intruder.key, pki.ca_path()});
+    BOOST_TEST((stranger.propose(l.url(), 1, bytes_of("cmd")).result == wire::status::unavailable));
+    BOOST_TEST(host.proposals == 0);
+}
+
 BOOST_AUTO_TEST_CASE(plaintext_works_only_when_both_sides_ask_for_it) {
     hsm::test::test_pki pki;
     const auto unused = pki.issue("node-2", k_server_sans);
@@ -369,8 +396,7 @@ BOOST_AUTO_TEST_CASE(plaintext_works_only_when_both_sides_ask_for_it) {
     cfg.plaintext = true;
     const hsm::peer_client client(cfg);
     BOOST_TEST((client.propose(plain.url(false), 1, bytes_of("cmd")).result == wire::status::ok));
-    BOOST_TEST(
-        (client.propose(plain.url(true), 1, bytes_of("cmd")).result == wire::status::unavailable));
+    BOOST_TEST((client.propose(plain.url(true), 1, bytes_of("cmd")).result != wire::status::ok));
     listener closed(host, policy(), unused, "", true);
     BOOST_TEST((client.propose(closed.url(false), 1, bytes_of("cmd")).result ==
                 wire::status::unavailable));

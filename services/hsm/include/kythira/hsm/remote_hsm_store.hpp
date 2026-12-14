@@ -491,8 +491,8 @@ private:
                 mark_stale(group);
                 return unexpected(CKR_DEVICE_ERROR);
             }
-            // not_leader: nothing was submitted, so try the hinted member
-            // or the next one.
+            // not_leader or unreached: nothing was submitted, so try the
+            // hinted member or the next one.
             count(&remote_store_stats::proposals_redirected);
             std::optional<std::string> hinted;
             if (r.leader && _opts.url_of) {
