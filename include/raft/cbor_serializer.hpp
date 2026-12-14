@@ -48,7 +48,9 @@ public:
     [[nodiscard]] auto serialize(
         const request_vote_request<NodeId, TermId, LogIndex, GroupId>& req) const -> Data {
         std::vector<std::byte> out;
-        write_map_header(out, 6);
+        // leadership_transfer is written only when set (absent means
+        // false), so a payload without it stays byte-identical to before.
+        write_map_header(out, req.leadership_transfer() ? 7 : 6);
         write_discriminant(out, "request_vote_request");
         write_text_string(out, "group_id");
         write_id(out, req.group_id());
@@ -60,6 +62,10 @@ public:
         write_uint(out, req.last_log_index());
         write_text_string(out, "last_log_term");
         write_uint(out, req.last_log_term());
+        if (req.leadership_transfer()) {
+            write_text_string(out, "leadership_transfer");
+            write_bool(out, true);
+        }
         return to_data(out);
     }
 
@@ -422,6 +428,8 @@ public:
                 // default value is exactly "the single group", so a missing
                 // key is not an error and carries no required-field flag.
                 req._group_id = read_id<GroupId>(cur);
+            } else if (key == "leadership_transfer") {
+                req._leadership_transfer = read_bool(cur);
             } else {
                 throw serialization_exception("Unexpected key in request_vote_request: " + key);
             }

@@ -77,6 +77,9 @@ public:
             write_field_id(w, "candidate_id", req.candidate_id());
             write_field_int(w, "last_log_index", req.last_log_index());
             write_field_int(w, "last_log_term", req.last_log_term());
+            if (req.leadership_transfer()) {
+                write_field_bool(w, "leadership_transfer", true);  // absent means false
+            }
             finish_struct(w);
         });
     }
@@ -363,6 +366,8 @@ public:
                     // default value is exactly "the single group", so a missing
                     // field is not an error and carries no required-field flag.
                     req._group_id = read_id<GroupId>(r, t);
+                } else if (key == "leadership_transfer") {
+                    req._leadership_transfer = read_bool(r, t);
                 } else {
                     throw serialization_exception("Unexpected field in request_vote_request: " +
                                                   key);

@@ -484,13 +484,20 @@ struct request_vote_request {
     LogIndex _last_log_index;
     TermId _last_log_term;
 
-    GroupId _group_id{};  ///< Multi-Raft group selector; see @ref multiraft_group_id.
+    GroupId _group_id{};               ///< Multi-Raft group selector; see @ref multiraft_group_id.
+    bool _leadership_transfer{false};  ///< See leadership_transfer().
 
     [[nodiscard]] auto term() const -> TermId { return _term; }
     [[nodiscard]] auto candidate_id() const -> NodeId { return _candidate_id; }
     [[nodiscard]] auto last_log_index() const -> LogIndex { return _last_log_index; }
     [[nodiscard]] auto last_log_term() const -> TermId { return _last_log_term; }
     [[nodiscard]] auto group_id() const -> GroupId { return _group_id; }
+    /// True when the candidate campaigns on a TimeoutNow its leader sent
+    /// (leadership transfer). Voters holding a read-lease promise to that
+    /// leader grant such a vote anyway: the leader gave its lease up when
+    /// it began the transfer. Encoded only when set, so peers that predate
+    /// it read false.
+    [[nodiscard]] auto leadership_transfer() const -> bool { return _leadership_transfer; }
 };
 
 /// @brief Default RequestVote response.
@@ -991,6 +998,21 @@ struct raft_configuration {
     /// Under `commit_rule::all_in_sync`: how long the leader waits for a
     /// data follower to acknowledge an entry before recording it lagging.
     std::chrono::milliseconds _member_deadline{1000};
+    /// Leader leases for reads (.kiro/specs/khold-block-service/
+    /// Requirement 8). Off by default: read_state() then always confirms
+    /// leadership with a heartbeat round (ReadIndex). On, a leader whose
+    /// heartbeats a quorum acknowledged within the lease serves reads
+    /// without that round, and every voter refuses RequestVote (not only
+    /// pre-votes) within election_timeout_min of hearing from a leader, or
+    /// of starting, unless the candidate campaigns on a TimeoutNow. Every
+    /// voter of a group must use the same setting, election_timeout_min
+    /// and clock_drift_bound: a leader's lease is only as long as the
+    /// shortest hold among the voters it counts on.
+    bool _read_lease{false};
+    /// How far monotonic clocks on two servers may run apart over one
+    /// election_timeout_min. The lease is election_timeout_min minus
+    /// this, measured from when the acknowledged heartbeats were sent.
+    std::chrono::milliseconds _clock_drift_bound{100};
     /// Persistent state machines only: when compaction finds the durable
     /// applied index more than this many entries behind the applied index,
     /// it asks the state machine to sync first, if it can
@@ -1158,6 +1180,10 @@ struct raft_configuration {
     [[nodiscard]] auto member_deadline() const -> std::chrono::milliseconds {
         return _member_deadline;
     }
+    [[nodiscard]] auto read_lease() const -> bool { return _read_lease; }
+    [[nodiscard]] auto clock_drift_bound() const -> std::chrono::milliseconds {
+        return _clock_drift_bound;
+    }
     [[nodiscard]] auto persistent_sync_lag_entries() const -> std::size_t {
         return _persistent_sync_lag_entries;
     }
@@ -1296,6 +1322,16 @@ struct raft_configuration {
 
         if (_member_deadline <= std::chrono::milliseconds{0}) {
             errors.emplace_back("member_deadline must be positive");
+        }
+
+        if (_clock_drift_bound < std::chrono::milliseconds{0}) {
+            errors.emplace_back("clock_drift_bound must not be negative");
+        }
+
+        if (_read_lease && _clock_drift_bound + _heartbeat_interval >= _election_timeout_min) {
+            errors.emplace_back(
+                "read_lease needs clock_drift_bound + heartbeat_interval below "
+                "election_timeout_min, or the lease lapses between heartbeats");
         }
 
         return errors;

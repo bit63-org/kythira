@@ -246,6 +246,7 @@ auto to_proto(const request_vote_request<NodeId>& req) -> raft::v1::RequestVoteR
     proto.set_last_log_index(req.last_log_index());
     proto.set_last_log_term(req.last_log_term());
     proto.set_group_id(req.group_id());
+    proto.set_leadership_transfer(req.leadership_transfer());
     return proto;
 }
 
@@ -257,7 +258,8 @@ auto from_proto(const raft::v1::RequestVoteRequest& proto) -> request_vote_reque
             proto.has_candidate(), proto.candidate(), proto.candidate_id(), "candidate_id"),
         ._last_log_index = proto.last_log_index(),
         ._last_log_term = proto.last_log_term(),
-        ._group_id = proto.group_id()};
+        ._group_id = proto.group_id(),
+        ._leadership_transfer = proto.leadership_transfer()};
 }
 
 inline auto to_proto(const request_vote_response<>& resp) -> raft::v1::RequestVoteResponse {

@@ -58,6 +58,9 @@ public:
         obj["candidate_id"] = id_value(req.candidate_id());
         obj["last_log_index"] = req.last_log_index();
         obj["last_log_term"] = req.last_log_term();
+        if (req.leadership_transfer()) {
+            obj["leadership_transfer"] = true;  // absent means false
+        }
 
         return json_to_bytes(boost::json::serialize(obj));
     }
@@ -243,6 +246,9 @@ public:
             req._last_log_term = read_int<TermId>(obj, "last_log_term");
 
             req._candidate_id = read_id<NodeId>(obj, "candidate_id");
+            if (obj.contains("leadership_transfer")) {
+                req._leadership_transfer = read_bool(obj, "leadership_transfer");
+            }
 
             return req;
         });

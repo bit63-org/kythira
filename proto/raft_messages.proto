@@ -85,6 +85,9 @@ message RequestVoteRequest {
   uint64 last_log_term = 4;
   // Multi-Raft group selector; absent (UNSET) means the single group.
   GroupIdValue group_id = 5;
+  // The candidate campaigns on its leader's TimeoutNow (leadership
+  // transfer), so voters holding a read-lease promise grant it anyway.
+  bool leadership_transfer = 6;
 }
 
 message RequestVoteResponse {

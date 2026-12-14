@@ -69,6 +69,7 @@ public:
         *msg.mutable_candidate_id() = to_node_id_value<NodeId>(req.candidate_id());
         msg.set_last_log_index(to_wire(req.last_log_index(), "last_log_index"));
         msg.set_last_log_term(to_wire(req.last_log_term(), "last_log_term"));
+        msg.set_leadership_transfer(req.leadership_transfer());
         return encode(message_tag::request_vote_request, msg);
     }
 
@@ -300,6 +301,7 @@ public:
         req._candidate_id = from_node_id_value<NodeId>(msg.candidate_id());
         req._last_log_index = from_wire<LogIndex>(msg.last_log_index(), "last_log_index");
         req._last_log_term = from_wire<TermId>(msg.last_log_term(), "last_log_term");
+        req._leadership_transfer = msg.leadership_transfer();
         return req;
     }
 

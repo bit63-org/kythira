@@ -1371,6 +1371,12 @@ set_tests_properties(raft_witness_voter_test PROPERTIES LABELS "unit;khold" TIME
 # random crash and partition schedules.
 add_raft_completion_test(raft_commit_predicate_test raft_commit_predicate_test.cpp)
 set_tests_properties(raft_commit_predicate_test PROPERTIES LABELS "unit;khold" TIMEOUT 300)
+# Task 7: leader leases for reads (opt-in). A cut-off leader serves reads
+# until its lease ends and no other node leads before that; voters that
+# heard the leader, or restarted, refuse votes; a transfer forfeits the
+# lease and its campaign is granted; the transfer flag on the wire.
+add_raft_completion_test(raft_read_lease_test raft_read_lease_test.cpp)
+set_tests_properties(raft_read_lease_test PROPERTIES LABELS "unit;khold" TIMEOUT 300)
 # A follower's write-behind barrier, taken with the node's lock released,
 # outlived by a newer leader's AppendEntries that truncates what it covered:
 # the old request is not acknowledged, and its barrier does not count for the

@@ -853,6 +853,11 @@ public:
     /// @brief Whether a leadership transfer is in flight, and to whom.
     [[nodiscard]] auto leadership_transfer_target() const -> std::optional<node_id_type>;
 
+    /// @brief Whether this node leads and holds a read lease now, so that
+    ///        read_state() serves without a heartbeat round
+    ///        (`raft_configuration::read_lease()`).
+    [[nodiscard]] auto holds_read_lease() const -> bool;
+
     /// @brief Handle an inbound TimeoutNow. Registered by transports that
     ///        implement the extension.
     auto handle_timeout_now(const timeout_now_request_type& request) -> timeout_now_response_type;
@@ -1406,6 +1411,22 @@ private:
     // apply_peer_liveness(); leader-local, cleared on step-down.
     std::unordered_map<node_id_type, std::chrono::steady_clock::time_point> _peer_last_contact{};
 
+    // Read leases (`raft_configuration::read_lease()`,
+    // .kiro/specs/khold-block-service/ Requirement 8). For each voter, the
+    // time the newest AppendEntries of this term that it answered at this
+    // term was SENT (taken before the send, so never late). Leader-local;
+    // cleared when leadership starts.
+    std::unordered_map<node_id_type, std::chrono::steady_clock::time_point> _lease_ack_sent{};
+    // Set once this leader has started a leadership transfer: a TimeoutNow
+    // can arrive late, after the transfer gave up, and its campaign is
+    // granted past every voter's lease promise, so the leader serves no
+    // lease reads for the rest of its term (ReadIndex rounds still work).
+    bool _lease_forfeited{false};
+    // When start() ran. With read leases on, a voter refuses RequestVote for
+    // election_timeout_min after it: it may have promised a leader its
+    // vote just before it restarted, and that promise was not persisted.
+    std::chrono::steady_clock::time_point _started_at{};
+
     // Commit predicates (.kiro/specs/khold-block-service/ task 5): for each
     // in-sync data follower behind the leader's log, when it fell behind and
     // the last index it then owed. It is lagging once it has not acknowledged
@@ -1536,7 +1557,9 @@ private:
     auto become_follower(term_id_type new_term, step_down_write write = step_down_write::now)
         -> bool;
     auto become_candidate() -> void;
-    auto start_election() -> void;
+    /// @param leadership_transfer this campaign answers a TimeoutNow, so its
+    ///        RequestVotes say so (`request_vote_request::leadership_transfer`).
+    auto start_election(bool leadership_transfer = false) -> void;
     // Optional (`.kiro/specs/raft-pre-vote/`): called from
     // check_election_timeout() instead of become_candidate()+start_election()
     // when network_client_type supports PreVote. Broadcasts a trial round at
@@ -1768,10 +1791,12 @@ private:
     // read_state()'s last step, called under _mutex once leadership is
     // confirmed: serves the state machine once it holds this term's committed
     // prefix, waiting on _commit_waiter (bounded by the read's timeout) if not.
+    // `confirmed_by` names how leadership was confirmed, for metrics:
+    // "single_node", "multi_node" (a heartbeat round) or "lease".
     auto serve_read_after_apply(node_id_type node_id,
                                 std::chrono::steady_clock::time_point start_time,
-                                std::size_t heartbeat_responses, std::chrono::milliseconds timeout)
-        -> future_type;
+                                std::size_t heartbeat_responses, std::chrono::milliseconds timeout,
+                                const char* confirmed_by = nullptr) -> future_type;
 
     // Snapshot operations (the no-argument create_snapshot() is public)
     auto create_snapshot(const std::vector<std::byte>& state_machine_state) -> void;
@@ -1942,6 +1967,26 @@ private:
     // Must be called with _mutex held.
     auto note_peer_rpc_failure(const node_id_type& peer) -> void;
     auto note_peer_rpc_success(const node_id_type& peer) -> void;
+
+    // ── Read leases (.kiro/specs/khold-block-service/ task 7) ───────────────
+    // All with `_mutex` held.
+    [[nodiscard]] auto read_lease_enabled() const -> bool;
+    // The lease's length: election_timeout_min - clock_drift_bound.
+    [[nodiscard]] auto read_lease_duration() const -> std::chrono::milliseconds;
+    // Record that `peer` answered, at this term, an AppendEntries of term
+    // `sent_term` sent no earlier than `sent_at`.
+    auto note_lease_ack(const node_id_type& peer, term_id_type sent_term,
+                        std::chrono::steady_clock::time_point sent_at) -> void;
+    // When this leader's lease ends, or nullopt when it holds none (not a
+    // leader, leases off, a transfer started, or no quorum of acks). Every
+    // voting set in force (C_new and, while joint, C_old) must contribute a
+    // majority.
+    [[nodiscard]] auto lease_expiry_locked() const
+        -> std::optional<std::chrono::steady_clock::time_point>;
+    // True when a lease is on and this voter must refuse `request`'s vote:
+    // it heard from a leader, or started, within election_timeout_min.
+    [[nodiscard]] auto vote_held_by_lease_promise(const request_vote_request_type& request) const
+        -> bool;
     // Records that `peer` answered an RPC, whatever the answer.
     // Must be called with _mutex held.
     auto note_peer_contact(const node_id_type& peer) -> void;
@@ -3288,6 +3333,112 @@ template<raft_types Types> auto node<Types>::leader_has_recent_quorum_contact() 
     return in_touch >= voters / 2 + 1;
 }
 
+template<raft_types Types> auto node<Types>::read_lease_enabled() const -> bool {
+    if constexpr (requires { _config.read_lease(); }) {
+        return _config.read_lease();
+    } else {
+        return false;
+    }
+}
+
+template<raft_types Types>
+auto node<Types>::read_lease_duration() const -> std::chrono::milliseconds {
+    auto drift = std::chrono::milliseconds{0};
+    if constexpr (requires { _config.clock_drift_bound(); }) {
+        drift = _config.clock_drift_bound();
+    }
+    return _config.election_timeout_min() - drift;
+}
+
+template<raft_types Types>
+auto node<Types>::note_lease_ack(const node_id_type& peer, term_id_type sent_term,
+                                 std::chrono::steady_clock::time_point sent_at) -> void {
+    // Only an answer at this term to a request of this term is a promise: a
+    // follower answers a stale-term request with its own (possibly equal,
+    // newer) term without resetting its election timer.
+    if (!read_lease_enabled() || _state != kythira::server_state::leader ||
+        sent_term != _current_term) {
+        return;
+    }
+    auto [it, inserted] = _lease_ack_sent.try_emplace(peer, sent_at);
+    if (!inserted && it->second < sent_at) {
+        it->second = sent_at;
+    }
+}
+
+template<raft_types Types>
+auto node<Types>::lease_expiry_locked() const
+    -> std::optional<std::chrono::steady_clock::time_point> {
+    if (!read_lease_enabled() || _state != kythira::server_state::leader || _lease_forfeited ||
+        _transfer_target.has_value()) {
+        return std::nullopt;
+    }
+    // A voting set's lease runs from the send time its majority-th newest
+    // acknowledgement shares: at least a majority of that set promised
+    // not to vote for anyone else until election_timeout_min after it.
+    // This leader counts as acknowledging now (it votes for itself only).
+    const auto now = std::chrono::steady_clock::now();
+    const auto set_start = [&](const std::vector<node_id_type>& voters)
+        -> std::optional<std::chrono::steady_clock::time_point> {
+        if (voters.empty()) {
+            return std::nullopt;
+        }
+        std::vector<std::chrono::steady_clock::time_point> acks;
+        acks.reserve(voters.size());
+        for (const auto& nid : voters) {
+            if (nid == _node_id) {
+                acks.push_back(now);
+            } else if (auto it = _lease_ack_sent.find(nid); it != _lease_ack_sent.end()) {
+                acks.push_back(it->second);
+            }
+        }
+        const auto majority = voters.size() / 2 + 1;
+        if (acks.size() < majority) {
+            return std::nullopt;
+        }
+        std::ranges::sort(acks, std::greater<>{});
+        return acks[majority - 1];
+    };
+    auto start = set_start(_configuration.nodes());
+    if (!start) {
+        return std::nullopt;
+    }
+    if (_configuration.is_joint_consensus() && _configuration.old_nodes()) {
+        const auto old_start = set_start(*_configuration.old_nodes());
+        if (!old_start) {
+            return std::nullopt;
+        }
+        start = std::min(*start, *old_start);
+    }
+    return *start + read_lease_duration();
+}
+
+template<raft_types Types>
+auto node<Types>::vote_held_by_lease_promise(const request_vote_request_type& request) const
+    -> bool {
+    if (!read_lease_enabled()) {
+        return false;
+    }
+    if constexpr (requires { request.leadership_transfer(); }) {
+        // The leader that sent TimeoutNow gave its lease up first.
+        if (request.leadership_transfer()) {
+            return false;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto hold = _config.election_timeout_min();
+    if (now - _started_at < hold) {
+        return true;
+    }
+    return _last_leader_contact.has_value() && now - *_last_leader_contact < hold;
+}
+
+template<raft_types Types> auto node<Types>::holds_read_lease() const -> bool {
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto expiry = lease_expiry_locked();
+    return expiry.has_value() && std::chrono::steady_clock::now() < *expiry;
+}
+
 template<raft_types Types>
 auto node<Types>::apply_peer_liveness(quorum_health<node_id_type, placement_group_id_type>& health)
     -> void {
@@ -3846,6 +3997,7 @@ auto node<Types>::transfer_leadership(node_id_type target, std::chrono::millisec
         }
 
         _transfer_target = target;
+        _lease_forfeited = true;  // see _lease_forfeited
         _transfer_deadline = std::chrono::steady_clock::now() + timeout;
         _transfer_promise = std::make_shared<promise_type>();
         _timeout_now_sent = false;
@@ -4405,8 +4557,11 @@ template<raft_types Types>
 auto node<Types>::serve_read_after_apply(node_id_type node_id,
                                          std::chrono::steady_clock::time_point start_time,
                                          std::size_t heartbeat_responses,
-                                         std::chrono::milliseconds timeout) -> future_type {
-    const char* cluster_type = heartbeat_responses == 0 ? "single_node" : "multi_node";
+                                         std::chrono::milliseconds timeout,
+                                         const char* confirmed_by) -> future_type {
+    const char* cluster_type = confirmed_by != nullptr    ? confirmed_by
+                               : heartbeat_responses == 0 ? "single_node"
+                                                          : "multi_node";
 
     // Runs under _mutex, either here or from the apply path that fulfils the
     // commit waiter below.
@@ -4634,6 +4789,18 @@ auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
                            {"last_applied", std::to_string(_last_applied)}});
 
             return serve_read_after_apply(_node_id, start_time, 0, timeout);
+        }
+
+        // A leader holding a read lease (khold Requirement 8) needs no
+        // heartbeat round: until the lease ends, no other leader can have
+        // been elected, so this leader's committed prefix is the newest.
+        if (const auto expiry = lease_expiry_locked();
+            expiry.has_value() && std::chrono::steady_clock::now() < *expiry) {
+            _metrics.set_metric_name("raft_read_lease_hit");
+            _metrics.add_dimension("node_id", node_id_to_string(_node_id));
+            _metrics.add_one();
+            _metrics.emit();
+            return serve_read_after_apply(_node_id, start_time, 0, timeout, "lease");
         }
 
         // Multi-node: build heartbeat request parameters under the lock so that
@@ -4933,6 +5100,10 @@ auto node<Types>::start() -> void {
     _commit_waiter.reopen();
 
     // Mark as running
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _started_at = std::chrono::steady_clock::now();
+    }
     _running.store(true, std::memory_order_release);
 
     _logger.info("Raft node started successfully",
@@ -5944,7 +6115,7 @@ auto node<Types>::check_election_timeout() -> void {
             {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
         become_candidate();
         lock.unlock();
-        start_election();
+        start_election(/*leadership_transfer=*/true);
         return;
     }
 
@@ -6434,6 +6605,28 @@ auto node<Types>::handle_request_vote(const request_vote_request_type& request)
         _metrics.set_metric_name("raft_vote_denied");
         _metrics.add_dimension("node_id", node_id_to_string(_node_id));
         _metrics.add_dimension("reason", "stale_term");
+        _metrics.add_one();
+        _metrics.emit();
+
+        return request_vote_response_type{_current_term, false};
+    }
+
+    // Read leases (khold Requirement 8): a voter that heard from a leader,
+    // or started, within election_timeout_min refuses, and leaves its term
+    // alone (dissertation §6.4.1's "disregard"): its acknowledgement may be
+    // what a leader's lease counts on. Pre-vote stickiness alone is not
+    // enough, since a voter can grant a pre-vote, then hear from the leader
+    // and extend its lease, then get the real RequestVote. A TimeoutNow
+    // campaign is exempt; its leader forfeited the lease first.
+    if (vote_held_by_lease_promise(request)) {
+        _logger.debug("Denying vote: a leader's read lease may still count on this voter",
+                      {{"node_id", node_id_to_string(_node_id)},
+                       {"candidate", node_id_to_string(request.candidate_id())},
+                       {"request_term", std::to_string(request.term())}});
+
+        _metrics.set_metric_name("raft_vote_denied");
+        _metrics.add_dimension("node_id", node_id_to_string(_node_id));
+        _metrics.add_dimension("reason", "lease_promise");
         _metrics.add_one();
         _metrics.emit();
 
@@ -7959,7 +8152,7 @@ auto node<Types>::become_candidate() -> void {
 
 template<raft_types Types>
 
-auto node<Types>::start_election() -> void {
+auto node<Types>::start_election(bool leadership_transfer) -> void {
     // Called without _mutex held. Snapshot the shared state needed to build
     // vote requests before doing any network I/O.
     term_id_type snapshot_term;
@@ -8030,6 +8223,9 @@ auto node<Types>::start_election() -> void {
                                                ._candidate_id = _node_id,
                                                ._last_log_index = snapshot_last_log_index,
                                                ._last_log_term = snapshot_last_log_term};
+        if constexpr (requires { vote_request._leadership_transfer; }) {
+            vote_request._leadership_transfer = leadership_transfer;
+        }
 
         // Build a tagged future: pair<peer_id, response> so the callback can count
         // votes per configuration for joint-consensus quorum.
@@ -8569,6 +8765,8 @@ auto node<Types>::become_leader() -> void {
                                              {"term", std::to_string(_current_term)}});
 
     _state = kythira::server_state::leader;
+    _lease_ack_sent.clear();
+    _lease_forfeited = false;
     if (_leadership_history.size() == leadership_history_capacity) {
         _leadership_history.pop_front();
     }
@@ -9216,6 +9414,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
     }
 
     auto start_time = std::chrono::steady_clock::now();
+    // For read leases: the term this request carries, and a send time no
+    // later than the real one (taken before the lock, so retries and lock
+    // waits only make the lease shorter).
+    const auto sent_term = request.term();
+    const auto sent_at = send_entered;
 
     try {
         // Wrap the RPC call in a lambda for ErrorHandler::execute_with_retry
@@ -9240,8 +9443,8 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
 
         // Handle response asynchronously using thenTry to get folly::Try<response>
         std::move(response_future)
-            .thenTry([this, target, next_idx, entry_count, start_time, stop_flag = _stop_flag,
-                      scope = _async_scope](auto try_response) {
+            .thenTry([this, target, next_idx, entry_count, start_time, sent_term, sent_at,
+                      stop_flag = _stop_flag, scope = _async_scope](auto try_response) {
                 // The ticket is what makes this guard load-bearing rather than
                 // advisory: while it is held, stop()'s drain cannot return, so
                 // `this` cannot be destroyed underneath the body below.
@@ -9317,6 +9520,9 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 if (_state != kythira::server_state::leader || response.term() != _current_term) {
                     return;
                 }
+                // Success or not, an answer at this term reset the follower's
+                // election timer when it took the request.
+                note_lease_ack(target, sent_term, sent_at);
 
                 // A reply from a peer this leader no longer tracks — removed by a
                 // configuration change that committed while the RPC was in flight —

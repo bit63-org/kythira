@@ -346,6 +346,14 @@ auto NetworkSimulator<Types>::find_path(address_type from, address_type to)
         return {from};  // Same node
     }
 
+    if (!_multi_hop.load()) {
+        const auto it = _topology.find(from);
+        if (it != _topology.end() && it->second.contains(to)) {
+            return {from, to};
+        }
+        return {};
+    }
+
     // Use BFS to find shortest path
     std::queue<address_type> queue;
     std::unordered_map<address_type, address_type> parent;

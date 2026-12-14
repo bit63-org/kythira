@@ -338,6 +338,9 @@ struct cluster {
     std::set<std::pair<std::uint64_t, std::uint64_t>> cut;
 
     std::function<void(kythira::raft_configuration&)> tweak;
+    // Applied after `tweak`, per node: one node's timings, say. Set it
+    // before restarting the node it should change.
+    std::function<void(std::uint64_t, kythira::raft_configuration&)> tweak_node;
     std::set<std::uint64_t> witnesses;
 
     // `adjust` changes every node's Raft configuration from make_config(),
@@ -371,10 +374,13 @@ struct cluster {
         return c;
     }
 
-    [[nodiscard]] auto configured() const -> kythira::raft_configuration {
+    [[nodiscard]] auto configured(std::uint64_t id = 0) const -> kythira::raft_configuration {
         auto cfg = make_config();
         if (tweak) {
             tweak(cfg);
+        }
+        if (tweak_node && id != 0) {
+            tweak_node(id, cfg);
         }
         return cfg;
     }
@@ -390,7 +396,7 @@ struct cluster {
             .metrics = test_types::metrics_type{},
             .membership = test_types::membership_manager_type{},
             .state_machine = recording_state_machine{applied[id - 1]},
-            .config = configured(),
+            .config = configured(id),
             .self_address = name(id),
             .peer_discovery = preset_peer_discovery<std::uint64_t, std::string>{},
             .quorum_manager =
