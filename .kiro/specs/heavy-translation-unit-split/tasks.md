@@ -3,7 +3,8 @@
 ## Status: 4/8 tasks complete
 
 **Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
-stacks compile apart from `main.cpp`; task 3 closed).
+stacks compile apart from `main.cpp`; task 3 closed; task 5: the HTTP
+transport tests share their transport instantiations).
 
 ## Overview
 
@@ -170,6 +171,25 @@ Reference material to read before starting:
     to 270 s / 3.0 GiB, against 402 s once for the shared TU; the tests
     stay pooled. `three_way_http_transport_equivalence_test` and the Redis
     tests remain.
+  - HTTP transports done December 14, 2026: the ten pooled Beast and
+    Proxygen tests that named the canonical JSON / no-op metrics / default
+    executor bundles (including `three_way_http_transport_equivalence_test`
+    and `proxygen_implementation_interop_test`) each instantiated the same
+    `boost_beast_client/server`, `proxygen_client/server` and
+    `cpp_httplib_client/server`. Splitting the three-way test one transport
+    per TU inside its executable would have helped only it; instead
+    `tests/support/{http,beast,proxygen}_transport_bundles.hpp` declare
+    the bundles and their client and server `extern template`, and
+    `kythira_test_{httplib,beast,proxygen}_instantiations` define them once
+    (Beast and Proxygen pooled). ctest names and test cases are unchanged.
+    Locally on clang++-18 (`-O2`, Boost backend), `beast_server_test` went
+    from 99 s to 39 s, and `beast_integration_test`,
+    `beast_cross_transport_equivalence_test` and
+    `http_implementation_interop_test` from 97 + 135 + 129 s to
+    36 + 46 + 42 s, against 120 s once for the Beast instantiation and 38 s
+    for the httplib one. The seven Beast tests that build without Proxygen
+    pass locally against the shared objects. The tests stay pooled until
+    task 8 measures their RSS. The Redis tests remain.
 
 - [ ] 6. Slow-TU report (Requirement 2.3)
   - `scripts/report-slow-tus.py`: misses from the sccache server log joined

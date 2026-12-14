@@ -55,6 +55,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/beast_transport_bundles.hpp"
+#include "support/http_transport_bundles.hpp"
+#include "support/proxygen_transport_bundles.hpp"
+
 // Initialize Folly exactly once for the whole test module, mirroring the
 // FollyInitFixture the ~118 other Folly-touching Boost.Test binaries in this
 // suite install. Proxygen sits on Folly's EventBase/singletons, and several of
@@ -89,13 +93,9 @@ namespace {
 constexpr std::uint64_t test_node_id = 1;
 constexpr std::chrono::milliseconds rpc_timeout{5000};
 
-using http_types = kythira::http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
-using beast_types =
-    kythira::future_default_http_transport_types<kythira::json_serializer, kythira::noop_metrics,
-                                                 kythira::executor_default>;
-using proxygen_types = kythira::future_default_proxygen_transport_types<
-    kythira::json_serializer, kythira::noop_metrics, kythira::executor_default>;
+using http_types = kythira::test_bundles::httplib_json;
+using beast_types = kythira::test_bundles::beast_json;
+using proxygen_types = kythira::test_bundles::proxygen_json;
 
 // A deliberately non-trivial (not "always true") response mapping -- if any
 // transport silently dropped or miscopied the request's term on its way to
