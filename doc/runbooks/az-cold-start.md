@@ -60,8 +60,10 @@ direct needs only.
 
 | # | Component | Restarts | Needs | Owner | Notes |
 |---|-----------|----------|-------|-------|-------|
-| 1 | `s3_storage` | locally | `helm`, `kms`, `ca` | `services/s3` | S3 storage nodes; boot LKG and serve the objects they hold, including the boot layer's images |
-| 2 | `khold_storage` | locally | `helm`, `kms`, `ca`, `ec2_fleet` | core | **planned.** khold storage nodes for every other volume; boot LKG and serve the data they hold, with membership from the fleet layer |
+| 1 | `s3_service_vm` | locally | `hull`, `kms`, `ca` | core | **planned.** S3 storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set and its certificate renews through hull's TPM proxy |
+| 2 | `s3_storage` | locally | `helm`, `kms`, `ca` | `services/s3` | S3 storage nodes; boot LKG and serve the objects they hold, including the boot layer's images |
+| 3 | `khold_service_vm` | locally | `hull`, `helm`, `kms`, `ca`, `ec2_fleet` | core | **planned.** khold storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set, it talks to helm over vsock as a khold storage board does |
+| 4 | `khold_storage` | locally | `helm`, `kms`, `ca`, `ec2_fleet` | core | **planned.** khold storage nodes for every other volume; boot LKG and serve the data they hold, with membership from the fleet layer |
 
 ### Tier 2: rest of the control plane
 
@@ -100,7 +102,9 @@ flowchart BT
     ec2_fleet["ec2_fleet"]
   end
   subgraph t1["Tier 1: storage"]
+    s3_service_vm["s3_service_vm (planned)"]
     s3_storage["s3_storage"]
+    khold_service_vm["khold_service_vm (planned)"]
     khold_storage["khold_storage (planned)"]
   end
   subgraph t2["Tier 2: rest of the control plane"]
@@ -148,9 +152,17 @@ flowchart BT
   ec2_fleet --> khold_storage_bootstrap
   ec2_fleet --> ca
   ec2_fleet --> ec2_data
+  s3_service_vm --> hull
+  s3_service_vm --> kms
+  s3_service_vm --> ca
   s3_storage --> helm
   s3_storage --> kms
   s3_storage --> ca
+  khold_service_vm --> hull
+  khold_service_vm --> helm
+  khold_service_vm --> kms
+  khold_service_vm --> ca
+  khold_service_vm --> ec2_fleet
   khold_storage --> helm
   khold_storage --> kms
   khold_storage --> ca

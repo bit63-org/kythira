@@ -17,6 +17,10 @@
 //     and deprovisioned (retired), with a member killed again on the way.
 //
 // At the end every host's state is what its last goal asked for.
+//
+// A second case (task 20) moves a bare-metal khold host and a bare-metal
+// S3 host each to a vm_host whose service VM owns their drives and back,
+// with a member killed on each leg.
 
 #define BOOST_TEST_MODULE metal_lifecycle_scenario_test
 #include <boost/test/results_collector.hpp>
@@ -31,6 +35,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <thread>
@@ -229,4 +234,96 @@ BOOST_AUTO_TEST_CASE(every_workflow_survives_member_kills) {
     wait_for({ids[0]}, "in_service");
     wait_for({ids[2]}, "retired");
     BOOST_TEST(state_of(ids[1]) == "drained");
+}
+
+// Task 20, Requirements 17.9 and 12.4: through the admin API, with a
+// member killed on each leg, a bare-metal khold host and a bare-metal S3
+// host each become a vm_host whose service VM owns their drives, and go
+// back; the owning services (simulated in the members) drain and take
+// them on again each way.
+BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
+    stack_fixture stack;
+
+    call("put-boot-node", {{"BootNodeId", "bn-1"},
+                           {"CertificateFingerprint", std::string(64, 'a')},
+                           {"Address", "metal-1"},
+                           {"ClientToken", "migration-boot-node"}});
+    const auto image = [](const std::string& name, const std::string& role,
+                          const std::string& kind) {
+        return call("put-image", {{"Name", name},
+                                  {"Role", role},
+                                  {"Kind", kind},
+                                  {"S3Bucket", "images"},
+                                  {"S3Key", name + ".efi"},
+                                  {"Digest", std::string(64, 'b')},
+                                  {"Pcr11", std::string(64, 'c')},
+                                  {"ClientToken", "migration-image-" + name}})
+            .at("ImageId")
+            .to_number<std::uint64_t>();
+    };
+    const std::map<std::string, std::uint64_t> images{
+        {"khold", image("khold-1", "khold", "linux")},
+        {"s3_storage", image("s3-1", "s3_storage", "linux")},
+        {"vm_host", image("hull-1", "vm_host", "antikythera")}};
+
+    std::map<std::string, std::uint64_t> hosts;
+    int machine = 4;
+    for (const std::string role : {"khold", "s3_storage"}) {
+        const auto m = std::to_string(machine++);
+        const auto r = call("register-host", {{"Class", "storage"},
+                                              {"Role", role},
+                                              {"Identity",
+                                               {{"Macs", json::array{"02:00:00:00:0b:0" + m}},
+                                                {"Serial", "SIM-" + m},
+                                                {"EkHash", std::string(63, 'e') + m}}},
+                                              {"Power", {{"Driver", "simulated"}}},
+                                              {"ImageId", images.at(role)},
+                                              {"BootNode", "bn-1"},
+                                              {"ClientToken", "migration-register-" + m}});
+        hosts[role] = r.at("HostId").to_number<std::uint64_t>();
+        call("provision-host", {{"HostId", hosts[role]}});
+    }
+    wait_for({hosts["khold"], hosts["s3_storage"]}, "in_service");
+
+    // Drain, change the placement and stage the layout, reprovision.
+    const auto move = [&](std::uint64_t id, const std::string& role, const std::string& kind,
+                          const json::array& vms, int kill) {
+        call("drain-host", {{"HostId", id}});
+        wait_for({id}, "drained");
+        // The layout first when it is dropped (the vm_host role still holds
+        // it), the placement first when it is added.
+        const json::object layout{{"HostId", id}, {"Layout", {{"ServiceVms", vms}}}};
+        const json::object placement{
+            {"HostId", id}, {"Role", role}, {"Kind", kind}, {"ImageId", images.at(role)}};
+        if (vms.empty()) {
+            call("update-host-layout", layout);
+            call("update-host", placement);
+        } else {
+            call("update-host", placement);
+            call("update-host-layout", layout);
+        }
+        call("reprovision-host", {{"HostId", id}});
+        kill_and_restart(kill);
+        wait_for({id}, "in_service");
+        const auto h = call("describe-hosts", {{"HostIds", json::array{id}}})
+                           .at("Hosts")
+                           .as_array()
+                           .front()
+                           .as_object();
+        BOOST_TEST(h.at("Role").as_string() == role);
+        BOOST_TEST((h.contains("Layout")
+                        ? h.at("Layout").as_object().at("ServiceVms").as_array().size()
+                        : 0U) == vms.size());
+    };
+    for (const std::string svc : {"khold", "s3_storage"}) {
+        const json::array vms{json::object{{"Service", svc},
+                                           {"Drives", json::array{"SIMDRIVE-A", "SIMDRIVE-B"}},
+                                           {"Cpus", "8-11"},
+                                           {"MemoryMiB", 8192},
+                                           {"NetworkFunction", "vf 0000:41:00.0/1"}}};
+        BOOST_TEST_MESSAGE(svc << ": bare metal to a service VM");
+        move(hosts[svc], "vm_host", "antikythera", vms, 1);
+        BOOST_TEST_MESSAGE(svc << ": and back");
+        move(hosts[svc], svc, "linux", {}, 3);
+    }
 }

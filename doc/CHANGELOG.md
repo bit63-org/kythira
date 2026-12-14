@@ -38,6 +38,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
   its host and against the host's measurements plus its own image, and
   gets a 7-day certificate naming the host and the S3 service only,
   which it renews like a host (task 19b).
+- **Storage hosts move between bare metal and service VMs.** A
+  bare-metal khold or S3 host can become a VM host whose service VM owns
+  its drives, and go back, by draining it, changing its role and layout,
+  and reprovisioning; tested over simulated services and in the
+  container scenario under Docker and rootless Podman. The cold-start
+  graph lists khold and S3 service VMs as planned tier-1 components
+  (task 20, metal's side).
 
 - **`ca_cluster_node` compiles its two Raft stacks apart from
   `main.cpp`.** The plain-TCP and mutual-TLS instantiations of
