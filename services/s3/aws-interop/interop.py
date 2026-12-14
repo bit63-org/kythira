@@ -238,6 +238,10 @@ def setup(prefix, tag, out):
     url = sqs.create_queue(QueueName=queue, tags={TAG_KEY: tag},
                            Attributes={"Policy": json.dumps(policy),
                                        "MessageRetentionPeriod": "3600"})["QueueUrl"]
+    # The policy is what lets S3 send; say so now if the queue lacks it.
+    got = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["Policy"])
+    if "Policy" not in got.get("Attributes", {}):
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(policy)})
     state = {"account": account, "prefix": prefix, "tag": tag, "kms_key": key,
              "queue_url": url, "queue_arn": f"arn:aws:sqs:{REGION}:{account}:{queue}"}
     with open(out, "w") as f:
@@ -582,6 +586,36 @@ def check_sse_kms(state, k_s3, a_s3):
     return c
 
 
+def unable_to_validate(e):
+    """S3's answer when its test message to a destination is refused."""
+    err = getattr(e, "response", {}).get("Error", {})
+    return err.get("Code") == "InvalidArgument" and "Unable to validate" in err.get("Message", "")
+
+
+def put_notification_config(s3, bucket, state, sqs, seconds=120, step=5):
+    """PutBucketNotificationConfiguration to the run's queue. S3 sends the
+    queue a test message first and refuses the configuration when that
+    is refused, which it is until the queue policy letting S3 send has
+    spread through SQS (up to a minute after the queue is made). Retried
+    for that long; past it the error names the policy the queue has."""
+    deadline = time.time() + seconds
+    while True:
+        try:
+            s3.put_bucket_notification_configuration(
+                Bucket=bucket, NotificationConfiguration={"QueueConfigurations": [{
+                    "Id": "interop", "QueueArn": state["queue_arn"], "Events": EVENTS}]})
+            return
+        except Exception as e:  # noqa: BLE001 - only one refusal is retried
+            if not unable_to_validate(e):
+                raise
+            if time.time() > deadline:
+                policy = sqs.get_queue_attributes(QueueUrl=state["queue_url"],
+                                                  AttributeNames=["Policy"])
+                raise RuntimeError(f"{bucket}: {e}; the queue's policy is "
+                                   f"{policy.get('Attributes', {}).get('Policy')!r}") from e
+            time.sleep(step)
+
+
 def check_notifications(state, k_s3, a_s3):
     c = Check("notifications")
     prefix = state["prefix"]
@@ -589,9 +623,7 @@ def check_notifications(state, k_s3, a_s3):
     buckets = {"s3": f"{prefix}-ntf-s3", "kythira": f"{prefix}-ntf-kythira"}
     for side, s3 in (("s3", a_s3), ("kythira", k_s3)):
         make_bucket(s3, buckets[side])
-        s3.put_bucket_notification_configuration(
-            Bucket=buckets[side], NotificationConfiguration={"QueueConfigurations": [{
-                "Id": "interop", "QueueArn": state["queue_arn"], "Events": EVENTS}]})
+        put_notification_config(s3, buckets[side], state, sqs)
         s3.put_object(Bucket=buckets[side], Key="dir/event key.txt", Body=b"hello events")
         s3.delete_object(Bucket=buckets[side], Key="dir/event key.txt")
     by_side = {"s3": {}, "kythira": {}}
