@@ -37,4 +37,14 @@ endfunction()
 # reproduce byte for byte through the overlay port, signed with OpenSSL.
 kythira_khold_test(khold_proto_vectors_test khold_proto_vectors_test.cpp OpenSSL::Crypto)
 
+# Task 6, Requirements 2.4, 4.1, 4.2, 4.5, 8.4, 9.3, 9.4 and 20.3: the block
+# store on the in-memory file layer and on the real file system; crash
+# consistency with unsynced writes dropped at every step of a seeded
+# workload (KYTHIRA_KHOLD_CRASH_WORKLOADS raises the count); and seeded
+# mutations of its on-disk header (KYTHIRA_KHOLD_FUZZ_ITERATIONS).
+kythira_khold_test(khold_block_store_test khold_block_store_test.cpp)
+kythira_khold_test(khold_block_store_crash_test khold_block_store_crash_test.cpp)
+set_tests_properties(khold_block_store_crash_test PROPERTIES TIMEOUT 600)
+kythira_khold_test(khold_block_store_fuzz_test khold_block_store_fuzz_test.cpp)
+
 kythira_scale_test_timeouts()

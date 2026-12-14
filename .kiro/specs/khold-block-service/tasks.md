@@ -94,13 +94,27 @@ spec.
     controller (7.3) is the stripe group's, task 7
   - _Requirements: 7.1-7.3, 7.5, 7.6_
 
-- [ ] 6. Block store
+- [x] 6. Block store
   - Sparse data per replica on its assigned drive, meta with CRC32C per
     block, written bits, suspect ranges and the apply mark; punch for
     `DISCARD`/`WRITE_ZEROES`; `no_space` before append; EIO mapped to
     store failure (writes, metadata, fsync, log) or bad block (reads)
   - A file layer with crash and EIO injection; crash-consistency tests
     dropping unsynced writes at every step, mid-punch included
+  - Done: `block_store.hpp` and `file_layer.hpp`. Writes land in place
+    and become durable at `sync()` (data, then meta: two fsyncs per group
+    commit); the store does not log intents, because the stripe group's
+    log already names every range past the apply mark, so a torn block is
+    reported bad and the group marks those ranges suspect (task 7). The
+    apply mark and suspect ranges live in a double-slotted header;
+    `add_suspect` is durable on return, `clear_suspect` at the next sync.
+    The log device's own failure reaches the store through
+    `mark_failed()`. ENOSPC on a write that passed `check_space` (a race
+    with another replica on the drive) is a store failure, not
+    `no_space`, since its blocks may be half written. Left to task 18: a
+    hydrate fills any block not written, so a `DISCARD` that races the
+    copier's read of the source needs the migration's ordering, not the
+    store's bits, to keep the discard
   - _Requirements: 2.4, 4.1, 4.2, 4.5, 8.4, 9.3, 9.4, 20.3_
 
 - [ ] 7. Stripe group state machine
