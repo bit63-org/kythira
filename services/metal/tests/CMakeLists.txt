@@ -63,6 +63,13 @@ set_tests_properties(metal_boot_layer_test PROPERTIES
 set_tests_properties(metal_boot_fuzz_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 300)
 
+# Task 11, Requirements 8.1-8.5 and 10.1-10.7: joins, refreshes and drains
+# through the service agent over simulated EC2, khold and S3, and the wire
+# to a remote service with seeded mutations through its decoders.
+kythira_metal_test(metal_service_link_test metal_service_link_test.cpp)
+set_tests_properties(metal_service_link_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

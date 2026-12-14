@@ -305,6 +305,16 @@ The refusal of Requirement 10.5 is the owning service's own answer to
 "can you lose this node now?", so metal holds no model of replica
 placement.
 
+As built (task 11, `service_link.hpp`): every owning service answers
+three idempotent calls, `join`, `refresh` and `drain`, each `done`,
+`pending` or `refused`, and the leader's `service_agent` repeats them each
+pass. A service in another process is reached with one JSON `POST
+/kythira-metal/v1/host` over mutual TLS naming the call, the service and
+the host's view (state, class, role, kind, rack, spine, power domain,
+service VMs, `mixed`, certificate serial) and, for a drain, `Force` and
+EC2's deadline. A drain step has no deadline of its own: the data decides
+how long it takes, and a refusal fails it at once.
+
 ### Wipe order
 
 Credentials go first: the certificate is revoked before the wipe image

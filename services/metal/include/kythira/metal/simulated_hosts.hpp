@@ -28,8 +28,10 @@
 
 #include <kythira/metal/discovery.hpp>
 #include <kythira/metal/registry.hpp>
+#include <kythira/metal/service_link.hpp>
 #include <kythira/metal/workflow.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -177,6 +179,10 @@ public:
 
     /// Whether checks pass (a test may fail them); by default they do.
     std::function<bool(std::uint64_t host_id)> checks_pass = [](std::uint64_t) { return true; };
+    /// Finish join and drain steps at once, as if every owning service
+    /// were instant. Off where a `service_agent` over `simulated_services`
+    /// (or real ones) finishes them (task 11).
+    bool play_services = true;
 
     /// One pass at `now_ms`; the number of commands proposed.
     auto tick(std::int64_t now_ms) -> std::size_t {
@@ -290,6 +296,9 @@ private:
             }
             case step_kind::join:
             case step_kind::drain:
+                if (!play_services) {
+                    return 0;
+                }
                 return propose(now_ms, std::string(to_string(h.role)),
                                report_step_command{.host_id = h.host_id, .seq = h.step.seq});
             default:
@@ -299,6 +308,133 @@ private:
 
     simulated_fleet& _fleet;
     registry_access& _registry;
+};
+
+/// The owning services for simulated hosts (task 11): EC2, khold and S3,
+/// each holding some data per host that a drain moves a little at a time.
+/// A test can make one refuse drains (no target to move to), slow,
+/// unreachable, or refuse a join, and reads what each was told.
+class simulated_services {
+public:
+    /// One simulated service.
+    class service final : public host_service {
+    public:
+        explicit service(owning_service which) : _which(which) {}
+
+        /// What a newly joined host holds, and what a drain pass moves.
+        std::uint32_t initial_units = 3;
+        std::uint32_t units_per_pass = 1;
+        /// Drains would leave this much below its replica count with no
+        /// target: refused unless forced, which leaves it degraded.
+        std::uint32_t stranded = 0;
+        bool reachable = true;
+        bool refuse_join = false;
+
+        struct host_entry {
+            service_host_view view;
+            std::uint32_t units = 0;
+            bool placeable = false;  ///< in its placement (in_service)
+            bool draining = false;
+            drain_request drain;
+        };
+
+        [[nodiscard]] auto join(const service_host_view& host) -> link_answer override {
+            ++joins;
+            if (!reachable) {
+                return {.status = link_status::pending, .detail = "unreachable", .degraded = {}};
+            }
+            if (refuse_join) {
+                return {.status = link_status::refused,
+                        .detail = "no capacity model for this host",
+                        .degraded = {}};
+            }
+            auto [it, fresh] = hosts.try_emplace(host.host_id);
+            if (fresh) {
+                it->second.units = initial_units;
+            }
+            it->second.view = host;
+            return {.status = link_status::done, .detail = {}, .degraded = {}};
+        }
+
+        [[nodiscard]] auto refresh(const service_host_view& host) -> link_answer override {
+            ++refreshes;
+            if (!reachable) {
+                return {.status = link_status::pending, .detail = "unreachable", .degraded = {}};
+            }
+            auto& e = hosts[host.host_id];
+            e.view = host;
+            // Requirements 8.2-8.3: placeable only while in service.
+            e.placeable = host.state == host_state::in_service;
+            return {.status = link_status::done, .detail = {}, .degraded = {}};
+        }
+
+        [[nodiscard]] auto drain(const service_host_view& host, const drain_request& request)
+            -> link_answer override {
+            ++drains;
+            if (!reachable) {
+                return {.status = link_status::pending, .detail = "unreachable", .degraded = {}};
+            }
+            auto& e = hosts[host.host_id];
+            e.view = host;
+            e.draining = true;
+            e.drain = request;
+            e.placeable = false;
+            if (stranded != 0 && !request.force) {
+                return {.status = link_status::refused,
+                        .detail = std::to_string(stranded) +
+                                  " replica(s) would have no target to move to",
+                        .degraded = {}};
+            }
+            const auto moved = std::min(e.units, units_per_pass);
+            e.units -= moved;
+            moved_units += moved;
+            if (e.units != 0) {
+                return {.status = link_status::pending,
+                        .detail = std::to_string(e.units) + " left to move",
+                        .degraded = {}};
+            }
+            link_answer a{.status = link_status::done, .detail = {}, .degraded = {}};
+            for (std::uint32_t i = 0; request.force && i < stranded; ++i) {
+                a.degraded.push_back(std::string(to_string(_which)) + "-" +
+                                     std::to_string(host.host_id) + "-" + std::to_string(i));
+            }
+            return a;
+        }
+
+        [[nodiscard]] auto which() const -> owning_service { return _which; }
+
+        std::map<std::uint64_t, host_entry> hosts;
+        std::size_t joins = 0;
+        std::size_t refreshes = 0;
+        std::size_t drains = 0;
+        std::size_t moved_units = 0;
+
+    private:
+        owning_service _which;
+    };
+
+    simulated_services()
+        : ec2(owning_service::ec2), khold(owning_service::khold), s3(owning_service::s3_storage) {}
+
+    [[nodiscard]] auto lookup() -> service_agent::service_lookup {
+        return [this](owning_service s) -> host_service* { return &get(s); };
+    }
+
+    [[nodiscard]] auto get(owning_service s) -> service& {
+        switch (s) {
+            case owning_service::ec2:
+                return ec2;
+            case owning_service::khold:
+                return khold;
+            case owning_service::s3_storage:
+                break;
+        }
+        return s3;
+    }
+
+    service ec2;
+    service khold;
+    service s3;
 };
 
 }  // namespace kythira::metal

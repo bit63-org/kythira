@@ -217,7 +217,7 @@ is one PR unless noted.
     manual operator tasks; recorded-exchange tests
   - _Requirements: 5.1-5.3, 5.5, 5.7, 16.5_
 
-- [ ] 11. Joining services and drains
+- [x] 11. Joining services and drains
   - EC2: placement exclusion for non-`in_service` hosts, scheduled
     events with deadlines, stop at the deadline (EC2 module change)
   - khold `evacuate` and S3 re-placement asks with polling; refusals
@@ -226,6 +226,32 @@ is one PR unless noted.
     as each service VM's service at once; service VM nodes handed to
     khold and S3 only once enrolled
   - _Requirements: 8.1-8.5, 10.1-10.7_
+  - Done, metal's side: `service_link.hpp`. Each owning service (EC2,
+    khold, S3; a storage `vm_host` is owned by EC2 and by the service of
+    each service VM in its layout) offers three idempotent calls,
+    `join`, `refresh` (state, rack, spine, power domain or layout
+    changed: `cordoned` and later mean place nothing new) and `drain`
+    (ask, then poll: `done`, `pending`, or `refused` when it would strand
+    replicas). `service_agent` runs them on the leader each pass and
+    finishes the `join` and `drain` steps: done when every owning service
+    is, failed with the service's reason on a refusal. DrainHost,
+    DeprovisionHost and ReprovisionHost take `Force` (never refused;
+    history lists what was left degraded) and `DeadlineMinutes` (EC2's
+    scheduled-event deadline from the drain's start, 24 hours by
+    default), kept on the host record (snapshot version 4) until the goal
+    ends. A drain step has no deadline of its own by default: it lasts as
+    long as the data takes. The wire is one JSON `POST
+    /kythira-metal/v1/host` over mutual TLS (`remote_host_service`; a
+    service mounts `serve_link_request` over its own `host_service`);
+    metal_node dials `KYTHIRA_METAL_SERVICE_ENDPOINTS` and, beside
+    simulated hosts, uses `simulated_services` for the rest. The services'
+    halves are their own tasks: S3 task 24 (blob nodes join on
+    `in_service` + enrolled, background move on drain), EC2 tasks 7 and
+    22 (placement exclusion, scheduled events, stop at the deadline,
+    rack and spine on the server record), and khold's `evacuate`
+    (khold-block-service tasks 10-11 and 32). The "only once enrolled"
+    check for a service VM is the service's: it sees the VM's own
+    certificate (task 19).
 
 - [ ] 12. Wipe image and retirement
   - Revoke first; one-use wipe token; per-drive key destruction, NVMe

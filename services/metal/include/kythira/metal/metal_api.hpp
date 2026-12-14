@@ -375,6 +375,12 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (!h.layout.empty()) {
         o["Layout"] = layout_json(h.layout);
     }
+    if (h.drain_force) {
+        o["DrainForce"] = true;
+    }
+    if (h.drain_window_ms != 0) {
+        o["DrainDeadlineMinutes"] = h.drain_window_ms / 60'000;
+    }
     if (!h.rack.empty()) {
         o["Rack"] = h.rack;
         json::object fd{{"Rack", h.rack}};
@@ -983,19 +989,39 @@ private:
             "", host_answer);
     }
 
+    /// `Force` and `DeadlineMinutes` on a call that drains (task 11,
+    /// Requirements 10.2 and 10.5); nothing when well formed.
+    [[nodiscard]] static auto drain_options(call& c, set_goal_command& g)
+        -> std::optional<api_response> {
+        g.force = c.in.boolean("Force", false);
+        if (c.in.has("DeadlineMinutes")) {
+            const auto minutes = c.in.u64("DeadlineMinutes");
+            if (minutes == 0 ||
+                minutes > static_cast<std::uint64_t>(max_drain_window_ms / 60'000)) {
+                return invalid("DeadlineMinutes is 1 to 43200 (30 days)");
+            }
+            g.drain_window_ms = static_cast<std::int64_t>(minutes) * 60'000;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] auto set_goal(call& c, host_goal goal) -> api_response {
         std::optional<api_response> failure;
         const auto id = host_id(c, failure);
         if (failure) {
             return *failure;
         }
-        const auto expected = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        set_goal_command g{.host_id = id, .goal = goal};
+        g.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (goal == host_goal::drained || goal == host_goal::retired) {
+            if (auto e = drain_options(c, g)) {
+                return *e;
+            }
+        }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
-        return commit(c,
-                      set_goal_command{.host_id = id, .goal = goal, .expected_version = expected},
-                      "", host_answer);
+        return commit(c, g, "", host_answer);
     }
 
     /// An optional new image first, then the goal: two entries, each under
@@ -1010,6 +1036,10 @@ private:
         if (c.in.has("ImageId")) {
             image = c.in.u64("ImageId");
         }
+        set_goal_command g{.host_id = id, .goal = host_goal::reprovision};
+        if (auto e = drain_options(c, g)) {
+            return *e;
+        }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1021,8 +1051,7 @@ private:
                 return r;
             }
         }
-        return commit(c, set_goal_command{.host_id = id, .goal = host_goal::reprovision}, ":g",
-                      host_answer);
+        return commit(c, g, ":g", host_answer);
     }
 
     [[nodiscard]] auto transition(call& c, host_state from, host_state to) -> api_response {

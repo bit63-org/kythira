@@ -213,6 +213,14 @@ BOOST_AUTO_TEST_CASE(every_operation_through_one_host_lifecycle) {
     BOOST_TEST(f.send("UncordonHost", {{"HostId", id}}).status == 200);
     BOOST_TEST(f.send("DrainHost", {{"HostId", id}}).status == 200);
     BOOST_TEST(f.host(id).at("Goal").as_string() == "drained");
+    // Task 11: Force and the EC2 deadline ride on the drain.
+    BOOST_TEST(f.send("DrainHost", {{"HostId", id}, {"DeadlineMinutes", 0}}).status == 400);
+    BOOST_TEST(f.send("DrainHost", {{"HostId", id}, {"DeadlineMinutes", 43201}}).status == 400);
+    r = f.send("DrainHost", {{"HostId", id}, {"Force", true}, {"DeadlineMinutes", 90}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(id).at("DrainForce").as_bool());
+    BOOST_TEST(f.host(id).at("DrainDeadlineMinutes").to_number<std::int64_t>() == 90);
+    BOOST_TEST(f.send("ProvisionHost", {{"HostId", id}, {"Force", true}}).status == 400);
     BOOST_TEST(f.send("DeprovisionHost", {{"HostId", id}}).status == 200);
     BOOST_TEST(f.send("ReprovisionHost", {{"HostId", id}, {"ImageId", image}}).status == 200);
     BOOST_TEST(f.host(id).at("Goal").as_string() == "reprovision");
