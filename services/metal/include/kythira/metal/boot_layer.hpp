@@ -203,6 +203,9 @@ inline constexpr std::string_view discovery_provisioning_header = "kythira-metal
     out += "\nboot_node " + boot_node.id;
     out += "\nboot_url " + boot_url(boot_node.address);
     out += "\n";
+    // A storage vm_host's service VMs, for hull (task 18): measured with
+    // the rest of the file into PCR 15.
+    out += render_service_vm_lines(h.layout);
     return out;
 }
 

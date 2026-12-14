@@ -30,6 +30,7 @@ holds the start-time check.
 |---|---|---|
 | `include/kythira/metal/metal_roles.hpp` | `KYTHIRA_METAL_ROLES`, the per-layer plan and the start-time check | 1 |
 | `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node, rack and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens | 2, 2b |
+| `include/kythira/metal/service_layout.hpp` | a storage `vm_host`'s service layout: its rules, codec and the provisioning file's `service-vm` lines | 18 |
 | `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |

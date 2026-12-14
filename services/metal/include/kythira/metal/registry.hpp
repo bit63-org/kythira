@@ -52,6 +52,7 @@
 
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/registry_codec.hpp>
+#include <kythira/metal/service_layout.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
 
 #include <raft/types.hpp>
@@ -563,6 +564,8 @@ struct host_record {
     /// The rack it stands in (Requirement 1.7); empty for none named. Set
     /// by the operator, never inferred.
     std::string rack;
+    /// A storage `vm_host`'s service VMs (Requirement 17); empty for none.
+    service_layout layout;
 
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
 };
@@ -658,6 +661,8 @@ struct register_host_command {
     /// Appended after the fields above (task 2b); absent in entries written
     /// before it, which decode as none.
     std::string rack;
+    /// Appended after the rack (task 18), the same way.
+    service_layout layout;
 
     friend auto operator==(const register_host_command&, const register_host_command&)
         -> bool = default;
@@ -686,6 +691,9 @@ struct update_host_command {
     std::optional<std::string> boot_node;
     /// Empty clears it. Appended (task 2b), like `register_host_command`'s.
     std::optional<std::string> rack;
+    /// UpdateHostLayout (task 18); an empty layout removes it. Appended
+    /// after the rack.
+    std::optional<service_layout> layout;
 
     friend auto operator==(const update_host_command&, const update_host_command&)
         -> bool = default;
@@ -965,6 +973,7 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 put(w, c.identity);
                 put(w, c.power);
                 w.u64(c.image_id).str(c.boot_node).str(c.rack);
+                put(w, c.layout);
             } else if constexpr (std::is_same_v<T, update_host_command>) {
                 w.u64(c.host_id).u64(c.expected_version);
                 w.boolean(c.placement.has_value());
@@ -992,6 +1001,10 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.boolean(c.rack.has_value());
                 if (c.rack) {
                     w.str(*c.rack);
+                }
+                w.boolean(c.layout.has_value());
+                if (c.layout) {
+                    put(w, *c.layout);
                 }
             } else if constexpr (std::is_same_v<T, transition_command>) {
                 w.u64(c.host_id);
@@ -1068,6 +1081,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.rack = r.str(registry_limits::name);
             }
+            if (!r.rest().empty()) {
+                c.layout = get_layout(r);
+            }
             return c;
         }
         case 2: {
@@ -1095,6 +1111,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             }
             if (!r.rest().empty() && r.boolean()) {
                 c.rack = r.str(registry_limits::name);
+            }
+            if (!r.rest().empty() && r.boolean()) {
+                c.layout = get_layout(r);
             }
             return c;
         }
@@ -1479,7 +1498,8 @@ public:
 private:
     /// 2 added racks (task 2b): each host's rack after its events, and the
     /// rack section after the client tokens. Version 1 still restores.
-    static constexpr std::uint8_t snapshot_version = 2;
+    /// 3 added service layouts (task 18): each host's layout after its rack.
+    static constexpr std::uint8_t snapshot_version = 3;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -1604,7 +1624,43 @@ private:
         if (!h.rack.empty() && rack(h.rack) == nullptr) {
             return "no rack " + h.rack;
         }
+        if (auto f = layout_host_fault(h)) {
+            return f;
+        }
         return std::nullopt;
+    }
+
+    /// The rules a layout adds to the host that carries it (Requirement
+    /// 17.1-17.2, 17.5).
+    [[nodiscard]] static auto layout_host_fault(const host_record& h)
+        -> std::optional<std::string> {
+        if (h.layout == service_layout{}) {
+            return std::nullopt;
+        }
+        if (h.cls != host_class::storage || h.role != host_role::vm_host) {
+            return "only a storage vm_host carries a service layout";
+        }
+        if (auto f = layout_fault(h.layout)) {
+            return f;
+        }
+        if (h.layout.find(service_kind::s3_storage) != nullptr && h.identity.ek_hash.empty()) {
+            return "an S3 service VM enrolls through the host's TPM, and this host has none";
+        }
+        return std::nullopt;
+    }
+
+    /// What an event says about a layout: services and drive counts, never
+    /// more than history needs.
+    [[nodiscard]] static auto layout_summary(const service_layout& l) -> std::string {
+        if (l.empty()) {
+            return "layout none";
+        }
+        std::string out = "layout";
+        for (const auto& vm : l.vms) {
+            out += (out.size() == 6 ? " " : ", ") + std::string(to_string(vm.service)) + " (" +
+                   std::to_string(vm.drives.size()) + " drives)";
+        }
+        return out + (l.mixed ? ", mixed" : "");
     }
 
     auto append_event(host_record& h, const registry_command& c, event_kind kind, host_state from,
@@ -1635,6 +1691,7 @@ private:
         h.image_id = op.image_id;
         h.boot_node = op.boot_node;
         h.rack = op.rack;
+        h.layout = op.layout;
         if (auto f = record_fault(h)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -1717,6 +1774,16 @@ private:
         if (op.rack && *op.rack != cur.rack) {
             next.rack = *op.rack;
             changed.emplace_back("rack " + (next.rack.empty() ? "none" : next.rack));
+        }
+        // Until the layout-change workflow (task 19) drains what a change
+        // takes away, a layout changes only where nothing runs it.
+        if (op.layout && *op.layout != cur.layout) {
+            if (!before_enrollment && cur.state != host_state::drained) {
+                return fail(registry_status::wrong_state,
+                            "a service layout changes only before enrollment or while drained");
+            }
+            next.layout = *op.layout;
+            changed.emplace_back(layout_summary(next.layout));
         }
         if (changed.empty()) {
             auto r = host_result(cur);
@@ -2363,6 +2430,7 @@ private:
             w.str(e.actor).str(e.detail);
         }
         w.str(h.rack);
+        put(w, h.layout);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2412,6 +2480,9 @@ private:
         }
         if (version >= 2) {
             h.rack = r.str(registry_limits::name);
+        }
+        if (version >= 3) {
+            h.layout = get_layout(r);
         }
         return h;
     }

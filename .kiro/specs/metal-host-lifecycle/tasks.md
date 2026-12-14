@@ -279,7 +279,7 @@ Tasks 18-20 come from the storage service VM amendment (Requirement 17,
 Clark 2026-12-08). The merged registry already allows a storage
 `vm_host` (`registry.hpp` `placement_fault`); these add the layout to it.
 
-- [ ] 18. Service layouts in the registry and API
+- [x] 18. Service layouts in the registry and API
   - Layout in the host record (service, drive serials, cores, memory,
     storage network function), appended to the record codec without
     renumbering; validation (storage class, `vm_host`, TPM present, one
@@ -289,6 +289,22 @@ Clark 2026-12-08). The merged registry already allows a storage
   - Layout rendered into the provisioning file as hull configuration
     lines, measured with the rest of it (PCR 15)
   - _Requirements: 1.1, 2.2, 17.1-17.3, 17.7_
+  - Done: `service_layout.hpp` (service VMs with drive serials, a Linux
+    CPU list, memory in MiB and `vf <pci>/<n>` or `port <pci>`; the
+    `mixed` flag; `layout_fault`, the codec and `render_service_vm_lines`).
+    The registry keeps it on the host (snapshot version 3; appended to
+    the host commands after the rack, so older entries decode) and
+    refuses it on anything but a storage `vm_host`, an S3 service VM on a
+    host without a TPM (17.5), a second VM of one service, a drive or CPU
+    in two VMs, and two VMs on one function. `UpdateHostLayout` is its
+    own `metal:` action (read_write keys); `RegisterHost` and
+    `ProvisionHost` take `Layout` (ProvisionHost commits the layout and
+    then the goal under derived tokens, and needs `UpdateHostLayout` as
+    well). The provisioning file ends with the `service-vm` lines and
+    `service-vm-mixed` (hull-host-agent design "Service VMs"; memory as
+    `<MiB>M`), so PCR 15 covers the layout. Until task 19's layout-change
+    workflow, a layout changes only before enrollment or while drained;
+    the socket split behind `mixed` is checked at boot by task 19.
 
 - [ ] 19. Service VM enrollment and joining
   - Enrollment of an S3 service VM through the vTPM with the host's
