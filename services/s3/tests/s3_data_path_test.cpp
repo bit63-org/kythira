@@ -8,7 +8,8 @@
 ///
 /// Placement under both rules; chunking and the MD5 ETag; the write quorum
 /// with nodes down or refusing; that the manifest is committed only once its
-/// chunks are durable on a quorum; ranged reads; and repair of missing and
+/// chunks are durable on a quorum; acknowledging at the quorum while a slow
+/// copy finishes in the background; ranged reads; and repair of missing and
 /// corrupt copies, on in-memory copies and on real chunk stores.
 
 #define BOOST_TEST_MODULE s3_data_path_test
@@ -24,10 +25,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <random>
@@ -92,8 +96,37 @@ struct fake_copy {
     std::set<chunk_sha> damaged;
     std::size_t writes = 0;
     std::size_t reads = 0;
+    /// While held, writes wait (a slow node).
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool held = false;
+    std::size_t waiting = 0;
+
+    void hold() {
+        const std::lock_guard lock(gate_mu);
+        held = true;
+    }
+    void release() {
+        {
+            const std::lock_guard lock(gate_mu);
+            held = false;
+        }
+        gate_cv.notify_all();
+    }
+    /// Wait until `n` writes are parked at the gate.
+    void await_waiting(std::size_t n) {
+        std::unique_lock lock(gate_mu);
+        gate_cv.wait(lock, [&] { return waiting >= n; });
+    }
 
     auto write(const chunk_sha& sha, std::span<const std::byte> bytes) -> chunk_write_result {
+        {
+            std::unique_lock gate(gate_mu);
+            ++waiting;
+            gate_cv.notify_all();
+            gate_cv.wait(gate, [&] { return !held; });
+            --waiting;
+        }
         const std::lock_guard lock(mu);
         ++writes;
         if (m == mode::down) {
@@ -156,6 +189,15 @@ struct cluster {
 };
 
 auto small_chunks() -> data_path_options {
+    data_path_options o;
+    o.chunk_bytes = 1000;
+    // These cases look at every copy right after a write; acknowledging at
+    // the quorum has cases of its own below.
+    o.ack_at_quorum = false;
+    return o;
+}
+
+auto quorum_acks() -> data_path_options {
     data_path_options o;
     o.chunk_bytes = 1000;
     return o;
@@ -382,6 +424,151 @@ BOOST_AUTO_TEST_CASE(the_manifest_is_committed_only_after_its_chunks_are_durable
     BOOST_TEST(*r == "v1");
 }
 
+// ---- acknowledging at the quorum -------------------------------------------
+
+BOOST_AUTO_TEST_CASE(a_slow_copy_does_not_hold_up_the_write) {
+    cluster c;
+    c.nodes[2].hold();
+    auto path = c.path(quorum_acks());
+    std::vector<std::byte> body = make_bytes(2500, 11);
+    const auto expected = body;
+    bool committed = false;
+    auto r = path.put_object(object_content{}, body, [&](const object_content& content) {
+        // The quorum is durable at commit, whatever the slow node does.
+        for (const auto& ref : content.manifest) {
+            BOOST_TEST(c.durable_copies(ref.sha) == 2U);
+        }
+        committed = true;
+        return 0;
+    });
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(committed);
+    // Three chunks wait on the slow node, and the caller's buffer is free
+    // to reuse: the background copies write from bytes of their own.
+    c.nodes[2].await_waiting(3);
+    std::ranges::fill(body, std::byte{0});
+    auto s = path.stats();
+    BOOST_TEST(s.chunks_written == 3U);
+    BOOST_TEST(s.acked_at_quorum == 3U);
+    BOOST_TEST(s.background_copies_in_flight == 3U);
+    BOOST_TEST(!path.drain(std::chrono::milliseconds(50)));
+
+    c.nodes[2].release();
+    BOOST_TEST(path.drain(std::chrono::seconds(10)));
+    s = path.stats();
+    BOOST_TEST(s.background_copies_in_flight == 0U);
+    BOOST_TEST(s.background_copies_written == 3U);
+    BOOST_TEST(s.background_copy_failures == 0U);
+    // Every copy landed, with the original bytes (the fake refuses bytes
+    // that do not hash to the name).
+    object_content content;
+    content.manifest = path.write_body(expected)->manifest;
+    path.drain();
+    for (const auto& ref : content.manifest) {
+        BOOST_TEST(c.durable_copies(ref.sha) == 3U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_failed_background_copy_is_counted_not_fatal) {
+    cluster c;
+    c.nodes[1].hold();
+    auto path = c.path(quorum_acks());
+    auto w = path.write_body(make_bytes(800, 12));
+    BOOST_TEST_REQUIRE(w.has_value());
+    c.nodes[1].await_waiting(1);
+    {
+        const std::lock_guard lock(c.nodes[1].mu);
+        c.nodes[1].m = fake_copy::mode::down;
+    }
+    c.nodes[1].release();
+    BOOST_TEST(path.drain(std::chrono::seconds(10)));
+    const auto s = path.stats();
+    BOOST_TEST(s.background_copy_failures == 1U);
+    BOOST_TEST(s.background_copies_written == 0U);
+    // One copy short until the sweeper restores it, and still readable.
+    BOOST_TEST(c.durable_copies(w->manifest.at(0).sha) == 2U);
+    BOOST_TEST(path.read_chunk(w->manifest.at(0)).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(a_read_skips_a_copy_still_being_written_without_repairing_it) {
+    cluster c;
+    const auto body = make_bytes(700, 13);
+    const auto sha = sha256_of(body);
+    // Hold the node a read asks first.
+    const auto first = place(placement_map{}, sha, c.replicas).nodes.at(0);
+    auto& slow = c.nodes.at(static_cast<std::size_t>(first.back() - '0'));
+    slow.hold();
+    auto path = c.path(quorum_acks());
+    const auto ref = path.write_body(body)->manifest.at(0);
+    slow.await_waiting(1);
+    const auto writes_before = slow.writes;
+    auto got = path.read_chunk(ref);
+    BOOST_TEST_REQUIRE(got.has_value());
+    BOOST_TEST((*got == body));
+    BOOST_TEST(c.events.empty());
+    BOOST_TEST(path.stats().bad_copies == 0U);
+    BOOST_TEST(path.stats().repairs == 0U);
+    slow.release();
+    BOOST_TEST(path.drain(std::chrono::seconds(10)));
+    BOOST_TEST(slow.writes == writes_before + 1U);  // the original write only
+    BOOST_TEST(c.durable_copies(sha) == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(background_copies_past_the_limit_make_writes_wait_for_every_copy) {
+    cluster c;
+    c.nodes[0].hold();
+    auto o = quorum_acks();
+    o.max_background_bytes = 1500;  // room for one chunk, not two
+    auto path = c.path(o);
+    BOOST_TEST_REQUIRE(path.write_body(make_bytes(1000, 14)).has_value());
+    c.nodes[0].await_waiting(1);
+    // The second chunk finds no room, so it waits for the slow node too.
+    auto second =
+        std::async(std::launch::async, [&] { return path.write_body(make_bytes(900, 15)); });
+    c.nodes[0].await_waiting(2);
+    BOOST_TEST((second.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout));
+    c.nodes[0].release();
+    auto w = second.get();
+    BOOST_TEST_REQUIRE(w.has_value());
+    BOOST_TEST(c.durable_copies(w->manifest.at(0).sha) == 3U);
+    BOOST_TEST(path.drain(std::chrono::seconds(10)));
+    const auto s = path.stats();
+    BOOST_TEST(s.acked_at_quorum == 1U);
+    BOOST_TEST(s.background_copies_written == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(waiting_for_every_copy_can_be_chosen) {
+    cluster c;
+    c.nodes[2].hold();
+    auto o = quorum_acks();
+    o.ack_at_quorum = false;
+    auto path = c.path(o);
+    auto w = std::async(std::launch::async, [&] { return path.write_body(make_bytes(500, 16)); });
+    c.nodes[2].await_waiting(1);
+    BOOST_TEST((w.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout));
+    c.nodes[2].release();
+    auto r = w.get();
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(c.durable_copies(r->manifest.at(0).sha) == 3U);
+    BOOST_TEST(path.stats().acked_at_quorum == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_missed_quorum_still_fails_with_a_slow_copy_answering_late) {
+    cluster c;
+    c.nodes[0].m = fake_copy::mode::down;
+    c.nodes[1].m = fake_copy::mode::down;
+    c.nodes[2].hold();
+    auto path = c.path(quorum_acks());
+    auto w = std::async(std::launch::async, [&] { return path.write_body(make_bytes(500, 17)); });
+    c.nodes[2].await_waiting(1);
+    c.nodes[2].release();
+    auto r = w.get();
+    BOOST_TEST_REQUIRE(!r.has_value());
+    BOOST_TEST(r.error().status == 503U);
+    BOOST_TEST(path.stats().quorum_failures == 1U);
+    BOOST_TEST(path.stats().acked_at_quorum == 0U);
+}
+
 // ---- reads ----------------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(ranged_reads_return_exactly_the_bytes_asked_for) {
@@ -518,6 +705,7 @@ BOOST_AUTO_TEST_CASE(a_corrupt_file_in_a_real_store_is_repaired_on_read) {
     const auto body = make_bytes(300 * 1024, 10);
     object_content content;
     content.manifest = path.write_body(body)->manifest;
+    path.drain();  // the third copy may still be landing
     BOOST_TEST_REQUIRE(content.manifest.size() == 3U);
     const auto sha = content.manifest.at(0).sha;
     for (const auto& s : stores) {

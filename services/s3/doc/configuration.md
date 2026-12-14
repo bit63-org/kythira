@@ -72,6 +72,7 @@ A node joining a running group must list every current member in
 | `KYTHIRA_S3_PLACEMENT` | `co_located` or `pool`: the layout a **new** cluster starts with; later changes go through the placement admin call | `co_located` |
 | `KYTHIRA_S3_BLOB_POOL` | `id@group[:weight],...` of the pool's blob nodes | none |
 | `KYTHIRA_S3_BLOB_COPIES`, `KYTHIRA_S3_BLOB_WRITE_QUORUM` | copies per chunk, copies a write waits for | `3`, `2` |
+| `KYTHIRA_S3_WAIT_ALL_COPIES` | `1`: a PUT also waits for the copies past the write quorum instead of letting them finish in the background (in either placement) | off |
 
 [durability.md](durability.md) explains both placements.
 

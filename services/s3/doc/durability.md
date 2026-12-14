@@ -16,11 +16,23 @@ in parallel. A chunk counts once the write quorum of copies say it is
 durable (fsynced, directory entry included); a chunk that misses its quorum
 fails the request with `503 SlowDown`, which clients retry, and nothing is
 committed. Only when every chunk has its quorum does the front end commit
-the version to the index. (The request still waits for every copy's answer,
-not just the quorum's, since the bytes belong to the request; see
-[layers.md](layers.md) on what that costs.) A PUT is acknowledged after
-that commit, so an acknowledged object has its index entry on a Raft
-majority and every chunk on at least the write quorum of nodes.
+the version to the index. A PUT is acknowledged after that commit, so an
+acknowledged object has its index entry on a Raft majority and every chunk
+on at least the write quorum of nodes.
+
+The request does not wait for the copies past the quorum: they finish in
+the background, writing from a copy of the chunk they own, so the slowest
+node is off every PUT's latency ([layers.md](layers.md) measured it). That
+changes no guarantee above, which was always the quorum's. A background
+copy that fails leaves the chunk one copy short, the same as a disk lost
+after the write; the sweeper's repair pass restores it (see below), and
+the front end counts such copies (`background_copy_failures`). A read that
+reaches a copy still being written skips it rather than "repairing" it.
+Background copies hold at most 256 MiB of chunks per front end; past that
+a PUT waits for all of its copies again, so a slow node slows writes
+instead of filling memory. Stopping a node waits for them, up to
+`KYTHIRA_S3_DRAIN_SECONDS`. `KYTHIRA_S3_WAIT_ALL_COPIES=1` restores waiting
+for every copy.
 
 A chunk written but never committed (a client that went away, a front end
 that stopped mid-write) is named by no manifest. The sweeper finds such
