@@ -63,6 +63,14 @@ set_tests_properties(metal_boot_layer_test PROPERTIES
 set_tests_properties(metal_boot_fuzz_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 300)
 
+# Task 5b, Requirements 4.4, 4.5, 14.5, 15.2: the boot uplink's two calls,
+# known by the caller's certificate; the remote uplink and a boot server
+# serving its sealed last copy while the data layer is away; the S3 image
+# cache; seeded mutations through the decoders.
+kythira_metal_test(metal_boot_uplink_test metal_boot_uplink_test.cpp)
+set_tests_properties(metal_boot_uplink_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 11, Requirements 8.1-8.5 and 10.1-10.7: joins, refreshes and drains
 # through the service agent over simulated EC2, khold and S3, and the wire
 # to a remote service with seeded mutations through its decoders.

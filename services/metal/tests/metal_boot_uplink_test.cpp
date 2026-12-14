@@ -1,0 +1,377 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Task 5b: a boot node apart from the data layer
+// (.kiro/specs/metal-host-lifecycle/ Requirements 4.4, 4.5, 14.5, 15.2).
+// The data layer's two uplink calls, known only by the caller's
+// certificate; the boot node's remote uplink over them, a boot server on
+// top that keeps serving its last copy when the data layer goes away; the
+// sealed last-copy cache, refused under another key, another boot node or
+// a flipped byte; the S3 image cache, which serves only bytes whose digest
+// matches; and seeded mutations through every decoder here.
+
+#define BOOST_TEST_MODULE metal_boot_uplink_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/boot_uplink_wire.hpp>
+
+#include <openssl/evp.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace m = kythira::metal;
+
+namespace {
+
+using m::host_state;
+
+auto sha256(std::string_view s) -> m::bytes {
+    m::bytes out(32);
+    unsigned int n = 0;
+    EVP_Digest(s.data(), s.size(), out.data(), &n, EVP_sha256(), nullptr);
+    return out;
+}
+
+const m::bytes bn1_key = m::bytes(32, 1);
+const m::bytes bn2_key = m::bytes(32, 2);
+
+/// A registry with boot nodes bn-1 and bn-2, an image, and a host each.
+struct world {
+    m::local_registry registry;
+    std::int64_t now = 1'000'000;
+    std::uint64_t h1 = 0;
+    std::uint64_t h2 = 0;
+
+    world() {
+        put(m::put_boot_node_command{
+            .id = "bn-1", .certificate_fingerprint = bn1_key, .address = "boot.lan:8471"});
+        put(m::put_boot_node_command{
+            .id = "bn-2", .certificate_fingerprint = bn2_key, .address = "boot2.lan"});
+        put(m::put_image_command{.name = "khold-1",
+                                 .s3_bucket = "images",
+                                 .s3_key = "khold/khold-1.efi",
+                                 .digest = sha256("khold image bytes"),
+                                 .pcr11 = m::bytes(32, 0x11)});
+        h1 = add_host("02:00:00:00:0a:01", "bn-1", "SIM-1");
+        h2 = add_host("02:00:00:00:0b:01", "bn-2", "SIM-2");
+    }
+
+    auto put(m::registry_operation op) -> m::registry_result {
+        auto r = registry.propose({.now_ms = ++now, .actor = "operator", .op = std::move(op)});
+        BOOST_TEST_REQUIRE(r.has_value());
+        BOOST_TEST_REQUIRE(r->ok(), r->detail);
+        return *r;
+    }
+
+    auto add_host(const std::string& mac, const std::string& boot_node, const std::string& serial)
+        -> std::uint64_t {
+        m::register_host_command c;
+        c.identity.macs = {mac};
+        c.identity.serial = serial;
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = 1;
+        c.boot_node = boot_node;
+        return put(c).id;
+    }
+
+    auto host(std::uint64_t id) -> m::host_record {
+        m::host_record out;
+        BOOST_TEST_REQUIRE(
+            registry.read([&](const m::registry_state_machine<>& sm) { out = *sm.host(id); }));
+        return out;
+    }
+
+    auto last_seen(const std::string& id) -> std::int64_t {
+        std::int64_t out = 0;
+        BOOST_TEST_REQUIRE(registry.read(
+            [&](const m::registry_state_machine<>& sm) { out = sm.boot_node(id)->last_seen_ms; }));
+        return out;
+    }
+
+    /// The data layer reached over the "wire" as boot node `key`, or not
+    /// at all while `up` is false.
+    auto transport(const m::bytes& key, const bool& up) -> m::boot_uplink_transport {
+        return
+            [this, key, &up](std::string_view method, std::string_view path,
+                             std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+                if (!up) {
+                    return std::nullopt;
+                }
+                now += 1000;
+                const auto r = m::serve_boot_uplink(registry, method, path, body, key, now);
+                return std::pair{r.status, r.body};
+            };
+    }
+};
+
+struct temp_dir {
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path() / ("metal-uplink-" + std::to_string(::getpid()));
+    temp_dir() { std::filesystem::create_directories(path); }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    temp_dir(const temp_dir&) = delete;
+    auto operator=(const temp_dir&) -> temp_dir& = delete;
+    temp_dir(temp_dir&&) = delete;
+    auto operator=(temp_dir&&) -> temp_dir& = delete;
+};
+
+auto read_file(const std::filesystem::path& p) -> std::string {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+auto write_file(const std::filesystem::path& p, std::string_view content) -> void {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << content;
+}
+
+}  // namespace
+
+// Requirement 4.5, 15.4: the caller is its certificate. A key no boot node
+// was registered with gets nothing; each boot node gets its own hosts only;
+// fetches record it as seen at most once a minute.
+BOOST_AUTO_TEST_CASE(the_data_layer_knows_a_boot_node_by_its_certificate) {
+    world w;
+    auto r =
+        m::serve_boot_uplink(w.registry, "GET", m::boot_snapshot_path, {}, m::bytes(32, 9), w.now);
+    BOOST_TEST(r.status == 403U);
+    r = m::serve_boot_uplink(w.registry, "GET", m::boot_snapshot_path, {}, {}, w.now);
+    BOOST_TEST(r.status == 403U);
+
+    const bool up = true;
+    m::remote_uplink bn1(w.transport(bn1_key, up));
+    auto s = bn1.snapshot();
+    BOOST_TEST_REQUIRE(s.ok(), s.error());
+    BOOST_TEST(s->boot_node.id == "bn-1");
+    BOOST_TEST_REQUIRE(s->hosts.size() == 1U);
+    BOOST_TEST(s->hosts.front().host_id == w.h1);
+    const auto seen = w.last_seen("bn-1");
+    BOOST_TEST(seen != 0);
+    (void)bn1.snapshot();
+    BOOST_TEST(w.last_seen("bn-1") == seen);  // within the minute: no entry
+    w.now += m::boot_seen_interval_ms;
+    (void)bn1.snapshot();
+    BOOST_TEST(w.last_seen("bn-1") > seen);
+
+    m::remote_uplink bn2(w.transport(bn2_key, up));
+    s = bn2.snapshot();
+    BOOST_TEST_REQUIRE(s.ok(), s.error());
+    BOOST_TEST(s->hosts.front().host_id == w.h2);
+
+    BOOST_TEST(
+        m::serve_boot_uplink(w.registry, "PUT", m::boot_snapshot_path, {}, bn1_key, w.now).status ==
+        404U);
+    BOOST_TEST(m::serve_boot_uplink(w.registry, "POST", m::boot_discovery_path, "{", bn1_key, w.now)
+                   .status == 400U);
+}
+
+// Requirement 3.1-3.2 over the uplink: a discovery report relayed by the
+// boot node moves its own registered host to `discovered`; another boot
+// node's host is left alone.
+BOOST_AUTO_TEST_CASE(discovery_reports_cross_the_uplink) {
+    world w;
+    const bool up = true;
+    m::remote_uplink bn1(w.transport(bn1_key, up));
+    m::discovery_report report{.mac = "02:00:00:00:0a:01",
+                               .macs = {"02:00:00:00:0a:01"},
+                               .serial = "SIM-1",
+                               .ek_hash = {},
+                               .cpu_model = "x",
+                               .cpu_cores = 4,
+                               .memory_bytes = 8ULL << 30U,
+                               .drives = {},
+                               .nics = {}};
+    auto a = bn1.discovery(report);
+    BOOST_TEST_REQUIRE(a.has_value());
+    BOOST_TEST((a->outcome == m::discovery_outcome::discovered));
+    BOOST_TEST(a->host_id == w.h1);
+    BOOST_TEST((w.host(w.h1).state == host_state::discovered));
+
+    report.mac = report.macs.front() = "02:00:00:00:0b:01";
+    report.serial = "SIM-2";
+    a = bn1.discovery(report);
+    BOOST_TEST_REQUIRE(a.has_value());
+    BOOST_TEST((a->outcome == m::discovery_outcome::not_assigned));
+    BOOST_TEST((w.host(w.h2).state == host_state::registered));
+
+    // The answer's codec is strict.
+    const m::discovery_answer ans{
+        .outcome = m::discovery_outcome::mismatch, .host_id = 7, .detail = "serial"};
+    auto d = m::decode_discovery_answer(m::encode_discovery_answer(ans));
+    BOOST_TEST_REQUIRE(d.ok(), d.error());
+    BOOST_TEST((d->outcome == ans.outcome && d->host_id == 7U && d->detail == "serial"));
+    BOOST_TEST(!m::decode_discovery_answer(R"({"Outcome":"lost","HostId":1})").ok());
+    BOOST_TEST(!m::decode_discovery_answer(R"({"Outcome":"known","HostId":1,"Extra":1})").ok());
+    BOOST_TEST(!m::decode_discovery_answer(R"({"HostId":1})").ok());
+}
+
+// Requirement 14.5: a boot node whose data layer goes away keeps serving
+// from its last copy, sealed on disk, and a restarted boot node reads it
+// back; it relays no discovery until the data layer is back.
+BOOST_AUTO_TEST_CASE(the_last_copy_keeps_serving_while_the_data_layer_is_away) {
+    world w;
+    temp_dir dir;
+    bool up = true;
+    m::remote_uplink uplink(w.transport(bn1_key, up));
+    m::directory_image_store images(dir.path);
+    const m::boot_snapshot_cache cache(dir.path / "last-copy", m::bytes(32, 0x5A), "bn-1");
+    BOOST_TEST(!cache.fault());
+
+    m::boot_server server({}, uplink, images);
+    BOOST_TEST_REQUIRE(server.refresh());
+    BOOST_TEST_REQUIRE(cache.save(*server.current()));
+
+    const m::boot_request script{
+        .method = "GET", .target = "/v1/boot?mac=02:00:00:00:0a:01", .body = {}};
+    const auto before = server.handle(script);
+    BOOST_TEST(before.status == 200U);
+
+    // The data layer goes away, and the boot node restarts.
+    up = false;
+    m::boot_server restarted({}, uplink, images);
+    BOOST_TEST(!restarted.refresh());
+    BOOST_TEST(restarted.handle(script).status == 503U);  // nothing yet
+    auto last = cache.load();
+    BOOST_TEST_REQUIRE(last.ok(), last.error());
+    restarted.restore(std::move(last).value());
+    const auto after = restarted.handle(script);
+    BOOST_TEST(after.status == 200U);
+    BOOST_TEST(after.body == before.body);
+    BOOST_TEST(!restarted.connected());
+    const m::boot_request report{.method = "POST",
+                                 .target = "/v1/discovery",
+                                 .body = m::encode_discovery_report({.mac = "02:00:00:00:0c:01",
+                                                                     .macs = {"02:00:00:00:0c:01"},
+                                                                     .serial = "X",
+                                                                     .ek_hash = {},
+                                                                     .cpu_model = "x",
+                                                                     .cpu_cores = 1,
+                                                                     .memory_bytes = 1ULL << 30U,
+                                                                     .drives = {},
+                                                                     .nics = {}})};
+    BOOST_TEST(restarted.handle(report).status == 503U);  // no change while away
+}
+
+// The sealed copy opens only with its key, for its boot node, undamaged.
+BOOST_AUTO_TEST_CASE(the_last_copy_is_sealed) {
+    world w;
+    temp_dir dir;
+    const auto file = dir.path / "last-copy";
+    std::optional<m::boot_snapshot> snap;
+    BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+        snap = *m::build_boot_snapshot(sm, "bn-1");
+    }));
+    const m::boot_snapshot_cache cache(file, m::bytes(32, 0x5A), "bn-1");
+    BOOST_TEST(!cache.load().ok());  // none yet
+    BOOST_TEST_REQUIRE(cache.save(*snap));
+    auto back = cache.load();
+    BOOST_TEST_REQUIRE(back.ok(), back.error());
+    BOOST_TEST((*back == *snap));
+
+    // Nothing in it is readable as written.
+    const auto sealed = read_file(file);
+    BOOST_TEST(sealed.find("02:00:00:00:0a:01") == std::string::npos);
+    BOOST_TEST(sealed.find("boot.lan") == std::string::npos);
+
+    BOOST_TEST(!m::boot_snapshot_cache(file, m::bytes(32, 0x5B), "bn-1").load().ok());
+    BOOST_TEST(!m::boot_snapshot_cache(file, m::bytes(32, 0x5A), "bn-2").load().ok());
+    BOOST_TEST(m::boot_snapshot_cache(file, m::bytes(16, 0x5A), "bn-1").fault().has_value());
+    for (std::size_t i = 0; i < sealed.size(); i += 7) {
+        auto damaged = sealed;
+        damaged[i] = static_cast<char>(damaged[i] ^ 0x40);
+        write_file(file, damaged);
+        BOOST_TEST(!cache.load().ok(), "byte " << i);
+    }
+    write_file(file, sealed.substr(0, 20));
+    BOOST_TEST(!cache.load().ok());
+}
+
+// Requirement 4.4: images come from S3 by their record and are served only
+// once their digest matches; a wrong object is never served and is gone.
+BOOST_AUTO_TEST_CASE(the_image_cache_fetches_from_s3_and_checks_the_digest) {
+    temp_dir dir;
+    std::map<std::string, std::string> bucket{{"khold/khold-1.efi", "khold image bytes"},
+                                              {"khold/bad.efi", "not the image"}};
+    int fetches = 0;
+    m::s3_image_cache cache(dir.path,
+                            [&](const std::string& b, const std::string& key,
+                                const std::filesystem::path& to) -> std::optional<std::string> {
+                                ++fetches;
+                                if (b != "images" || !bucket.contains(key)) {
+                                    return "NoSuchKey";
+                                }
+                                write_file(to, bucket.at(key));
+                                return std::nullopt;
+                            });
+    const m::boot_image_ref good{.image_id = 1,
+                                 .name = "khold-1",
+                                 .s3_bucket = "images",
+                                 .s3_key = "khold/khold-1.efi",
+                                 .digest = sha256("khold image bytes")};
+    auto p = cache.find(good);
+    BOOST_TEST_REQUIRE(p.has_value());
+    BOOST_TEST(read_file(*p) == "khold image bytes");
+    BOOST_TEST(cache.find(good).has_value());
+    BOOST_TEST(fetches == 1);  // cached
+
+    auto bad = good;
+    bad.s3_key = "khold/bad.efi";
+    bad.digest = sha256("another image");
+    BOOST_TEST(!cache.find(bad).has_value());
+    BOOST_TEST(cache.last_error().find("does not match") != std::string::npos);
+    BOOST_TEST(!std::filesystem::exists(dir.path / (m::api_detail::hex(bad.digest) + ".efi")));
+
+    auto missing = good;
+    missing.s3_key = "khold/none.efi";
+    missing.digest = sha256("none");
+    BOOST_TEST(!cache.find(missing).has_value());
+    BOOST_TEST(cache.last_error() == "NoSuchKey");
+    BOOST_TEST(!std::filesystem::exists(dir.path / (m::api_detail::hex(missing.digest) + ".part")));
+}
+
+// The repository's fuzz convention: seeded mutations through every decoder
+// a boot node or the data layer runs on bytes from the other side.
+BOOST_AUTO_TEST_CASE(seeded_mutations_never_break_the_decoders) {
+    world w;
+    std::optional<m::boot_snapshot> snap;
+    BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+        snap = *m::build_boot_snapshot(sm, "bn-1");
+    }));
+    const auto snap_bytes = m::encode_boot_snapshot(*snap);
+    const std::string snapshot_body(reinterpret_cast<const char*>(snap_bytes.data()),
+                                    snap_bytes.size());
+    const auto answer = m::encode_discovery_answer(
+        {.outcome = m::discovery_outcome::known, .host_id = 3, .detail = "x"});
+    std::mt19937_64 rng(5);
+    for (int i = 0; i < 4000; ++i) {
+        auto s = snapshot_body;
+        auto a = answer;
+        for (int f = 0; f < 1 + static_cast<int>(rng() % 4); ++f) {
+            s[rng() % s.size()] = static_cast<char>(rng() & 0xFFU);
+            a[rng() % a.size()] = static_cast<char>(rng() & 0xFFU);
+        }
+        if (rng() % 8 == 0) {
+            s.resize(rng() % s.size());
+        }
+        m::remote_uplink uplink(
+            [&](std::string_view, std::string_view,
+                std::string) -> std::optional<std::pair<unsigned, std::string>> {
+                return std::pair{200U, s};
+            });
+        BOOST_CHECK_NO_THROW((void)uplink.snapshot());
+        BOOST_CHECK_NO_THROW((void)m::decode_discovery_answer(a));
+        BOOST_CHECK_NO_THROW((void)m::serve_boot_uplink(w.registry, "POST", m::boot_discovery_path,
+                                                        a, bn1_key, w.now));
+    }
+}

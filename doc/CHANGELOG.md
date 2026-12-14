@@ -45,6 +45,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   container scenario under Docker and rootless Podman. The cold-start
   graph lists khold and S3 service VMs as planned tier-1 components
   (task 20, metal's side).
+- **Boot nodes can reach the data layer from afar.** The data layer
+  answers a boot node's snapshot and discovery calls, knowing it only by
+  its certificate; a boot node keeps a sealed last copy of its snapshot
+  to serve hosts in service while the data layer is away, and caches
+  images from S3 only once their digest matches (task 5b, first half).
 
 - **`ca_cluster_node` compiles its two Raft stacks apart from
   `main.cpp`.** The plain-TCP and mutual-TLS instantiations of
