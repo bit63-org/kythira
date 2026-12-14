@@ -484,3 +484,84 @@ BOOST_AUTO_TEST_CASE(absence_goes_over_the_wire) {
     BOOST_TEST((a.status == m::link_status::done));
     BOOST_TEST(ec2.hosts.at(9).reboot_deadline_ms.value_or(0) == 77);
 }
+
+namespace {
+
+/// The steps an operator takes to move a drained storage host between a
+/// bare-metal role and a service VM on a vm_host (Requirement 17.9): stage
+/// the layout and the placement together, then reprovision.
+auto move_to(world& w, std::uint64_t id, m::host_role role, m::host_kind kind,
+             m::service_layout layout) -> void {
+    BOOST_TEST_REQUIRE(
+        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::drained}).ok());
+    BOOST_TEST_REQUIRE(w.until(w.in(id, drained)), "stuck in " << w.host(id).state);
+    m::update_host_command u{.host_id = id};
+    u.placement = m::host_placement{.cls = m::host_class::storage, .role = role, .kind = kind};
+    u.layout = std::move(layout);
+    const auto r = w.put(u);
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST_REQUIRE(
+        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::reprovision}).ok());
+    BOOST_TEST_REQUIRE(w.until([&] {
+        const auto h = w.host(id);
+        return h.state == in_service && h.goal == m::host_goal::none;
+    }),
+                       "stuck in " << w.host(id).state);
+    w.pass();  // the refresh that says in_service
+}
+
+}  // namespace
+
+// Task 20, Requirements 17.9 and 12.4: a bare-metal khold host becomes a
+// vm_host whose khold service VM owns its drives, and goes back; the same
+// for S3. Each way the service drains the node before the move and takes
+// it on again after, as the same server (one host id, one rack), and the
+// drives a service VM gives up are sanitized on the way back.
+BOOST_AUTO_TEST_CASE(a_storage_host_moves_between_bare_metal_and_a_service_vm) {
+    for (const auto kind : {service_kind::khold, service_kind::s3_storage}) {
+        world w;
+        auto& svc = w.services.get(m::owner_of(kind));
+        const auto bare =
+            kind == service_kind::khold ? m::host_role::khold : m::host_role::s3_storage;
+        m::register_host_command c;
+        c.role = bare;
+        c.kind = m::host_kind::linux_host;
+        c.identity = {.ek_hash = m::bytes(32, 6), .macs = {"02:00:00:00:03:01"}, .serial = "SN-6"};
+        c.power.driver = m::power_driver::simulated;
+        c.boot_node = "bn-1";
+        c.rack = "r1";
+        const auto id = w.put(c).id;
+        w.provision(id);
+        BOOST_TEST_REQUIRE(svc.hosts.at(id).placeable);
+        BOOST_TEST(svc.hosts.at(id).units == 3U);
+
+        // Bare metal to a service VM on the same machine.
+        const m::service_layout one{.vms = {vm(kind, {"D1", "D2"}, "8-11", "vf 0000:41:00.0/1")},
+                                    .mixed = false};
+        move_to(w, id, m::host_role::vm_host, m::host_kind::antikythera, one);
+        auto h = w.host(id);
+        BOOST_TEST((h.role == m::host_role::vm_host));
+        BOOST_TEST((h.layout == one));
+        BOOST_TEST(svc.moved_units == 3U);  // drained off before the move
+        BOOST_TEST(svc.hosts.at(id).placeable);
+        BOOST_TEST((svc.hosts.at(id).view.role == m::host_role::vm_host));
+        BOOST_TEST((svc.hosts.at(id).view.service_vms == std::vector{kind}));
+        BOOST_TEST(svc.hosts.at(id).view.rack == "r1");  // the same server
+        BOOST_TEST(w.services.ec2.hosts.at(id).view.dedicated());
+        BOOST_TEST(!w.history_has(id, "sanitize"));  // nothing was released
+
+        // And back: the service VM's drives are released and sanitized.
+        move_to(w, id, bare, m::host_kind::linux_host, {});
+        h = w.host(id);
+        BOOST_TEST((h.role == bare));
+        BOOST_TEST(h.layout.empty());
+        BOOST_TEST(w.history_has(id, "sanitize done: 2 drives sanitized"));
+        BOOST_TEST(svc.hosts.at(id).placeable);
+        BOOST_TEST((svc.hosts.at(id).view.role == bare));
+        BOOST_TEST(svc.hosts.at(id).view.service_vms.empty());
+        // EC2 owned it only as a vm_host: it hears the host is gone.
+        BOOST_TEST(!w.services.ec2.hosts.at(id).placeable);
+        BOOST_TEST(w.services.ec2.hosts.at(id).view.state == retired);
+        BOOST_TEST(svc.hosts.at(id).view.state == in_service);
+    }
+}

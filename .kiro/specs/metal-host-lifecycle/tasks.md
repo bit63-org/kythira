@@ -409,3 +409,26 @@ Clark 2026-12-08). The merged registry already allows a storage
     simulated hosts; no lost acknowledged write; cold-start graph entries
     for service VM nodes
   - _Requirements: 12.4, 16.6, 17.9, 17.10_
+
+- [x] 20a. The moves, metal's side
+  - Done: `metal_layout_change_test` moves a bare-metal khold host and a
+    bare-metal S3 host each to a `vm_host` whose service VM owns its
+    drives and back, over simulated services: drained before each move,
+    taken on again after as the same host and rack, the service VM's
+    drives sanitized on the way back, and EC2 told the host is gone once
+    it is no longer a `vm_host`. The container scenario
+    (`metal_lifecycle_scenario_test`, Docker and rootless Podman) runs
+    the same moves through the admin API with a member killed on each
+    leg. The service agent now tells every service that owned a host as
+    last told and owns it no more, whether a layout or a role change took
+    it. `config/cold_start_graph.yaml` has `khold_service_vm` and
+    `s3_service_vm` (tier 1, planned); az-cold-start task 19 adds their
+    check rules
+  - _Requirements: 12.4, 17.9, 17.10_
+
+- [ ] 20b. The moves under load
+  - Real khold and S3 nodes on both sides of each move under write load,
+    with no lost acknowledged write. Waits on the services' halves: S3
+    task 24 (blob nodes join and re-place on drain) and khold's
+    `evacuate` (khold-block-service tasks 10-11 and 32)
+  - _Requirements: 12.4, 16.6_
