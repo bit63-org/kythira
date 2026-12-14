@@ -54,6 +54,12 @@
 #include <raft/memory_kv_engine.hpp>
 #include <kythira/redis/persistent_kv_state_machine.hpp>
 #endif
+#if !defined(KYTHIRA_GATEWAY_TEST_DISK_STORE) && !defined(KYTHIRA_GATEWAY_TEST_ENGINE_STORE)
+// The default build's host is the shared fabric_redis_kv bundle, compiled
+// once in kythira_redis_test_raft_instantiations; the disk- and
+// engine-store builds of this file keep their own state machines.
+#include "support/redis_raft_bundles.hpp"
+#endif
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
 #include <folly/init/Init.h>
@@ -135,6 +141,7 @@ using key_type = std::string;
 using group_id_type = std::uint64_t;
 using node_id_t = std::uint64_t;
 
+#if defined(KYTHIRA_GATEWAY_TEST_DISK_STORE) || defined(KYTHIRA_GATEWAY_TEST_ENGINE_STORE)
 struct host_types {
     using future_type = kythira::future_default<std::vector<std::byte>>;
     using promise_type = kythira::promise_default<std::vector<std::byte>>;
@@ -158,11 +165,9 @@ struct host_types {
     using membership_manager_type = kythira::default_membership_manager<node_id_type>;
 #if defined(KYTHIRA_GATEWAY_TEST_DISK_STORE)
     using state_machine_type = kythira::cache_kv_state_machine<log_index_type>;
-#elif defined(KYTHIRA_GATEWAY_TEST_ENGINE_STORE)
+#else
     using state_machine_type =
         kythira::persistent_kv_state_machine<kythira::memory_kv_engine, log_index_type>;
-#else
-    using state_machine_type = kythira::redis_kv_state_machine<log_index_type>;
 #endif
 
     using configuration_type = kythira::raft_configuration;
@@ -185,6 +190,9 @@ struct host_types {
     using install_snapshot_response_type =
         kythira::install_snapshot_response<term_id_type, group_id_type>;
 };
+#else
+using host_types = kythira::test_bundles::fabric_redis_kv;
+#endif
 
 using host_type = multi_raft<host_types, key_type, group_id_type>;
 using config_type = multi_raft_config<host_types, key_type, group_id_type>;

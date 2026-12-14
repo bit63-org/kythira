@@ -193,6 +193,7 @@ kythira_redis_test(cache_disk_guard_unit_test cache_disk_guard_unit_test.cpp)
 set_tests_properties(cache_disk_guard_unit_test PROPERTIES
     LABELS "unit;redis;cache" TIMEOUT 60)
 kythira_redis_test(redis_gateway_integration_test redis_gateway_integration_test.cpp)
+target_link_libraries(redis_gateway_integration_test PRIVATE kythira_redis_test_raft_instantiations)
 target_compile_definitions(redis_gateway_integration_test PRIVATE
     KYTHIRA_REDIS_GOLDEN_DIR="${KYTHIRA_REDIS_GOLDEN_DIR}"
     KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
@@ -231,6 +232,7 @@ set_tests_properties(redis_blocking_test PROPERTIES LABELS "multi-raft;redis" TI
 # the sandbox, so a build without it would only test the refusals.
 if(TARGET kythira_redis_lua)
     kythira_redis_test(redis_script_test redis_script_test.cpp)
+    target_link_libraries(redis_script_test PRIVATE kythira_redis_test_raft_instantiations)
     target_link_libraries(redis_script_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     set_tests_properties(redis_script_test PROPERTIES LABELS "multi-raft;redis" TIMEOUT 600)
 endif()
