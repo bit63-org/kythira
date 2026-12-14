@@ -1,10 +1,11 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 4/8 tasks complete
+## Status: 5/8 tasks complete
 
 **Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
 stacks compile apart from `main.cpp`; task 3 closed; task 5: the HTTP
-transport tests share their transport instantiations).
+transport tests share their transport instantiations, and two more Redis
+tests share the gateway bundles).
 
 ## Overview
 
@@ -153,7 +154,7 @@ Reference material to read before starting:
     (532 s / 5.6 GiB clang, 744 s / 14.5 GiB g++-13 stdexec), which a
     split by stack cannot make smaller since it is one stack.
 
-- [ ] 5. Heavy test TUs (Requirement 3.5)
+- [x] 5. Heavy test TUs (Requirement 3.5)
   - `three_way_http_transport_equivalence_test`: one transport per TU in the
     same executable.
   - DynamoDB cluster tests and `redis_gateway_integration_test`: if task 1
@@ -189,7 +190,22 @@ Reference material to read before starting:
     36 + 46 + 42 s, against 120 s once for the Beast instantiation and 38 s
     for the httplib one. The seven Beast tests that build without Proxygen
     pass locally against the shared objects. The tests stay pooled until
-    task 8 measures their RSS. The Redis tests remain.
+    task 8 measures their RSS.
+  - Redis done December 14, 2026: `shared-raft-instantiations` task 4
+    had moved nine Redis gateway tests onto `fabric_redis_kv` and
+    `fabric_redis_txn`. Two more define the same bundles:
+    `redis_gateway_integration_test` (its default build; the disk- and
+    engine-store builds of the same file keep their own state machines)
+    uses `fabric_redis_kv`, and `redis_script_test` uses
+    `fabric_redis_txn` and the catalog bundle; both now link
+    `kythira_redis_test_raft_instantiations`. Locally on clang++-18
+    (`-O2`, Boost backend) the integration test went from 219 s to 137 s
+    and passes; the script test needs Lua, which the sandbox lacks, so CI
+    runs it. Left on purpose: `redis_gateway_snapshot_test` and
+    `redis_differential_replay_test` share an MVCC bundle, a pair, where a
+    library saves one copy at the price of another TU;
+    `cache_http_front_end_test` (302 s) is the only user of its front end
+    types. Task 5's three items are done.
 
 - [ ] 6. Slow-TU report (Requirement 2.3)
   - `scripts/report-slow-tus.py`: misses from the sccache server log joined
