@@ -20,6 +20,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `kythira_test_{httplib,beast,proxygen}_instantiations`; locally on
   clang++-18 three of the tests went from 361 s to 124 s of compile,
   against 158 s once for the shared objects (task 5).
+- **Two more Redis tests share the gateway instantiation.**
+  `redis_gateway_integration_test` and `redis_script_test` defined the
+  same host types as the shared `fabric_redis_kv` and `fabric_redis_txn`
+  test bundles and now link their one compiled copy; locally the
+  integration test's compile fell from 219 s to 137 s (task 5, complete).
 
 ### What Changed (December 13, 2026)
 
