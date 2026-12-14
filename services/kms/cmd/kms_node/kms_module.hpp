@@ -535,10 +535,10 @@ private:
             _peers = std::make_shared<const kythira::kms::peer_client>(node_client_config());
             hopts.forward.propose = [this](const kythira::host_node_id& leader,
                                            const std::vector<std::byte>& cmd) {
-                return from_peer(_peers->propose(url_of(leader), cmd));
+                return from_peer(_peers->propose(leader_url(leader), cmd));
             };
             hopts.forward.read_index = [this](const kythira::host_node_id& leader) {
-                return from_peer(_peers->read_index(url_of(leader)));
+                return from_peer(_peers->read_index(leader_url(leader)));
             };
         }
         _host = std::make_unique<kms_host>(*_raft, _ctx, hopts);
@@ -776,6 +776,26 @@ private:
     [[nodiscard]] auto url_of(const kythira::host_node_id& id) const -> std::string {
         const auto it = _opt.api_urls.find(id);
         return it == _opt.api_urls.end() ? std::string() : it->second;
+    }
+
+    /// url_of() for the catalog leader a request is forwarded to. A leader
+    /// missing from KYTHIRA_KMS_API_URLS cannot be reached, so every read
+    /// and write through this node fails until it is restarted with that
+    /// leader listed; the log says so once per leader, since the failures
+    /// themselves only answer DependencyTimeoutException.
+    [[nodiscard]] auto leader_url(const kythira::host_node_id& leader) -> std::string {
+        auto url = url_of(leader);
+        if (url.empty()) {
+            const std::scoped_lock lock(_unlisted_mutex);
+            if (_unlisted_leader != leader) {
+                _unlisted_leader = leader;
+                log(kythira::log_level::warning,
+                    "kms: the catalog leader " + kythira::host_node_id_text(leader) +
+                        " is not in KYTHIRA_KMS_API_URLS; requests through this node fail "
+                        "until it is listed");
+            }
+        }
+        return url;
     }
 
     /// A member's reply with the leader's id parsed back (an unknown id
@@ -1508,6 +1528,9 @@ private:
     mutable std::mutex _pass_mutex;
     std::string _last_action;
     std::string _last_error;
+    /// The last catalog leader leader_url() found unlisted, logged once.
+    std::mutex _unlisted_mutex;
+    std::optional<kythira::host_node_id> _unlisted_leader;
 };
 
 }  // namespace kythira::kms_node

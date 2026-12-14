@@ -110,6 +110,13 @@ struct member_spec {
     /// member), as a node of another cluster has; the others' peer set
     /// leaves it out.
     bool own_cluster = false;
+    /// List this member in data nodes' KYTHIRA_KMS_API_URLS even while it
+    /// runs no data role, as doc/kms.md asks for a node that will take a
+    /// catalog seat: a data node forwards reads and writes to the catalog's
+    /// leader by these URLs, so one started without a later data node's
+    /// URL cannot reach it once it leads. Only data nodes list it; a front
+    /// end's list stays the nodes running data.
+    bool listed_as_data = false;
     /// More environment; an entry replaces the harness's own setting of
     /// the same name.
     std::vector<std::string> env;
@@ -274,8 +281,10 @@ public:
             if (!o.runs_kms()) {
                 continue;
             }
-            // The catalog's members: the data nodes.
-            if (runs(o.spec.roles, "data")) {
+            // The catalog's members: the data nodes, and on a data node
+            // the members that will take a seat later.
+            if (runs(o.spec.roles, "data") ||
+                (o.spec.listed_as_data && runs(m.spec.roles, "data"))) {
                 add(urls, id + "=https://localhost:" + std::to_string(o.api));
             }
             // A split layout lists its front ends (task 4): where gateways

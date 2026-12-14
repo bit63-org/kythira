@@ -147,7 +147,11 @@ Run the same steps backwards:
 
 1. Move seats back to the nodes that will be co-located, if step 4 moved
    them away. A node that left joins again as a learner: it is outside
-   the voters and its `catalog-left` marker records the leave.
+   the voters and its `catalog-left` marker records the leave. List every
+   node that will take a seat back in the `KYTHIRA_KMS_API_URLS` of each
+   node you restart with `data`, including those not moved yet: once one
+   of them leads, a data node without its URL fails every request with
+   DependencyTimeoutException.
 2. Restart those nodes one at a time with all three roles, a PIN file and
    HSM access.
 3. Move clients back to their gateways.
