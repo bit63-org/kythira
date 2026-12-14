@@ -5809,6 +5809,29 @@ else()
     message(STATUS "chunk_service_test: skipped (requires certificate_authority)")
 endif()
 
+# The mutual-TLS client's kept connections (mtls_https_client.hpp): reuse
+# per endpoint, the pool's bounds, certificate rotation, and a connection
+# the server closes or is closing, against the core HTTPS server and a
+# scripted plaintext one.
+if(TARGET certificate_authority)
+    add_executable(mtls_https_client_test mtls_https_client_test.cpp)
+    target_link_libraries(mtls_https_client_test PRIVATE
+        Boost::unit_test_framework
+        certificate_authority
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+    target_compile_features(mtls_https_client_test PRIVATE cxx_std_23)
+    add_test(NAME mtls_https_client_test COMMAND mtls_https_client_test)
+    set_tests_properties(mtls_https_client_test PROPERTIES
+        TIMEOUT 60
+        LABELS "unit;https"
+    )
+else()
+    message(STATUS "mtls_https_client_test: skipped (requires certificate_authority)")
+endif()
+
 # HTTP/2 in the core HTTPS server (h2_server_session.hpp; Kinesis task 13):
 # h2c and h2 over TLS, multiplexing, streamed bodies, resets and shutdown,
 # driven by the nghttp2 client in h2_test_client.hpp.

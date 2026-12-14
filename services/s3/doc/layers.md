@@ -70,12 +70,16 @@ What it says:
   compare the layouts' costs, not what a split cluster on its own machines
   delivers.
 - **Small objects in the split pay a fixed cost per hop.** With one client,
-  a 4 KiB GET takes 1.8 ms co-located and 27 ms split (PUT 2.6 ms and 33
-  ms). The internal client (`raft/mtls_https_client.hpp`) opens a new
-  connection, with a mutual-TLS 1.3 handshake, for every request, and a
-  split request makes several (gateway to front end, front end to the
-  metadata node, front end to each blob node). Reusing connections between
-  layers is the largest gain left for small objects in the split.
+  a 4 KiB GET took 1.8 ms co-located and 27 ms split (PUT 2.6 ms and 33
+  ms). When this was measured, the internal client
+  (`raft/mtls_https_client.hpp`) opened a new connection, with a
+  mutual-TLS 1.3 handshake, for every request, and a split request makes
+  several (gateway to front end, front end to the metadata node, front end
+  to each blob node). The client now keeps connections between requests
+  (`pooled_per_endpoint` and `pool_idle` in its `client_config`); on
+  loopback that took a small request from about 2.1 ms to 0.06 ms. The
+  table predates it: re-run `measure_layouts.sh` for current split
+  numbers.
 - **Large objects are bound by bytes.** Co-located PUTs level off near 300
   MiB/s: every byte is received over TLS, hashed with SHA-256 for the
   signature, MD5 for the ETag and SHA-256 again for the chunk name, and
