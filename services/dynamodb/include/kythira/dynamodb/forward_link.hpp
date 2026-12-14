@@ -282,29 +282,13 @@ private:
     /// container scenario, independent layers task 8).
     void connect(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
                  const forward_peer& peer) const {
-        const auto service = std::to_string(peer.port);
-        const auto dialled_at = std::chrono::steady_clock::now();
-        const auto addresses =
-            net_resolve::resolve(peer.host, service, SOCK_STREAM, _config.timeout);
-        if (!addresses || addresses->empty()) {
+        const auto ec = beast_deadline::dial(ioc, stream, peer.host, std::to_string(peer.port),
+                                             _config.timeout);
+        if (ec == boost::asio::error::host_not_found) {
             throw std::runtime_error("peer gateway " + peer.host + " did not resolve");
         }
-        std::vector<boost::asio::ip::tcp::endpoint> endpoints;
-        endpoints.reserve(addresses->size());
-        for (const auto& a : *addresses) {
-            boost::asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
-            }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            endpoints.push_back(ep);
-        }
-        try {
-            step(ioc, [&](auto h) { stream.async_connect(endpoints, std::move(h)); });
-        } catch (...) {
-            net_resolve::mark_unreachable(peer.host, service, SOCK_STREAM, dialled_at);
-            throw;
+        if (ec) {
+            beast_deadline::throw_error(ec);
         }
     }
 
