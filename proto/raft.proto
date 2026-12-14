@@ -77,6 +77,9 @@ message RequestVoteRequest {
   uint64 group_id = 5;
   // Preferred over candidate_id (see NodeIdValue).
   NodeIdValue candidate = 6;
+  // The candidate campaigns on its leader's TimeoutNow (leadership
+  // transfer), so voters holding a read-lease promise grant it anyway.
+  bool leadership_transfer = 7;
 }
 
 message RequestVoteResponse {

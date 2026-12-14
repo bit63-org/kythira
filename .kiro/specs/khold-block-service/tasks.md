@@ -117,13 +117,13 @@ spec.
     store's bits, to keep the discard
   - _Requirements: 2.4, 4.1, 4.2, 4.5, 8.4, 9.3, 9.4, 20.3_
 
-- [ ] 7. Stripe group state machine
+- [x] 7. Stripe group state machine
   - Append sink into the block store; apply; leader lease and ReadIndex
     reads; reads wait for overlapping uncommitted entries; suspect
     ranges and reconcile on election; layouts committed through the log
     with joint consensus; epoch, generation and term fencing; per-group
     QoS with the skew allowance
-  - Progress (7a): `group_command.hpp` (the log's command codec: write,
+  - Done: `group_command.hpp` (the log's command codec: write,
     zero, hydrate, reconcile, layout) and `stripe_group.hpp` (column
     geometry, admission by epoch, generation and attachment, the QoS
     share with skew, membership steps toward a layout, lagging reports,
@@ -135,8 +135,22 @@ spec.
     members' and pending ranges before it serves them. The payload
     window stays unbounded and a snapshot restore marks the whole column
     suspect until task 10's region copy. Layout signatures are checked
-    by task 13's node. Left for 7b: the leader lease and ReadIndex in
-    the Raft core
+    by task 13's node. The leader lease is in the Raft core, opt-in
+    through `raft_configuration::_read_lease` (off by default, so other
+    modules are unchanged): a leader holds it while a majority of every
+    voting set in force answered, at its term, AppendEntries sent within
+    `election_timeout_min - clock_drift_bound`, and `read_state()` then
+    serves without a heartbeat round (otherwise it is the ReadIndex round
+    it always was, which is also what a hibernated group's first read
+    gets). With leases on, voters refuse RequestVote itself, not only
+    pre-votes, within `election_timeout_min` of hearing from a leader or
+    of starting (the promise is not persisted), since a voter could grant
+    a pre-vote, hear the leader, then get the real vote. A TimeoutNow
+    campaign carries `request_vote_request::leadership_transfer` (on the
+    wire only when set) and is granted past those promises; a leader that
+    begins a transfer forfeits its lease for the rest of its term,
+    because a late TimeoutNow can still start that campaign after the
+    transfer gave up. Test: `tests/raft_read_lease_test.cpp`
   - _Requirements: 2.5, 2.6, 6.2-6.6, 8.1-8.3, 13.1_
 
 - [ ] 8. Simulation

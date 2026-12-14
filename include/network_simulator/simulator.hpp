@@ -201,6 +201,12 @@ public:
     auto notify_listener_closed(endpoint_type local_endpoint, const listener_type* listener)
         -> void;
 
+    // Whether a message may cross intermediate nodes (true, the default)
+    // or needs a direct edge. Direct-only routing is what a partial
+    // partition test wants: with multi-hop on, cutting a<->b still lets a
+    // reach b through any node both reach.
+    auto set_multi_hop(bool on) -> void { _multi_hop.store(on); }
+
 private:
     // Path finding for multi-hop routing
     auto find_path(address_type from, address_type to) -> std::vector<address_type>;
@@ -302,6 +308,7 @@ private:
 
     // Directed graph: adjacency list representation
     std::unordered_map<address_type, std::unordered_map<address_type, NetworkEdge>> _topology;
+    std::atomic<bool> _multi_hop{true};
 
     // Active nodes
     std::unordered_map<address_type, std::shared_ptr<node_type>> _nodes;
