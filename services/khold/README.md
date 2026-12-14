@@ -41,6 +41,9 @@ could supply. As a result:
 | `include/kythira/khold/file_layer.hpp` | the files under a block store: `PosixFileLayer`, and `MemFileLayer` with a crash model (unsynced writes dropped or torn at 512-byte sectors), injected errno faults per file, operation and byte range, and a space limit | 6 |
 | `include/kythira/khold/block_store.hpp` | one data replica's column: a sparse `data` file and a `meta` file (two header slots with the apply mark and suspect ranges, then a CRC32C and written bit per block); writes in place, durable at `sync()`; `zero()` punches for `DISCARD`/`WRITE_ZEROES`; `check_space()` gives `no_space` before an append; I/O errors fail the store, a read's EIO is one bad block | 6 |
 | `tests/khold_block_store_test.cpp`, `khold_block_store_crash_test.cpp`, `khold_block_store_fuzz_test.cpp` | the store's behaviour on both file layers; a crash at every step of seeded workloads (mid-punch included) with every untouched block intact and every touched one old, new or reported bad; mutations of the header slot | 6 |
+| `include/kythira/khold/group_command.hpp` | the stripe group's log command (write, zero, hydrate, reconcile, layout): a 40-byte header, per-block CRC32C, then the payload or nothing when only a descriptor; strict decoding | 7 |
+| `include/kythira/khold/stripe_group.hpp` | one group member: column geometry, admission (epoch, generation, attachment, fencing, read-only), the per-group QoS share with skew, membership steps toward a layout, the append sink into the block store, apply, read gates, suspect ranges and the reconcile plan; witnesses keep descriptors only | 7 |
+| `tests/khold_stripe_group_test.cpp`, `khold_stripe_group_raft_test.cpp` | the group on its own, then three Raft members (two data replicas and a witness) through writes, layouts, a cut follower and a new leader's reconcile | 7 |
 
 The service module number is 12 (`include/raft/service_module.hpp`).
 
