@@ -39,12 +39,25 @@
 ///   drain is never refused: it answers `done` with what it left degraded.
 ///   EC2 gets the deadline of its scheduled events (10.2): the drain step's
 ///   start plus the goal's window, 24 hours by default.
+/// - `absence` (the `drain` step of a layout change, task 19): may the
+///   host be absent for one reboot with what it holds kept? This is
+///   Requirement 12.3's check, asked of each service VM the change keeps
+///   (17.7): `done` when every group or object keeps its quorum without
+///   the node, `refused` when it would not, `pending` while a repair
+///   elsewhere has to finish first. EC2 answers it on a mixed host by
+///   publishing a `system-reboot` scheduled event for the host's
+///   instances with the request's deadline, and `done` once they may be
+///   rebooted; on a dedicated host it has nothing to do.
 ///
 /// `service_agent` runs these on the registry leader and finishes the
 /// `join` and `drain` steps: done when every owning service says done,
 /// failed (with the service's reason) when one refuses. A storage vm_host
 /// with a layout is drained as a vm_host and as each service VM's service
-/// at once (10.7), so the step waits for all of them.
+/// at once (10.7), so the step waits for all of them. A layout change's
+/// drain (goal `relayout`) drains only the service VMs the change takes
+/// drives from or removes, and asks every other owning service `absence`.
+/// When a layout change drops a service VM, its service is told the host
+/// is `retired` for it at the next refresh.
 ///
 /// **The wire.** A service that is not in this process is reached with
 /// one JSON request per call, `POST /kythira-metal/v1/host` over mutual
@@ -60,6 +73,7 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -220,7 +234,16 @@ public:
     [[nodiscard]] virtual auto refresh(const service_host_view& host) -> link_answer = 0;
     [[nodiscard]] virtual auto drain(const service_host_view& host, const drain_request& request)
         -> link_answer = 0;
+    /// Requirement 12.3 for one reboot (task 19); `request.force` is never
+    /// set, and `deadline_ms` is EC2's scheduled event's.
+    [[nodiscard]] virtual auto absence(const service_host_view& host, const drain_request& request)
+        -> link_answer = 0;
 };
+
+/// The owning service that runs a service VM of `kind`.
+[[nodiscard]] constexpr auto owner_of(service_kind kind) noexcept -> owning_service {
+    return kind == service_kind::khold ? owning_service::khold : owning_service::s3_storage;
+}
 
 // ---- the leader's agent ------------------------------------------------------------
 
@@ -302,6 +325,24 @@ private:
             ++calls;
             all = link->refresh(view).status == link_status::done && all;
         }
+        // A service VM the last view carried and this one does not was
+        // dropped by a layout change: its service no longer owns the host.
+        if (it != _sent.end()) {
+            for (const auto k : it->second.service_vms) {
+                if (std::ranges::find(view.service_vms, k) != view.service_vms.end()) {
+                    continue;
+                }
+                auto* link = _services(owner_of(k));
+                if (link == nullptr) {
+                    all = false;
+                    continue;
+                }
+                ++calls;
+                auto gone = view;
+                gone.state = host_state::retired;
+                all = link->refresh(gone).status == link_status::done && all;
+            }
+        }
         if (all) {
             _sent.insert_or_assign(h.host_id, view);
         }
@@ -346,6 +387,10 @@ private:
         // 10.7): one refusal fails the step only after the others were
         // asked too, so a retry finds them under way.
         std::optional<std::string> refusal;
+        // A layout change drains only what it takes drives from; the rest
+        // must tolerate one reboot (Requirements 17.7, 12.3).
+        const bool relayout = h.goal == host_goal::relayout;
+        const auto changed = changed_services(h.layout, h.next_layout());
         for (const auto s : owning_services(h)) {
             auto* link = _services(s);
             if (link == nullptr) {
@@ -353,7 +398,18 @@ private:
                 continue;
             }
             ++calls;
-            const auto a = link->drain(view, req);
+            const bool drains =
+                !relayout || std::ranges::any_of(changed, [&](auto k) { return owner_of(k) == s; });
+            const auto a =
+                drains ? link->drain(view, req)
+                       : link->absence(view, {.force = false, .deadline_ms = req.deadline_ms});
+            if (a.status == link_status::refused && !drains) {
+                if (!refusal) {
+                    refusal = std::string(to_string(s)) +
+                              " cannot do without the host for a reboot: " + a.detail;
+                }
+                continue;
+            }
             if (a.status == link_status::refused && !req.force) {
                 if (!refusal) {
                     refusal = std::string(to_string(s)) + " refused the drain: " + a.detail;
@@ -366,7 +422,9 @@ private:
             }
         }
         if (refusal) {
-            report(h, now_ms, false, *refusal + " (DrainHost with Force drains anyway)");
+            report(h, now_ms, false,
+                   *refusal + (relayout ? std::string(" (retry once it can, or DrainHost first)")
+                                        : std::string(" (DrainHost with Force drains anyway)")));
         } else if (all) {
             report(h, now_ms, true,
                    degraded.empty() ? std::string() : "forced; left degraded: " + degraded);
@@ -392,6 +450,93 @@ private:
     std::map<std::uint64_t, service_host_view> _sent;
 };
 
+// ---- sanitizing released drives (task 19) -----------------------------------------
+
+/// What runs hull's sanitize mode for a host's released drives
+/// (hull-host-agent Requirement 11.6): the signed `service_vm` mailbox
+/// command, sent through helm (task 16). Idempotent: the first call starts
+/// it, later ones poll. `done` when every drive reported a finished
+/// sanitize, `refused` (with the drives that failed) when one did not.
+class drive_sanitizer {
+public:
+    drive_sanitizer() = default;
+    drive_sanitizer(const drive_sanitizer&) = delete;
+    auto operator=(const drive_sanitizer&) -> drive_sanitizer& = delete;
+    drive_sanitizer(drive_sanitizer&&) = delete;
+    auto operator=(drive_sanitizer&&) -> drive_sanitizer& = delete;
+    virtual ~drive_sanitizer() = default;
+
+    [[nodiscard]] virtual auto sanitize(const host_record& host,
+                                        const std::vector<std::string>& drives) -> link_answer = 0;
+};
+
+/// Finishes `sanitize` steps on the registry leader.
+class sanitize_agent {
+public:
+    /// The sanitizer for a host, or null when this node has none (the
+    /// step then waits, and its deadline fails it).
+    using sanitizer_lookup = std::function<drive_sanitizer*(const host_record&)>;
+
+    sanitize_agent(registry_access& registry, sanitizer_lookup sanitizers,
+                   std::string actor = "sanitize")
+        : _registry(registry), _sanitizers(std::move(sanitizers)), _actor(std::move(actor)) {}
+
+    /// One pass at `now_ms`; the number of sanitizer calls made.
+    auto tick(std::int64_t now_ms) -> std::size_t {
+        std::vector<host_record> hosts;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.step.seq != 0 && h.step.state_entered == h.state_entered &&
+                        h.step.kind == step_kind::sanitize &&
+                        (h.step.status == step_status::pending ||
+                         h.step.status == step_status::running)) {
+                        hosts.push_back(h);
+                    }
+                }
+            })) {
+            return 0;
+        }
+        std::size_t calls = 0;
+        for (const auto& h : hosts) {
+            const auto drives = h.pending_layout ? released_drives(h.layout, *h.pending_layout)
+                                                 : std::vector<std::string>{};
+            if (drives.empty()) {
+                report(h, now_ms, true, "nothing to sanitize");
+                continue;
+            }
+            auto* s = _sanitizers(h);
+            if (s == nullptr) {
+                continue;
+            }
+            ++calls;
+            const auto a = s->sanitize(h, drives);
+            if (a.status == link_status::done) {
+                report(h, now_ms, true, std::to_string(drives.size()) + " drives sanitized");
+            } else if (a.status == link_status::refused) {
+                report(h, now_ms, false, "sanitize failed: " + a.detail);
+            }
+        }
+        return calls;
+    }
+
+private:
+    auto report(const host_record& h, std::int64_t now_ms, bool ok, std::string detail) -> void {
+        if (detail.size() > registry_limits::reason) {
+            detail.resize(registry_limits::reason - 3);
+            detail += "...";
+        }
+        (void)_registry.propose(
+            {.now_ms = now_ms,
+             .actor = _actor,
+             .op = report_step_command{
+                 .host_id = h.host_id, .seq = h.step.seq, .ok = ok, .detail = std::move(detail)}});
+    }
+
+    registry_access& _registry;
+    sanitizer_lookup _sanitizers;
+    std::string _actor;
+};
+
 // ---- the wire ----------------------------------------------------------------------
 
 inline constexpr std::string_view link_path = "/kythira-metal/v1/host";
@@ -401,6 +546,7 @@ enum class link_call : std::uint8_t {
     join = 1,
     refresh,
     drain,
+    absence,
 };
 
 [[nodiscard]] constexpr auto to_string(link_call c) noexcept -> std::string_view {
@@ -411,6 +557,8 @@ enum class link_call : std::uint8_t {
             return "refresh";
         case link_call::drain:
             return "drain";
+        case link_call::absence:
+            return "absence";
     }
     return "unknown";
 }
@@ -420,7 +568,7 @@ struct link_request {
     /// The service the call is for, so one listener can serve several.
     owning_service service = owning_service::ec2;
     service_host_view host;
-    drain_request drain;  ///< `drain` only
+    drain_request drain;  ///< `drain` and `absence` only
 
     friend auto operator==(const link_request&, const link_request&) -> bool = default;
 };
@@ -512,7 +660,7 @@ template<typename E, std::size_t N>
     boost::json::object o{{"Call", to_string(r.call)},
                           {"Service", to_string(r.service)},
                           {"Host", link_detail::host_json(r.host)}};
-    if (r.call == link_call::drain) {
+    if (r.call == link_call::drain || r.call == link_call::absence) {
         o["Drain"] =
             boost::json::object{{"Force", r.drain.force}, {"DeadlineMs", r.drain.deadline_ms}};
     }
@@ -537,8 +685,8 @@ template<typename E, std::size_t N>
         out.call = link_call::join;
     } else if (call == "refresh") {
         out.call = link_call::refresh;
-    } else if (call == "drain") {
-        out.call = link_call::drain;
+    } else if (call == "drain" || call == "absence") {
+        out.call = call == "drain" ? link_call::drain : link_call::absence;
         if (const auto* d = in.object("Drain")) {
             detail::fields f(*d, "Drain.");
             out.drain.force = f.boolean("Force");
@@ -552,7 +700,7 @@ template<typename E, std::size_t N>
             out.drain.deadline_ms = static_cast<std::int64_t>(deadline);
         }
     } else if (in.finish().empty()) {
-        return result::fail("Call is not join, refresh or drain");
+        return result::fail("Call is not join, refresh, drain or absence");
     }
     if (auto e = in.finish(); !e.empty()) {
         return result::fail(e);
@@ -639,6 +787,11 @@ public:
         return call(
             {.call = link_call::drain, .service = _service, .host = host, .drain = request});
     }
+    [[nodiscard]] auto absence(const service_host_view& host, const drain_request& request)
+        -> link_answer override {
+        return call(
+            {.call = link_call::absence, .service = _service, .host = host, .drain = request});
+    }
 
 private:
     auto call(const link_request& r) -> link_answer {
@@ -694,6 +847,9 @@ private:
             break;
         case link_call::drain:
             a = s->drain(r->host, r->drain);
+            break;
+        case link_call::absence:
+            a = s->absence(r->host, r->drain);
             break;
     }
     return {200, encode_link_answer(a)};
