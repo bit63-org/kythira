@@ -38,6 +38,9 @@ could supply. As a result:
 | `include/kythira/khold/khold_proto.hpp` | antikythera's wire formats (hold wire v1 and v2, `VolumeLayout`, reports) and the module-level helpers on top of them: telling a hold frame's version before decoding it, and classifying a stripe group's shape | 1 |
 | `cmd/khold_node/` | the daemon. Until tasks 7 and 13 it is a placeholder whose `--self-test` round-trips a hold v2 frame and a `general` volume layout | 1 |
 | `tests/khold_proto_vectors_test.cpp` | antikythera's test vectors reproduced byte for byte through the overlay port: replica config 4, volume layout 6, hold v2 frames 7 to 9, reports 10 and 11 | 1 |
+| `include/kythira/khold/file_layer.hpp` | the files under a block store: `PosixFileLayer`, and `MemFileLayer` with a crash model (unsynced writes dropped or torn at 512-byte sectors), injected errno faults per file, operation and byte range, and a space limit | 6 |
+| `include/kythira/khold/block_store.hpp` | one data replica's column: a sparse `data` file and a `meta` file (two header slots with the apply mark and suspect ranges, then a CRC32C and written bit per block); writes in place, durable at `sync()`; `zero()` punches for `DISCARD`/`WRITE_ZEROES`; `check_space()` gives `no_space` before an append; I/O errors fail the store, a read's EIO is one bad block | 6 |
+| `tests/khold_block_store_test.cpp`, `khold_block_store_crash_test.cpp`, `khold_block_store_fuzz_test.cpp` | the store's behaviour on both file layers; a crash at every step of seeded workloads (mid-punch included) with every untouched block intact and every touched one old, new or reported bad; mutations of the header slot | 6 |
 
 The service module number is 12 (`include/raft/service_module.hpp`).
 
