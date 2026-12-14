@@ -1159,7 +1159,7 @@ private:
             if (!a) {
                 a = first_assignment();
             }
-            inner = open_volume_store(*a, std::chrono::seconds{60});
+            inner = open_volume_store(*a, k_volume_wait);
         }
         auto movable = std::make_unique<kythira::movable_segment_store>(std::move(inner));
         _movable = movable.get();
@@ -1332,7 +1332,7 @@ private:
                 next._segment_node =
                     r._segment_node.empty() ? first_assignment()._segment_node : r._segment_node;
                 next._volume = kythira::volume_id_for(ddb::k_volume_service, self);
-                auto remote = open_volume_store(next, std::chrono::seconds{10}, target_watched);
+                auto remote = open_volume_store(next, k_volume_wait, target_watched);
                 target_remote = remote.get();
                 target = std::move(remote);
             }
@@ -1633,6 +1633,18 @@ private:
     /// over, and the volume this node's change log opened, when it has no
     /// `segments` role. Before `_local`, which opens the volume.
     ddb::forward_client _volume_client;
+    /// How long opening a volume waits for its segment node: at start, and
+    /// for a store move's target. A store move once had ten seconds and
+    /// failed under rootless Podman with "volume dynamodb-2 is unreachable"
+    /// (main run 48431705151): it was ddb-2's first call to ddb-seg-2, so
+    /// the name had never resolved, and the move came right after ddb-fe
+    /// was SIGKILLed and restarted. While aardvark-dns forwards a dead name
+    /// upstream it answers nothing on the network for 30 s or more
+    /// (bounded_resolver.hpp), and the bounded resolver fails a cold name
+    /// until its one lookup returns, so every try in the ten seconds failed
+    /// without reaching the segment node. The move runs on its own thread
+    /// and the caller polls its status, so waiting longer costs nothing.
+    static constexpr auto k_volume_wait = std::chrono::seconds{60};
     mutable std::mutex _volume_mu;
     std::optional<kythira::volume_assignment> _opened;
     kythira::remote_segment_store* _remote = nullptr;
