@@ -325,6 +325,39 @@ inline auto decode_txn_read(std::string_view in) -> txn_typed_read {
     return out;
 }
 
+/// The `KYTHIRA.TXN READMANY` reply body: a `u32` count, then each key's
+/// `encode_txn_read` body behind its `u32` length, in the order asked.
+inline auto encode_txn_reads(const std::vector<std::string>& reads) -> std::string {
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(reads.size()));
+    for (const auto& r : reads) {
+        put_u32(out, static_cast<std::uint32_t>(r.size()));
+        out += r;
+    }
+    return out;
+}
+
+/// Reads what `encode_txn_reads` writes; throws on a short or overlong
+/// buffer, or a count other than `expected`.
+inline auto decode_txn_reads(std::string_view in, std::size_t expected)
+    -> std::vector<txn_typed_read> {
+    txn_read_cursor c(in);
+    const auto n = c.u32();
+    if (n != expected) {
+        throw std::runtime_error("KYTHIRA.TXN READMANY reply has " + std::to_string(n) +
+                                 " reads for " + std::to_string(expected) + " keys");
+    }
+    std::vector<txn_typed_read> out;
+    out.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        out.push_back(decode_txn_read(c.str()));
+    }
+    if (!c.empty()) {
+        throw std::runtime_error("KYTHIRA.TXN READMANY reply has trailing bytes");
+    }
+    return out;
+}
+
 }  // namespace redis_gateway_detail
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2477,6 +2510,19 @@ auto redis_front_end<Host, Logger, Metrics>::txn_client::read(const std::string&
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::txn_client::read_many(
+    const std::vector<std::string>& keys, std::chrono::milliseconds timeout)
+    -> std::vector<txn_read_result<std::string>> {
+    auto reads = _front_end.txn_read_many(_frame, keys, timeout);
+    std::vector<txn_read_result<std::string>> out;
+    out.reserve(reads.size());
+    for (std::size_t i = 0; i < reads.size(); ++i) {
+        out.push_back(keep(keys[i], std::move(reads[i])));
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::txn_client::keep(
     const std::string& key, redis_gateway_detail::txn_typed_read r)
     -> txn_read_result<std::string> {
@@ -3156,6 +3202,102 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read(redis_keyspace frame, cons
     }
 }
 
+/// Reading an MGET's keys one `KYTHIRA.TXN READ` each cost a round trip per
+/// key, which on a front end without data is every key. Here the keys this
+/// node's leaders hold are read in place, and the rest go one `READMANY`
+/// per shard (and per `k_read_many_keys`) to the node the routes name for
+/// it. The batch is a fast path only: a key it did not answer (no reply, a
+/// retry error, a peer from before READMANY, a shard that moved) is read
+/// through `txn_read`, which waits for a leader as before.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::txn_read_many(redis_keyspace frame,
+                                                           const std::vector<std::string>& keys,
+                                                           std::chrono::milliseconds timeout)
+    -> std::vector<redis_gateway_detail::txn_typed_read> {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::vector<std::optional<redis_gateway_detail::txn_typed_read>> got(keys.size());
+    // Each batch: the host, the shard, and the keys' indices into `keys`.
+    std::map<std::pair<redis_keyspace, group_id_type>, std::vector<std::size_t>> batches;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (auto local = txn_read_local(frame, keys[i])) {
+            got[i] = std::move(*local);
+            continue;
+        }
+        const auto [ks, bare] = redis_txn_keyspace::owner(keys[i], frame);
+        auto* d = data_of(ks);
+        if (d == nullptr) {
+            continue;
+        }
+        if (auto desc = d->route(bare)) {
+            batches[{ks, desc->group_id()}].push_back(i);
+        }
+    }
+    using kind = redis_gateway_detail::peer_reply::kind;
+    for (const auto& [where, indices] : batches) {
+        const auto ks = where.first;
+        auto* d = data_of(ks);
+        for (std::size_t start = 0; start < indices.size(); start += k_read_many_keys) {
+            const auto end = std::min(indices.size(), start + k_read_many_keys);
+            // Named in the shard's own host frame, as READFROM is.
+            std::vector<std::string> argv{"KYTHIRA.TXN", "READMANY",
+                                          std::string(redis_keyspace_name(ks))};
+            for (auto j = start; j < end; ++j) {
+                argv.push_back(redis_txn_keyspace::owner(keys[indices[j]], frame).second);
+            }
+            const auto& first = argv[3];
+            for (const auto& to : d->txn_targets(first)) {
+                if (to == d->self()) {
+                    continue;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                auto reply = forward_argv(argv, to, "KYTHIRA.TXN");
+                if (!reply) {
+                    continue;
+                }
+                auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
+                if (parsed._kind != kind::bulk) {
+                    // Not the leader (retry), or a peer that has no
+                    // READMANY: the next target, then key by key.
+                    continue;
+                }
+                std::vector<redis_gateway_detail::txn_typed_read> reads;
+                try {
+                    reads = redis_gateway_detail::decode_txn_reads(parsed._body, end - start);
+                } catch (const std::exception& e) {
+                    _logger.log(log_level::warning, "redis gateway: bad READMANY reply",
+                                {{"error", e.what()}});
+                    break;
+                }
+                d->txn_answered(first, to);
+                for (auto j = start; j < end; ++j) {
+                    auto& r = reads[j - start];
+                    if (ks != frame && r._read._intent) {
+                        r._read._intent->_primary =
+                            redis_txn_keyspace::relative(r._read._intent->_primary, ks, frame);
+                    }
+                    got[indices[j]] = std::move(r);
+                }
+                break;
+            }
+        }
+    }
+    std::vector<redis_gateway_detail::txn_typed_read> out;
+    out.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (got[i]) {
+            out.push_back(std::move(*got[i]));
+            continue;
+        }
+        const auto left = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       deadline - std::chrono::steady_clock::now()),
+                                   std::chrono::milliseconds{1});
+        out.push_back(txn_read(frame, keys[i], left));
+    }
+    return out;
+}
+
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::resolve_lock(const std::string& key,
                                                           const txn_id& holder,
@@ -3514,10 +3656,12 @@ auto redis_front_end<Host, Logger, Metrics>::handle_mget(session& s, const resp_
             txn_client client(*this);
             coordinator_type coordinator(client);
             coordinator.begin(make_options(s));
+            // One round trip per shard, not per key (coordinator.get_many).
+            const std::vector<std::string> names(cmd._argv.begin() + 1, cmd._argv.end());
+            auto values = coordinator.get_many(names);
             std::vector<std::string> out;
             out.reserve(keys.size());
-            for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
-                auto value = coordinator.get(cmd._argv[i]);
+            for (auto& value : values) {
                 if (value) {
                     ++_stats._hits;
                     out.push_back(s._writer.bulk(std::span<const std::byte>(*value)));
@@ -3550,10 +3694,14 @@ auto redis_front_end<Host, Logger, Metrics>::handle_multi_del(session& s, const 
             txn_client client(*this);
             coordinator_type coordinator(client);
             coordinator.begin(make_options(s));
+            // Each distinct key read once, all in one batch (get_many).
+            const std::set<std::string> named(cmd._argv.begin() + 1, cmd._argv.end());
+            const std::vector<std::string> distinct(named.begin(), named.end());
+            const auto values = coordinator.get_many(distinct);
             std::set<std::string> present;
-            for (std::size_t i = 1; i < cmd._argv.size(); ++i) {
-                const auto& key = cmd._argv[i];
-                if (!present.contains(key) && coordinator.get(key).has_value()) {
+            for (std::size_t i = 0; i < distinct.size(); ++i) {
+                if (values[i].has_value()) {
+                    const auto& key = distinct[i];
                     present.insert(key);
                     coordinator.put(key, encode_redis_kv_command(redis_kv_del_command{key}));
                 }
@@ -3957,6 +4105,29 @@ auto redis_front_end<Host, Logger, Metrics>::handle_internal_txn(session& s,
             }
             return s._writer.bulk(
                 redis_gateway_detail::encode_txn_read(local->_read, local->_entry.get()));
+        }
+        if (sub == "READMANY") {
+            // `READMANY <keyspace> <key>...`: READFROM for many keys, on this
+            // replica only. All or nothing: a key whose shard this node
+            // does not lead makes the retry error, and the sender reads the
+            // keys one by one.
+            const auto ks =
+                cmd._argv.size() >= 4 ? parse_redis_keyspace(cmd._argv[2]) : std::nullopt;
+            auto* d = ks ? data_of(*ks) : nullptr;
+            if (d == nullptr) {
+                return s._writer.error("ERR wrong arguments for 'kythira.txn readmany'");
+            }
+            std::vector<std::string> reads;
+            reads.reserve(cmd._argv.size() - 3);
+            for (std::size_t i = 3; i < cmd._argv.size(); ++i) {
+                auto local = txn_read_local_on(*d, cmd._argv[i]);
+                if (!local) {
+                    return s._writer.error("ERR shard has no reachable leader, retry");
+                }
+                reads.push_back(
+                    redis_gateway_detail::encode_txn_read(local->_read, local->_entry.get()));
+            }
+            return s._writer.bulk(redis_gateway_detail::encode_txn_reads(reads));
         }
         if (sub == "SEND" || sub == "SENDTO") {
             // `SEND <envelope> <key>...`, or task 33's `SENDTO <keyspace>

@@ -915,6 +915,60 @@ BOOST_AUTO_TEST_CASE(kythira_txn_is_internal_only, *boost::unit_test::timeout(12
                         "+OK\r\n");
     BOOST_CHECK_EQUAL(internal_follower.call({"KYTHIRA.TXN", "READ", "a/k"}),
                       "-ERR shard has no reachable leader, retry\r\n");
+
+    // READMANY: a count, then each key's READ body behind its length.
+    const std::string absent("\0\0", 2);
+    const std::string len2("\0\0\0\2", 4);
+    BOOST_CHECK_EQUAL(internal.call({"KYTHIRA.TXN", "READMANY", "ordered", "a/k", "a/j"}),
+                      bulk(len2 + len2 + absent + len2 + absent));
+    BOOST_CHECK_EQUAL(internal_follower.call({"KYTHIRA.TXN", "READMANY", "ordered", "a/k"}),
+                      "-ERR shard has no reachable leader, retry\r\n");
+    BOOST_CHECK_EQUAL(internal.call({"KYTHIRA.TXN", "READMANY", "nowhere", "a/k"}),
+                      "-ERR wrong arguments for 'kythira.txn readmany'\r\n");
+    BOOST_CHECK_EQUAL(client.call({"KYTHIRA.TXN", "READMANY", "ordered", "a/k"}),
+                      "-NOPERM KYTHIRA.TXN is internal to the gateways\r\n");
+}
+
+// An MGET from a front end without data reads each shard's keys in one
+// KYTHIRA.TXN READMANY, not one READ per key: the read-back of a busy
+// cluster's history was that many round trips (layer_paths_chaos_test).
+BOOST_AUTO_TEST_CASE(mget_reads_each_shard_in_one_round_trip, *boost::unit_test::timeout(180)) {
+    cluster c;
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    auto& fe = c.add_front_end();
+    resp_client client(fe.port());
+    BOOST_REQUIRE_EQUAL(client.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+
+    constexpr int k_pairs = 20;
+    std::vector<std::string> mset{"MSET"};
+    std::vector<std::string> mget{"MGET"};
+    std::string want = "*" + std::to_string(2 * k_pairs + 1) + "\r\n";
+    for (int i = 0; i < k_pairs; ++i) {
+        const auto n = std::to_string(i);
+        mset.insert(mset.end(), {"a/b" + n, "left" + n, "z/b" + n, "right" + n});
+        mget.insert(mget.end(), {"a/b" + n, "z/b" + n});
+        want += bulk("left" + n) + bulk("right" + n);
+    }
+    mget.push_back("z/none");
+    want += "$-1\r\n";
+    BOOST_REQUIRE_EQUAL(client.call(mset), "+OK\r\n");
+    // The first read may learn routes; count the second.
+    BOOST_REQUIRE_EQUAL(client.call(mget), want);
+    const auto before = fe.stats()._forwards.load();
+    BOOST_CHECK_EQUAL(client.call(mget), want);
+    const auto hops = fe.stats()._forwards.load() - before;
+    // Two shards: one READMANY each, and a spare for a target that has just
+    // lost its lead. One READ per key would be 41.
+    BOOST_TEST_MESSAGE("MGET of " << mget.size() - 1 << " keys took " << hops << " hops");
+    BOOST_CHECK_LE(hops, 4U);
+
+    // Multi-key DEL reads its keys the same way.
+    const auto del_before = fe.stats()._forwards.load();
+    std::vector<std::string> del{"DEL"};
+    del.insert(del.end(), mget.begin() + 1, mget.end());
+    BOOST_CHECK_EQUAL(client.call(del), ":" + std::to_string(2 * k_pairs) + "\r\n");
+    BOOST_CHECK_EQUAL(client.call({"MGET", "a/b0", "z/b0"}), "*2\r\n$-1\r\n$-1\r\n");
+    BOOST_TEST_MESSAGE("DEL took " << fe.stats()._forwards.load() - del_before << " hops");
 }
 
 BOOST_AUTO_TEST_CASE(a_plain_write_resolves_an_expired_lock_and_retries_once,
