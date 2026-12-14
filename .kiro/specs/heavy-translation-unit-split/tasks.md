@@ -1,11 +1,12 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 6/8 tasks complete
+## Status: 7/8 tasks complete
 
 **Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
 stacks compile apart from `main.cpp`; task 3 closed; task 5: the HTTP
 transport tests share their transport instantiations, and two more Redis
-tests share the gateway bundles; task 6: the slow-TU report).
+tests share the gateway bundles; task 6: the slow-TU report; task 7:
+behaviour unchanged).
 
 ## Overview
 
@@ -227,10 +228,22 @@ Reference material to read before starting:
     requirement's 120 s is defined on g++-14, so clang legs read it as a
     looser bar.
 
-- [ ] 7. Behaviour check (Requirement 5)
+- [x] 7. Behaviour check (Requirement 5)
   - Diff `--help` of every daemon touched against `main` before the first
     split; diff `ctest -N` the same way. Record both as unchanged here.
   - _Requirements: 5.1, 5.2_
+  - Done December 14, 2026: unchanged. A throwaway workflow (run
+    49374062759, scratch branch `claude/project-thread-ex17yb-behaviour-check`,
+    never merged) built every daemon the splits touched with
+    `ci_full_defconfig` on clang++-18 at `e7581ea` (the commit before the
+    first split, #1159) and at the head of this stack, and diffed their
+    output. `--help` and the no-argument output (exit status included,
+    version strings normalised) are identical for `ca_cluster_node`,
+    `redis_gateway_node`, `iam_node`, `kinesis_gateway_node`, `sns_node`,
+    `metal_node`, `sqs_node`, `hsm_node` and `kythira_node`. `ctest -N`
+    lost and renamed no test; the nine names it gained (`s3_migration_*`,
+    `s3_migration_test`, `s3_aws_interop_tool`, `s3_differential_tool`,
+    `s3_measure_tool`) are the S3 tasks 20b-23 that landed in between.
 
 - [ ] 8. After measurement (Requirement 6)
   - Re-run task 1's workflow on the same runner class. Report the serial
