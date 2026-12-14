@@ -1984,6 +1984,14 @@ target_include_directories(discovery_node_common_test PRIVATE
 # name resolution. Header-only and standard-library-only, like the above.
 add_network_test(bounded_resolver_test bounded_resolver_test.cpp)
 
+# beast_deadline::dial_until, the one dial the blocking Beast clients share:
+# lookup and dial under one deadline the stream keeps afterwards, and the
+# HTTP(S) peer client giving up at its timeout on a peer that moved, one
+# that never answers, and a TLS handshake nothing answers.
+add_network_test(beast_deadline_dial_test beast_deadline_dial_test.cpp)
+target_link_libraries(beast_deadline_dial_test PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+set_tests_properties(beast_deadline_dial_test PROPERTIES TIMEOUT 60 LABELS "unit;network")
+
 if(httplib_FOUND)
     add_raft_completion_test(multi_raft_driver_agreement_test
                              multi_raft_driver_agreement_test.cpp)

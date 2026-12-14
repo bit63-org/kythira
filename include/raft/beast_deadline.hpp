@@ -68,6 +68,51 @@ template<typename Start> void run_or_throw(boost::asio::io_context& ioc, Start&&
     }
 }
 
+/// `addresses` (the bounded resolver's answer) as Asio endpoints, skipping
+/// any too long for one.
+[[nodiscard]] inline auto endpoints_of(const std::vector<net_resolve::resolved_address>& addresses)
+    -> std::vector<boost::asio::ip::tcp::endpoint> {
+    std::vector<boost::asio::ip::tcp::endpoint> endpoints;
+    endpoints.reserve(addresses.size());
+    for (const auto& a : addresses) {
+        boost::asio::ip::tcp::endpoint ep;
+        if (a.len > ep.capacity()) {
+            continue;
+        }
+        std::memcpy(ep.data(), &a.addr, a.len);
+        ep.resize(a.len);
+        endpoints.push_back(ep);
+    }
+    return endpoints;
+}
+
+namespace detail {
+
+/// The dial both `dial` and `dial_until` make: resolve within
+/// `resolve_timeout`, then let `arm` set the stream's deadline, then
+/// connect under it.
+template<typename Arm>
+[[nodiscard]] auto dial(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
+                        const std::string& host, const std::string& service,
+                        std::chrono::milliseconds resolve_timeout, Arm&& arm)
+    -> boost::beast::error_code {
+    const auto dialled_at = std::chrono::steady_clock::now();
+    const auto addresses = net_resolve::resolve(host, service, SOCK_STREAM, resolve_timeout);
+    const auto endpoints =
+        addresses ? endpoints_of(*addresses) : std::vector<boost::asio::ip::tcp::endpoint>{};
+    if (endpoints.empty()) {
+        return boost::asio::error::host_not_found;
+    }
+    std::forward<Arm>(arm)();
+    const auto ec = run(ioc, [&](auto h) { stream.async_connect(endpoints, std::move(h)); });
+    if (ec) {
+        net_resolve::mark_unreachable(host, service, SOCK_STREAM, dialled_at);
+    }
+    return ec;
+}
+
+}  // namespace detail
+
 /// Connects `stream` (whose deadline the caller has set) to `host:service`.
 /// The name goes through the bounded resolver (bounded_resolver.hpp), never
 /// Asio's resolver, which is a bare getaddrinfo() with no timeout of its
@@ -79,29 +124,26 @@ template<typename Start> void run_or_throw(boost::asio::io_context& ioc, Start&&
                                const std::string& host, const std::string& service,
                                std::chrono::milliseconds resolve_timeout)
     -> boost::beast::error_code {
-    const auto dialled_at = std::chrono::steady_clock::now();
-    const auto addresses = net_resolve::resolve(host, service, SOCK_STREAM, resolve_timeout);
-    std::vector<boost::asio::ip::tcp::endpoint> endpoints;
-    if (addresses) {
-        endpoints.reserve(addresses->size());
-        for (const auto& a : *addresses) {
-            boost::asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
-            }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            endpoints.push_back(ep);
-        }
+    return detail::dial(ioc, stream, host, service, resolve_timeout, [] {});
+}
+
+/// `dial` with one budget for the lookup and the dial together: the name
+/// must resolve before `deadline`, and the stream's deadline becomes
+/// `deadline`, so the steps after the dial (handshake, write, read) share
+/// what is left of it. For a client whose timeout covers the whole
+/// exchange: arming the stream first and resolving under a timeout of its
+/// own let a stalled lookup stretch the exchange to twice that timeout.
+/// Answers `timeout`, without dialling, when `deadline` has passed.
+[[nodiscard]] inline auto dial_until(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
+                                     const std::string& host, const std::string& service,
+                                     std::chrono::steady_clock::time_point deadline)
+    -> boost::beast::error_code {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left <= std::chrono::milliseconds::zero()) {
+        return boost::beast::error::timeout;
     }
-    if (endpoints.empty()) {
-        return boost::asio::error::host_not_found;
-    }
-    const auto ec = run(ioc, [&](auto h) { stream.async_connect(endpoints, std::move(h)); });
-    if (ec) {
-        net_resolve::mark_unreachable(host, service, SOCK_STREAM, dialled_at);
-    }
-    return ec;
+    return detail::dial(ioc, stream, host, service, left, [&] { stream.expires_at(deadline); });
 }
 
 /// `dial`, throwing `boost::system::system_error` on failure.

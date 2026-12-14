@@ -495,23 +495,13 @@ private:
                             const email_delivery& e) const -> delivery_result {
         boost::asio::io_context ioc;
         tcp_stream plain(ioc);
-        plain.expires_after(_config._timeout);
-        const auto addresses = net_resolve::resolve(host, port, SOCK_STREAM, _config._timeout);
-        if (!addresses || addresses->empty()) {
-            return delivery_result::retry("SmtpUnreachable", "cannot resolve " + host);
-        }
-        std::vector<boost::asio::ip::tcp::endpoint> endpoints;
-        for (const auto& a : *addresses) {
-            boost::asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
+        // The lookup and the dial share the timeout, and a failed dial
+        // tells the resolver, so a relay that moved is looked up again.
+        if (const auto ec = beast_deadline::dial_until(
+                ioc, plain, host, port, std::chrono::steady_clock::now() + _config._timeout)) {
+            if (ec == boost::asio::error::host_not_found) {
+                return delivery_result::retry("SmtpUnreachable", "cannot resolve " + host);
             }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            endpoints.push_back(ep);
-        }
-        if (beast_deadline::run(ioc,
-                                [&](auto h) { plain.async_connect(endpoints, std::move(h)); })) {
             return delivery_result::retry("SmtpUnreachable", "cannot connect to " + host);
         }
         boost::asio::ssl::context ctx(boost::asio::ssl::context::tls_client);

@@ -15,6 +15,7 @@
 
 #include <kythira/sns/sns_transports.hpp>
 
+#include "silent_listener.hpp"
 #include "test_ports.hpp"
 
 #include <boost/asio/ip/tcp.hpp>
@@ -419,6 +420,21 @@ BOOST_AUTO_TEST_CASE(replies_map_to_outcomes) {
     BOOST_TEST(
         (sns::smtp_transport(smtp_config(1))(bad)._outcome == sns::delivery_outcome::refused));
     BOOST_TEST(sns::smtp_detail::dot_stuff(".a\r\nb\n.") == "..a\r\nb\r\n..");
+}
+
+BOOST_AUTO_TEST_CASE(a_relay_that_moved_is_retried_within_the_timeout) {
+    // Every SYN dropped, as when the relay restarted at a new address: the
+    // dial (beast_deadline::dial_until) ends at the configured timeout,
+    // never the kernel's SYN retries, and the delivery is retried.
+    const kythira::testing::silent_listener gone(true);
+    auto c = smtp_config(gone.port());
+    c._timeout = std::chrono::milliseconds(300);
+    sns::email_delivery e{"ops@example.com", "s", "b", false};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = sns::smtp_transport(c)(e);
+    BOOST_TEST((r._outcome == sns::delivery_outcome::retry));
+    BOOST_TEST(r._error_code == "SmtpUnreachable");
+    BOOST_TEST((std::chrono::steady_clock::now() - t0) < std::chrono::seconds(4));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
