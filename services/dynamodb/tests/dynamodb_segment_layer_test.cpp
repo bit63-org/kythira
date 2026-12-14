@@ -172,22 +172,33 @@ struct segment_layer {
                     "=127.0.0.1:" + std::to_string(ports.at(s));
         }
         for (int s = 0; s < k_segment_nodes; ++s) {
-            const auto id = std::to_string(11 + s);
-            segments.at(s) = std::make_unique<ddb::segment_node>(cluster::parse({
-                {"KYTHIRA_DYNAMODB_INSECURE_PLAINTEXT", "1"},
-                {"KYTHIRA_DYNAMODB_BIND", "127.0.0.1"},
-                {"KYTHIRA_DYNAMODB_PORT", std::to_string(ports.at(s))},
-                {"KYTHIRA_DYNAMODB_STATIC_KEYS",
-                 "AKIDADMIN:" + std::string(dynamodb_cluster_test::k_secret) +
-                     ":111122223333:admin:admin"},
-                {"KYTHIRA_DYNAMODB_ROLES", "segments"},
-                {"KYTHIRA_DYNAMODB_NODE_ID", id},
-                {"KYTHIRA_DYNAMODB_SEGMENT_NODES", list},
-                {"KYTHIRA_DYNAMODB_FORWARD_SECRET", std::string(k_forward_secret)},
-                {"KYTHIRA_DYNAMODB_DATA_DIR", (root.path / ("seg-" + id)).string()},
-            }));
-            segments.at(s)->start();
+            start(s);
         }
+    }
+
+    /// Starts segment node `11 + s` on its port and data directory: the
+    /// first time, or again after `stop(s)`.
+    void start(int s) {
+        const auto id = std::to_string(11 + s);
+        segments.at(s) = std::make_unique<ddb::segment_node>(cluster::parse({
+            {"KYTHIRA_DYNAMODB_INSECURE_PLAINTEXT", "1"},
+            {"KYTHIRA_DYNAMODB_BIND", "127.0.0.1"},
+            {"KYTHIRA_DYNAMODB_PORT", std::to_string(ports.at(s))},
+            {"KYTHIRA_DYNAMODB_STATIC_KEYS",
+             "AKIDADMIN:" + std::string(dynamodb_cluster_test::k_secret) +
+                 ":111122223333:admin:admin"},
+            {"KYTHIRA_DYNAMODB_ROLES", "segments"},
+            {"KYTHIRA_DYNAMODB_NODE_ID", id},
+            {"KYTHIRA_DYNAMODB_SEGMENT_NODES", list},
+            {"KYTHIRA_DYNAMODB_FORWARD_SECRET", std::string(k_forward_secret)},
+            {"KYTHIRA_DYNAMODB_DATA_DIR", (root.path / ("seg-" + id)).string()},
+        }));
+        segments.at(s)->start();
+    }
+
+    void stop(int s) {
+        segments.at(s)->stop();
+        segments.at(s).reset();
     }
 };
 
@@ -363,11 +374,19 @@ BOOST_AUTO_TEST_CASE(the_change_log_moves_to_local_and_back_in_place) {
     }
     BOOST_TEST((stream_keys(c, 0, "orders") == acked));
 
-    // Back onto a volume, on the spare segment node this time.
+    // Back onto a volume, on the spare segment node this time, which does
+    // not answer for longer than the ten seconds a move once waited for its
+    // target: under rootless Podman a segment node's name can take that
+    // long to resolve (an aardvark-dns stall, main run 48431705151). The
+    // move waits it out instead of refusing.
+    layer.stop(3);
     BOOST_TEST(admin(port, "store-move", R"({"to":"volume","segment_node":"14"})").first == 202U);
     for (int n = 0; n < 10; ++n) {
         put(n % 3, "during-volume-" + std::to_string(n));
     }
+    std::this_thread::sleep_for(std::chrono::seconds(12));
+    BOOST_TEST(admin(port, "store-move/status", "{}").second == R"({"state":"running"})");
+    layer.start(3);
     const auto to_volume = wait_moved(port);
     BOOST_TEST_INFO(json::serialize(to_volume));
     BOOST_TEST(to_volume.at("state").as_string() == "done");
@@ -392,8 +411,7 @@ BOOST_AUTO_TEST_CASE(the_change_log_moves_to_local_and_back_in_place) {
     // The volume the move switched to is the one watched: losing its
     // segment node marks node 1 unhealthy, and it hands over any group it
     // leads, so writes go on through the other two replicas.
-    layer.segments.at(3)->stop();
-    layer.segments.at(3).reset();
+    layer.stop(3);
     for (int n = 0; n < 10; ++n) {
         put(1 + (n % 2), "lost-" + std::to_string(n));
     }
