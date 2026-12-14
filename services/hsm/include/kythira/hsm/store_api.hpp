@@ -284,6 +284,15 @@ template<typename HsmHost>
         }
         return out;
     }
+    // The seal state again, now that the token barrier is done. The one
+    // read after the catalog barrier is as old as that barrier, and the
+    // token barrier can take a while (it retries until the group's leader
+    // is reachable): meanwhile a rekey can commit and the asking crypto
+    // node be unsealed under the new generation, which the older record
+    // would then seal again (the HSM layer migration test, December 2026).
+    // This replica only moves forward, so the later read is no older than
+    // the barrier asked for.
+    out.seal_state = host.catalog();
     std::map<std::uint64_t, std::uint64_t> held;
     for (const auto& h : request.have) {
         held[h.handle] = h.version;
