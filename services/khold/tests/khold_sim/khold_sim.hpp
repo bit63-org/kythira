@@ -16,18 +16,22 @@
 // workload and the fault schedule but not every interleaving, and clock
 // drift cannot be injected. A failing seed reproduces often, not always.
 //
-// `Front` stands in for what khold_node and the gateway (tasks 9 and 13)
-// will do on a member: answer frames from the group's leader, reconcile
-// after an election, and learn members' suspect ranges. It reads members'
-// suspect ranges straight from their objects, where khold_node will report
-// them over the wire. Store failures (EIO) and space exhaustion are not
+// Each member runs the real gateway function (gateway.hpp) over a
+// RaftLocalGroup (local_group.hpp): guests open sessions with HELLO, follow
+// REDIRECTs, and the leader reconciles after elections through the same
+// code khold_node runs. What task 13's node will carry over the wire, the
+// world does directly: members' suspect ranges reach the leader by
+// reading their objects, and a leader's peer copies read the other data
+// replica once its log matches the leader's. Store failures (EIO) and space exhaustion are not
 // injected yet: a leader whose store fails keeps leading until task 10's
 // leadership transfer, so a run could not quiesce.
 
 #include "../khold_raft_group.hpp"
 #include "../khold_test_layout.hpp"
 
+#include <kythira/khold/gateway.hpp>
 #include <kythira/khold/khold_proto.hpp>
+#include <kythira/khold/local_group.hpp>
 
 #include <boost/test/unit_test.hpp>
 
@@ -338,9 +342,11 @@ public:
     explicit World(Params p) : _p(std::move(p)), _rng(_p.seed), _cluster(sim_config) {
         _cluster.sim.set_multi_hop(false);
         _layout = khold_test::layout(layout_epoch, _p.blocks, bs, stripe_unit, 1);
-        _fronts.resize(3);
         _live.fill(true);
         _initiator_link.fill(true);
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            rebuild(id);
+        }
     }
 
     // Close the inbox before the members go: their late callbacks drop.
@@ -387,14 +393,26 @@ public:
     [[nodiscard]] auto cluster() -> krg::cluster& { return _cluster; }
 
 private:
-    // One front per member: answers frames while its node leads.
-    struct Front {
-        std::uint64_t reconciled_term{0};
-        bool reconciling{false};
-        std::size_t reconcile_outstanding{0};
+    // What runs on one member: its gateway function and its group, rebuilt
+    // whenever the member's node is (each rebuild is a new incarnation,
+    // and sessions to an older one are gone).
+    struct Member {
+        std::shared_ptr<kh::RaftLocalGroup<krg::node_t>> local;
+        std::unique_ptr<kh::Gateway> gateway;
         std::uint64_t incarnation{0};
-        clock_type::time_point next_reconcile{};
-        std::set<std::uint64_t> counted_term_elections;
+    };
+
+    // A guest's session to one member.
+    struct Session {
+        enum class State : std::uint8_t {
+            none,
+            hello_sent,
+            open
+        };
+        State state{State::none};
+        std::uint64_t incarnation{0};
+        kh::Gateway::SessionId id{0};
+        clock_type::time_point hello_at{};
     };
 
     struct Attempt {
@@ -410,7 +428,8 @@ private:
         std::uint64_t target{1};
         std::optional<Attempt> attempt;
         clock_type::time_point retry_at{};
-        Bytes data;                                      // the write's blocks, or the read's buffer
+        Bytes data;  // the write's blocks, or the read's buffer
+        std::array<Session, 3> sessions{};
         std::optional<proto::HoldV2Status> last_status;  // for failure messages
     };
 
@@ -476,262 +495,67 @@ private:
             }
             if (n->is_leader()) {
                 BOOST_REQUIRE_MESSAGE(id != krg::witness_id, "the witness leads");
-                lead(id);
+                _leader_terms.insert(n->get_current_term());
+                report_suspect_to(id);
             }
         }
         BOOST_REQUIRE_MESSAGE(lease_holders <= 1, "two leaders hold read leases at once");
+        for (auto& m : _members) {
+            if (m.gateway) {
+                m.gateway->tick();
+            }
+        }
+        _out.elections = _leader_terms.size();
         tick_guests();
         std::this_thread::sleep_for(2ms);
     }
 
-    // ── leader duties ─────────────────────────────────────────────────────
-
-    // After an election, and whenever a member reports suspect ranges: the
-    // leader reconciles them, copying its own suspect blocks from the other
-    // data replica once that replica's log matches its own. Until every
-    // block is settled, reads there answer `repairing`.
-    auto lead(std::uint64_t id) -> void {
-        auto& f = _fronts[id - 1];
-        auto* n = node(id);
-        auto* g = group(id);
-        const auto term = n->get_current_term();
-        const auto now = clock_type::now();
-        if (f.reconciling || now < f.next_reconcile) {
+    // What task 13's node will relay: members' suspect ranges reach the
+    // leader while they can talk to it.
+    auto report_suspect_to(std::uint64_t id) -> void {
+        auto& m = _members[id - 1];
+        if (!m.local) {
             return;
         }
-        // Members' suspect ranges (khold_node reports them; read here).
-        bool member_suspect = false;
-        for (std::uint64_t m = 1; m <= 3; ++m) {
-            if (m != id && group(m) != nullptr && _live[m - 1] && reachable(id, m)) {
-                auto s = group(m)->suspect();
-                if (!s.empty()) {
-                    g->add_member_suspect(s);
-                    member_suspect = true;
-                }
+        for (std::uint64_t o = 1; o <= 3; ++o) {
+            if (o != id && group(o) != nullptr && _live[o - 1] && reachable(id, o)) {
+                const auto s = group(o)->suspect();
+                m.local->report_member_suspect(s);
             }
-        }
-        if (f.reconciled_term == term && !member_suspect && g->suspect().empty()) {
-            return;
-        }
-        if (f.reconciled_term != term && !f.counted_term_elections.contains(term)) {
-            f.counted_term_elections.insert(term);
-            ++_out.elections;
-        }
-        auto plan = g->begin_reconcile();
-        if (!plan) {
-            return;  // a failed store: task 10
-        }
-        auto commands = std::move(plan->commands);
-        bool complete = true;
-        if (!plan->needs_peer.empty()) {
-            const auto peer = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
-            const bool peer_ready = group(peer) != nullptr && _live[peer - 1] &&
-                                    reachable(id, peer) &&
-                                    _cluster.log_tail(peer) == _cluster.log_tail(id);
-            for (const auto& r : plan->needs_peer) {
-                for (auto at = r.lba; at < r.end(); ++at) {
-                    auto c = peer_ready ? group(peer)->copy_out({at, 1}) : std::nullopt;
-                    if (c) {
-                        commands.push_back(std::move(*c));
-                    } else {
-                        complete = false;
-                    }
-                }
-            }
-        }
-        f.next_reconcile = now + 50ms;
-        f.reconciling = true;
-        f.reconcile_outstanding = commands.size();
-        const auto incarnation = f.incarnation;
-        if (commands.empty()) {
-            finish_reconcile(id, term, incarnation, complete);
-            return;
-        }
-        auto ok = std::make_shared<bool>(complete);
-        for (const auto& cmd : commands) {
-            n->submit_command(kh::encode_command(cmd), 1s)
-                .thenValue([inbox = _inbox, this, id, term, incarnation, ok](auto&&) {
-                    inbox->post([this, id, term, incarnation, ok] {
-                        if (--_fronts[id - 1].reconcile_outstanding == 0) {
-                            finish_reconcile(id, term, incarnation, *ok);
-                        }
-                    });
-                })
-                .thenError(
-                    [inbox = _inbox, this, id, term, incarnation, ok](const std::exception_ptr&) {
-                        inbox->post([this, id, term, incarnation, ok] {
-                            *ok = false;
-                            if (--_fronts[id - 1].reconcile_outstanding == 0) {
-                                finish_reconcile(id, term, incarnation, *ok);
-                            }
-                        });
-                    })
-                .detach();
         }
     }
 
-    auto finish_reconcile(std::uint64_t id, std::uint64_t term, std::uint64_t incarnation, bool ok)
-        -> void {
-        auto& f = _fronts[id - 1];
-        if (f.incarnation != incarnation) {
-            return;
-        }
-        f.reconciling = false;
+    // A new incarnation of member `id`'s gateway and group, over its node
+    // and group as the cluster has them now (none while it is down).
+    auto rebuild(std::uint64_t id) -> void {
+        auto& m = _members[id - 1];
+        m.gateway.reset();
+        m.local.reset();
+        ++m.incarnation;
         auto* n = node(id);
-        if (ok && n != nullptr && n->is_leader() && n->get_current_term() == term) {
-            group(id)->end_reconcile();
-            f.reconciled_term = term;
-        } else if (n == nullptr || !n->is_leader() || n->get_current_term() != term) {
-            if (group(id) != nullptr) {
-                group(id)->end_reconcile();  // the next term starts over
-            }
-        }
-        // Otherwise blocks still wait for a peer: they stay under reconcile
-        // (reads answer `repairing`) and the next turn tries again.
-    }
-
-    // ── the member side: frames in, frames out ────────────────────────────
-
-    auto reply(std::uint64_t guest, std::uint64_t op, proto::HoldV2Header h,
-               proto::HoldV2Status status, proto::HoldV2Payload payload = std::monostate{})
-        -> void {
-        h.flags = proto::hold_flags::response;
-        h.status = status;
-        auto bytes = proto::encode_hold_v2_frame({.header = h, .payload = std::move(payload)});
-        BOOST_REQUIRE(bytes.has_value());
-        post([this, guest, op, b = std::move(*bytes)]() mutable {
-            deliver(guest, op, std::move(b));
-        });
-    }
-
-    auto serve(std::uint64_t id, std::uint64_t guest, std::uint64_t op, const Bytes& request)
-        -> void {
-        auto frame = proto::decode_hold_v2_frame(request);
-        BOOST_REQUIRE(frame.has_value());
-        const auto h = frame->header;
-        auto* n = node(id);
-        auto* g = group(id);
+        auto g = _cluster.members[id - 1].group;
         if (n == nullptr || g == nullptr) {
-            return;  // a dead server answers nothing
-        }
-        if (!n->is_leader() || g->is_witness()) {
-            reply(guest, op, h, proto::HoldV2Status::not_leader);
             return;
         }
-        const bool write = h.opcode == proto::HoldV2Opcode::write;
-        const auto admitted = g->admit(h.epoch, h.attachment_id, h.generation,
-                                       write ? kh::Access::write : kh::Access::read);
-        if (admitted != proto::HoldV2Status::ok) {
-            reply(guest, op, h, admitted);
-            return;
-        }
-        const auto geo = g->geometry();
-        const auto col = geo ? geo->to_column(h.lba, h.blocks) : std::nullopt;
-        if (!col) {
-            reply(guest, op, h, proto::HoldV2Status::range);
-            return;
-        }
-        const auto term = n->get_current_term();
-        const auto incarnation = _fronts[id - 1].incarnation;
-        if (write) {
-            if (!g->check_space(*col, h.blocks)) {
-                reply(guest, op, h, proto::HoldV2Status::no_space);
-                return;
-            }
-            const auto& d = std::get<proto::BlockData>(frame->payload);
-            kh::GroupCommand c;
-            c.kind = kh::CommandKind::write;
-            c.lba = *col;
-            c.blocks = h.blocks;
-            c.generation = h.generation;
-            c.epoch = h.epoch;
-            c.attachment_id = h.attachment_id;
-            c.payload.assign(d.data.begin(), d.data.end());
-            for (std::uint32_t i = 0; i < h.blocks; ++i) {
-                c.crcs.push_back(crc_at(d.crcs, i));
-            }
-            n->submit_command(kh::encode_command(c), attempt_ms())
-                .thenValue([inbox = _inbox, this, guest, op, h](auto&&) {
-                    inbox->post(
-                        [this, guest, op, h] { reply(guest, op, h, proto::HoldV2Status::ok); });
-                })
-                .thenError([inbox = _inbox, this, guest, op, h](const std::exception_ptr&) {
-                    // Proposed, outcome unknown: may still commit.
-                    inbox->post([this, guest, op, h] {
-                        reply(guest, op, h, proto::HoldV2Status::io_suspended);
-                    });
-                })
-                .detach();
-            return;
-        }
-        n->read_state(attempt_ms())
-            .thenValue(
-                [inbox = _inbox, this, id, guest, op, h, col = *col, term, incarnation](auto&&) {
-                    inbox->post([this, id, guest, op, h, col, term, incarnation] {
-                        finish_read(id, guest, op, h, col, term, incarnation,
-                                    clock_type::now() + _p.attempt_timeout);
-                    });
-                })
-            .thenError([inbox = _inbox, this, guest, op, h](const std::exception_ptr&) {
-                inbox->post(
-                    [this, guest, op, h] { reply(guest, op, h, proto::HoldV2Status::not_leader); });
-            })
-            .detach();
+        kh::RaftLocalGroupOptions o;
+        o.attempt_timeout = attempt_ms();
+        m.local = std::make_shared<kh::RaftLocalGroup<krg::node_t>>(
+            *n, g, [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); },
+            [this, id](kh::BlockRange r,
+                       const std::function<void(std::optional<kh::GroupCommand>)>& done) {
+                done(peer_copy(id, r));
+            },
+            o);
+        m.gateway = std::make_unique<kh::Gateway>();
+        m.gateway->add_group(m.local);
     }
 
-    // Leadership confirmed at `term`: wait out overlapping uncommitted
-    // writes, read, and answer only if this node still leads in `term`
-    // (no other leader's entries can have reached its store meanwhile).
-    auto finish_read(std::uint64_t id, std::uint64_t guest, std::uint64_t op, proto::HoldV2Header h,
-                     std::uint64_t col, std::uint64_t term, std::uint64_t incarnation,
-                     clock_type::time_point deadline) -> void {
-        auto* n = node(id);
-        auto* g = group(id);
-        const auto still = [&] {
-            return n != nullptr && g != nullptr && _fronts[id - 1].incarnation == incarnation &&
-                   n->is_leader() && n->get_current_term() == term;
-        };
-        if (!still()) {
-            reply(guest, op, h, proto::HoldV2Status::not_leader);
-            return;
-        }
-        const auto gate = g->read_gate(col, h.blocks);
-        if (gate.status != proto::HoldV2Status::ok) {
-            reply(guest, op, h, gate.status);
-            return;
-        }
-        if (gate.wait_for_index != 0 && g->apply_mark() < gate.wait_for_index) {
-            if (clock_type::now() > deadline) {
-                reply(guest, op, h, proto::HoldV2Status::io_suspended);
-                return;
-            }
-            _deferred.push_back([this, id, guest, op, h, col, term, incarnation, deadline] {
-                finish_read(id, guest, op, h, col, term, incarnation, deadline);
-            });
-            return;
-        }
-        auto data = std::make_shared<Bytes>(std::size_t{h.blocks} * bs);
-        std::vector<std::uint32_t> crcs(h.blocks);
-        auto bad = g->read(col, *data, crcs);
-        if (!bad || !bad->empty()) {
-            reply(guest, op, h, proto::HoldV2Status::checksum);
-            return;
-        }
-        if (!still()) {
-            reply(guest, op, h, proto::HoldV2Status::not_leader);
-            return;
-        }
-        auto crc = std::make_shared<Bytes>(crc_bytes(*data));
-        // BlockData holds spans: keep the buffers alive through the encode.
-        h.flags = proto::hold_flags::response;
-        h.status = proto::HoldV2Status::ok;
-        auto bytes = proto::encode_hold_v2_frame(
-            {.header = h,
-             .payload = proto::BlockData{.block_size = bs, .crcs = *crc, .data = *data}});
-        BOOST_REQUIRE(bytes.has_value());
-        post([this, guest, op, b = std::move(*bytes)]() mutable {
-            deliver(guest, op, std::move(b));
-        });
+    // The other data replica's content, once its log matches the leader's.
+    auto peer_copy(std::uint64_t id, kh::BlockRange r) -> std::optional<kh::GroupCommand> {
+        const auto peer = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
+        const bool ready = group(peer) != nullptr && _live[peer - 1] && reachable(id, peer) &&
+                           _cluster.log_tail(peer) == _cluster.log_tail(id);
+        return ready ? group(peer)->copy_out(r) : std::nullopt;
     }
 
     // ── the initiator ─────────────────────────────────────────────────────
@@ -789,14 +613,39 @@ private:
 
     auto send(std::size_t gi) -> void {
         auto& g = _guests_state[gi];
+        const auto target = g.target;
+        auto& m = _members[target - 1];
+        const auto now = clock_type::now();
+        auto& ss = g.sessions[target - 1];
+        if (ss.incarnation != m.incarnation ||
+            (ss.state == Session::State::hello_sent && now - ss.hello_at > _p.attempt_timeout)) {
+            ss = Session{};  // that incarnation is gone, or its HELLO went unanswered
+        }
+        if (!_initiator_link[target - 1] || !m.gateway) {
+            // Nothing reaches the member: the attempt times out.
+            g.attempt = Attempt{.op = g.op, .node = target, .request = {}, .sent = now};
+            return;
+        }
+        if (ss.state != Session::State::open) {
+            if (ss.state == Session::State::none) {
+                ss.incarnation = m.incarnation;
+                ss.id = m.gateway->open_session(khold_test::attachment_server,
+                                                responder(gi, target, m.incarnation));
+                ss.state = Session::State::hello_sent;
+                ss.hello_at = now;
+                auto h = header(proto::HoldV2Opcode::hello);
+                h.request_id = 0;
+                auto bytes = proto::encode_hold_v2_frame(
+                    {.header = h, .payload = proto::HoldV2Hello{proto::HoldV2Role::initiator}});
+                BOOST_REQUIRE(bytes.has_value());
+                BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
+            }
+            g.retry_at = now + 2ms;  // send once the session is open
+            return;
+        }
         const auto& op = _ops.at(g.op);
-        proto::HoldV2Header h;
-        h.opcode = op.write ? proto::HoldV2Opcode::write : proto::HoldV2Opcode::read;
+        auto h = header(op.write ? proto::HoldV2Opcode::write : proto::HoldV2Opcode::read);
         h.request_id = (g.op << 8U) | (_attempts++ & 0xFFU);
-        h.volume_id = khold_test::volume_id;
-        h.epoch = layout_epoch;
-        h.attachment_id = khold_test::attachment_id;
-        h.generation = khold_test::generation;
         h.blocks = op.blocks;
         h.lba = op.lba;
         h.group_id = khold_test::first_group_id;
@@ -808,25 +657,55 @@ private:
         }
         auto bytes = proto::encode_hold_v2_frame({.header = h, .payload = payload});
         BOOST_REQUIRE(bytes.has_value());
-        g.attempt = Attempt{
-            .op = g.op, .node = g.target, .request = std::move(*bytes), .sent = clock_type::now()};
-        if (_initiator_link[g.target - 1]) {
-            serve(g.target, gi, g.op, g.attempt->request);
-        }
+        g.attempt = Attempt{.op = g.op, .node = target, .request = *bytes, .sent = now};
+        BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
+    }
+
+    [[nodiscard]] static auto header(proto::HoldV2Opcode op) -> proto::HoldV2Header {
+        proto::HoldV2Header h;
+        h.opcode = op;
+        h.volume_id = khold_test::volume_id;
+        h.epoch = layout_epoch;
+        h.attachment_id = khold_test::attachment_id;
+        h.generation = khold_test::generation;
+        return h;
+    }
+
+    // A session's Send: the answer travels back over the initiator's link,
+    // one turn later.
+    auto responder(std::size_t gi, std::uint64_t member, std::uint64_t incarnation)
+        -> kh::Gateway::Send {
+        return [inbox = _inbox, this, gi, member, incarnation](Bytes b) {
+            inbox->post([this, gi, member, incarnation, b = std::move(b)]() mutable {
+                deliver(gi, member, incarnation, std::move(b));
+            });
+        };
     }
 
     // The member's answer reaches the initiator (if its link is up).
-    auto deliver(std::uint64_t gi, std::uint64_t op, Bytes frame) -> void {
-        auto& g = _guests_state[gi];
-        if (!g.busy || g.op != op || !g.attempt) {
-            return;  // an answer to an attempt already given up on
-        }
-        if (!_initiator_link[g.attempt->node - 1]) {
+    auto deliver(std::size_t gi, std::uint64_t member, std::uint64_t incarnation, Bytes frame)
+        -> void {
+        if (!_initiator_link[member - 1]) {
             return;
         }
         auto f = proto::decode_hold_v2_frame(frame);
         BOOST_REQUIRE(f.has_value());
         BOOST_REQUIRE(proto::is_response(f->header));
+        auto& g = _guests_state[gi];
+        if (f->header.opcode == proto::HoldV2Opcode::hello_ok) {
+            auto& ss = g.sessions[member - 1];
+            if (ss.incarnation == incarnation && ss.state == Session::State::hello_sent) {
+                // Refused (a member fresh from a restart has no layout yet,
+                // or an older one): HELLO again later.
+                ss.state = f->header.status == proto::HoldV2Status::ok ? Session::State::open
+                                                                       : Session::State::none;
+            }
+            return;
+        }
+        const auto op = f->header.request_id >> 8U;
+        if (!g.busy || g.op != op || !g.attempt || g.attempt->node != member) {
+            return;  // an answer to an attempt already given up on
+        }
         auto& o = _ops.at(op);
         const auto status = f->header.status;
         g.last_status = status;
@@ -849,8 +728,15 @@ private:
                     o.maybe_applied = true;
                 }
                 [[fallthrough]];
-            case proto::HoldV2Status::not_leader:
-                g.target = g.target == 1 ? 2 : 1;
+            case proto::HoldV2Status::not_leader: {
+                // Follow the redirect when it names a data member; it only
+                // ever names layout members (the gateway checks).
+                const auto* r = std::get_if<proto::HoldV2Redirect>(&f->payload);
+                const auto named = r != nullptr ? r->leader_server : 0;
+                BOOST_REQUIRE_MESSAGE(named == 0 || named == 1 || named == 2,
+                                      "a redirect named " << named);
+                g.target = named != 0 ? named : (g.target == 1 ? 2 : 1);
+            }
                 [[fallthrough]];
             case proto::HoldV2Status::stale_epoch:
                 // A member that has not yet applied the layout's entry
@@ -907,12 +793,6 @@ private:
             if (!g.attempt && now >= g.retry_at) {
                 send(gi);
             }
-        }
-        // Reads waiting for an overlapping write to apply.
-        auto deferred = std::move(_deferred);
-        _deferred.clear();
-        for (auto& fn : deferred) {
-            fn();
         }
     }
 
@@ -1002,8 +882,7 @@ private:
                     break;
                 }
                 _cluster.crash(f.node);
-                ++_fronts[f.node - 1].incarnation;
-                _fronts[f.node - 1].reconciling = false;
+                rebuild(f.node);  // nothing runs there now
                 _live[f.node - 1] = false;
                 if (f.power_loss) {
                     _cluster.members[f.node - 1].files.crash(_rng());
@@ -1067,18 +946,17 @@ private:
     }
 
     auto restart(std::uint64_t id, bool power_loss) -> void {
-        ++_fronts[id - 1].incarnation;
-        _fronts[id - 1].reconciling = false;
-        _fronts[id - 1].reconciled_term = 0;
+        _members[id - 1].gateway.reset();  // before its node goes
+        _members[id - 1].local.reset();
         _cluster.restart(id, power_loss ? std::optional<std::uint64_t>{_rng()} : std::nullopt);
+        rebuild(id);
         _live[id - 1] = true;
     }
 
     auto start(std::uint64_t id) -> void {
-        ++_fronts[id - 1].incarnation;
-        _fronts[id - 1].reconciled_term = 0;
         _cluster.nodes[id - 1] = _cluster.make_node(id);
         _cluster.nodes[id - 1]->start();
+        rebuild(id);
         _live[id - 1] = true;
     }
 
@@ -1126,17 +1004,16 @@ private:
                     return false;
                 }
                 const auto id = l->get_node_id();
-                if (_fronts[id - 1].reconciled_term != l->get_current_term() ||
-                    _fronts[id - 1].reconciling) {
+                if (!_members[id - 1].local || !_members[id - 1].local->settled()) {
                     return false;
                 }
                 // Both data replicas hold the leader's whole log and have
                 // applied all of it: comparing apply marks alone passed
                 // while the leader still had uncommitted entries that the
                 // other replica, slow to come back after a long partition
-                // (Raft's retry backoff), had not received. (The apply
-                // mark counts group commands only, so "nothing pending"
-                // comes from the read gate over the whole column.)
+                // (Raft's retry backoff), had not received.
+                // (The apply mark counts group commands only, so "nothing
+                // pending" comes from the read gate over the whole column.)
                 const auto other = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
                 const auto n = group(id)->geometry()->column_blocks();
                 const auto idle = [&](std::uint64_t m) {
@@ -1176,7 +1053,8 @@ private:
                     "seed " << _p.seed << ": the final read at " << at << " failed; last status "
                             << (g.last_status ? static_cast<int>(*g.last_status) : -1)
                             << ", target " << g.target << ", leader "
-                            << (_cluster.leader() ? _cluster.leader()->get_node_id() : 0));
+                            << (_cluster.leader() ? _cluster.leader()->get_node_id() : 0)
+                            << (_cluster.leader() ? diagnose_leader() : std::string{}));
             }
         }
     }
@@ -1208,6 +1086,24 @@ private:
                                                                   << ": replicas differ at block "
                                                                   << blk << diagnose(blk));
         }
+    }
+
+    [[nodiscard]] auto diagnose_leader() -> std::string {
+        std::ostringstream os;
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            auto* n = node(id);
+            if (n == nullptr) {
+                continue;
+            }
+            const auto& m = _members[id - 1];
+            os << "\n  member " << id << ": term " << n->get_current_term()
+               << (n->is_leader() ? " leader" : "") << (n->holds_read_lease() ? " lease" : "")
+               << ", settled " << (m.local && m.local->settled()) << ", in flight "
+               << (m.gateway ? m.gateway->in_flight() : 0) << ", queued "
+               << (m.gateway ? m.gateway->queued() : 0) << ", log tail "
+               << _cluster.log_tail(id).first;
+        }
+        return os.str();
     }
 
     // Everything that explains a column block: each member's store copy,
@@ -1271,7 +1167,10 @@ private:
     std::mt19937_64 _rng;
     krg::cluster _cluster;
     proto::VolumeLayout _layout;
-    std::vector<Front> _fronts;
+    std::array<Member, 3> _members{};
+    std::set<std::uint64_t> _leader_terms;
+    std::vector<std::string> _fault_log;
+    clock_type::time_point _t0{};
     std::array<bool, 3> _live{};
     std::array<bool, 3> _initiator_link{};
     std::set<std::pair<std::uint64_t, std::uint64_t>> _cut;
@@ -1282,9 +1181,6 @@ private:
     std::uint64_t _next_op{1};
     std::uint64_t _attempts{0};
     std::uint64_t _last_aimed{0};
-    std::vector<std::function<void()>> _deferred;
-    std::vector<std::string> _fault_log;
-    clock_type::time_point _t0{};
     Outcome _out;
 };
 

@@ -68,4 +68,12 @@ set_tests_properties(khold_stripe_group_raft_test PROPERTIES TIMEOUT 300)
 kythira_khold_test(khold_sim_test khold_sim/khold_sim_test.cpp)
 set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
 
+# Task 9, Requirements 11.3, 11.4, 13.1, 13.2, 14.2 and 16.4: the
+# co-located gateway function against scripted local groups (who may open
+# a session, attachment checks, redirects only to layout members,
+# per-attachment QoS, fair queueing, the in-flight bound, splitting at
+# stripe units). RaftLocalGroup, its in-process hand-off to a Raft group,
+# runs under khold_sim_test, which serves every guest through it.
+kythira_khold_test(khold_gateway_test khold_gateway_test.cpp)
+
 kythira_scale_test_timeouts()

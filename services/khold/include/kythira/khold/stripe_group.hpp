@@ -178,10 +178,15 @@ public:
         const auto width = std::max<std::size_t>(l.groups.size(), 1);
         const double share =
             (1.0 + (static_cast<double>(l.group_skew_pct) / pct)) / static_cast<double>(width);
-        _ops = {static_cast<double>(l.qos.iops) * share,
-                static_cast<double>(l.qos.burst_iops) * share};
-        _bytes = {static_cast<double>(l.qos.mib_per_s) * static_cast<double>(mib) * share,
-                  static_cast<double>(l.qos.burst_mib) * static_cast<double>(mib) * share};
+        configure(l.qos, share, now);
+    }
+
+    // `share` of the volume's limits: a group's (above) or a whole
+    // attachment's (1.0, the gateway's per-attachment buckets).
+    auto configure(const proto::VolumeQos& q, double share, clock::time_point now) -> void {
+        _ops = {static_cast<double>(q.iops) * share, static_cast<double>(q.burst_iops) * share};
+        _bytes = {static_cast<double>(q.mib_per_s) * static_cast<double>(mib) * share,
+                  static_cast<double>(q.burst_mib) * static_cast<double>(mib) * share};
         _ops.level = _ops.depth;
         _bytes.level = _bytes.depth;
         _last = now;

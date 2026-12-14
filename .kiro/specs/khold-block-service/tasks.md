@@ -195,10 +195,39 @@ spec.
     its newest descriptor's CRC and marks only mismatches
   - _Requirements: 20.1, 20.2_
 
-- [ ] 9. Gateway function, co-located
+- [x] 9. Gateway function, co-located
   - Sessions, `HELLO`, attachment checks, per-attachment QoS, splitting
     at stripe units, per-volume fair queueing, `REDIRECT`s only to layout
     members, in-process hand-off to led groups
+  - Done: `gateway.hpp` and `local_group.hpp`. A session's first frame is
+    `HELLO`, judged against the newest layout any local member of the
+    volume applied, with the peer's server ID from its TLS certificate
+    (task 13): initiators only for a current attachment of that server
+    and its generation (`fenced` otherwise), gateways only if the layout
+    names them, copiers only from servers it names; every answer to
+    `HELLO`, refusals included, is a `hello_ok` frame, since `hello` is
+    request-only on the wire. Requests must carry the session's
+    attachment and generation; only copier sessions hydrate, and they do
+    nothing else. Per-attachment token buckets take the volume's whole
+    limit (gateway sessions are not charged again); the group adds its
+    per-group share. A member that does not lead answers `not_leader`
+    with a `REDIRECT` that names the leader only when the group's
+    applied layout lists that server as a data member, else "unknown".
+    Parts wait in a deficit round robin over volumes (256 KiB units,
+    4 MiB quantum), tenant before background (copier hydrates now), with
+    at most `max_in_flight` parts at the groups and `throttled` past
+    `max_queued`. `RaftLocalGroup` is the in-process hand-off and the
+    leader's data-path duties that the simulation used to stand in for:
+    writes, zeroes and hydrates as log commands (`io_suspended` when the
+    outcome is unknown), write CRCs checked on receipt (`checksum`),
+    reads under the lease or ReadIndex gated on overlapping uncommitted
+    writes and answered only in the same term, and the reconcile after
+    an election with the leader's own suspect blocks fetched through a
+    `PeerCopy` hook (task 13's node carries it over the wire; the
+    simulation reads the peer). `split_at_stripe_units` is tested here
+    and used by task 14's version 1 translation, since version 2
+    initiators split for themselves. `khold_sim` now serves every guest
+    through a real gateway per member, with HELLO and redirects
   - _Requirements: 11.3, 11.4, 13.1, 13.2, 14.2, 16.4_
 
 - [ ] 10. Failure handling and rebuild
