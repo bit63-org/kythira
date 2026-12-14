@@ -482,6 +482,15 @@ public:
                                    std::to_string(s->in_flight()) + ")");
             }
         }
+        // Chunk copies still being written after their PUT was answered
+        // at the quorum: let them land, so a planned stop leaves no chunk
+        // a copy short for the sweeper to repair.
+        if (_data && !_data->drain(_cfg.drain_timeout)) {
+            log_line(true, "stopping with " +
+                               std::to_string(_data->stats().background_copies_in_flight) +
+                               " chunk copies still being written after " +
+                               std::to_string(_cfg.drain_timeout.count()) + " s");
+        }
         for (auto* s : {_website.get(), _api.get(), _internal.get()}) {
             if (s != nullptr) {
                 s->stop();
@@ -658,9 +667,10 @@ private:
         }
         _view = std::make_unique<s3::placement_view>(std::move(fetch), std::move(members),
                                                      placement_refresh_ms);
+        s3::data_path_options data_options;
+        data_options.ack_at_quorum = !_cfg.wait_all_copies;
         _data = std::make_unique<s3::data_path>(
-            _view->writes(), _copies.resolver(), s3::data_path_options{},
-            [](const s3::chunk_event& e) {
+            _view->writes(), _copies.resolver(), data_options, [](const s3::chunk_event& e) {
                 log_line(true, "chunk copy on " + e.node + (e.repaired ? " repaired" : " missing"));
             });
         _data->set_read_placement(_view->reads());

@@ -33,11 +33,24 @@
 /// body's chunks carry `chunk_cipher::overhead` fewer plaintext bytes, so
 /// a sealed chunk is still at most `chunk_bytes`.
 ///
-/// The copies of one chunk are written in parallel and the write waits for
-/// all of them, not just the quorum: the bytes are the caller's, so no
-/// write may outlive the call. Acknowledging at quorum while stragglers
-/// finish needs the chunk owned by the writes; that is an optimisation for
-/// the measurement task.
+/// **Acknowledging at the quorum.** The copies of one chunk are written in
+/// parallel, and with `data_path_options::ack_at_quorum` (the default) the
+/// chunk counts as soon as its write quorum answers durable: the slowest
+/// copy no longer sits on every PUT's latency (task 23's measurement). The
+/// copies still being written (stragglers) go on in the background over a
+/// copy of the bytes they own, so they never read the caller's buffer after
+/// the call. Durability is what Requirement 15.1 asks either way, a quorum
+/// of fsynced copies before the commit; a straggler that fails leaves the
+/// chunk one copy short, which the sweeper's repair pass (task 12) restores
+/// like a lost disk, and is counted in `data_path_stats`. While a
+/// straggler is in flight a read that finds its copy missing skips it
+/// without "repairing" it or reporting it bad, since the write is on its
+/// way. Stragglers are bounded: past `max_background_bytes` of them a write
+/// waits for all of its copies again, so a slow node pushes back instead of
+/// piling up memory. `drain()` waits for them (a stopping node), and the
+/// destructor does too, since they use the copies the resolver gave out.
+/// A chunk that misses its quorum, or that a store refuses, still waits for
+/// every answer before failing, as before.
 ///
 /// **Read.** A read takes the manifest of the version the metadata layer
 /// returned (the strongly consistent part) and fetches the chunks it
@@ -72,17 +85,21 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <concepts>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -135,8 +152,15 @@ struct data_path_options {
     /// At most the blob stores' `chunk_store_options::_max_chunk_bytes`.
     std::size_t chunk_bytes = std::size_t{8} * 1024 * 1024;
     /// Write a chunk's copies on threads of their own; off, one after
-    /// another (tests, single-copy placements).
+    /// another (tests, single-copy placements), always waiting for all.
     bool parallel_writes = true;
+    /// With parallel writes, count a chunk once its write quorum is durable
+    /// and let the other copies finish in the background; off, wait for
+    /// every copy (`KYTHIRA_S3_WAIT_ALL_COPIES`).
+    bool ack_at_quorum = true;
+    /// The most chunk bytes the background copies may hold at once; a
+    /// write that would go past it waits for all of its copies.
+    std::size_t max_background_bytes = std::size_t{256} * 1024 * 1024;
 };
 
 /// Counters for the metrics endpoint and tests.
@@ -148,6 +172,14 @@ struct data_path_stats {
     std::uint64_t bad_copies = 0;
     std::uint64_t repairs = 0;
     std::uint64_t unreadable_chunks = 0;
+    /// Chunks acknowledged at the quorum with copies still being written.
+    std::uint64_t acked_at_quorum = 0;
+    /// Background copies that finished durable, and that did not (one copy
+    /// short until the sweeper restores it).
+    std::uint64_t background_copies_written = 0;
+    std::uint64_t background_copy_failures = 0;
+    /// Background copies in flight now.
+    std::uint64_t background_copies_in_flight = 0;
 };
 
 /// A written body: its manifest, size and MD5.
@@ -194,6 +226,86 @@ private:
     std::unique_ptr<EVP_MD_CTX, free_ctx> _ctx;
 };
 
+/// The answers to one chunk's copies, shared by the writing threads and
+/// the caller waiting for its quorum.
+struct copy_round {
+    std::mutex mu;
+    std::condition_variable answered_cv;
+    std::vector<chunk_write_result> results;
+    std::size_t answered = 0;
+    /// The caller went on at the quorum; copies answering after it are
+    /// background copies.
+    bool acked = false;
+};
+
+/// The copies still being written after their chunks were acknowledged,
+/// shared with the threads writing them so they can outlive a moved-from
+/// `data_path`.
+class background_copies {
+public:
+    /// Room for `bytes` more of background copies: reserved if it fits.
+    auto reserve(std::size_t bytes, std::size_t limit) -> bool {
+        const std::lock_guard lock(_mu);
+        if (_bytes + bytes > limit) {
+            return false;
+        }
+        _bytes += bytes;
+        return true;
+    }
+    void release(std::size_t bytes) {
+        const std::lock_guard lock(_mu);
+        _bytes -= bytes;
+        _cv.notify_all();
+    }
+    void start(const chunk_sha& sha, const std::string& node) {
+        const std::lock_guard lock(_mu);
+        _writing.emplace(sha, node);
+        ++_copies;
+    }
+    /// One copy's write is over; `late` when its chunk was already
+    /// acknowledged.
+    void finish(const chunk_sha& sha, const std::string& node, bool late, bool durable) {
+        const std::lock_guard lock(_mu);
+        if (auto it = _writing.find({sha, node}); it != _writing.end()) {
+            _writing.erase(it);
+        }
+        --_copies;
+        if (late) {
+            ++(durable ? _late_written : _late_failed);
+        }
+        _cv.notify_all();
+    }
+    [[nodiscard]] auto writing(const chunk_sha& sha, const std::string& node) const -> bool {
+        const std::lock_guard lock(_mu);
+        return _writing.contains({sha, node});
+    }
+    /// Wait until no copy is being written; false if `timeout` ran out.
+    auto drain(std::optional<std::chrono::milliseconds> timeout) -> bool {
+        std::unique_lock lock(_mu);
+        auto idle = [this] { return _copies == 0; };
+        if (!timeout) {
+            _cv.wait(lock, idle);
+            return true;
+        }
+        return _cv.wait_for(lock, *timeout, idle);
+    }
+    void add_to(data_path_stats& s) const {
+        const std::lock_guard lock(_mu);
+        s.background_copies_written = _late_written;
+        s.background_copy_failures = _late_failed;
+        s.background_copies_in_flight = _copies;
+    }
+
+private:
+    mutable std::mutex _mu;
+    std::condition_variable _cv;
+    std::multiset<std::pair<chunk_sha, std::string>> _writing;
+    std::size_t _copies = 0;
+    std::size_t _bytes = 0;
+    std::uint64_t _late_written = 0;
+    std::uint64_t _late_failed = 0;
+};
+
 }  // namespace detail
 
 [[nodiscard]] inline auto slow_down() -> aws_rest_xml::error {
@@ -225,6 +337,23 @@ public:
         }
     }
 
+    data_path(data_path&&) noexcept = default;
+    /// Not assignable: the background copies of the replaced path would
+    /// outlive what they write through.
+    auto operator=(data_path&&) -> data_path& = delete;
+    data_path(const data_path&) = delete;
+    auto operator=(const data_path&) -> data_path& = delete;
+
+    /// Waits for the background copies: they write through the copies the
+    /// resolver gave out, which the owner destroys after this.
+    ~data_path() { drain(); }
+
+    /// Wait for the copies still being written in the background, at most
+    /// `timeout` (none: as long as they take). False if some remain.
+    auto drain(std::optional<std::chrono::milliseconds> timeout = std::nullopt) -> bool {
+        return !_background || _background->drain(timeout);
+    }
+
     /// Store one chunk on a write quorum of its placement. With a cipher
     /// the chunk is sealed first; the reference names the sealed bytes and
     /// keeps the plaintext size.
@@ -242,24 +371,13 @@ public:
             return internal_error("placement asks for an impossible write quorum");
         }
         std::vector<chunk_write_result> results(p.nodes.size(), chunk_write_result::unavailable);
-        auto write_one = [&](std::size_t i) {
-            if (const auto* copy = _resolve(p.nodes[i])) {
-                results[i] = copy->write(ref.sha, bytes);
-            }
-        };
         if (_options.parallel_writes && p.nodes.size() > 1) {
-            std::vector<std::future<void>> pending;
-            pending.reserve(p.nodes.size() - 1);
-            for (std::size_t i = 1; i < p.nodes.size(); ++i) {
-                pending.push_back(std::async(std::launch::async, write_one, i));
-            }
-            write_one(0);
-            for (auto& f : pending) {
-                f.get();
-            }
+            results = write_parallel(ref.sha, bytes, p);
         } else {
             for (std::size_t i = 0; i < p.nodes.size(); ++i) {
-                write_one(i);
+                if (const auto* copy = _resolve(p.nodes[i])) {
+                    results[i] = copy->write(ref.sha, bytes);
+                }
             }
         }
         const auto durable = static_cast<std::size_t>(std::ranges::count_if(results, is_durable));
@@ -412,6 +530,12 @@ public:
                 }
                 return std::move(r._bytes);
             }
+            if (r._status == chunk_read_status::missing && _background &&
+                _background->writing(ref.sha, node)) {
+                // Its copy is still being written (acknowledged at the
+                // quorum): on its way, not lost.
+                continue;
+            }
             if (r._status == chunk_read_status::missing ||
                 r._status == chunk_read_status::corrupt) {
                 ++_stats.bad_copies;
@@ -484,10 +608,85 @@ public:
     /// move); empty reads from the write placement.
     void set_read_placement(placement_fn read) { _read_placement = std::move(read); }
 
-    [[nodiscard]] auto stats() const noexcept -> const data_path_stats& { return _stats; }
+    /// A snapshot: background copies finish on threads of their own.
+    [[nodiscard]] auto stats() const -> data_path_stats {
+        auto s = _stats;
+        if (_background) {
+            _background->add_to(s);
+        }
+        return s;
+    }
     [[nodiscard]] auto options() const noexcept -> const data_path_options& { return _options; }
 
 private:
+    /// Every copy on a thread of its own. Returns once all have answered,
+    /// or, acknowledging at the quorum, once the quorum is durable (the
+    /// rest left `unavailable` in the answer and written in the
+    /// background over bytes of their own).
+    auto write_parallel(const chunk_sha& sha, std::span<const std::byte> bytes,
+                        const chunk_placement& p) -> std::vector<chunk_write_result> {
+        const auto n = p.nodes.size();
+        auto round = std::make_shared<detail::copy_round>();
+        round->results.assign(n, chunk_write_result::unavailable);
+        const bool early = _options.ack_at_quorum && p.write_quorum < n &&
+                           _background->reserve(bytes.size(), _options.max_background_bytes);
+        // Copies that may outlive this call write from bytes they own.
+        std::shared_ptr<const std::vector<std::byte>> owned;
+        if (early) {
+            owned = std::make_shared<const std::vector<std::byte>>(bytes.begin(), bytes.end());
+            bytes = *owned;
+        }
+        auto left = std::make_shared<std::atomic<std::size_t>>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto* copy = _resolve(p.nodes[i]);
+            _background->start(sha, p.nodes[i]);
+            std::thread([copy, sha, bytes, i, early, owned, round, left, bg = _background,
+                         node = p.nodes[i]] {
+                auto r = chunk_write_result::unavailable;
+                if (copy != nullptr) {
+                    try {
+                        r = copy->write(sha, bytes);
+                    } catch (...) {
+                        // A detached thread must not throw; a copy that
+                        // could not be written is unavailable.
+                        r = chunk_write_result::unavailable;
+                    }
+                }
+                bool late = false;
+                {
+                    const std::lock_guard lock(round->mu);
+                    round->results[i] = r;
+                    ++round->answered;
+                    late = round->acked;
+                }
+                round->answered_cv.notify_all();
+                bg->finish(sha, node, late, is_durable(r));
+                if (left->fetch_sub(1) == 1 && early) {
+                    bg->release(bytes.size());
+                }
+            }).detach();
+        }
+        std::unique_lock lock(round->mu);
+        round->answered_cv.wait(lock, [&] {
+            if (round->answered == n) {
+                return true;
+            }
+            if (!early) {
+                return false;
+            }
+            const auto durable =
+                static_cast<std::size_t>(std::ranges::count_if(round->results, is_durable));
+            return durable >= p.write_quorum;
+        });
+        if (round->answered < n) {
+            // Marked under the round's lock, so exactly the copies that
+            // answer after this count as background copies.
+            round->acked = true;
+            ++_stats.acked_at_quorum;
+        }
+        return round->results;
+    }
+
     void report(const chunk_event& e) const {
         if (_on_event) {
             _on_event(e);
@@ -500,6 +699,8 @@ private:
     data_path_options _options;
     chunk_event_fn _on_event;
     data_path_stats _stats;
+    std::shared_ptr<detail::background_copies> _background =
+        std::make_shared<detail::background_copies>();
 };
 
 /// The usual resolver: copies by node id, this node's included.

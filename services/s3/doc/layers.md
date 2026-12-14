@@ -81,9 +81,11 @@ What it says:
   signature, MD5 for the ETag and SHA-256 again for the chunk name, and
   sealed with AES-GCM, on cores the clients share. The split's PUTs
   (about 100 MiB/s) also stream each body from gateway to front end and
-  write three copies over internal TLS, and a PUT waits for every copy,
-  not just the write quorum. Acknowledging at the quorum would take the
-  slowest copy off every PUT's latency.
+  write three copies over internal TLS. These runs waited for every copy,
+  not just the write quorum; a PUT now goes on at the quorum and lets the
+  last copy finish in the background ([durability.md](durability.md)),
+  which takes the slowest copy off every PUT's latency.
+  `KYTHIRA_S3_WAIT_ALL_COPIES=1` reproduces the measured behaviour.
 - **GETs scale better than PUTs** in both layouts: a read verifies one
   copy and opens it, with no Raft commit.
 

@@ -663,6 +663,12 @@ BOOST_AUTO_TEST_CASE(a_co_located_node_needs_keys_and_tls_or_plaintext) {
     BOOST_TEST(c.keys.size() == 1);
     BOOST_TEST(c.endpoints.url("sqs", "x") == "http://q:1");
     BOOST_TEST(c.endpoints.url("sns", "eu-west-1") == "https://sns.eu-west-1.amazonaws.com");
+    BOOST_TEST(!c.wait_all_copies);  // PUTs go on at the write quorum
+    auto all = s3::node_config_from_env(env_of({{"KYTHIRA_S3_INSECURE_PLAINTEXT", "1"},
+                                                {"KYTHIRA_S3_STATIC_KEYS_FILE", keys.path},
+                                                {"KYTHIRA_S3_WAIT_ALL_COPIES", "1"}}));
+    BOOST_REQUIRE(std::holds_alternative<s3::node_config>(all));
+    BOOST_TEST(std::get<s3::node_config>(all).wait_all_copies);
 
     BOOST_TEST(config_error({{"KYTHIRA_S3_STATIC_KEYS_FILE", keys.path}}).find("TLS_CERT") !=
                std::string::npos);

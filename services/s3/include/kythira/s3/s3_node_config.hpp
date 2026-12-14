@@ -178,6 +178,9 @@ struct node_config {
     /// listener to be answered before it cuts their connections: longer
     /// than a front end's calls to its metadata nodes may take (30 s).
     std::chrono::seconds drain_timeout{45};
+    /// A PUT waits for every copy of each chunk, not just the write quorum
+    /// (the quorum is still what decides success).
+    bool wait_all_copies = false;
 };
 
 inline constexpr std::string_view node_env_help =
@@ -240,6 +243,9 @@ inline constexpr std::string_view node_env_help =
     "                                 nodes; copies spread over groups first\n"
     "  KYTHIRA_S3_BLOB_COPIES         copies of each chunk in the pool (3)\n"
     "  KYTHIRA_S3_BLOB_WRITE_QUORUM   copies a write waits for (2)\n"
+    "  KYTHIRA_S3_WAIT_ALL_COPIES     1: a PUT also waits for the copies past\n"
+    "                                 the quorum (none: they finish in the\n"
+    "                                 background)\n"
     "  KYTHIRA_S3_BLOB_ENDPOINTS      id=https://host:port,... of the blob\n"
     "                                 nodes' internal listeners\n"
     "  KYTHIRA_S3_WORKER_INTERVAL_SECONDS  how often each worker runs (60)\n"
@@ -545,6 +551,7 @@ template<typename Get>
         }
     }
     c.account_namespaces = d::truthy(get("KYTHIRA_S3_ACCOUNT_NAMESPACES"));
+    c.wait_all_copies = d::truthy(get("KYTHIRA_S3_WAIT_ALL_COPIES"));
     if (auto path = get("KYTHIRA_S3_SSE_PASSPHRASE_FILE")) {
         auto text = d::read_file(*path);
         if (!text) {

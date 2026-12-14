@@ -796,7 +796,10 @@ builds it to that design). Each task is one PR unless noted.
     placement, encryption, compatibility profile and migration runbook
     (unsupported.md was already there). The row names two gains left:
     reusing internal mTLS connections (a split request pays a handshake per
-    hop) and acknowledging chunk writes at the quorum
+    hop) and acknowledging chunk writes at the quorum. The second is done
+    (2026-12-14): copies past the quorum finish in the background over
+    bytes they own, bounded at 256 MiB, drained on stop, and repaired by
+    the sweeper if they fail; `KYTHIRA_S3_WAIT_ALL_COPIES` turns it off
   - _Requirements: 17.6, 18.1_
 
 ## Blob node placements (amendment, 2026-12-08)
