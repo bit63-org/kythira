@@ -348,6 +348,40 @@ Clark 2026-12-08). The merged registry already allows a storage
   - Simulated driver and container job cases
   - _Requirements: 8.5, 17.5-17.8, 17.11_
 
+- [x] 19a. Layout changes and the socket split
+  - Done: an `UpdateHostLayout` after enrollment is staged on the host
+    record (`PendingLayout`) and applied when the host next enters
+    `booting`, so that boot's measured provisioning file carries it;
+    before enrollment it still applies at once, and while the host boots
+    it is refused. On a host in service the change sets the `relayout`
+    goal (never settable by SetGoal), which takes the reprovision path:
+    cordon, drain, `drained`, boot, back to service. Its drain step
+    drains only the services whose service VM the change removes or
+    takes a drive from (`changed_services`) and asks every other owning
+    service the new idempotent `absence` call: Requirement 12.3's "can
+    you do without this host for one reboot", which EC2 answers on a
+    mixed host by publishing a `system-reboot` scheduled event with the
+    drain window's deadline. A refusal fails the step. In `drained` a
+    new `sanitize` step runs hull's sanitize mode on every drive the
+    change takes from a service VM (`released_drives`, a drive moved to
+    the other service included) before the boot that hands it on;
+    `sanitize_agent` finishes it over a `drive_sanitizer` (helm's
+    `service_vm` mailbox command, task 16), simulated hosts finish it
+    themselves. A service whose VM the change dropped is told the host
+    is `retired` for it. The socket split is `socket_split_fault`
+    against a `host_topology` the checks report with every boot
+    (`report_topology_command`, kind 19): a mixed layout a known
+    topology does not allow is refused, and the checks of a mixed host
+    fail when this boot's topology is missing or no longer meets it.
+    Snapshot version 5. The dedicated default (17.8) is task 11's
+    `dedicated()` view. Who reports the topology on real hosts is task
+    9's checks (hull-init, hull-host-agent 11.10)
+  - _Requirements: 17.7, 17.8, 17.11, 12.3_
+
+- [ ] 19b. S3 service VM enrollment
+  - The enrollment half of task 19 above
+  - _Requirements: 8.5, 17.5, 17.6_
+
 - [ ] 20. Bare metal to service VM migration tests
   - `linux` khold host to a `vm_host` with a khold service VM and back,
     and the same for S3, under load in Docker and rootless Podman with

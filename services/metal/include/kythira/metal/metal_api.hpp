@@ -375,6 +375,15 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (!h.layout.empty()) {
         o["Layout"] = layout_json(h.layout);
     }
+    if (h.pending_layout) {
+        // Staged by UpdateHostLayout after enrollment; runs from the next
+        // boot (task 19).
+        o["PendingLayout"] = layout_json(*h.pending_layout);
+    }
+    if (h.topology) {
+        o["Topology"] = json::object{{"NumaNodes", h.topology->nodes.size()},
+                                     {"IommuStrict", h.topology->iommu_strict}};
+    }
     if (h.drain_force) {
         o["DrainForce"] = true;
     }
