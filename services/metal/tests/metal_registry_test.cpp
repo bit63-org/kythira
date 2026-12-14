@@ -821,29 +821,31 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     BOOST_TEST((m::decode_command(bytes) == u));
 
     // One host, no token, image, boot node, unclaimed report, rack or
-    // layout: a version-3 snapshot ends with the host's empty rack (4),
-    // empty layout (5) and five empty counts (20), all zero bytes. Version 2
-    // has no layout; version 1 has neither rack nor the last count.
+    // layout: the current snapshot ends with the host's empty rack (4),
+    // empty layout (5), drain options (9) and five empty counts (20), all
+    // zero bytes. Version 3 has no drain options, version 2 no layout, and
+    // version 1 neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v3 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v3.size() > 29U);
+    const auto v4 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v4.size() > 38U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v3.end() - 29, v3.end(), [](std::byte b) { return b == std::byte{0}; }));
-    std::vector<std::byte> v2(v3.begin(), v3.end() - 29);
-    v2.resize(v2.size() + 24, std::byte{0});
-    v2[0] = std::byte{2};
-    std::vector<std::byte> v1(v3.begin(), v3.end() - 29);
-    v1.resize(v1.size() + 16, std::byte{0});
-    v1[0] = std::byte{1};
-    for (const auto* old_bytes : {&v1, &v2}) {
+        std::all_of(v4.end() - 38, v4.end(), [](std::byte b) { return b == std::byte{0}; }));
+    auto older = [&](std::uint8_t version, std::size_t tail) {
+        std::vector<std::byte> out(v4.begin(), v4.end() - 38);
+        out.resize(out.size() + tail, std::byte{0});
+        out[0] = std::byte{version};
+        return out;
+    };
+    auto v1 = older(1, 16);
+    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29)}) {
         sm_type old;
-        old.restore_from_snapshot(*old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v3));
+        old.restore_from_snapshot(old_bytes, h.index);
+        BOOST_TEST((old.get_state() == v4));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{4};
+    v1[0] = std::byte{5};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -965,8 +967,11 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                  .ek_hash = hash_of(1),
                                                  .boot_node = "bn"});
     ops.emplace_back(m::discard_unclaimed_command{.mac = mac_of(1)});
-    ops.emplace_back(
-        m::set_goal_command{.host_id = 3, .goal = m::host_goal::retired, .expected_version = 4});
+    ops.emplace_back(m::set_goal_command{.host_id = 3,
+                                         .goal = m::host_goal::retired,
+                                         .expected_version = 4,
+                                         .force = true,
+                                         .drain_window_ms = 3'600'000});
     ops.emplace_back(m::open_window_command{.host_id = 3, .duration_ms = 60'000});
     ops.emplace_back(m::begin_step_command{.host_id = 3,
                                            .state = booting,
@@ -1011,6 +1016,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             const auto before_layout =
                 bytes.size() - 1 - (u->layout ? layout_bytes(*u->layout) : 0);
             older = {before_layout, before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
+        } else if (std::holds_alternative<m::set_goal_command>(op)) {
+            older = {bytes.size() - 9};  // before task 11's force and window
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
             std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));

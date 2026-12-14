@@ -37,6 +37,13 @@
 ///   KYTHIRA_METAL_BOOT_NODE_ID      this node's boot node id     [the node id]
 ///   KYTHIRA_METAL_SIMULATED_HOSTS   1: simulated hosts and the `simulated`
 ///                                   driver, in process (simulated_hosts.hpp) [0]
+///   KYTHIRA_METAL_SERVICE_ENDPOINTS service=https://host:port of each owning
+///                                   service's metal link (ec2, khold,
+///                                   s3_storage; service_link.hpp), dialled
+///                                   with the node's certificate and CA. A
+///                                   service with none is simulated when
+///                                   simulated hosts are on, else its joins
+///                                   and drains wait                [none]
 ///   KYTHIRA_METAL_WORKFLOW_INTERVAL_MS  the leader's pass interval [1000]
 ///   KYTHIRA_METAL_STEP_DEADLINE_MS  a step's deadline            [1800000]
 ///   KYTHIRA_METAL_PROPOSE_TIMEOUT_MS    how long a proposal waits [5000]
@@ -50,6 +57,7 @@
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/metal_raft.hpp>
 #include <kythira/metal/metal_roles.hpp>
+#include <kythira/metal/service_link.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/workflow.hpp>
 
@@ -57,6 +65,7 @@
 #include <raft/host_node_id.hpp>
 #include <raft/module_interfaces.hpp>
 #include <raft/module_registry.hpp>
+#include <raft/mtls_https_client.hpp>
 #include <raft/multi_raft_impl.hpp>
 #include <raft/multi_raft_transport_handles.hpp>
 #include <raft/node_core.hpp>
@@ -102,7 +111,10 @@ struct metal_settings {
     std::uint16_t api_port = 8470;
     std::string tls_cert;
     std::string tls_key;
+    std::string tls_ca;
     bool plaintext = false;
+    /// Each owning service's metal link (task 11).
+    std::map<m::owning_service, std::string> service_endpoints;
     std::string static_keys_file;
     std::string partition = "aws";
     std::string region = "us-east-1";
@@ -222,6 +234,18 @@ namespace module_detail {
     s.region = env("KYTHIRA_METAL_REGION").value_or(s.region);
     s.bmc_kms_key = get("KYTHIRA_METAL_BMC_KMS_KEY");
     s.boot_node_id = env("KYTHIRA_METAL_BOOT_NODE_ID").value_or(node.node_id);
+    s.tls_ca = node.tls_ca;
+    for (const auto& item : md::split_list(get("KYTHIRA_METAL_SERVICE_ENDPOINTS"))) {
+        const auto eq = item.find('=');
+        const auto which =
+            eq == std::string::npos ? std::nullopt : m::parse_owning_service(item.substr(0, eq));
+        if (!which || eq + 1 == item.size()) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_SERVICE_ENDPOINTS: expected ec2|khold|s3_storage=url, got '" + item +
+                "'");
+        }
+        s.service_endpoints[*which] = item.substr(eq + 1);
+    }
     if (auto v = env("KYTHIRA_METAL_SIMULATED_HOSTS")) {
         if (*v != "0" && *v != "1") {
             throw std::invalid_argument("KYTHIRA_METAL_SIMULATED_HOSTS: expected 0 or 1");
@@ -393,6 +417,37 @@ public:
             _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id, *_registry,
                                                      std::move(drivers));
         }
+        // The owning services (task 11): remote links where configured,
+        // simulated ones beside simulated hosts, none otherwise.
+        kythira::mtls::client_config cc;
+        cc.cert_path = _settings.tls_cert;
+        cc.key_path = _settings.tls_key;
+        cc.ca_path = _settings.tls_ca;
+        cc.plaintext = _settings.plaintext;
+        cc.timeout = std::chrono::milliseconds(10'000);
+        _link_client = std::make_unique<kythira::mtls::client>(cc);
+        for (const auto& [which, url] : _settings.service_endpoints) {
+            _links[which] =
+                std::make_unique<m::remote_host_service>(which, [this, url](std::string body) {
+                    return _link_client->request("POST", url, std::string(m::link_path),
+                                                 std::move(body), m::link_content_type,
+                                                 "kythira-metal");
+                });
+        }
+        if (_environment) {
+            _simulated_services = std::make_unique<m::simulated_services>();
+            _environment->play_services = false;
+        }
+        _service_agent = std::make_unique<m::service_agent>(
+            *_registry,
+            [this](m::owning_service which) -> m::host_service* {
+                if (auto it = _links.find(which); it != _links.end()) {
+                    return it->second.get();
+                }
+                return _simulated_services ? &_simulated_services->get(which) : nullptr;
+            },
+            m::service_agent_config{.actor = "services@" +
+                                             kythira::host_node_id_text(_settings.node_id)});
     }
 
     void start(sn::module_registry& registry) override {
@@ -492,6 +547,8 @@ public:
     /// The simulated hosts, when on (tests make them fail).
     [[nodiscard]] auto environment() -> m::simulated_environment* { return _environment.get(); }
     [[nodiscard]] auto fleet() -> m::simulated_fleet* { return _fleet.get(); }
+    /// The simulated owning services, beside simulated hosts.
+    [[nodiscard]] auto services() -> m::simulated_services* { return _simulated_services.get(); }
 
 private:
     auto handle(const kythira::https::request& req) -> kythira::https::response {
@@ -555,6 +612,8 @@ private:
         while (!_work_cv.wait_for(lock, _settings.workflow_interval,
                                   [this] { return !_working.load(); })) {
             if (!_registry->leads()) {
+                // Leading again later, it tells every service once more.
+                _service_agent->reset();
                 continue;
             }
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -568,6 +627,7 @@ private:
                 if (_environment) {
                     (void)_environment->tick(now);
                 }
+                (void)_service_agent->tick(now);
                 ++_passes;
             } catch (const std::exception& e) {
                 std::cerr << "metal: workflow pass failed: " << e.what() << std::endl;
@@ -599,6 +659,10 @@ private:
     std::unique_ptr<m::simulated_drivers> _drivers;
     std::unique_ptr<m::simulated_environment> _environment;
     std::unique_ptr<m::boot_agent> _agent;
+    std::unique_ptr<kythira::mtls::client> _link_client;
+    std::map<m::owning_service, std::unique_ptr<m::remote_host_service>> _links;
+    std::unique_ptr<m::simulated_services> _simulated_services;
+    std::unique_ptr<m::service_agent> _service_agent;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;
     bool _raft_running = false;

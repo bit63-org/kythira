@@ -444,6 +444,10 @@ enum class host_goal : std::uint8_t {
 
 /// The longest enrollment window (Requirement 6.3).
 inline constexpr std::int64_t max_enrollment_window_ms = 60LL * 60 * 1000;
+/// The EC2 scheduled events' deadline when a drain names none (Requirement
+/// 10.2), and the longest one it may name.
+inline constexpr std::int64_t default_drain_window_ms = 24LL * 3600 * 1000;
+inline constexpr std::int64_t max_drain_window_ms = 30LL * 24 * 3600 * 1000;
 
 /// One entry of a host's append-only history.
 struct host_event {
@@ -566,6 +570,12 @@ struct host_record {
     std::string rack;
     /// A storage `vm_host`'s service VMs (Requirement 17); empty for none.
     service_layout layout;
+    /// How the current goal drains the host (task 11, Requirement 10):
+    /// forced past the owning services' refusals (10.5), and the EC2
+    /// scheduled events' deadline after the drain begins (10.2; 0 for the
+    /// default). Set with a goal that leaves service.
+    bool drain_force = false;
+    std::int64_t drain_window_ms = 0;
 
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
 };
@@ -728,6 +738,11 @@ struct set_goal_command {
     std::uint64_t host_id = 0;
     host_goal goal = host_goal::none;
     std::uint64_t expected_version = 0;
+    /// Appended (task 11), decoded only when bytes remain: a goal that
+    /// leaves service drains forced, and with this EC2 deadline (0 for the
+    /// default of 24 hours).
+    bool force = false;
+    std::int64_t drain_window_ms = 0;
 
     friend auto operator==(const set_goal_command&, const set_goal_command&) -> bool = default;
 };
@@ -1036,6 +1051,7 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.str(c.mac);
             } else if constexpr (std::is_same_v<T, set_goal_command>) {
                 w.u64(c.host_id).u8(static_cast<std::uint8_t>(c.goal)).u64(c.expected_version);
+                w.boolean(c.force).i64(c.drain_window_ms);
             } else if constexpr (std::is_same_v<T, open_window_command>) {
                 w.u64(c.host_id).i64(c.duration_ms);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
@@ -1177,6 +1193,10 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.host_id = r.u64();
             c.goal = get_goal(r);
             c.expected_version = r.u64();
+            if (!r.rest().empty()) {
+                c.force = r.boolean();
+                c.drain_window_ms = r.i64();
+            }
             return c;
         }
         case 13: {
@@ -1499,7 +1519,8 @@ private:
     /// 2 added racks (task 2b): each host's rack after its events, and the
     /// rack section after the client tokens. Version 1 still restores.
     /// 3 added service layouts (task 18): each host's layout after its rack.
-    static constexpr std::uint8_t snapshot_version = 3;
+    /// 4 added drain options (task 11) after the layout.
+    static constexpr std::uint8_t snapshot_version = 4;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -1879,6 +1900,8 @@ private:
             (op.to == host_state::drained && h.goal == host_goal::drained) ||
             op.to == host_state::retired) {
             h.goal = host_goal::none;
+            h.drain_force = false;
+            h.drain_window_ms = 0;
         }
         if (op.to == host_state::checking || op.to == host_state::retired ||
             op.to == host_state::lost) {
@@ -1968,21 +1991,47 @@ private:
                                              " host cannot be given the goal " +
                                              std::string(to_string(op.goal)));
         }
+        const bool leaves = op.goal == host_goal::drained || op.goal == host_goal::retired ||
+                            op.goal == host_goal::reprovision;
+        if (!leaves && (op.force || op.drain_window_ms != 0)) {
+            return fail(registry_status::invalid_parameter,
+                        "Force and a drain deadline go with a goal that drains the host");
+        }
+        if (op.drain_window_ms < 0 || op.drain_window_ms > max_drain_window_ms) {
+            return fail(registry_status::invalid_parameter,
+                        "a drain deadline is at most 30 days after the drain begins");
+        }
+        // The options change with the goal, or with the same goal asked
+        // again (DrainHost with Force after a refusal).
+        const bool options = h.drain_force != op.force || h.drain_window_ms != op.drain_window_ms;
+        auto set_options = [&]() -> std::string {
+            h.drain_force = op.force;
+            h.drain_window_ms = op.drain_window_ms;
+            std::string d;
+            if (op.force) {
+                d += ", forced";
+            }
+            if (op.drain_window_ms != 0) {
+                d += ", deadline " + std::to_string(op.drain_window_ms / 60'000) + " min";
+            }
+            return d;
+        };
         if (h.state == host_state::failed && op.goal != host_goal::none) {
             // Asking again is the retry (Requirement 1.3): the engine
             // returns the host to where it failed from.
-            if (h.goal == op.goal && h.retry_pending) {
+            if (h.goal == op.goal && h.retry_pending && !options) {
                 auto r = host_result(h);
                 r.existing = true;
                 return r;
             }
             h.goal = op.goal;
             h.retry_pending = true;
+            const auto d = set_options();
             append_event(h, c, event_kind::goal, h.state, h.state,
-                         "goal " + std::string(to_string(op.goal)) + ", retry");
+                         "goal " + std::string(to_string(op.goal)) + d + ", retry");
             return host_result(h);
         }
-        if (h.goal == op.goal) {
+        if (h.goal == op.goal && !options) {
             auto r = host_result(h);
             r.existing = true;
             return r;
@@ -1991,8 +2040,9 @@ private:
         if (op.goal == host_goal::none) {
             h.retry_pending = false;
         }
+        const auto d = set_options();
         append_event(h, c, event_kind::goal, h.state, h.state,
-                     "goal " + std::string(to_string(op.goal)));
+                     "goal " + std::string(to_string(op.goal)) + d);
         return host_result(h);
     }
 
@@ -2431,6 +2481,7 @@ private:
         }
         w.str(h.rack);
         put(w, h.layout);
+        w.boolean(h.drain_force).i64(h.drain_window_ms);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2483,6 +2534,10 @@ private:
         }
         if (version >= 3) {
             h.layout = get_layout(r);
+        }
+        if (version >= 4) {
+            h.drain_force = r.boolean();
+            h.drain_window_ms = r.i64();
         }
         return h;
     }
