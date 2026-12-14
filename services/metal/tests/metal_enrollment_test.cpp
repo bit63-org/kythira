@@ -29,6 +29,7 @@
 
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/enrollment_issuer.hpp>
+#include <kythira/metal/service_vm_enrollment.hpp>
 #include <kythira/metal/simulated_tpm.hpp>
 
 #include <openssl/pem.h>
@@ -418,4 +419,235 @@ BOOST_AUTO_TEST_CASE(issuer_names_the_host) {
                           ca, {7, m::host_kind::linux_host, std::string(sw::csr_pem),
                                m::host_certificate_validity + std::chrono::seconds(1)}),
                       std::invalid_argument);
+}
+
+// ---- task 19b: S3 service VMs --------------------------------------------------
+
+// Requirement 17.5: an S3 service VM enrolls through hull's proxy to its
+// host's TPM, with its own AK, under the host's pinned firmware PCRs, its
+// image and provisioning PCRs and PCR 13 for the service VM image; its
+// certificate names the host and the service only; it renews; and a
+// different service VM image, a host CSR or a khold VM is refused.
+BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_through_the_hosts_tpm) {
+    m::simulated_tpm tpm;
+    tpm.extend(0, t2::bytes{'f', 'w'});
+    tpm.extend(7, t2::bytes{'s', 'b'});
+    tpm.extend(m::image_pcr, t2::bytes{'h', 'u', 'l', 'l'});
+    tpm.extend(m::extra_files_pcr, t2::bytes{'h', 'e', 'l', 'm'});
+    tpm.extend(m::extra_files_pcr, t2::bytes{'s', '3', 'v', 'm'});
+    const t2::bytes provisioning{'s', 'e', 'r', 'v', 'i', 'c', 'e', '-', 'v', 'm'};
+    tpm.extend(m::provisioning_pcr, provisioning);
+
+    // The host enrolls first and pins its firmware.
+    const m::registered_host host{42, m::host_kind::antikythera, m::ek_hash(tpm.ek_public())};
+    m::pcr_policy policy;
+    policy.image[m::image_pcr] = tpm.pcr(m::image_pcr);
+    policy.provisioning = m::provisioning_pcr_value(provisioning);
+    BOOST_TEST(!m::service_vm_policy(policy, tpm.pcr(m::extra_files_pcr)).ok());  // not pinned
+    auto begun = m::begin_tpm_enrollment(host, m::tpm2b_public(tpm.ek_public()),
+                                         m::tpm2b_public(tpm.ak_public()), policy, t0);
+    BOOST_REQUIRE(begun.ok());
+    auto v = m::finish_tpm_enrollment(begun->second, tpm.evidence(begun->first, 42), policy, t0);
+    BOOST_REQUIRE_MESSAGE(v.accepted(), v.failure);
+    policy.pinned = v.newly_pinned;
+
+    // The service VM's policy adds PCR 13 and pins nothing.
+    auto vm_policy = m::service_vm_policy(policy, tpm.pcr(m::extra_files_pcr));
+    BOOST_REQUIRE_MESSAGE(vm_policy.ok(), vm_policy.error());
+    BOOST_TEST(vm_policy->pin_on_first_boot.empty());
+    BOOST_TEST((vm_policy->selection() == std::vector<unsigned>{0, 2, 7, 11, 13, 15}));
+    BOOST_TEST(!m::service_vm_policy(policy, t2::bytes(31, 0)).ok());
+
+    // Its own AK, the host's EK.
+    tpm.new_attestation_key();
+    const auto vm_ak = m::tpm2b_public(tpm.ak_public());
+    BOOST_TEST(contains(m::begin_service_vm_enrollment(
+                            host, "khold", m::tpm2b_public(tpm.ek_public()), vm_ak, *vm_policy, t0)
+                            .error(),
+                        "cert_request"));
+    BOOST_TEST(contains(m::begin_service_vm_enrollment(
+                            host, "s3_storage", m::tpm2b_public(tpm.ek_public()), vm_ak, policy, t0)
+                            .error(),
+                        "must not pin"));
+    begun = m::begin_service_vm_enrollment(host, "s3_storage", m::tpm2b_public(tpm.ek_public()),
+                                           vm_ak, *vm_policy, t0);
+    BOOST_REQUIRE_MESSAGE(begun.ok(), begun.error());
+    BOOST_TEST(begun->second.service == "s3_storage");
+
+    // A CSR naming the host is refused: a service VM never gets the
+    // host's name.
+    auto as_host = tpm.evidence(begun->first, 42);
+    BOOST_TEST(!m::finish_tpm_enrollment(begun->second, as_host, *vm_policy, t0).accepted());
+    v = m::finish_tpm_enrollment(begun->second, tpm.evidence(begun->first, 42, "s3_storage"),
+                                 *vm_policy, t0);
+    BOOST_REQUIRE_MESSAGE(v.accepted(), v.failure);
+    BOOST_TEST(v.newly_pinned.empty());
+
+    // The certificate names the host and the service, nothing else.
+    raft::testing::certificate_authority ca;
+    auto pem = m::issue_host_certificate(
+        ca, {.host_id = 42,
+             .kind = m::host_kind::antikythera,
+             .csr_pem = tpm.evidence(begun->first, 42, "s3_storage").csr_pem,
+             .validity = m::host_certificate_validity,
+             .service = "s3_storage"});
+    BOOST_TEST((uri_sans(pem.certificate_pem) ==
+                std::vector<std::string>{"urn:kythira:metal:host:42:service:s3_storage"}));
+    BOOST_CHECK_THROW((void)m::issue_host_certificate(ca, {.host_id = 42,
+                                                           .kind = m::host_kind::antikythera,
+                                                           .csr_pem = as_host.csr_pem,
+                                                           .validity = m::host_certificate_validity,
+                                                           .service = "s3_storage"}),
+                      std::invalid_argument);
+    BOOST_CHECK_THROW((void)m::issue_host_certificate(
+                          ca, {.host_id = 42,
+                               .kind = m::host_kind::antikythera,
+                               .csr_pem = tpm.evidence(begun->first, 42, "s3_storage").csr_pem,
+                               .validity = m::host_certificate_validity,
+                               .service = {}}),
+                      std::invalid_argument);
+
+    // It renews with its recorded AK, like a host.
+    auto renew = m::begin_renewal(42, v.ak_public, *vm_policy, t0 + std::chrono::hours(120),
+                                  t2::os_random, "s3_storage");
+    BOOST_REQUIRE(renew.ok());
+    v = m::finish_tpm_enrollment(renew->second, tpm.evidence(renew->first, 42, "s3_storage"),
+                                 *vm_policy, t0 + std::chrono::hours(120));
+    BOOST_REQUIRE_MESSAGE(v.accepted(), v.failure);
+
+    // Another service VM image: PCR 13 no longer matches.
+    tpm.extend(m::extra_files_pcr, t2::bytes{'e', 'v', 'i', 'l'});
+    renew = m::begin_renewal(42, v.ak_public, *vm_policy, t0 + std::chrono::hours(130),
+                             t2::os_random, "s3_storage");
+    v = m::finish_tpm_enrollment(renew->second, tpm.evidence(renew->first, 42, "s3_storage"),
+                                 *vm_policy, t0 + std::chrono::hours(130));
+    BOOST_TEST(!v.accepted());
+    BOOST_REQUIRE(v.mismatches.size() == 1U);
+    BOOST_TEST(v.mismatches[0].pcr == m::extra_files_pcr);
+}
+
+// The JSON wire names the service, and refuses one that does not enroll
+// here.
+BOOST_AUTO_TEST_CASE(the_wire_names_the_service) {
+    const m::begin_request b{
+        .host_id = 9, .ek_public = {1, 2}, .ak_public = {3, 4}, .service = "s3_storage"};
+    auto d = m::decode_begin_request(m::encode_begin_request(b));
+    BOOST_REQUIRE_MESSAGE(d.ok(), d.error());
+    BOOST_TEST(d->service == "s3_storage");
+    BOOST_TEST(
+        m::decode_begin_request(m::encode_begin_request({9, {1}, {2}, {}}))->service.empty());
+    BOOST_TEST(!m::decode_begin_request(R"({"host_id":9,"ek_public":"AQ==","ak_public":"Ag==",)"
+                                        R"("service":"khold"})")
+                    .ok());
+    m::tpm_evidence e;
+    e.quote_attest = {1};
+    e.quote_signature = {1};
+    e.key_public = {1};
+    e.certify_attest = {1};
+    e.certify_signature = {1};
+    e.csr_pem = "x";
+    auto f = m::decode_finish_request(m::encode_finish_request(9, e, "s3_storage"));
+    BOOST_REQUIRE_MESSAGE(f.ok(), f.error());
+    BOOST_TEST(f->service == "s3_storage");
+}
+
+namespace {
+
+/// A registry with a boot node, a hull image and a storage vm_host running
+/// a khold and an S3 service VM.
+struct service_vm_world {
+    m::local_registry registry;
+    std::int64_t now = 1'000'000;
+    std::uint64_t id = 0;
+
+    service_vm_world() {
+        put(m::put_boot_node_command{
+            .id = "bn-1", .certificate_fingerprint = m::bytes(32, 1), .address = "boot.lan"});
+        const auto image = put(m::put_image_command{.name = "hull-1",
+                                                    .role = m::host_role::vm_host,
+                                                    .kind = m::host_kind::antikythera,
+                                                    .s3_bucket = "images",
+                                                    .s3_key = "hull-1.efi",
+                                                    .digest = m::bytes(32, 9),
+                                                    .pcr11 = m::bytes(32, 0x11)})
+                               .id;
+        m::register_host_command c;
+        c.cls = m::host_class::storage;
+        c.role = m::host_role::vm_host;
+        c.kind = m::host_kind::antikythera;
+        c.identity = {.ek_hash = m::bytes(32, 7), .macs = {"02:00:00:00:0e:09"}, .serial = "R740"};
+        c.power.driver = m::power_driver::simulated;
+        c.boot_node = "bn-1";
+        c.image_id = image;
+        c.layout = {.vms = {{.service = m::service_kind::khold,
+                             .drives = {"A"},
+                             .cpus = "8",
+                             .memory_mib = 4096,
+                             .net = "vf 0000:41:00.0/3"},
+                            {.service = m::service_kind::s3_storage,
+                             .drives = {"B"},
+                             .cpus = "9",
+                             .memory_mib = 4096,
+                             .net = "vf 0000:41:00.0/4"}},
+                    .mixed = false};
+        id = put(c).id;
+    }
+
+    auto put(m::registry_operation op) -> m::registry_result {
+        auto r = registry.propose({.now_ms = ++now, .actor = "operator", .op = std::move(op)});
+        BOOST_TEST_REQUIRE(r.has_value());
+        BOOST_TEST_REQUIRE(r->ok(), r->detail);
+        return *r;
+    }
+
+    auto move(m::host_state from, m::host_state to, std::string serial = {}) -> void {
+        m::transition_command t{.host_id = id, .from = from, .to = to, .reason = "test"};
+        if (!serial.empty()) {
+            t.certificate_serial = std::move(serial);
+            t.pinned_pcrs = {{0, m::bytes(32, 0)}, {2, m::bytes(32, 2)}, {7, m::bytes(32, 7)}};
+        }
+        put(t);
+    }
+
+    auto policy(m::service_kind s) -> t2::decoded<m::pcr_policy> {
+        std::optional<t2::decoded<m::pcr_policy>> out;
+        BOOST_TEST_REQUIRE(registry.read([&](const m::registry_state_machine<>& sm) {
+            out = m::service_vm_pcr_policy(sm, id, s, m::bytes(32, 0x13));
+        }));
+        return *out;
+    }
+};
+
+}  // namespace
+
+// Requirements 8.5, 17.5: the registry admits an S3 service VM only once
+// its host has enrolled in this boot and runs one, never a khold VM, and
+// builds its policy from the host's image, pins and provisioning file.
+BOOST_AUTO_TEST_CASE(the_registry_admits_a_service_vm_after_its_host) {
+    using enum m::host_state;
+    service_vm_world w;
+    BOOST_TEST(contains(w.policy(m::service_kind::s3_storage).error(), "has not enrolled"));
+    w.move(registered, discovered);
+    w.move(discovered, booting);
+    w.move(booting, enrolling);
+    // While the host itself enrolls, its service VMs may not: the PCRs
+    // cannot tell them apart, the order does.
+    BOOST_TEST(contains(w.policy(m::service_kind::s3_storage).error(), "has not enrolled"));
+    w.move(enrolling, checking, "0a");
+    auto p = w.policy(m::service_kind::s3_storage);
+    BOOST_REQUIRE_MESSAGE(p.ok(), p.error());
+    BOOST_TEST((p->image.at(m::image_pcr) == m::bytes(32, 0x11)));
+    BOOST_TEST((p->image.at(m::extra_files_pcr) == m::bytes(32, 0x13)));
+    BOOST_TEST(p->pinned.size() == 3U);
+    BOOST_TEST(p->provisioning.has_value());
+    BOOST_TEST(contains(w.policy(m::service_kind::khold).error(), "cert_request"));
+
+    // A layout without S3 admits no S3 VM.
+    m::host_record h;
+    BOOST_TEST_REQUIRE(
+        w.registry.read([&](const m::registry_state_machine<>& sm) { h = *sm.host(w.id); }));
+    h.layout.vms.pop_back();
+    BOOST_TEST(contains(m::service_vm_enrollment_fault(h, m::service_kind::s3_storage).value_or(""),
+                        "runs no s3_storage"));
+    BOOST_TEST(m::service_vm_registered_host(h).ek_hash == m::bytes(32, 7));
 }
