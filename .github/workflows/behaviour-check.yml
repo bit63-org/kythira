@@ -1,0 +1,190 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Behaviour check (throwaway)
+
+# .kiro/specs/heavy-translation-unit-split/ task 7 (Requirement 5): every
+# daemon the splits touched accepts the same options and prints the same
+# output, and the set of ctest names is unchanged. Builds the daemons at the
+# commit before the first split (e7581ea, the inventory's docs commit) and
+# at this branch's own commit, runs `--help` and the no-argument usage
+# error of each, lists `ctest -N`, and diffs the two. Lives on a scratch
+# branch only and never reaches main.
+
+on:
+  push:
+    branches: [claude/project-thread-ex17yb-behaviour-check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: behaviour-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DAEMONS: >-
+    ca_cluster_node redis_gateway_node iam_node kinesis_gateway_node
+    sns_node metal_node sqs_node hsm_node kythira_node
+
+jobs:
+  side:
+    name: ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+        include:
+          - side: before
+            ref: e7581eafc3307d20f5cff489893af9b6139c3fc7
+          - side: after
+            ref: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Swap headroom
+        uses: ./.github/actions/hosted-swap
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for _ in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 g++-13 g++-14 clang-18 cmake ninja-build libfiu-dev ccache \
+                 autoconf autoconf-archive automake libtool mold time \
+                 python3-jwt python3-cryptography; then
+              exit 0
+            fi
+            sleep 30
+          done
+          exit 1
+
+      - name: Install kconfiglib
+        run: |
+          pip3 install --user -r scripts/kconfig/requirements.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: x64-linux
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      - name: Restore vcpkg packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-clang++-18-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        env:
+          VCPKG_DEFAULT_TRIPLET: x64-linux
+          CC: clang-18
+          CXX: clang++-18
+          LDFLAGS: -Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state
+        run: |
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet x64-linux --no-print-usage --x-feature=edhoc
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DKYTHIRA_DEFAULT_FUTURE_BACKEND=folly \
+            -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=none \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/vcpkg_installed/x64-linux"
+
+      - name: ctest -N
+        run: |
+          mkdir -p out
+          # Test names only, sorted, so ordering changes are not reported.
+          ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | sort > out/ctest-names.txt
+          wc -l out/ctest-names.txt
+
+      - name: Build the daemons
+        run: |
+          # Every daemon target this tree defines; a missing one is recorded,
+          # not fatal, so the diff shows it.
+          targets=""
+          for t in $DAEMONS; do
+            if ninja -C build -t targets all | grep -q "^$t:"; then
+              targets="$targets $t"
+            else
+              echo "$t" >> out/missing-targets.txt
+            fi
+          done
+          cmake --build build -j3 --target $targets
+
+      - name: Help and usage output
+        run: |
+          for t in $DAEMONS; do
+            bin=$(find build -maxdepth 4 -type f -name "$t" -perm -u+x | head -1)
+            [ -n "$bin" ] || { echo "no binary: $t" > "out/$t.help"; continue; }
+            for args in --help ""; do
+              name=$([ -n "$args" ] && echo help || echo noargs)
+              # stdin closed and a timeout, in case a daemon starts serving
+              # without arguments; versions normalised since the commits
+              # differ.
+              { timeout 20 "$bin" $args < /dev/null 2>&1; echo "exit=$?"; } \
+                | sed -E 's/[0-9]+\.[0-9]+\.[0-9]+\+[^ )"]*/VERSION/g' \
+                > "out/$t.$name"
+            done
+          done
+          ls -la out
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-${{ matrix.side }}
+          path: out/
+          retention-days: 30
+
+  diff:
+    needs: side
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: art
+          pattern: behaviour-*
+      - name: Diff
+        run: |
+          cd art
+          for f in behaviour-before/*; do
+            n=$(basename "$f")
+            echo "=== $n: $(wc -l < "$f") lines before, $(wc -l < "behaviour-after/$n" 2>/dev/null || echo missing) after"
+          done
+          echo "=== full diff"
+          if diff -ru behaviour-before behaviour-after; then
+            echo "RESULT: IDENTICAL"
+          else
+            echo "RESULT: DIFFERENT"
+          fi
+          echo "=== help output sample"
+          head -n 5 behaviour-after/*.help
