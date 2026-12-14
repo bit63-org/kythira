@@ -615,6 +615,14 @@ jobs:
           # one such clang++-18 unit unnamed).
           scripts/oci-build-cache/sccache_misses.py \
             "${{ runner.temp }}/sccache-server.log" build/compile_commands.json
+          # The per-TU compile budget (.kiro/specs/heavy-translation-unit-
+          # split/ Requirement 2): every miss that took over 120 s, to the
+          # summary, with one warning annotation. Never fails the step.
+          scripts/report-slow-tus.py build/.ninja_log \
+            --sccache-log "${{ runner.temp }}/sccache-server.log" \
+            --compile-commands build/compile_commands.json \
+            --title "Slow translation units — ${{ matrix.compiler }} ${{ matrix.arch_label }}" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Test
         id: test
@@ -4120,6 +4128,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           sccache --show-stats
+          # As in build-and-test. This leg keeps no sccache server log, so
+          # every compile edge over the budget is listed (a hit takes
+          # seconds, so in practice those are compiles).
+          scripts/report-slow-tus.py build/.ninja_log \
+            --compile-commands build/compile_commands.json \
+            --title "Slow translation units — ${{ matrix.backend }} backend" \
+            --summary "$GITHUB_STEP_SUMMARY"
       # Same selection as build-and-test's own Test step -- the whole registered
       # suite minus the label classes that job also excludes -- so this leg and
       # the folly legs differ in exactly one variable, the backend. Anything
@@ -4321,6 +4336,10 @@ jobs:
         run: python3 scripts/tests/test_check_duplicate_raft_bundles.py -v
       - name: No test copies a canonical Raft bundle (warning only)
         run: python3 scripts/check_duplicate_raft_bundles.py
+      # The slow-TU report the Build & Test legs run after their build
+      # (.kiro/specs/heavy-translation-unit-split/ task 6).
+      - name: Slow-TU report passes its tests
+        run: python3 scripts/tests/test_report_slow_tus.py -v
       # .kiro/specs/az-cold-start/ Requirements 1 and 14.5: the cold-start
       # dependency graph has no cycle and no tier inversion, every module
       # declares its needs in services/<m>/cold_start.yaml and agrees with

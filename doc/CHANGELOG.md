@@ -32,6 +32,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   same host types as the shared `fabric_redis_kv` and `fabric_redis_txn`
   test bundles and now link their one compiled copy; locally the
   integration test's compile fell from 219 s to 137 s (task 5, complete).
+- **CI lists the translation units over the compile budget.** Each
+  Build & Test and Full suite leg now ends its sccache statistics with
+  `scripts/report-slow-tus.py`: every compile that missed the cache and
+  took longer than 120 s, slowest first, in the job summary, plus one
+  warning annotation. It never fails the job (task 6).
 
 ### What Changed (December 13, 2026)
 
