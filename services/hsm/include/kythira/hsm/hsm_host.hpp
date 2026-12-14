@@ -102,6 +102,10 @@ template<typename NodeId> struct forward_reply {
         not_leader,
         /// The request failed and may or may not have taken effect.
         unavailable,
+        /// The request never left this node (the leader's name did not
+        /// resolve yet, or the dial or the TLS handshake failed): nothing
+        /// was submitted, so it is safe to try again. Never on the wire.
+        unreached,
     };
     status result = status::unavailable;
     /// The state machine's reply to a proposal.
@@ -754,6 +758,8 @@ private:
             if (r.result == reply_type::status::unavailable) {
                 return unexpected(CKR_DEVICE_ERROR);
             }
+            // not_leader or unreached: nothing went in, so ask again once
+            // this replica's view of the leader (or its resolver) moved on.
         }
         return unexpected(CKR_DEVICE_ERROR);
     }
@@ -789,7 +795,8 @@ private:
             if (r.result == reply_type::status::unavailable) {
                 return unexpected(CKR_DEVICE_ERROR);
             }
-            if (r.result == reply_type::status::not_leader) {
+            if (r.result == reply_type::status::not_leader ||
+                r.result == reply_type::status::unreached) {
                 continue;
             }
             // Caught up once this replica has applied the leader's index.

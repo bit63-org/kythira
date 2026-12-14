@@ -394,8 +394,20 @@ public:
 private:
     [[nodiscard]] auto post(std::string_view base_url, const std::string& target,
                             std::string body) const -> forward_reply<std::string> {
-        const auto res = _client.request("POST", base_url, target, std::move(body),
-                                         "application/octet-stream", "kythira-hsm-peer");
+        const auto attempt =
+            _client.attempt_request("POST", base_url, target, std::move(body),
+                                    "application/octet-stream", "kythira-hsm-peer");
+        const auto& res = attempt.answer;
+        if (!res && !attempt.may_have_arrived) {
+            // Not a byte of it was written. A just-started member hits
+            // this on its first forward: the bounded resolver fails every
+            // caller but the one that started a cold name's lookup, so the
+            // new leader's name is briefly unknown. Answering `unavailable`
+            // here made the member give up on a proposal that never left.
+            forward_reply<std::string> out;
+            out.result = forward_reply<std::string>::status::unreached;
+            return out;
+        }
         if (!res || res->first != 200) {
             return {};
         }

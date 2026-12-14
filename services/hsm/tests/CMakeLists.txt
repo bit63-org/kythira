@@ -112,6 +112,7 @@ set_tests_properties(hsm_store_move_test PROPERTIES
 # (wire format, membership, refusals before the host is asked) and the
 # operator API.
 kythira_hsm_test(hsm_peer_test hsm_peer_test.cpp)
+target_link_libraries(hsm_peer_test PRIVATE kythira_test_support)  # test_ports.hpp
 set_tests_properties(hsm_peer_test PROPERTIES
     LABELS "unit;hsm;hsm-module" TIMEOUT 120)
 # The blocking HTTPS clients (mtls_https_client.hpp, https_peer_client.hpp)

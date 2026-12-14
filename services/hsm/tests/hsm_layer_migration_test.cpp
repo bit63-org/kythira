@@ -169,9 +169,13 @@ public:
     /// Crypto: `slot` (a crypto-only node) admitted to the crypto member
     /// list and unsealed by the operators.
     void crypto_in(std::size_t slot) {
-        const auto r =
-            admin(any_admin(), "PUT", "/v1/crypto-members/" + escaped(at(slot).identity));
-        BOOST_REQUIRE((r && r->status == 200));
+        const auto via = any_admin();
+        const auto r = admin(via, "PUT", "/v1/crypto-members/" + escaped(at(slot).identity));
+        BOOST_REQUIRE_MESSAGE(
+            (r && r->status == 200),
+            "admit node " << slot + 1 << " via node " << via + 1 << ": "
+                          << (r ? std::to_string(r->status) + " " + boost::json::serialize(r->body)
+                                : std::string("no answer")));
         if (!running(slot)) {
             start(slot);
             BOOST_REQUIRE(t::eventually([&] { return ready(slot); }, 60s));
