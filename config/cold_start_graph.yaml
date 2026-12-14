@@ -154,6 +154,30 @@ components:
       the boot layer's images
     needs: [helm, kms, ca]
 
+  # Service VMs on storage vm_hosts (metal-host-lifecycle Requirement 17.10):
+  # the same storage nodes in a VM hull starts from the host's LKG set, with
+  # the tier of their service. az-cold-start task 19 adds the check rules
+  # for a tier-0 service VM.
+  khold_service_vm:
+    tier: 1
+    restart: local
+    planned: true
+    description: >-
+      khold storage node in a service VM on a storage vm_host; hull starts
+      it from the host's LKG set, it talks to helm over vsock as a khold
+      storage board does
+    needs: [hull, helm, kms, ca, ec2_fleet]
+
+  s3_service_vm:
+    tier: 1
+    restart: local
+    planned: true
+    description: >-
+      S3 storage node in a service VM on a storage vm_host; hull starts it
+      from the host's LKG set and its certificate renews through hull's
+      TPM proxy
+    needs: [hull, kms, ca]
+
   # ---- tier 2: the rest of the control plane -------------------------------
 
   s3:
