@@ -22,6 +22,7 @@ inline constexpr std::uint64_t volume_id = 0x5601;
 inline constexpr std::uint64_t lineage_id = 0x5602;
 inline constexpr std::uint64_t first_group_id = 100;
 inline constexpr std::uint64_t attachment_id = 0xA77;
+inline constexpr std::uint64_t attachment_server = 1;  // the compute server attached
 inline constexpr std::uint32_t generation = 4;
 inline constexpr std::uint16_t port = 3260;
 inline constexpr std::uint32_t member_deadline_ms = 1000;
@@ -65,7 +66,7 @@ inline auto layout(std::uint64_t epoch, std::uint64_t capacity_blocks, std::uint
         };
         l.groups.push_back(sg);
     }
-    l.attachments = {{attachment_id, 1, generation, proto::AttachMode::rw}};
+    l.attachments = {{attachment_id, attachment_server, generation, proto::AttachMode::rw}};
     return l;
 }
 

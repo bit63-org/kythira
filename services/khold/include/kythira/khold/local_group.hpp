@@ -1,0 +1,471 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// A stripe group as the gateway function on the same node reaches it
+// (.kiro/specs/khold-block-service/ task 9; design "Gateway and the
+// co-located path"; Requirement 14.2).
+//
+// LocalGroup is the in-process interface: the gateway hands it one part
+// (a request already inside one stripe unit of this group) and gets the
+// answer back through a callback, with no extra hop. RaftLocalGroup is the
+// implementation over a Raft node and its StripeGroup, and carries the
+// leader's duties the data path depends on:
+//
+//   - writes, zeroes and hydrate writes become log commands; the answer
+//     is `ok` at commit, `io_suspended` when the proposal's outcome is
+//     unknown (it may still commit, so the initiator resends);
+//   - a read confirms leadership (`read_state`: the lease when the group
+//     holds one, else a ReadIndex round), waits out overlapping
+//     uncommitted writes, reads, and answers only if this node still
+//     leads in the same term, since another leader's entries could
+//     otherwise have reached the store meanwhile;
+//   - after an election, and whenever a member reports suspect ranges,
+//     the leader reconciles them before serving reads there: its own
+//     known-good content goes into the log as `reconcile` commands, and
+//     its own suspect blocks are copied from an up-to-date data member
+//     through `PeerCopy` (the node fetches them; task 13).
+//
+// Threading: every member function runs on the owner's driving thread.
+// Raft futures complete on other threads; their callbacks hand their work
+// to `Post`, which must queue it for that thread and must stay callable
+// (dropping the work if the owner is gone) until every future settles.
+// The queued work holds only a weak reference to the group.
+
+#include "kythira/khold/group_command.hpp"
+#include "kythira/khold/khold_proto.hpp"
+#include "kythira/khold/stripe_group.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace kythira::khold {
+
+// Who leads the group as this member sees it.
+struct Leadership {
+    bool leading{false};
+    std::uint64_t term{0};
+    std::uint64_t leader_server{0};  // 0: unknown
+};
+
+// One part of a request: a header naming a range inside one stripe unit of
+// the group, and for writes its blocks and their CRCs.
+struct Part {
+    proto::HoldV2Header header;
+    std::vector<std::byte> data;
+    std::vector<std::uint32_t> crcs;
+};
+
+struct PartResult {
+    proto::HoldV2Status status{proto::HoldV2Status::ok};
+    std::uint64_t term{0};  // the term the answer was given in
+    std::vector<std::byte> data;
+    std::vector<std::uint32_t> crcs;
+};
+
+using PartDone = std::function<void(PartResult)>;
+
+class LocalGroup {
+public:
+    LocalGroup() = default;
+    LocalGroup(const LocalGroup&) = delete;
+    LocalGroup(LocalGroup&&) = delete;
+    auto operator=(const LocalGroup&) -> LocalGroup& = delete;
+    auto operator=(LocalGroup&&) -> LocalGroup& = delete;
+    virtual ~LocalGroup() = default;
+
+    [[nodiscard]] virtual auto group_id() const -> std::uint64_t = 0;
+    // The layout this member has applied; nullopt before the first.
+    [[nodiscard]] virtual auto layout() const -> std::optional<proto::VolumeLayout> = 0;
+    [[nodiscard]] virtual auto leadership() const -> Leadership = 0;
+    // Serves one part. `done` runs exactly once, on the driving thread,
+    // possibly before serve returns.
+    virtual auto serve(Part part, PartDone done) -> void = 0;
+    // One turn of the driving loop: leader duties, waiting reads.
+    virtual auto tick() -> void = 0;
+};
+
+// The CRC32C of each block of `data`, as BlockData carries them.
+[[nodiscard]] inline auto block_crcs(std::span<const std::byte> data, std::uint32_t block_size)
+    -> std::vector<std::uint32_t> {
+    std::vector<std::uint32_t> out;
+    out.reserve(data.size() / block_size);
+    for (std::size_t at = 0; at + block_size <= data.size(); at += block_size) {
+        out.push_back(ak::crc32c::of(data.subspan(at, block_size)));
+    }
+    return out;
+}
+
+// Fetches a reconcile command carrying a data member's content of `range`
+// (StripeGroup::copy_out on a member whose log matches the leader's), or
+// nullopt if no such member can supply it now. `done` may run on any
+// thread; RaftLocalGroup posts it.
+using PeerCopy =
+    std::function<void(BlockRange range, std::function<void(std::optional<GroupCommand>)> done)>;
+using Post = std::function<void(std::function<void()>)>;
+
+struct RaftLocalGroupOptions {
+    // How long a proposal or a leadership check may take before the part
+    // answers `io_suspended` (writes) or `not_leader` (reads).
+    std::chrono::milliseconds attempt_timeout{std::chrono::milliseconds{1000}};
+    // Between reconcile rounds that left blocks waiting for a peer.
+    std::chrono::milliseconds reconcile_retry{std::chrono::milliseconds{50}};
+};
+
+// `Node` is a kythira::node whose state machine is StripeGroupStateMachine
+// and whose append sink is StripeGroupSink over the same StripeGroup. The
+// owner keeps the node alive while this object lives.
+template<typename Node>
+class RaftLocalGroup final : public LocalGroup,
+                             public std::enable_shared_from_this<RaftLocalGroup<Node>> {
+public:
+    using clock = std::chrono::steady_clock;
+
+    RaftLocalGroup(Node& node, std::shared_ptr<StripeGroup> group, Post post, PeerCopy peer_copy,
+                   RaftLocalGroupOptions options = {})
+        : _node{node},
+          _group{std::move(group)},
+          _post{std::move(post)},
+          _peer_copy{std::move(peer_copy)},
+          _options{options} {}
+
+    [[nodiscard]] auto group_id() const -> std::uint64_t override { return _group->group_id(); }
+    [[nodiscard]] auto layout() const -> std::optional<proto::VolumeLayout> override {
+        return _group->layout();
+    }
+    [[nodiscard]] auto leadership() const -> Leadership override {
+        Leadership l;
+        l.leading = _node.is_leader() && !_group->is_witness();
+        l.term = _node.get_current_term();
+        if (l.leading) {
+            l.leader_server = _node.get_node_id();
+        } else if (const auto k = _node.known_leader()) {
+            l.leader_server = *k;
+        }
+        return l;
+    }
+    [[nodiscard]] auto group() const -> const std::shared_ptr<StripeGroup>& { return _group; }
+
+    // This leader has reconciled everything it found in its current term.
+    [[nodiscard]] auto settled() const -> bool {
+        return !_reconciling && _reconciled_term == _node.get_current_term();
+    }
+
+    // A member reported suspect ranges (task 13's node relays them): the
+    // leader reconciles them on its next turn.
+    auto report_member_suspect(std::span<const BlockRange> ranges) -> void {
+        if (ranges.empty()) {
+            return;
+        }
+        _group->add_member_suspect(ranges);
+        _member_reported = true;
+    }
+
+    auto serve(Part part, PartDone done) -> void override {
+        const auto& h = part.header;
+        const auto term = _node.get_current_term();
+        const auto answer = [&](proto::HoldV2Status s) { done(PartResult{s, term, {}, {}}); };
+        if (!_node.is_leader() || _group->is_witness()) {
+            answer(proto::HoldV2Status::not_leader);
+            return;
+        }
+        const bool changes = h.opcode != proto::HoldV2Opcode::read;
+        const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation,
+                                            changes ? Access::write : Access::read);
+        if (admitted != proto::HoldV2Status::ok) {
+            answer(admitted);
+            return;
+        }
+        const auto geo = _group->geometry();
+        const auto col = geo ? geo->to_column(h.lba, h.blocks) : std::nullopt;
+        if (!col) {
+            answer(proto::HoldV2Status::range);
+            return;
+        }
+        const auto bytes = std::uint64_t{h.blocks} * _group->block_size();
+        if (_group->qos_admit(clock::now(), bytes)) {
+            answer(proto::HoldV2Status::throttled);
+            return;
+        }
+        switch (h.opcode) {
+            case proto::HoldV2Opcode::read:
+                start_read(h, *col, term, std::move(done));
+                return;
+            case proto::HoldV2Opcode::write:
+            case proto::HoldV2Opcode::write_zeroes:
+            case proto::HoldV2Opcode::discard:
+                break;
+            default:
+                answer(proto::HoldV2Status::bad_request);
+                return;
+        }
+        GroupCommand c;
+        c.lba = *col;
+        c.blocks = h.blocks;
+        c.generation = h.generation;
+        c.epoch = h.epoch;
+        c.attachment_id = h.attachment_id;
+        if (h.opcode == proto::HoldV2Opcode::write) {
+            if (part.data.size() != bytes || part.crcs.size() != h.blocks ||
+                block_crcs(part.data, _group->block_size()) != part.crcs) {
+                answer(proto::HoldV2Status::checksum);
+                return;
+            }
+            if (!_group->check_space(*col, h.blocks)) {
+                answer(proto::HoldV2Status::no_space);
+                return;
+            }
+            const bool hydrate = (h.flags & proto::hold_flags::hydrate) != 0;
+            c.kind = hydrate ? CommandKind::hydrate : CommandKind::write;
+            c.crcs = std::move(part.crcs);
+            c.payload = std::move(part.data);
+        } else {
+            c.kind = CommandKind::zero;  // the store punches whole fs blocks
+        }
+        _node.submit_command(encode_command(c), _options.attempt_timeout)
+            .thenValue([post = _post, self = this->weak_from_this(), done, term](auto&&) {
+                post([self, done, term] {
+                    if (self.lock()) {
+                        done(PartResult{proto::HoldV2Status::ok, term, {}, {}});
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this(), done,
+                        term](const std::exception_ptr&) {
+                // Proposed, outcome unknown: it may still commit.
+                post([self, done, term] {
+                    if (self.lock()) {
+                        done(PartResult{proto::HoldV2Status::io_suspended, term, {}, {}});
+                    }
+                });
+            })
+            .detach();
+    }
+
+    auto tick() -> void override {
+        // Waiting reads first: an apply may have released them.
+        auto waiting = std::move(_waiting);
+        _waiting.clear();
+        for (auto& w : waiting) {
+            finish_read(std::move(w));
+        }
+        if (_node.is_leader() && !_group->is_witness()) {
+            lead();
+        }
+    }
+
+private:
+    struct Read {
+        proto::HoldV2Header header;
+        std::uint64_t column_lba{0};
+        std::uint64_t term{0};
+        clock::time_point deadline{};
+        PartDone done;
+    };
+
+    auto start_read(const proto::HoldV2Header& h, std::uint64_t col, std::uint64_t term,
+                    PartDone done) -> void {
+        Read r{h, col, term, clock::now() + _options.attempt_timeout, std::move(done)};
+        auto shared = std::make_shared<Read>(std::move(r));
+        _node.read_state(_options.attempt_timeout)
+            .thenValue([post = _post, self = this->weak_from_this(), shared](auto&&) {
+                post([self, shared] {
+                    if (auto s = self.lock()) {
+                        s->finish_read(std::move(*shared));
+                    }
+                });
+            })
+            .thenError(
+                [post = _post, self = this->weak_from_this(), shared](const std::exception_ptr&) {
+                    post([self, shared] {
+                        if (self.lock()) {
+                            shared->done(
+                                PartResult{proto::HoldV2Status::not_leader, shared->term, {}, {}});
+                        }
+                    });
+                })
+            .detach();
+    }
+
+    [[nodiscard]] auto zero_crc() -> std::uint32_t {
+        if (!_zero_crc) {
+            const std::vector<std::byte> zeros(_group->block_size(), std::byte{0});
+            _zero_crc = ak::crc32c::of(zeros);
+        }
+        return *_zero_crc;
+    }
+
+    [[nodiscard]] auto still_leading(std::uint64_t term) const -> bool {
+        return _node.is_leader() && _node.get_current_term() == term;
+    }
+
+    // Leadership confirmed at `r.term`: wait out overlapping uncommitted
+    // writes, read, and answer only if this node still leads in that term.
+    auto finish_read(Read r) -> void {
+        const auto answer = [&](proto::HoldV2Status s) { r.done(PartResult{s, r.term, {}, {}}); };
+        if (!still_leading(r.term)) {
+            answer(proto::HoldV2Status::not_leader);
+            return;
+        }
+        const auto& h = r.header;
+        const auto gate = _group->read_gate(r.column_lba, h.blocks);
+        if (gate.status != proto::HoldV2Status::ok) {
+            answer(gate.status);
+            return;
+        }
+        if (gate.wait_for_index != 0 && _group->apply_mark() < gate.wait_for_index) {
+            if (clock::now() > r.deadline) {
+                answer(proto::HoldV2Status::io_suspended);
+                return;
+            }
+            _waiting.push_back(std::move(r));
+            return;
+        }
+        PartResult out{proto::HoldV2Status::ok, r.term, {}, {}};
+        out.data.resize(std::size_t{h.blocks} * _group->block_size());
+        out.crcs.resize(h.blocks);
+        auto bad = _group->read(r.column_lba, out.data, out.crcs);
+        if (!bad || !bad->empty()) {
+            answer(proto::HoldV2Status::checksum);
+            return;
+        }
+        // The store gives a never-written block CRC 0; the wire carries the
+        // CRC32C of its zeros.
+        const auto bs = _group->block_size();
+        for (std::size_t i = 0; i < out.crcs.size(); ++i) {
+            if (out.crcs[i] == 0) {
+                const auto block = std::span{out.data}.subspan(i * bs, bs);
+                if (std::ranges::all_of(block, [](std::byte b) { return b == std::byte{0}; })) {
+                    out.crcs[i] = zero_crc();
+                }
+            }
+        }
+        if (!still_leading(r.term)) {
+            answer(proto::HoldV2Status::not_leader);
+            return;
+        }
+        r.done(std::move(out));
+    }
+
+    // After an election, and whenever a member reports suspect ranges: the
+    // leader reconciles them, copying its own suspect blocks from an
+    // up-to-date data member. Until every block is settled, reads there
+    // answer `repairing`.
+    auto lead() -> void {
+        const auto term = _node.get_current_term();
+        const auto now = clock::now();
+        if (_reconciling || now < _next_reconcile) {
+            return;
+        }
+        const bool reported = std::exchange(_member_reported, false);
+        if (_reconciled_term == term && !reported && _group->suspect().empty()) {
+            return;
+        }
+        auto plan = _group->begin_reconcile();
+        if (!plan) {
+            return;  // a failed store: task 10 hands leadership over
+        }
+        _next_reconcile = now + _options.reconcile_retry;
+        _reconciling = true;
+        auto round = std::make_shared<Round>();
+        round->term = term;
+        round->outstanding = 1;  // this call; each submit and fetch adds one
+        for (const auto& cmd : plan->commands) {
+            submit_reconcile(round, cmd);
+        }
+        for (const auto& r : plan->needs_peer) {
+            for (auto at = r.lba; at < r.end(); ++at) {
+                if (!_peer_copy) {
+                    round->complete = false;
+                    continue;
+                }
+                ++round->outstanding;
+                _peer_copy({at, 1}, [post = _post, self = this->weak_from_this(),
+                                     round](std::optional<GroupCommand> c) {
+                    post([self, round, c = std::move(c)] {
+                        auto s = self.lock();
+                        if (!s) {
+                            return;
+                        }
+                        if (c && s->still_leading(round->term)) {
+                            s->submit_reconcile(round, *c);
+                        } else {
+                            round->complete = false;
+                        }
+                        s->settle(round);
+                    });
+                });
+            }
+        }
+        settle(round);
+    }
+
+    struct Round {
+        std::uint64_t term{0};
+        std::size_t outstanding{0};
+        bool complete{true};
+    };
+
+    auto submit_reconcile(const std::shared_ptr<Round>& round, const GroupCommand& cmd) -> void {
+        ++round->outstanding;
+        _node.submit_command(encode_command(cmd), _options.attempt_timeout)
+            .thenValue([post = _post, self = this->weak_from_this(), round](auto&&) {
+                post([self, round] {
+                    if (auto s = self.lock()) {
+                        s->settle(round);
+                    }
+                });
+            })
+            .thenError(
+                [post = _post, self = this->weak_from_this(), round](const std::exception_ptr&) {
+                    post([self, round] {
+                        if (auto s = self.lock()) {
+                            round->complete = false;
+                            s->settle(round);
+                        }
+                    });
+                })
+            .detach();
+    }
+
+    // Each submitted command, each peer fetch and lead() itself settle once.
+    auto settle(const std::shared_ptr<Round>& round) -> void {
+        if (--round->outstanding != 0) {
+            return;
+        }
+        _reconciling = false;
+        const bool leading = still_leading(round->term);
+        if (round->complete && leading) {
+            _group->end_reconcile();
+            _reconciled_term = round->term;
+        } else if (!leading) {
+            _group->end_reconcile();  // the next term starts over
+        }
+        // Otherwise blocks still wait for a peer: they stay under
+        // reconcile (reads answer `repairing`) and a later turn retries.
+    }
+
+    Node& _node;
+    std::shared_ptr<StripeGroup> _group;
+    Post _post;
+    PeerCopy _peer_copy;
+    RaftLocalGroupOptions _options;
+    std::vector<Read> _waiting;
+    std::optional<std::uint32_t> _zero_crc;
+    bool _reconciling{false};
+    bool _member_reported{false};
+    std::uint64_t _reconciled_term{0};
+    clock::time_point _next_reconcile{};
+};
+
+}  // namespace kythira::khold
