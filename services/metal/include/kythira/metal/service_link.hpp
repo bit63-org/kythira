@@ -56,8 +56,8 @@
 /// at once (10.7), so the step waits for all of them. A layout change's
 /// drain (goal `relayout`) drains only the service VMs the change takes
 /// drives from or removes, and asks every other owning service `absence`.
-/// When a layout change drops a service VM, its service is told the host
-/// is `retired` for it at the next refresh.
+/// When a layout or role change takes the host from a service, that
+/// service is told the host is `retired` for it at the next refresh.
 ///
 /// **The wire.** A service that is not in this process is reached with
 /// one JSON request per call, `POST /kythira-metal/v1/host` over mutual
@@ -178,6 +178,18 @@ struct service_host_view {
         v.service_vms.push_back(vm.service);
     }
     return v;
+}
+
+/// Who owned the host a view describes.
+[[nodiscard]] inline auto owning_services(const service_host_view& v)
+    -> std::vector<owning_service> {
+    host_record h;
+    h.role = v.role;
+    for (const auto k : v.service_vms) {
+        h.layout.vms.push_back(
+            {.service = k, .drives = {}, .cpus = {}, .memory_mib = 0, .net = {}});
+    }
+    return owning_services(h);
 }
 
 /// A drain's terms (Requirement 10.2, 10.5).
@@ -325,14 +337,16 @@ private:
             ++calls;
             all = link->refresh(view).status == link_status::done && all;
         }
-        // A service VM the last view carried and this one does not was
-        // dropped by a layout change: its service no longer owns the host.
+        // A service that owned the host as last told and owns it no more
+        // (a layout change dropped its service VM, or a role change moved
+        // the host to another service) hears that it is gone for it.
         if (it != _sent.end()) {
-            for (const auto k : it->second.service_vms) {
-                if (std::ranges::find(view.service_vms, k) != view.service_vms.end()) {
+            const auto now_owners = owning_services(h);
+            for (const auto s : owning_services(it->second)) {
+                if (std::ranges::find(now_owners, s) != now_owners.end()) {
                     continue;
                 }
-                auto* link = _services(owner_of(k));
+                auto* link = _services(s);
                 if (link == nullptr) {
                     all = false;
                     continue;
