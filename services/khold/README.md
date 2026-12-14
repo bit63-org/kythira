@@ -44,6 +44,7 @@ could supply. As a result:
 | `include/kythira/khold/group_command.hpp` | the stripe group's log command (write, zero, hydrate, reconcile, layout): a 40-byte header, per-block CRC32C, then the payload or nothing when only a descriptor; strict decoding | 7 |
 | `include/kythira/khold/stripe_group.hpp` | one group member: column geometry, admission (epoch, generation, attachment, fencing, read-only), the per-group QoS share with skew, membership steps toward a layout, the append sink into the block store, apply, read gates, suspect ranges and the reconcile plan; witnesses keep descriptors only | 7 |
 | `tests/khold_stripe_group_test.cpp`, `khold_stripe_group_raft_test.cpp` | the group on its own, then three Raft members (two data replicas and a witness) through writes, layouts, a cut follower and a new leader's reconcile | 7 |
+| `tests/khold_sim/` | `khold_sim`: one stripe group under a hold v2 reference initiator with seeded crashes, cuts and lossy links; per-block linearizability, at most one lease holder, converged replicas (`KYTHIRA_KHOLD_SIM_SEEDS`, `KYTHIRA_KHOLD_SIM_FIRST_SEED`) | 8 |
 
 The service module number is 12 (`include/raft/service_module.hpp`).
 
