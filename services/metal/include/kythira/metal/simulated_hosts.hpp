@@ -183,6 +183,27 @@ public:
     /// were instant. Off where a `service_agent` over `simulated_services`
     /// (or real ones) finishes them (task 11).
     bool play_services = true;
+    /// Finish sanitize steps at once, as hull's sanitize mode would. Off
+    /// where a `sanitize_agent` finishes them (task 19).
+    bool play_sanitize = true;
+    /// The topology a host reports with its checks (task 19), or nothing
+    /// for none. By default two sockets with every service VM's drives on
+    /// socket 0 and a strict IOMMU, which meets the socket split for
+    /// layouts whose CPUs are on 0-31.
+    std::function<std::optional<host_topology>(const host_record&)> topology_for =
+        [](const host_record& h) -> std::optional<host_topology> {
+        host_topology t{.nodes = {{.id = 0, .cpus = "0-31", .memory_mib = 1U << 20U},
+                                  {.id = 1, .cpus = "32-63", .memory_mib = 1U << 20U}},
+                        .cores = {},
+                        .drive_nodes = {},
+                        .iommu_strict = true};
+        for (const auto& vm : h.layout.vms) {
+            for (const auto& d : vm.drives) {
+                t.drive_nodes[d] = 0;
+            }
+        }
+        return t;
+    };
 
     /// One pass at `now_ms`; the number of commands proposed.
     auto tick(std::int64_t now_ms) -> std::size_t {
@@ -287,12 +308,33 @@ private:
                 }
                 return 0;
             case step_kind::checks: {
+                std::size_t n = 0;
+                if (auto t = topology_for(h)) {
+                    n += propose(
+                        now_ms, "checks",
+                        report_topology_command{.host_id = h.host_id, .topology = std::move(*t)});
+                }
                 const bool pass = checks_pass(h.host_id);
-                return propose(now_ms, "checks",
+                return n +
+                       propose(now_ms, "checks",
                                report_step_command{.host_id = h.host_id,
                                                    .seq = h.step.seq,
                                                    .ok = pass,
                                                    .detail = pass ? "" : "drive SMART failure"});
+            }
+            case step_kind::sanitize: {
+                if (!play_sanitize) {
+                    return 0;
+                }
+                // hull's sanitize mode (hull-host-agent Requirement 11.6).
+                const auto drives = h.pending_layout ? released_drives(h.layout, *h.pending_layout)
+                                                     : std::vector<std::string>{};
+                return propose(now_ms, "hull",
+                               report_step_command{
+                                   .host_id = h.host_id,
+                                   .seq = h.step.seq,
+                                   .ok = true,
+                                   .detail = std::to_string(drives.size()) + " drives sanitized"});
             }
             case step_kind::join:
             case step_kind::drain:
@@ -329,6 +371,8 @@ public:
         std::uint32_t stranded = 0;
         bool reachable = true;
         bool refuse_join = false;
+        /// Non-empty: refuse `absence` with this (Requirement 12.3).
+        std::string refuse_absence;
 
         struct host_entry {
             service_host_view view;
@@ -336,6 +380,9 @@ public:
             bool placeable = false;  ///< in its placement (in_service)
             bool draining = false;
             drain_request drain;
+            /// The last `absence` it agreed to: EC2's scheduled
+            /// `system-reboot` event deadline.
+            std::optional<std::int64_t> reboot_deadline_ms;
         };
 
         [[nodiscard]] auto join(const service_host_view& host) -> link_answer override {
@@ -401,12 +448,29 @@ public:
             return a;
         }
 
+        [[nodiscard]] auto absence(const service_host_view& host, const drain_request& request)
+            -> link_answer override {
+            ++absences;
+            if (!reachable) {
+                return {.status = link_status::pending, .detail = "unreachable", .degraded = {}};
+            }
+            auto& e = hosts[host.host_id];
+            e.view = host;
+            e.placeable = false;
+            if (!refuse_absence.empty()) {
+                return {.status = link_status::refused, .detail = refuse_absence, .degraded = {}};
+            }
+            e.reboot_deadline_ms = request.deadline_ms;
+            return {.status = link_status::done, .detail = {}, .degraded = {}};
+        }
+
         [[nodiscard]] auto which() const -> owning_service { return _which; }
 
         std::map<std::uint64_t, host_entry> hosts;
         std::size_t joins = 0;
         std::size_t refreshes = 0;
         std::size_t drains = 0;
+        std::size_t absences = 0;
         std::size_t moved_units = 0;
 
     private:

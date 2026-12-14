@@ -773,24 +773,53 @@ BOOST_AUTO_TEST_CASE(service_layouts_follow_their_rules) {
     const auto id = r.id;
     BOOST_TEST((h.sm.host(id)->layout == layout));
 
-    // Before enrollment it changes freely; in service it does not yet.
+    // Before enrollment it changes at once.
     m::update_host_command u{.host_id = id};
     u.layout = khold_only;
     BOOST_TEST_REQUIRE(h.run(u).ok());
     BOOST_TEST(h.sm.host(id)->events.back().detail == "layout khold (2 drives)");
-    h.walk(id, {discovered, booting, enrolling, checking, ready, in_service});
+    BOOST_TEST(!h.sm.host(id)->pending_layout.has_value());
+    // While the host boots after enrollment it does not change at all.
+    h.walk(id, {discovered, booting, enrolling, checking});
     u.layout = layout;
     BOOST_TEST((h.run(u).status == m::registry_status::wrong_state));
-    h.walk(id, {cordoned, draining, drained});
+    // In service it is staged for the next boot, with the relayout goal
+    // (task 19); asking for the running layout again drops it.
+    h.walk(id, {ready, in_service});
     BOOST_TEST_REQUIRE(h.run(u).ok());
-    // A role change away from vm_host must drop the layout too.
+    BOOST_TEST((h.sm.host(id)->layout == khold_only));
+    BOOST_TEST((*h.sm.host(id)->pending_layout == layout));
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::relayout));
+    BOOST_TEST(h.sm.host(id)->events.back().detail ==
+               "staged layout khold (2 drives), s3_storage (1 drives) for the next boot, goal "
+               "relayout");
+    BOOST_TEST(h.run(u).existing);
+    u.layout = khold_only;
+    BOOST_TEST_REQUIRE(h.run(u).ok());
+    BOOST_TEST(!h.sm.host(id)->pending_layout.has_value());
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+    // SetGoal cannot ask for relayout itself.
+    BOOST_TEST((h.run(m::set_goal_command{.host_id = id, .goal = m::host_goal::relayout}).status ==
+                m::registry_status::wrong_state));
+    h.walk(id, {cordoned, draining, drained});
+    u.layout = layout;
+    BOOST_TEST_REQUIRE(h.run(u).ok());
+    BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
+    // A role change away from vm_host must drop the layout too; the staged
+    // layout is what is judged against the new role.
     m::update_host_command role{.host_id = id};
     role.placement = m::host_placement{
         .cls = storage, .role = m::host_role::khold, .kind = m::host_kind::linux_host};
     BOOST_TEST((h.run(role).status == m::registry_status::invalid_parameter));
     role.layout = m::service_layout{};
     BOOST_TEST_REQUIRE(h.run(role).ok());
+    BOOST_TEST((h.sm.host(id)->layout == khold_only));
+    BOOST_TEST(h.sm.host(id)->next_layout().empty());
+    // The next boot applies it, and the event says so.
+    h.walk(id, {booting});
     BOOST_TEST(h.sm.host(id)->layout.empty());
+    BOOST_TEST(!h.sm.host(id)->pending_layout.has_value());
+    BOOST_TEST(h.sm.host(id)->events.back().detail.ends_with("applied layout none"));
 
     sm_type restored;
     restored.restore_from_snapshot(h.sm.get_state(), h.index);
@@ -822,30 +851,31 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
 
     // One host, no token, image, boot node, unclaimed report, rack or
     // layout: the current snapshot ends with the host's empty rack (4),
-    // empty layout (5), drain options (9) and five empty counts (20), all
-    // zero bytes. Version 3 has no drain options, version 2 no layout, and
-    // version 1 neither rack nor the last count.
+    // empty layout (5), drain options (9), no staged layout or topology
+    // (10) and five empty counts (20), all zero bytes. Version 4 has no
+    // staged layout or topology, version 3 no drain options, version 2 no
+    // layout, and version 1 neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v4 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v4.size() > 38U);
+    const auto v5 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v5.size() > 48U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v4.end() - 38, v4.end(), [](std::byte b) { return b == std::byte{0}; }));
+        std::all_of(v5.end() - 48, v5.end(), [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v4.begin(), v4.end() - 38);
+        std::vector<std::byte> out(v5.begin(), v5.end() - 48);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
-    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29)}) {
+    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v4));
+        BOOST_TEST((old.get_state() == v5));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{5};
+    v1[0] = std::byte{6};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -987,6 +1017,13 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     rk.spine = "spine-b";
     ops.emplace_back(rk);
     ops.emplace_back(m::update_rack_command{.id = "r1"});
+    ops.emplace_back(m::report_topology_command{
+        .host_id = 3,
+        .topology = {.nodes = {{.id = 0, .cpus = "0-7", .memory_mib = 4096},
+                               {.id = 1, .cpus = "8-15", .memory_mib = 4096}},
+                     .cores = {"0,8"},
+                     .drive_nodes = {{"S1", 0}},
+                     .iommu_strict = true}});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 2);
 
     std::mt19937_64 rng(42);
@@ -1134,6 +1171,17 @@ public:
         if (roll < 93) {
             return m::report_unclaimed_command{.mac = mac_of(1 + pick(machines * 2))};
         }
+        if (pick(2) == 0) {
+            // The checks' topology (task 19): two sockets or one.
+            m::host_topology t{.nodes = {{.id = 0, .cpus = "0-15", .memory_mib = 65536}},
+                               .cores = {},
+                               .drive_nodes = {{"S1", 0}, {"S2", 0}, {"S3", 0}, {"S4", 0}},
+                               .iommu_strict = pick(4) != 0};
+            if (pick(2) == 0) {
+                t.nodes.push_back({.id = 1, .cpus = "16-31", .memory_mib = 65536});
+            }
+            return m::report_topology_command{.host_id = id, .topology = std::move(t)};
+        }
         return m::boot_node_seen_command{.id = "bn-" + std::to_string(pick(3))};
     }
 
@@ -1158,6 +1206,7 @@ private:
                 l.vms[1].service = m::service_kind::khold;
                 return l;
             default:
+                l.mixed = pick(3) == 0;  // judged against a reported topology
                 return l;
         }
     }
@@ -1294,6 +1343,7 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
     std::size_t restores = 0;
     std::size_t retired_hosts = 0;
     std::size_t laid_out_total = 0;
+    std::size_t staged_total = 0;
     for (std::uint64_t seed = 1; seed <= 16; ++seed) {
         BOOST_TEST_CONTEXT("seed " << seed) {
             operation_generator gen(seed);
@@ -1441,14 +1491,24 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
                 racked += h.rack.empty() ? 0 : 1;
             }
             BOOST_TEST(racked > 0U);
-            // A layout only ever stands on a storage vm_host, by its rules.
+            // The layout a host boots next only ever stands on a storage
+            // vm_host, by its rules; a staged one (task 19) is never seen
+            // while the host boots, since that boot applied it.
             std::size_t laid_out = 0;
             for (const auto& [id, h] : view.hosts()) {
-                if (!h.layout.empty()) {
+                const auto& next = h.next_layout();
+                if (!next.empty()) {
                     ++laid_out;
                     BOOST_TEST(
                         (h.cls == m::host_class::storage && h.role == m::host_role::vm_host));
-                    BOOST_TEST(!m::layout_fault(h.layout).has_value());
+                    BOOST_TEST(!m::layout_fault(next).has_value());
+                }
+                if (h.pending_layout) {
+                    ++staged_total;
+                    const auto s = h.state == failed ? h.failed_from : h.state;
+                    BOOST_TEST((s == in_service || s == cordoned || s == draining || s == drained ||
+                                s == lost),
+                               "staged layout on a " << m::to_string(h.state) << " host");
                 }
             }
             laid_out_total += laid_out;
@@ -1484,4 +1544,5 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
     BOOST_TEST(restores > 50U);
     BOOST_TEST(retired_hosts > 5U);
     BOOST_TEST(laid_out_total > 0U);
+    BOOST_TEST(staged_total > 0U);
 }

@@ -29,14 +29,22 @@
 /// field's syntax and bounds, one service VM per service (17.2), a drive and
 /// a core in at most one service VM (17.1). Whether the host has those
 /// drives, cores and functions, and whether a `mixed` layout meets the
-/// socket split (17.11), needs the host's own report and is checked at
-/// boot (task 9's checks, task 19's mixed rules).
+/// socket split (17.11), needs the host's own report: `host_topology`,
+/// which the checks at every boot report and `socket_split_fault` judges
+/// (task 19).
+///
+/// A layout change after enrollment (task 19, Requirement 17.7) is staged
+/// and applied at the host's next boot; `changed_services` names the
+/// service VMs it takes something from, which are drained first, and
+/// `released_drives` the drives it frees, which are sanitized before the
+/// host boots into the new layout.
 
 #include <kythira/metal/registry_codec.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -278,6 +286,210 @@ namespace layout_detail {
     return out;
 }
 
+// ---- layout changes (task 19) ----------------------------------------------------
+
+/// The services whose service VM a change from `from` to `to` removes or
+/// takes a drive from (Requirement 17.7): they are drained by their
+/// service before the host reboots into `to`. A VM that only gains drives,
+/// cores or memory, or moves to another function, keeps its data and is
+/// not among them.
+[[nodiscard]] inline auto changed_services(const service_layout& from, const service_layout& to)
+    -> std::vector<service_kind> {
+    std::vector<service_kind> out;
+    for (const auto& vm : from.vms) {
+        const auto* next = to.find(vm.service);
+        const bool loses = next == nullptr || std::ranges::any_of(vm.drives, [&](const auto& d) {
+                               return std::ranges::find(next->drives, d) == next->drives.end();
+                           });
+        if (loses) {
+            out.push_back(vm.service);
+        }
+    }
+    return out;
+}
+
+/// The drives a change from `from` to `to` takes from a service VM, in
+/// `from`'s order (hull-host-agent Requirement 11.6 sanitizes them): a
+/// drive moved from one service to the other is released too, since the
+/// new owner must not read the old one's data.
+[[nodiscard]] inline auto released_drives(const service_layout& from, const service_layout& to)
+    -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (const auto& vm : from.vms) {
+        const auto* next = to.find(vm.service);
+        for (const auto& d : vm.drives) {
+            if (next == nullptr || std::ranges::find(next->drives, d) == next->drives.end()) {
+                out.push_back(d);
+            }
+        }
+    }
+    return out;
+}
+
+// ---- the socket split (Requirement 17.11) -----------------------------------------
+
+/// One NUMA node (a CPU socket) as the host reports it.
+struct numa_node {
+    std::uint32_t id = 0;
+    /// Its CPUs, as a Linux CPU list.
+    std::string cpus;
+    std::uint64_t memory_mib = 0;
+
+    friend auto operator==(const numa_node&, const numa_node&) -> bool = default;
+};
+
+/// What a host reports about itself for the socket split: hull-init's
+/// view from sysfs (hull-host-agent Requirement 11.10), sent with the
+/// checks of every boot (Requirement 7).
+struct host_topology {
+    std::vector<numa_node> nodes;
+    /// Each physical core's hardware threads, as a CPU list ("0,32").
+    std::vector<std::string> cores;
+    /// The NUMA node each data drive's PCIe function reports, by serial.
+    std::map<std::string, std::uint32_t> drive_nodes;
+    /// The IOMMU runs in strict mode: no lazy or passthrough invalidation,
+    /// no ACS override.
+    bool iommu_strict = false;
+
+    friend auto operator==(const host_topology&, const host_topology&) -> bool = default;
+};
+
+namespace topology_limits {
+inline constexpr std::size_t nodes = 16;
+inline constexpr std::size_t cores = 4096;
+inline constexpr std::size_t drives = 256;
+}  // namespace topology_limits
+
+/// Why `t` cannot be a host's report, from the report alone, or nothing.
+[[nodiscard]] inline auto topology_fault(const host_topology& t) -> std::optional<std::string> {
+    if (t.nodes.empty() || t.nodes.size() > topology_limits::nodes) {
+        return "a topology reports 1 to 16 NUMA nodes";
+    }
+    if (t.cores.size() > topology_limits::cores || t.drive_nodes.size() > topology_limits::drives) {
+        return "a topology reports at most 4096 cores and 256 drives";
+    }
+    std::set<std::uint32_t> ids;
+    std::set<std::uint32_t> cpus;
+    for (const auto& n : t.nodes) {
+        if (!ids.insert(n.id).second) {
+            return "NUMA node " + std::to_string(n.id) + " is reported twice";
+        }
+        const auto list = parse_cpu_list(n.cpus);
+        if (!list) {
+            return "NUMA node " + std::to_string(n.id) + "'s cpus are not a CPU list";
+        }
+        for (const auto c : *list) {
+            if (!cpus.insert(c).second) {
+                return "CPU " + std::to_string(c) + " is reported on two NUMA nodes";
+            }
+        }
+    }
+    std::set<std::uint32_t> threads;
+    for (const auto& core : t.cores) {
+        const auto list = parse_cpu_list(core);
+        if (!list) {
+            return "a core's threads are not a CPU list";
+        }
+        for (const auto c : *list) {
+            if (!cpus.contains(c) || !threads.insert(c).second) {
+                return "CPU " + std::to_string(c) + " is in two cores or on no NUMA node";
+            }
+        }
+    }
+    for (const auto& [serial, node] : t.drive_nodes) {
+        if (auto f = drive_serial_fault(serial)) {
+            return f;
+        }
+        if (!ids.contains(node)) {
+            return "drive " + serial + " reports NUMA node " + std::to_string(node) +
+                   ", which the host does not have";
+        }
+    }
+    return std::nullopt;
+}
+
+/// Why a host reporting `t` cannot run `layout` with tenants beside it
+/// (Requirement 17.11), or nothing: at least two sockets; each service VM
+/// on the socket its drives hang off, on whole cores, with memory that
+/// socket has room to lock; the IOMMU strict; and a socket left with no
+/// service VM for the tenants. A layout that is not `mixed` needs none of
+/// it.
+[[nodiscard]] inline auto socket_split_fault(const service_layout& layout, const host_topology& t)
+    -> std::optional<std::string> {
+    if (!layout.mixed) {
+        return std::nullopt;
+    }
+    if (auto f = topology_fault(t)) {
+        return f;
+    }
+    if (t.nodes.size() < 2) {
+        return "a mixed host needs two CPU sockets; this one reports " +
+               std::to_string(t.nodes.size());
+    }
+    if (!t.iommu_strict) {
+        return "a mixed host needs its IOMMU in strict mode";
+    }
+    std::map<std::uint32_t, std::set<std::uint32_t>> node_cpus;
+    std::map<std::uint32_t, std::uint64_t> locked;
+    for (const auto& n : t.nodes) {
+        node_cpus[n.id] = *parse_cpu_list(n.cpus);
+        locked[n.id] = 0;
+    }
+    std::vector<std::set<std::uint32_t>> cores;
+    for (const auto& c : t.cores) {
+        cores.push_back(*parse_cpu_list(c));
+    }
+    std::set<std::uint32_t> used;
+    for (const auto& vm : layout.vms) {
+        const auto name = "the " + std::string(to_string(vm.service)) + " service VM";
+        std::optional<std::uint32_t> node;
+        for (const auto& d : vm.drives) {
+            const auto it = t.drive_nodes.find(d);
+            if (it == t.drive_nodes.end()) {
+                return name + "'s drive " + d + " is not one the host reports";
+            }
+            if (node && *node != it->second) {
+                return name + "'s drives hang off two sockets";
+            }
+            node = it->second;
+        }
+        if (!node) {
+            return name + " owns no drive";
+        }
+        const auto vm_cpus = parse_cpu_list(vm.cpus);
+        if (!vm_cpus) {
+            return name + "'s cpus are not a CPU list";
+        }
+        for (const auto c : *vm_cpus) {
+            if (!node_cpus[*node].contains(c)) {
+                return name + "'s CPU " + std::to_string(c) + " is not on socket " +
+                       std::to_string(*node) + ", where its drives are";
+            }
+        }
+        for (const auto& core : cores) {
+            const auto in =
+                std::ranges::count_if(core, [&](auto c) { return vm_cpus->contains(c); });
+            if (in != 0 && static_cast<std::size_t>(in) != core.size()) {
+                return name +
+                       " shares a physical core with what is not it (both SMT siblings "
+                       "go to the service VM)";
+            }
+        }
+        locked[*node] += vm.memory_mib;
+        used.insert(*node);
+    }
+    for (const auto& n : t.nodes) {
+        if (locked[n.id] > n.memory_mib) {
+            return "the service VMs on socket " + std::to_string(n.id) + " lock " +
+                   std::to_string(locked[n.id]) + " MiB of its " + std::to_string(n.memory_mib);
+        }
+    }
+    if (used.size() == t.nodes.size()) {
+        return "no socket is left without a service VM for the tenants";
+    }
+    return std::nullopt;
+}
+
 // ---- codec ------------------------------------------------------------------------
 
 inline auto put(registry_codec::writer& w, const service_layout& layout) -> void {
@@ -308,6 +520,44 @@ inline auto put(registry_codec::writer& w, const service_layout& layout) -> void
         vm.memory_mib = r.u64();
         vm.net = r.str(layout_limits::net);
         out.vms.push_back(std::move(vm));
+    }
+    return out;
+}
+
+inline auto put(registry_codec::writer& w, const host_topology& t) -> void {
+    w.boolean(t.iommu_strict).u32(static_cast<std::uint32_t>(t.nodes.size()));
+    for (const auto& n : t.nodes) {
+        w.u32(n.id).str(n.cpus).u64(n.memory_mib);
+    }
+    w.u32(static_cast<std::uint32_t>(t.cores.size()));
+    for (const auto& c : t.cores) {
+        w.str(c);
+    }
+    w.u32(static_cast<std::uint32_t>(t.drive_nodes.size()));
+    for (const auto& [serial, node] : t.drive_nodes) {
+        w.str(serial).u32(node);
+    }
+}
+
+[[nodiscard]] inline auto get_topology(registry_codec::reader& r) -> host_topology {
+    host_topology out;
+    out.iommu_strict = r.boolean();
+    const auto n = r.count(16, topology_limits::nodes);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        numa_node node;
+        node.id = r.u32();
+        node.cpus = r.str(layout_limits::cpus);
+        node.memory_mib = r.u64();
+        out.nodes.push_back(std::move(node));
+    }
+    const auto c = r.count(4, topology_limits::cores);
+    for (std::uint32_t i = 0; i < c; ++i) {
+        out.cores.push_back(r.str(layout_limits::cpus));
+    }
+    const auto d = r.count(8, topology_limits::drives);
+    for (std::uint32_t i = 0; i < d; ++i) {
+        auto serial = r.str(layout_limits::serial);
+        out.drive_nodes.insert_or_assign(std::move(serial), r.u32());
     }
     return out;
 }

@@ -437,11 +437,19 @@ BOOST_AUTO_TEST_CASE(service_layouts_through_the_api) {
     BOOST_TEST(r.status == 200);
     BOOST_TEST(f.host(id).at("Version").to_number<std::uint64_t>() == version);
 
-    // In service, the layout waits for the layout-change workflow.
-    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
-                    m::host_state::checking, m::host_state::ready, m::host_state::in_service});
+    // While it boots the layout does not change; in service the change is
+    // staged for the next boot with the relayout goal (task 19).
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting});
     r = f.send("UpdateHostLayout", {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{}}}}});
     BOOST_TEST(r.status == 409);
+    f.workflow(id, {m::host_state::enrolling, m::host_state::checking, m::host_state::ready,
+                    m::host_state::in_service});
+    r = f.send("UpdateHostLayout", {{"HostId", id}, {"Layout", {{"ServiceVms", json::array{}}}}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    h = f.host(id);
+    BOOST_TEST(h.at("Goal").as_string() == "relayout");
+    BOOST_TEST(h.at("PendingLayout").as_object().at("ServiceVms").as_array().empty());
+    BOOST_TEST(h.at("Layout").as_object().at("ServiceVms").as_array().size() == 1U);
 }
 
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {

@@ -46,7 +46,14 @@
 ///
 /// The other steps are finished by the component they wait on, through
 /// `report_step_command`: checks (task 9), the owning services through
-/// `service_agent` (task 11, service_link.hpp), the wipe image (task 12). The boot layer (task 5)
+/// `service_agent` (task 11, service_link.hpp), the wipe image (task 12),
+/// hull's sanitize of drives a layout change released through
+/// `sanitize_agent` (task 19).
+///
+/// A layout change on a host in service (`relayout`, task 19) takes the
+/// reprovision path: cordon, drain (only the service VMs the change takes
+/// from; the others and EC2 are asked to tolerate the reboot), sanitize
+/// the released drives in `drained`, then boot into the staged layout. The boot layer (task 5)
 /// moves a host from `registered` to `discovered` on its discovery report, and enrollment (task 8)
 /// from `booting` to `enrolling` to `checking`.
 
@@ -180,8 +187,8 @@ struct workflow_config {
                                   .kind = kind,
                                   .deadline_ms = step_deadline(h, kind, now_ms, cfg)};
     };
-    const bool leaving = h.goal == host_goal::reprovision || h.goal == host_goal::drained ||
-                         h.goal == host_goal::retired;
+    const bool rebooting = h.goal == host_goal::reprovision || h.goal == host_goal::relayout;
+    const bool leaving = rebooting || h.goal == host_goal::drained || h.goal == host_goal::retired;
     switch (h.state) {
         case registered:
         case booting:
@@ -201,7 +208,15 @@ struct workflow_config {
         case draining:
             return done ? std::optional(move(drained)) : step(step_kind::drain);
         case drained:
-            if (h.goal == host_goal::reprovision) {
+            if (rebooting) {
+                // Drives a staged layout takes from a service VM are
+                // sanitized before the boot that hands them on (task 19,
+                // Requirement 17.7).
+                const bool sanitized = done && h.step.kind == step_kind::sanitize;
+                if (h.pending_layout && !sanitized &&
+                    !released_drives(h.layout, *h.pending_layout).empty()) {
+                    return step(step_kind::sanitize);
+                }
                 return move(booting);
             }
             if (h.goal == host_goal::retired) {
