@@ -794,11 +794,18 @@ private:
     }
 
     /// Opens `assignment`'s volume, waiting up to `wait` for its segment
-    /// node (one that is not up yet, or has not assigned the volume yet),
-    /// and makes it the volume this node watches.
+    /// node (one that is not up yet, or has not assigned the volume yet).
+    /// Without `watched` it is the volume this node watches from the
+    /// start; a store move passes a flag it raises when it switches to the
+    /// volume, so its target is watched from then on.
     auto open_volume_store(const kythira::volume_assignment& assignment,
-                           std::chrono::milliseconds wait, bool watch = true)
+                           std::chrono::milliseconds wait,
+                           std::shared_ptr<std::atomic<bool>> watched = nullptr)
         -> std::unique_ptr<kythira::remote_segment_store> {
+        const bool watch = watched == nullptr;
+        if (watch) {
+            watched = std::make_shared<std::atomic<bool>>(true);
+        }
         const auto node = kythira::segment_node_of(_opt._segment_nodes, assignment._segment_node);
         if (!node) {
             throw std::invalid_argument("kinesis: segment node " + assignment._segment_node +
@@ -806,9 +813,15 @@ private:
         }
         auto inner = kinesis::make_volume_transport(*_peers, _opt._forward_secret, node->_endpoint);
         kythira::segment_volume_transport transport =
-            [this, inner = std::move(inner)](std::vector<std::byte> request) {
+            [this, watched, inner = std::move(inner)](std::vector<std::byte> request) {
                 auto r = inner(std::move(request));
-                _volume_reachable.store(r.has_value(), std::memory_order_release);
+                // Only the watched volume speaks for this replica: a move's
+                // target before the switch, or the volume a move left, says
+                // nothing about the one in use. A silence of the watched one
+                // is what marks the node unhealthy and sheds its leadership.
+                if (watched->load(std::memory_order_acquire)) {
+                    _volume_reachable.store(r.has_value(), std::memory_order_release);
+                }
                 return r;
             };
         const auto deadline = std::chrono::steady_clock::now() + wait;
@@ -837,6 +850,7 @@ private:
             _remote = remote.get();
             _volume_node = node->_id;
             _opened = assignment;
+            _watched = std::move(watched);
         }
         log_info("kinesis: record segments on volume " + assignment._volume + " epoch " +
                  std::to_string(assignment._epoch) + " at segment node " + node->_id + " (" +
@@ -1967,6 +1981,9 @@ private:
             std::unique_ptr<kythira::segment_store> target;
             kythira::remote_segment_store* target_remote = nullptr;
             std::string target_node;
+            // Raised at the switch: from then on the target's silences mark
+            // the volume unreachable.
+            auto target_watched = std::make_shared<std::atomic<bool>>(false);
             if (r._to == kinesis::store_move_request::destination::local) {
                 next._segment_node = std::string(kinesis::k_local_store);
                 next._volume = std::string(kinesis::k_local_store);
@@ -1982,7 +1999,7 @@ private:
                 }
                 next._segment_node = target_node;
                 next._volume = kythira::volume_id_for("kinesis", self);
-                auto remote = open_volume_store(next, std::chrono::seconds{10}, /*watch=*/false);
+                auto remote = open_volume_store(next, k_volume_wait, target_watched);
                 target_remote = remote.get();
                 target = std::move(remote);
             }
@@ -1994,10 +2011,24 @@ private:
                 std::move(target), options,
                 [&](kythira::segment_store&, kythira::segment_store&) { save_assignment(next); });
             {
+                // The old volume stops speaking for this replica as the
+                // target starts to, so neither the target's silences while
+                // it was opened and filled, nor dropping the old copy on a
+                // dead segment node below, marks the node unhealthy. Not
+                // under the fence: segment_space() holds `_store_mu` across
+                // a call to the segment node, which would lengthen the
+                // pause.
                 const std::scoped_lock lock(_store_mu);
                 _remote = target_remote;
                 _volume_node = target_node;
                 _opened = next;
+                if (_watched) {
+                    _watched->store(false, std::memory_order_release);
+                }
+                _watched = target_remote != nullptr ? target_watched : nullptr;
+                if (_watched) {
+                    _watched->store(true, std::memory_order_release);
+                }
             }
             _volume_reachable.store(true, std::memory_order_release);
             const bool published = publish_assignment(next, epoch);
@@ -2103,7 +2134,16 @@ private:
     std::unique_ptr<authorizer_type> _authorizer;
     kinesis::kinesis_compat_profile _profile{};
 
-    /// How long a data node waits for its segment node at start.
+    /// How long opening a volume waits for its segment node: at start, and
+    /// for a store move's target. A store move once had ten seconds; the
+    /// DynamoDB move with the same wait failed under rootless Podman with
+    /// "volume ... is unreachable" (main run 48431705151, fixed in #1187):
+    /// the move was the node's first call to that segment node, and while
+    /// aardvark-dns forwards a dead name upstream it answers nothing for
+    /// 30 s or more (bounded_resolver.hpp), so every try in ten seconds
+    /// failed before reaching the segment node. The move runs on its own
+    /// thread and the caller polls its status, so waiting longer costs
+    /// nothing, and the target is not watched until the switch.
     static constexpr auto k_volume_wait = std::chrono::seconds{60};
     /// How often the driver checks for a lost volume to shed leadership.
     static constexpr auto k_shed_interval = std::chrono::seconds{1};
@@ -2118,6 +2158,9 @@ private:
     kythira::remote_segment_store* _remote = nullptr;
     std::string _volume_node;
     std::atomic<bool> _volume_reachable{true};
+    /// Whether the volume in use is watched (under `_store_mu`); lowered
+    /// when a store move leaves it.
+    std::shared_ptr<std::atomic<bool>> _watched;
     /// The assignment `_store` was opened from (a volume only).
     std::optional<kythira::volume_assignment> _opened;
     std::unique_ptr<kinesis::volume_keeper<cluster_type>> _keeper;

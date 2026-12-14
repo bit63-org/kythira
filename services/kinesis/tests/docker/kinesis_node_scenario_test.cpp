@@ -1689,44 +1689,38 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
             eventually([&] { return admin(evacuee, "POST", "release").has_value(); }, 60s),
             evacuee << " was not released");
     };
-    // Starts a store move on kin-3 and waits for it; the answer's report.
-    // A move refused because kin-3 cannot reach the volume yet is started
-    // again, as an operator would once the segment node is back: kin-3's
-    // calls to a segment node that was just restarted keep failing for some
-    // seconds after it answers again (seen on rootless Podman: ten seconds
-    // after kin-seg-3 was ready), and kin-3 answering ListStreams says
-    // nothing about that.
-    const auto store_move = [&](const std::string& body) {
+    // Starts a store move on kin-3.
+    const auto start_store_move = [&](const std::string& body) {
+        BOOST_REQUIRE_MESSAGE(admin("kin-3", "POST", "store-move", body).has_value(),
+                              "store-move " << body << " was refused");
+    };
+    // Waits for kin-3's store move to finish; its report, once done. The
+    // move is started once, never again on a refusal: kin-3's first calls
+    // to a segment node that was just restarted, or whose name it has not
+    // looked up yet, can fail for some seconds (ten after kin-seg-3 was
+    // ready, and 30 s or more while aardvark-dns stalls under rootless
+    // Podman), and the move waits that out itself.
+    const auto finish_store_move = [&](const std::string& body) {
         boost::json::object report;
-        const auto until = std::chrono::steady_clock::now() + 300s;
-        for (;;) {
-            BOOST_REQUIRE_MESSAGE(admin("kin-3", "POST", "store-move", body).has_value(),
-                                  "store-move " << body << " was refused");
-            BOOST_REQUIRE_MESSAGE(eventually(
-                                      [&] {
-                                          const auto st = admin("kin-3", "GET", "store-move");
-                                          if (!st || text_at(*st, {"state"}) == "running") {
-                                              return false;
-                                          }
-                                          report = *st;
-                                          return true;
-                                      },
-                                      300s),
-                                  "store-move " << body << " never finished");
-            const bool unreachable =
-                text_at(report, {"state"}) == "refused" &&
-                text_at(report, {"message"}).find("unreachable") != std::string::npos;
-            if (!unreachable || std::chrono::steady_clock::now() >= until) {
-                break;
-            }
-            BOOST_TEST_MESSAGE("store-move " << body << " refused, trying again: "
-                                             << boost::json::serialize(report));
-            std::this_thread::sleep_for(2s);
-        }
+        BOOST_REQUIRE_MESSAGE(eventually(
+                                  [&] {
+                                      const auto st = admin("kin-3", "GET", "store-move");
+                                      if (!st || text_at(*st, {"state"}) == "running") {
+                                          return false;
+                                      }
+                                      report = *st;
+                                      return true;
+                                  },
+                                  300s),
+                              "store-move " << body << " never finished");
         BOOST_REQUIRE_MESSAGE(text_at(report, {"state"}) == "done",
                               "store-move " << body << ": " << boost::json::serialize(report));
         BOOST_TEST_MESSAGE("store-move " << body << ": " << boost::json::serialize(report));
         return report;
+    };
+    const auto store_move = [&](const std::string& body) {
+        start_store_move(body);
+        return finish_store_move(body);
     };
 
     // Co-located: the workers start, KPL writes through a co-located node.
@@ -1787,6 +1781,45 @@ BOOST_AUTO_TEST_CASE(kpl_and_kcl_run_through_the_migration_path_both_ways) {
         // volume elsewhere.
         kill_and_start(segment_node_service(holder), 25s, [&] { produce(gateway, "m7", 200); });
         answers(endpoint(3), "kin-3 after its segment node restarted");
+    }
+
+    // 5. A store move to a volume on another segment node, one that does
+    //    not answer for longer than the ten seconds a move once waited for
+    //    its target (as a cold name under an aardvark-dns stall does not:
+    //    DynamoDB's move failed that way on main, run 48431705151). The
+    //    move waits it out instead of refusing, and the target's silences
+    //    before the switch do not mark kin-3's volume, still the old one,
+    //    unreachable.
+    BOOST_TEST_CONTEXT("segments to another volume") {
+        const auto before = volume_view(3);
+        BOOST_REQUIRE_MESSAGE(before.has_value(), "kin-3 never answered GET volume");
+        const auto from = text_at(*before, {"opened", "segment_node"});
+        BOOST_REQUIRE_MESSAGE(!from.empty(),
+                              "kin-3 is on no volume: " << boost::json::serialize(*before));
+        std::string other;
+        for (const std::string id : {"21", "22", "23"}) {
+            if (other.empty() && id != from) {
+                other = id;
+            }
+        }
+        const auto body = R"({"to":"volume","segment_node":")" + other + R"("})";
+        produce_during(gateway, "m7b", 400, [&] {
+            os::checked_exec(os::real_exec, compose_cmd({"kill", segment_node_service(other)}));
+            start_store_move(body);
+            std::this_thread::sleep_for(12s);
+            const auto st = admin("kin-3", "GET", "store-move");
+            BOOST_TEST((st && text_at(*st, {"state"}) == "running"),
+                       "store-move " << body << " with its target down for 12 s: "
+                                     << (st ? boost::json::serialize(*st) : "no answer"));
+            const auto v = volume_view(3);
+            BOOST_TEST((v && v->at("reachable").as_bool()),
+                       "kin-3's volume on " << from << " marked unreachable by the move's target: "
+                                            << (v ? boost::json::serialize(*v) : "no answer"));
+            os::checked_exec(os::real_exec, compose_cmd({"start", segment_node_service(other)}));
+            const auto moved = finish_store_move(body);
+            BOOST_TEST(text_at(moved, {"to"}) == other);
+        });
+        answers(endpoint(3), "kin-3 on its new volume");
     }
 
     // And back, the same way in reverse.
