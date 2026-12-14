@@ -123,6 +123,20 @@ spec.
     ranges and reconcile on election; layouts committed through the log
     with joint consensus; epoch, generation and term fencing; per-group
     QoS with the skew allowance
+  - Progress (7a): `group_command.hpp` (the log's command codec: write,
+    zero, hydrate, reconcile, layout) and `stripe_group.hpp` (column
+    geometry, admission by epoch, generation and attachment, the QoS
+    share with skew, membership steps toward a layout, lagging reports,
+    the append sink into the block store, apply, read gates and the
+    reconcile plan). Ranges of entries past the apply mark and of
+    truncated entries become suspect durably; payloads re-read from the
+    store after a restart carry the `restored` flag so receivers mark
+    them suspect too; a new leader reconciles the union of its own,
+    members' and pending ranges before it serves them. The payload
+    window stays unbounded and a snapshot restore marks the whole column
+    suspect until task 10's region copy. Layout signatures are checked
+    by task 13's node. Left for 7b: the leader lease and ReadIndex in
+    the Raft core
   - _Requirements: 2.5, 2.6, 6.2-6.6, 8.1-8.3, 13.1_
 
 - [ ] 8. Simulation

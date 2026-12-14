@@ -47,4 +47,14 @@ kythira_khold_test(khold_block_store_crash_test khold_block_store_crash_test.cpp
 set_tests_properties(khold_block_store_crash_test PROPERTIES TIMEOUT 600)
 kythira_khold_test(khold_block_store_fuzz_test khold_block_store_fuzz_test.cpp)
 
+# Task 7, Requirements 1.2, 3.1 to 3.6, 5.1, 6.1, 7.2, 8.1 to 8.4 and 12.1:
+# the stripe group's command codec, geometry, admission, QoS share,
+# membership steps and reconcile plan on its own, then three Raft members
+# (two data replicas and a log-only witness) carrying it through the
+# append sink: writes, layouts, a cut follower and a new leader's
+# reconcile before it serves.
+kythira_khold_test(khold_stripe_group_test khold_stripe_group_test.cpp)
+kythira_khold_test(khold_stripe_group_raft_test khold_stripe_group_raft_test.cpp)
+set_tests_properties(khold_stripe_group_raft_test PROPERTIES TIMEOUT 300)
+
 kythira_scale_test_timeouts()
