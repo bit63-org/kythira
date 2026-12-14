@@ -985,6 +985,11 @@ protected:
         [[nodiscard]] auto refresh(std::exception_ptr error) -> bool;
         [[nodiscard]] auto read(const std::string& key, std::chrono::milliseconds timeout)
             -> txn_read_result<std::string>;
+        /// Every key's read, one `KYTHIRA.TXN READMANY` per shard leader
+        /// for the keys no local leader serves (`txn_batch_read_client`).
+        [[nodiscard]] auto read_many(const std::vector<std::string>& keys,
+                                     std::chrono::milliseconds timeout)
+            -> std::vector<txn_read_result<std::string>>;
         [[nodiscard]] auto now_ms() const -> std::uint64_t;
         [[nodiscard]] auto frame() const noexcept -> redis_keyspace { return _frame; }
         /// Tier 2 (task 14): the oracle, and a read at a timestamp, through
@@ -1401,6 +1406,15 @@ protected:
     /// The read and, for a live key, its entry (task 11).
     auto txn_read(redis_keyspace frame, const std::string& key, std::chrono::milliseconds timeout)
         -> redis_gateway_detail::txn_typed_read;
+    /// `txn_read` of every key in `keys`, in order: a local leader's keys
+    /// here, the rest one `KYTHIRA.TXN READMANY` per shard, and any key a
+    /// batch did not answer through `txn_read`.
+    auto txn_read_many(redis_keyspace frame, const std::vector<std::string>& keys,
+                       std::chrono::milliseconds timeout)
+        -> std::vector<redis_gateway_detail::txn_typed_read>;
+    /// Keys per `KYTHIRA.TXN READMANY`, so one reply (every value it reads)
+    /// stays a bounded buffer however many keys an MGET names.
+    static constexpr std::size_t k_read_many_keys = 256;
     /// The read on this replica, or nullopt when it does not lead the shard.
     auto txn_read_local(redis_keyspace frame, const std::string& key)
         -> std::optional<redis_gateway_detail::txn_typed_read>;

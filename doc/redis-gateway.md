@@ -1673,6 +1673,17 @@ need forwarding configured the same way plain forwarding does (an internal
 secret, and TLS or the plaintext opt-in). The host's background resolver uses
 the same link to finish transactions whose coordinator died.
 
+`MGET` and multi-key `DEL` read their keys in batches at the tier-1
+isolation levels: the keys whose shard this gateway leads are read in place,
+and the rest go to each shard leader's gateway as one `KYTHIRA.TXN READMANY`
+(up to 256 keys a call), so an `MGET` costs one round trip per shard instead
+of one per key. Under `read_committed_wait` a key another transaction holds
+is then waited for on its own, as before. A peer that does not answer the
+batch (it no longer leads the shard, or it is a gateway from before
+`READMANY` during a rolling upgrade) costs one wasted round trip, and the
+keys are read one by one. Snapshot-isolation reads (`READAT`) are still one
+per key.
+
 ### Typed values in transactions
 
 Inside `EXEC`, and for a multi-key write whose keys are in several shards,
