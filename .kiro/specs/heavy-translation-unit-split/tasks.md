@@ -1,11 +1,11 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 5/8 tasks complete
+## Status: 6/8 tasks complete
 
 **Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
 stacks compile apart from `main.cpp`; task 3 closed; task 5: the HTTP
 transport tests share their transport instantiations, and two more Redis
-tests share the gateway bundles).
+tests share the gateway bundles; task 6: the slow-TU report).
 
 ## Overview
 
@@ -207,11 +207,25 @@ Reference material to read before starting:
     `cache_http_front_end_test` (302 s) is the only user of its front end
     types. Task 5's three items are done.
 
-- [ ] 6. Slow-TU report (Requirement 2.3)
+- [x] 6. Slow-TU report (Requirement 2.3)
   - `scripts/report-slow-tus.py`: misses from the sccache server log joined
     with `.ninja_log`; TUs over budget to the job summary; never fails.
   - Wire it into the `sccache statistics` step of each Build & Test leg.
   - _Requirements: 2.1, 2.3_
+  - Done December 14, 2026. `scripts/report-slow-tus.py` takes the last
+    `.ninja_log` record of every compile edge (objects and precompiled
+    headers; archives and links are not compiles), keeps those the sccache
+    server log names as misses when it is given one, and lists every edge
+    over 120 s (`--budget`), slowest first and named by source through
+    `compile_commands.json`, in the job summary, with one warning
+    annotation. It exits 0 on anything, including a missing log. It runs
+    in the `sccache statistics` step of `build-and-test` (with the server
+    log) and of `future-backend-compat` (which keeps none, so every slow
+    edge is listed; a cache hit takes seconds). Seven fixture tests,
+    `scripts/tests/test_report_slow_tus.py`, run in the lint job beside
+    the other script tests. The budget is one number for every leg: the
+    requirement's 120 s is defined on g++-14, so clang legs read it as a
+    looser bar.
 
 - [ ] 7. Behaviour check (Requirement 5)
   - Diff `--help` of every daemon touched against `main` before the first
