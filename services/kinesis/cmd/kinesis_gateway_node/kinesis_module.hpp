@@ -688,6 +688,12 @@ public:
             return {};
         }
         std::vector<service_node::module_metric> out;
+        // Proposals this node did not submit or forward because their
+        // deadline had passed (`proposal_timing`).
+        if (_cluster) {
+            out.push_back(
+                {"proposals_expired", static_cast<double>(_cluster->expired_count()), {}});
+        }
         if (_raft) {
             out.push_back({"groups", static_cast<double>(_groups), {}});
             out.push_back({"voters", static_cast<double>(_voters.size()), {}});
@@ -713,6 +719,7 @@ public:
             out.push_back({"data_api_not_leader", static_cast<double>(st._not_leader), {}});
             out.push_back({"data_api_stale_route", static_cast<double>(st._stale_route), {}});
             out.push_back({"data_api_unreachable", static_cast<double>(st._unreachable), {}});
+            out.push_back({"data_api_expired", static_cast<double>(st._expired), {}});
         }
         // Task 8: how the handoff between gateways and front ends fares.
         if (_remote_fe) {
@@ -931,6 +938,16 @@ private:
         return std::nullopt;
     }
 
+    /// How long a proposal may still be submitted (`proposal_timing`): a
+    /// local submission and one forward, each up to the command timeout.
+    /// A write whose outcome is unknown fails that plus the clock allowance
+    /// after it started, so a gateway in front waits longer than that.
+    [[nodiscard]] auto proposal_deadlines() const -> kinesis::proposal_timing {
+        kinesis::proposal_timing t;
+        t.budget = _opt._command_timeout * 2;
+        return t;
+    }
+
     [[nodiscard]] static auto wall_ms() -> std::int64_t {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
@@ -1093,6 +1110,7 @@ private:
                                            kinesis::make_http_forwarder<kythira::host_node_id>(
                                                *_peers, _opt._forward_secret, address_of),
                                            _opt._command_timeout, &_write_limits, _guard.get());
+        _cluster->set_proposal_timing(proposal_deadlines());
         // Transaction ops (resharding, task 11) go to the leading gateway,
         // and the host's lock resolver asks other groups' leaders the same
         // way.
@@ -1115,7 +1133,9 @@ private:
         _gateway = std::make_unique<gateway_type>(
             *_front_end,
             [this](const std::string& key, const std::vector<std::byte>& command,
-                   kinesis::admission mode) { return _cluster->propose_local(key, command, mode); },
+                   kinesis::admission mode, std::uint64_t deadline_ms) {
+                return kinesis::forwarded_proposal(*_cluster, key, command, mode, deadline_ms);
+            },
             _store.get(), _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
         _gateway->set_volume_service(_volumes.get());
@@ -1184,12 +1204,15 @@ private:
 
     /// A gateway without a local front end: calls go to KINESIS_FRONT_ENDS
     /// over a client whose timeout covers a front end's longest call (a
-    /// write's commit timeout, then its own data-layer retries).
+    /// write's commit timeout, then its own data-layer retries, or a write
+    /// whose outcome is unknown waiting out its deadline and the clock
+    /// allowance).
     void wire_remote_front_ends() {
         _fe_peers = std::make_unique<kinesis::peer_client>(kinesis::peer_client_config{
             ._tls = !_opt._allow_plaintext,
             ._ca_path = _opt._peer_ca_path,
-            ._timeout = _opt._command_timeout * 2 + std::chrono::seconds{5},
+            ._timeout = _opt._command_timeout * 2 + proposal_deadlines().clock_skew +
+                        std::chrono::seconds{5},
             ._user_agent = std::string(kinesis::k_peer_user_agent),
         });
         _remote_fe = std::make_shared<kinesis::remote_front_ends>(
@@ -1213,9 +1236,8 @@ private:
         _front_end = std::make_unique<front_end_type>(make_front_end_config(), *_authorizer);
         _gateway = std::make_unique<gateway_type>(
             *_front_end,
-            [](const std::string&, const std::vector<std::byte>&, kinesis::admission) {
-                return std::optional<kinesis::apply_result>{};
-            },
+            [](const std::string&, const std::vector<std::byte>&, kinesis::admission,
+               std::uint64_t) { return kinesis::forward_answer{}; },
             nullptr, _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
         wire_layers({}, {});
@@ -1257,6 +1279,7 @@ private:
     /// the data node that leads its group, a read answered by a replica.
     void build_front_end_node() {
         kinesis::remote_data_options ro;
+        ro._proposals = proposal_deadlines();
         // A call the data layer never answered, with what each data node
         // said on the way: at most one line a second, so a node kill does
         // not flood the log.
@@ -1288,9 +1311,8 @@ private:
         // names this node), and would find nothing to propose to.
         _gateway = std::make_unique<gateway_type>(
             *_front_end,
-            [](const std::string&, const std::vector<std::byte>&, kinesis::admission) {
-                return std::optional<kinesis::apply_result>{};
-            },
+            [](const std::string&, const std::vector<std::byte>&, kinesis::admission,
+               std::uint64_t) { return kinesis::forward_answer{}; },
             nullptr, _opt._forward_secret);
         _gateway->set_roles(_opt._roles);
         _remote_leases =

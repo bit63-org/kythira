@@ -30,6 +30,15 @@
 /// (`kinesis_throttle.hpp`: whether the leader applies its write buckets,
 /// under the MAC so a caller cannot strip it), command bytes.
 /// Header `x-kythira-forward: <unix seconds>:<hex HMAC>`.
+///
+/// A proposal also carries its deadline (`proposal_timing`) in
+/// `x-kythira-deadline: <unix milliseconds>`, here and on the data-layer
+/// API's propose route. The leader submits nothing after it and answers a
+/// late one 409 (nothing proposed), as it answers "not the leader". It is
+/// a header, outside the MAC, so a node without deadlines ignores it and a
+/// sender without them is still served: a captured request replayed
+/// within the signature's minute could already be submitted twice, so
+/// stripping the header gives an attacker nothing new.
 
 #include <kythira/kinesis/kinesis_stream_state_machine.hpp>
 #include <kythira/kinesis/kinesis_throttle.hpp>
@@ -38,21 +47,124 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+namespace kythira::kinesis {
+
+/// How long a proposal may still be submitted to its group.
+///
+/// A proposal that a hop gave up on (a forward or data-layer call that
+/// timed out, an answer lost on the way back) may still be running on the
+/// node it reached, or still be on its way there: the forwarding signature
+/// is good for a minute. A node that submits it late puts it in the log
+/// after every write the client made since it retried the 503 it got, so a
+/// late `AddTagsToStream`, retention change, resource policy or lease put
+/// undoes a newer one that was acknowledged, a late `CreateStream` brings
+/// back a stream the client deleted, and a late append lands as a
+/// duplicate after records written after it. So every proposal carries a
+/// deadline, `budget` after the node that took the client's call started
+/// it, on that node's wall clock: no node submits it after the deadline,
+/// and a caller that cannot tell whether a hop submitted it (no answer, or
+/// a 503) reports the failure only once `clock_skew` more has passed, when
+/// no node, its clock up to `clock_skew` behind, can still submit it. An
+/// entry submitted in time commits in log order, before anything submitted
+/// after it, so only the submission needs the bound, not the commit.
+struct proposal_timing {
+    /// Covers the local submission (`raft_stream_cluster`'s command
+    /// timeout, 5 s by default) and one forward, or a front end's rounds of
+    /// route correction.
+    std::chrono::milliseconds budget{10'000};
+    /// How far apart two nodes' wall clocks may be.
+    std::chrono::milliseconds clock_skew{5'000};
+    /// Wall clock in Unix milliseconds; empty means the system clock.
+    std::function<std::uint64_t()> now_ms;
+
+    [[nodiscard]] auto now() const -> std::uint64_t {
+        if (now_ms) {
+            return now_ms();
+        }
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    /// A new proposal's deadline.
+    [[nodiscard]] auto deadline() const -> std::uint64_t {
+        return now() + static_cast<std::uint64_t>(budget.count());
+    }
+
+    /// Whether a proposal with this deadline may no longer be submitted;
+    /// 0 is no deadline (a sender that predates them).
+    [[nodiscard]] auto expired(std::uint64_t deadline_ms) const -> bool {
+        return deadline_ms != 0 && now() > deadline_ms;
+    }
+
+    /// Blocks until no node can submit a proposal with this deadline any
+    /// more.
+    void settle(std::uint64_t deadline_ms) const {
+        if (deadline_ms == 0) {
+            return;
+        }
+        const auto until = deadline_ms + static_cast<std::uint64_t>(clock_skew.count());
+        for (auto t = now(); t < until; t = now()) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds{std::min<std::uint64_t>(until - t, 50)});
+        }
+    }
+};
+
+/// What a forwarded proposal came to, as the node that forwarded it knows.
+struct forward_answer {
+    enum class kind : std::uint8_t {
+        /// Committed; `_result` is its result.
+        committed,
+        /// Nothing was submitted, and nothing will be: the peer does not
+        /// lead the group, holds no replica, refused the request, or got it
+        /// after its deadline. Or the request was never sent.
+        not_proposed,
+        /// The peer may have submitted it, or may still: no answer, or a
+        /// 503 after it was submitted and not seen committed in time.
+        unknown,
+    };
+    kind _kind = kind::not_proposed;
+    std::optional<apply_result> _result{};
+};
+
+}  // namespace kythira::kinesis
 
 namespace kythira::kinesis::forward {
 
 inline constexpr std::string_view k_path = "/_kythira/kinesis/v1/propose";
 inline constexpr std::string_view k_header = "x-kythira-forward";
 inline constexpr std::chrono::seconds k_max_skew{60};
+/// A proposal's deadline, Unix milliseconds (`proposal_timing`).
+inline constexpr std::string_view k_deadline_header = "x-kythira-deadline";
+
+/// The deadline header's value; 0 (no deadline) when absent or malformed.
+[[nodiscard]] inline auto parse_deadline(std::string_view value) -> std::uint64_t {
+    if (value.empty() || value.size() > 19) {
+        return 0;
+    }
+    std::uint64_t out = 0;
+    for (const char c : value) {
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        out = out * 10 + static_cast<std::uint64_t>(c - '0');
+    }
+    return out;
+}
 
 struct proposal {
     std::string _key;

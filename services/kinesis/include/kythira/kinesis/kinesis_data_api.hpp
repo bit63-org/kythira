@@ -30,10 +30,16 @@
 /// on (Requirement 5.2): a node that does not lead the key's group answers
 /// 409 with its leader hint, and the front end corrects its route cache
 /// and tries the leader. Only answers that say nothing was proposed (409,
-/// 404, 421 and a refused connection) are retried; a 503 means the command
-/// may still commit, so the front end answers it as today's timeouts are
-/// answered, and the client retries. Retrying is bounded by
-/// `remote_data_options::_attempts`.
+/// 404, 421 and a request that was never sent) are retried; a 503, or no
+/// answer to a request that was sent, means the command may still commit,
+/// so the front end answers it as today's timeouts are answered, and the
+/// client retries. Retrying is bounded by `remote_data_options::_attempts`.
+///
+/// Every propose carries its deadline (`proposal_timing`) in the
+/// `x-kythira-deadline` header: the data node submits nothing after it and
+/// answers 410 to a call that reaches it late, and a front end whose call
+/// may have been submitted waits until none can be before it fails, so
+/// the client's retry is never overtaken by its first attempt.
 ///
 /// `transact` runs the tier-1 coordinator on whichever data node takes it:
 /// every data node is a Raft member and already sends transaction ops to
@@ -144,6 +150,12 @@ inline constexpr unsigned k_not_leader = 409;
 inline constexpr unsigned k_stale_route = 421;
 /// Not answered now (or, for a write, the outcome is unknown).
 inline constexpr unsigned k_unavailable = 503;
+/// A propose that reached the data node after its deadline: nothing was
+/// proposed, and nothing will be.
+inline constexpr unsigned k_expired = 410;
+/// What a transport answers for a request it sent and got no answer to:
+/// the data node may have acted on it.
+inline constexpr unsigned k_no_answer = 0;
 
 [[nodiscard]] inline auto is_data_api_path(std::string_view target) -> bool {
     return target.starts_with(k_prefix);
@@ -194,7 +206,9 @@ struct data_node_proposal {
         committed,
         not_leader,
         no_replica,
-        failed
+        failed,
+        /// Its deadline passed before it was submitted: nothing proposed.
+        expired,
     };
     kind _kind = kind::failed;
     std::optional<apply_result> _result;
@@ -205,9 +219,10 @@ struct data_node_proposal {
 struct data_api_deps {
     /// The queries and transactions, answered from this node's replicas.
     data_access* _local = nullptr;
-    /// Proposes on this node only (`raft_stream_cluster::propose_here`).
+    /// Proposes on this node only (`raft_stream_cluster::propose_here`),
+    /// submitting nothing after `deadline_ms` (0: no deadline).
     std::function<data_node_proposal(const std::string& key, const std::vector<std::byte>& command,
-                                     admission mode)>
+                                     admission mode, std::uint64_t deadline_ms)>
         _propose_here;
     /// The route check for a keyed request (`check_route`); a request
     /// without a route is checked only for a replica.
@@ -431,8 +446,8 @@ inline void put_channels(codec::writer& w, const std::vector<channel_record>& v)
     return status(data_api::k_no_replica, "no such group here");
 }
 
-[[nodiscard]] inline auto serve_propose(const data_api_deps& deps, std::string_view body)
-    -> data_api_answer {
+[[nodiscard]] inline auto serve_propose(const data_api_deps& deps, std::string_view body,
+                                        std::uint64_t deadline_ms) -> data_api_answer {
     auto r = open_body(body);
     const auto ref = get_route_ref(r);
     const auto key = r.str();
@@ -442,7 +457,7 @@ inline void put_channels(codec::writer& w, const std::vector<channel_record>& v)
     if (auto refused = refuse_route(deps, key, ref)) {
         return std::move(*refused);
     }
-    const auto p = deps._propose_here(key, command, mode);
+    const auto p = deps._propose_here(key, command, mode, deadline_ms);
     switch (p._kind) {
         case data_node_proposal::kind::committed: {
             if (!p._result) {
@@ -459,6 +474,8 @@ inline void put_channels(codec::writer& w, const std::vector<channel_record>& v)
         }
         case data_node_proposal::kind::no_replica:
             return status(data_api::k_no_replica, "no replica of the group here");
+        case data_node_proposal::kind::expired:
+            return status(data_api::k_expired, "reached this node after its deadline");
         case data_node_proposal::kind::failed:
             break;
     }
@@ -643,10 +660,12 @@ template<typename T>
 }  // namespace data_api_detail
 
 /// Answers a data-layer API request, or nothing when `target` is not one.
-/// `allowed` is the listener's verdict on the caller.
+/// `allowed` is the listener's verdict on the caller; `deadline_ms` is a
+/// propose's deadline (`x-kythira-deadline`, 0: none).
 [[nodiscard]] inline auto serve_data_api(const data_api_deps& deps, bool allowed,
                                          std::string_view method, std::string_view target,
-                                         std::string_view body) -> std::optional<data_api_answer> {
+                                         std::string_view body, std::uint64_t deadline_ms = 0)
+    -> std::optional<data_api_answer> {
     using namespace data_api_detail;  // NOLINT(google-build-using-namespace)
     if (!data_api::is_data_api_path(target)) {
         return std::nullopt;
@@ -659,7 +678,7 @@ template<typename T>
     }
     try {
         if (target == data_api::k_propose_path) {
-            return serve_propose(deps, body);
+            return serve_propose(deps, body, deadline_ms);
         }
         if (target == data_api::k_transact_path) {
             return serve_transact(deps, body);
@@ -688,10 +707,13 @@ template<typename T>
 // The front end's side
 // ---------------------------------------------------------------------------
 
-/// One POST to a data node at `address` ("host:port"): status and body, or
-/// nothing when it could not be reached.
+/// One POST to a data node at `address` ("host:port"), with a propose's
+/// deadline (0: none, or not a propose): status and body; nothing when the
+/// request was never sent; `data_api::k_no_answer` when it was sent and
+/// no answer came back.
 using data_transport = std::function<std::optional<std::pair<unsigned, std::string>>(
-    const std::string& address, std::string_view target, std::string body)>;
+    const std::string& address, std::string_view target, std::string body,
+    std::uint64_t deadline_ms)>;
 
 struct remote_data_options {
     /// Rounds of route correction a call may take (not leader, stale route,
@@ -707,6 +729,8 @@ struct remote_data_options {
     /// order), so an operator sees where the data layer stopped taking
     /// calls. Empty is silent.
     std::function<void(std::string_view)> _on_failure;
+    /// The deadline each propose gets, and the skew it is waited out with.
+    proposal_timing _proposals{};
 };
 
 struct remote_data_stats {
@@ -715,6 +739,9 @@ struct remote_data_stats {
     std::uint64_t _stale_route = 0;
     std::uint64_t _no_replica = 0;
     std::uint64_t _unreachable = 0;
+    /// Proposes given up because their deadline passed before a data node
+    /// took them.
+    std::uint64_t _expired = 0;
 };
 
 /// `data_access` over the data-layer API: what a front end without the
@@ -741,11 +768,13 @@ public:
 
     auto propose(const std::string& key, std::vector<std::byte> command, admission mode)
         -> std::optional<apply_result> override {
-        const auto body = keyed(key, data_api::k_propose_path, true,
-                                [&](codec::writer& w, const std::optional<route_ref>& ref) {
-                                    data_api_detail::put_route_ref(w, ref);
-                                    w.str(key).u8(static_cast<std::uint8_t>(mode)).bytes(command);
-                                });
+        const auto body = keyed(
+            key, data_api::k_propose_path, true,
+            [&](codec::writer& w, const std::optional<route_ref>& ref) {
+                data_api_detail::put_route_ref(w, ref);
+                w.str(key).u8(static_cast<std::uint8_t>(mode)).bytes(command);
+            },
+            _options._proposals.deadline());
         if (!body) {
             return std::nullopt;
         }
@@ -972,13 +1001,14 @@ private:
         f(_stats);
     }
 
-    auto call(const std::string& address, std::string_view target, std::string body)
-        -> std::optional<std::pair<unsigned, std::string>> {
+    /// A transport that throws may have sent the request: no answer.
+    auto call(const std::string& address, std::string_view target, std::string body,
+              std::uint64_t deadline_ms = 0) -> std::optional<std::pair<unsigned, std::string>> {
         count([](remote_data_stats& s) { ++s._calls; });
         try {
-            return _transport(address, target, std::move(body));
+            return _transport(address, target, std::move(body), deadline_ms);
         } catch (const std::exception&) {
-            return std::nullopt;
+            return std::pair{data_api::k_no_answer, std::string()};
         }
     }
 
@@ -1030,9 +1060,15 @@ private:
     /// One keyed call: built with the route it is sent by, sent to the
     /// route's targets in order, its route corrected on every answer that
     /// says nothing was done. The 200 body, or nothing.
+    ///
+    /// A write (a propose, with `deadline_ms`) goes to no node after its
+    /// deadline. One that a node may have taken (a 503, or no answer)
+    /// is never sent on: the call fails, once no node can still submit it
+    /// (`proposal_timing::settle`), so the client's retry of the 503 it
+    /// gets cannot land before this attempt.
     template<typename Build>
-    auto keyed(const std::string& key, std::string_view target, bool write, Build&& build)
-        -> std::optional<std::string> {
+    auto keyed(const std::string& key, std::string_view target, bool write, Build&& build,
+               std::uint64_t deadline_ms = 0) -> std::optional<std::string> {
         std::string trail;
         const auto note = [&](const std::string& node, const std::string& address,
                               std::string_view what) {
@@ -1051,7 +1087,14 @@ private:
             }
             return std::nullopt;
         };
+        const auto expired = [&]() -> std::optional<std::string> {
+            count([](remote_data_stats& s) { ++s._expired; });
+            return give_up("passed its deadline before a data node took it");
+        };
         for (int attempt = 0; attempt < _options._attempts; ++attempt) {
+            if (write && _options._proposals.expired(deadline_ms)) {
+                return expired();
+            }
             const auto route = _routes.ensure(key);
             if (!route) {
                 note("-", "-", "no route");
@@ -1077,7 +1120,10 @@ private:
                     note(node, "-", "no address");
                     continue;
                 }
-                const auto res = call(*address, target, body);
+                if (write && _options._proposals.expired(deadline_ms)) {
+                    return expired();
+                }
+                const auto res = call(*address, target, body, deadline_ms);
                 if (!res) {
                     note(node, *address, "unreachable");
                     _routes.on_connection_failure(node);
@@ -1086,6 +1132,19 @@ private:
                 const auto& [code, answer] = *res;
                 if (code == data_api::k_ok) {
                     return answer;
+                }
+                if (code == data_api::k_no_answer) {
+                    note(node, *address, "no answer");
+                    _routes.on_connection_failure(node);
+                    if (write) {
+                        // The node may have taken it, or may yet.
+                        _options._proposals.settle(deadline_ms);
+                        return give_up("got no answer; may have committed");
+                    }
+                    continue;
+                }
+                if (write && code == data_api::k_expired) {
+                    return expired();
                 }
                 if (_options._on_failure) {
                     const bool text =
@@ -1151,7 +1210,9 @@ private:
                     continue;
                 }
                 if (write) {
-                    // 503 on a write: it may still commit. Never retried.
+                    // 503 on a write: it may still commit. Never retried,
+                    // and failed only once nothing can submit it any more.
+                    _options._proposals.settle(deadline_ms);
                     return give_up("may have committed");
                 }
                 // A read the node could not answer now: try the next.
@@ -1295,8 +1356,8 @@ template<typename Client>
         return std::chrono::system_clock::now();
     }) -> data_transport {
     return [&client, secret = std::move(secret), clock = std::move(clock)](
-               const std::string& address, std::string_view target,
-               std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+               const std::string& address, std::string_view target, std::string body,
+               std::uint64_t deadline_ms) -> std::optional<std::pair<unsigned, std::string>> {
         const auto signature = forward::sign(secret, data_api::signed_text(target, body), clock());
         std::vector<std::pair<std::string, std::string>> headers = {
             {std::string(forward::k_header), signature},
@@ -1306,12 +1367,19 @@ template<typename Client>
         if (auto id = sanitized_request_id(current_request_id()); !id.empty()) {
             headers.emplace_back(std::string(k_request_id_header), std::move(id));
         }
-        const auto res = client.request(address, boost::beast::http::verb::post, target,
-                                        std::move(headers), std::move(body));
-        if (!res) {
+        if (deadline_ms != 0) {
+            headers.emplace_back(std::string(forward::k_deadline_header),
+                                 std::to_string(deadline_ms));
+        }
+        auto out = client.exchange(address, boost::beast::http::verb::post, target,
+                                   std::move(headers), std::move(body));
+        if (!out._response) {
+            if (out._sent) {
+                return std::pair{data_api::k_no_answer, std::string()};
+            }
             return std::nullopt;
         }
-        return std::pair{res->_status, std::move(res->_body)};
+        return std::pair{out._response->_status, std::move(out._response->_body)};
     };
 }
 
@@ -1374,8 +1442,9 @@ template<typename Host, typename RaftCluster, typename Local>
     data_api_deps deps;
     deps._local = &local;
     deps._propose_here = [&cluster, text](const std::string& key,
-                                          const std::vector<std::byte>& command, admission mode) {
-        const auto r = cluster.propose_here(key, command, mode);
+                                          const std::vector<std::byte>& command, admission mode,
+                                          std::uint64_t deadline_ms) {
+        const auto r = cluster.propose_here(key, command, mode, deadline_ms);
         data_node_proposal out;
         out._result = r._result;
         if (r._leader) {
@@ -1394,6 +1463,9 @@ template<typename Host, typename RaftCluster, typename Local>
                 break;
             case here::failed:
                 out._kind = data_node_proposal::kind::failed;
+                break;
+            case here::expired:
+                out._kind = data_node_proposal::kind::expired;
                 break;
         }
         return out;

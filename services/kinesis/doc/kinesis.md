@@ -19,6 +19,17 @@ Unmodified clients point their endpoint at any node of a cluster:
 Every node takes every call. A write is forwarded to the leader of its
 shard's Raft group; a read is served from the receiving node's own replica.
 
+A write has a deadline: twice `KINESIS_COMMAND_TIMEOUT_MS` (10 s by
+default) after the node that took the call proposed it. No node submits
+it after that, so a write held up on its way to the leader (a hung
+connection, a node paused mid-election) can never land after the newer
+writes a client made once it retried, which would undo an acknowledged
+tag, retention, policy or lease change, bring back a deleted stream, or
+put a duplicate record after later ones. When the node cannot tell
+whether the leader took a write, it answers the error only once the
+deadline and a 5 s clock allowance have passed, so such a failure takes
+up to 15 s. Node clocks are assumed within 5 s of each other (NTP).
+
 ## The model
 
 - **Streams and shards.** A stream is a catalog entry. A shard is a

@@ -14,6 +14,7 @@
 #include <kythira/kinesis/kinesis_data_api.hpp>
 #include <kythira/kinesis/kinesis_peer_client.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,6 +53,11 @@ layered_access::layered_access(const cluster_handle& handle, layout_kind kind)
     i._peers = std::make_unique<peer_client>(peer_client_config{._tls = false, ._ca_path = {}});
     remote_data_options ro;
     ro._clock = [&cluster] { return cluster.now_ms(); };
+    // A write whose outcome is unknown (a suite making the cluster
+    // unavailable) fails once its deadline and the clock allowance have
+    // passed: seconds here, not the daemon's fifteen.
+    ro._proposals.budget = std::chrono::seconds{2};
+    ro._proposals.clock_skew = std::chrono::milliseconds{250};
     i._remote = std::make_unique<remote_data_access>(
         std::vector<std::string>{i._data_node->address()},
         make_http_data_transport(*i._peers, std::string(layout_detail::k_secret)), ro);
