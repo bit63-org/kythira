@@ -112,6 +112,20 @@ concept txn_snapshot_client =
         { c.read_at(k, ts, t) } -> std::same_as<txn_read_result<Key>>;
     };
 
+/// @brief A client that can read many keys in one call, so a reader of many
+///        keys pays one round trip per shard instead of one per key.
+///
+/// - `read_many(keys, timeout)`: what `read` returns for each of `keys`, in
+///   order, one result per key. A key the client could not batch it reads
+///   one at a time; it throws as `read` does when a key has no answer by
+///   the timeout.
+template<typename C, typename Key>
+concept txn_batch_read_client =
+    txn_participant_client<C, Key> &&
+    requires(C& c, const std::vector<Key>& keys, std::chrono::milliseconds t) {
+        { c.read_many(keys, t) } -> std::same_as<std::vector<txn_read_result<Key>>>;
+    };
+
 /// @brief How `commit()` ended (Requirement 3.8).
 enum class txn_outcome_kind : std::uint8_t {
     committed,
@@ -332,6 +346,44 @@ public:
             std::this_thread::sleep_for(backoff);
             backoff = std::min(backoff * 2, std::chrono::milliseconds{100});
         }
+    }
+
+    /// @brief The committed value of each of `keys`, in order, as `get` reads
+    ///        each one.
+    ///
+    /// With a client that reads in batches (`txn_batch_read_client`) and an
+    /// unversioned isolation level, every key is read in one `read_many`
+    /// call; only a key another transaction holds, under
+    /// `read_committed_wait`, goes on through `get` to be waited for or
+    /// resolved. Versioned levels read each key at the start timestamp
+    /// through `get`, as does any client without `read_many`.
+    auto get_many(const std::vector<Key>& keys)
+        -> std::vector<std::optional<std::vector<std::byte>>> {
+        require_open("get_many");
+        std::vector<std::optional<std::vector<std::byte>>> out;
+        out.reserve(keys.size());
+        if constexpr (txn_batch_read_client<Client, Key>) {
+            if (!is_versioned(_options.isolation) && !keys.empty()) {
+                const auto deadline = std::chrono::steady_clock::now() + _options.timeout;
+                auto reads = _client.read_many(keys, remaining(deadline));
+                if (reads.size() == keys.size()) {
+                    const bool waits = _options.isolation == txn_isolation::read_committed_wait;
+                    for (std::size_t i = 0; i < keys.size(); ++i) {
+                        auto& read = reads[i];
+                        if (!waits || !read._intent.has_value() || read._intent->_txn == _txn) {
+                            out.push_back(std::move(read._value));
+                        } else {
+                            out.push_back(get(keys[i]));
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        for (const auto& key : keys) {
+            out.push_back(get(key));
+        }
+        return out;
     }
 
     /// @brief Commit the buffered writes. Closes the transaction whatever the
