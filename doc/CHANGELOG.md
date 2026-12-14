@@ -17,6 +17,14 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `mixed` opt-in), through `RegisterHost`, `ProvisionHost` and the new
   `UpdateHostLayout`. The layout is rendered into the host's measured
   provisioning file as hull's `service-vm` lines (task 18).
+- **Metal hands hosts to their services and drains through them.** The
+  registry leader joins each host to the services that own it (EC2,
+  khold, S3, and both for a storage VM host's service VMs), tells them
+  when its state or failure domains change, and drains by asking and
+  polling them; a drain that would strand replicas is refused unless
+  `DrainHost` says `Force`, and `DeadlineMinutes` sets EC2's
+  scheduled-event deadline (task 11, metal's side; the services answer
+  through one JSON call over mutual TLS).
 
 - **`ca_cluster_node` compiles its two Raft stacks apart from
   `main.cpp`.** The plain-TCP and mutual-TLS instantiations of

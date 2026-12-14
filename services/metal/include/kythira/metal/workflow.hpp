@@ -45,10 +45,10 @@
 /// no blind retry.
 ///
 /// The other steps are finished by the component they wait on, through
-/// `report_step_command`: checks (task 9), the owning service (task 11),
-/// the wipe image (task 12). The boot layer (task 5) moves a host from
-/// `registered` to `discovered` on its discovery report, and enrollment
-/// (task 8) from `booting` to `enrolling` to `checking`.
+/// `report_step_command`: checks (task 9), the owning services through
+/// `service_agent` (task 11, service_link.hpp), the wipe image (task 12). The boot layer (task 5)
+/// moves a host from `registered` to `discovered` on its discovery report, and enrollment (task 8)
+/// from `booting` to `enrolling` to `checking`.
 
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
@@ -105,6 +105,10 @@ struct workflow_config {
     /// A manual driver's netboot and wipe steps wait for the operator with
     /// no deadline unless one is set here (Requirement 5.5).
     std::optional<std::int64_t> manual_deadline_ms;
+    /// A drain waits on the owning services moving data, which takes as
+    /// long as the data does (task 11): no deadline unless one is set here.
+    /// The services report progress, and a refusal fails it at once.
+    std::optional<std::int64_t> drain_deadline_ms;
     /// The actor the engine's commands name in host history.
     std::string actor = "workflow";
 };
@@ -114,6 +118,9 @@ struct workflow_config {
                                         const workflow_config& cfg) -> std::int64_t {
     if (needs_power(kind) && h.power.driver == power_driver::manual) {
         return cfg.manual_deadline_ms ? now_ms + *cfg.manual_deadline_ms : 0;
+    }
+    if (kind == step_kind::drain) {
+        return cfg.drain_deadline_ms ? now_ms + *cfg.drain_deadline_ms : 0;
     }
     auto it = cfg.role_deadline_ms.find(h.role);
     return now_ms + (it == cfg.role_deadline_ms.end() ? cfg.step_deadline_ms : it->second);
