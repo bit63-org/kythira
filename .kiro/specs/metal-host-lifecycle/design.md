@@ -133,6 +133,16 @@ the host reports with its checks at every boot: NUMA nodes and their
 CPUs and memory, each physical core's threads, the node of each drive's
 PCIe function, and whether the IOMMU is strict.
 
+As built (task 19b): the S3 service VM's CSR is
+`CN=kythira-metal-host-<id>-service-s3_storage` and its certificate
+carries only `urn:kythira:metal:host:<id>:service:s3_storage`, so it can
+act for S3 and for nothing the host does. Its quote adds PCR 13 (the
+helm guest and service VM images systemd-stub measured beside hull) to
+the host's PCRs and pins nothing. The PCRs cannot tell a service VM from
+its host, so the order does: a host's enrollment is begun only while it
+is `booting` or `enrolling`, before hull starts any service VM, and a
+service VM's only once the host has enrolled in this boot.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come
@@ -241,6 +251,9 @@ enrollment_json.hpp` has the field list):
 | `POST /v1/enroll/begin` | `host_id`, EK and AK as `TPM2B_PUBLIC` | `TPM2B_ID_OBJECT` and `TPM2B_ENCRYPTED_SECRET` (MakeCredential for the AK's name), a 32-byte nonce, the SHA-256 PCR selection, `expires_in` (600 s) |
 | `POST /v1/enroll/finish` | the 32-byte credential from ActivateCredential, the quote (`TPMS_ATTEST` + `TPMT_SIGNATURE`) with the nonce, the selected PCR values, the TLS key (`TPM2B_PUBLIC`), the AK's certify of it, a PEM CSR signed by it | certificate and chain (PEM), `not_after`; or `{"error", "message"}` |
 | `POST /v1/enroll/renew/begin`, `/renew/finish` (mTLS) | as above without the EK, AK and credential; the AK recorded at enrollment signs | as above |
+
+An S3 service VM sends the same requests with `"service": "s3_storage"`
+(task 19b); any other service is refused.
 
 Decisions taken while building it:
 

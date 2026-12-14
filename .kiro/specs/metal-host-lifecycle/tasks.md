@@ -332,7 +332,7 @@ Clark 2026-12-08). The merged registry already allows a storage
     workflow, a layout changes only before enrollment or while drained;
     the socket split behind `mixed` is checked at boot by task 19.
 
-- [ ] 19. Service VM enrollment and joining
+- [x] 19. Service VM enrollment and joining
   - Enrollment of an S3 service VM through the vTPM with the host's
     expected PCRs plus the service VM image's; certificate with the
     `:service:s3_storage` URI; renewal. khold service VMs enroll through
@@ -378,9 +378,30 @@ Clark 2026-12-08). The merged registry already allows a storage
     9's checks (hull-init, hull-host-agent 11.10)
   - _Requirements: 17.7, 17.8, 17.11, 12.3_
 
-- [ ] 19b. S3 service VM enrollment
+- [x] 19b. S3 service VM enrollment
   - The enrollment half of task 19 above
   - _Requirements: 8.5, 17.5, 17.6_
+  - Done: an S3 service VM enrolls with the same begin and finish as a
+    host, naming its service (`service` in the JSON requests): the
+    host's EK through hull's TPM proxy, its own fresh AK, and a policy
+    of the host's pinned firmware PCRs, image PCR 11 and provisioning
+    PCR 15 plus PCR 13 (`extra_files_pcr`) for the helm guest and service
+    VM images measured beside hull (`service_vm_policy`, pinning
+    nothing). The CSR is `CN=kythira-metal-host-<id>-service-s3_storage`
+    and the certificate carries only
+    `urn:kythira:metal:host:<id>:service:s3_storage`, never the host's or
+    the antikythera server's name; it renews with the VM's AK like a
+    host's. `service_vm_enrollment.hpp` admits it only once the host
+    has enrolled in this boot (state `checking` or later, firmware
+    pinned) and its running layout has an S3 VM, which is what keeps a
+    VM from enrolling as its host: both quote the same PCRs, but a
+    host's enrollment is begun only in `booting` or `enrolling`, before
+    hull starts any service VM. A khold VM is refused (it enrolls via
+    `ak-khold`'s `cert_request`). Its node takes server identity and
+    failure domains from the host (task 11's view). Left for task 5b,
+    which serves enrollment: the session's `(host, service)` key and
+    PCR 13 from the image catalog (task 7 records it when it publishes
+    a hull image with its extra files)
 
 - [ ] 20. Bare metal to service VM migration tests
   - `linux` khold host to a `vm_host` with a khold service VM and back,

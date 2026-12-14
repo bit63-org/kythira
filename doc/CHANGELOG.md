@@ -33,6 +33,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   host for one reboot, sanitizes the released drives, and boots into the
   new layout. A `mixed` layout is checked against the socket topology the
   host reports at every boot (task 19a).
+- **S3 service VMs enroll with metal.** An S3 service VM enrolls through
+  its host's TPM (via hull's proxy) with its own attestation key, after
+  its host and against the host's measurements plus its own image, and
+  gets a 7-day certificate naming the host and the S3 service only,
+  which it renews like a host (task 19b).
 
 - **`ca_cluster_node` compiles its two Raft stacks apart from
   `main.cpp`.** The plain-TCP and mutual-TLS instantiations of

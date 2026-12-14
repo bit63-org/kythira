@@ -40,6 +40,24 @@
 ///
 /// Only the SHA-256 PCR bank is accepted: every TPM 2.0 the fleet meets has
 /// it, and one bank keeps one expected value per PCR.
+///
+/// **Service VMs** (task 19b, Requirement 17.5). An S3 service VM enrolls
+/// with the same two calls, naming its service. Its virtual TPM is hull's
+/// proxy to the host's TPM (antikythera helm-kvm-guests Requirement 7), so
+/// the EK is the host's and the quote covers the host's PCRs: the pinned
+/// firmware PCRs (the host enrolled first, so nothing is pinned here), PCR
+/// 11 for hull, PCR 13 for the images systemd-stub measured beside it (the
+/// helm guest image and the service VM image), and PCR 15 for the host's
+/// provisioning file (`service_vm_policy`). The AK is the VM's own, made
+/// under its own primary key, so a renewal is the VM's alone. The CSR must
+/// be `CN=kythira-metal-host-<id>-service-<service>` and the certificate
+/// names the host and the service (`enrollment_issuer.hpp`), never the
+/// host alone. The PCRs cannot tell the host from its service VM, so what
+/// keeps a service VM from enrolling as the host is order: the data layer
+/// begins a host's enrollment only while the host is `booting` or
+/// `enrolling`, before hull starts service VMs, and a service VM's only once
+/// the host has enrolled and its layout names that service
+/// (`service_vm_enrollment.hpp`).
 
 #include <kythira/metal/tpm2_crypto.hpp>
 #include <kythira/metal/tpm2_wire.hpp>
@@ -92,6 +110,10 @@ inline constexpr unsigned image_pcr = 11;
 /// The PCR the image's init extends with the provisioning file's digest
 /// (antikythera hull `measured_boot.hpp` provisioning_pcr).
 inline constexpr unsigned provisioning_pcr = 15;
+/// The PCR systemd-stub measures a UKI's extra files into: on an
+/// antikythera host the helm guest image and the service VM image
+/// (antikythera helm-kvm-guests design, "Host boot").
+inline constexpr unsigned extra_files_pcr = 13;
 /// The highest PCR index a TPM 2.0 PC client has.
 inline constexpr unsigned max_pcr = 23;
 /// Credential and nonce sizes: one SHA-256 digest each.
@@ -557,6 +579,8 @@ struct tpm_session {
     std::vector<unsigned> pcrs;
     clock_type::time_point expires;
     bool renewal = false;
+    /// The service VM enrolling (`s3_storage`); empty for the host itself.
+    std::string service;
 };
 
 /// What the host sends to finish.
@@ -593,6 +617,50 @@ struct enrollment_verdict {
 /// The common name a host's CSR must carry.
 [[nodiscard]] inline auto host_common_name(std::uint64_t host_id) -> std::string {
     return "kythira-metal-host-" + std::to_string(host_id);
+}
+
+/// The services whose service VM enrolls here (Requirement 17.5): S3. A
+/// khold service VM enrolls through `ak-khold`'s `cert_request`.
+[[nodiscard]] inline auto enrolls_here(std::string_view service) -> bool {
+    return service == "s3_storage";
+}
+
+/// The common name a service VM's CSR must carry: never a host's, whose
+/// name ends in digits.
+[[nodiscard]] inline auto service_common_name(std::uint64_t host_id, std::string_view service)
+    -> std::string {
+    return host_common_name(host_id) + "-service-" + std::string(service);
+}
+
+/// The common name a session's CSR must carry.
+[[nodiscard]] inline auto session_common_name(const tpm_session& s) -> std::string {
+    return s.service.empty() ? host_common_name(s.host_id)
+                             : service_common_name(s.host_id, s.service);
+}
+
+/// A service VM's policy from its host's (Requirement 17.5): the host's
+/// pinned firmware PCRs, image PCR 11 and provisioning PCR 15, plus PCR 13
+/// for the extra files measured beside hull (`extra_files_pcr`). Faults
+/// when the host has not pinned its firmware PCRs yet (it enrolls first),
+/// or `pcr13` is not a SHA-256 digest.
+[[nodiscard]] inline auto service_vm_policy(const pcr_policy& host, byte_view pcr13)
+    -> tpm2::decoded<pcr_policy> {
+    using result = tpm2::decoded<pcr_policy>;
+    for (const auto p : firmware_pcrs) {
+        if (!host.pinned.contains(p)) {
+            return result::fail("the host has not enrolled: its firmware PCRs are not pinned");
+        }
+    }
+    if (pcr13.size() != 32) {
+        return result::fail("PCR 13 is not a SHA-256 digest");
+    }
+    if (!host.image.contains(image_pcr) || !host.provisioning) {
+        return result::fail("a service VM's policy needs the host's PCR 11 and PCR 15");
+    }
+    pcr_policy out = host;
+    out.pin_on_first_boot.clear();
+    out.image[extra_files_pcr].assign(pcr13.begin(), pcr13.end());
+    return out;
 }
 
 /// Begins a TPM enrollment for `host`. Faults (nothing committed, nothing
@@ -653,7 +721,8 @@ struct enrollment_verdict {
 /// registry recorded at enrollment: a fresh nonce and the selection.
 [[nodiscard]] inline auto begin_renewal(std::uint64_t host_id, byte_view ak_public,
                                         const pcr_policy& policy, clock_type::time_point now,
-                                        const tpm2::random_fill& random = tpm2::os_random)
+                                        const tpm2::random_fill& random = tpm2::os_random,
+                                        std::string_view service = {})
     -> tpm2::decoded<std::pair<tpm_challenge, tpm_session>> {
     using result = tpm2::decoded<std::pair<tpm_challenge, tpm_session>>;
     auto ak = tpm2::parse_public(ak_public);
@@ -674,7 +743,36 @@ struct enrollment_verdict {
     session.pcrs = challenge.pcrs;
     session.expires = now + session_lifetime;
     session.renewal = true;
+    session.service = std::string(service);
     return std::pair{std::move(challenge), std::move(session)};
+}
+
+/// Begins the enrollment of `host`'s service VM for `service` (task 19b):
+/// the host's EK through hull's TPM proxy, the VM's own fresh AK, and a
+/// policy from `service_vm_policy`. The caller has checked that the host
+/// enrolled and that its layout runs that service
+/// (`service_vm_enrollment_fault`).
+[[nodiscard]] inline auto begin_service_vm_enrollment(
+    const registered_host& host, std::string_view service, byte_view ek_public, byte_view ak_public,
+    const pcr_policy& policy, clock_type::time_point now,
+    const tpm2::random_fill& random = tpm2::os_random)
+    -> tpm2::decoded<std::pair<tpm_challenge, tpm_session>> {
+    using result = tpm2::decoded<std::pair<tpm_challenge, tpm_session>>;
+    if (!enrolls_here(service)) {
+        return result::fail(
+            "only an S3 service VM enrolls with metal; khold's enrolls with "
+            "cert_request");
+    }
+    if (!policy.pin_on_first_boot.empty()) {
+        return result::fail("a service VM's policy must not pin PCRs");
+    }
+    auto begun = begin_tpm_enrollment(host, ek_public, ak_public, policy, now, random);
+    if (!begun) {
+        return begun;
+    }
+    auto pair = std::move(begun).value();
+    pair.second.service = std::string(service);
+    return pair;
 }
 
 /// Finishes an enrollment or renewal begun with `session` under `policy`
@@ -719,7 +817,7 @@ struct enrollment_verdict {
         out.failure = quote.failure;
         return out;
     }
-    auto csr = check_csr(evidence.csr_pem, host_common_name(session.host_id));
+    auto csr = check_csr(evidence.csr_pem, session_common_name(session));
     if (!csr) {
         out.failure = csr.error();
         return out;
@@ -733,6 +831,11 @@ struct enrollment_verdict {
             check_key_binding(*ak, *key, evidence.certify_attest, evidence.certify_signature, *csr);
         !why.empty()) {
         out.failure = why;
+        return out;
+    }
+    if (!session.service.empty() && !quote.newly_pinned.empty()) {
+        // A service VM pins nothing: its host already did.
+        out.failure = "a service VM's policy must not pin PCRs";
         return out;
     }
     out.newly_pinned = quote.newly_pinned;

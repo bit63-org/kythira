@@ -253,11 +253,19 @@ inline auto parse_object(std::string_view body) -> tpm2::decoded<json::object> {
 
 }  // namespace detail
 
+/// Whether a request's `service` names none of the services whose VM
+/// enrolls here (empty is the host itself).
+[[nodiscard]] inline auto service_name_fault(std::string_view service) -> bool {
+    return !service.empty() && !enrolls_here(service);
+}
+
 /// `POST /v1/enroll/begin`.
 struct begin_request {
     std::uint64_t host_id = 0;
     tpm2::bytes ek_public;
     tpm2::bytes ak_public;
+    /// A service VM's service (`s3_storage`, task 19b); absent for the host.
+    std::string service;
 };
 
 [[nodiscard]] inline auto decode_begin_request(std::string_view body)
@@ -272,8 +280,12 @@ struct begin_request {
     r.host_id = f.u64("host_id");
     r.ek_public = f.b64("ek_public");
     r.ak_public = f.b64("ak_public");
+    r.service = f.string("service", false);
     if (auto e = f.finish(); !e.empty()) {
         return result::fail(e);
+    }
+    if (service_name_fault(r.service)) {
+        return result::fail("service is not one whose VM enrolls with metal (s3_storage)");
     }
     return r;
 }
@@ -283,6 +295,9 @@ struct begin_request {
     o["host_id"] = r.host_id;
     o["ek_public"] = base64_encode(r.ek_public);
     o["ak_public"] = base64_encode(r.ak_public);
+    if (!r.service.empty()) {
+        o["service"] = r.service;
+    }
     return boost::json::serialize(o);
 }
 
@@ -339,12 +354,17 @@ struct begin_request {
 struct finish_request {
     std::uint64_t host_id = 0;
     tpm_evidence evidence;
+    /// As `begin_request::service`.
+    std::string service;
 };
 
-[[nodiscard]] inline auto encode_finish_request(std::uint64_t host_id, const tpm_evidence& e)
-    -> std::string {
+[[nodiscard]] inline auto encode_finish_request(std::uint64_t host_id, const tpm_evidence& e,
+                                                std::string_view service = {}) -> std::string {
     boost::json::object o;
     o["host_id"] = host_id;
+    if (!service.empty()) {
+        o["service"] = service;
+    }
     if (!e.credential.empty()) {
         o["credential"] = base64_encode(e.credential);
     }
@@ -410,8 +430,12 @@ struct finish_request {
         }
     }
     r.evidence.csr_pem = f.string("csr");
+    r.service = f.string("service", false);
     if (auto e = f.finish(); !e.empty()) {
         return result::fail(e);
+    }
+    if (service_name_fault(r.service)) {
+        return result::fail("service is not one whose VM enrolls with metal (s3_storage)");
     }
     return r;
 }

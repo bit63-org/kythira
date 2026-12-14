@@ -42,7 +42,8 @@ holds the start-time check.
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
 | `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
 | `include/kythira/metal/enrollment.hpp` | begin/finish enrollment and renewal, the PCR policy (image PCR 11, provisioning PCR 15, firmware PCRs pinned at first boot), CSR and key-binding checks, enrollment windows | 8 |
-| `include/kythira/metal/enrollment_issuer.hpp` | signs the host's CSR with core's CA, naming the host (and the antikythera server) | 8 |
+| `include/kythira/metal/enrollment_issuer.hpp` | signs the host's CSR with core's CA, naming the host (and the antikythera server), or an S3 service VM's naming the host and the service | 8, 19b |
+| `include/kythira/metal/service_vm_enrollment.hpp` | when an S3 service VM may enroll (after its host, in this boot) and its PCR policy from the host's record | 19b |
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
