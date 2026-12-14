@@ -282,6 +282,23 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     return static_cast<double>(ms) / 1000.0;
 }
 
+/// A service layout as the API shows it and takes it.
+[[nodiscard]] inline auto layout_json(const service_layout& l) -> json::object {
+    json::array vms;
+    for (const auto& vm : l.vms) {
+        json::array drives;
+        for (const auto& d : vm.drives) {
+            drives.emplace_back(d);
+        }
+        vms.emplace_back(json::object{{"Service", to_string(vm.service)},
+                                      {"Drives", std::move(drives)},
+                                      {"Cpus", vm.cpus},
+                                      {"MemoryMiB", vm.memory_mib},
+                                      {"NetworkFunction", vm.net}});
+    }
+    return {{"ServiceVms", std::move(vms)}, {"Mixed", l.mixed}};
+}
+
 /// A rack as the API shows it, with how many live hosts name it.
 [[nodiscard]] inline auto rack_json(const rack_record& rk, std::size_t hosts) -> json::object {
     json::object o{{"RackId", rk.id},
@@ -354,6 +371,9 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     }
     if (h.window_expires_ms != 0) {
         o["EnrollmentWindowExpiresAt"] = seconds(h.window_expires_ms);
+    }
+    if (!h.layout.empty()) {
+        o["Layout"] = layout_json(h.layout);
     }
     if (!h.rack.empty()) {
         o["Rack"] = h.rack;
@@ -705,7 +725,7 @@ private:
             case api_operation::open_enrollment_window:
                 return open_window(c);
             case api_operation::provision_host:
-                return set_goal(c, host_goal::in_service);
+                return provision(c);
             case api_operation::reprovision_host:
                 return reprovision(c);
             case api_operation::cordon_host:
@@ -748,6 +768,8 @@ private:
                 return update_rack(c);
             case api_operation::describe_racks:
                 return describe_racks(c);
+            case api_operation::update_host_layout:
+                return update_host_layout(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -793,6 +815,11 @@ private:
         op.image_id = c.in.has("ImageId") ? c.in.u64("ImageId") : 0;
         op.boot_node = c.in.string("BootNode", false);
         op.rack = c.in.string("Rack", false);
+        if (c.in.has("Layout")) {
+            if (auto e = parse_layout(c.in, op.layout); !e.empty()) {
+                return invalid(e);
+            }
+        }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1183,6 +1210,114 @@ private:
         }
         return commit(c, discard_unclaimed_command{.mac = *mac}, "",
                       [](const registry_result&) { return boost::json::object{}; });
+    }
+
+    /// `Layout`: `{"ServiceVms": [{"Service", "Drives", "Cpus", "MemoryMiB",
+    /// "NetworkFunction"}], "Mixed"}`. The registry checks the rules; this
+    /// checks the shape.
+    [[nodiscard]] static auto parse_layout(detail::fields& in, service_layout& out) -> std::string {
+        const auto* o = in.object("Layout");
+        if (o == nullptr) {
+            return "Layout must be an object with ServiceVms";
+        }
+        detail::fields f(*o, "Layout.");
+        out = {};
+        out.mixed = f.boolean("Mixed", false);
+        if (const auto* vms = f.array("ServiceVms")) {
+            if (vms->size() > layout_limits::vms) {
+                return "a host runs at most one service VM per service";
+            }
+            for (const auto& v : *vms) {
+                if (!v.is_object()) {
+                    return "Layout.ServiceVms holds a non-object";
+                }
+                detail::fields vf(v.as_object(), "Layout.ServiceVms[].");
+                service_vm vm;
+                const auto service = parse_service_kind(vf.string("Service"));
+                if (const auto* drives = vf.array("Drives")) {
+                    if (drives->size() > layout_limits::drives) {
+                        return "a service VM names at most " +
+                               std::to_string(layout_limits::drives) + " drives";
+                    }
+                    for (const auto& d : *drives) {
+                        if (!d.is_string()) {
+                            return "Layout.ServiceVms[].Drives holds a non-string";
+                        }
+                        vm.drives.emplace_back(d.as_string());
+                    }
+                }
+                vm.cpus = vf.string("Cpus");
+                vm.memory_mib = vf.u64("MemoryMiB");
+                vm.net = vf.string("NetworkFunction");
+                if (auto e = vf.finish(); !e.empty()) {
+                    return e;
+                }
+                if (!service) {
+                    return "Layout.ServiceVms[].Service is not khold or s3_storage";
+                }
+                vm.service = *service;
+                out.vms.push_back(std::move(vm));
+            }
+        }
+        return f.finish();
+    }
+
+    [[nodiscard]] auto update_host_layout(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        update_host_command op{.host_id = id};
+        op.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        service_layout layout;
+        if (auto e = parse_layout(c.in, layout); !e.empty()) {
+            return invalid(e);
+        }
+        op.layout = std::move(layout);
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c, std::move(op), "", host_answer);
+    }
+
+    /// ProvisionHost with an optional layout: the layout first, then the
+    /// goal, each under its own derivative of the token, as ReprovisionHost.
+    [[nodiscard]] auto provision(call& c) -> api_response {
+        if (!c.in.has("Layout")) {
+            return set_goal(c, host_goal::in_service);
+        }
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        // Setting the layout is UpdateHostLayout's right too.
+        aws_auth::authz_request r;
+        r.action = std::string(api_service) + ":UpdateHostLayout";
+        r.resource = arn(c, id);
+        r.region = _config.region;
+        if (!_auth.authorize(c.who, r).allowed) {
+            return error(403, "AccessDeniedException",
+                         "User: " + c.who.arn + " is not authorized to perform: " + r.action +
+                             " on resource: " + r.resource);
+        }
+        service_layout layout;
+        if (auto e = parse_layout(c.in, layout); !e.empty()) {
+            return invalid(e);
+        }
+        const auto expected = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        update_host_command u{.host_id = id, .expected_version = expected};
+        u.layout = std::move(layout);
+        auto res = commit(c, std::move(u), ":l", host_answer);
+        if (res.status != 200) {
+            return res;
+        }
+        return commit(c, set_goal_command{.host_id = id, .goal = host_goal::in_service}, ":g",
+                      host_answer);
     }
 
     [[nodiscard]] auto register_rack(call& c) -> api_response {

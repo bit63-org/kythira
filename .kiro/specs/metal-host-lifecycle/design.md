@@ -322,7 +322,7 @@ element and its storage roles (`server-provisioning`).
 
 | Prefix | Contents | Group |
 |---|---|---|
-| `h/<host_id>` | host record (with its service layout), workflow step, event history | hash of `host_id` |
+| `h/<host_id>` | host record (with its rack and service layout), workflow step, event history | hash of `host_id` |
 | `r/<rack_id>` | rack: name, network spine, power domain | catalog |
 | `i/<image_id>` | image: role, S3 location, digest, expected PCR 11 | catalog |
 | `b/<boot_node_id>` | boot node identity, assigned hosts, last seen | catalog |
