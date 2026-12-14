@@ -19,6 +19,7 @@
 #include <kythira/s3/s3_service.hpp>
 #include <kythira/s3/s3_workers.hpp>
 
+#include <raft/mtls_https_client.hpp>
 #include <raft/static_key_authorizer.hpp>
 
 #include <array>
@@ -608,6 +609,27 @@ BOOST_AUTO_TEST_CASE(replication_puts_are_path_style_with_encoded_keys) {
     BOOST_TEST(verifies(r, "s3", test_secret(2)));
     req.body = s3::memory_body(std::string(2048, 'x'));
     BOOST_CHECK_THROW((void)call(req), std::runtime_error);  // over the body limit
+}
+
+BOOST_AUTO_TEST_CASE(aws_endpoints_are_dialled_and_signed_with_the_same_host) {
+    // AWS's regional endpoints name no port. The daemon's HTTPS client
+    // (mtls_https_client.hpp) once refused such a URL outright, so every
+    // KMS call answered "KMS did not answer" and every replication PUT
+    // failed against real AWS (interop run 49328525015). It must dial 443
+    // and send the very Host the request was signed with.
+    const s3::service_endpoints aws;
+    for (const auto* service : {"kms", "sqs", "sns", "kinesis", "s3"}) {
+        const auto url = aws.url(service, "us-east-1");
+        const auto target = kythira::mtls::parse_base_url(url);
+        BOOST_TEST_REQUIRE(target.has_value(), url);
+        BOOST_TEST(target->port == "443");
+        BOOST_TEST(target->host_header() == s3::outbound_detail::host_of(url));
+    }
+    for (const auto* url : {"https://kms.local:8443", "http://sqs.local:9324"}) {
+        const auto target = kythira::mtls::parse_base_url(url);
+        BOOST_TEST_REQUIRE(target.has_value(), url);
+        BOOST_TEST(target->host_header() == s3::outbound_detail::host_of(url));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(signing_needs_credentials) {

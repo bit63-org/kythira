@@ -776,3 +776,33 @@ BOOST_AUTO_TEST_CASE(a_streamed_client_request_meets_a_body_handler) {
     BOOST_TEST(client.open("POST", "https://localhost:" + std::to_string(port), "/stream/len",
                            "application/octet-stream", "test") == nullptr);
 }
+
+BOOST_AUTO_TEST_CASE(base_urls_without_a_port_use_the_schemes) {
+    // AWS's endpoints name no port: the client dials the scheme's and
+    // sends Host as the URL named it, which is what a SigV4 signer signed.
+    using kythira::mtls::parse_base_url;
+    const auto aws = parse_base_url("https://kms.us-east-1.amazonaws.com/");
+    BOOST_TEST_REQUIRE(aws.has_value());
+    BOOST_TEST(aws->tls);
+    BOOST_TEST(aws->host == "kms.us-east-1.amazonaws.com");
+    BOOST_TEST(aws->port == "443");
+    BOOST_TEST(aws->host_header() == "kms.us-east-1.amazonaws.com");
+    const auto plain = parse_base_url("http://sqs.local");
+    BOOST_TEST_REQUIRE(plain.has_value());
+    BOOST_TEST(plain->port == "80");
+    const auto named = parse_base_url("https://localhost:8443");
+    BOOST_TEST_REQUIRE(named.has_value());
+    BOOST_TEST(named->host_header() == "localhost:8443");
+    const auto v6 = parse_base_url("https://[::1]:8443");
+    BOOST_TEST_REQUIRE(v6.has_value());
+    BOOST_TEST(v6->host == "::1");
+    BOOST_TEST(v6->host_header() == "[::1]:8443");
+    const auto v6_bare = parse_base_url("https://[::1]");
+    BOOST_TEST_REQUIRE(v6_bare.has_value());
+    BOOST_TEST(v6_bare->port == "443");
+    BOOST_TEST(v6_bare->host_header() == "[::1]");
+    for (const auto* bad : {"ftp://x:1", "https://", "https://:443", "https://h:", "https://h:x",
+                            "https://[::1", "https://[::1]x", "https://h/path"}) {
+        BOOST_TEST(!parse_base_url(bad).has_value(), bad);
+    }
+}

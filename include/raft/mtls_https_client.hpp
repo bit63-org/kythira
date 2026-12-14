@@ -123,6 +123,73 @@ inline void set_no_delay(boost::asio::ip::tcp::socket& socket) {
     (void)socket.set_option(boost::asio::ip::tcp::no_delay(true), ec);
 }
 
+/// Where a request goes: the scheme, host and port of a base URL.
+struct dial_target {
+    bool tls = true;
+    std::string host;
+    std::string port;
+    /// The URL named no port and `port` is the scheme's (443 or 80).
+    bool default_port = false;
+
+    /// What `Host` carries: the host as the URL named it, with the port
+    /// only when the URL gave one. A SigV4 signer signs the `Host` the URL
+    /// implies (s3_outbound.hpp's `host_of`), so the two must agree.
+    [[nodiscard]] auto host_header() const -> std::string {
+        auto h = host.find(':') != std::string::npos ? "[" + host + "]" : host;
+        return default_port ? h : h + ":" + port;
+    }
+};
+
+/// "https://host:port" or "http://host:port", with "[v6]" hosts. Without
+/// a port the scheme's own is used (443, 80): AWS's regional endpoints,
+/// "https://kms.us-east-1.amazonaws.com", name none.
+[[nodiscard]] inline auto parse_base_url(std::string_view url) -> std::optional<dial_target> {
+    dial_target e;
+    if (url.starts_with("https://")) {
+        url.remove_prefix(8);
+    } else if (url.starts_with("http://")) {
+        e.tls = false;
+        url.remove_prefix(7);
+    } else {
+        return std::nullopt;
+    }
+    while (url.ends_with('/')) {
+        url.remove_suffix(1);
+    }
+    std::string_view host;
+    std::string_view port;
+    if (url.starts_with('[')) {
+        const auto close = url.find(']');
+        if (close == std::string_view::npos) {
+            return std::nullopt;
+        }
+        host = url.substr(1, close - 1);
+        if (close + 1 == url.size()) {
+            e.default_port = true;
+        } else if (url[close + 1] == ':') {
+            port = url.substr(close + 2);
+        } else {
+            return std::nullopt;
+        }
+    } else if (const auto colon = url.rfind(':'); colon == std::string_view::npos) {
+        host = url;
+        e.default_port = true;
+    } else {
+        host = url.substr(0, colon);
+        port = url.substr(colon + 1);
+    }
+    if (e.default_port) {
+        port = e.tls ? "443" : "80";
+    }
+    if (host.empty() || port.empty() || host.find_first_of("/?#@") != std::string_view::npos ||
+        port.find_first_not_of("0123456789") != std::string_view::npos) {
+        return std::nullopt;
+    }
+    e.host = host;
+    e.port = port;
+    return e;
+}
+
 /// One blocking HTTPS request per call, with this side's certificate:
 /// TLS 1.3 only, the server's certificate checked against `ca_path` and
 /// the host dialled.
@@ -132,7 +199,7 @@ public:
 
     /// The status and body, or nothing when the exchange failed (bad URL,
     /// no connection, a handshake or I/O error, a timeout). `base_url` is
-    /// "https://host:port" ("http://" only with `plaintext`).
+    /// "https://host[:port]" ("http://" only with `plaintext`).
     [[nodiscard]] auto request(std::string_view method, std::string_view base_url,
                                const std::string& target, std::string body,
                                std::string_view content_type, std::string_view agent) const
@@ -175,7 +242,7 @@ public:
         try {
             namespace http = boost::beast::http;
             http::request<http::string_body> req{http::string_to_verb(method), target, 11};
-            req.set(http::field::host, e->host + ":" + e->port);
+            req.set(http::field::host, e->host_header());
             req.set(http::field::user_agent, agent);
             req.set(http::field::content_type, content_type);
             for (const auto& [name, value] : headers) {
@@ -210,7 +277,7 @@ public:
         try {
             namespace http = boost::beast::http;
             http::request<http::empty_body> req{http::string_to_verb(method), target, 11};
-            req.set(http::field::host, e->host + ":" + e->port);
+            req.set(http::field::host, e->host_header());
             req.set(http::field::user_agent, agent);
             req.set(http::field::content_type, content_type);
             for (const auto& [name, value] : headers) {
@@ -242,11 +309,7 @@ public:
     }
 
 private:
-    struct endpoint {
-        bool tls = true;
-        std::string host;
-        std::string port;
-    };
+    using endpoint = dial_target;
 
     using plain_stream = boost::beast::tcp_stream;
     using tls_stream = boost::beast::ssl_stream<boost::beast::tcp_stream>;
@@ -483,45 +546,8 @@ private:
         bool _answered = false;
     };
 
-    /// "https://host:port" or "http://host:port", with "[v6]" hosts.
     [[nodiscard]] static auto parse(std::string_view url) -> std::optional<endpoint> {
-        endpoint e;
-        if (url.starts_with("https://")) {
-            url.remove_prefix(8);
-        } else if (url.starts_with("http://")) {
-            e.tls = false;
-            url.remove_prefix(7);
-        } else {
-            return std::nullopt;
-        }
-        while (url.ends_with('/')) {
-            url.remove_suffix(1);
-        }
-        std::string_view host;
-        std::string_view port;
-        if (url.starts_with('[')) {
-            const auto close = url.find(']');
-            if (close == std::string_view::npos || close + 1 >= url.size() ||
-                url[close + 1] != ':') {
-                return std::nullopt;
-            }
-            host = url.substr(1, close - 1);
-            port = url.substr(close + 2);
-        } else {
-            const auto colon = url.rfind(':');
-            if (colon == std::string_view::npos) {
-                return std::nullopt;
-            }
-            host = url.substr(0, colon);
-            port = url.substr(colon + 1);
-        }
-        if (host.empty() || port.empty() ||
-            port.find_first_not_of("0123456789") != std::string_view::npos) {
-            return std::nullopt;
-        }
-        e.host = host;
-        e.port = port;
-        return e;
+        return parse_base_url(url);
     }
 
     template<typename Stream, typename Request>
