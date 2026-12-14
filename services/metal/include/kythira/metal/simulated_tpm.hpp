@@ -189,9 +189,10 @@ public:
         return make_csr(common_name, key == nullptr ? _tls.get() : key);
     }
 
-    /// Everything a host sends to finish an enrollment or renewal.
-    [[nodiscard]] auto evidence(const tpm_challenge& c, std::uint64_t host_id) const
-        -> tpm_evidence {
+    /// Everything a host (or, naming `service`, its service VM) sends to
+    /// finish an enrollment or renewal.
+    [[nodiscard]] auto evidence(const tpm_challenge& c, std::uint64_t host_id,
+                                std::string_view service = {}) const -> tpm_evidence {
         tpm_evidence e;
         if (!c.id_object.empty()) {
             auto cred = activate(c);
@@ -204,7 +205,8 @@ public:
         e.pcr_values = pcrs(c.pcrs);
         e.key_public = tpm2b_public(_tls_public);
         std::tie(e.certify_attest, e.certify_signature) = certify(_tls_public);
-        e.csr_pem = csr(host_common_name(host_id));
+        e.csr_pem = csr(service.empty() ? host_common_name(host_id)
+                                        : service_common_name(host_id, service));
         return e;
     }
 
