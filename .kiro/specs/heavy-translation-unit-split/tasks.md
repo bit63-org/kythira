@@ -1,9 +1,9 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 2/8 tasks complete
+## Status: 4/8 tasks complete
 
-**Last Updated**: December 12, 2026 (tasks 3 and 4: the daemons and the
-Redis gateway share their module stacks; task 5 started).
+**Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
+stacks compile apart from `main.cpp`; task 3 closed).
 
 ## Overview
 
@@ -61,15 +61,33 @@ Reference material to read before starting:
     (design.md finding 1), so compiling a stack once for every target that
     uses it saves more than splitting one stack across files.
 
-- [ ] 2. Split `cmd/ca_cluster_node/main.cpp` (Requirement 3.1, 3.2, 4)
+- [x] 2. Split `cmd/ca_cluster_node/main.cpp` (Requirement 3.1, 3.2, 4)
   - `run_ca_cluster_node.hpp` (declaration + `extern template`),
     `run_ca_cluster_node_impl.hpp` (body), `run_tls.cpp`, `run_plain.cpp`.
   - Stacks in an `OBJECT` library carrying `heavy_tu`; the exe target leaves
     the pool.
   - Re-measure both stack TUs and update the pool's RSS table.
   - _Requirements: 3.1, 3.2, 4.1, 4.2, 5.1_
+  - Done December 14, 2026. `main.cpp` keeps option parsing and the
+    transport choice and includes only `run_ca_cluster_node.hpp` (the
+    template's declaration, forward-declared Types and the two `extern
+    template` lines) and `rpc_peer_files.hpp` (the unseal key and the
+    peer identity files it reads before choosing). The body and the
+    helpers only it uses are in `run_ca_cluster_node_impl.hpp`, in
+    namespace `ca_cluster_node` instead of an anonymous one, and
+    `run_plain.cpp` / `run_tls.cpp` each instantiate one stack in the
+    `OBJECT` library `ca_cluster_node_stacks`. The dependencies and the
+    OIDC publish defines moved to an `INTERFACE` target both halves link,
+    so `make_oidc_publish_store` sees the same providers in each.
+  - Not pooled: the whole file was 111 s / 1.2 GiB on clang++-18 and
+    90 s / 2.5 GiB on g++-14 unpooled (task 1), so neither half needs the
+    pool and the pool's RSS table does not change. Locally (g++-13,
+    `-O1`, Boost backend, four compiles at once) the old `main.cpp` took
+    98 s; now `main.cpp` 21 s and each stack 71-72 s, in parallel.
+    `--help` and the usage error are byte-identical, and
+    `ca_cluster_node_test` and `ca_cluster_node_rpc_tls_test` pass.
 
-- [ ] 3. Split the service daemons (Requirement 3.2, 3.3)
+- [x] 3. Split the service daemons (Requirement 3.2, 3.3)
   - IAM first (`iam_node/main.cpp`, 468 s), then DynamoDB, Kinesis, KMS, HSM,
     SQS and ledger, in task 1's cost order. One PR per service.
   - For each, compare the daemon's and module's stack types; share the
@@ -103,6 +121,10 @@ Reference material to read before starting:
     they are; DynamoDB's in-process cluster tests are covered by task 5.
     HSM and KMS can share the same way but have no TU over 60 s, so they
     are left until a measurement says otherwise.
+  - Closed December 14, 2026: every service with a daemon TU over 60 s
+    either shares its stack (IAM, Kinesis, SNS, metal, SQS) or cannot
+    (DynamoDB, ledger, S3). Task 8's after measurement re-checks HSM and
+    KMS.
 
 - [x] 4. Redis gateway (Requirement 3.3, 4)
   - Measure `run_cbor_*`, `run_json`, `redis_module_registrar`; share stacks

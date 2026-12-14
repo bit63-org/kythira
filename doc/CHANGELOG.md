@@ -3,6 +3,16 @@
 Chronological log of notable changes to Kythira, newest first. For the
 current list of outstanding work, see [TODO.md](TODO.md).
 
+### What Changed (December 14, 2026)
+
+- **`ca_cluster_node` compiles its two Raft stacks apart from
+  `main.cpp`.** The plain-TCP and mutual-TLS instantiations of
+  `run_ca_cluster_node<>` were both compiled in `main.cpp` with the
+  option parsing; they are now `run_plain.cpp` and `run_tls.cpp`,
+  declared `extern template`, so the two compile in parallel and a
+  command-line change recompiles neither. Options and output are
+  unchanged (`.kiro/specs/heavy-translation-unit-split/` task 2).
+
 ### What Changed (December 13, 2026)
 
 - **Tests share their Raft instantiations.** 51 tests that each
