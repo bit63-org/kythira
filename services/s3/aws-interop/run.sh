@@ -66,6 +66,20 @@ teardown() {
     fi
     "$py" "$here/interop.py" cleanup --prefix "$prefix" --tag "$tag" --out "$out/leftovers.txt"
     "$py" "$here/interop.py" cost --started "$started" --ended "$(date +%s)" --out "$out/cost.md"
+    # The nodes' logs, for diagnosing a failed check. The role's keys went
+    # in through the environment file; take them out of anything a node
+    # may have echoed.
+    for f in "$work"/layout/*.log; do
+        [ -f "$f" ] || continue
+        python3 -I -c '
+import os, sys
+text = open(sys.argv[1], errors="replace").read()
+for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+    if os.environ.get(k):
+        text = text.replace(os.environ[k], "<" + k + ">")
+open(sys.argv[2], "w").write(text)
+' "$f" "$out/kythira-$(basename "$f" .log)-log.txt"
+    done
     cat "$out/cost.md"
     rm -rf "$work"
     if [ -s "$out/leftovers.txt" ]; then

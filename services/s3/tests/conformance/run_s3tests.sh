@@ -8,7 +8,8 @@
 #
 # usage: run_s3tests.sh <s3_gateway_node> <co-located|split> <work dir> [--write]
 #
-# Fetches s3-tests at the pinned commit into <work dir>/s3-tests, installs
+# Fetches s3-tests at the pinned commit into <work dir>/s3-tests, patches
+# its teardown for Amazon S3 (s3-tests-teardown.patch), installs
 # the pinned packages into <work dir>/venv, starts the layout (layout.py),
 # runs the suite with the markers below left out, writes
 # <work dir>/s3-tests-<layout>.xml and checks it with check_results.py
@@ -42,7 +43,8 @@ EXCLUDED_MARKERS=(
 )
 
 if [[ $# -lt 3 || $# -gt 4 ]]; then
-    sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'
+    awk '/^# Runs Ceph s3-tests/ { p = 1 } /^# Environment:/ { exit } p' "$0" |
+        sed 's/^# \{0,1\}//'
     exit 2
 fi
 binary=$(realpath "$1")
@@ -61,6 +63,10 @@ if [[ "$(git -C "$work/s3-tests" rev-parse -q --verify HEAD || true)" != "$S3TES
     git -C "$work/s3-tests" fetch -q --depth 1 origin "$S3TESTS_COMMIT"
     git -C "$work/s3-tests" checkout -q --detach FETCH_HEAD
 fi
+# Our teardown fix (s3-tests-teardown.patch), from a clean tree each time
+# so a work dir reused by a second run is patched once.
+git -C "$work/s3-tests" checkout -q -- .
+git -C "$work/s3-tests" apply "$here/s3-tests-teardown.patch"
 if [[ ! -x "$work/venv/bin/pytest" ]]; then
     python3 -m venv "$work/venv"
     "$work/venv/bin/pip" install -q -r "$here/s3-tests-requirements.txt"

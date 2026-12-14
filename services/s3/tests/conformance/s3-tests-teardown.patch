@@ -1,0 +1,53 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Applied by run_s3tests.sh to s3-tests at its pinned commit: the
+# teardown sends x-amz-bypass-governance-retention on every DeleteObjects,
+# which Amazon S3 refuses (InvalidArgument) on a bucket without object
+# lock, so against S3 every test errored in teardown. Retried without it.
+
+diff --git a/s3tests/functional/__init__.py b/s3tests/functional/__init__.py
+index 5fcb1f4..f2f2508 100644
+--- a/s3tests/functional/__init__.py
++++ b/s3tests/functional/__init__.py
+@@ -95,15 +95,26 @@ def list_versions(client, bucket, batch_size):
+         if len(objs):
+             yield [{'Key': o['Key'], 'VersionId': o['VersionId']} for o in objs]
+ 
++def delete_versions(client, bucket, objects):
++    # Amazon S3 refuses x-amz-bypass-governance-retention on a bucket
++    # without object lock (InvalidArgument); RGW and Kythira ignore it.
++    try:
++        return client.delete_objects(Bucket=bucket,
++                Delete={'Objects': objects, 'Quiet': True},
++                BypassGovernanceRetention=True)
++    except ClientError as e:
++        if e.response['Error']['Code'] != 'InvalidArgument':
++            raise
++        return client.delete_objects(Bucket=bucket,
++                Delete={'Objects': objects, 'Quiet': True})
++
+ def nuke_bucket(client, bucket):
+     batch_size = 128
+     max_retain_date = None
+ 
+     # list and delete objects in batches
+     for objects in list_versions(client, bucket, batch_size):
+-        delete = client.delete_objects(Bucket=bucket,
+-                Delete={'Objects': objects, 'Quiet': True},
+-                BypassGovernanceRetention=True)
++        delete = delete_versions(client, bucket, objects)
+ 
+         # check for object locks on 403 AccessDenied errors
+         for err in delete.get('Errors', []):
+@@ -132,9 +143,7 @@ bucket cleanup'.format(bucket, delta.total_seconds()))
+             time.sleep(delta.total_seconds())
+ 
+         for objects in list_versions(client, bucket, batch_size):
+-            client.delete_objects(Bucket=bucket,
+-                    Delete={'Objects': objects, 'Quiet': True},
+-                    BypassGovernanceRetention=True)
++            delete_versions(client, bucket, objects)
+ 
+     client.delete_bucket(Bucket=bucket)
+ 

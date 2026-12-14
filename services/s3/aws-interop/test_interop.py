@@ -4,7 +4,8 @@
 
 """Offline tests of the S3 AWS interop bundle's pure parts (interop.py):
 the event record comparison, the s3-tests comparison, the cost estimate,
-the s3-tests configuration and the tree digest. Nothing here reaches AWS
+the s3-tests configuration, the tree digest and the notification
+configuration's retry. Nothing here reaches AWS
 or needs boto3."""
 
 import json
@@ -129,6 +130,49 @@ class Config(unittest.TestCase):
         finally:
             del os.environ["KYTHIRA_LAYOUT_ENV_FILE"]
         self.assertEqual(layout.extra_env(), {})
+
+
+class FakeClientError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class FakeS3:
+    def __init__(self, errors):
+        self.errors, self.calls = list(errors), 0
+
+    def put_bucket_notification_configuration(self, **kwargs):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+
+
+class FakeSqs:
+    def get_queue_attributes(self, **kwargs):
+        return {"Attributes": {"Policy": "{}"}}
+
+
+STATE = {"queue_arn": "arn:aws:sqs:us-east-1:1:q", "queue_url": "https://q"}
+UNVALIDATED = "Unable to validate the following destination configurations"
+
+
+class NotificationConfig(unittest.TestCase):
+    def test_retries_until_the_queue_policy_spreads(self):
+        s3 = FakeS3([FakeClientError("InvalidArgument", UNVALIDATED)] * 2)
+        interop.put_notification_config(s3, "b", STATE, FakeSqs(), seconds=10, step=0)
+        self.assertEqual(s3.calls, 3)
+
+    def test_other_errors_are_not_retried(self):
+        s3 = FakeS3([FakeClientError("AccessDenied", "no")])
+        with self.assertRaises(FakeClientError):
+            interop.put_notification_config(s3, "b", STATE, FakeSqs(), seconds=10, step=0)
+        self.assertEqual(s3.calls, 1)
+
+    def test_gives_up_naming_the_policy(self):
+        s3 = FakeS3([FakeClientError("InvalidArgument", UNVALIDATED)] * 100)
+        with self.assertRaisesRegex(RuntimeError, "the queue's policy is '{}'"):
+            interop.put_notification_config(s3, "b", STATE, FakeSqs(), seconds=0, step=0)
 
 
 if __name__ == "__main__":
