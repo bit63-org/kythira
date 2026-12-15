@@ -23,6 +23,10 @@
 
 #include <kythira/khold/copier.hpp>
 
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+#include <folly/init/Init.h>
+#endif
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -38,6 +42,21 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+// The default (Folly) future backend needs folly::Init before the first
+// timed future; the sim's Raft timers are those futures.
+#if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
+struct FollyInitFixture {
+    FollyInitFixture() {
+        int argc = 1;
+        char* argv0[] = {const_cast<char*>("khold_mirror_sim_test"), nullptr};
+        char** argv = argv0;
+        _init = std::make_unique<folly::Init>(&argc, &argv);
+    }
+    std::unique_ptr<folly::Init> _init;
+};
+BOOST_GLOBAL_FIXTURE(FollyInitFixture);
+#endif
 
 namespace {
 
