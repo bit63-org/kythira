@@ -891,6 +891,116 @@ auto cmd_load(const Args& a) -> int {
     return st.mismatches == 0 ? 0 : 1;
 }
 
+// ---- bench ------------------------------------------------------------------
+
+// Measurement rows (task 23, Requirement 20.6): `qd` workers, each one
+// request outstanding, for `seconds` after a short warm-up; random
+// patterns pick aligned offsets in the first `blocks`, sequential ones
+// walk them. One markdown row on stdout:
+//   | label | pattern | io KiB | qd | IOPS | MiB/s | p50 us | p99 us |
+auto cmd_bench(const Args& a) -> int {
+    const auto l = read_layout(a.get("layout"));
+    ssl::context ctx{ssl::context::tls_client};
+    SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION);
+    ctx.load_verify_file(a.get("ca"));
+    ctx.use_certificate_chain_file(a.get("cert"));
+    ctx.use_private_key_file(a.get("key"), ssl::context::pem);
+    ctx.set_verify_mode(ssl::verify_peer);
+    LoadOptions o;
+    o.attachment = a.num<std::uint64_t>("attachment");
+    o.generation = a.num<std::uint32_t>("generation");
+    o.blocks = std::min(a.num<std::uint64_t>("blocks", 16384), l.capacity_blocks);
+    o.io_blocks = std::max<std::uint32_t>(1, a.num<std::uint32_t>("io-blocks", 1));
+    o.op_deadline = std::chrono::seconds{a.num<std::uint32_t>("op-deadline-s", 30)};
+    const auto qd = std::max<std::uint32_t>(1, a.num<std::uint32_t>("qd", 1));
+    const auto seconds = std::chrono::milliseconds{a.num<std::uint32_t>("seconds", 10) * 1000U};
+    const auto warmup = std::chrono::milliseconds{a.num<std::uint32_t>("warmup-ms", 1000)};
+    const auto pattern = a.get("pattern", "randread");
+    const bool write = pattern == "randwrite" || pattern == "seqwrite";
+    const bool random = pattern == "randread" || pattern == "randwrite";
+    if (!write && !random && pattern != "seqread") {
+        fail("--pattern is randread, randwrite, seqread or seqwrite");
+    }
+    const auto label = a.get("label", "khold");
+    const std::uint64_t slots = std::max<std::uint64_t>(1, o.blocks / o.io_blocks);
+
+    std::mutex mu;
+    std::vector<std::uint32_t> latencies;  // microseconds, measured window only
+    std::string error;
+    std::atomic<std::uint64_t> next_slot{0};
+    const auto start = std::chrono::steady_clock::now();
+    const auto measure_from = start + warmup;
+    const auto stop = measure_from + seconds;
+    std::vector<std::thread> workers;
+    for (std::uint32_t t = 0; t < qd; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                Stats st;
+                Initiator ini{a.get("layout"), ctx, o, st};
+                std::mt19937_64 rng{0x6B686F6CULL + t};
+                std::uniform_int_distribution<std::uint64_t> pick(0, slots - 1);
+                std::vector<std::byte> data(std::size_t{o.io_blocks} * l.block_size);
+                std::vector<std::uint32_t> mine;
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= stop) {
+                        break;
+                    }
+                    const auto slot = random ? pick(rng) : next_slot++ % slots;
+                    const auto lba = slot * o.io_blocks;
+                    if (write) {
+                        for (std::uint32_t b = 0; b < o.io_blocks; ++b) {
+                            fill(std::span(data).subspan(std::size_t{b} * l.block_size,
+                                                         l.block_size),
+                                 lba + b, 1);
+                        }
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    (void)ini.request(
+                        write ? proto::HoldV2Opcode::write : proto::HoldV2Opcode::read, lba,
+                        o.io_blocks, data);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    if (t0 >= measure_from && t1 <= stop) {
+                        mine.push_back(static_cast<std::uint32_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0)
+                                .count()));
+                    }
+                }
+                const std::lock_guard lock{mu};
+                latencies.insert(latencies.end(), mine.begin(), mine.end());
+            } catch (const std::exception& e) {
+                const std::lock_guard lock{mu};
+                if (error.empty()) {
+                    error = e.what();
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    if (!error.empty()) {
+        std::cerr << "bench: FAILED: " << error << "\n";
+        return 1;
+    }
+    if (latencies.empty()) {
+        std::cerr << "bench: FAILED: no request completed in the window\n";
+        return 1;
+    }
+    std::ranges::sort(latencies);
+    const auto at = [&](double q) {
+        return latencies[std::min(
+            latencies.size() - 1,
+            static_cast<std::size_t>(q * static_cast<double>(latencies.size())))];
+    };
+    const double secs = std::chrono::duration<double>(seconds).count();
+    const double iops = static_cast<double>(latencies.size()) / secs;
+    const double mibs = iops * o.io_blocks * l.block_size / (1024.0 * 1024.0);
+    std::printf("| %s | %s | %u | %u | %.0f | %.1f | %u | %u |\n", label.c_str(), pattern.c_str(),
+                o.io_blocks * l.block_size / 1024U, qd, iops, mibs, at(0.50), at(0.99));
+    return 0;
+}
+
 auto usage() -> const char* {
     return "usage: khold_testctl COMMAND --option value ...\n"
            "  keygen    --out SEEDFILE [--id N]           prints ID:PUBLICHEX\n"
@@ -903,7 +1013,11 @@ auto usage() -> const char* {
            "            --out DIR       writes DIR/<server>/<volume>.vlay and DIR/initiator.vlay\n"
            "  load      --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
            "            --generation N [--blocks N] [--io-blocks 8] [--rounds 1] [--threads 4]\n"
-           "            [--mode write-read|read] [--op-deadline-s 60] [--wire 2|1]\n";
+           "            [--mode write-read|read] [--op-deadline-s 60] [--wire 2|1]\n"
+           "  bench     --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
+           "            --generation N [--pattern randread|randwrite|seqread|seqwrite]\n"
+           "            [--qd 1] [--io-blocks 1] [--blocks 16384] [--seconds 10]\n"
+           "            [--warmup-ms 1000] [--label TEXT]   prints one markdown row\n";
 }
 
 }  // namespace
@@ -930,6 +1044,9 @@ auto main(int argc, char** argv) -> int {
         }
         if (cmd == "load") {
             return cmd_load(a);
+        }
+        if (cmd == "bench") {
+            return cmd_bench(a);
         }
         std::cerr << "khold_testctl: unknown command '" << cmd << "'\n" << usage();
         return 2;

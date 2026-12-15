@@ -5,7 +5,7 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split|migrate|reattach]
+#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -37,6 +37,12 @@
 # again; then split again under a third generation, version 1 reads the
 # version 2 writes, and the first generation is refused (fenced).
 #
+# Bench (task 23, Requirement 20.6) prints measurement rows instead:
+# random 4 KiB reads and writes and sequential 1 MiB reads and writes at
+# queue depths 1 and 32, co-located and then split (khold-4 the gateway),
+# over the loopback of one host. Rows go to stdout and, when set, to
+# $KHOLD_BENCH_OUT; KHOLD_BENCH_SECONDS sets each row's window (10).
+#
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
 # same), nothing has a static IP (Raft peers and certificates use the
@@ -53,13 +59,13 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
-    migrate | reattach) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    *) echo "run.sh: mode must be colocated, split, migrate or reattach" >&2; exit 2 ;;
+    migrate | reattach | bench) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split, migrate, reattach or bench" >&2; exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
 image=${KHOLD_CLUSTER_IMAGE:-docker.io/library/ubuntu:24.04}
@@ -178,6 +184,43 @@ if [[ "$mode" == split || "$mode" == reattach ]]; then
     layout 1 --gateway "4=${prefix}-4"
 else
     layout 1
+fi
+
+if [[ "$mode" == bench ]]; then
+    secs=${KHOLD_BENCH_SECONDS:-10}
+    bench_args=(--layout /work/layouts/initiator.vlay --ca /work/pki/ca.pem
+                --cert /work/pki/initiator.pem --key /work/pki/initiator.key
+                --attachment "$attachment" --generation 1 --blocks "$blocks"
+                --seconds "$secs")
+    rows=$'| layout | pattern | io KiB | qd | IOPS | MiB/s | p50 us | p99 us |\n'
+    rows+=$'|---|---|---|---|---|---|---|---|\n'
+    log "bench: filling $blocks blocks"
+    testctl load "${load_args[@]}" --rounds 1
+    matrix() {
+        local label=$1 qd
+        for qd in 1 32; do
+            rows+=$(testctl bench "${bench_args[@]}" --label "$label" --pattern randread \
+                --qd "$qd")$'\n'
+            rows+=$(testctl bench "${bench_args[@]}" --label "$label" --pattern randwrite \
+                --qd "$qd")$'\n'
+            rows+=$(testctl bench "${bench_args[@]}" --label "$label" --pattern seqread \
+                --io-blocks 256 --qd "$qd")$'\n'
+            rows+=$(testctl bench "${bench_args[@]}" --label "$label" --pattern seqwrite \
+                --io-blocks 256 --qd "$qd")$'\n'
+        done
+    }
+    log "bench: co-located"
+    matrix co-located
+    layout 2 --gateway "4=${prefix}-4"
+    testctl load "${load_args[@]}" --rounds 1 --mode read  # sessions follow the split
+    log "bench: split"
+    matrix split
+    printf '%s' "$rows"
+    if [[ -n "${KHOLD_BENCH_OUT:-}" ]]; then
+        printf '%s' "$rows" >"$KHOLD_BENCH_OUT"
+    fi
+    log "passed ($mode)"
+    exit 0
 fi
 
 if [[ "$mode" == reattach ]]; then
