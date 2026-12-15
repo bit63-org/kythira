@@ -314,4 +314,72 @@ BOOST_AUTO_TEST_CASE(random_schedules_acknowledge_only_on_every_in_sync_data_rep
     BOOST_TEST(total_markers > 0U);
 }
 
+// node::hold_lagging (task 10, fail-slow): a follower that keeps up but is
+// held is recorded lagging, stays lagging while it keeps acknowledging,
+// and is recorded in sync again once released.
+BOOST_AUTO_TEST_CASE(a_held_follower_is_lagging_until_released, *boost::unit_test::timeout(60)) {
+    cluster c{cluster::default_config(), all_in_sync()};
+    int next = 0;
+    auto* l = settle(c, next);
+    const auto follower = other_data(*l);
+    l->hold_lagging(follower, true);
+    BOOST_REQUIRE(wait_until([&] {
+        c.tick();
+        return is_lagging(*l, follower);
+    }));
+    for (int k = 0; k < 5; ++k) {
+        BOOST_REQUIRE(submit(c, *l, next++));
+    }
+    c.run(std::chrono::milliseconds{500});
+    BOOST_TEST(is_lagging(*l, follower));
+    BOOST_TEST(c.sinks[follower - 1]->holds(command(next - 1)));  // it kept up
+
+    l->hold_lagging(follower, false);
+    BOOST_REQUIRE(wait_until([&] {
+        c.tick();
+        return !is_lagging(*l, follower);
+    }));
+}
+
+// node::set_append_ack_observer: the leader reports each follower's
+// acknowledged data-carrying AppendEntries; heartbeats are not reported.
+BOOST_AUTO_TEST_CASE(the_append_ack_observer_sees_data_acks_only, *boost::unit_test::timeout(60)) {
+    struct seen {
+        std::mutex mu;
+        std::map<std::uint64_t, std::size_t> acks;
+        bool nonpositive{false};
+    };
+    auto s = std::make_shared<seen>();
+    cluster c{cluster::default_config(), all_in_sync()};
+    for (auto& n : c.nodes) {
+        n->set_append_ack_observer([s](std::uint64_t id, std::chrono::nanoseconds d) {
+            const std::lock_guard lock{s->mu};
+            ++s->acks[id];
+            s->nonpositive = s->nonpositive || d.count() <= 0;
+        });
+    }
+    int next = 0;
+    auto* l = settle(c, next);
+    const auto follower = other_data(*l);
+    c.run(std::chrono::milliseconds{300});
+    std::size_t before = 0;
+    {
+        const std::lock_guard lock{s->mu};
+        before = s->acks[follower];
+    }
+    c.run(std::chrono::milliseconds{500});  // heartbeats only
+    {
+        const std::lock_guard lock{s->mu};
+        BOOST_TEST(s->acks[follower] == before);
+    }
+    for (int k = 0; k < 5; ++k) {
+        BOOST_REQUIRE(submit(c, *l, next++));
+    }
+    const std::lock_guard lock{s->mu};
+    BOOST_TEST(s->acks[follower] > before);
+    BOOST_TEST(s->acks[witness_id] > 0U);
+    BOOST_TEST(!s->acks.contains(l->get_node_id()));
+    BOOST_TEST(!s->nonpositive);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

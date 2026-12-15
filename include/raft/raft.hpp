@@ -41,6 +41,7 @@
 #include <limits>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <random>
 #include <mutex>
 #include <atomic>
@@ -454,6 +455,27 @@ public:
     /// records it in sync again once it has caught up. Includes markers not
     /// yet committed, like every configuration read.
     [[nodiscard]] auto lagging_members() const -> std::vector<node_id_type>;
+
+    /// @brief Keep data follower @p id recorded as lagging while @p held,
+    ///        though it keeps up (khold fail-slow, Requirement 9.5).
+    ///
+    /// Under `commit_rule::all_in_sync` a follower whose disk is slow but
+    /// not failing keeps acknowledging, so the member deadline never marks
+    /// it and every write waits for it. While held, a leader records it as
+    /// lagging at its next heartbeat and never records it in sync again;
+    /// releasing it lets the usual catch-up rule mark it in sync. Leader
+    /// local and not persisted: the owner re-asserts it on the new leader.
+    auto hold_lagging(node_id_type id, bool held) -> void;
+
+    /// @brief Called on the leader with each data-carrying AppendEntries a
+    ///        follower acknowledged and the time from send to answer,
+    ///        retries included (khold fail-slow tracking, design "Failure
+    ///        detection inputs").
+    ///
+    /// Runs with the node's lock held, on whichever thread completed the
+    /// RPC: it must be quick and must not call back into the node.
+    using append_ack_observer = std::function<void(node_id_type, std::chrono::nanoseconds)>;
+    auto set_append_ack_observer(append_ack_observer observer) -> void;
 
     /// @brief Send a ClusterLeave RPC to the current leader asking it to remove this node.
     ///
@@ -1371,6 +1393,9 @@ private:
     bool _campaign_requires_log_entries{false};
     // See set_campaign_suppressed().
     bool _campaign_suppressed{false};
+    // See hold_lagging() and set_append_ack_observer().
+    std::vector<node_id_type> _held_lagging{};
+    append_ack_observer _append_ack_observer{};
 
     // Whether stop() was requested before start() completed (cancels bootstrap loop)
     std::atomic<bool> _stop_requested{false};
@@ -2550,6 +2575,9 @@ template<raft_types Types> auto node<Types>::drive_lagging_members() -> bool {
         const bool markers_committed = !has_later_configuration_entry(_commit_index);
         if (markers_committed) {
             for (const auto& id : std::vector<node_id_type>(_configuration.lagging())) {
+                if (std::ranges::find(_held_lagging, id) != _held_lagging.end()) {
+                    continue;  // held by the owner (fail-slow)
+                }
                 if (holds_index(id, _commit_index)) {
                     append_lagging_marker(id, false);
                     appended = true;
@@ -2565,6 +2593,12 @@ template<raft_types Types> auto node<Types>::drive_lagging_members() -> bool {
             if (id == _node_id || has_witness_in(_configuration, id) ||
                 is_lagging_in(_configuration, id)) {
                 _behind_since.erase(id);
+                continue;
+            }
+            if (std::ranges::find(_held_lagging, id) != _held_lagging.end()) {
+                _behind_since.erase(id);
+                append_lagging_marker(id, true);
+                appended = true;
                 continue;
             }
             if (holds_index(id, last)) {
@@ -3948,6 +3982,22 @@ template<raft_types Types> auto node<Types>::set_campaign_suppressed(bool suppre
             {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
         become_follower(_current_term);
     }
+}
+
+template<raft_types Types> auto node<Types>::hold_lagging(node_id_type id, bool held) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto it = std::ranges::find(_held_lagging, id);
+    if (held && it == _held_lagging.end()) {
+        _held_lagging.push_back(id);
+    } else if (!held && it != _held_lagging.end()) {
+        _held_lagging.erase(it);
+    }
+}
+
+template<raft_types Types>
+auto node<Types>::set_append_ack_observer(append_ack_observer observer) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _append_ack_observer = std::move(observer);
 }
 
 template<raft_types Types> auto node<Types>::campaign_suppressed() const -> bool {
@@ -9494,6 +9544,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 if (!drain_ticket || stop_flag->load(std::memory_order_acquire)) {
                     return;
                 }
+                // Before the lock: the append ack observer times the
+                // follower and the link, not this leader's own lock holds
+                // (a slow local sync would otherwise make every follower
+                // look as slow as the leader).
+                const auto answered_at = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> lock(_mutex);
 
                 // This RPC's slot, if it held one and nothing replaced it.
@@ -9576,6 +9631,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 }
 
                 if (response.success()) {
+                    if (entry_count != 0 && _append_ack_observer) {
+                        _append_ack_observer(target,
+                                             std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 answered_at - start_time));
+                    }
                     // Success - update next_index and match_index. Only ever
                     // forward: heartbeats and AppendEntries to one follower
                     // overlap, so a reply to an older, shorter request can
