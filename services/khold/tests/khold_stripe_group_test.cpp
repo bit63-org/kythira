@@ -489,7 +489,9 @@ BOOST_AUTO_TEST_CASE(layouts_apply_in_epoch_order, *boost::unit_test::timeout(30
     fresh.group->restore_snapshot(snap, 2);
     BOOST_CHECK_EQUAL(fresh.group->layout_epoch(), 2U);
     BOOST_CHECK_EQUAL(fresh.group->apply_mark(), 2U);
-    BOOST_CHECK_EQUAL(fresh.group->suspect().size(), 1U);  // the whole column
+    // Nothing was ever written, so the changed-region map leaves nothing
+    // for the new member to rebuild.
+    BOOST_CHECK(fresh.group->suspect().empty());
 }
 
 BOOST_AUTO_TEST_CASE(witness_keeps_descriptors_only, *boost::unit_test::timeout(30)) {
@@ -644,4 +646,138 @@ BOOST_AUTO_TEST_CASE(the_payload_window_is_bounded, *boost::unit_test::timeout(3
     BOOST_CHECK_EQUAL(r.group->window_bytes(), one.size());
     r.group->release_before(3);
     BOOST_CHECK_EQUAL(r.group->window_bytes(), 0U);
+}
+
+// A member installing a leader's snapshot rebuilds only the regions written
+// after its own applied index, and the blocks of entries it appended past
+// that index (the leader's log may have replaced them).
+BOOST_AUTO_TEST_CASE(a_snapshot_marks_only_regions_written_since_the_member_applied,
+                     *boost::unit_test::timeout(30)) {
+    Replica leader;
+    Replica follower;
+    leader.group->set_region_blocks(16);
+    follower.group->set_region_blocks(16);
+    const auto first = kh::encode_command(write_cmd(0, 2, 71));
+    for (auto* g : {leader.group.get(), follower.group.get()}) {
+        (void)g->on_append(1, first);
+        g->sync();
+        g->apply(first, 1);
+    }
+    // The follower falls behind: it holds an entry at 2 that the leader's
+    // log replaced, and misses 2 and 3.
+    (void)follower.group->on_append(2, kh::encode_command(write_cmd(100, 1, 72)));
+    follower.group->sync();
+    const auto second = kh::encode_command(write_cmd(40, 2, 73));
+    const auto third = kh::encode_command(write_cmd(47, 2, 74));  // regions 2 and 3
+    (void)leader.group->on_append(2, second);
+    (void)leader.group->on_append(3, third);
+    leader.group->sync();
+    leader.group->apply(second, 2);
+    leader.group->apply(third, 3);
+
+    const auto snap = leader.group->snapshot_state();
+    follower.group->restore_snapshot(snap, 3);
+    const std::vector<kh::BlockRange> regions{{32, 32}};
+    BOOST_CHECK(follower.group->suspect() == regions);
+    BOOST_CHECK_EQUAL(follower.group->apply_mark(), 3U);
+    BOOST_CHECK_EQUAL(follower.group->region_blocks(), 16U);
+    // Its entry at 3 did not match, so the node discards its log.
+    follower.group->on_truncate(1);
+    const std::vector<kh::BlockRange> want{{32, 32}, {100, 1}};
+    BOOST_CHECK(follower.group->suspect() == want);
+    // Region 0 was written at 1, which the follower had applied: its
+    // bytes stand.
+    BOOST_CHECK(follower.read(0, 2) == leader.read(0, 2));
+
+    // A follower that already holds the leader's entries through the
+    // snapshot (its entry there matched, so the node keeps its log) gets
+    // nothing to rebuild.
+    Replica caught_up;
+    caught_up.group->set_region_blocks(16);
+    std::uint64_t at = 1;
+    for (const auto& bytes : {first, second, third}) {
+        (void)caught_up.group->on_append(at++, bytes);
+    }
+    caught_up.group->sync();
+    caught_up.group->apply(first, 1);
+    caught_up.group->restore_snapshot(snap, 3);
+    BOOST_CHECK(caught_up.group->suspect() == regions);
+    caught_up.group->release_before(4);
+    BOOST_CHECK(caught_up.group->suspect().empty());
+    BOOST_CHECK(caught_up.read(40, 9) == leader.read(40, 9));
+
+    // A rebuild's reconcile is not a change: the member that missed it
+    // keeps its own marks for whatever it had wrong.
+    auto rec = write_cmd(0, 2, 71);
+    rec.kind = kh::CommandKind::reconcile;
+    rec.epoch = 0;
+    rec.attachment_id = 0;
+    rec.generation = 0;
+    const auto rec_bytes = kh::encode_command(rec);
+    (void)leader.group->on_append(4, rec_bytes);
+    leader.group->sync();
+    leader.group->apply(rec_bytes, 4);
+    Replica behind;
+    behind.group->set_region_blocks(16);
+    (void)behind.group->on_append(1, first);
+    behind.group->sync();
+    behind.group->apply(first, 1);
+    behind.group->restore_snapshot(leader.group->snapshot_state(), 4);
+    BOOST_CHECK(behind.group->suspect() == regions);
+
+    // A member restarting from its own snapshot keeps its column.
+    Replica own;
+    own.group->set_region_blocks(16);
+    (void)own.group->on_append(1, first);
+    own.group->sync();
+    own.group->apply(first, 1);
+    const auto own_snap = own.group->snapshot_state();
+    own.restart(5);
+    own.group->restore_snapshot(own_snap, 1);
+    BOOST_CHECK(own.group->suspect().empty());
+    BOOST_CHECK(own.read(0, 2) == leader.read(0, 2));
+}
+
+// Reported ranges are rebuilt a chunk at a time: only the chunk is gated,
+// unwritten runs go as settling zeros with no payload, and the plan says
+// when more remains.
+BOOST_AUTO_TEST_CASE(reconcile_goes_a_chunk_at_a_time_and_skips_unwritten_blocks,
+                     *boost::unit_test::timeout(30)) {
+    Replica leader;
+    std::uint64_t index = 1;
+    for (const auto& c : {write_cmd(4, 2, 81), write_cmd(20, 1, 82)}) {
+        const auto bytes = kh::encode_command(c);
+        (void)leader.group->on_append(index, bytes);
+        leader.group->sync();
+        leader.group->apply(bytes, index++);
+    }
+    const std::array<kh::BlockRange, 1> reported{{{0, 32}}};
+    leader.group->add_member_suspect(reported);
+
+    auto plan = leader.group->begin_reconcile(kh::GroupCommand::max_blocks, 16);
+    BOOST_REQUIRE(plan.has_value());
+    BOOST_CHECK(plan->more);
+    BOOST_CHECK_EQUAL(plan->payload_blocks, 2U);  // blocks 4 and 5 only
+    bool zero_seen = false;
+    for (const auto& c : plan->commands) {
+        BOOST_CHECK(c.lba + c.blocks <= 16);
+        if (c.kind == kh::CommandKind::zero) {
+            BOOST_CHECK((c.flags & kh::command_flags::settles) != 0);
+            BOOST_CHECK(c.payload.empty());
+            zero_seen = true;
+        } else {
+            BOOST_CHECK(c.kind == kh::CommandKind::reconcile);
+            BOOST_CHECK_EQUAL(c.lba, 4U);
+            BOOST_CHECK_EQUAL(c.blocks, 2U);
+        }
+    }
+    BOOST_CHECK(zero_seen);
+    BOOST_CHECK(leader.group->read_gate(5, 1).status == S::repairing);
+    BOOST_CHECK(leader.group->read_gate(24, 1).status == S::ok);  // not this chunk
+    BOOST_CHECK(leader.group->reconcile_queued());
+
+    // The flag is valid only on a zero.
+    auto bad = write_cmd(0, 1, 83);
+    bad.flags = kh::command_flags::settles;
+    BOOST_CHECK(!kh::decode_command(kh::encode_command(bad), bs).has_value());
 }

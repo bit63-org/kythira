@@ -260,8 +260,22 @@ spec.
     bounded (256 MiB) and entries past it go out `restored`, so a follower
     behind it catches up by region copy (sim `follower_returns`); blocks
     suspect only because a read failed settle from any copy that reads
-    clean. Left: changed-region bitmaps after compaction, learner
-    rebuild, paced rebuild traffic, moves and `evacuate`, `drive_loss`,
+    clean. Rebuild is paced (4 MiB chunks at 200 MiB/s by default, only
+    the chunk in flight gated for reads) and sparse: unwritten runs go
+    as settling zeros with no payload (`command_flags::settles`). Group
+    snapshots carry a changed-region map (newest writing index per
+    64 MiB region; reconciles do not count), so a member installing a
+    leader's snapshot marks only the regions written after its own
+    applied index, and clears them again when Raft keeps its log past the
+    snapshot (its entries there were the leader's); a discarded log marks
+    the entries it had appended. Sim `follower_rebuilt_from_a_snapshot`
+    runs with compaction on. Random runs keep compaction off: with it on,
+    about one seed in a hundred ended with both data replicas suspect
+    over a range (a member installs a snapshot while the other's rebuild
+    of the same region is still running), which needs block-level change
+    tracking or a leader that hands over while its own column is
+    suspect. Left: that, learner rebuild for a new member, yielding
+    rebuild to tenant I/O, moves and `evacuate`, `drive_loss`,
     `server_loss`; `controller_link_cut` and
     `controller_outage` need task 11's controller; `log_full` needs a
     log device model in the sim (its log is in memory).

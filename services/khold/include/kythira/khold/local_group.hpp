@@ -149,6 +149,12 @@ struct RaftLocalGroupOptions {
     // How long a failed leader tries to hand leadership over before it
     // simply steps down (its followers then elect after their timeout).
     std::chrono::milliseconds handover_timeout{std::chrono::milliseconds{1000}};
+    // Rebuild and region-copy pacing (Requirement 10.3): what members
+    // report suspect is reconciled `rebuild_chunk_bytes` at a time, and the
+    // payload those rounds carry stays under `rebuild_rate` bytes per
+    // second. Sparse ranges travel as settling zeros and cost nothing.
+    std::uint64_t rebuild_chunk_bytes{std::uint64_t{4} << 20U};
+    std::uint64_t rebuild_rate{std::uint64_t{200} << 20U};
     FaultReport report;
     // Fail-slow detection (Requirement 9.5); nothing turns it off. The
     // leader holds a slow data follower lagging, hands leadership over
@@ -574,14 +580,24 @@ private:
             return;
         }
         const bool reported = std::exchange(_member_reported, false);
-        if (_reconciled_term == term && !reported && _group->suspect().empty()) {
+        if (_reconciled_term == term && !reported && _group->suspect().empty() &&
+            !_group->reconcile_queued()) {
             return;
         }
-        auto plan = _group->begin_reconcile();
+        const auto bs = std::max<std::uint64_t>(_group->block_size(), 1);
+        auto plan =
+            _group->begin_reconcile(GroupCommand::max_blocks,
+                                    std::max<std::uint64_t>(_options.rebuild_chunk_bytes / bs, 1));
         if (!plan) {
-            return;  // a failed store: task 10 hands leadership over
+            return;  // a failed store: check_store hands leadership over
         }
-        _next_reconcile = now + _options.reconcile_retry;
+        const auto pace = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
+            static_cast<double>(plan->payload_blocks * bs) /
+            static_cast<double>(std::max<std::uint64_t>(_options.rebuild_rate, 1))));
+        // A round that leaves reported ranges queued goes on at the paced
+        // rate; one that may leave blocks waiting for a peer retries later.
+        _next_reconcile =
+            now + (plan->more ? pace : std::max<clock::duration>(pace, _options.reconcile_retry));
         _reconciling = true;
         auto round = std::make_shared<Round>();
         round->term = term;
@@ -659,8 +675,11 @@ private:
         _reconciling = false;
         const bool leading = still_leading(round->term);
         if (round->complete && leading) {
-            _group->end_reconcile();
-            _reconciled_term = round->term;
+            if (!_group->reconcile_queued()) {
+                _group->end_reconcile();
+                _reconciled_term = round->term;
+            }
+            // Otherwise reported ranges wait: the next round takes them.
         } else if (!leading) {
             _group->end_reconcile();  // the next term starts over
         }
