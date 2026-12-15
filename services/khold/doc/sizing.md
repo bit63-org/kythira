@@ -61,10 +61,13 @@ enough that MiB/s decides:
 | 10 GbE | 1,168 | 2 |
 | 1 GbE | 117 | 13 |
 
-Members go on distinct servers and, where the inventory reports racks
-and power domains, distinct ones; a witness never shares a rack or power
-domain with a data replica of its group. On a server, a replica goes to
-the drive with the least reserved.
+Members go on distinct physical hosts (the metal `host_id` a node runs
+on, whether bare metal, a storage board or a service VM) and, where the
+inventory reports racks and power domains, distinct ones; a witness never
+shares a rack or power domain with a data replica of its group. Among the
+candidates left, a spine no member of the group uses yet comes first. A
+host carries at most one khold node: the inventory refuses a second. On
+a server, a replica goes to the drive with the least reserved.
 
 Open questions the hardware rows settle (design open question 1): the
 default stripe unit, and whether a 25 GbE `provisioned` volume needs

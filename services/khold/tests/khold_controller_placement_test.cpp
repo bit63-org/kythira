@@ -224,3 +224,67 @@ BOOST_AUTO_TEST_CASE(placement_is_deterministic_and_validated, *boost::unit_test
     BOOST_CHECK(std::ranges::is_sorted(members, {}, &proto::LayoutMember::server_id));
     BOOST_CHECK_EQUAL(members[0].port, 7000U);
 }
+
+// Task 32, Requirement 22.2, 22.3 and 22.9: a khold node is placed by the
+// metal host it runs on, a host carries one node, and spines spread.
+BOOST_AUTO_TEST_CASE(one_node_per_host_and_spines_spread, *boost::unit_test::timeout(30)) {
+    kc::Inventory inv;
+    auto on = [](kc::StorageServer s, std::uint64_t host, std::uint32_t spine,
+                 kc::NodePlacement where) {
+        s.host_id = host;
+        s.spine = spine;
+        s.placement = where;
+        return s;
+    };
+    BOOST_REQUIRE(
+        inv.set_server(on(server(1, twenty_five_gbe), 101, 1, kc::NodePlacement::linux_host)));
+    BOOST_REQUIRE(
+        inv.set_server(on(server(2, twenty_five_gbe), 102, 1, kc::NodePlacement::service_vm)));
+    // A second node on host 101 (say a service VM beside the bare-metal
+    // node) is refused and changes nothing.
+    const auto twice =
+        inv.set_server(on(server(9, twenty_five_gbe), 101, 2, kc::NodePlacement::service_vm));
+    BOOST_REQUIRE(!twice.has_value());
+    BOOST_CHECK(twice.error() == kc::InventoryError::host_taken);
+    BOOST_CHECK(inv.server(9) == nullptr);
+    BOOST_CHECK_EQUAL(*inv.on_host(101), 1U);
+    BOOST_CHECK(!inv.on_host(0).has_value());
+    // Refreshing a server on its own host is fine, and so is moving a
+    // node to an empty host (the bare metal <-> service VM path after
+    // evacuation).
+    BOOST_CHECK(
+        inv.set_server(on(server(1, twenty_five_gbe), 101, 1, kc::NodePlacement::linux_host)));
+    auto vm = on(server(2, twenty_five_gbe), 102, 1, kc::NodePlacement::service_vm);
+    vm.sharing = kc::HostSharing::mixed;
+    BOOST_CHECK(inv.set_server(vm));
+    BOOST_CHECK(inv.server(2)->sharing == kc::HostSharing::mixed);
+
+    // Three hosts on spine 1 and one, the highest id, on spine 2: by load
+    // and id alone every group would stay on spine 1; the spine rule puts
+    // a member of each group on spine 2.
+    BOOST_REQUIRE(
+        inv.set_server(on(server(3, twenty_five_gbe), 103, 1, kc::NodePlacement::storage_board)));
+    BOOST_REQUIRE(
+        inv.set_server(on(server(4, twenty_five_gbe), 104, 2, kc::NodePlacement::linux_host)));
+    const auto p = inv.place(general(100));
+    BOOST_REQUIRE(p.has_value());
+    for (const auto& g : p->groups) {
+        std::set<std::uint64_t> hosts;
+        std::set<std::uint32_t> spines;
+        for (const auto& m : g.members) {
+            hosts.insert(inv.server(m.server_id)->host_id);
+            spines.insert(inv.server(m.server_id)->spine);
+        }
+        BOOST_CHECK_EQUAL(hosts.size(), g.members.size());
+        BOOST_CHECK_EQUAL(spines.size(), 2U);  // both spines, never one
+    }
+
+    // Two servers reporting one host could only exist if the inventory
+    // were bypassed; the conflict rule still keeps them apart. Servers
+    // without a host id are their own hosts.
+    kc::Inventory bare;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        BOOST_REQUIRE(bare.set_server(server(id, twenty_five_gbe)));
+    }
+    BOOST_CHECK(bare.place(general(100)).has_value());
+}
