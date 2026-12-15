@@ -22,10 +22,30 @@
 //     leads in the same term, since another leader's entries could
 //     otherwise have reached the store meanwhile;
 //   - after an election, and whenever a member reports suspect ranges,
-//     the leader reconciles them before serving reads there: its own
-//     known-good content goes into the log as `reconcile` commands, and
-//     its own suspect blocks are copied from an up-to-date data member
-//     through `PeerCopy` (the node fetches them; task 13).
+//     the leader reconciles them before serving reads or writes there:
+//     its own known-good content goes into the log as `reconcile`
+//     commands, and its own suspect blocks are copied from an up-to-date
+//     data member through `PeerCopy` (the node fetches them; task 13).
+//     Writes to a range under reconcile answer `repairing` like reads: a
+//     reconcile command built before such a write but appended after it
+//     would roll it back;
+//   - a block that reads bad (EIO or CRC mismatch) becomes suspect, the
+//     read answers `repairing`, and the next reconcile copies the block
+//     from a peer (Requirement 9.4; the initiator's retry then succeeds).
+//     A block suspect only because it would not read settles from the
+//     leader's own copy, or a peer's, once it reads back clean
+//     (StripeGroup::mark_unreadable): with both copies unreadable for a
+//     while, nothing else could;
+//   - when the block store fails (EIO on a write, metadata or fsync), the
+//     member reports `media_error`, refuses every part with `not_leader`,
+//     hands leadership to the other data member if it leads, and never
+//     campaigns again (`node::set_campaign_suppressed`) while it lives:
+//     it keeps voting and replicating its log (Requirement 9.3);
+//   - fail-slow (Requirement 9.5, fail_slow.hpp): the leader times its own
+//     store syncs and its followers' data acknowledgements; a data
+//     follower judged slow is held lagging (node::hold_lagging) so writes
+//     stop waiting for it, a slow leader hands leadership to the other
+//     data member, and each verdict is reported as `fail_slow`.
 //
 // Threading: every member function runs on the owner's driving thread.
 // Raft futures complete on other threads; their callbacks hand their work
@@ -33,8 +53,10 @@
 // (dropping the work if the owner is gone) until every future settles.
 // The queued work holds only a weak reference to the group.
 
+#include "kythira/khold/fail_slow.hpp"
 #include "kythira/khold/group_command.hpp"
 #include "kythira/khold/khold_proto.hpp"
+#include "kythira/khold/node_id.hpp"
 #include "kythira/khold/stripe_group.hpp"
 
 #include <algorithm>
@@ -43,8 +65,11 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <type_traits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -107,12 +132,17 @@ public:
 }
 
 // Fetches a reconcile command carrying a data member's content of `range`
-// (StripeGroup::copy_out on a member whose log matches the leader's), or
-// nullopt if no such member can supply it now. `done` may run on any
-// thread; RaftLocalGroup posts it.
-using PeerCopy =
-    std::function<void(BlockRange range, std::function<void(std::optional<GroupCommand>)> done)>;
+// (StripeGroup::copy_out_checked on a member whose log matches the
+// leader's), or none if no such member can supply it now, flagged
+// `corrupt` when every data member that could answer holds a copy that
+// reads bad. `done` may run on any thread; RaftLocalGroup posts it.
+using PeerCopyResult = StripeGroup::PeerCopyResult;
+using PeerCopy = std::function<void(BlockRange range, std::function<void(PeerCopyResult)> done)>;
 using Post = std::function<void(std::function<void()>)>;
+
+// What a member reports about its group (antikythera's `group_fault`
+// report; task 13's node sends it to helm, which fills `slot`).
+using FaultReport = std::function<void(proto::GroupFault)>;
 
 struct RaftLocalGroupOptions {
     // How long a proposal or a leadership check may take before the part
@@ -120,6 +150,29 @@ struct RaftLocalGroupOptions {
     std::chrono::milliseconds attempt_timeout{std::chrono::milliseconds{1000}};
     // Between reconcile rounds that left blocks waiting for a peer.
     std::chrono::milliseconds reconcile_retry{std::chrono::milliseconds{50}};
+    // How long a failed leader tries to hand leadership over before it
+    // simply steps down (its followers then elect after their timeout).
+    std::chrono::milliseconds handover_timeout{std::chrono::milliseconds{1000}};
+    // Rebuild and region-copy pacing (Requirement 10.3): what members
+    // report suspect is reconciled `rebuild_chunk_bytes` at a time, and the
+    // payload those rounds carry stays under `rebuild_rate` bytes per
+    // second. Sparse ranges travel as settling zeros and cost nothing.
+    std::uint64_t rebuild_chunk_bytes{std::uint64_t{4} << 20U};
+    std::uint64_t rebuild_rate{std::uint64_t{200} << 20U};
+    FaultReport report;
+    // Fail-slow detection (Requirement 9.5); nothing turns it off. The
+    // leader holds a slow data follower lagging, hands leadership over
+    // when it is the slow one, and reports `fail_slow` either way.
+    std::optional<FailSlowOptions> fail_slow{FailSlowOptions{}};
+    // Between membership steps that were refused or failed (the leader
+    // retries the same step; a learner not yet caught up waits as long).
+    std::chrono::milliseconds membership_retry{std::chrono::milliseconds{100}};
+    // Requirement 8.4: a block that reads bad here and on every other data
+    // member for this long is lost: recorded so on every member, reported
+    // `checksum_unrepairable`, and its reads fail with `io_error` until it
+    // is written again. The wait lets a drive that refused a read for a
+    // moment (a remapped sector) answer again before giving up.
+    std::chrono::milliseconds unrepairable_after{std::chrono::milliseconds{2000}};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -137,7 +190,19 @@ public:
           _group{std::move(group)},
           _post{std::move(post)},
           _peer_copy{std::move(peer_copy)},
-          _options{options} {}
+          _options{options} {
+        if (_options.fail_slow) {
+            _slow = std::make_shared<FailSlowDetector>(*_options.fail_slow);
+            const auto self = self_id();
+            _group->set_sync_observer([slow = _slow, self](std::chrono::nanoseconds d) {
+                slow->record(self, d, clock::now());
+            });
+            _node.set_append_ack_observer(
+                [slow = _slow](const node_id& member, std::chrono::nanoseconds d) {
+                    slow->record(to_server_id(member), d, clock::now());
+                });
+        }
+    }
 
     [[nodiscard]] auto group_id() const -> std::uint64_t override { return _group->group_id(); }
     [[nodiscard]] auto layout() const -> std::optional<proto::VolumeLayout> override {
@@ -148,9 +213,9 @@ public:
         l.leading = _node.is_leader() && !_group->is_witness();
         l.term = _node.get_current_term();
         if (l.leading) {
-            l.leader_server = _node.get_node_id();
+            l.leader_server = self_id();
         } else if (const auto k = _node.known_leader()) {
-            l.leader_server = *k;
+            l.leader_server = to_server_id(*k);
         }
         return l;
     }
@@ -170,18 +235,58 @@ public:
         _group->add_member_suspect(ranges);
         _member_reported = true;
     }
+    // The same, naming the member: a data learner is promoted only once it
+    // has reported a clean column since it was added.
+    auto report_member_suspect(std::uint64_t member, std::span<const BlockRange> ranges) -> void {
+        _member_clean[member] = ranges.empty();
+        report_member_suspect(ranges);
+    }
+
+    // Scrub (task 12): reads one range of this member's column, as the
+    // node's ScrubScheduler hands it out. Blocks that read bad become
+    // suspect: on the leader as unreadable, so its next reconcile mends
+    // them from a peer (or records them lost if no copy reads clean); on a
+    // follower as plain suspect ranges, which reach the leader like any
+    // member's and are rewritten from its copy. Returns how many it found.
+    auto scrub(BlockRange r) -> std::size_t {
+        if (_group->is_witness() || _store_failed || _group->failed()) {
+            return 0;
+        }
+        auto found = _group->scrub(r);
+        if (!found || found->empty()) {
+            return 0;
+        }
+        if (_node.is_leader()) {
+            (void)_group->mark_unreadable(*found);
+        } else {
+            std::vector<BlockRange> ranges;
+            for (const auto b : *found) {
+                ranges.push_back({b, 1});
+            }
+            (void)_group->mark_suspect(ranges);
+        }
+        return found->size();
+    }
 
     auto serve(Part part, PartDone done) -> void override {
         const auto& h = part.header;
         const auto term = _node.get_current_term();
         const auto answer = [&](proto::HoldV2Status s) { done(PartResult{s, term, {}, {}}); };
-        if (!_node.is_leader() || _group->is_witness()) {
+        if (!_node.is_leader() || _group->is_witness() || _store_failed || _group->failed()) {
             answer(proto::HoldV2Status::not_leader);
             return;
         }
         const bool changes = h.opcode != proto::HoldV2Opcode::read;
-        const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation,
-                                            changes ? Access::write : Access::read);
+        const bool hydrate = (h.flags & proto::hold_flags::hydrate) != 0;
+        // Attachment 0 is a copier's (the gateway admits nobody else
+        // without one): its reads and hydrate writes, during a migration.
+        const auto access =
+            h.attachment_id == 0 &&
+                    (!changes || (hydrate && h.opcode == proto::HoldV2Opcode::write))
+                ? Access::copy
+            : changes ? Access::write
+                      : Access::read;
+        const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation, access);
         if (admitted != proto::HoldV2Status::ok) {
             answer(admitted);
             return;
@@ -208,6 +313,10 @@ public:
             default:
                 answer(proto::HoldV2Status::bad_request);
                 return;
+        }
+        if (_group->read_gate(*col, h.blocks).status == proto::HoldV2Status::repairing) {
+            answer(proto::HoldV2Status::repairing);
+            return;
         }
         GroupCommand c;
         c.lba = *col;
@@ -253,18 +362,40 @@ public:
     }
 
     auto tick() -> void override {
+        check_store();
         // Waiting reads first: an apply may have released them.
         auto waiting = std::move(_waiting);
         _waiting.clear();
         for (auto& w : waiting) {
             finish_read(std::move(w));
         }
-        if (_node.is_leader() && !_group->is_witness()) {
+        check_fail_slow();
+        if (_node.is_leader() && !_group->is_witness() && !_store_failed) {
             lead();
+            drive_membership();
         }
     }
 
+    // The members fail-slow detection holds lagging now (on a leader).
+    [[nodiscard]] auto held_slow() const -> std::vector<std::uint64_t> {
+        return {_held.begin(), _held.end()};
+    }
+
+    // The block store failed (Requirement 9.3), seen once.
+    [[nodiscard]] auto store_failed() const -> bool { return _store_failed; }
+
 private:
+    using node_id = std::remove_cvref_t<decltype(std::declval<const Node&>().get_node_id())>;
+
+    // Raft names members by the host's node id type; the layout and khold's
+    // bookkeeping by the u64 server id (kythira/khold/node_id.hpp).
+    [[nodiscard]] static auto to_node(std::uint64_t server) -> node_id {
+        return khold::to_node_id<node_id>(server);
+    }
+    [[nodiscard]] auto self_id() const -> std::uint64_t {
+        return khold::to_server_id(_node.get_node_id());
+    }
+
     struct Read {
         proto::HoldV2Header header;
         std::uint64_t column_lba{0};
@@ -335,8 +466,23 @@ private:
         out.data.resize(std::size_t{h.blocks} * _group->block_size());
         out.crcs.resize(h.blocks);
         auto bad = _group->read(r.column_lba, out.data, out.crcs);
-        if (!bad || !bad->empty()) {
-            answer(proto::HoldV2Status::checksum);
+        if (!bad) {
+            answer(proto::HoldV2Status::not_leader);  // the store failed
+            return;
+        }
+        if (!bad->empty()) {
+            // Requirement 8.4: blocks no replica could mend fail this read
+            // only. Others (9.4): suspect from now on; the next reconcile
+            // copies them from a peer and the initiator's retry is served.
+            const auto lost = _group->lost(*bad);
+            std::erase_if(
+                *bad, [&](std::uint64_t b) { return std::ranges::find(lost, b) != lost.end(); });
+            if (bad->empty()) {
+                answer(proto::HoldV2Status::io_error);
+                return;
+            }
+            answer(_group->mark_unreadable(*bad) ? proto::HoldV2Status::repairing
+                                                 : proto::HoldV2Status::not_leader);
             return;
         }
         // The store gives a never-written block CRC 0; the wire carries the
@@ -357,6 +503,249 @@ private:
         r.done(std::move(out));
     }
 
+    auto report(proto::GroupFaultKind kind, std::uint64_t suspect) -> void {
+        if (!_options.report) {
+            return;
+        }
+        proto::GroupFault f;
+        const auto l = _group->layout();
+        f.volume_id = l ? l->volume_id : 0;
+        f.group_id = _group->group_id();
+        f.epoch = l ? l->epoch : 0;
+        f.term = _node.get_current_term();
+        f.suspect = suspect;
+        f.kind = kind;
+        _options.report(f);
+    }
+
+    // The other data members of this group in its applied layout that are
+    // voters now (a learner still being rebuilt cannot take leadership).
+    [[nodiscard]] auto data_peers() const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        const auto g = layout_group();
+        if (!g) {
+            return out;
+        }
+        const auto cfg = _node.current_configuration();
+        const auto voters = to_server_ids(cfg.nodes());
+        const auto witnesses = to_server_ids(cfg.witnesses());
+        const auto self = self_id();
+        for (const auto& m : g->members) {
+            if (m.kind == proto::MemberKind::data && m.server_id != self &&
+                std::ranges::find(voters, m.server_id) != voters.end() &&
+                std::ranges::find(witnesses, m.server_id) == witnesses.end()) {
+                out.push_back(m.server_id);
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto layout_group() const -> std::optional<proto::StripeGroup> {
+        const auto l = _group->layout();
+        if (!l) {
+            return std::nullopt;
+        }
+        const auto g =
+            std::ranges::find(l->groups, _group->group_id(), &proto::StripeGroup::group_id);
+        if (g == l->groups.end()) {
+            return std::nullopt;
+        }
+        return *g;
+    }
+
+    // On the leader: one step at a time toward the applied layout's
+    // membership (Requirement 10.1, design "Membership"): the controller
+    // decides who is in the group, this only carries it out. A data
+    // learner is promoted once it holds the leader's log and has reported
+    // a clean column (the leader rebuilt what it reported suspect); a
+    // leader the layout moves away hands leadership to a data voter that
+    // stays before its own removal, so a move never waits for an election.
+    auto drive_membership() -> void {
+        if (_membership_busy || clock::now() < _next_membership) {
+            return;
+        }
+        const auto g = layout_group();
+        if (!g) {
+            return;
+        }
+        const auto cfg = _node.current_configuration();
+        const GroupMembership current{.voters = to_server_ids(cfg.nodes()),
+                                      .witnesses = to_server_ids(cfg.witnesses()),
+                                      .learners = to_server_ids(cfg.learners()),
+                                      .joint = cfg.is_joint_consensus()};
+        const auto step = next_membership_step(*g, current);
+        if (!step) {
+            return;
+        }
+        using A = MembershipAction;
+        const auto self = self_id();
+        const auto member = to_node(step->member);
+        auto wait = [&] { _next_membership = clock::now() + _options.membership_retry; };
+        switch (step->action) {
+            case A::add_learner:
+                _member_clean.erase(step->member);
+                issue(_node.add_learner(member));
+                return;
+            case A::promote_to_voter:
+            case A::promote_to_witness: {
+                const auto match = _node.match_index_of(member);
+                const auto caught_up = match && *match >= _group->apply_mark();
+                const auto clean = _member_clean.find(step->member);
+                const bool rebuilt = step->action == A::promote_to_witness ||
+                                     (clean != _member_clean.end() && clean->second &&
+                                      !_reconciling && !_group->reconcile_queued());
+                if (!caught_up || !rebuilt) {
+                    wait();
+                    return;
+                }
+                issue(step->action == A::promote_to_voter ? _node.promote_to_voter(member)
+                                                          : _node.promote_to_witness(member));
+                return;
+            }
+            case A::remove_voter: {
+                if (step->member != self) {
+                    issue(_node.remove_server(member));
+                    return;
+                }
+                const auto peers = data_peers();
+                if (peers.empty()) {
+                    wait();
+                    return;
+                }
+                issue(_node.transfer_leadership(to_node(peers.front()), _options.handover_timeout));
+                return;
+            }
+            case A::remove_learner:
+                issue(_node.remove_learner(member));
+                return;
+        }
+    }
+
+    template<typename Future> auto issue(Future f) -> void {
+        _membership_busy = true;
+        std::move(f)
+            .thenValue([post = _post, self = this->weak_from_this()](auto&&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->_membership_busy = false;
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this()](const std::exception_ptr&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->_membership_busy = false;
+                        s->_next_membership = clock::now() + s->_options.membership_retry;
+                    }
+                });
+            })
+            .detach();
+    }
+
+    auto check_store() -> void {
+        if (_store_failed) {
+            if (!_suppressed && clock::now() >= _suppress_at) {
+                suppress();  // the hand-over did not finish in time
+            }
+            return;
+        }
+        if (!_group->failed()) {
+            return;
+        }
+        _store_failed = true;
+        report(proto::GroupFaultKind::media_error, self_id());
+        const auto peers = data_peers();
+        if (!_node.is_leader() || peers.empty()) {
+            suppress();
+            return;
+        }
+        // Hand over first: TimeoutNow lets the target campaign at once,
+        // where a plain step-down waits out the followers' election timers.
+        _suppress_at = clock::now() + _options.handover_timeout;
+        _node.transfer_leadership(to_node(peers.front()), _options.handover_timeout)
+            .thenValue([post = _post, self = this->weak_from_this()](auto&&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->suppress();
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this()](const std::exception_ptr&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->suppress();
+                    }
+                });
+            })
+            .detach();
+    }
+
+    // Requirement 9.5, on the leader: act on the fail-slow verdicts. The
+    // evidence is this leader's own, so a new term starts it over and
+    // releases what the last one held.
+    auto check_fail_slow() -> void {
+        if (!_slow) {
+            return;
+        }
+        const auto term = _node.get_current_term();
+        const bool leading = _node.is_leader() && !_group->is_witness() && !_store_failed;
+        if (!leading || term != _slow_term) {
+            for (const auto id : _held) {
+                _node.hold_lagging(to_node(id), false);
+            }
+            _held.clear();
+            _slow_reported.clear();
+            _slow->clear();
+            _slow_term = term;
+            if (!leading) {
+                return;
+            }
+        }
+        const auto verdict = _slow->slow(clock::now());
+        const auto slow = [&](std::uint64_t id) {
+            return std::ranges::find(verdict, id) != verdict.end();
+        };
+        for (auto it = _held.begin(); it != _held.end();) {
+            if (slow(*it)) {
+                ++it;
+            } else {
+                _node.hold_lagging(to_node(*it), false);  // the usual catch-up marks it in sync
+                _slow_reported.erase(*it);
+                it = _held.erase(it);
+            }
+        }
+        const auto self = self_id();
+        const auto peers = data_peers();
+        for (const auto id : verdict) {
+            if (!_slow_reported.insert(id).second) {
+                continue;  // acted on already
+            }
+            report(proto::GroupFaultKind::fail_slow, id);
+            if (id == self) {
+                // The other data member leads from here; this one, still
+                // slow, is then held lagging by it.
+                if (!peers.empty()) {
+                    _node.transfer_leadership(to_node(peers.front()), _options.handover_timeout)
+                        .thenValue([](auto&&) {})
+                        .thenError([](const std::exception_ptr&) {})
+                        .detach();
+                }
+            } else if (std::ranges::find(peers, id) != peers.end()) {
+                _node.hold_lagging(to_node(id), true);
+                _held.insert(id);
+            }
+            // A slow witness is only reported: it holds no data to lag.
+        }
+    }
+
+    auto suppress() -> void {
+        if (_suppressed) {
+            return;
+        }
+        _suppressed = true;
+        _node.set_campaign_suppressed(true);
+    }
+
     // After an election, and whenever a member reports suspect ranges: the
     // leader reconciles them, copying its own suspect blocks from an
     // up-to-date data member. Until every block is settled, reads there
@@ -368,14 +757,24 @@ private:
             return;
         }
         const bool reported = std::exchange(_member_reported, false);
-        if (_reconciled_term == term && !reported && _group->suspect().empty()) {
+        if (_reconciled_term == term && !reported && _group->suspect().empty() &&
+            !_group->reconcile_queued()) {
             return;
         }
-        auto plan = _group->begin_reconcile();
+        const auto bs = std::max<std::uint64_t>(_group->block_size(), 1);
+        auto plan =
+            _group->begin_reconcile(GroupCommand::max_blocks,
+                                    std::max<std::uint64_t>(_options.rebuild_chunk_bytes / bs, 1));
         if (!plan) {
-            return;  // a failed store: task 10 hands leadership over
+            return;  // a failed store: check_store hands leadership over
         }
-        _next_reconcile = now + _options.reconcile_retry;
+        const auto pace = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
+            static_cast<double>(plan->payload_blocks * bs) /
+            static_cast<double>(std::max<std::uint64_t>(_options.rebuild_rate, 1))));
+        // A round that leaves reported ranges queued goes on at the paced
+        // rate; one that may leave blocks waiting for a peer retries later.
+        _next_reconcile =
+            now + (plan->more ? pace : std::max<clock::duration>(pace, _options.reconcile_retry));
         _reconciling = true;
         auto round = std::make_shared<Round>();
         round->term = term;
@@ -385,21 +784,36 @@ private:
         }
         for (const auto& r : plan->needs_peer) {
             for (auto at = r.lba; at < r.end(); ++at) {
+                // A block suspect only because a read failed settles from
+                // this leader's own copy once it reads clean, which matters
+                // when the peer's copy is suspect too.
+                if (auto c = _group->reread({at, 1})) {
+                    submit_reconcile(round, *c);
+                    continue;
+                }
                 if (!_peer_copy) {
                     round->complete = false;
                     continue;
                 }
                 ++round->outstanding;
-                _peer_copy({at, 1}, [post = _post, self = this->weak_from_this(),
-                                     round](std::optional<GroupCommand> c) {
-                    post([self, round, c = std::move(c)] {
+                _peer_copy({at, 1}, [post = _post, self = this->weak_from_this(), round,
+                                     at](PeerCopyResult c) {
+                    post([self, round, at, c = std::move(c)] {
                         auto s = self.lock();
                         if (!s) {
                             return;
                         }
-                        if (c && s->still_leading(round->term)) {
-                            s->submit_reconcile(round, *c);
+                        if (!s->still_leading(round->term)) {
+                            round->complete = false;
+                        } else if (c.command) {
+                            s->_corrupt_since.erase(at);
+                            s->submit_reconcile(round, *c.command);
+                        } else if (c.corrupt && s->unrepairable(at)) {
+                            s->submit_reconcile(round, StripeGroup::lost_command({at, 1}));
                         } else {
+                            if (!c.corrupt) {
+                                s->_corrupt_since.erase(at);
+                            }
                             round->complete = false;
                         }
                         s->settle(round);
@@ -408,6 +822,19 @@ private:
             }
         }
         settle(round);
+    }
+
+    // Every copy of block `at` reads bad: true once that has lasted
+    // `unrepairable_after`, reporting checksum_unrepairable then.
+    auto unrepairable(std::uint64_t at) -> bool {
+        const auto now = clock::now();
+        const auto [it, fresh] = _corrupt_since.try_emplace(at, now);
+        if (fresh || now - it->second < _options.unrepairable_after) {
+            return false;
+        }
+        _corrupt_since.erase(it);
+        report(proto::GroupFaultKind::checksum_unrepairable, self_id());
+        return true;
     }
 
     struct Round {
@@ -446,8 +873,11 @@ private:
         _reconciling = false;
         const bool leading = still_leading(round->term);
         if (round->complete && leading) {
-            _group->end_reconcile();
-            _reconciled_term = round->term;
+            if (!_group->reconcile_queued()) {
+                _group->end_reconcile();
+                _reconciled_term = round->term;
+            }
+            // Otherwise reported ranges wait: the next round takes them.
         } else if (!leading) {
             _group->end_reconcile();  // the next term starts over
         }
@@ -464,8 +894,20 @@ private:
     std::optional<std::uint32_t> _zero_crc;
     bool _reconciling{false};
     bool _member_reported{false};
+    bool _store_failed{false};
+    bool _suppressed{false};
+    clock::time_point _suppress_at{};
+    std::shared_ptr<FailSlowDetector> _slow;
+    std::uint64_t _slow_term{0};
+    std::set<std::uint64_t> _held;           // followers held lagging as slow
+    std::set<std::uint64_t> _slow_reported;  // verdicts acted on this term
     std::uint64_t _reconciled_term{0};
     clock::time_point _next_reconcile{};
+    // Membership driver: one step in flight; members' latest reports.
+    bool _membership_busy{false};
+    clock::time_point _next_membership{};
+    std::map<std::uint64_t, bool> _member_clean;
+    std::map<std::uint64_t, clock::time_point> _corrupt_since;  // blocks no copy of reads clean
 };
 
 }  // namespace kythira::khold

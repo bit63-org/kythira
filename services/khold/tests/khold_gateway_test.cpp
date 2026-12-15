@@ -334,7 +334,7 @@ BOOST_AUTO_TEST_CASE(requests_need_an_open_session_with_its_attachment) {
     r.send(s, h);
     BOOST_TEST(r.last().header.status == S::bad_request);
 
-    // Initiators never hydrate; copiers do nothing else.
+    // Initiators never hydrate; copiers hydrate and read, nothing else.
     h = header(proto::HoldV2Opcode::write);
     h.group_id = 100;
     h.blocks = 1;
@@ -348,6 +348,14 @@ BOOST_AUTO_TEST_CASE(requests_need_an_open_session_with_its_attachment) {
     r.write(c, 100, 0, 1);
     BOOST_TEST(r.last().header.status == S::bad_request);
     BOOST_TEST(r.g100->served.empty());
+    // A copier reads the source of a mirror migration (task 18).
+    h = header(proto::HoldV2Opcode::read);
+    h.attachment_id = 0;
+    h.generation = 0;
+    h.group_id = 100;
+    h.blocks = 1;
+    r.send(c, h);
+    BOOST_TEST(r.g100->served.size() == 1U);
 }
 
 BOOST_AUTO_TEST_CASE(malformed_and_response_frames_close_the_connection) {

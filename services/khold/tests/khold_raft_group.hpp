@@ -51,6 +51,11 @@ using log_entry_t = memory_engine_t::log_entry_t;
 using snapshot_t = memory_engine_t::snapshot_t;
 
 inline constexpr std::uint64_t seed_index = 10;
+// A data replica the controller may bring in to replace a member (task 10
+// moves, drive and server loss): its drive is ready from the start, its
+// node starts only in add_spare(), knowing itself a learner.
+inline constexpr std::uint64_t spare_id = 4;
+inline constexpr std::size_t max_members = 4;
 inline constexpr std::uint64_t seed_term = 1;
 inline constexpr std::uint64_t witness_id = 3;
 inline constexpr std::uint64_t group_id = 100;
@@ -237,19 +242,27 @@ struct member {
 
 struct cluster {
     sim_t sim;
-    std::array<member, 3> members;
+    std::array<member, max_members> members;
     std::vector<std::unique_ptr<node_t>> nodes;
     // Changes every node's Raft configuration from make_config() (leases,
     // timings), including nodes started later by restart().
     std::function<void(kythira::raft_configuration&)> tweak;
+    // The groups' changed-region grain (StripeGroup::set_region_blocks):
+    // small, so that a test column has several regions.
+    std::uint32_t region_blocks;
 
-    explicit cluster(std::function<void(kythira::raft_configuration&)> adjust = {})
-        : tweak(std::move(adjust)) {
+    explicit cluster(std::function<void(kythira::raft_configuration&)> adjust = {},
+                     std::uint32_t regions_of = 16)
+        : tweak(std::move(adjust)), region_blocks(regions_of) {
         sim.start();
         kythira::cluster_configuration<std::uint64_t> initial{{1, 2, 3}, false, std::nullopt, {}};
         initial._witnesses = {witness_id};
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (std::uint64_t id = 1; id <= max_members; ++id) {
             auto& m = members[id - 1];
+            if (id == spare_id) {
+                seed_learner(id);
+                continue;
+            }
             m.log->state.save_current_term(seed_term);
             m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
                                                   ._last_included_term = seed_term,
@@ -263,9 +276,11 @@ struct cluster {
             }
         }
         heal();
-        for (std::uint64_t id = 1; id <= 3; ++id) {
-            nodes.push_back(make_node(id));
-            nodes.back()->start();
+        for (std::uint64_t id = 1; id <= max_members; ++id) {
+            nodes.push_back(id == spare_id ? nullptr : make_node(id));
+            if (nodes.back()) {
+                nodes.back()->start();
+            }
         }
     }
     ~cluster() {
@@ -284,10 +299,12 @@ struct cluster {
         auto& m = members[id - 1];
         if (id == witness_id) {
             m.group = std::make_shared<kh::StripeGroup>(group_id, block_size);
+            m.group->set_region_blocks(region_blocks);
         } else {
             auto s = kh::BlockStore::open(m.files, store_dir);
             BOOST_REQUIRE(s.has_value());
             m.group = std::make_shared<kh::StripeGroup>(group_id, std::move(*s));
+            m.group->set_region_blocks(region_blocks);
             std::map<std::uint64_t, std::vector<std::byte>> unapplied;
             {
                 const std::lock_guard lock(m.log->mu);
@@ -337,17 +354,56 @@ struct cluster {
         }
     }
     auto isolate(std::uint64_t id) -> void {
-        for (std::uint64_t other = 1; other <= 3; ++other) {
+        for (std::uint64_t other = 1; other <= max_members; ++other) {
             if (other != id) {
                 link(id, other, false);
             }
         }
     }
     auto heal() -> void {
-        for (std::uint64_t a = 1; a <= 3; ++a) {
-            for (std::uint64_t b = a + 1; b <= 3; ++b) {
+        for (std::uint64_t a = 1; a <= max_members; ++a) {
+            for (std::uint64_t b = a + 1; b <= max_members; ++b) {
                 link(a, b, true);
             }
+        }
+    }
+
+    // A member whose drive and log are new, a learner in its own eyes
+    // until a configuration entry says otherwise, so it never campaigns
+    // while it joins: the spare from the start, and a server a replica
+    // moves back to after it left (rejoin).
+    auto seed_learner(std::uint64_t id) -> void {
+        auto& m = members[id - 1];
+        kythira::cluster_configuration<std::uint64_t> joining{{1, 2, 3}, false, std::nullopt, {}};
+        joining._witnesses = {witness_id};
+        joining._learners = {id};
+        m.log->state.save_current_term(seed_term);
+        m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
+                                              ._last_included_term = seed_term,
+                                              ._configuration = joining,
+                                              ._state_machine_state = {}});
+        BOOST_REQUIRE(m.files.make_dir("/drive0").has_value());
+        auto s =
+            kh::BlockStore::create(m.files, store_dir, {group_id, id, column_blocks, block_size});
+        BOOST_REQUIRE(s.has_value());
+    }
+
+    // Server `id` left the group (its node stopped); it comes back with a
+    // wiped drive and log, as the controller's target for a replica.
+    auto rejoin(std::uint64_t id) -> void {
+        crash(id);
+        std::destroy_at(&members[id - 1]);  // the drive is not assignable
+        std::construct_at(&members[id - 1]);
+        seed_learner(id);
+        nodes[id - 1] = make_node(id);
+        nodes[id - 1]->start();
+    }
+
+    // Starts the spare's node (see spare_id).
+    auto add_spare() -> void {
+        if (!nodes[spare_id - 1]) {
+            nodes[spare_id - 1] = make_node(spare_id);
+            nodes[spare_id - 1]->start();
         }
     }
 
@@ -435,8 +491,14 @@ struct cluster {
         auto& log = *members[id - 1].log;
         const std::lock_guard lock(log.mu);
         const auto last = log.state.get_last_log_index();
-        const auto e = log.state.get_log_entry(last);
-        return {last, e ? e->term() : 0};
+        if (const auto e = log.state.get_log_entry(last)) {
+            return {last, e->term()};
+        }
+        // Nothing past a snapshot: its last entry is the tail.
+        if (const auto snap = log.state.load_snapshot()) {
+            return {snap->last_included_index(), snap->last_included_term()};
+        }
+        return {last, 0};
     }
 
     // Every normal entry member `id` stores past the seed.

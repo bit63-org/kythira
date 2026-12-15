@@ -1377,6 +1377,12 @@ set_tests_properties(raft_commit_predicate_test PROPERTIES LABELS "unit;khold" T
 # lease and its campaign is granted; the transfer flag on the wire.
 add_raft_completion_test(raft_read_lease_test raft_read_lease_test.cpp)
 set_tests_properties(raft_read_lease_test PROPERTIES LABELS "unit;khold" TIMEOUT 300)
+# A node with campaigning suppressed (khold: its store failed) steps down if
+# it leads, refuses TimeoutNow, and never starts an election until released.
+add_raft_completion_test(raft_campaign_suppressed_test
+    raft_campaign_suppressed_test.cpp)
+set_tests_properties(raft_campaign_suppressed_test PROPERTIES
+    LABELS "unit;khold" TIMEOUT 300)
 # A follower's write-behind barrier, taken with the node's lock released,
 # outlived by a newer leader's AppendEntries that truncates what it covered:
 # the old request is not acknowledged, and its barrier does not count for the

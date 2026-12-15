@@ -68,6 +68,13 @@ set_tests_properties(khold_stripe_group_raft_test PROPERTIES TIMEOUT 300)
 kythira_khold_test(khold_sim_test khold_sim/khold_sim_test.cpp)
 set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
 
+# Task 18, Requirements 15.3 and 15.5: a mirror migration between two
+# khold volumes (two stripe groups on their own simulated networks) under
+# load, with the real copier: source and target leader failover mid-copy,
+# both leaders and the controller lost at cut-over, and a stop midway.
+kythira_khold_test(khold_mirror_sim_test khold_sim/khold_mirror_sim_test.cpp)
+set_tests_properties(khold_mirror_sim_test PROPERTIES TIMEOUT 600)
+
 # Task 9, Requirements 11.3, 11.4, 13.1, 13.2, 14.2 and 16.4: the
 # co-located gateway function against scripted local groups (who may open
 # a session, attachment checks, redirects only to layout members,
@@ -75,5 +82,53 @@ set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
 # stripe units). RaftLocalGroup, its in-process hand-off to a Raft group,
 # runs under khold_sim_test, which serves every guest through it.
 kythira_khold_test(khold_gateway_test khold_gateway_test.cpp)
+kythira_khold_test(khold_forward_group_test khold_forward_group_test.cpp)
+
+# Fail-slow verdicts (task 10, Requirement 9.5): percentiles, the peer
+# median, the floor and the window both ways, on synthetic time.
+kythira_khold_test(khold_fail_slow_test khold_fail_slow_test.cpp)
+
+# Controller placement (task 11, Requirements 3.2, 4.3, 4.4, 5.3, 5.4 and
+# 12.2): the design's worked widths, failure domains, drive spread,
+# reservations against overcommit, watermarks and shared leader budgets.
+kythira_khold_test(khold_controller_placement_test khold_controller_placement_test.cpp)
+
+# khold_controller's volume state machine (task 11, Requirements 6.1, 6.5,
+# 6.7, 18.1, 18.2): decisions committed before acting, layouts per member
+# and attachment server, generations fenced only once every group reports
+# the layout applied, resends on tick, growth, QoS, delete with lineage
+# erasure, and a controller rebuilt from its exported state.
+kythira_khold_test(khold_controller_test khold_controller_test.cpp)
+
+# The mirror migration's copier (task 18, Requirement 15.3): hydrate
+# writes in chunks, guest writes win, progress marks, retries, holes.
+kythira_khold_test(khold_copier_test khold_copier_test.cpp)
+
+# Scrub and lost blocks (task 12, Requirement 8.4): the per-drive scrub
+# scheduler's order and pacing, a group's scrub reads, and blocks recorded
+# lost when no copy reads clean.
+kythira_khold_test(khold_scrub_test khold_scrub_test.cpp)
+
+# Task 13, Requirements 6.3 and 16: khold_node's file contract with
+# antikythera's ak-khold role: controller keys, signed layouts taken from
+# the layout directory (verified, for this server and volume, newer epochs
+# only), reports written to the report directory in name order.
+kythira_khold_test(khold_node_files_test khold_node_files_test.cpp OpenSSL::Crypto)
+
+# Task 13, Requirements 2.2, 6.3 and 14.1: khold_node's group hosting.
+# Three node servers on the in-process multi_raft fabric found a group
+# from the controller's layouts, serve writes and reads, reopen their
+# replicas after a restart, and let a replacement join as a learner while
+# the member it replaces retires; plus the peer wire's codecs.
+kythira_khold_test(khold_node_server_test khold_node_server_test.cpp)
+target_link_libraries(khold_node_server_test PRIVATE kythira_test_support)
+set_tests_properties(khold_node_server_test PROPERTIES
+    LABELS "integration;khold;khold-module" TIMEOUT 300)
+
+# Task 13, Requirements 2.1 and 16.2: the hold v2 TLS listener. Peers
+# must present a certificate naming an antikythera server; frames arrive
+# in order and answers go back in order; a bad header or a refused frame
+# closes the connection; plaintext (tests only) reports peer 0.
+kythira_khold_test(khold_hold_listener_test khold_hold_listener_test.cpp OpenSSL::SSL OpenSSL::Crypto)
 
 kythira_scale_test_timeouts()

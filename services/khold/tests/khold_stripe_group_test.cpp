@@ -19,11 +19,13 @@
 #include <kythira/khold/block_store.hpp>
 #include <kythira/khold/file_layer.hpp>
 #include <kythira/khold/group_command.hpp>
+#include <kythira/khold/node_id.hpp>
 #include <kythira/khold/stripe_group.hpp>
 
 #include "khold_test_layout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <memory>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace kh = kythira::khold;
@@ -196,6 +199,11 @@ BOOST_AUTO_TEST_CASE(admission_follows_the_applied_layout, *boost::unit_test::ti
     l.attachments[0].mode = proto::AttachMode::ro;
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::read) == S::ok);
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::write) == S::read_only);
+    // A copier (attachment 0) only while the layout is a migration's end.
+    BOOST_CHECK(kh::admit(&l, 3, 0, 0, Access::copy) == S::fenced);
+    l.flags |= proto::layout_flags::mirror_target;
+    BOOST_CHECK(kh::admit(&l, 3, 0, 0, Access::copy) == S::ok);
+    BOOST_CHECK(kh::admit(&l, 3, a, g, Access::copy) == S::fenced);
     l.flags |= proto::layout_flags::io_suspended;
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::read) == S::io_suspended);
 }
@@ -488,7 +496,9 @@ BOOST_AUTO_TEST_CASE(layouts_apply_in_epoch_order, *boost::unit_test::timeout(30
     fresh.group->restore_snapshot(snap, 2);
     BOOST_CHECK_EQUAL(fresh.group->layout_epoch(), 2U);
     BOOST_CHECK_EQUAL(fresh.group->apply_mark(), 2U);
-    BOOST_CHECK_EQUAL(fresh.group->suspect().size(), 1U);  // the whole column
+    // Nothing was ever written, so the changed-region map leaves nothing
+    // for the new member to rebuild.
+    BOOST_CHECK(fresh.group->suspect().empty());
 }
 
 BOOST_AUTO_TEST_CASE(witness_keeps_descriptors_only, *boost::unit_test::timeout(30)) {
@@ -549,4 +559,250 @@ BOOST_AUTO_TEST_CASE(sink_and_state_machine_adaptors, *boost::unit_test::timeout
     (void)sm.apply(e.command(), 1);
     BOOST_CHECK_EQUAL(r.group->apply_mark(), 1U);
     BOOST_CHECK(!sm.get_state().empty());
+}
+
+// A block suspect only because a read failed settles from its own copy
+// (a leader's reread, a peer's copy_out) once it reads clean, never while
+// an unapplied entry still moves it, and never once suspect otherwise.
+BOOST_AUTO_TEST_CASE(an_unreadable_block_settles_once_it_reads_clean,
+                     *boost::unit_test::timeout(30)) {
+    Replica r;
+    auto first = kh::encode_command(write_cmd(10, 2, 41));
+    (void)r.group->on_append(1, first);
+    r.group->sync();
+    r.group->apply(first, 1);
+
+    r.files.add_fault({"/data", kh::MemOp::read});
+    BOOST_CHECK(!r.group->reread({10, 1}).has_value());
+    const std::array<std::uint64_t, 2> bad{10, 11};
+    BOOST_REQUIRE(r.group->mark_unreadable(bad));
+    BOOST_CHECK(!r.group->suspect().empty());
+    BOOST_CHECK(!r.group->copy_out({10, 2}).has_value());  // still unreadable
+    r.files.clear_faults();
+
+    auto second = kh::encode_command(write_cmd(10, 1, 42));
+    (void)r.group->on_append(2, second);
+    r.group->sync();
+    BOOST_CHECK(!r.group->reread({10, 1}).has_value());  // entry 2 not applied
+    r.group->apply(second, 2);
+
+    auto c = r.group->reread({10, 1});
+    BOOST_REQUIRE(c.has_value());
+    BOOST_CHECK(c->kind == kh::CommandKind::reconcile);
+    BOOST_CHECK_EQUAL(c->lba, 10U);
+    BOOST_REQUIRE_EQUAL(c->crcs.size(), 1U);
+    const auto now = r.read(10, 1);
+    BOOST_CHECK(std::ranges::equal(c->payload, now));
+    BOOST_CHECK_EQUAL(c->crcs[0], ak::crc32c::of(std::span{now}));
+    BOOST_CHECK(r.group->copy_out({10, 2}).has_value());
+
+    // Suspect for another reason: a truncated entry over block 11.
+    (void)r.group->on_append(3, kh::encode_command(write_cmd(11, 1, 43)));
+    r.group->on_truncate(3);
+    BOOST_CHECK(r.group->reread({10, 1}).has_value());
+    BOOST_CHECK(!r.group->reread({11, 1}).has_value());
+    BOOST_CHECK(!r.group->copy_out({10, 2}).has_value());
+    // A plain mark_suspect is never only unreadable.
+    const std::array<kh::BlockRange, 1> other{{{20, 1}}};
+    BOOST_REQUIRE(r.group->mark_suspect(other));
+    BOOST_CHECK(!r.group->reread({20, 1}).has_value());
+}
+
+// A reconcile must not settle a range that a later entry, truncated
+// before the reconcile applied, left holding its own bytes.
+BOOST_AUTO_TEST_CASE(an_earlier_reconcile_does_not_settle_a_later_truncated_entry,
+                     *boost::unit_test::timeout(30)) {
+    Replica r;
+    auto rec = write_cmd(10, 1, 51);
+    rec.kind = kh::CommandKind::reconcile;
+    rec.epoch = 0;
+    rec.attachment_id = 0;
+    rec.generation = 0;
+    auto rec_bytes = kh::encode_command(rec);
+    auto later = kh::encode_command(write_cmd(10, 1, 52));
+    (void)r.group->on_append(1, rec_bytes);
+    (void)r.group->on_append(2, later);
+    r.group->sync();
+    r.group->on_truncate(2);  // a new leader's log conflicts at 2
+    BOOST_CHECK(!r.group->suspect().empty());
+    r.group->apply(rec_bytes, 1);
+    BOOST_CHECK(!r.group->suspect().empty());
+}
+
+// The payload window keeps the newest payloads within its bound; an entry
+// pushed out comes back `restored`, from the store (region copy).
+BOOST_AUTO_TEST_CASE(the_payload_window_is_bounded, *boost::unit_test::timeout(30)) {
+    Replica r;
+    const auto one = kh::encode_command(write_cmd(10, 1, 61));
+    r.group->set_window_limit(one.size() * 2);
+    for (std::uint64_t i = 1; i <= 3; ++i) {
+        auto c = kh::encode_command(write_cmd(10 + i, 1, 60 + i));
+        (void)r.group->on_append(i, c);
+    }
+    r.group->sync();
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), one.size() * 2);
+    const auto stored = r.group->describe(kh::encode_command(write_cmd(11, 1, 61)));
+    auto first = kh::decode_command(r.group->rehydrate(1, stored), bs);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_CHECK((first->flags & kh::command_flags::restored) != 0);
+    BOOST_CHECK(std::ranges::equal(first->payload, r.read(11, 1)));
+    const auto kept =
+        r.group->rehydrate(3, r.group->describe(kh::encode_command(write_cmd(13, 1, 63))));
+    BOOST_CHECK(std::ranges::equal(kept, kh::encode_command(write_cmd(13, 1, 63))));
+    r.group->on_truncate(3);
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), one.size());
+    r.group->release_before(3);
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), 0U);
+}
+
+// A member installing a leader's snapshot rebuilds only the regions written
+// after its own applied index, and the blocks of entries it appended past
+// that index (the leader's log may have replaced them).
+BOOST_AUTO_TEST_CASE(a_snapshot_marks_only_regions_written_since_the_member_applied,
+                     *boost::unit_test::timeout(30)) {
+    Replica leader;
+    Replica follower;
+    leader.group->set_region_blocks(16);
+    follower.group->set_region_blocks(16);
+    const auto first = kh::encode_command(write_cmd(0, 2, 71));
+    for (auto* g : {leader.group.get(), follower.group.get()}) {
+        (void)g->on_append(1, first);
+        g->sync();
+        g->apply(first, 1);
+    }
+    // The follower falls behind: it holds an entry at 2 that the leader's
+    // log replaced, and misses 2 and 3.
+    (void)follower.group->on_append(2, kh::encode_command(write_cmd(100, 1, 72)));
+    follower.group->sync();
+    const auto second = kh::encode_command(write_cmd(40, 2, 73));
+    const auto third = kh::encode_command(write_cmd(47, 2, 74));  // regions 2 and 3
+    (void)leader.group->on_append(2, second);
+    (void)leader.group->on_append(3, third);
+    leader.group->sync();
+    leader.group->apply(second, 2);
+    leader.group->apply(third, 3);
+
+    const auto snap = leader.group->snapshot_state();
+    follower.group->restore_snapshot(snap, 3);
+    const std::vector<kh::BlockRange> regions{{32, 32}};
+    BOOST_CHECK(follower.group->suspect() == regions);
+    BOOST_CHECK_EQUAL(follower.group->apply_mark(), 3U);
+    BOOST_CHECK_EQUAL(follower.group->region_blocks(), 16U);
+    // Its entry at 3 did not match, so the node discards its log.
+    follower.group->on_truncate(1);
+    const std::vector<kh::BlockRange> want{{32, 32}, {100, 1}};
+    BOOST_CHECK(follower.group->suspect() == want);
+    // Region 0 was written at 1, which the follower had applied: its
+    // bytes stand.
+    BOOST_CHECK(follower.read(0, 2) == leader.read(0, 2));
+
+    // A follower that already holds the leader's entries through the
+    // snapshot (its entry there matched, so the node keeps its log) gets
+    // nothing to rebuild.
+    Replica caught_up;
+    caught_up.group->set_region_blocks(16);
+    std::uint64_t at = 1;
+    for (const auto& bytes : {first, second, third}) {
+        (void)caught_up.group->on_append(at++, bytes);
+    }
+    caught_up.group->sync();
+    caught_up.group->apply(first, 1);
+    caught_up.group->restore_snapshot(snap, 3);
+    BOOST_CHECK(caught_up.group->suspect() == regions);
+    caught_up.group->release_before(4);
+    BOOST_CHECK(caught_up.group->suspect().empty());
+    BOOST_CHECK(caught_up.read(40, 9) == leader.read(40, 9));
+
+    // A rebuild's reconcile is not a change: the member that missed it
+    // keeps its own marks for whatever it had wrong.
+    auto rec = write_cmd(0, 2, 71);
+    rec.kind = kh::CommandKind::reconcile;
+    rec.epoch = 0;
+    rec.attachment_id = 0;
+    rec.generation = 0;
+    const auto rec_bytes = kh::encode_command(rec);
+    (void)leader.group->on_append(4, rec_bytes);
+    leader.group->sync();
+    leader.group->apply(rec_bytes, 4);
+    Replica behind;
+    behind.group->set_region_blocks(16);
+    (void)behind.group->on_append(1, first);
+    behind.group->sync();
+    behind.group->apply(first, 1);
+    behind.group->restore_snapshot(leader.group->snapshot_state(), 4);
+    BOOST_CHECK(behind.group->suspect() == regions);
+
+    // A member restarting from its own snapshot keeps its column.
+    Replica own;
+    own.group->set_region_blocks(16);
+    (void)own.group->on_append(1, first);
+    own.group->sync();
+    own.group->apply(first, 1);
+    const auto own_snap = own.group->snapshot_state();
+    own.restart(5);
+    own.group->restore_snapshot(own_snap, 1);
+    BOOST_CHECK(own.group->suspect().empty());
+    BOOST_CHECK(own.read(0, 2) == leader.read(0, 2));
+}
+
+// Reported ranges are rebuilt a chunk at a time: only the chunk is gated,
+// unwritten runs go as settling zeros with no payload, and the plan says
+// when more remains.
+BOOST_AUTO_TEST_CASE(reconcile_goes_a_chunk_at_a_time_and_skips_unwritten_blocks,
+                     *boost::unit_test::timeout(30)) {
+    Replica leader;
+    std::uint64_t index = 1;
+    for (const auto& c : {write_cmd(4, 2, 81), write_cmd(20, 1, 82)}) {
+        const auto bytes = kh::encode_command(c);
+        (void)leader.group->on_append(index, bytes);
+        leader.group->sync();
+        leader.group->apply(bytes, index++);
+    }
+    const std::array<kh::BlockRange, 1> reported{{{0, 32}}};
+    leader.group->add_member_suspect(reported);
+
+    auto plan = leader.group->begin_reconcile(kh::GroupCommand::max_blocks, 16);
+    BOOST_REQUIRE(plan.has_value());
+    BOOST_CHECK(plan->more);
+    BOOST_CHECK_EQUAL(plan->payload_blocks, 2U);  // blocks 4 and 5 only
+    bool zero_seen = false;
+    for (const auto& c : plan->commands) {
+        BOOST_CHECK(c.lba + c.blocks <= 16);
+        if (c.kind == kh::CommandKind::zero) {
+            BOOST_CHECK((c.flags & kh::command_flags::settles) != 0);
+            BOOST_CHECK(c.payload.empty());
+            zero_seen = true;
+        } else {
+            BOOST_CHECK(c.kind == kh::CommandKind::reconcile);
+            BOOST_CHECK_EQUAL(c.lba, 4U);
+            BOOST_CHECK_EQUAL(c.blocks, 2U);
+        }
+    }
+    BOOST_CHECK(zero_seen);
+    BOOST_CHECK(leader.group->read_gate(5, 1).status == S::repairing);
+    BOOST_CHECK(leader.group->read_gate(24, 1).status == S::ok);  // not this chunk
+    BOOST_CHECK(leader.group->reconcile_queued());
+
+    // The flag is valid only on a zero.
+    auto bad = write_cmd(0, 1, 83);
+    bad.flags = kh::command_flags::settles;
+    BOOST_CHECK(!kh::decode_command(kh::encode_command(bad), bs).has_value());
+}
+
+// Raft names members by the host's node id type, which host binaries build
+// as text by default; khold's text id for a server is its decimal server id.
+BOOST_AUTO_TEST_CASE(server_ids_round_trip_through_both_node_id_kinds) {
+    BOOST_CHECK_EQUAL(kh::to_node_id<std::uint64_t>(42), 42U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::uint64_t{42}), 42U);
+    BOOST_CHECK_EQUAL(kh::to_node_id<std::string>(42), "42");
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"42"}), 42U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"18446744073709551615"}),
+                      18446744073709551615ULL);
+    // Text that is no server id names no khold server.
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"aws-ec2:us-east-1:i-0123456789abcdef0"}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"42x"}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{""}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"18446744073709551616"}), 0U);
+    const auto ids = kh::to_server_ids(std::vector<std::string>{"1", "2", "x"});
+    BOOST_CHECK((ids == std::vector<std::uint64_t>{1, 2, 0}));
 }

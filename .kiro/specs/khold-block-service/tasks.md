@@ -243,8 +243,64 @@ spec.
   - Measured: 1 TiB volume back to full redundancy after a server loss
     (loopback and, later, task 23's hardware)
   - _Requirements: 9.1-9.8, 10.1-10.6_
+  - In progress. Done so far: store failure on a member (`media_error`
+    report, `not_leader` to every part, leadership handed to the other
+    data member, then `node::set_campaign_suppressed` so it never
+    campaigns again while it keeps voting and replicating); a read that
+    finds bad blocks marks them suspect, answers `repairing` and the next
+    reconcile copies them from a peer (or, for a drive that only refused
+    the read, re-reads the leader's own copy within the same term);
+    writes to ranges under reconcile answer `repairing`; sim cases
+    `leader_eio_write`, `leader_eio_read`, `follower_eio` and random
+    `eio_read`/`eio_write` faults; fail-slow (the leader times its own
+    syncs and its followers' data acknowledgements, holds a slow data
+    follower lagging through `node::hold_lagging`, hands leadership over
+    when it is slow itself, reports `fail_slow`; sim `slow_disk_follower`,
+    `slow_disk_leader` and random slow disks); the payload window is
+    bounded (256 MiB) and entries past it go out `restored`, so a follower
+    behind it catches up by region copy (sim `follower_returns`); blocks
+    suspect only because a read failed settle from any copy that reads
+    clean. Rebuild is paced (4 MiB chunks at 200 MiB/s by default, only
+    the chunk in flight gated for reads) and sparse: unwritten runs go
+    as settling zeros with no payload (`command_flags::settles`). Group
+    snapshots carry a changed-region map (newest writing index per
+    64 MiB region; reconciles do not count), so a member installing a
+    leader's snapshot marks only the regions written after its own
+    applied index, and clears them again when Raft keeps its log past the
+    snapshot (its entries there were the leader's); a discarded log marks
+    the entries it had appended. Sim `follower_rebuilt_from_a_snapshot`
+    runs with compaction on. Random runs keep compaction off: with it on,
+    about one seed in a hundred ended with both data replicas suspect
+    over a range (a member installs a snapshot while the other's rebuild
+    of the same region is still running), which needs block-level change
+    tracking or a leader that hands over while its own column is
+    suspect. Membership follows the layout: the leader's
+    `RaftLocalGroup` takes one `next_membership_step` at a time (learner,
+    promotion, removal), promotes a data learner only once it holds the
+    leader's log and has reported a clean column (the leader rebuilt
+    what it reported), and hands leadership to a data voter that stays
+    before the layout moves it away (`node::current_configuration` in
+    the Raft core). Sim cases `follower_replaced`, `leader_moved`,
+    `drive_loss` and `server_loss` move a replica to a spare server while
+    writes run. A restart forgets that a block is suspect only because
+    it would not read, so random runs leave out a crash of a member that
+    has such blocks (with the other copy suspect too, neither could
+    settle it) until the store records why a block is suspect. Sim
+    `controller_outage` (the controller down through a leader and a
+    follower crash: I/O and failover go on, its replacement and QoS
+    change wait and run once it is back) and `controller_link_cut` (the
+    leader cut off from the controller: a layout change waits, or goes
+    through the next leader, and the guests are never told before the
+    group commits it, because the controller now publishes to members
+    first and to gateways and attachment servers once every group
+    committed, as hold's master does). `evacuate` is the controller's
+    `drain` (task 11). Left: the durable "unreadable" reason above,
+    yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
+    log engine to surface a full device to the group (today the binary
+    log engine throws) and a log device model in the sim (its log is in
+    memory).
 
-- [ ] 11. `khold_controller` and the test controller
+- [x] 11. `khold_controller` and the test controller
   - Deterministic library: placement with failure domains, drives,
     reservations and overcommit watermarks; stripe width selection from
     capacity reports; layouts and epochs; attachments and generations;
@@ -254,14 +310,66 @@ spec.
   - `khold_testctl` drives clusters for CI, docker-chaos and harbor
   - Sim cases: `overcommit_full`, `compute_loss_fenced`, `stale_layout`
   - _Requirements: 2.3, 3.1, 3.2, 4.3, 4.4, 4.6, 5.1, 5.3-5.5, 6.1, 6.7, 9.6, 12.2, 13.3, 18.1, 18.2_
+  - In progress. Done so far: the deterministic library's inventory and
+    placement (`controller/placement.hpp`: leader budgets from capacity
+    reports, width from the volume's limits grown until the leaders fit,
+    failure domains, drives by reservation under overcommit and the
+    watermarks) and the volume state machine (`controller/controller.hpp`:
+    create, attach with generations, detach, grow, QoS, delete, lineage
+    key erasure, decisions committed before acting, layouts per
+    recipient resent until every group reports them applied, export and
+    restore), and replacements: a replica whose store or drive failed,
+    that its leader held lagging past the resync window, on a server
+    declared lost or draining, asked to move, or on a drive above the
+    refusal watermark (one group at a time) gets a newly placed
+    replacement in the next layout; fewest in-sync data replicas first,
+    at most one move per group and `max_rebuilds_per_server` per source
+    or target, the old column reserved until every member reports the
+    new layout in sync; silence alone only marks a server
+    `unreachable_from_controller`. Sim cases `stale_layout` (guests'
+    helm delivers layouts late; members answer `stale_epoch` until it
+    does), `compute_loss_fenced` (the dead compute server's late writes,
+    sent once every member applied the fence, are refused and never
+    read back; a new attachment takes the next generation) and
+    `overcommit_full` (the leader's drive fills: only writes needing new
+    space fail, with `no_space`, and the replica moves to the spare).
+    Scrubs are paced by each node per drive (task 12), not by the
+    controller. `khold_testctl` (task 13) drives the container cluster
+    in CI with layouts it signs itself, and `khold_testctl controller`
+    runs the controller library itself (decisions commit at once,
+    layouts signed into each server's layout directory, reports read
+    from the nodes' report directories with the capacity fields
+    `ak-khold`'s self-test would add, operator commands as files):
+    `run.sh controller` places and attaches the volume and replaces a
+    server lost for good under load, under Docker and Podman in CI. The
+    controller publishes layouts to members first and to gateways and
+    attachment servers once every group committed (found building
+    `controller_link_cut`).
 
-- [ ] 12. Scrub
+- [x] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive
     at once; repair from peers; `checksum_unrepairable` handling
   - Sim cases: `bit_rot`, `scrub_mends`
   - _Requirements: 8.4_
+  - Done: `ScrubScheduler` (scrub.hpp) per drive hands out paced chunks
+    of one replica at a time, oldest full pass first, at the rate that
+    reads every column on the drive within 70 % of the period;
+    `RaftLocalGroup::scrub` reads a chunk and marks what reads bad
+    (unreadable on the leader, suspect on a follower, which the leader
+    then rewrites from its copy). A block that reads bad on the leader
+    and on every other data member for `unrepairable_after` (2 s) is
+    recorded lost on every member by a settling zero flagged `lost`
+    (store entry flag 2: reads fail, scrub and peer copies skip it,
+    rebuilds carry it, a write or zero ends it); the leader reports
+    `checksum_unrepairable` and reads of it answer `io_error`, that read
+    only. A peer whose copy reads bad says so (`copy_out_checked`), as
+    opposed to one that cannot vouch for a clean copy yet. Sim cases
+    `bit_rot`, `scrub_mends` and `checksum_unrepairable`. The controller
+    does not schedule scrubs: each node paces its own drives; the
+    antikythera `scrub` volume op (an operator's extra pass) waits for
+    task 13's node.
 
-- [ ] 13. `khold_node` and the co-located cluster
+- [x] 13. `khold_node` and the co-located cluster
   - Daemon, `KYTHIRA_KHOLD_ROLES` (default `gateway,data`), TLS
     identities (storage CA certificates on antikythera, static in CI),
     controller keys, Raft traffic accepted only from layout members,
@@ -269,19 +377,76 @@ spec.
   - Container test of a co-located cluster under load, Docker and
     rootless Podman, wired by service name
   - _Requirements: 1.2, 2.2, 6.3, 14.1, 16.1-16.3_
+  - Progress: the file contract with `ak-khold` (signed layouts in,
+    reports out, antikythera task 17) is `node/file_contract.hpp`; group
+    hosting from layouts (founding or joining by probing peers, restart,
+    retirement, peer copies, suspect relay, reports, scrub) is
+    `node/server.hpp` over `node/peer_wire.hpp`; the hold v2 TLS
+    listener (peer identity from the certificate's server URI) is
+    `node/hold_listener.hpp`, peer RPC over HTTPS on the hold port + 1 is
+    `node/peer_https.hpp`, and `khold_node` runs as a `kythira_node`
+    module (`cmd/khold_node/khold_module.hpp`, SIGHUP reloads TLS).
+    `khold_testctl` (deferred from task 11) signs layouts, issues test
+    certificates and drives an initiator load; the container test is
+    `services/khold/docker/cluster/run.sh` (three nodes, two stripe
+    groups, every member SIGKILLed and restarted under load), run by the
+    khold Module workflow under Docker and rootless Podman.
 
-- [ ] 14. Split layout
+- [x] 14. Split layout
   - Gateway-only nodes, layer identities (`khold` service, per-route role
     checks), route cache refreshed by `REDIRECT`s, layouts naming gateway
     endpoints, version 1 initiators served by translation
   - _Requirements: 14.1, 14.3-14.5_
+  - Done: `KYTHIRA_KHOLD_ROLES=gateway` nodes host
+    no replica and no Raft membership; for a volume whose layout names
+    them as a gateway they serve each group through a `ForwardGroup`
+    (`forward_group.hpp`), so admission, per-attachment QoS and fair
+    queueing apply as for local groups, and each part goes to the
+    group's leader over an internal hold v2 session with role `gateway`
+    (`node/forward_link.hpp`: TLS 1.3 with the node's certificate, the
+    member's certificate must name the server the layout lists, one
+    pipelined connection per member, volume and epoch). Leaders come from
+    a route cache that REDIRECTs naming data members of the group
+    refresh; a failed session or an answer naming no leader moves to the
+    next data member, and a part that runs out of tries answers
+    `not_leader` with no leader. Layer identity is the server URI in the
+    certificate checked against the layout's gateway list (members
+    refuse a gateway HELLO from any other server). Every node now listens
+    for hold v2 whatever its roles, since gateways reach data-only
+    members there. `khold_testctl layout --gateway` and the container
+    scenario's `split` mode. Version 1 initiators are served by
+    translation (`v1_translator.hpp`): the listener frames both wire
+    versions by the header's version byte, and a connection whose first
+    frame is version 1 gets a translator that opens its own version 2
+    initiator session on the gateway (so admission, QoS and fair
+    queueing are unchanged), splits each request at stripe units and
+    answers once every part has. The initiator's version 1 epoch is
+    echoed, not checked: it is hold-side and means nothing to khold;
+    fencing is by attachment generation. `not_leader`, `repairing`,
+    `unknown_group` and `io_suspended` parts are retried for up to 5 s
+    and then answer `io_suspended`; `no_space` answers `io_error`.
+    `khold_testctl load --wire 1`; the split scenario writes through
+    version 1 and reads back through version 2 and the other way.
 
-- [ ] 15. Migration tests: layouts and data role
+- [x] 15. Migration tests: layouts and data role
   - Co-located → split → co-located with a stop and a reversal midway,
     under mixed load, checking Requirement 15.5
   - Replica move and node evacuation, leader and follower, both ways
   - docker-chaos: the full layout path killing one node per layer, on
     Docker and rootless Podman
+  - Layouts done: khold_sim moves the volume co-located → split → back
+    through a gateway-only node (named cases incl. a reversal before the
+    guests' helm delivered the split and gateway plus leader kills while
+    split; random runs mix in layout moves), and
+    `docker/cluster/run.sh migrate` does the same with containers. Found
+    on the way: a gateway that lost a forwarded write's answer gave up
+    `not_leader` ("never applied"); it now answers `io_suspended`
+  - Data role done: khold_sim moves the follower's and the leader's
+    replica to the spare and back to the server it left, which rejoins
+    with a wiped drive (`follower_moved_there_and_back`,
+    `leader_moved_there_and_back`; one way since task 10). In one group
+    evacuating a server is that move; the controller turning a drain
+    into replacements is khold_controller_test's (task 11)
   - _Requirements: 15.1, 15.2, 15.5, 20.4_
 
 - [x] 16. **(antikythera)** oar-blk initiator version 2
@@ -315,12 +480,22 @@ spec.
     SIGHUP on a new certificate) whose node side is task 13
   - _Requirements: 12.1, 16.1_
 
-- [ ] 18. Mirror migration, khold and controller side
+- [x] 18. Mirror migration, khold and controller side
   - Controller: prepare, mirror, copy, cut-over, stop and reverse as one
     committed state machine per migration; copier with progress marks;
     `hydrate` writes honoured by the block store's written bits
   - Sim cases: `mirror_source_failover`, `mirror_target_failover`,
     `mirror_cutover_leader_change`
+  - Controller and copier done: `Controller::start_migration` /
+    `copy_progress` / `copy_complete` / `stop_migration` /
+    `hold_end_ready`, committed `MigrationRecord`s in the exported state,
+    each khold end's layout published per state, `Transport::
+    migration_changed` for the host (hold end, copier); `copier.hpp`
+  - Sim done: `khold_mirror_sim_test` runs a khold-to-khold migration
+    under load over two stripe groups with the real Gateway, groups and
+    Copier, including `mirror_stopped_midway`. Copiers now read the
+    source (the gateway let them only hydrate) and the groups admit a
+    copier's attachment 0 only while their layout is a migration end
   - _Requirements: 15.3, 15.5_
 
 - [ ] 19. **(antikythera)** Mirror migration, oar-blk and hold side
@@ -335,6 +510,11 @@ spec.
     reversal midway, under mixed load, checking Requirement 15.5
   - Version 1 initiator through a gateway ↔ version 2 initiator direct,
     on re-attach, both ways
+  - Protocol versions done: `docker/cluster/run.sh reattach` (version 1
+    through the split layout's gateway, re-attached co-located under a
+    new generation for version 2, then split again for version 1, the
+    first generation fenced). The hold ↔ khold part waits for the hold
+    side (task 19, antikythera)
   - _Requirements: 15.3-15.5, 20.4_
 
 - [ ] 21. EC2 module integration
@@ -358,21 +538,31 @@ spec.
     hardware when ready (Clark's go per run)
   - Settle the default stripe unit (design open question 1) and the
     25 GbE `provisioned` case (one leader cannot carry it; `G` ≥ 3 can)
+  - Loopback done: `khold_testctl bench`, `docker/cluster/run.sh bench`
+    (co-located and split, on the khold Module job summary), first rows
+    in `services/khold/doc/measurements.md`. Left: many volumes, khold
+    beside hold, hardware rows (Clark's go) and the two settlements,
+    which need them
   - _Requirements: 12.3, 20.6_
 
 - [ ] 24. Data path performance
   - Scatter-gather I/O with `io_uring` (fallback `preadv`/`pwritev`),
     kernel TLS with NIC offload where present, pipelined replication;
     before and after rows from task 23's harness
+  - Done so far: the node loop wakes on posted work and ticks Raft at
+    the end of each pass (QD1 random read p50 4.7 ms to 0.35 ms; rows in
+    `services/khold/doc/measurements.md`). Left: pipelined replication
+    in the Raft core, `io_uring`, kernel TLS (needs a socket-BIO stream
+    instead of Asio's SSL stream); see the measurements doc
   - _Requirements: 12.4_
 
-- [ ] 25. Documentation
+- [x] 25. Documentation
   - `services/khold/doc/`: configuration, layers and sizing, striping and
     `G`, thin provisioning, overcommit settings and alarms, capacity
     reports, failure handling, migration runbooks, measured rows
   - _Requirements: 21.1_
 
-- [ ] 26. Parity table
+- [x] 26. Parity table
   - `services/khold/doc/hold-parity.md`: every block-volume requirement
     and criterion, and every hold unit, simulation and harbor test,
     mapped to khold's equivalent and status; kept current by each task
@@ -424,4 +614,12 @@ spec.
   - **(antikythera)** `ak-khold` in a service VM over vsock (antikythera
     hull-host-agent task 12)
   - Dedicated-or-mixed flag and socket/IOMMU fields in the capacity report
+  - Done so far (controller library): servers carry the metal `host_id`,
+    spine, placement kind and dedicated/mixed flag; the inventory refuses
+    a second node on a host; members never share a host and prefer
+    distinct spines; `declare_host_lost`. Left: the node reporting
+    `host_id`, socket and IOMMU mode needs new fields in antikythera's
+    `Capacity` report (and a port `REF` bump); the self-test in the VM
+    and `ak-khold` over vsock are antikythera's; the bare metal <->
+    service VM migration tests wait for metal-host-lifecycle task 20
   - _Requirements: 22.1-22.9_

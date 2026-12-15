@@ -81,6 +81,9 @@ constexpr const char* k_account = "111122223333";
 constexpr const char* k_hsm_role_arn = "arn:aws:iam::111122223333:role/hsm-signer";
 constexpr std::string_view k_metal_key = "AKIAMETALCLUSTER";
 constexpr std::string_view k_metal_secret = "metal-cluster-test-secret";
+/// A controller public key for khold (RFC 8032 test 1's); nothing signs with it.
+constexpr const char* k_khold_controller_key =
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
 /// The services `kythira_node --help` lists as compiled in.
 auto compiled_in() -> std::set<std::string> {
@@ -117,6 +120,7 @@ struct node_proc {
     std::uint16_t kms = 0;
     std::uint16_t metal = 0;
     std::uint16_t sns = 0;
+    std::uint16_t khold = 0;  // hold wire v2; peer RPC on the next port
     pid_t pid = -1;
 };
 
@@ -145,6 +149,10 @@ public:
         const auto sns_base = kythira::testing::free_port_block(3);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             nodes[i].sns = static_cast<std::uint16_t>(sns_base + i);
+        }
+        const auto khold_base = kythira::testing::free_port_block(6);
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            nodes[i].khold = static_cast<std::uint16_t>(khold_base + 2 * i);
         }
         kythira::iam::testing::test_pki_options o;
         o.dir = _dir;
@@ -285,6 +293,13 @@ public:
             "KYTHIRA_METAL_STATIC_KEYS_FILE=" + _metal_keys.string(),
             "KYTHIRA_METAL_PEER_URLS=" +
                 map("https://localhost:", [](const auto& q) { return q.metal; }),
+            // khold: its own ports (all nodes share one host) and a
+            // controller key, without which it refuses to start. No layout
+            // is published here, so it hosts no groups: this checks that it
+            // starts and stays out of the other services' way.
+            "KYTHIRA_KHOLD_BIND=127.0.0.1",
+            "KYTHIRA_KHOLD_PORT=" + std::to_string(p.khold),
+            std::string("KYTHIRA_KHOLD_CONTROLLER_KEYS=1:") + k_khold_controller_key,
             // SNS: its listener on the node's certificate (the TLS
             // defaults), peers by their own ports, and node 1's key as the
             // signing key every node shares (any key and certificate pair

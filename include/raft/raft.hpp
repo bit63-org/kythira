@@ -41,6 +41,7 @@
 #include <limits>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <random>
 #include <mutex>
 #include <atomic>
@@ -455,6 +456,27 @@ public:
     /// yet committed, like every configuration read.
     [[nodiscard]] auto lagging_members() const -> std::vector<node_id_type>;
 
+    /// @brief Keep data follower @p id recorded as lagging while @p held,
+    ///        though it keeps up (khold fail-slow, Requirement 9.5).
+    ///
+    /// Under `commit_rule::all_in_sync` a follower whose disk is slow but
+    /// not failing keeps acknowledging, so the member deadline never marks
+    /// it and every write waits for it. While held, a leader records it as
+    /// lagging at its next heartbeat and never records it in sync again;
+    /// releasing it lets the usual catch-up rule mark it in sync. Leader
+    /// local and not persisted: the owner re-asserts it on the new leader.
+    auto hold_lagging(node_id_type id, bool held) -> void;
+
+    /// @brief Called on the leader with each data-carrying AppendEntries a
+    ///        follower acknowledged and the time from send to answer,
+    ///        retries included (khold fail-slow tracking, design "Failure
+    ///        detection inputs").
+    ///
+    /// Runs with the node's lock held, on whichever thread completed the
+    /// RPC: it must be quick and must not call back into the node.
+    using append_ack_observer = std::function<void(node_id_type, std::chrono::nanoseconds)>;
+    auto set_append_ack_observer(append_ack_observer observer) -> void;
+
     /// @brief Send a ClusterLeave RPC to the current leader asking it to remove this node.
     ///
     /// No-op when the network client does not satisfy the `network_client_with_cluster_leave`
@@ -759,6 +781,19 @@ public:
     /// elects without the founder.
     auto set_campaign_requires_log_entries(bool required) -> void;
 
+    /// @brief Keep this node from ever leading while set: it votes, but never
+    ///        starts an election and refuses TimeoutNow, and a leader steps
+    ///        down at once, in its current term (its followers elect after
+    ///        their election timeout).
+    ///
+    /// For a replica whose state machine can no longer serve: a khold
+    /// member whose block store failed (.kiro/specs/khold-block-service/
+    /// Requirement 9.3) still has a log the others may need, so it keeps
+    /// voting and replicating, but must not lead. Not persisted: the owner
+    /// sets it again after a restart if the reason still holds.
+    auto set_campaign_suppressed(bool suppressed) -> void;
+    [[nodiscard]] auto campaign_suppressed() const -> bool;
+
     /// @brief The voting members and learners of this replica's latest
     ///        configuration, and whether it is a joint one.
     struct membership_view {
@@ -881,6 +916,12 @@ public:
 
     /// @brief Returns the number of nodes in the current cluster configuration.
     [[nodiscard]] auto get_cluster_size() const -> std::size_t;
+
+    /// @brief A copy of the configuration in force on this node: the newest
+    ///        configuration entry in its log, committed or not, as every
+    ///        configuration read here (khold's membership driver compares it
+    ///        with the controller's layout, task 10).
+    [[nodiscard]] auto current_configuration() const -> cluster_configuration_type;
 
     /// @brief Register or update the placement group for a node.
     ///
@@ -1356,6 +1397,11 @@ private:
 
     // See set_campaign_requires_log_entries().
     bool _campaign_requires_log_entries{false};
+    // See set_campaign_suppressed().
+    bool _campaign_suppressed{false};
+    // See hold_lagging() and set_append_ack_observer().
+    std::vector<node_id_type> _held_lagging{};
+    append_ack_observer _append_ack_observer{};
 
     // Whether stop() was requested before start() completed (cancels bootstrap loop)
     std::atomic<bool> _stop_requested{false};
@@ -2253,6 +2299,12 @@ template<raft_types Types> auto node<Types>::get_cluster_size() const -> std::si
 }
 
 template<raft_types Types>
+auto node<Types>::current_configuration() const -> cluster_configuration_type {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _configuration;
+}
+
+template<raft_types Types>
 auto node<Types>::set_placement(node_id_type id, placement_group_id_type group) -> void {
     std::lock_guard<std::mutex> lock(_mutex);
     _placement_map[std::move(id)] = std::move(group);
@@ -2535,6 +2587,9 @@ template<raft_types Types> auto node<Types>::drive_lagging_members() -> bool {
         const bool markers_committed = !has_later_configuration_entry(_commit_index);
         if (markers_committed) {
             for (const auto& id : std::vector<node_id_type>(_configuration.lagging())) {
+                if (std::ranges::find(_held_lagging, id) != _held_lagging.end()) {
+                    continue;  // held by the owner (fail-slow)
+                }
                 if (holds_index(id, _commit_index)) {
                     append_lagging_marker(id, false);
                     appended = true;
@@ -2550,6 +2605,12 @@ template<raft_types Types> auto node<Types>::drive_lagging_members() -> bool {
             if (id == _node_id || has_witness_in(_configuration, id) ||
                 is_lagging_in(_configuration, id)) {
                 _behind_since.erase(id);
+                continue;
+            }
+            if (std::ranges::find(_held_lagging, id) != _held_lagging.end()) {
+                _behind_since.erase(id);
+                append_lagging_marker(id, true);
+                appended = true;
                 continue;
             }
             if (holds_index(id, last)) {
@@ -3920,6 +3981,42 @@ auto node<Types>::set_campaign_requires_log_entries(bool required) -> void {
     _campaign_requires_log_entries = required;
 }
 
+template<raft_types Types> auto node<Types>::set_campaign_suppressed(bool suppressed) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _campaign_suppressed = suppressed;
+    if (!suppressed) {
+        return;
+    }
+    _timeout_now_pending = false;
+    if (_state == kythira::server_state::leader) {
+        _logger.info(
+            "Stepping down: campaigning is suppressed",
+            {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
+        become_follower(_current_term);
+    }
+}
+
+template<raft_types Types> auto node<Types>::hold_lagging(node_id_type id, bool held) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto it = std::ranges::find(_held_lagging, id);
+    if (held && it == _held_lagging.end()) {
+        _held_lagging.push_back(id);
+    } else if (!held && it != _held_lagging.end()) {
+        _held_lagging.erase(it);
+    }
+}
+
+template<raft_types Types>
+auto node<Types>::set_append_ack_observer(append_ack_observer observer) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _append_ack_observer = std::move(observer);
+}
+
+template<raft_types Types> auto node<Types>::campaign_suppressed() const -> bool {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _campaign_suppressed;
+}
+
 template<raft_types Types> auto node<Types>::log_bounds() const -> log_bounds_view {
     std::lock_guard<std::mutex> lock(_mutex);
     return log_bounds_view{.last_log_index = get_last_log_index(),
@@ -4258,7 +4355,7 @@ auto node<Types>::handle_timeout_now(const timeout_now_request_type& request)
     if (request.term() < _current_term) {
         return timeout_now_response_type{_current_term, false};
     }
-    if (is_learner() || is_witness()) {
+    if (is_learner() || is_witness() || _campaign_suppressed) {
         return timeout_now_response_type{_current_term, false};
     }
     if (request.term() > _current_term) {
@@ -6080,6 +6177,13 @@ auto node<Types>::check_election_timeout() -> void {
     // Nor does a node told to wait for its first log entry, while it has none
     // (set_campaign_requires_log_entries()).
     if (_campaign_requires_log_entries && get_last_log_index() == 0) {
+        return;
+    }
+
+    // Nor does a node whose owner suppressed campaigning
+    // (set_campaign_suppressed()), TimeoutNow included.
+    if (_campaign_suppressed) {
+        _timeout_now_pending = false;
         return;
     }
 
@@ -9452,6 +9556,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 if (!drain_ticket || stop_flag->load(std::memory_order_acquire)) {
                     return;
                 }
+                // Before the lock: the append ack observer times the
+                // follower and the link, not this leader's own lock holds
+                // (a slow local sync would otherwise make every follower
+                // look as slow as the leader).
+                const auto answered_at = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> lock(_mutex);
 
                 // This RPC's slot, if it held one and nothing replaced it.
@@ -9534,6 +9643,11 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                 }
 
                 if (response.success()) {
+                    if (entry_count != 0 && _append_ack_observer) {
+                        _append_ack_observer(target,
+                                             std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 answered_at - start_time));
+                    }
                     // Success - update next_index and match_index. Only ever
                     // forward: heartbeats and AppendEntries to one follower
                     // overlap, so a reply to an older, shorter request can
