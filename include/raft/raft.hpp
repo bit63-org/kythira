@@ -917,6 +917,12 @@ public:
     /// @brief Returns the number of nodes in the current cluster configuration.
     [[nodiscard]] auto get_cluster_size() const -> std::size_t;
 
+    /// @brief A copy of the configuration in force on this node: the newest
+    ///        configuration entry in its log, committed or not, as every
+    ///        configuration read here (khold's membership driver compares it
+    ///        with the controller's layout, task 10).
+    [[nodiscard]] auto current_configuration() const -> cluster_configuration_type;
+
     /// @brief Register or update the placement group for a node.
     ///
     /// May be called at any time before or after `start()`.  Entries are
@@ -2290,6 +2296,12 @@ auto node<Types>::set_cluster_configuration(const std::vector<node_id_type>& nod
 template<raft_types Types> auto node<Types>::get_cluster_size() const -> std::size_t {
     std::lock_guard<std::mutex> lock(_mutex);
     return _configuration._nodes.size();
+}
+
+template<raft_types Types>
+auto node<Types>::current_configuration() const -> cluster_configuration_type {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _configuration;
 }
 
 template<raft_types Types>
