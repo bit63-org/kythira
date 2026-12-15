@@ -25,6 +25,7 @@
 
 #include <kythira/khold/node/tls_identity.hpp>
 
+#include "proto/hold_wire.hpp"
 #include "proto/hold_wire_v2.hpp"
 
 #include <boost/asio.hpp>
@@ -254,36 +255,67 @@ private:
             read_header();
         }
 
+        // Both wire versions share the first 72 bytes' layout up to the
+        // version byte: read the shorter (version 1) header, then the rest
+        // of a version 2 one. Version 1 is for gateways that translate
+        // (task 14, Requirement 14.5); the sink decides what it serves.
         auto read_header() -> void {
+            _have = 0;
+            read_more(ak::proto::hold_header_size);
+        }
+
+        auto read_more(std::size_t upto) -> void {
             with_stream([&](auto& s) {
-                boost::asio::async_read(
-                    s, boost::asio::buffer(_header),
-                    [self = shared_from_this()](const boost::system::error_code& ec, std::size_t) {
-                        if (ec) {
-                            self->close();
-                            return;
-                        }
-                        self->got_header();
-                    });
+                boost::asio::async_read(s,
+                                        boost::asio::buffer(_header.data() + _have, upto - _have),
+                                        [self = shared_from_this(), upto](
+                                            const boost::system::error_code& ec, std::size_t) {
+                                            if (ec) {
+                                                self->close();
+                                                return;
+                                            }
+                                            self->_have = upto;
+                                            self->got_header();
+                                        });
             });
         }
 
         auto got_header() -> void {
-            const auto h = ak::proto::decode_hold_v2_header(_header);
-            if (!h || h->payload_len > ak::proto::max_hold_v2_payload) {
-                ++_owner->_stats.bad_frames;
-                close();
-                return;
+            constexpr std::size_t version_at = 4;
+            const auto version = std::to_integer<std::uint8_t>(_header[version_at]);
+            std::size_t size = 0;
+            std::size_t payload = 0;
+            if (version == ak::proto::hold_version) {
+                const auto h = ak::proto::decode_hold_header(
+                    std::span<const std::byte>(_header).first(ak::proto::hold_header_size));
+                if (!h || h->payload_len > ak::proto::max_hold_payload) {
+                    bad();
+                    return;
+                }
+                size = ak::proto::hold_header_size;
+                payload = h->payload_len;
+            } else {
+                if (_have < ak::proto::hold_v2_header_size) {
+                    read_more(ak::proto::hold_v2_header_size);
+                    return;
+                }
+                const auto h = ak::proto::decode_hold_v2_header(_header);
+                if (!h || h->payload_len > ak::proto::max_hold_v2_payload) {
+                    bad();
+                    return;
+                }
+                size = ak::proto::hold_v2_header_size;
+                payload = h->payload_len;
             }
-            _frame.assign(_header.begin(), _header.end());
-            _frame.resize(_header.size() + h->payload_len);
-            if (h->payload_len == 0) {
+            _frame.assign(_header.begin(), _header.begin() + static_cast<std::ptrdiff_t>(size));
+            _frame.resize(size + payload);
+            if (payload == 0) {
                 deliver();
                 return;
             }
             with_stream([&](auto& s) {
                 boost::asio::async_read(
-                    s, boost::asio::buffer(_frame.data() + _header.size(), h->payload_len),
+                    s, boost::asio::buffer(_frame.data() + size, payload),
                     [self = shared_from_this()](const boost::system::error_code& ec, std::size_t) {
                         if (ec) {
                             self->close();
@@ -292,6 +324,11 @@ private:
                         self->deliver();
                     });
             });
+        }
+
+        auto bad() -> void {
+            ++_owner->_stats.bad_frames;
+            close();
         }
 
         auto deliver() -> void {
@@ -366,6 +403,7 @@ private:
         ssl_stream _stream;
         boost::asio::steady_timer _timer;
         std::array<std::byte, ak::proto::hold_v2_header_size> _header{};
+        std::size_t _have{0};  // header bytes read so far
         std::vector<std::byte> _frame;
         std::deque<std::vector<std::byte>> _out;
         std::size_t _queued{0};
