@@ -333,6 +333,15 @@ struct Fault {
         bit_rot,        // a written block's bytes change under its CRC on `node`
         split,          // a layout naming the gateway node: guests move to it (task 15)
         colocate,       // a layout without it: guests move back to the leaders
+        // The controller is down until heal: its actions (replace,
+        // move_back, layout_bump, compute_loss, split, colocate) wait and
+        // run once it is back (design "Failure cases", controller_outage).
+        controller_down,
+        // `node` is cut off from the controller only (its peers and the
+        // guests still reach it) until heal: a layout reaches it only
+        // through its group's log, so while it leads, new layouts wait
+        // (controller_link_cut).
+        controller_cut,
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -397,6 +406,12 @@ struct Outcome {
     std::size_t unrepairable{0};  // checksum_unrepairable reports
     std::size_t via_gateway{0};   // ops a guest completed through the gateway node
     std::uint64_t forwarded{0};   // parts the gateway node forwarded
+    // Ops completed while the controller was down or cut from a member,
+    // and the controller actions that waited for it.
+    std::size_t ops_without_controller{0};
+    std::size_t deferred_actions{0};
+    // When (ms into the run) each layout epoch was first seen committed.
+    std::vector<std::pair<std::uint64_t, std::int64_t>> layout_commits;
     // What members answered the dead compute server's late requests.
     std::vector<proto::HoldV2Status> late_answers;
 };
@@ -1064,6 +1079,9 @@ private:
         o.ok = ok;
         o.completed = clock_type::now();
         ++_out.ops;
+        if (_controller_down || !_controller_cut.empty()) {
+            ++_out.ops_without_controller;
+        }
         if (ok) {
             ++(o.write ? _out.acked_writes : _out.ok_reads);
             if (o.write) {
@@ -1253,9 +1271,21 @@ private:
             }
             return;
         }
+        if (_controller_down && controller_action(f.kind)) {
+            _fault_log.push_back(describe(f) + " (waits for the controller)");
+            _deferred.push_back(f);
+            ++_out.deferred_actions;
+            return;
+        }
         _fault_log.push_back(describe(f));
         _out.fault_nodes.push_back(f.node);
         switch (f.kind) {
+            case Fault::Kind::controller_down:
+                _controller_down = true;
+                break;
+            case Fault::Kind::controller_cut:
+                _controller_cut.insert(f.node);
+                break;
             case Fault::Kind::crash:
                 restart(f.node, f.power_loss);
                 break;
@@ -1314,6 +1344,7 @@ private:
                 break;
             case Fault::Kind::heal:
                 heal_links();
+                controller_back();
                 break;
             case Fault::Kind::replace:
                 replace(f.node);
@@ -1384,11 +1415,28 @@ private:
     auto set_layout(const proto::VolumeLayout& next) -> void {
         _layout = next;
         _layout_due = true;
-        _helm_due = {next.epoch, clock_type::now() + _p.helm_delay};
+        _helm_pending = next.epoch;
         _split_at[next.epoch] = !next.gateways.empty();
         refresh_gateway(next);
     }
+    // The controller sends a layout to the compute server's helm only once
+    // the group committed it (members first, controller.hpp publish()); the
+    // helm then takes `helm_delay`.
     auto deliver_helm() -> void {
+        if (_helm_pending) {
+            const bool committed = std::ranges::any_of(_present, [&](std::uint64_t id) {
+                const auto* g = _live[id - 1] ? group(id) : nullptr;
+                return g != nullptr && g->layout_epoch() >= *_helm_pending;
+            });
+            if (committed) {
+                _out.layout_commits.emplace_back(
+                    *_helm_pending,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0)
+                        .count());
+                _helm_due = {*_helm_pending, clock_type::now() + _p.helm_delay};
+                _helm_pending.reset();
+            }
+        }
         if (_helm_due && clock_type::now() >= _helm_due->second) {
             _helm_epoch = std::max(_helm_epoch, _helm_due->first);
             _helm_due.reset();
@@ -1661,7 +1709,8 @@ private:
     auto propose_layout() -> void {
         auto* l = _cluster.leader();
         const auto now = clock_type::now();
-        if (!_layout_due || l == nullptr || now < _layout_retry) {
+        if (!_layout_due || l == nullptr || now < _layout_retry ||
+            _controller_cut.contains(l->get_node_id())) {
             return;
         }
         if (group(l->get_node_id())->layout_epoch() >= _layout.epoch) {
@@ -1725,11 +1774,11 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 19> names = {
-            "crash",      "isolate", "cut_one_way",   "lossy",       "heal",
-            "stop",       "start",   "cut_initiator", "eio_write",   "eio_read",
-            "slow_disk",  "replace", "move_back",     "layout_bump", "compute_loss",
-            "drive_full", "bit_rot", "split",         "colocate"};
+        static constexpr std::array<const char*, 21> names = {
+            "crash",     "isolate",         "cut_one_way",   "lossy",      "heal",      "stop",
+            "start",     "cut_initiator",   "eio_write",     "eio_read",   "slow_disk", "replace",
+            "move_back", "layout_bump",     "compute_loss",  "drive_full", "bit_rot",   "split",
+            "colocate",  "controller_down", "controller_cut"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -1781,6 +1830,25 @@ private:
         _initiator_link.fill(true);
     }
 
+    [[nodiscard]] static auto controller_action(Fault::Kind k) -> bool {
+        using K = Fault::Kind;
+        return k == K::replace || k == K::move_back || k == K::layout_bump ||
+               k == K::compute_loss || k == K::split || k == K::colocate;
+    }
+    // The controller is back and reaches every member: what waited runs.
+    auto controller_back() -> void {
+        _controller_cut.clear();
+        if (!_controller_down) {
+            return;
+        }
+        _controller_down = false;
+        auto waiting = std::move(_deferred);
+        _deferred.clear();
+        for (const auto& f : waiting) {
+            inject(f);
+        }
+    }
+
     auto restart(std::uint64_t id, bool power_loss) -> void {
         _members[id - 1].gateway.reset();  // before its node goes
         _members[id - 1].local.reset();
@@ -1808,6 +1876,7 @@ private:
             set_file_faults(id, {});
         }
         heal_links();
+        controller_back();
         for (const auto id : _present) {
             if (!_live[id - 1]) {
                 start(id);
@@ -2099,6 +2168,10 @@ private:
                                  khold_test::generation, proto::AttachMode::rw};
     std::uint64_t _helm_epoch{layout_epoch};
     std::optional<std::pair<std::uint64_t, clock_type::time_point>> _helm_due;
+    std::optional<std::uint64_t> _helm_pending;  // sent to members, not yet committed
+    bool _controller_down{false};
+    std::set<std::uint64_t> _controller_cut;
+    std::vector<Fault> _deferred;             // controller actions waiting for it
     std::map<std::uint64_t, bool> _split_at;  // layout epoch -> names the gateway node
     std::unique_ptr<kh::Gateway> _gw;
     std::shared_ptr<kh::ForwardGroup> _gw_group;

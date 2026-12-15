@@ -479,6 +479,63 @@ BOOST_AUTO_TEST_CASE(leader_moved_there_and_back, *boost::unit_test::timeout(240
     BOOST_CHECK_GE(out.leaders.size(), 2U);
 }
 
+// Design "Failure cases", controller_outage: the controller is down while
+// the leader and then the data follower crash. Failover and I/O go on;
+// the controller's own actions (a replacement, a QoS change) wait and run
+// once it is back.
+BOOST_AUTO_TEST_CASE(controller_outage, *boost::unit_test::timeout(180)) {
+    auto p = quiet(first_named_seed + 29);
+    p.workload = 2000ms;
+    p.schedule = {at(150ms, {.kind = K::controller_down}),
+                  at(250ms, {.kind = K::crash, .node = leader}),
+                  at(450ms, {.kind = K::replace, .node = data_follower}),
+                  at(550ms, {.kind = K::layout_bump}),
+                  at(800ms, {.kind = K::crash, .node = data_follower}),
+                  at(1200ms, {.kind = K::heal})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_EQUAL(out.deferred_actions, 2U);
+    BOOST_CHECK_GT(out.ops_without_controller, 20U);
+    BOOST_CHECK_GE(out.leaders.size(), 2U);
+    // The replacement ran once the controller was back: the spare holds
+    // a data replica, and every layout committed after the outage.
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) != out.data.end());
+    BOOST_REQUIRE(!out.layout_commits.empty());
+    for (const auto& [epoch, ms] : out.layout_commits) {
+        BOOST_CHECK_GE(ms, 1200);
+    }
+}
+
+// Design "Failure cases", controller_link_cut: the leader is cut off from
+// the controller only. A layout change reaches the followers but not the
+// one member that could propose it, so it waits; the guests are not told
+// (members first), so nothing stalls; once the link heals it commits.
+BOOST_AUTO_TEST_CASE(controller_link_cut, *boost::unit_test::timeout(180)) {
+    auto p = quiet(first_named_seed + 30);
+    p.schedule = {at(150ms, {.kind = K::controller_cut, .node = leader}),
+                  at(250ms, {.kind = K::layout_bump}), at(900ms, {.kind = K::heal})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.ops_without_controller, 20U);
+    BOOST_REQUIRE_EQUAL(out.layout_commits.size(), 1U);
+    BOOST_CHECK_GE(out.layout_commits[0].second, 900);
+}
+
+// ... and when the cut leader crashes, the new leader (which the
+// controller reaches) commits the layout without waiting for the link.
+BOOST_AUTO_TEST_CASE(controller_link_cut_leader_crash, *boost::unit_test::timeout(180)) {
+    auto p = quiet(first_named_seed + 31);
+    p.workload = 2000ms;
+    p.schedule = {at(150ms, {.kind = K::controller_cut, .node = leader}),
+                  at(250ms, {.kind = K::layout_bump}),
+                  at(450ms, {.kind = K::crash, .node = last_hit}), at(1500ms, {.kind = K::heal})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE_EQUAL(out.layout_commits.size(), 1U);
+    BOOST_CHECK_LT(out.layout_commits[0].second, 1500);
+    BOOST_CHECK_GE(out.leaders.size(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);
