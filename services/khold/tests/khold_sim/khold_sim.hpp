@@ -310,6 +310,7 @@ struct Fault {
         cut_initiator,  // the initiator can no longer reach a node
         eio_write,      // the node's data file refuses writes: its store fails
         eio_read,       // the node's data file refuses reads for a while (bad blocks)
+        slow_disk,      // the node's syncs take `slow_disk_delay` until heal_all()
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -339,6 +340,12 @@ struct Outcome {
     std::size_t elections{0};
     std::size_t media_errors{0};  // group_fault media_error reports
     std::size_t repairing{0};     // parts answered `repairing`
+    // group_fault fail_slow reports: the slow member each named.
+    std::vector<std::uint64_t> fail_slow;
+    // Each new leader seen, in order (its node id).
+    std::vector<std::uint64_t> leaders;
+    // The node each injected fault hit, once 0 and `data_follower` resolved.
+    std::vector<std::uint64_t> fault_nodes;
 };
 
 // A fault's node: 0 is whoever leads (see World::inject), and
@@ -346,6 +353,21 @@ struct Outcome {
 inline constexpr std::uint64_t data_follower = 4;
 // How long an injected read error lasts before the drive "remaps" it.
 inline constexpr auto read_error_life = 300ms;
+// A slow disk: 10 ms per file synced (a store sync syncs two), far above
+// the in-memory drive and the links but short of stalling heartbeats.
+inline constexpr auto slow_disk_delay = 10ms;
+
+// Fail-slow detection at the sim's scale: windows of a few hundred
+// milliseconds where production uses a minute, and a floor well above
+// the links' jitter.
+inline auto sim_fail_slow() -> kh::FailSlowOptions {
+    kh::FailSlowOptions o;
+    o.slow_window = 300ms;
+    o.sample_window = 1500ms;
+    o.slow_floor = 15ms;
+    o.min_samples = 5;
+    return o;
+}
 
 class World {
 public:
@@ -506,7 +528,9 @@ private:
             }
             if (n->is_leader()) {
                 BOOST_REQUIRE_MESSAGE(id != krg::witness_id, "the witness leads");
-                _leader_terms.insert(n->get_current_term());
+                if (_leader_terms.insert(n->get_current_term()).second) {
+                    _out.leaders.push_back(id);
+                }
                 report_suspect_to(id);
             }
         }
@@ -550,9 +574,13 @@ private:
         }
         kh::RaftLocalGroupOptions o;
         o.attempt_timeout = attempt_ms();
+        o.fail_slow = sim_fail_slow();
         o.report = [this](const proto::GroupFault& f) {
+            // Runs on the driving thread.
             if (f.kind == proto::GroupFaultKind::media_error) {
-                ++_out.media_errors;  // runs on the driving thread
+                ++_out.media_errors;
+            } else if (f.kind == proto::GroupFaultKind::fail_slow) {
+                _out.fail_slow.push_back(f.suspect);
             }
         };
         m.local = std::make_shared<kh::RaftLocalGroup<krg::node_t>>(
@@ -862,13 +890,20 @@ private:
                 f.kind = Fault::Kind::eio_read;
                 f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
                 break;
-            case 8:
-                // A failed store stays failed until the end of the run, so
-                // keep these rarer than the rest.
-                f.kind = std::bernoulli_distribution{0.3}(_rng) ? Fault::Kind::eio_write
-                                                                : Fault::Kind::heal;
-                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+            case 8: {
+                // A failed store or a slow disk stays until the end of the
+                // run, so keep these rarer than the rest.
+                const auto u = std::uniform_real_distribution<double>{0.0, 1.0}(_rng);
+                if (u < 0.3) {
+                    f.kind = Fault::Kind::eio_write;
+                    f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                } else if (u < 0.5) {
+                    f.kind = Fault::Kind::slow_disk;  // the witness's too
+                } else {
+                    f.kind = Fault::Kind::heal;
+                }
                 break;
+            }
             default:
                 f.kind = Fault::Kind::heal;
                 break;
@@ -907,6 +942,7 @@ private:
             return;
         }
         _fault_log.push_back(describe(f));
+        _out.fault_nodes.push_back(f.node);
         switch (f.kind) {
             case Fault::Kind::crash:
                 restart(f.node, f.power_loss);
@@ -956,6 +992,14 @@ private:
                 _expiring.push_back({clock_type::now() + read_error_life, f.node});
                 break;
             }
+            case Fault::Kind::slow_disk:
+                for (const char* file : {"data", "meta"}) {
+                    add_file_fault(f.node, {.path_suffix = file,
+                                            .op = kh::MemOp::sync,
+                                            .error = 0,
+                                            .delay = slow_disk_delay});
+                }
+                break;
             case Fault::Kind::heal:
                 heal_links();
                 break;
@@ -963,9 +1007,9 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 10> names = {
-            "crash", "isolate", "cut_one_way",   "lossy",     "heal",
-            "stop",  "start",   "cut_initiator", "eio_write", "eio_read"};
+        static constexpr std::array<const char*, 11> names = {
+            "crash", "isolate",       "cut_one_way", "lossy",    "heal",     "stop",
+            "start", "cut_initiator", "eio_write",   "eio_read", "slow_disk"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;

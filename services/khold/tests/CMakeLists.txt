@@ -76,4 +76,8 @@ set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
 # runs under khold_sim_test, which serves every guest through it.
 kythira_khold_test(khold_gateway_test khold_gateway_test.cpp)
 
+# Fail-slow verdicts (task 10, Requirement 9.5): percentiles, the peer
+# median, the floor and the window both ways, on synthetic time.
+kythira_khold_test(khold_fail_slow_test khold_fail_slow_test.cpp)
+
 kythira_scale_test_timeouts()

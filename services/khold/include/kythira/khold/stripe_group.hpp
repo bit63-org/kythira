@@ -62,6 +62,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -543,10 +544,36 @@ public:
     // The append sink's sync: every payload taken so far is durable, with
     // the apply mark. Throws once the store has failed.
     auto sync() -> void {
-        const std::lock_guard lock{_mu};
-        if (_store && !_store->sync()) {
-            throw StripeGroupError("khold: block store failed");
+        std::function<void(std::chrono::nanoseconds)> observer;
+        std::chrono::nanoseconds took{0};
+        {
+            const std::lock_guard lock{_mu};
+            if (!_store) {
+                return;
+            }
+            const bool work = _store->needs_sync();
+            const auto start = std::chrono::steady_clock::now();
+            if (!_store->sync()) {
+                throw StripeGroupError("khold: block store failed");
+            }
+            if (work && _sync_observer) {
+                observer = _sync_observer;
+                took = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start);
+            }
         }
+        if (observer) {
+            observer(took);
+        }
+    }
+
+    // Called after each sync() that made something durable, with how long
+    // the store took: the leader's own durable-write latency for
+    // fail-slow detection (fail_slow.hpp). Called without the group's
+    // lock, on the syncing thread.
+    auto set_sync_observer(std::function<void(std::chrono::nanoseconds)> observer) -> void {
+        const std::lock_guard lock{_mu};
+        _sync_observer = std::move(observer);
     }
 
     // The log dropped entries at `index` and above (a leader's log
@@ -1036,6 +1063,7 @@ private:
     std::uint32_t _block_size;
     std::unique_ptr<BlockStore> _store;  // null on a witness
     std::uint64_t _applied{0};
+    std::function<void(std::chrono::nanoseconds)> _sync_observer;
     std::map<std::uint64_t, BlockRange> _pending;             // appended, not applied
     std::map<std::uint64_t, std::vector<std::byte>> _window;  // payloads by index
     std::vector<BlockRange> _witness_suspect;
