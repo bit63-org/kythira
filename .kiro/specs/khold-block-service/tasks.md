@@ -285,11 +285,20 @@ spec.
     writes run. A restart forgets that a block is suspect only because
     it would not read, so random runs leave out a crash of a member that
     has such blocks (with the other copy suspect too, neither could
-    settle it) until the store records why a block is suspect. Left:
-    that, yielding rebuild to tenant I/O, `evacuate` (task 11 drives it
-    through layouts), `controller_link_cut` and
-    `controller_outage` need task 11's controller; `log_full` needs a
-    log device model in the sim (its log is in memory).
+    settle it) until the store records why a block is suspect. Sim
+    `controller_outage` (the controller down through a leader and a
+    follower crash: I/O and failover go on, its replacement and QoS
+    change wait and run once it is back) and `controller_link_cut` (the
+    leader cut off from the controller: a layout change waits, or goes
+    through the next leader, and the guests are never told before the
+    group commits it, because the controller now publishes to members
+    first and to gateways and attachment servers once every group
+    committed, as hold's master does). `evacuate` is the controller's
+    `drain` (task 11). Left: the durable "unreadable" reason above,
+    yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
+    log engine to surface a full device to the group (today the binary
+    log engine throws) and a log device model in the sim (its log is in
+    memory).
 
 - [ ] 11. `khold_controller` and the test controller
   - Deterministic library: placement with failure domains, drives,
@@ -330,7 +339,7 @@ spec.
     library from it, so docker-chaos and harbor runs get replacements
     and moves rather than fixed layouts.
 
-- [ ] 12. Scrub
+- [x] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive
     at once; repair from peers; `checksum_unrepairable` handling
   - Sim cases: `bit_rot`, `scrub_mends`
