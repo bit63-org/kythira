@@ -97,4 +97,10 @@ kythira_khold_test(khold_controller_test khold_controller_test.cpp)
 # lost when no copy reads clean.
 kythira_khold_test(khold_scrub_test khold_scrub_test.cpp)
 
+# Task 13, Requirements 6.3 and 16: khold_node's file contract with
+# antikythera's ak-khold role: controller keys, signed layouts taken from
+# the layout directory (verified, for this server and volume, newer epochs
+# only), reports written to the report directory in name order.
+kythira_khold_test(khold_node_files_test khold_node_files_test.cpp OpenSSL::Crypto)
+
 kythira_scale_test_timeouts()
