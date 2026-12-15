@@ -301,6 +301,16 @@ spec.
   - `khold_testctl` drives clusters for CI, docker-chaos and harbor
   - Sim cases: `overcommit_full`, `compute_loss_fenced`, `stale_layout`
   - _Requirements: 2.3, 3.1, 3.2, 4.3, 4.4, 4.6, 5.1, 5.3-5.5, 6.1, 6.7, 9.6, 12.2, 13.3, 18.1, 18.2_
+  - In progress. Done so far: the deterministic library's inventory and
+    placement (`controller/placement.hpp`: leader budgets from capacity
+    reports, width from the volume's limits grown until the leaders fit,
+    failure domains, drives by reservation under overcommit and the
+    watermarks) and the volume state machine (`controller/controller.hpp`:
+    create, attach with generations, detach, grow, QoS, delete, lineage
+    key erasure, decisions committed before acting, layouts per
+    recipient resent until every group reports them applied, export and
+    restore). Left: replacement ordering, moves and drains, watermark
+    moves, scrub scheduling, `khold_testctl` and the sim cases.
 
 - [ ] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive
