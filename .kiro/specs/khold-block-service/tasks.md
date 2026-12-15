@@ -412,7 +412,7 @@ spec.
     `khold_testctl load --wire 1`; the split scenario writes through
     version 1 and reads back through version 2 and the other way.
 
-- [ ] 15. Migration tests: layouts and data role
+- [x] 15. Migration tests: layouts and data role
   - Co-located → split → co-located with a stop and a reversal midway,
     under mixed load, checking Requirement 15.5
   - Replica move and node evacuation, leader and follower, both ways
@@ -425,6 +425,12 @@ spec.
     `docker/cluster/run.sh migrate` does the same with containers. Found
     on the way: a gateway that lost a forwarded write's answer gave up
     `not_leader` ("never applied"); it now answers `io_suspended`
+  - Data role done: khold_sim moves the follower's and the leader's
+    replica to the spare and back to the server it left, which rejoins
+    with a wiped drive (`follower_moved_there_and_back`,
+    `leader_moved_there_and_back`; one way since task 10). In one group
+    evacuating a server is that move; the controller turning a drain
+    into replacements is khold_controller_test's (task 11)
   - _Requirements: 15.1, 15.2, 15.5, 20.4_
 
 - [x] 16. **(antikythera)** oar-blk initiator version 2

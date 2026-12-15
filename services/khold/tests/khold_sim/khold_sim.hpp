@@ -326,6 +326,7 @@ struct Fault {
         eio_read,       // the node's data file refuses reads for a while (bad blocks)
         slow_disk,      // the node's syncs take `slow_disk_delay` until heal_all()
         replace,        // the controller moves `node`'s replica to the spare
+        move_back,      // ... and the spare's replica back to the server it left
         layout_bump,    // a new layout epoch (a QoS change) that guests learn late
         compute_loss,   // the compute server dies: detach, fence, attach anew
         drive_full,     // `node`'s drive has no free space left (overcommit)
@@ -1317,6 +1318,9 @@ private:
             case Fault::Kind::replace:
                 replace(f.node);
                 break;
+            case Fault::Kind::move_back:
+                move_back();
+                break;
             case Fault::Kind::layout_bump: {
                 auto next = _layout;
                 ++next.epoch;
@@ -1605,8 +1609,26 @@ private:
     // promotion, then `x`'s removal, handing leadership over first when
     // `x` leads.
     auto replace(std::uint64_t x) -> void {
-        if (std::ranges::find(_data, x) == _data.end() ||
-            std::ranges::find(_present, krg::spare_id) != _present.end()) {
+        if (std::ranges::find(_present, krg::spare_id) != _present.end()) {
+            return;
+        }
+        move(x, krg::spare_id);
+    }
+    // The move back (task 15, "both ways"): the replica the spare took
+    // returns to a server that left the group, now with a wiped drive.
+    auto move_back() -> void {
+        if (std::ranges::find(_data, krg::spare_id) == _data.end() || !_retiring.empty()) {
+            return;
+        }
+        for (const std::uint64_t y : {std::uint64_t{1}, std::uint64_t{2}}) {
+            if (std::ranges::find(_present, y) == _present.end()) {
+                move(krg::spare_id, y);
+                return;
+            }
+        }
+    }
+    auto move(std::uint64_t x, std::uint64_t to) -> void {
+        if (std::ranges::find(_data, x) == _data.end()) {
             return;
         }
         auto next = _layout;
@@ -1614,19 +1636,25 @@ private:
         for (auto& g : next.groups) {
             for (auto& m : g.members) {
                 if (m.server_id == x) {
-                    m.server_id = krg::spare_id;
-                    m.endpoint = khold_test::endpoint(krg::spare_id);
+                    m.server_id = to;
+                    m.endpoint = khold_test::endpoint(to);
                 }
             }
             std::ranges::sort(g.members, {}, &proto::LayoutMember::server_id);
         }
         set_layout(next);
-        _cluster.add_spare();
-        _present.push_back(krg::spare_id);
-        _live[krg::spare_id - 1] = true;
-        rebuild(krg::spare_id);
-        std::ranges::replace(_data, x, krg::spare_id);
-        _ever_data.push_back(krg::spare_id);
+        if (to == krg::spare_id) {
+            _cluster.add_spare();
+        } else {
+            _cluster.rejoin(to);
+        }
+        _present.push_back(to);
+        _live[to - 1] = true;
+        rebuild(to);
+        std::ranges::replace(_data, x, to);
+        if (!is_data_ever(to)) {
+            _ever_data.push_back(to);
+        }
         _retiring.push_back(x);
     }
 
@@ -1697,10 +1725,11 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 18> names = {
-            "crash",       "isolate",       "cut_one_way", "lossy",    "heal",      "stop",
-            "start",       "cut_initiator", "eio_write",   "eio_read", "slow_disk", "replace",
-            "layout_bump", "compute_loss",  "drive_full",  "bit_rot",  "split",     "colocate"};
+        static constexpr std::array<const char*, 19> names = {
+            "crash",      "isolate", "cut_one_way",   "lossy",       "heal",
+            "stop",       "start",   "cut_initiator", "eio_write",   "eio_read",
+            "slow_disk",  "replace", "move_back",     "layout_bump", "compute_loss",
+            "drive_full", "bit_rot", "split",         "colocate"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
