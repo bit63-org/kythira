@@ -328,6 +328,9 @@ struct Params {
     clock_type::duration attempt_timeout{400ms};
     // Random faults: one every `fault_every` on average; none when empty.
     std::optional<clock_type::duration> fault_every{250ms};
+    // Each data member's payload window: small, so a follower that falls
+    // behind catches up by region copy (restored entries and a reconcile).
+    std::size_t window_limit{64 * 1024};
     // Scheduled faults, by offset from the workload's start.
     std::vector<std::pair<clock_type::duration, Fault>> schedule;
 };
@@ -404,7 +407,16 @@ public:
                 inject(_p.schedule[schedule_at++].second);
             }
             if (_p.fault_every && now >= next_fault) {
-                inject(random_fault());
+                auto f = random_fault();
+                if (f.power_loss && !redundant()) {
+                    // Power loss on the only good copy of a block can tear
+                    // an uncommitted write over its committed content: a
+                    // second fault, beyond what one group survives (the
+                    // design's impaired case). Random runs keep to single
+                    // faults; named cases may go further.
+                    f.power_loss = false;
+                }
+                inject(f);
                 next_fault = now + random_gap();
             }
             for (std::size_t g = 0; g < _guests_state.size(); ++g) {
@@ -572,6 +584,7 @@ private:
         if (n == nullptr || g == nullptr) {
             return;
         }
+        g->set_window_limit(_p.window_limit);
         kh::RaftLocalGroupOptions o;
         o.attempt_timeout = attempt_ms();
         o.fail_slow = sim_fail_slow();
@@ -860,6 +873,20 @@ private:
         std::exponential_distribution<double> gap(1.0);
         const auto mean = std::chrono::duration<double>(*_p.fault_every);
         return std::chrono::duration_cast<clock_type::duration>(mean * gap(_rng));
+    }
+
+    // Whether both data replicas hold everything: live, healthy stores,
+    // nothing suspect, no drive faults and no lagging mark.
+    [[nodiscard]] auto redundant() -> bool {
+        for (std::uint64_t id = 1; id <= 2; ++id) {
+            auto* g = group(id);
+            if (!_live[id - 1] || g == nullptr || g->failed() || !g->suspect().empty() ||
+                !_file_faults[id - 1].empty()) {
+                return false;
+            }
+        }
+        auto* l = _cluster.leader();
+        return l != nullptr && l->lagging_members().empty();
     }
 
     auto random_fault() -> Fault {

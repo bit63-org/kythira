@@ -552,10 +552,10 @@ BOOST_AUTO_TEST_CASE(sink_and_state_machine_adaptors, *boost::unit_test::timeout
     BOOST_CHECK(!sm.get_state().empty());
 }
 
-// A leader whose drive refused a read may settle the block from its own
-// copy once it reads back clean, but never while an unapplied entry still
-// moves the block's content.
-BOOST_AUTO_TEST_CASE(reread_settles_only_a_clean_block_with_nothing_pending,
+// A block suspect only because a read failed settles from its own copy
+// (a leader's reread, a peer's copy_out) once it reads clean, never while
+// an unapplied entry still moves it, and never once suspect otherwise.
+BOOST_AUTO_TEST_CASE(an_unreadable_block_settles_once_it_reads_clean,
                      *boost::unit_test::timeout(30)) {
     Replica r;
     auto first = kh::encode_command(write_cmd(10, 2, 41));
@@ -565,14 +565,16 @@ BOOST_AUTO_TEST_CASE(reread_settles_only_a_clean_block_with_nothing_pending,
 
     r.files.add_fault({"/data", kh::MemOp::read});
     BOOST_CHECK(!r.group->reread({10, 1}).has_value());
-    const std::array<kh::BlockRange, 1> bad{{{10, 1}}};
-    BOOST_REQUIRE(r.group->mark_suspect(bad));
+    const std::array<std::uint64_t, 2> bad{10, 11};
+    BOOST_REQUIRE(r.group->mark_unreadable(bad));
+    BOOST_CHECK(!r.group->suspect().empty());
+    BOOST_CHECK(!r.group->copy_out({10, 2}).has_value());  // still unreadable
     r.files.clear_faults();
 
     auto second = kh::encode_command(write_cmd(10, 1, 42));
     (void)r.group->on_append(2, second);
     r.group->sync();
-    BOOST_CHECK(!r.group->reread({10, 1}).has_value());
+    BOOST_CHECK(!r.group->reread({10, 1}).has_value());  // entry 2 not applied
     r.group->apply(second, 2);
 
     auto c = r.group->reread({10, 1});
@@ -583,4 +585,63 @@ BOOST_AUTO_TEST_CASE(reread_settles_only_a_clean_block_with_nothing_pending,
     const auto now = r.read(10, 1);
     BOOST_CHECK(std::ranges::equal(c->payload, now));
     BOOST_CHECK_EQUAL(c->crcs[0], ak::crc32c::of(std::span{now}));
+    BOOST_CHECK(r.group->copy_out({10, 2}).has_value());
+
+    // Suspect for another reason: a truncated entry over block 11.
+    (void)r.group->on_append(3, kh::encode_command(write_cmd(11, 1, 43)));
+    r.group->on_truncate(3);
+    BOOST_CHECK(r.group->reread({10, 1}).has_value());
+    BOOST_CHECK(!r.group->reread({11, 1}).has_value());
+    BOOST_CHECK(!r.group->copy_out({10, 2}).has_value());
+    // A plain mark_suspect is never only unreadable.
+    const std::array<kh::BlockRange, 1> other{{{20, 1}}};
+    BOOST_REQUIRE(r.group->mark_suspect(other));
+    BOOST_CHECK(!r.group->reread({20, 1}).has_value());
+}
+
+// A reconcile must not settle a range that a later entry, truncated
+// before the reconcile applied, left holding its own bytes.
+BOOST_AUTO_TEST_CASE(an_earlier_reconcile_does_not_settle_a_later_truncated_entry,
+                     *boost::unit_test::timeout(30)) {
+    Replica r;
+    auto rec = write_cmd(10, 1, 51);
+    rec.kind = kh::CommandKind::reconcile;
+    rec.epoch = 0;
+    rec.attachment_id = 0;
+    rec.generation = 0;
+    auto rec_bytes = kh::encode_command(rec);
+    auto later = kh::encode_command(write_cmd(10, 1, 52));
+    (void)r.group->on_append(1, rec_bytes);
+    (void)r.group->on_append(2, later);
+    r.group->sync();
+    r.group->on_truncate(2);  // a new leader's log conflicts at 2
+    BOOST_CHECK(!r.group->suspect().empty());
+    r.group->apply(rec_bytes, 1);
+    BOOST_CHECK(!r.group->suspect().empty());
+}
+
+// The payload window keeps the newest payloads within its bound; an entry
+// pushed out comes back `restored`, from the store (region copy).
+BOOST_AUTO_TEST_CASE(the_payload_window_is_bounded, *boost::unit_test::timeout(30)) {
+    Replica r;
+    const auto one = kh::encode_command(write_cmd(10, 1, 61));
+    r.group->set_window_limit(one.size() * 2);
+    for (std::uint64_t i = 1; i <= 3; ++i) {
+        auto c = kh::encode_command(write_cmd(10 + i, 1, 60 + i));
+        (void)r.group->on_append(i, c);
+    }
+    r.group->sync();
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), one.size() * 2);
+    const auto stored = r.group->describe(kh::encode_command(write_cmd(11, 1, 61)));
+    auto first = kh::decode_command(r.group->rehydrate(1, stored), bs);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_CHECK((first->flags & kh::command_flags::restored) != 0);
+    BOOST_CHECK(std::ranges::equal(first->payload, r.read(11, 1)));
+    const auto kept =
+        r.group->rehydrate(3, r.group->describe(kh::encode_command(write_cmd(13, 1, 63))));
+    BOOST_CHECK(std::ranges::equal(kept, kh::encode_command(write_cmd(13, 1, 63))));
+    r.group->on_truncate(3);
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), one.size());
+    r.group->release_before(3);
+    BOOST_CHECK_EQUAL(r.group->window_bytes(), 0U);
 }
