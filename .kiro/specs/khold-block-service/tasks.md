@@ -317,8 +317,15 @@ spec.
     at most one move per group and `max_rebuilds_per_server` per source
     or target, the old column reserved until every member reports the
     new layout in sync; silence alone only marks a server
-    `unreachable_from_controller`. Left: scrub scheduling (task 12's
-    scrub command), `khold_testctl` and the sim cases.
+    `unreachable_from_controller`. Sim cases `stale_layout` (guests'
+    helm delivers layouts late; members answer `stale_epoch` until it
+    does), `compute_loss_fenced` (the dead compute server's late writes,
+    sent once every member applied the fence, are refused and never
+    read back; a new attachment takes the next generation) and
+    `overcommit_full` (the leader's drive fills: only writes needing new
+    space fail, with `no_space`, and the replica moves to the spare).
+    Left: scrub scheduling (with task 12's scrub) and `khold_testctl`
+    (with task 13, whose node it drives).
 
 - [ ] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive

@@ -294,6 +294,61 @@ BOOST_AUTO_TEST_CASE(slow_disk_leader, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+// Task 11: what the controller's layouts do to the data path (design
+// "Failure cases": initiator holds an old layout, compute server dies,
+// drive full under overcommit). The controller's own decisions are
+// khold_controller_test's.
+
+BOOST_AUTO_TEST_CASE(stale_layout, *boost::unit_test::timeout(120)) {
+    // Two layout changes reach the guests' helm 300 ms after the members:
+    // meanwhile every request carries the older epoch, is answered
+    // stale_epoch, and is resent once the helm delivers.
+    auto p = quiet(first_named_seed + 18);
+    p.helm_delay = 300ms;
+    p.schedule = {at(300ms, {.kind = K::layout_bump}), at(900ms, {.kind = K::layout_bump})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.stale_epochs, 0U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(compute_loss_fenced, *boost::unit_test::timeout(120)) {
+    // The compute server dies; the controller's layout retires its
+    // generation; once every member applied it, the dead server's late
+    // writes reach the leader and are refused (fenced when they carry the
+    // new epoch, stale_epoch when the old), and never show in any read. A
+    // new compute server attaches with the next generation.
+    auto p = quiet(first_named_seed + 19);
+    p.schedule = {at(400ms, {.kind = K::compute_loss})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE(!out.late_answers.empty());
+    for (const auto s : out.late_answers) {
+        BOOST_CHECK(s == proto::HoldV2Status::fenced || s == proto::HoldV2Status::stale_epoch);
+    }
+    BOOST_CHECK(std::ranges::find(out.late_answers, proto::HoldV2Status::fenced) !=
+                out.late_answers.end());
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(overcommit_full, *boost::unit_test::timeout(180)) {
+    // The leader's drive fills (an overcommitted pool): writes that need
+    // new space fail with no_space and only they do; rewrites of written
+    // blocks go on. The controller then moves that replica to the spare
+    // and writes to new blocks succeed again.
+    auto p = quiet(first_named_seed + 20);
+    p.blocks = 256;  // the whole column: room to keep finding unwritten blocks
+    p.workload = 2500ms;
+    p.schedule = {at(150ms, {.kind = K::drive_full, .node = leader}),
+                  at(1200ms, {.kind = K::replace, .node = last_hit})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.no_space, 0U);
+    BOOST_REQUIRE(!out.fault_nodes.empty());
+    BOOST_CHECK(std::ranges::find(out.data, out.fault_nodes.front()) == out.data.end());
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);

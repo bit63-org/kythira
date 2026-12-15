@@ -22,9 +22,11 @@
 // code khold_node runs. What task 13's node will carry over the wire, the
 // world does directly: members' suspect ranges reach the leader by
 // reading their objects, and a leader's peer copies read the other data
-// replica once its log matches the leader's. Store failures (EIO) and space exhaustion are not
-// injected yet: a leader whose store fails keeps leading until task 10's
-// leadership transfer, so a run could not quiesce.
+// replica once its log matches the leader's. The world also plays the
+// controller and the guests' helm: layout changes (moves, a QoS change,
+// the fence after a compute server dies, a new attachment) reach the
+// members through the leader at once and the guests after
+// `Params::helm_delay`.
 
 #include "../khold_raft_group.hpp"
 #include "../khold_test_layout.hpp"
@@ -322,6 +324,9 @@ struct Fault {
         eio_read,       // the node's data file refuses reads for a while (bad blocks)
         slow_disk,      // the node's syncs take `slow_disk_delay` until heal_all()
         replace,        // the controller moves `node`'s replica to the spare
+        layout_bump,    // a new layout epoch (a QoS change) that guests learn late
+        compute_loss,   // the compute server dies: detach, fence, attach anew
+        drive_full,     // `node`'s drive has no free space left (overcommit)
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -349,6 +354,10 @@ struct Params {
     // with compaction on, about one seed in a hundred still ends with both
     // data replicas suspect over a range (see tasks.md, task 10).
     std::size_t snapshot_threshold{0};
+    // How long after a layout change the guests' helm delivers it: while
+    // it has not, guests speak the older epoch and members answer
+    // stale_epoch (sim `stale_layout`).
+    clock_type::duration helm_delay{0};
     // Scheduled faults, by offset from the workload's start.
     std::vector<std::pair<clock_type::duration, Fault>> schedule;
 };
@@ -369,6 +378,10 @@ struct Outcome {
     std::vector<std::uint64_t> fault_nodes;
     // The data members at the end (a `replace` puts the spare in).
     std::vector<std::uint64_t> data;
+    std::size_t stale_epochs{0};  // parts answered stale_epoch
+    std::size_t no_space{0};      // writes refused with no_space
+    // What members answered the dead compute server's late requests.
+    std::vector<proto::HoldV2Status> late_answers;
 };
 
 // A fault's node: 0 is whoever leads (see World::inject), and
@@ -472,7 +485,7 @@ public:
                 next_fault = now + random_gap();
             }
             for (std::size_t g = 0; g < _guests_state.size(); ++g) {
-                if (!_guests_state[g].busy) {
+                if (!_guests_state[g].busy && _compute == Compute::attached) {
                     start_op(g);
                 }
             }
@@ -584,6 +597,8 @@ private:
         run_inbox();
         propose_layout();
         retire_removed();
+        deliver_helm();
+        advance_compute();
         std::size_t lease_holders = 0;
         for (const auto id : _present) {
             auto* n = node(id);
@@ -749,8 +764,8 @@ private:
         if (ss.state != Session::State::open) {
             if (ss.state == Session::State::none) {
                 ss.incarnation = m.incarnation;
-                ss.id = m.gateway->open_session(khold_test::attachment_server,
-                                                responder(gi, target, m.incarnation));
+                ss.id =
+                    m.gateway->open_session(_att.server_id, responder(gi, target, m.incarnation));
                 ss.state = Session::State::hello_sent;
                 ss.hello_at = now;
                 auto h = header(proto::HoldV2Opcode::hello);
@@ -785,9 +800,9 @@ private:
         proto::HoldV2Header h;
         h.opcode = op;
         h.volume_id = khold_test::volume_id;
-        h.epoch = _layout.epoch;
-        h.attachment_id = khold_test::attachment_id;
-        h.generation = khold_test::generation;
+        h.epoch = _helm_epoch;
+        h.attachment_id = _att.attachment_id;
+        h.generation = _att.generation;
         return h;
     }
 
@@ -823,6 +838,13 @@ private:
             return;
         }
         const auto op = f->header.request_id >> 8U;
+        if (_late.contains(op)) {
+            _out.late_answers.push_back(f->header.status);
+            return;
+        }
+        if (f->header.status == proto::HoldV2Status::stale_epoch) {
+            ++_out.stale_epochs;
+        }
         if (!g.busy || g.op != op || !g.attempt || g.attempt->node != member) {
             return;  // an answer to an attempt already given up on
         }
@@ -870,6 +892,13 @@ private:
             case proto::HoldV2Status::throttled:
                 g.attempt.reset();
                 g.retry_at = clock_type::now() + 20ms;
+                return;
+            case proto::HoldV2Status::no_space:
+                // Refused before the log (Requirement 4.5): this write
+                // only fails, and never takes effect.
+                BOOST_REQUIRE(o.write);
+                ++_out.no_space;
+                complete(gi, false);
                 return;
             default:
                 BOOST_ERROR("op " << op << " failed with status " << static_cast<int>(status));
@@ -1102,6 +1131,136 @@ private:
             case Fault::Kind::replace:
                 replace(f.node);
                 break;
+            case Fault::Kind::layout_bump: {
+                auto next = _layout;
+                ++next.epoch;
+                ++next.qos.burst_iops;
+                set_layout(next);
+                break;
+            }
+            case Fault::Kind::compute_loss:
+                lose_compute();
+                break;
+            case Fault::Kind::drive_full: {
+                auto& files = _cluster.members[f.node - 1].files;
+                files.set_capacity(files.used_pages() * kh::MemFileLayer::page_size);
+                break;
+            }
+        }
+    }
+
+    // ── layouts as guests see them, and the compute server ──────────────
+
+    // A new layout for the members (through the leader) and, after the
+    // helm delay, for the attached compute server's guests.
+    auto set_layout(const proto::VolumeLayout& next) -> void {
+        _layout = next;
+        _layout_due = true;
+        _helm_due = {next.epoch, clock_type::now() + _p.helm_delay};
+    }
+    auto deliver_helm() -> void {
+        if (_helm_due && clock_type::now() >= _helm_due->second) {
+            _helm_epoch = std::max(_helm_epoch, _helm_due->first);
+            _helm_due.reset();
+        }
+    }
+
+    // The compute server dies (design "Compute server dies"): its ops end
+    // unanswered, and the controller retires its generation in a layout
+    // without it. Requests it sent just before dying, still in the
+    // network, are the late writes: new ops that reach the leader only
+    // once every member applied the fence, and must never take effect.
+    auto lose_compute() -> void {
+        if (_compute != Compute::attached) {
+            return;
+        }
+        for (std::size_t gi = 0; gi < _guests_state.size(); ++gi) {
+            auto& g = _guests_state[gi];
+            if (g.busy) {
+                if (_ops.at(g.op).write && g.attempt) {
+                    _ops.at(g.op).maybe_applied = true;
+                }
+                complete(gi, false);
+            }
+        }
+        _compute = Compute::detaching;
+        auto next = _layout;
+        ++next.epoch;
+        next.attachments.clear();
+        _fence_epoch = next.epoch;
+        _layout = next;
+        _layout_due = true;  // the dead server's helm learns nothing more
+    }
+
+    auto advance_compute() -> void {
+        if (_compute != Compute::detaching) {
+            return;
+        }
+        for (const auto id : _present) {
+            if (_live[id - 1] &&
+                (group(id) == nullptr || group(id)->layout_epoch() < _fence_epoch)) {
+                return;  // not fenced everywhere yet
+            }
+        }
+        send_late_writes();
+        // A new compute server attaches with the next generation; its
+        // guests open new sessions.
+        auto next = _layout;
+        ++next.epoch;
+        _att = {.attachment_id = _att.attachment_id + 1,
+                .server_id = replacement_compute,
+                .generation = _att.generation + 1,
+                .mode = proto::AttachMode::rw};
+        next.attachments = {_att};
+        set_layout(next);
+        for (auto& g : _guests_state) {
+            g.sessions = {};
+        }
+        _compute = Compute::attached;
+    }
+
+    // The dead server's requests in flight: half still carry the epoch it
+    // knew (stale_epoch), half the fence's epoch, as if it had learned it
+    // from a stale_epoch answer (fenced by generation).
+    auto send_late_writes() -> void {
+        auto* l = _cluster.leader();
+        if (l == nullptr) {
+            return;
+        }
+        const auto id = l->get_node_id();
+        auto& m = _members[id - 1];
+        if (!m.gateway) {
+            return;
+        }
+        for (std::size_t gi = 0; gi < _guests_state.size(); ++gi) {
+            const auto& ss = _guests_state[gi].sessions[id - 1];
+            if (ss.state != Session::State::open || ss.incarnation != m.incarnation) {
+                continue;
+            }
+            Op op;
+            op.id = _next_op++;
+            op.write = true;
+            op.lba = gi * unit_blocks;  // one block per guest, in its own unit
+            op.blocks = 1;
+            op.invoked = clock_type::now();
+            op.completed = op.invoked;  // never acknowledged: it failed
+            Bytes data(bs);
+            stamp(data, op.id, op.lba);
+            const auto crcs = crc_bytes(data);
+            auto h = header(proto::HoldV2Opcode::write);
+            h.epoch = gi % 2 == 0 ? _fence_epoch : _fence_epoch - 1;
+            h.request_id = op.id << 8U;
+            h.blocks = 1;
+            h.lba = op.lba;
+            h.group_id = khold_test::first_group_id;
+            auto bytes = proto::encode_hold_v2_frame(
+                {.header = h,
+                 .payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = data}});
+            BOOST_REQUIRE(bytes.has_value());
+            _late.insert(op.id);
+            ++_block_ops[op.lba];
+            _ops[op.id] = std::move(op);
+            BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
         }
     }
 
@@ -1129,8 +1288,7 @@ private:
             }
             std::ranges::sort(g.members, {}, &proto::LayoutMember::server_id);
         }
-        _layout = next;
-        _layout_due = true;
+        set_layout(next);
         _cluster.add_spare();
         _present.push_back(krg::spare_id);
         _live[krg::spare_id - 1] = true;
@@ -1207,9 +1365,10 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 12> names = {
-            "crash", "isolate",       "cut_one_way", "lossy",    "heal",      "stop",
-            "start", "cut_initiator", "eio_write",   "eio_read", "slow_disk", "replace"};
+        static constexpr std::array<const char*, 15> names = {
+            "crash",     "isolate", "cut_one_way",   "lossy",        "heal",
+            "stop",      "start",   "cut_initiator", "eio_write",    "eio_read",
+            "slow_disk", "replace", "layout_bump",   "compute_loss", "drive_full"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -1338,6 +1497,12 @@ private:
             [&] {
                 step();
                 restart_failed();
+                if (_helm_due) {
+                    _helm_due->second = clock_type::now();  // the helm catches up
+                }
+                if (_compute != Compute::attached) {
+                    return false;
+                }
                 auto* l = _cluster.leader();
                 if (l == nullptr || l->get_node_id() == krg::witness_id) {
                     return false;
@@ -1553,6 +1718,20 @@ private:
     std::uint64_t _next_op{1};
     std::uint64_t _attempts{0};
     std::uint64_t _last_aimed{0};
+    // The guests' compute server: its attachment, and the layout epoch its
+    // helm has delivered.
+    enum class Compute : std::uint8_t {
+        attached,
+        detaching,  // the fence is going out; guests are gone
+    };
+    static constexpr std::uint64_t replacement_compute = 5;
+    Compute _compute{Compute::attached};
+    proto::VolumeAttachment _att{khold_test::attachment_id, khold_test::attachment_server,
+                                 khold_test::generation, proto::AttachMode::rw};
+    std::uint64_t _helm_epoch{layout_epoch};
+    std::optional<std::pair<std::uint64_t, clock_type::time_point>> _helm_due;
+    std::uint64_t _fence_epoch{0};
+    std::set<std::uint64_t> _late;  // the dead compute server's late writes
     Outcome _out;
 };
 
