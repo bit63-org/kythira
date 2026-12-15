@@ -75,6 +75,7 @@ set_tests_properties(khold_sim_test PROPERTIES TIMEOUT 1800)
 # stripe units). RaftLocalGroup, its in-process hand-off to a Raft group,
 # runs under khold_sim_test, which serves every guest through it.
 kythira_khold_test(khold_gateway_test khold_gateway_test.cpp)
+kythira_khold_test(khold_forward_group_test khold_forward_group_test.cpp)
 
 # Fail-slow verdicts (task 10, Requirement 9.5): percentiles, the peer
 # median, the floor and the window both ways, on synthetic time.

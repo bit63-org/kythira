@@ -380,6 +380,12 @@ auto cmd_layout(const Args& a) -> int {
     for (const auto& g : l.gateways) {
         recipients.push_back(g.server_id);
     }
+    // Servers the layout no longer names but that held the volume (a
+    // gateway dropped when a split layout goes back to co-located): helm
+    // sends them the new layout too, so they learn they are out.
+    for (const auto& s : a.all("notify")) {
+        recipients.push_back(Args::parse<std::uint64_t>("notify", s));
+    }
     for (const auto server : recipients) {
         const auto dir = out / std::to_string(server);
         std::filesystem::create_directories(dir);
@@ -492,25 +498,15 @@ struct Stats {
     std::atomic<std::uint64_t> redirects{0};
     std::atomic<std::uint64_t> retries{0};
     std::atomic<std::uint64_t> mismatches{0};
+    std::atomic<std::uint64_t> layout_moves{0};  // newer epochs followed, summed over workers
 };
 
 // One worker's sessions and its walk over a slice of the volume.
 class Initiator {
 public:
-    Initiator(const proto::VolumeLayout& l, ssl::context& ctx, const LoadOptions& o, Stats& st)
-        : _l{l}, _ctx{&ctx}, _o{o}, _st{&st} {
-        // A split layout's initiators talk to its gateways only, which
-        // answer "no leader known" rather than redirect (Requirement 14.3).
-        for (const auto& g : l.gateways) {
-            _where[g.server_id] = {address_of(g.endpoint), g.port};
-        }
-        for (const auto& g : _where.empty() ? l.groups : std::vector<proto::StripeGroup>{}) {
-            for (const auto& m : g.members) {
-                if (m.kind == proto::MemberKind::data) {
-                    _where[m.server_id] = {address_of(m.endpoint), m.port};
-                }
-            }
-        }
+    Initiator(std::filesystem::path layout_file, ssl::context& ctx, const LoadOptions& o, Stats& st)
+        : _file{std::move(layout_file)}, _l{read_layout(_file)}, _ctx{&ctx}, _o{o}, _st{&st} {
+        route();
     }
 
     // Sends one part to the group's leader, following redirects and
@@ -550,6 +546,7 @@ public:
                 last = "server " + std::to_string(server) + ": " + e.what();
                 _sessions.erase(server);
                 next_guess(p.group_id);
+                refresh();  // a gateway the controller dropped stops answering
                 pause();
                 continue;
             }
@@ -569,7 +566,11 @@ public:
                 continue;
             }
             ++_st->retries;
-            if (status == S::not_leader || status == S::unknown_group) {
+            if (status == S::stale_epoch || status == S::unknown_group) {
+                // The volume moved to another layout (task 15: between
+                // co-located and split): the helm's copy is the newest.
+                refresh();
+            } else if (status == S::not_leader) {
                 next_guess(p.group_id);
             } else if (status != S::repairing && status != S::throttled &&
                        status != S::io_suspended) {
@@ -674,6 +675,37 @@ public:
     }
 
 private:
+    // Where requests go: a split layout's gateways only, which answer "no
+    // leader known" rather than redirect (Requirement 14.3), else the
+    // data members.
+    auto route() -> void {
+        _where.clear();
+        for (const auto& g : _l.gateways) {
+            _where[g.server_id] = {address_of(g.endpoint), g.port};
+        }
+        for (const auto& g : _where.empty() ? _l.groups : std::vector<proto::StripeGroup>{}) {
+            for (const auto& m : g.members) {
+                if (m.kind == proto::MemberKind::data) {
+                    _where[m.server_id] = {address_of(m.endpoint), m.port};
+                }
+            }
+        }
+    }
+
+    // Plays the helm: re-reads the layout file, and on a newer epoch
+    // moves every session there (the stripe geometry never changes).
+    auto refresh() -> void {
+        auto next = read_layout(_file);
+        if (next.epoch <= _l.epoch) {
+            return;
+        }
+        _l = std::move(next);
+        _sessions.clear();
+        _leader.clear();
+        route();
+        ++_st->layout_moves;
+    }
+
     // A version 1 initiator's epoch is its own (hold-side); the gateway
     // echoes it and fences by attachment generation instead.
     static constexpr std::uint64_t v1_epoch = 1;
@@ -731,7 +763,8 @@ private:
         return *s;
     }
 
-    const proto::VolumeLayout& _l;
+    std::filesystem::path _file;
+    proto::VolumeLayout _l;
     ssl::context* _ctx;
     LoadOptions _o;
     Stats* _st;
@@ -782,7 +815,7 @@ auto cmd_load(const Args& a) -> int {
     for (std::uint32_t t = 0; t < o.threads; ++t) {
         workers.emplace_back([&, t] {
             try {
-                Initiator ini{l, ctx, o, st};
+                Initiator ini{a.get("layout"), ctx, o, st};
                 const auto from = std::uint64_t{t} * slice;
                 const auto to = std::min(o.blocks, from + slice);
                 for (std::uint32_t round = 1; round <= o.rounds; ++round) {
@@ -849,7 +882,8 @@ auto cmd_load(const Args& a) -> int {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::cout << "load: volume " << l.volume_id << " (wire " << o.wire << ") wrote " << st.writes
               << " read " << st.reads << " blocks in " << secs << " s, redirects " << st.redirects
-              << ", retries " << st.retries << ", mismatches " << st.mismatches << "\n";
+              << ", retries " << st.retries << ", layout moves " << st.layout_moves
+              << ", mismatches " << st.mismatches << "\n";
     if (!error.empty()) {
         std::cerr << "load: FAILED: " << error << "\n";
         return 1;
@@ -865,7 +899,7 @@ auto usage() -> const char* {
            "  layout    --key SEEDFILE [--key-id N] --volume ID [--epoch N] --capacity-blocks N\n"
            "            [--width N] [--stripe-unit BYTES] [--port 7460]\n"
            "            --member ID=HOST[:data|witness|learner]... [--gateway ID=HOST]...\n"
-           "            [--attach ID=SERVER:GEN]...\n"
+           "            [--attach ID=SERVER:GEN]... [--notify ID]...\n"
            "            --out DIR       writes DIR/<server>/<volume>.vlay and DIR/initiator.vlay\n"
            "  load      --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
            "            --generation N [--blocks N] [--io-blocks 8] [--rounds 1] [--threads 4]\n"

@@ -5,7 +5,7 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split]
+#   run.sh BIN_DIR [colocated|split|migrate]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -21,6 +21,14 @@
 #   2. writes and reads it again while each node in turn is SIGKILLed
 #      and started again;
 #   3. reads everything back once all are up.
+#
+# Migrate (task 15, Requirements 15.1 and 15.5) moves the volume between the two
+# layouts under load instead: it starts co-located with khold-4 idle,
+# then step 2 becomes: the controller splits the volume (khold-4 its
+# gateway), kills one node per layer (the gateway, then a data member),
+# and goes back to co-located, telling khold-4 it is out. The load
+# follows each new layout as the helm would (it re-reads its copy on
+# stale_epoch and unknown_group) and must see the split.
 #
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
@@ -38,12 +46,13 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
-    *) echo "run.sh: mode must be colocated or split" >&2; exit 2 ;;
+    migrate) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split or migrate" >&2; exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
 image=${KHOLD_CLUSTER_IMAGE:-docker.io/library/ubuntu:24.04}
@@ -89,7 +98,7 @@ chmod -R a+rX "$work/pki"
 
 "$runtime" network create "$net" >/dev/null
 peers="1=${prefix}-1:7100,2=${prefix}-2:7100,3=${prefix}-3:7100"
-if [[ "$mode" == split ]]; then
+if [[ "$mode" != colocated ]]; then
     peers+=",4=${prefix}-4:7100"
 fi
 
@@ -146,14 +155,21 @@ for n in "${nodes[@]}"; do
     testctl pki-issue --dir /work/pki --name "node-$n" --server "$n" \
         --dns "${prefix}-$n" --dns localhost --ip "${prefix}-$n" --ip 127.0.0.1
 done
-gateways=()
+# The controller's layout at `epoch`; extra arguments name a gateway
+# (--gateway) or a server that must learn it is out (--notify).
+layout() {
+    local epoch=$1
+    shift
+    testctl layout --key /work/pki/controller.seed --key-id 1 --volume "$volume" \
+        --epoch "$epoch" --capacity-blocks 262144 --width 2 --stripe-unit 1048576 --port 7460 \
+        --member "1=${prefix}-1" --member "2=${prefix}-2" --member "3=${prefix}-3:witness" \
+        "$@" --attach "$attachment=$initiator:1" --out /work/layouts
+}
 if [[ "$mode" == split ]]; then
-    gateways=(--gateway "4=${prefix}-4")
+    layout 1 --gateway "4=${prefix}-4"
+else
+    layout 1
 fi
-testctl layout --key /work/pki/controller.seed --key-id 1 --volume "$volume" \
-    --capacity-blocks 262144 --width 2 --stripe-unit 1048576 --port 7460 \
-    --member "1=${prefix}-1" --member "2=${prefix}-2" --member "3=${prefix}-3:witness" \
-    "${gateways[@]}" --attach "$attachment=$initiator:1" --out /work/layouts
 
 log "step 1: write and read back $blocks blocks"
 testctl load "${load_args[@]}" --rounds 1
@@ -167,23 +183,54 @@ if [[ "$mode" == split ]]; then
     testctl load "${load_args[@]}" --rounds 2 --mode read
 fi
 
-log "step 2: the same under member restarts"
+restart() {
+    log "SIGKILL ${prefix}-$1"
+    "$runtime" kill "${prefix}-$1" >/dev/null
+    sleep 6
+    log "start ${prefix}-$1"
+    "$runtime" start "${prefix}-$1" >/dev/null
+}
+
+if [[ "$mode" == migrate ]]; then
+    log "step 2: co-located -> split -> co-located under load, one node per layer killed"
+else
+    log "step 2: the same under member restarts"
+fi
 "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
     -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
     "$image" /opt/khold/khold_testctl load "${load_args[@]}" --rounds 8 >/dev/null
-for n in "${nodes[@]}"; do
+if [[ "$mode" == migrate ]]; then
     sleep 6
-    log "SIGKILL ${prefix}-$n"
-    "$runtime" kill "${prefix}-$n" >/dev/null
+    log "layout 2: split, ${prefix}-4 the gateway"
+    layout 2 --gateway "4=${prefix}-4"
     sleep 6
-    log "start ${prefix}-$n"
-    "$runtime" start "${prefix}-$n" >/dev/null
-done
+    restart 4  # the gateway layer
+    sleep 6
+    restart 1  # the data layer
+    sleep 6
+    log "layout 3: co-located again, ${prefix}-4 told it is out"
+    layout 3 --notify 4
+else
+    for n in "${nodes[@]}"; do
+        sleep 6
+        restart "$n"
+    done
+fi
 rc=$("$runtime" wait "${prefix}-load")
-"$runtime" logs "${prefix}-load"
+out=$("$runtime" logs "${prefix}-load" 2>&1)
+printf '%s\n' "$out"
 if [[ "$rc" != 0 ]]; then
     log "the load under restarts failed ($rc)"
     exit 1
+fi
+if [[ "$mode" == migrate ]]; then
+    # Four workers each see the split (the move back only reaches a
+    # worker still writing; step 3 reads through the co-located layout).
+    moves=$(printf '%s\n' "$out" | sed -n 's/.*layout moves \([0-9]*\).*/\1/p' | tail -n 1)
+    if [[ "${moves:-0}" -lt 4 ]]; then
+        log "the load followed ${moves:-0} layout moves, expected at least 4"
+        exit 1
+    fi
 fi
 
 log "step 3: read everything back"
