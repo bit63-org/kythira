@@ -36,7 +36,7 @@
 //                it holds descriptors only.
 //
 // What this file does not decide: when to move groups off a full drive
-// and in which order replicas are replaced (the controller, task 11).
+// and in which order replicas are replaced (controller.hpp).
 
 #include <kythira/khold/khold_proto.hpp>
 
@@ -260,6 +260,55 @@ public:
 
     auto reserve(const Placement& p) -> void { account(p, 1); }
     auto release(const Placement& p) -> void { account(p, -1); }
+
+    // One data replica's column alone, as a replica that is leaving holds
+    // it until its replacement is in sync.
+    auto reserve_column(std::uint64_t server, std::uint8_t drive, std::uint64_t bytes) -> void {
+        _drive_reserved[{server, drive}] += bytes;
+    }
+    auto release_column(std::uint64_t server, std::uint8_t drive, std::uint64_t bytes) -> void {
+        auto& r = _drive_reserved[{server, drive}];
+        r -= std::min(r, bytes);
+    }
+
+    // A replacement member for a group whose remaining members are
+    // `keep`: on a server that accepts, conflicts with none of them, is
+    // not in `exclude`, and (for a data replica) has a drive with room for
+    // `column`; least loaded first, then by server ID, as for a new
+    // volume. Reserves nothing.
+    [[nodiscard]] auto place_member(const std::vector<std::uint64_t>& keep, proto::MemberKind kind,
+                                    std::uint64_t column,
+                                    const std::set<std::uint64_t>& exclude) const
+        -> std::optional<MemberPlacement> {
+        const bool data = kind != proto::MemberKind::witness;
+        std::optional<MemberPlacement> best;
+        std::uint64_t best_load = 0;
+        for (const auto& [id, s] : _servers) {
+            if (!s.accepts || exclude.contains(id) ||
+                std::ranges::any_of(keep, [&](std::uint64_t k) {
+                    return _servers.contains(k) ? conflicts(id, k) : id == k;
+                })) {
+                continue;
+            }
+            std::uint8_t drive = 0;
+            if (data) {
+                const auto d = best_drive(s, column);
+                if (!d) {
+                    continue;
+                }
+                drive = *d;
+            }
+            std::uint64_t load = 0;
+            for (const auto& d : s.drives) {
+                load += reserved_bytes(id, d.index);
+            }
+            if (!best || load < best_load) {
+                best = MemberPlacement{id, kind, drive};
+                best_load = load;
+            }
+        }
+        return best;
+    }
 
 private:
     struct Budget {

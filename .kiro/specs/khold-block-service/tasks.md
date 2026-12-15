@@ -309,8 +309,16 @@ spec.
     create, attach with generations, detach, grow, QoS, delete, lineage
     key erasure, decisions committed before acting, layouts per
     recipient resent until every group reports them applied, export and
-    restore). Left: replacement ordering, moves and drains, watermark
-    moves, scrub scheduling, `khold_testctl` and the sim cases.
+    restore), and replacements: a replica whose store or drive failed,
+    that its leader held lagging past the resync window, on a server
+    declared lost or draining, asked to move, or on a drive above the
+    refusal watermark (one group at a time) gets a newly placed
+    replacement in the next layout; fewest in-sync data replicas first,
+    at most one move per group and `max_rebuilds_per_server` per source
+    or target, the old column reserved until every member reports the
+    new layout in sync; silence alone only marks a server
+    `unreachable_from_controller`. Left: scrub scheduling (task 12's
+    scrub command), `khold_testctl` and the sim cases.
 
 - [ ] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive

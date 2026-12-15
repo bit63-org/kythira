@@ -37,8 +37,24 @@
 // Single-threaded and deterministic: time is passed in, and the only
 // outputs are Transport calls.
 //
-// Not here yet (later task 11 slices): replacement and rebuild ordering,
-// moves and drains, overcommit moves off full drives, scrub scheduling,
+// Replacements (Requirements 4.4, 9.6, 10.2, 10.3, 10.5, 10.6): tick()
+// replaces a replica whose store or drive failed, that its group's leader
+// has held lagging for longer than the resync window, that sits on a
+// server the operator declared lost or is draining, or that the operator
+// asked to move; and moves one group at a time off a drive above the
+// refusal watermark. Silence to the controller alone replaces nothing: the
+// server is only `unreachable_from_controller` until its groups' leaders
+// say it lags. A replacement is the next layout with the old member
+// swapped for a newly placed one; the group's leader adds it as a
+// learner, rebuilds it, promotes it and only then removes the old member
+// (handing leadership over first if it leads), so the old member's column
+// stays reserved until the new one reports itself in sync. Groups with
+// the fewest in-sync data replicas go first, at most one move per group
+// at a time, and no server is source or target of more than
+// `max_rebuilds_per_server` rebuilds at once, which spreads a server
+// loss's rebuilds over many sources and targets.
+//
+// Not here yet (later task 11 slices and tasks 12, 15): scrub scheduling,
 // mirror migrations, khold_testctl.
 
 #include <kythira/khold/controller/placement.hpp>
@@ -53,6 +69,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -71,21 +88,38 @@ struct KeyGrant {
     friend auto operator==(const KeyGrant&, const KeyGrant&) -> bool = default;
 };
 
+// A replica that left the layout at `epoch` for `replacement`; its column
+// stays reserved until the replacement reports itself in sync.
+struct Retiring {
+    std::uint16_t group{0};  // index in the layout
+    MemberPlacement member;
+    std::uint64_t replacement{0};  // server
+    std::uint64_t source{0};       // the in-sync data replica it rebuilds from
+    std::uint64_t epoch{0};
+    friend auto operator==(const Retiring&, const Retiring&) -> bool = default;
+};
+
 // What the controller wants committed before it acts.
 struct Decision {
     enum class Kind : std::uint8_t {
         layout,         // the volume's next layout (a new volume at epoch 1)
         delete_volume,  // the volume and its reservations go
         erase_lineage,  // the lineage's key is destroyed; its IDs never return
+        drain,          // server_id takes nothing new; its replicas move off
+        undrain,        // server_id takes placements again
+        server_lost,    // the operator declared server_id lost: replace at once
     };
     Kind kind{Kind::layout};
     std::uint64_t volume_id{0};
     std::uint64_t lineage_id{0};
+    std::uint64_t server_id{0};  // drain, undrain, server_lost
     std::optional<proto::VolumeLayout> layout;
     // Per group, the preferred leader (its leader budget is reserved there).
     std::vector<std::uint64_t> leaders;
     // A new attachment's key, sent before the layout naming it.
     std::optional<KeyGrant> grant;
+    // Replicas this layout replaces.
+    std::vector<Retiring> retiring;
     friend auto operator==(const Decision&, const Decision&) -> bool = default;
 };
 
@@ -149,6 +183,27 @@ struct Options {
     proto::LayoutTimings timings{1000, 1000, 900};
     std::uint8_t group_skew_pct{100};  // Requirement 13.1: limit / G x (1 + 100 %)
     Time retry{1000};                  // layout resend interval
+    // A server not heard from for this long is unreachable_from_controller.
+    Time silent_after{10'000};
+    // Rebuilds one server may be source or target of at once (10.3).
+    std::size_t max_rebuilds_per_server{2};
+};
+
+// Why a replica is being replaced.
+enum class MoveReason : std::uint8_t {
+    store_failed,  // media_error, a failed drive, or checksum_unrepairable
+    lagging,       // held lagging by its leader past the resync window
+    server_lost,   // the operator declared its server lost
+    drain,         // its server is draining
+    drive_full,    // its drive is above the refusal watermark
+    requested,     // move_replica()
+};
+
+enum class ServerHealth : std::uint8_t {
+    ok,
+    unreachable_from_controller,  // silent to the controller (9.6)
+    draining,
+    lost,
 };
 
 enum class Error : std::uint8_t {
@@ -165,6 +220,8 @@ enum class Error : std::uint8_t {
     shrink,               // volumes only grow
     pending,              // a decision about this volume is not committed yet
     no_space,             // a grow that a member's drive cannot hold
+    unknown_member,       // move_replica of a server not in that group
+    unknown_server,
 };
 
 [[nodiscard]] constexpr auto to_string(Error e) noexcept -> const char* {
@@ -195,6 +252,10 @@ enum class Error : std::uint8_t {
             return "pending";
         case Error::no_space:
             return "no_space";
+        case Error::unknown_member:
+            return "unknown_member";
+        case Error::unknown_server:
+            return "unknown_server";
     }
     return "unknown";
 }
@@ -206,12 +267,15 @@ struct VolumeRecord {
     std::map<std::uint32_t, std::uint64_t> retired;  // generation -> epoch without it
     std::uint32_t next_generation{1};
     std::map<std::uint64_t, std::uint64_t> attached_at;  // attachment -> epoch granting it
+    std::vector<Retiring> retiring;
     friend auto operator==(const VolumeRecord&, const VolumeRecord&) -> bool = default;
 };
 
 struct ControllerState {
-    std::vector<VolumeRecord> volumes;  // ascending volume_id
-    std::vector<std::uint64_t> erased;  // ascending lineage IDs
+    std::vector<VolumeRecord> volumes;    // ascending volume_id
+    std::vector<std::uint64_t> erased;    // ascending lineage IDs
+    std::vector<std::uint64_t> draining;  // ascending server IDs
+    std::vector<std::uint64_t> lost;      // ascending server IDs
     friend auto operator==(const ControllerState&, const ControllerState&) -> bool = default;
 };
 
@@ -362,6 +426,7 @@ public:
             return std::unexpected(Error::no_space);
         }
         _inventory->reserve(grown);
+        _pending_change[volume] = {old, grown, {}};
         auto next = next_layout(rec);
         next.capacity_blocks = capacity_blocks;
         propose(layout_decision(rec, std::move(next)), now);
@@ -400,11 +465,46 @@ public:
         return {};
     }
 
+    // ---- servers and replicas -------------------------------------------
+
+    // Requirement 10.6: the server takes nothing new and every replica on
+    // it moves off; drained() says when it is empty.
+    [[nodiscard]] auto drain(std::uint64_t server, Time now) -> std::expected<void, Error> {
+        return server_decision(Decision::Kind::drain, server, now);
+    }
+    [[nodiscard]] auto undrain(std::uint64_t server, Time now) -> std::expected<void, Error> {
+        return server_decision(Decision::Kind::undrain, server, now);
+    }
+    // The operator says the server will not return: its replicas are
+    // replaced without waiting for the resync window.
+    [[nodiscard]] auto declare_lost(std::uint64_t server, Time now) -> std::expected<void, Error> {
+        return server_decision(Decision::Kind::server_lost, server, now);
+    }
+
+    // Requirement 10.5: moves one replica of a group to a server placement
+    // picks, at the next tick() that has room for it.
+    [[nodiscard]] auto move_replica(std::uint64_t volume, std::size_t group, std::uint64_t server)
+        -> std::expected<void, Error> {
+        const auto* rec = this->volume(volume);
+        if (rec == nullptr) {
+            return std::unexpected(Error::unknown_volume);
+        }
+        if (group >= rec->layout.groups.size() ||
+            std::ranges::find(rec->layout.groups[group].members, server,
+                              &proto::LayoutMember::server_id) ==
+                rec->layout.groups[group].members.end()) {
+            return std::unexpected(Error::unknown_member);
+        }
+        _requested.insert({rec->layout.groups[group].group_id, server});
+        return {};
+    }
+
     // ---- the host's side -----------------------------------------------
 
     // `d` is committed: act on it.
     auto committed(const Decision& d, Time now) -> void {
         _proposed.erase(d.volume_id);
+        _pending_change.erase(d.volume_id);
         switch (d.kind) {
             case Decision::Kind::layout:
                 apply_layout(d, now);
@@ -418,6 +518,18 @@ public:
                     _transport->destroy_lineage_key(d.lineage_id);
                 }
                 return;
+            case Decision::Kind::drain:
+                _draining.insert(d.server_id);
+                refresh_accepts(d.server_id);
+                return;
+            case Decision::Kind::undrain:
+                _draining.erase(d.server_id);
+                refresh_accepts(d.server_id);
+                return;
+            case Decision::Kind::server_lost:
+                _lost.insert(d.server_id);
+                refresh_accepts(d.server_id);
+                return;
         }
     }
 
@@ -425,6 +537,14 @@ public:
     // controller forgets it, as a new leader would never have seen it.
     auto abandoned(const Decision& d) -> void {
         _proposed.erase(d.volume_id);
+        if (const auto it = _pending_change.find(d.volume_id); it != _pending_change.end()) {
+            _inventory->release(it->second.reserved);
+            _inventory->reserve(it->second.released);
+            for (const auto& r : it->second.retiring) {
+                _inventory->release_column(r.member.server_id, r.member.drive, r.column);
+            }
+            _pending_change.erase(it);
+        }
         if (d.kind == Decision::Kind::layout && d.layout && d.layout->epoch == 1) {
             if (const auto it = _pending_new.find(d.volume_id); it != _pending_new.end()) {
                 _inventory->release(it->second);
@@ -434,11 +554,33 @@ public:
     }
 
     auto on_report(const proto::Report& report, Time now) -> void {
-        (void)now;
+        _heard[report.server_id] = now;
         if (const auto* s = std::get_if<proto::GroupStatus>(&report.body)) {
             for (const auto& e : s->entries) {
-                auto& applied = _applied[{e.group_id, report.server_id}];
+                const std::pair key{e.group_id, report.server_id};
+                auto& applied = _applied[key];
                 applied = std::max(applied, e.epoch);
+                _status[key] = {e.epoch, e.state, e.lagging != 0};
+                if (e.state == proto::GroupMemberState::store_failed) {
+                    _failed.insert(key);
+                }
+            }
+        } else if (const auto* f = std::get_if<proto::GroupFault>(&report.body)) {
+            const std::pair key{f->group_id, f->suspect};
+            switch (f->kind) {
+                case proto::GroupFaultKind::lagging:
+                    _lagging_since.try_emplace(key, now);
+                    break;
+                case proto::GroupFaultKind::caught_up:
+                    _lagging_since.erase(key);
+                    break;
+                case proto::GroupFaultKind::media_error:
+                case proto::GroupFaultKind::checksum_unrepairable:
+                    _failed.insert(key);
+                    break;
+                case proto::GroupFaultKind::fail_slow:
+                case proto::GroupFaultKind::no_space:
+                    break;  // the leader holds it lagging or answers no_space
             }
         } else if (const auto* c = std::get_if<proto::Capacity>(&report.body)) {
             const auto* known = _inventory->server(report.server_id);
@@ -457,12 +599,18 @@ public:
                                     .failed = d.state == proto::DriveState::failed});
             }
             _inventory->set_server(std::move(s));
+            refresh_accepts(report.server_id);
         }
     }
 
     // Resends each volume's layout to members that have not reported it
     // applied, and to attachment servers while any group lags.
     auto tick(Time now) -> void {
+        if (!_started) {
+            _started = now;
+        }
+        finish_retiring();
+        schedule(now);
         for (auto& [id, rec] : _volumes) {
             if (complete(rec, rec.layout.epoch)) {
                 continue;
@@ -516,6 +664,41 @@ public:
                    a.generation == generation;
         });
     }
+    // Requirement 10.6: no replica on the server, in a layout or leaving.
+    [[nodiscard]] auto drained(std::uint64_t server) const -> bool {
+        return std::ranges::none_of(_volumes, [&](const auto& kv) {
+            const auto& rec = kv.second;
+            return is_member(rec, server) ||
+                   std::ranges::any_of(rec.retiring, [&](const Retiring& r) {
+                       return r.member.server_id == server;
+                   });
+        });
+    }
+    [[nodiscard]] auto server_health(std::uint64_t server, Time now) const -> ServerHealth {
+        if (_lost.contains(server)) {
+            return ServerHealth::lost;
+        }
+        if (_draining.contains(server)) {
+            return ServerHealth::draining;
+        }
+        const auto it = _heard.find(server);
+        const auto since = it != _heard.end() ? it->second : _started.value_or(now);
+        return now - since >= _options.silent_after ? ServerHealth::unreachable_from_controller
+                                                    : ServerHealth::ok;
+    }
+    // Rebuilds under way: replicas leaving for replacements not yet in sync.
+    [[nodiscard]] auto rebuilding() const -> std::size_t {
+        std::size_t n = 0;
+        for (const auto& [_, rec] : _volumes) {
+            n += rec.retiring.size();
+        }
+        return n;
+    }
+    // Why the last tick() moved each member it moved, by (group, server).
+    [[nodiscard]] auto last_moves() const
+        -> const std::map<std::pair<std::uint64_t, std::uint64_t>, MoveReason>& {
+        return _last_moves;
+    }
     [[nodiscard]] auto lineage_erased(std::uint64_t lineage) const -> bool {
         return std::ranges::binary_search(_erased, lineage);
     }
@@ -535,6 +718,8 @@ public:
             s.volumes.push_back(rec);
         }
         s.erased = _erased;
+        s.draining.assign(_draining.begin(), _draining.end());
+        s.lost.assign(_lost.begin(), _lost.end());
         return s;
     }
 
@@ -543,20 +728,45 @@ public:
     // member has reported applied since.
     auto restore(const ControllerState& s) -> void {
         for (const auto& [_, rec] : _volumes) {
-            _inventory->release(placement_of(rec));
+            release_all(rec);
         }
         for (const auto& [_, p] : _pending_new) {
             _inventory->release(p);
         }
+        for (const auto& [_, c] : _pending_change) {
+            _inventory->release(c.reserved);
+            _inventory->reserve(c.released);
+            for (const auto& r : c.retiring) {
+                _inventory->release_column(r.member.server_id, r.member.drive, r.column);
+            }
+        }
         _volumes.clear();
         _pending_new.clear();
+        _pending_change.clear();
         _proposed.clear();
         _published.clear();
+        _requested.clear();
         for (const auto& rec : s.volumes) {
             _volumes[rec.layout.volume_id] = rec;
-            _inventory->reserve(placement_of(rec));
+            reserve_all(rec);
         }
         _erased = s.erased;
+        const auto old = _draining;
+        const auto old_lost = _lost;
+        _draining = {s.draining.begin(), s.draining.end()};
+        _lost = {s.lost.begin(), s.lost.end()};
+        for (const auto id : old) {
+            refresh_accepts(id);
+        }
+        for (const auto id : old_lost) {
+            refresh_accepts(id);
+        }
+        for (const auto id : _draining) {
+            refresh_accepts(id);
+        }
+        for (const auto id : _lost) {
+            refresh_accepts(id);
+        }
     }
 
     // A stripe group's ID: unique per volume and group index (G <= 64).
@@ -566,6 +776,319 @@ public:
     }
 
 private:
+    struct ColumnHold {
+        MemberPlacement member;
+        std::uint64_t column{0};
+    };
+    // What a proposed change did to the inventory, undone if abandoned.
+    struct PendingChange {
+        Placement released;
+        Placement reserved;
+        std::vector<ColumnHold> retiring;
+    };
+    struct MemberStatus {
+        std::uint64_t epoch{0};
+        proto::GroupMemberState state{proto::GroupMemberState::follower};
+        bool lagging{false};
+    };
+    using MemberKey = std::pair<std::uint64_t, std::uint64_t>;  // (group, server)
+
+    [[nodiscard]] auto server_decision(Decision::Kind kind, std::uint64_t server, Time now)
+        -> std::expected<void, Error> {
+        (void)now;
+        if (server == 0 || _inventory->server(server) == nullptr) {
+            return std::unexpected(Error::unknown_server);
+        }
+        Decision d;
+        d.kind = kind;
+        d.server_id = server;
+        _transport->propose(d);
+        return {};
+    }
+
+    auto refresh_accepts(std::uint64_t server) -> void {
+        const auto* known = _inventory->server(server);
+        if (known == nullptr) {
+            return;
+        }
+        const bool accepts = !_draining.contains(server) && !_lost.contains(server);
+        if (known->accepts != accepts) {
+            auto s = *known;
+            s.accepts = accepts;
+            _inventory->set_server(std::move(s));
+        }
+    }
+
+    auto forget(const MemberKey& key) -> void {
+        _failed.erase(key);
+        _lagging_since.erase(key);
+        _requested.erase(key);
+        _status.erase(key);
+    }
+
+    [[nodiscard]] static auto is_member(const proto::VolumeLayout& l, std::uint64_t group,
+                                        std::uint64_t server) -> bool {
+        return std::ranges::any_of(l.groups, [&](const auto& g) {
+            return g.group_id == group &&
+                   std::ranges::find(g.members, server, &proto::LayoutMember::server_id) !=
+                       g.members.end();
+        });
+    }
+
+    auto reserve_all(const VolumeRecord& rec) -> void {
+        _inventory->reserve(placement_of(rec));
+        const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+        for (const auto& r : rec.retiring) {
+            if (r.member.kind != proto::MemberKind::witness) {
+                _inventory->reserve_column(r.member.server_id, r.member.drive, column);
+            }
+        }
+    }
+    auto release_all(const VolumeRecord& rec) -> void {
+        _inventory->release(placement_of(rec));
+        const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+        for (const auto& r : rec.retiring) {
+            if (r.member.kind != proto::MemberKind::witness) {
+                _inventory->release_column(r.member.server_id, r.member.drive, column);
+            }
+        }
+    }
+
+    // In sync as the member's own status says, with no fault against it.
+    [[nodiscard]] auto in_sync(std::uint64_t group, std::uint64_t server) const -> bool {
+        const MemberKey key{group, server};
+        const auto it = _status.find(key);
+        if (it == _status.end() || it->second.lagging || _failed.contains(key) ||
+            _lagging_since.contains(key) || _lost.contains(server)) {
+            return false;
+        }
+        return it->second.state == proto::GroupMemberState::leader ||
+               it->second.state == proto::GroupMemberState::follower;
+    }
+
+    [[nodiscard]] auto in_sync_data(const proto::StripeGroup& g) const -> std::size_t {
+        return static_cast<std::size_t>(std::ranges::count_if(g.members, [&](const auto& m) {
+            return m.kind != proto::MemberKind::witness && in_sync(g.group_id, m.server_id);
+        }));
+    }
+
+    // A replica leaves the reservations once every member of its group,
+    // its replacement among them, reports itself in sync at or past the
+    // layout that replaced it (a replacement that was itself replaced
+    // hands the wait on to the next one).
+    auto finish_retiring() -> void {
+        for (auto& [_, rec] : _volumes) {
+            const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+            std::erase_if(rec.retiring, [&](const Retiring& r) {
+                if (r.group >= rec.layout.groups.size()) {
+                    return false;
+                }
+                const auto& g = rec.layout.groups[r.group];
+                const bool done = std::ranges::all_of(g.members, [&](const auto& m) {
+                    const auto it = _status.find({g.group_id, m.server_id});
+                    return it != _status.end() && it->second.epoch >= r.epoch &&
+                           in_sync(g.group_id, m.server_id);
+                });
+                if (done && r.member.kind != proto::MemberKind::witness) {
+                    _inventory->release_column(r.member.server_id, r.member.drive, column);
+                }
+                return done;
+            });
+        }
+    }
+
+    [[nodiscard]] auto move_reason(
+        const VolumeRecord& rec, const proto::StripeGroup& g, const proto::LayoutMember& m,
+        Time now, bool busy, std::set<std::pair<std::uint64_t, std::uint8_t>>& full_taken) const
+        -> std::optional<MoveReason> {
+        const MemberKey key{g.group_id, m.server_id};
+        const bool data = m.kind != proto::MemberKind::witness;
+        const auto* server = _inventory->server(m.server_id);
+        const StorageDrive* drive = nullptr;
+        if (server != nullptr && data) {
+            const auto it = std::ranges::find(server->drives, m.drive, &StorageDrive::index);
+            drive = it == server->drives.end() ? nullptr : &*it;
+        }
+        if (_failed.contains(key) || (drive != nullptr && drive->failed)) {
+            return MoveReason::store_failed;
+        }
+        if (_lost.contains(m.server_id)) {
+            return MoveReason::server_lost;
+        }
+        if (const auto it = _lagging_since.find(key);
+            it != _lagging_since.end() &&
+            now - it->second >= Time{std::uint64_t{rec.layout.timings.resync_window_s} * 1000}) {
+            return MoveReason::lagging;
+        }
+        if (busy) {
+            return std::nullopt;  // one discretionary move per group at a time
+        }
+        if (_draining.contains(m.server_id)) {
+            return MoveReason::drain;
+        }
+        if (_requested.contains(key)) {
+            return MoveReason::requested;
+        }
+        if (drive != nullptr &&
+            drive_state(*drive, _inventory->pool()) == proto::DriveState::full &&
+            full_taken.insert({m.server_id, m.drive}).second) {
+            return MoveReason::drive_full;  // one group at a time off a full drive
+        }
+        return std::nullopt;
+    }
+
+    // Requirement 10.3: picks this tick's replacements, fewest in-sync
+    // data replicas first, within each server's rebuild allowance, and
+    // proposes one layout per volume that carries them.
+    auto schedule(Time now) -> void {
+        _last_moves.clear();
+        std::map<std::uint64_t, std::size_t> load;
+        std::set<std::pair<std::uint64_t, std::uint8_t>> full_taken;
+        for (const auto& [_, rec] : _volumes) {
+            for (const auto& r : rec.retiring) {
+                ++load[r.replacement];
+                ++load[r.source];
+                full_taken.insert({r.member.server_id, r.member.drive});
+            }
+        }
+        struct Candidate {
+            std::size_t in_sync{0};
+            std::uint64_t volume{0};
+            std::size_t group{0};
+            std::uint64_t server{0};
+            MoveReason why{MoveReason::requested};
+        };
+        std::vector<Candidate> candidates;
+        for (const auto& [id, rec] : _volumes) {
+            if (_proposed.contains(id)) {
+                continue;
+            }
+            for (std::size_t gi = 0; gi < rec.layout.groups.size(); ++gi) {
+                const auto& g = rec.layout.groups[gi];
+                const bool busy = std::ranges::any_of(
+                    rec.retiring, [&](const Retiring& r) { return r.group == gi; });
+                for (const auto& m : g.members) {
+                    if (const auto why = move_reason(rec, g, m, now, busy, full_taken)) {
+                        candidates.push_back({in_sync_data(g), id, gi, m.server_id, *why});
+                    }
+                }
+            }
+        }
+        std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+            return std::tie(a.in_sync, a.volume, a.group, a.server) <
+                   std::tie(b.in_sync, b.volume, b.group, b.server);
+        });
+
+        struct Work {
+            VolumeRecord next;
+            std::set<std::size_t> touched;
+            std::vector<Retiring> retiring;
+            std::vector<ColumnHold> holds;  // targets reserved while choosing
+        };
+        std::map<std::uint64_t, Work> work;
+        for (const auto& c : candidates) {
+            const auto& rec = _volumes.at(c.volume);
+            auto [wit, fresh] = work.try_emplace(c.volume);
+            auto& w = wit->second;
+            if (fresh) {
+                w.next = rec;
+                ++w.next.layout.epoch;
+            }
+            if (w.touched.contains(c.group)) {
+                continue;
+            }
+            auto& g = w.next.layout.groups[c.group];
+            const auto mit =
+                std::ranges::find(g.members, c.server, &proto::LayoutMember::server_id);
+            const auto m = *mit;
+            // The source: the preferred leader when it is in sync and
+            // stays, else the first in-sync data replica that stays.
+            std::optional<std::uint64_t> source;
+            const auto leader = w.next.leaders[c.group];
+            if (leader != c.server && in_sync(g.group_id, leader)) {
+                source = leader;
+            } else {
+                for (const auto& o : g.members) {
+                    if (o.server_id != c.server && o.kind != proto::MemberKind::witness &&
+                        in_sync(g.group_id, o.server_id)) {
+                        source = o.server_id;
+                        break;
+                    }
+                }
+            }
+            if (!source || load[*source] >= _options.max_rebuilds_per_server) {
+                continue;  // nothing to rebuild from (9.8), or the source is busy
+            }
+            std::set<std::uint64_t> exclude{c.server};
+            for (const auto& [server, n] : load) {
+                if (n >= _options.max_rebuilds_per_server) {
+                    exclude.insert(server);
+                }
+            }
+            std::vector<std::uint64_t> keep;
+            for (const auto& o : g.members) {
+                if (o.server_id != c.server) {
+                    keep.push_back(o.server_id);
+                }
+            }
+            const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+            const auto kind = m.kind == proto::MemberKind::witness ? proto::MemberKind::witness
+                                                                   : proto::MemberKind::data;
+            const auto target = _inventory->place_member(keep, kind, column, exclude);
+            if (!target) {
+                continue;
+            }
+            if (kind == proto::MemberKind::data) {
+                _inventory->reserve_column(target->server_id, target->drive, column);
+                w.holds.push_back({*target, column});
+            }
+            const auto* ts = _inventory->server(target->server_id);
+            g.members.erase(mit);
+            g.members.push_back({target->server_id, ts->endpoint, ts->port, m.kind, target->drive});
+            std::ranges::sort(g.members, {}, &proto::LayoutMember::server_id);
+            if (leader == c.server) {
+                w.next.leaders[c.group] = *source;
+            }
+            w.retiring.push_back({static_cast<std::uint16_t>(c.group),
+                                  {m.server_id, kind, m.drive},
+                                  target->server_id,
+                                  *source,
+                                  w.next.layout.epoch});
+            w.touched.insert(c.group);
+            ++load[*source];
+            ++load[target->server_id];
+            _last_moves[{g.group_id, c.server}] = c.why;
+        }
+
+        for (auto& [id, w] : work) {
+            if (w.retiring.empty()) {
+                continue;
+            }
+            const auto& rec = _volumes.at(id);
+            for (const auto& h : w.holds) {
+                _inventory->release_column(h.member.server_id, h.member.drive, h.column);
+            }
+            PendingChange change;
+            change.released = placement_of(rec);
+            w.next.retiring.clear();
+            change.reserved = placement_of(w.next);
+            _inventory->release(change.released);
+            _inventory->reserve(change.reserved);
+            const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+            for (const auto& r : w.retiring) {
+                if (r.member.kind != proto::MemberKind::witness) {
+                    _inventory->reserve_column(r.member.server_id, r.member.drive, column);
+                    change.retiring.push_back({r.member, column});
+                }
+            }
+            _pending_change[id] = std::move(change);
+            auto d = layout_decision(rec, std::move(w.next.layout));
+            d.leaders = w.next.leaders;
+            d.retiring = std::move(w.retiring);
+            propose(d, now);
+        }
+    }
+
     [[nodiscard]] auto settled(std::uint64_t volume) -> std::expected<VolumeRecord*, Error> {
         const auto it = _volumes.find(volume);
         if (it == _volumes.end()) {
@@ -692,6 +1215,20 @@ private:
                 rec.next_generation = std::max(rec.next_generation, a.generation + 1);
             }
         }
+        // Members that left: their fault state goes with them.
+        for (const auto& g : rec.layout.groups) {
+            for (const auto& m : g.members) {
+                if (!is_member(next, g.group_id, m.server_id)) {
+                    forget({g.group_id, m.server_id});
+                }
+            }
+        }
+        if (d.leaders.size() == next.groups.size()) {
+            rec.leaders = d.leaders;
+        }
+        for (const auto& r : d.retiring) {
+            rec.retiring.push_back(r);
+        }
         rec.layout = next;
         if (d.grant) {
             _transport->send_volume_key(*d.grant);
@@ -707,7 +1244,7 @@ private:
         for (const auto server : recipients(it->second)) {
             _transport->send_volume_deleted(server, d.volume_id);
         }
-        _inventory->release(placement_of(it->second));
+        release_all(it->second);
         const auto lineage = it->second.layout.lineage_id;
         _volumes.erase(it);
         _published.erase(d.volume_id);
@@ -798,6 +1335,18 @@ private:
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> _applied;  // (group, server)
     std::map<std::uint64_t, Time> _published;
     std::optional<PlacementError> _last_placement_error;
+    std::map<std::uint64_t, PendingChange> _pending_change;
+    // Soft state from reports and operator requests, rebuilt after restore.
+    std::map<std::uint64_t, Time> _heard;
+    std::map<MemberKey, MemberStatus> _status;
+    std::set<MemberKey> _failed;
+    std::map<MemberKey, Time> _lagging_since;
+    std::set<MemberKey> _requested;
+    std::map<MemberKey, MoveReason> _last_moves;
+    std::optional<Time> _started;
+    // Committed.
+    std::set<std::uint64_t> _draining;
+    std::set<std::uint64_t> _lost;
 };
 
 }  // namespace kythira::khold::controller
