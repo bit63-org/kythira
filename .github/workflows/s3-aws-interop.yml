@@ -146,12 +146,15 @@ jobs:
       - name: Build s3_gateway_node
         run: cmake --build build -j"$(nproc)" --target s3_gateway_node
 
+      # Kept a week: the interop job waits for the environment's reviewer,
+      # and an approval given after the binary expired fails the run at
+      # its download (run 49386436708, approved 25 h after its build).
       - name: Upload s3_gateway_node
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: s3-gateway-node-interop
           path: build/s3_gateway_node
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   interop:
