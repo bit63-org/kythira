@@ -341,6 +341,11 @@ auto cmd_layout(const Args& a) -> int {
     for (std::size_t g = 0; g < width; ++g) {
         l.groups.push_back({first + g, members});
     }
+    for (const auto& s : a.all("gateway")) {  // ID=HOST: a split layout
+        const auto m = parse_member(s, port);
+        l.gateways.push_back({m.server_id, m.endpoint, m.port});
+    }
+    std::ranges::sort(l.gateways, {}, &proto::LayoutGateway::server_id);
     for (const auto& s : a.all("attach")) {  // ID=SERVER:GENERATION
         const auto eq = s.find('=');
         const auto colon = s.find(':', eq);
@@ -368,10 +373,17 @@ auto cmd_layout(const Args& a) -> int {
         }
         write_atomic(p, *frame);
     };
+    std::vector<std::uint64_t> recipients;
     for (const auto& m : members) {
-        const auto dir = out / std::to_string(m.server_id);
+        recipients.push_back(m.server_id);
+    }
+    for (const auto& g : l.gateways) {
+        recipients.push_back(g.server_id);
+    }
+    for (const auto server : recipients) {
+        const auto dir = out / std::to_string(server);
         std::filesystem::create_directories(dir);
-        write_for(m.server_id, dir / name);
+        write_for(server, dir / name);
     }
     // The initiator's copy names the attached server (a layout must name
     // some server); it only reads the geometry and members from it.
@@ -380,6 +392,9 @@ auto cmd_layout(const Args& a) -> int {
     std::string who;
     for (const auto& m : members) {
         who += " " + std::to_string(m.server_id) + "@" + address_of(m.endpoint).to_string();
+    }
+    for (const auto& g : l.gateways) {
+        who += " gateway " + std::to_string(g.server_id) + "@" + address_of(g.endpoint).to_string();
     }
     std::cout << "layout: volume " << l.volume_id << " epoch " << l.epoch << " width " << width
               << " members" << who << "\n";
@@ -459,7 +474,12 @@ class Initiator {
 public:
     Initiator(const proto::VolumeLayout& l, ssl::context& ctx, const LoadOptions& o, Stats& st)
         : _l{l}, _ctx{&ctx}, _o{o}, _st{&st} {
-        for (const auto& g : l.groups) {
+        // A split layout's initiators talk to its gateways only, which
+        // answer "no leader known" rather than redirect (Requirement 14.3).
+        for (const auto& g : l.gateways) {
+            _where[g.server_id] = {address_of(g.endpoint), g.port};
+        }
+        for (const auto& g : _where.empty() ? l.groups : std::vector<proto::StripeGroup>{}) {
             for (const auto& m : g.members) {
                 if (m.kind == proto::MemberKind::data) {
                     _where[m.server_id] = {address_of(m.endpoint), m.port};
@@ -728,7 +748,8 @@ auto usage() -> const char* {
            "  pki-issue --dir DIR --name NAME --server ID [--dns NAME]... [--ip ADDR|HOST]...\n"
            "  layout    --key SEEDFILE [--key-id N] --volume ID [--epoch N] --capacity-blocks N\n"
            "            [--width N] [--stripe-unit BYTES] [--port 7460]\n"
-           "            --member ID=HOST[:data|witness|learner]... [--attach ID=SERVER:GEN]...\n"
+           "            --member ID=HOST[:data|witness|learner]... [--gateway ID=HOST]...\n"
+           "            [--attach ID=SERVER:GEN]...\n"
            "            --out DIR       writes DIR/<server>/<volume>.vlay and DIR/initiator.vlay\n"
            "  load      --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
            "            --generation N [--blocks N] [--io-blocks 8] [--rounds 1] [--threads 4]\n"

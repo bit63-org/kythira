@@ -14,8 +14,12 @@
 //     taken from KYTHIRA_KHOLD_LAYOUT_DIR every KYTHIRA_KHOLD_LAYOUT_SCAN_MS,
 //     reports written to KYTHIRA_KHOLD_REPORT_DIR (file_contract.hpp);
 //   - the hold v2 listener (hold_listener.hpp) on KYTHIRA_KHOLD_BIND and
-//     KYTHIRA_KHOLD_PORT, for the `gateway` role;
-//   - the peer service (peer_https.hpp) on KYTHIRA_KHOLD_PORT +
+//     KYTHIRA_KHOLD_PORT, on every node: initiators reach the leaders of a
+//     co-located layout there, and gateways the members of a split one;
+//   - for the `gateway` role, the forward link (forward_link.hpp): in a
+//     layout that names this node as a gateway, parts for groups it does
+//     not host go to their leaders (task 14);
+//   - for the `data` role, the peer service (peer_https.hpp) on KYTHIRA_KHOLD_PORT +
 //     KYTHIRA_KHOLD_PEER_PORT_OFFSET, and the peer link dialling other
 //     members at their layout port plus the same offset;
 //   - Raft: a member's URL is its layout endpoint at this node's Raft port
@@ -37,6 +41,7 @@
 #include <kythira/khold/file_layer.hpp>
 #include <kythira/khold/node/ed25519.hpp>
 #include <kythira/khold/node/file_contract.hpp>
+#include <kythira/khold/node/forward_link.hpp>
 #include <kythira/khold/node/hold_listener.hpp>
 #include <kythira/khold/node/peer_https.hpp>
 #include <kythira/khold/node/server.hpp>
@@ -233,10 +238,8 @@ inline auto flag(std::string_view name, std::string_view text) -> bool {
             }
         }
     }
-    if (!o.data) {
-        throw std::invalid_argument(
-            "KYTHIRA_KHOLD_ROLES: gateway-only nodes (the split layout) arrive with task 14; "
-            "every node needs the data role for now");
+    if (!o.data && !o.gateway) {
+        throw std::invalid_argument("KYTHIRA_KHOLD_ROLES: name gateway, data or both");
     }
     if (const auto v = env("KYTHIRA_KHOLD_DRIVES")) {
         for (const auto& d : detail::split(*v, ',')) {
@@ -412,6 +415,19 @@ public:
             std::filesystem::remove_all(raft_dir / kn::group_dir_name(group), ec);
         };
         so.peers = std::move(peers);
+        so.data_role = _opt.data;
+        so.gateway_role = _opt.gateway;
+        if (_opt.gateway) {
+            // Split layouts (task 14): parts for groups this node does not
+            // host go to their leaders over internal gateway sessions.
+            kn::ForwardLinkOptions fo;
+            fo.cert_path = node.tls_cert;
+            fo.key_path = node.tls_key;
+            fo.ca_path = node.tls_ca;
+            fo.plaintext = node.insecure_plaintext;
+            _forward_link = std::make_shared<kn::ForwardLink>(fo);
+            so.forward = _forward_link->forward();
+        }
         if (!_opt.scrub) {
             so.scrub.reset();
         }
@@ -436,32 +452,38 @@ public:
             return;
         }
         _server->start();
-        kn::PeerServiceOptions ps;
-        ps.server.bind_address = _opt.bind;
-        ps.server.port = static_cast<std::uint16_t>(_opt.port + _opt.peer_port_offset);
-        ps.server.insecure_plaintext = _plaintext;
-        ps.server.tls_cert_path = _tls.cert;
-        ps.server.tls_key_path = _tls.key;
-        ps.server.client_ca_path = _tls.ca;
-        ps.server.max_body_bytes = std::uint64_t{8} << 20U;
-        _peer_service = std::make_unique<kn::PeerService>(
-            ps, [server = _server.get()](std::uint64_t from, std::vector<std::byte> req,
-                                         std::function<void(std::vector<std::byte>)> done) {
-                server->peer_request(from, std::move(req), std::move(done));
-            });
-        _peer_service->start();
-        if (_opt.gateway) {
-            kn::HoldListenerOptions lo;
-            lo.bind = _opt.bind;
-            lo.port = _opt.port;
-            lo.plaintext = _plaintext;
-            lo.cert_path = _tls.cert;
-            lo.key_path = _tls.key;
-            lo.ca_path = _tls.ca;
-            _sink = std::make_shared<server_sink<server_type>>(*_server);
-            _listener = std::make_unique<kn::HoldListener>(lo, _sink);
-            _listener->start();
+        if (_opt.data) {
+            // Peer RPC (probes, copies, suspect relays) is between members.
+            kn::PeerServiceOptions ps;
+            ps.server.bind_address = _opt.bind;
+            ps.server.port = static_cast<std::uint16_t>(_opt.port + _opt.peer_port_offset);
+            ps.server.insecure_plaintext = _plaintext;
+            ps.server.tls_cert_path = _tls.cert;
+            ps.server.tls_key_path = _tls.key;
+            ps.server.client_ca_path = _tls.ca;
+            ps.server.max_body_bytes = std::uint64_t{8} << 20U;
+            _peer_service = std::make_unique<kn::PeerService>(
+                ps, [server = _server.get()](std::uint64_t from, std::vector<std::byte> req,
+                                             std::function<void(std::vector<std::byte>)> done) {
+                    server->peer_request(from, std::move(req), std::move(done));
+                });
+            _peer_service->start();
         }
+        // Every node listens for hold v2: initiators and gateways reach the
+        // leaders of a co-located layout, and gateways reach the members of
+        // a split one, on the same port. The gateway role decides what the
+        // node serves beyond its own groups (forwarding), not whether it
+        // listens.
+        kn::HoldListenerOptions lo;
+        lo.bind = _opt.bind;
+        lo.port = _opt.port;
+        lo.plaintext = _plaintext;
+        lo.cert_path = _tls.cert;
+        lo.key_path = _tls.key;
+        lo.ca_path = _tls.ca;
+        _sink = std::make_shared<server_sink<server_type>>(*_server);
+        _listener = std::make_unique<kn::HoldListener>(lo, _sink);
+        _listener->start();
         _scanning = true;
         _scanner = std::thread([this] { scan_loop(); });
     }
@@ -483,11 +505,15 @@ public:
             _server->stop();
             _server.reset();
         }
+        if (_forward_link) {
+            _forward_link->stop();  // after the server: its groups hold the link
+            _forward_link.reset();
+        }
     }
 
     [[nodiscard]] auto health() const -> sn::module_health override {
         sn::module_health h;
-        h.roles = _opt.gateway ? "gateway,data" : "data";
+        h.roles = _opt.gateway && _opt.data ? "gateway,data" : (_opt.gateway ? "gateway" : "data");
         if (!_server) {
             h.detail = "not started";
             return h;
@@ -518,6 +544,11 @@ public:
             {"khold_scrub_found_total", static_cast<double>(s.scrub_found), {}},
             {"khold_store_failures_total", static_cast<double>(s.store_failed), {}},
             {"khold_sessions", static_cast<double>(s.sessions), {}},
+            {"khold_forward_groups", static_cast<double>(s.forward_groups), {}},
+            {"khold_forwarded_total", static_cast<double>(s.forwarded), {}},
+            {"khold_forward_redirects_total", static_cast<double>(s.forward_redirects), {}},
+            {"khold_forward_failovers_total", static_cast<double>(s.forward_failovers), {}},
+            {"khold_forward_gave_up_total", static_cast<double>(s.forward_gave_up), {}},
         };
         if (_inbox) {
             const std::lock_guard lock{_scan_mu};
@@ -628,6 +659,9 @@ private:
             if (_peer_service) {
                 _peer_service->reload_tls();
             }
+            if (_forward_link) {
+                _forward_link->reload_tls();
+            }
         } catch (const std::exception&) {
             // The old certificate stays; the next SIGHUP tries again.
         }
@@ -651,6 +685,7 @@ private:
     std::unique_ptr<kn::PeerService> _peer_service;
     std::shared_ptr<server_sink<server_type>> _sink;
     std::unique_ptr<kn::HoldListener> _listener;
+    std::shared_ptr<kn::ForwardLink> _forward_link;
     std::atomic<bool> _scanning{false};
     std::thread _scanner;
 };

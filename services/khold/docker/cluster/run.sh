@@ -5,18 +5,21 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR
+#   run.sh BIN_DIR [colocated|split]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
-# one volume of two stripe groups; khold_testctl, in a fourth container,
+# one volume of two stripe groups; khold_testctl, in another container,
 # plays the controller (signs the layouts ak-khold would deliver) and the
-# initiator. The scenario:
+# initiator. Co-located (the default) the initiator talks to the group
+# leaders; split (task 14, Requirement 14.3) the members run the data role
+# only, khold-4 runs the gateway role only, the layout names it as the
+# volume's gateway, and the initiator talks to it alone. The scenario:
 #
 #   1. writes the volume's first 64 MiB and reads it back;
-#   2. writes and reads it again while each data member in turn is
-#      SIGKILLed and started again, then the witness;
-#   3. reads everything back once all three are up.
+#   2. writes and reads it again while each node in turn is SIGKILLed
+#      and started again;
+#   3. reads everything back once all are up.
 #
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
@@ -34,7 +37,13 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split]}" && pwd)
+mode=${2:-colocated}
+case "$mode" in
+    colocated) nodes=(1 2 3); member_roles=gateway,data ;;
+    split) nodes=(1 2 3 4); member_roles=data ;;
+    *) echo "run.sh: mode must be colocated or split" >&2; exit 2 ;;
+esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
 image=${KHOLD_CLUSTER_IMAGE:-docker.io/library/ubuntu:24.04}
 prefix=${KHOLD_CLUSTER_PREFIX:-khold}
@@ -51,24 +60,26 @@ log() { printf '%s run.sh: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 cleanup() {
     local rc=$?
     if ((rc != 0)); then
-        for n in 1 2 3; do
+        for n in "${nodes[@]}"; do
             log "---- ${prefix}-$n log (last 60 lines)"
             "$runtime" logs "${prefix}-$n" 2>&1 | tail -n 60 || true
         done
     fi
-    "$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-load" >/dev/null 2>&1 || true
+    "$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
+        >/dev/null 2>&1 || true
     "$runtime" network rm "$net" >/dev/null 2>&1 || true
     rm -rf "$work" 2>/dev/null || true
     exit "$rc"
 }
 trap cleanup EXIT
 
-"$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-load" >/dev/null 2>&1 || true
+"$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
+    >/dev/null 2>&1 || true
 "$runtime" network rm "$net" >/dev/null 2>&1 || true
 
 # Shared with the containers, which run as another uid: world-writable
 # directories, world-readable files.
-mkdir -p "$work/pki" "$work/layouts/1" "$work/layouts/2" "$work/layouts/3"
+mkdir -p "$work/pki" "$work/layouts/1" "$work/layouts/2" "$work/layouts/3" "$work/layouts/4"
 chmod -R 0777 "$work"
 "$bin/khold_testctl" pki-ca --dir "$work/pki"
 "$bin/khold_testctl" pki-issue --dir "$work/pki" --name initiator --server "$initiator"
@@ -77,13 +88,20 @@ chmod -R a+rX "$work/pki"
 
 "$runtime" network create "$net" >/dev/null
 peers="1=${prefix}-1:7100,2=${prefix}-2:7100,3=${prefix}-3:7100"
+if [[ "$mode" == split ]]; then
+    peers+=",4=${prefix}-4:7100"
+fi
 
 start_node() {
-    local n=$1
+    local n=$1 roles=$member_roles
+    if ((n == 4)); then
+        roles=gateway
+    fi
     "$runtime" run -d --name "${prefix}-$n" --network "$net" --network-alias "${prefix}-$n" \
         --user "$uid:$uid" \
         -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
         -e KYTHIRA_SERVICES=khold \
+        -e KYTHIRA_KHOLD_ROLES="$roles" \
         -e KYTHIRA_NODE_ID="$n" \
         -e KYTHIRA_NODE_DATA_DIR=/tmp/khold \
         -e KYTHIRA_NODE_PEERS="$peers" \
@@ -119,18 +137,22 @@ if [[ -n "$missing" ]]; then
     exit 1
 fi
 
-log "starting ${prefix}-1..3 under $runtime"
-for n in 1 2 3; do
+log "starting ${prefix}-${nodes[0]}..${nodes[-1]} under $runtime ($mode)"
+for n in "${nodes[@]}"; do
     start_node "$n"
 done
-for n in 1 2 3; do
+for n in "${nodes[@]}"; do
     testctl pki-issue --dir /work/pki --name "node-$n" --server "$n" \
         --dns "${prefix}-$n" --dns localhost --ip "${prefix}-$n" --ip 127.0.0.1
 done
+gateways=()
+if [[ "$mode" == split ]]; then
+    gateways=(--gateway "4=${prefix}-4")
+fi
 testctl layout --key /work/pki/controller.seed --key-id 1 --volume "$volume" \
     --capacity-blocks 262144 --width 2 --stripe-unit 1048576 --port 7460 \
     --member "1=${prefix}-1" --member "2=${prefix}-2" --member "3=${prefix}-3:witness" \
-    --attach "$attachment=$initiator:1" --out /work/layouts
+    "${gateways[@]}" --attach "$attachment=$initiator:1" --out /work/layouts
 
 log "step 1: write and read back $blocks blocks"
 testctl load "${load_args[@]}" --rounds 1
@@ -139,7 +161,7 @@ log "step 2: the same under member restarts"
 "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
     -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
     "$image" /opt/khold/khold_testctl load "${load_args[@]}" --rounds 8 >/dev/null
-for n in 1 2 3; do
+for n in "${nodes[@]}"; do
     sleep 6
     log "SIGKILL ${prefix}-$n"
     "$runtime" kill "${prefix}-$n" >/dev/null
@@ -156,4 +178,4 @@ fi
 
 log "step 3: read everything back"
 testctl load "${load_args[@]}" --rounds 8 --mode read
-log "passed"
+log "passed ($mode)"

@@ -15,8 +15,9 @@
 #     no khold target or khold-module test exists with the switch off;
 #   - container jobs under rootful Docker and rootless Podman (CLAUDE.md,
 #     "Container runtime compatibility"): khold_node --self-test, then
-#     services/khold/docker/cluster/run.sh, a three-node cluster under
-#     load with every member killed and restarted (task 13).
+#     services/khold/docker/cluster/run.sh, a cluster under load with
+#     every node killed and restarted, co-located (task 13) and split
+#     with a gateway-only node (task 14).
 #
 # g++-13, not clang++-18 like the other module workflows: antikythera's
 # headers use std::expected, which libstdc++ 13 hides from Clang 18, so the
@@ -317,10 +318,17 @@ jobs:
 
       # Task 13: three khold_node containers and khold_testctl on one
       # network, wired by container name: load, a SIGKILL and restart of
-      # every member under load, then a full read-back.
-      - name: A three-node cluster under load (${{ matrix.runtime }})
+      # every node under load, then a full read-back.
+      - name: A co-located cluster under load (${{ matrix.runtime }})
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: |
           chmod +x bin/khold_node bin/khold_testctl
-          src/services/khold/docker/cluster/run.sh bin
+          src/services/khold/docker/cluster/run.sh bin colocated
+
+      # Task 14: the same with the data role alone on the members and a
+      # gateway-only node the initiator talks to.
+      - name: A split cluster under load (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: src/services/khold/docker/cluster/run.sh bin split

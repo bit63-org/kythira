@@ -381,6 +381,25 @@ spec.
     checks), route cache refreshed by `REDIRECT`s, layouts naming gateway
     endpoints, version 1 initiators served by translation
   - _Requirements: 14.1, 14.3-14.5_
+  - In progress. Done so far: `KYTHIRA_KHOLD_ROLES=gateway` nodes host
+    no replica and no Raft membership; for a volume whose layout names
+    them as a gateway they serve each group through a `ForwardGroup`
+    (`forward_group.hpp`), so admission, per-attachment QoS and fair
+    queueing apply as for local groups, and each part goes to the
+    group's leader over an internal hold v2 session with role `gateway`
+    (`node/forward_link.hpp`: TLS 1.3 with the node's certificate, the
+    member's certificate must name the server the layout lists, one
+    pipelined connection per member, volume and epoch). Leaders come from
+    a route cache that REDIRECTs naming data members of the group
+    refresh; a failed session or an answer naming no leader moves to the
+    next data member, and a part that runs out of tries answers
+    `not_leader` with no leader. Layer identity is the server URI in the
+    certificate checked against the layout's gateway list (members
+    refuse a gateway HELLO from any other server). Every node now listens
+    for hold v2 whatever its roles, since gateways reach data-only
+    members there. `khold_testctl layout --gateway` and the container
+    scenario's `split` mode. Left: version 1 initiators served by
+    translation.
 
 - [ ] 15. Migration tests: layouts and data role
   - Co-located → split → co-located with a stop and a reversal midway,

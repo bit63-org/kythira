@@ -28,7 +28,9 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -163,7 +165,7 @@ public:
     std::mutex mu;
     std::vector<proto::ReportBody> reports;
 
-    auto start(std::uint64_t id) -> server_t& {
+    auto start(std::uint64_t id, bool gateway_only = false) -> server_t& {
         raft_config_t cfg{.node_id = id,
                           .network_client = fabric_client{fabric, id},
                           .network_server = fabric_server{fabric, id},
@@ -188,6 +190,13 @@ public:
         o.probe_retry = 100ms;
         o.status_interval = 100ms;
         o.group.attempt_timeout = 500ms;
+        if (gateway_only) {
+            o.data_role = false;
+            o.forward = [this, id](const proto::LayoutMember& to, const proto::VolumeLayout& l,
+                                   const kh::Part& part, kh::ForwardDone done) {
+                forward(id, to, l, part, std::move(done));
+            };
+        }
         o.report = [this](proto::ReportBody b) {
             const std::lock_guard lock{mu};
             reports.push_back(std::move(b));
@@ -196,6 +205,74 @@ public:
         servers[id]->start();
         return *servers[id];
     }
+
+    // The gateway's internal session, in process: a fresh session on the
+    // target server per part, opened with HELLO (role gateway) as the
+    // daemon's forward link opens one per member and volume.
+    auto forward(std::uint64_t self, const proto::LayoutMember& to, const proto::VolumeLayout& l,
+                 const kh::Part& part, kh::ForwardDone done) -> void {
+        auto* target = to.server_id <= max_servers ? servers[to.server_id].get() : nullptr;
+        if (target == nullptr) {
+            done(std::unexpected(std::string("down")));
+            return;
+        }
+        const auto conn = ++next_conn;
+        struct State {
+            bool hello_done{false};
+            kh::ForwardDone done;
+        };
+        auto st = std::make_shared<State>(State{false, std::move(done)});
+        target->session_open(conn, self, [st, target, conn](std::vector<std::byte> bytes) {
+            const auto f = proto::decode_hold_v2_frame(bytes);
+            if (!st->hello_done) {
+                st->hello_done = true;
+                if (!f || f->header.status != proto::HoldV2Status::ok) {
+                    st->done(std::unexpected(std::string("hello refused")));
+                    target->session_close(conn);
+                }
+                return;
+            }
+            kh::ForwardAnswer a;
+            if (f) {
+                a.header = f->header;
+                if (const auto* r = std::get_if<proto::HoldV2Redirect>(&f->payload)) {
+                    a.redirect = *r;
+                }
+                if (const auto* d = std::get_if<proto::BlockData>(&f->payload)) {
+                    a.data.assign(d->data.begin(), d->data.end());
+                    for (std::size_t i = 0; i + 4 <= d->crcs.size(); i += 4) {
+                        std::uint32_t c32 = 0;
+                        for (std::size_t b = 0; b < 4; ++b) {
+                            c32 |= std::to_integer<std::uint32_t>(d->crcs[i + b]) << (8U * b);
+                        }
+                        a.crcs.push_back(c32);
+                    }
+                }
+            }
+            st->done(f ? kh::ForwardResult{std::move(a)}
+                       : kh::ForwardResult{std::unexpected(std::string("bad frame"))});
+            target->session_close(conn);
+        });
+        proto::HoldV2Frame hello;
+        hello.header.opcode = proto::HoldV2Opcode::hello;
+        hello.header.volume_id = l.volume_id;
+        hello.header.epoch = l.epoch;
+        hello.payload = proto::HoldV2Hello{proto::HoldV2Role::gateway};
+        target->session_frame(conn, *proto::encode_hold_v2_frame(hello), [] {});
+        proto::HoldV2Frame f;
+        f.header = part.header;
+        std::vector<std::byte> crcs;
+        for (const auto c : part.crcs) {
+            for (unsigned b = 0; b < 4; ++b) {
+                crcs.push_back(std::byte{static_cast<std::uint8_t>(c >> (8U * b))});
+            }
+        }
+        if (part.header.opcode == proto::HoldV2Opcode::write) {
+            f.payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = part.data};
+        }
+        target->session_frame(conn, *proto::encode_hold_v2_frame(f), [] {});
+    }
+    std::atomic<std::uint64_t> next_conn{1000};
 
     auto stop(std::uint64_t id) -> void {
         if (servers[id]) {
@@ -235,10 +312,10 @@ public:
             out += on(id, [&] {
                 std::string s = "server " + std::to_string(id) + ":";
                 auto l = servers[id]->local(group);
-                auto* n = servers[id]->raft().group_node(
-                    kythira::service_node::group_space::composite(
-                        kythira::service_node::module_numbers::khold)
-                        .to_host(group));
+                auto* n =
+                    servers[id]->raft().group_node(kythira::service_node::group_space::composite(
+                                                       kythira::service_node::module_numbers::khold)
+                                                       .to_host(group));
                 if (!l || n == nullptr) {
                     return s + " no group\n";
                 }
@@ -494,4 +571,126 @@ BOOST_AUTO_TEST_CASE(a_replacement_joins_as_a_learner_and_the_old_member_retires
             return l && l->group()->apply_mark() > kn::seed_index && l->group()->suspect().empty();
         });
     }));
+}
+
+// Task 14 (Requirements 14.3 and 14.4): a split layout. Server 4 holds no
+// replica and no Raft membership; the layout names it as the volume's
+// gateway, so it admits the attached initiator and forwards each part to
+// the group's leader over an internal gateway session, finding the
+// leader by REDIRECTs. Members refuse a gateway session from a server the
+// layout does not name.
+BOOST_AUTO_TEST_CASE(a_gateway_only_server_forwards_parts_to_the_leader) {
+    Cluster c;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.start(id);
+    }
+    c.start(4, true);
+    auto l = base_layout(1);
+    l.gateways = {{4, khold_test::endpoint(4), khold_test::port}};
+    for (std::uint64_t id = 1; id <= 4; ++id) {
+        c.send_layout(id, l);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    BOOST_REQUIRE(krg::wait_until([&] { return c.servers[4]->stats().forward_groups == 1U; }));
+    BOOST_TEST(c.servers[4]->hosted_groups().empty());
+    BOOST_TEST(c.servers[4]->stats().founded == 0U);
+
+    // The initiator's session on the gateway, as the attached server.
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<proto::HoldV2Frame> answers;
+    std::vector<std::vector<std::byte>> raw;
+    c.servers[4]->session_open(1, khold_test::attachment_server, [&](std::vector<std::byte> b) {
+        const std::lock_guard lock{mu};
+        raw.push_back(std::move(b));
+        answers.push_back(*proto::decode_hold_v2_frame(raw.back()));
+        cv.notify_all();
+    });
+    auto call = [&](proto::HoldV2Frame f) -> proto::HoldV2Frame {
+        std::unique_lock lock{mu};
+        const auto n = answers.size();
+        lock.unlock();
+        c.servers[4]->session_frame(1, *proto::encode_hold_v2_frame(f), [] {});
+        lock.lock();
+        BOOST_REQUIRE(cv.wait_for(lock, 10s, [&] { return answers.size() > n; }));
+        return answers.back();
+    };
+    proto::HoldV2Frame hello;
+    hello.header.opcode = proto::HoldV2Opcode::hello;
+    hello.header.volume_id = khold_test::volume_id;
+    hello.header.epoch = 1;
+    hello.header.attachment_id = khold_test::attachment_id;
+    hello.header.generation = khold_test::generation;
+    hello.payload = proto::HoldV2Hello{proto::HoldV2Role::initiator};
+    BOOST_REQUIRE((call(hello).header.status == proto::HoldV2Status::ok));
+
+    auto block = [&](proto::HoldV2Opcode op, std::uint64_t lba, std::vector<std::byte> data) {
+        proto::HoldV2Frame f;
+        f.header.opcode = op;
+        f.header.request_id = lba + 1;
+        f.header.volume_id = khold_test::volume_id;
+        f.header.epoch = 1;
+        f.header.attachment_id = khold_test::attachment_id;
+        f.header.generation = khold_test::generation;
+        f.header.group_id = group;
+        f.header.lba = lba;
+        f.header.blocks = 1;
+        std::vector<std::byte> crcs;
+        if (op == proto::HoldV2Opcode::write) {
+            const auto c32 = ak::crc32c::of(data);
+            for (unsigned b = 0; b < 4; ++b) {
+                crcs.push_back(std::byte{static_cast<std::uint8_t>(c32 >> (8U * b))});
+            }
+            f.payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = data};
+        }
+        return call(f);
+    };
+    // A fresh leader may still be settling: retry what says "shortly".
+    BOOST_REQUIRE(krg::wait_until([&] {
+        return block(proto::HoldV2Opcode::write, 5, std::vector<std::byte>(bs, std::byte{0x4D}))
+                   .header.status == proto::HoldV2Status::ok;
+    }));
+    proto::HoldV2Frame r;
+    BOOST_REQUIRE(krg::wait_until([&] {
+        r = block(proto::HoldV2Opcode::read, 5, {});
+        return r.header.status == proto::HoldV2Status::ok;
+    }));
+    const auto* d = std::get_if<proto::BlockData>(&r.payload);
+    BOOST_REQUIRE(d != nullptr);
+    BOOST_REQUIRE(d->data.size() == bs);
+    BOOST_TEST((d->data.front() == std::byte{0x4D} && d->data.back() == std::byte{0x4D}));
+    // The same block through the leader directly.
+    BOOST_REQUIRE(c.reads(5, std::byte{0x4D}, 1));
+    BOOST_TEST(c.servers[4]->stats().forwarded >= 2U);
+
+    // After the leader dies, the gateway finds the new one.
+    const auto old = *c.leader();
+    c.stop(old);
+    BOOST_REQUIRE(krg::wait_until(
+        [&] {
+            return block(proto::HoldV2Opcode::write, 6, std::vector<std::byte>(bs, std::byte{0x4E}))
+                       .header.status == proto::HoldV2Status::ok;
+        },
+        30s));
+    BOOST_TEST(c.servers[4]->stats().forward_failovers + c.servers[4]->stats().forward_redirects >=
+               1U);
+
+    // A server the layout does not name as a gateway is refused.
+    std::vector<std::byte> refused;
+    const auto other = old == 1 ? 2U : 1U;
+    c.servers[other]->session_open(77, 9, [&](std::vector<std::byte> b) {
+        const std::lock_guard lock{mu};
+        refused = std::move(b);
+        cv.notify_all();
+    });
+    proto::HoldV2Frame gh;
+    gh.header.opcode = proto::HoldV2Opcode::hello;
+    gh.header.volume_id = khold_test::volume_id;
+    gh.header.epoch = 1;
+    gh.payload = proto::HoldV2Hello{proto::HoldV2Role::gateway};
+    c.servers[other]->session_frame(77, *proto::encode_hold_v2_frame(gh), [] {});
+    std::unique_lock lock{mu};
+    BOOST_REQUIRE(cv.wait_for(lock, 5s, [&] { return !refused.empty(); }));
+    BOOST_TEST(
+        (proto::decode_hold_v2_frame(refused)->header.status == proto::HoldV2Status::bad_request));
 }
