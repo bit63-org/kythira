@@ -859,3 +859,26 @@ BOOST_AUTO_TEST_CASE(hold_to_khold_waits_for_the_hold_end, *boost::unit_test::ti
     BOOST_REQUIRE(gen.has_value());
     BOOST_CHECK_EQUAL(*gen, 4U);
 }
+
+// Task 32, Requirement 22.6: a host fault is the loss of the host's one
+// khold node, whatever its placement; an unknown host is refused.
+BOOST_AUTO_TEST_CASE(a_lost_host_loses_its_node, *boost::unit_test::timeout(30)) {
+    World w;
+    for (std::uint64_t id = 1; id <= 6; ++id) {
+        auto s = *w.inv.server(id);
+        s.host_id = 500 + id;
+        s.placement = id % 2 == 0 ? kc::NodePlacement::service_vm : kc::NodePlacement::linux_host;
+        BOOST_REQUIRE(w.inv.set_server(s));
+    }
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    const auto none = w.c.declare_host_lost(999, w.now);
+    BOOST_REQUIRE(!none.has_value());
+    BOOST_CHECK(none.error() == kc::Error::unknown_server);
+    BOOST_REQUIRE(w.c.declare_host_lost(504, w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(w.c.server_health(4, w.now) == kc::ServerHealth::lost);
+    BOOST_CHECK(w.c.server_health(3, w.now) == kc::ServerHealth::ok);
+    BOOST_CHECK(!w.inv.server(4)->accepts);
+}

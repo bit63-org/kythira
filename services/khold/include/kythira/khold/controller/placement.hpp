@@ -24,11 +24,18 @@
 //                grows until the leaders fit (no server leads more of a
 //                volume's groups than G over the number of servers asks),
 //                and a volume no G up to 64 fits is refused.
-//   members      data replicas, then the witness, on distinct servers and,
-//                where the inventory reports racks or power domains, in
-//                distinct ones (the witness never shares one with a data
-//                replica of its group); on a server, the drive with the
-//                least reserved; preferred leader first.
+//   members      data replicas, then the witness, on distinct physical
+//                hosts and, where the inventory reports racks or power
+//                domains, in distinct ones (the witness never shares one
+//                with a data replica of its group); among those, a spine
+//                no member uses yet is preferred; on a server, the drive
+//                with the least reserved; preferred leader first.
+//   hosts        a server is a khold node; the metal host it runs on
+//                (bare metal, a storage board or a service VM; task 32,
+//                Requirement 22) is its failure domain, with rack, spine
+//                and power taken from metal's records, never the VM's. A
+//                host carries at most one khold node: the inventory
+//                refuses a second server on a host that has one.
 //   space        a data replica reserves its column (C / G bytes) on its
 //                drive against capacity x the pool's overcommit ratio; a
 //                drive above the refusal watermark of physical use, or
@@ -65,12 +72,33 @@ struct StorageDrive {
     bool failed{false};
 };
 
+// Where a khold node runs (Requirement 22.1).
+enum class NodePlacement : std::uint8_t {
+    unreported,
+    linux_host,     // a `linux` host running the Kythira host image
+    storage_board,  // a storage board under helm (ak-khold)
+    service_vm,     // a khold service VM hull starts on a storage host
+};
+
+// Whether a service VM's host also runs EC2 tenants (Requirement 22.9).
+enum class HostSharing : std::uint8_t {
+    dedicated,
+    mixed,  // opted in, with the socket split
+};
+
 struct StorageServer {
     std::uint64_t server_id{0};
     proto::StorageEndpoint endpoint{};
     std::uint16_t port{0};
+    // The metal host the node runs on (0: not reported, the server is its
+    // own host). rack, spine and power come from metal's host and rack
+    // records for that host.
+    std::uint64_t host_id{0};
     std::uint32_t rack{0};   // 0: not reported
+    std::uint32_t spine{0};  // 0: not reported
     std::uint32_t power{0};  // 0: not reported
+    NodePlacement placement{NodePlacement::unreported};
+    HostSharing sharing{HostSharing::dedicated};
     std::uint32_t link_mbps{0};
     std::vector<StorageDrive> drives;  // ascending index
     bool accepts{true};                // false while draining or down
@@ -130,6 +158,10 @@ enum class PlacementError : std::uint8_t {
     insufficient_budget  // no width up to the maximum carries the limits (12.2)
 };
 
+enum class InventoryError : std::uint8_t {
+    host_taken,  // another khold node already runs on this host (22.3)
+};
+
 [[nodiscard]] constexpr auto to_string(PlacementError e) noexcept -> const char* {
     switch (e) {
         case PlacementError::bad_request:
@@ -170,10 +202,28 @@ class Inventory {
 public:
     explicit Inventory(PoolPolicy pool = {}, WidthPolicy width = {}) : _pool{pool}, _width{width} {}
 
-    auto set_server(StorageServer server) -> void {
+    // Adds or refreshes a server. Refused, changing nothing, when another
+    // server already runs on the same metal host (Requirement 22.3).
+    auto set_server(StorageServer server) -> std::expected<void, InventoryError> {
+        if (const auto other = on_host(server.host_id); other && *other != server.server_id) {
+            return std::unexpected(InventoryError::host_taken);
+        }
         std::ranges::sort(server.drives, {}, &StorageDrive::index);
         const auto id = server.server_id;
         _servers[id] = std::move(server);
+        return {};
+    }
+    // The server on a metal host, if any (host 0 names none).
+    [[nodiscard]] auto on_host(std::uint64_t host) const -> std::optional<std::uint64_t> {
+        if (host == 0) {
+            return std::nullopt;
+        }
+        for (const auto& [id, s] : _servers) {
+            if (s.host_id == host) {
+                return id;
+            }
+        }
+        return std::nullopt;
     }
     auto remove_server(std::uint64_t id) -> void { _servers.erase(id); }
     [[nodiscard]] auto server(std::uint64_t id) const -> const StorageServer* {
@@ -370,14 +420,25 @@ private:
     }
 
     // Distinct failure domains: two servers conflict when they are the
-    // same server or share a reported rack or power domain.
+    // same server, run on the same metal host, or share a reported rack or
+    // power domain.
     [[nodiscard]] auto conflicts(std::uint64_t a, std::uint64_t b) const -> bool {
         if (a == b) {
             return true;
         }
         const auto& x = _servers.at(a);
         const auto& y = _servers.at(b);
-        return (x.rack != 0 && x.rack == y.rack) || (x.power != 0 && x.power == y.power);
+        return (x.host_id != 0 && x.host_id == y.host_id) || (x.rack != 0 && x.rack == y.rack) ||
+               (x.power != 0 && x.power == y.power);
+    }
+
+    // Whether `a` shares a reported spine with any of `taken`.
+    [[nodiscard]] auto shares_spine(std::uint64_t a, const std::vector<std::uint64_t>& taken) const
+        -> bool {
+        const auto spine = _servers.at(a).spine;
+        return spine != 0 && std::ranges::any_of(taken, [&](std::uint64_t t) {
+                   return _servers.at(t).spine == spine;
+               });
     }
 
     [[nodiscard]] auto place_width(const VolumeRequest& req, std::uint16_t width,
@@ -445,11 +506,13 @@ private:
             return std::unexpected(PlacementError::no_space);
         }
         // The other data replicas, then the witnesses: on servers that do
-        // not conflict with any member chosen so far, least loaded first
-        // (fewest bytes reserved over all drives), then by server ID.
+        // not conflict with any member chosen so far, on a spine no member
+        // uses yet where one is left, least loaded first (fewest bytes
+        // reserved over all drives), then by server ID.
         auto pick = [&](bool data) -> std::optional<std::uint64_t> {
             std::optional<std::uint64_t> best;
             std::uint64_t best_load = 0;
+            bool best_shares = false;
             for (const auto& [id, s] : _servers) {
                 if (!s.accepts) {
                     continue;
@@ -467,9 +530,12 @@ private:
                         load += it->second;
                     }
                 }
-                if (!best || load < best_load) {
+                const bool shares = shares_spine(id, taken);
+                if (!best || (best_shares && !shares) ||
+                    (shares == best_shares && load < best_load)) {
                     best = id;
                     best_load = load;
+                    best_shares = shares;
                 }
             }
             return best;

@@ -598,4 +598,12 @@ spec.
   - **(antikythera)** `ak-khold` in a service VM over vsock (antikythera
     hull-host-agent task 12)
   - Dedicated-or-mixed flag and socket/IOMMU fields in the capacity report
+  - Done so far (controller library): servers carry the metal `host_id`,
+    spine, placement kind and dedicated/mixed flag; the inventory refuses
+    a second node on a host; members never share a host and prefer
+    distinct spines; `declare_host_lost`. Left: the node reporting
+    `host_id`, socket and IOMMU mode needs new fields in antikythera's
+    `Capacity` report (and a port `REF` bump); the self-test in the VM
+    and `ak-khold` over vsock are antikythera's; the bare metal <->
+    service VM migration tests wait for metal-host-lifecycle task 20
   - _Requirements: 22.1-22.9_

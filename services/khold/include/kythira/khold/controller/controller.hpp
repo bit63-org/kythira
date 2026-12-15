@@ -715,6 +715,18 @@ public:
         return server_decision(Decision::Kind::server_lost, server, now);
     }
 
+    // Requirement 22.6: a host fault loses every placement on the host,
+    // which is its one khold node (bare metal, board or service VM). A
+    // service VM restart is only a node restart and needs nothing here.
+    [[nodiscard]] auto declare_host_lost(std::uint64_t host, Time now)
+        -> std::expected<void, Error> {
+        const auto server = _inventory->on_host(host);
+        if (!server) {
+            return std::unexpected(Error::unknown_server);
+        }
+        return declare_lost(*server, now);
+    }
+
     // Requirement 10.5: moves one replica of a group to a server placement
     // picks, at the next tick() that has room for it.
     [[nodiscard]] auto move_replica(std::uint64_t volume, std::size_t group, std::uint64_t server)
@@ -840,7 +852,7 @@ public:
                                     .write_iops = d.write_iops,
                                     .failed = d.state == proto::DriveState::failed});
             }
-            _inventory->set_server(std::move(s));
+            (void)_inventory->set_server(std::move(s));  // same host as before
             refresh_accepts(report.server_id);
         }
     }
@@ -1068,7 +1080,7 @@ private:
         if (known->accepts != accepts) {
             auto s = *known;
             s.accepts = accepts;
-            _inventory->set_server(std::move(s));
+            (void)_inventory->set_server(std::move(s));  // same host as before
         }
     }
 
