@@ -120,6 +120,19 @@ The choices that keep it small:
   format") with a certificate that adds `:service:s3_storage` to the host
   URI.
 
+As built (task 19a): a layout change after enrollment is staged on the
+host record and applied when the host next enters `booting`. On a host
+in service it runs the `relayout` goal along the reprovision path, but
+its drain drains only the service VMs the change removes or takes a drive
+from; every other owning service is asked `absence`, whether it can do
+without the host for one reboot (Requirement 12.3), which is also where
+EC2 publishes a `system-reboot` event on a mixed host. Drives a change
+takes from a service VM are sanitized by hull in `drained`, before the
+boot that hands them on. The socket split is judged against the topology
+the host reports with its checks at every boot: NUMA nodes and their
+CPUs and memory, each physical core's threads, the node of each drive's
+PCIe function, and whether the IOMMU is strict.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come

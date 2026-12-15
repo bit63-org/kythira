@@ -70,6 +70,13 @@ kythira_metal_test(metal_service_link_test metal_service_link_test.cpp)
 set_tests_properties(metal_service_link_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 19a, Requirements 17.7, 17.8, 17.11 and 12.3: layout changes staged
+# and applied at the next boot, the relayout's partial drain and reboot
+# check, released drives sanitized, and the socket split.
+kythira_metal_test(metal_layout_change_test metal_layout_change_test.cpp)
+set_tests_properties(metal_layout_change_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

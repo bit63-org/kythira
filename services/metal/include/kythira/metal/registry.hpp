@@ -394,7 +394,7 @@ enum class event_kind : std::uint8_t {
 
 /// Where the operator asked a host to go (task 3); the workflow engine
 /// (task 4) drives it there. A goal ends when the host arrives: `ready ->
-/// in_service` for `in_service` and `reprovision`, `-> drained` for
+/// in_service` for `in_service`, `reprovision` and `relayout`, `-> drained` for
 /// `drained`, `-> retired` for any.
 enum class host_goal : std::uint8_t {
     none = 0,
@@ -402,6 +402,11 @@ enum class host_goal : std::uint8_t {
     reprovision,  ///< ReprovisionHost: drain, boot again, back to service
     drained,      ///< DrainHost
     retired,      ///< DeprovisionHost: drain, wipe, retire
+    /// UpdateHostLayout on a host in service (task 19, Requirement 17.7):
+    /// drain the service VMs the change takes from, check the others can
+    /// be absent, sanitize released drives, boot into the new layout and
+    /// return to service. Set only by the layout change itself.
+    relayout,
 };
 
 [[nodiscard]] constexpr auto to_string(host_goal g) noexcept -> std::string_view {
@@ -416,6 +421,8 @@ enum class host_goal : std::uint8_t {
             return "drained";
         case host_goal::retired:
             return "retired";
+        case host_goal::relayout:
+            return "relayout";
     }
     return "unknown";
 }
@@ -438,6 +445,8 @@ enum class host_goal : std::uint8_t {
         case host_goal::retired:
             // A lost host retires by RetireHost, a plain transition.
             return state != retired && state != lost;
+        case host_goal::relayout:
+            return false;  // UpdateHostLayout sets it, never SetGoal
     }
     return false;
 }
@@ -471,8 +480,11 @@ enum class step_kind : std::uint8_t {
     join,         ///< the owning service admits the host (task 11)
     drain,        ///< the owning service drains it (task 11)
     wipe,         ///< the boot node netboots the wipe image, which reports
+    /// hull sanitizes the drives a layout change released (task 19,
+    /// hull-host-agent Requirement 11.6); the layout agent reports.
+    sanitize,
 };
-inline constexpr std::uint8_t last_step_kind = static_cast<std::uint8_t>(step_kind::wipe);
+inline constexpr std::uint8_t last_step_kind = static_cast<std::uint8_t>(step_kind::sanitize);
 
 [[nodiscard]] constexpr auto to_string(step_kind k) noexcept -> std::string_view {
     switch (k) {
@@ -488,6 +500,8 @@ inline constexpr std::uint8_t last_step_kind = static_cast<std::uint8_t>(step_ki
             return "drain";
         case step_kind::wipe:
             return "wipe";
+        case step_kind::sanitize:
+            return "sanitize";
     }
     return "unknown";
 }
@@ -576,6 +590,20 @@ struct host_record {
     /// default). Set with a goal that leaves service.
     bool drain_force = false;
     std::int64_t drain_window_ms = 0;
+    /// A layout change made after enrollment (task 19, Requirement 17.7):
+    /// staged here, applied when the host next enters `booting`, so the
+    /// provisioning file of that boot carries it.
+    std::optional<service_layout> pending_layout;
+    /// The host's last reported topology (Requirement 17.11), and the
+    /// state entry it was reported in: a mixed host's checks need one from
+    /// the current boot.
+    std::optional<host_topology> topology;
+    std::uint64_t topology_entered = 0;
+
+    /// The layout the host runs from its next boot on.
+    [[nodiscard]] auto next_layout() const -> const service_layout& {
+        return pending_layout ? *pending_layout : layout;
+    }
 
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
 };
@@ -879,13 +907,24 @@ struct update_rack_command {
         -> bool = default;
 };
 
+/// The topology a host reports with its checks (task 19, Requirement
+/// 17.11). Reported during a checks step, a mixed host's topology that
+/// fails the socket split fails that step.
+struct report_topology_command {
+    std::uint64_t host_id = 0;
+    host_topology topology;
+
+    friend auto operator==(const report_topology_command&, const report_topology_command&)
+        -> bool = default;
+};
+
 using registry_operation =
     std::variant<register_host_command, update_host_command, transition_command,
                  set_certificate_command, put_image_command, delete_image_command,
                  put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
                  report_unclaimed_command, discard_unclaimed_command, set_goal_command,
                  open_window_command, begin_step_command, step_power_command, report_step_command,
-                 register_rack_command, update_rack_command>;
+                 register_rack_command, update_rack_command, report_topology_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -971,7 +1010,7 @@ inline auto get_step_kind(rc::reader& r) -> step_kind {
     return r.enumeration<step_kind>(1, last_step_kind);
 }
 inline auto get_goal(rc::reader& r) -> host_goal {
-    return r.enumeration<host_goal>(0, static_cast<std::uint8_t>(host_goal::retired));
+    return r.enumeration<host_goal>(0, static_cast<std::uint8_t>(host_goal::relayout));
 }
 
 /// The operation's kind byte and fields: the part a client token's digest
@@ -1073,6 +1112,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 if (c.power_domain) {
                     w.str(*c.power_domain);
                 }
+            } else if constexpr (std::is_same_v<T, report_topology_command>) {
+                w.u64(c.host_id);
+                put(w, c.topology);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -1247,6 +1289,12 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (r.boolean()) {
                 c.power_domain = r.str(registry_limits::name);
             }
+            return c;
+        }
+        case 19: {
+            report_topology_command c;
+            c.host_id = r.u64();
+            c.topology = get_topology(r);
             return c;
         }
         default:
@@ -1520,7 +1568,9 @@ private:
     /// rack section after the client tokens. Version 1 still restores.
     /// 3 added service layouts (task 18): each host's layout after its rack.
     /// 4 added drain options (task 11) after the layout.
-    static constexpr std::uint8_t snapshot_version = 4;
+    /// 5 added the staged layout and the reported topology (task 19) after
+    /// the drain options.
+    static constexpr std::uint8_t snapshot_version = 5;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -1645,27 +1695,37 @@ private:
         if (!h.rack.empty() && rack(h.rack) == nullptr) {
             return "no rack " + h.rack;
         }
-        if (auto f = layout_host_fault(h)) {
+        // The layout it runs from its next boot on: a staged change is
+        // judged against the class and role the host will boot with.
+        if (auto f = layout_host_fault(h, h.next_layout())) {
             return f;
         }
         return std::nullopt;
     }
 
     /// The rules a layout adds to the host that carries it (Requirement
-    /// 17.1-17.2, 17.5).
-    [[nodiscard]] static auto layout_host_fault(const host_record& h)
+    /// 17.1-17.2, 17.5, 17.11).
+    [[nodiscard]] static auto layout_host_fault(const host_record& h, const service_layout& l)
         -> std::optional<std::string> {
-        if (h.layout == service_layout{}) {
+        if (l == service_layout{}) {
             return std::nullopt;
         }
         if (h.cls != host_class::storage || h.role != host_role::vm_host) {
             return "only a storage vm_host carries a service layout";
         }
-        if (auto f = layout_fault(h.layout)) {
+        if (auto f = layout_fault(l)) {
             return f;
         }
-        if (h.layout.find(service_kind::s3_storage) != nullptr && h.identity.ek_hash.empty()) {
+        if (l.find(service_kind::s3_storage) != nullptr && h.identity.ek_hash.empty()) {
             return "an S3 service VM enrolls through the host's TPM, and this host has none";
+        }
+        // A mixed layout is judged against the last topology the host
+        // reported; with none yet, its first checks judge it (and fail a
+        // host that does not meet the split).
+        if (h.topology) {
+            if (auto f = socket_split_fault(l, *h.topology)) {
+                return "the socket split is not met: " + *f;
+            }
         }
         return std::nullopt;
     }
@@ -1796,15 +1856,41 @@ private:
             next.rack = *op.rack;
             changed.emplace_back("rack " + (next.rack.empty() ? "none" : next.rack));
         }
-        // Until the layout-change workflow (task 19) drains what a change
-        // takes away, a layout changes only where nothing runs it.
-        if (op.layout && *op.layout != cur.layout) {
-            if (!before_enrollment && cur.state != host_state::drained) {
-                return fail(registry_status::wrong_state,
-                            "a service layout changes only before enrollment or while drained");
+        // Before enrollment nothing runs the layout: it changes at once.
+        // After, the change is staged and applied at the next boot (task
+        // 19, Requirement 17.7); on a host in service that boot is the
+        // relayout goal's, which drains what the change takes from first.
+        // Asking for the layout the host runs drops a staged change.
+        if (op.layout && *op.layout != cur.next_layout()) {
+            if (before_enrollment) {
+                next.layout = *op.layout;
+                changed.emplace_back(layout_summary(next.layout));
+            } else {
+                const bool stageable =
+                    effective == host_state::in_service || effective == host_state::cordoned ||
+                    effective == host_state::draining || effective == host_state::drained;
+                if (!stageable) {
+                    return fail(registry_status::wrong_state,
+                                "a service layout changes before enrollment, in service, or "
+                                "on the way to or at drained; not while the host boots");
+                }
+                if (*op.layout == cur.layout) {
+                    next.pending_layout.reset();
+                    changed.emplace_back("staged layout dropped");
+                    if (next.goal == host_goal::relayout && cur.state == host_state::in_service) {
+                        next.goal = host_goal::none;
+                    }
+                } else {
+                    next.pending_layout = *op.layout;
+                    changed.emplace_back("staged " + layout_summary(*op.layout) +
+                                         " for the next boot");
+                    if (cur.state == host_state::in_service &&
+                        (cur.goal == host_goal::none || cur.goal == host_goal::in_service)) {
+                        next.goal = host_goal::relayout;
+                        changed.emplace_back("goal relayout");
+                    }
+                }
             }
-            next.layout = *op.layout;
-            changed.emplace_back(layout_summary(next.layout));
         }
         if (changed.empty()) {
             auto r = host_result(cur);
@@ -1894,9 +1980,20 @@ private:
                 h.pinned_pcrs = op.pinned_pcrs;
             }
         }
+        std::string applied;
+        if (op.to == host_state::booting && h.pending_layout) {
+            // The boot that carries the staged layout (Requirement 17.7):
+            // the provisioning file served for this state entry renders it.
+            h.layout = *h.pending_layout;
+            h.pending_layout.reset();
+            applied = "applied " + layout_summary(h.layout);
+        } else if (op.to == host_state::wiping || op.to == host_state::retired) {
+            h.pending_layout.reset();
+        }
         h.state = op.to;
         if ((from == host_state::ready && op.to == host_state::in_service &&
-             (h.goal == host_goal::in_service || h.goal == host_goal::reprovision)) ||
+             (h.goal == host_goal::in_service || h.goal == host_goal::reprovision ||
+              h.goal == host_goal::relayout)) ||
             (op.to == host_state::drained && h.goal == host_goal::drained) ||
             op.to == host_state::retired) {
             h.goal = host_goal::none;
@@ -1912,6 +2009,9 @@ private:
         if (enrolled) {
             detail +=
                 (detail.empty() ? "" : "; ") + std::string("certificate ") + op.certificate_serial;
+        }
+        if (!applied.empty()) {
+            detail += (detail.empty() ? "" : "; ") + applied;
         }
         append_event(h, c, event_kind::transition, from, op.to, std::move(detail));
         h.state_entered = h.events.size();
@@ -2167,12 +2267,55 @@ private:
             r.existing = true;
             return r;
         }
-        s.status = op.ok ? step_status::done : step_status::failed;
-        s.detail = op.detail;
+        bool ok = op.ok;
+        std::string detail = op.detail;
+        if (ok && s.kind == step_kind::checks && h.layout.mixed) {
+            // Requirement 17.11: a mixed host passes its checks only with
+            // a topology from this boot that meets the socket split.
+            if (!h.topology || h.topology_entered != h.state_entered) {
+                ok = false;
+                detail = "a mixed host reported no topology with its checks";
+            } else if (auto f = socket_split_fault(h.layout, *h.topology)) {
+                ok = false;
+                detail = "the socket split is not met: " + *f;
+            }
+        }
+        s.status = ok ? step_status::done : step_status::failed;
+        s.detail = std::move(detail);
         append_event(h, c, event_kind::step, h.state, h.state,
                      "step " + std::to_string(s.seq) + " " + std::string(to_string(s.kind)) +
-                         (op.ok ? " done" : " failed") +
-                         (op.detail.empty() ? std::string() : ": " + op.detail));
+                         (ok ? " done" : " failed") +
+                         (s.detail.empty() ? std::string() : ": " + s.detail));
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const report_topology_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (h.state == host_state::retired) {
+            return wrong_state_result(h, "a retired host reports nothing");
+        }
+        if (auto f = topology_fault(op.topology)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (h.topology == op.topology && h.topology_entered == h.state_entered) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        h.topology = op.topology;
+        h.topology_entered = h.state_entered;
+        std::string detail = "topology: " + std::to_string(op.topology.nodes.size()) +
+                             " NUMA nodes, IOMMU " +
+                             (op.topology.iommu_strict ? "strict" : "not strict");
+        if (auto f = socket_split_fault(h.layout, op.topology)) {
+            detail += "; the socket split is not met: " + *f;
+        }
+        append_event(h, c, event_kind::updated, h.state, h.state, std::move(detail));
         return host_result(h);
     }
 
@@ -2482,6 +2625,15 @@ private:
         w.str(h.rack);
         put(w, h.layout);
         w.boolean(h.drain_force).i64(h.drain_window_ms);
+        w.boolean(h.pending_layout.has_value());
+        if (h.pending_layout) {
+            put(w, *h.pending_layout);
+        }
+        w.boolean(h.topology.has_value());
+        if (h.topology) {
+            put(w, *h.topology);
+        }
+        w.u64(h.topology_entered);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2538,6 +2690,15 @@ private:
         if (version >= 4) {
             h.drain_force = r.boolean();
             h.drain_window_ms = r.i64();
+        }
+        if (version >= 5) {
+            if (r.boolean()) {
+                h.pending_layout = get_layout(r);
+            }
+            if (r.boolean()) {
+                h.topology = get_topology(r);
+            }
+            h.topology_entered = r.u64();
         }
         return h;
     }
