@@ -464,7 +464,7 @@ spec.
     SIGHUP on a new certificate) whose node side is task 13
   - _Requirements: 12.1, 16.1_
 
-- [ ] 18. Mirror migration, khold and controller side
+- [x] 18. Mirror migration, khold and controller side
   - Controller: prepare, mirror, copy, cut-over, stop and reverse as one
     committed state machine per migration; copier with progress marks;
     `hydrate` writes honoured by the block store's written bits
@@ -475,6 +475,11 @@ spec.
     `hold_end_ready`, committed `MigrationRecord`s in the exported state,
     each khold end's layout published per state, `Transport::
     migration_changed` for the host (hold end, copier); `copier.hpp`
+  - Sim done: `khold_mirror_sim_test` runs a khold-to-khold migration
+    under load over two stripe groups with the real Gateway, groups and
+    Copier, including `mirror_stopped_midway`. Copiers now read the
+    source (the gateway let them only hydrate) and the groups admit a
+    copier's attachment 0 only while their layout is a migration end
   - _Requirements: 15.3, 15.5_
 
 - [ ] 19. **(antikythera)** Mirror migration, oar-blk and hold side

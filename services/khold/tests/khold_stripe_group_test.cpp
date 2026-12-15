@@ -197,6 +197,11 @@ BOOST_AUTO_TEST_CASE(admission_follows_the_applied_layout, *boost::unit_test::ti
     l.attachments[0].mode = proto::AttachMode::ro;
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::read) == S::ok);
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::write) == S::read_only);
+    // A copier (attachment 0) only while the layout is a migration's end.
+    BOOST_CHECK(kh::admit(&l, 3, 0, 0, Access::copy) == S::fenced);
+    l.flags |= proto::layout_flags::mirror_target;
+    BOOST_CHECK(kh::admit(&l, 3, 0, 0, Access::copy) == S::ok);
+    BOOST_CHECK(kh::admit(&l, 3, a, g, Access::copy) == S::fenced);
     l.flags |= proto::layout_flags::io_suspended;
     BOOST_CHECK(kh::admit(&l, 3, a, g, Access::read) == S::io_suspended);
 }

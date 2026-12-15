@@ -275,8 +275,16 @@ public:
             return;
         }
         const bool changes = h.opcode != proto::HoldV2Opcode::read;
-        const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation,
-                                            changes ? Access::write : Access::read);
+        const bool hydrate = (h.flags & proto::hold_flags::hydrate) != 0;
+        // Attachment 0 is a copier's (the gateway admits nobody else
+        // without one): its reads and hydrate writes, during a migration.
+        const auto access =
+            h.attachment_id == 0 &&
+                    (!changes || (hydrate && h.opcode == proto::HoldV2Opcode::write))
+                ? Access::copy
+            : changes ? Access::write
+                      : Access::read;
+        const auto admitted = _group->admit(h.epoch, h.attachment_id, h.generation, access);
         if (admitted != proto::HoldV2Status::ok) {
             answer(admitted);
             return;
