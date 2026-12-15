@@ -464,6 +464,8 @@ public:
         return _header.config.capacity_blocks;
     }
     [[nodiscard]] auto failed() const noexcept -> bool { return _failed_errno != 0; }
+    // Whether sync() has anything to make durable.
+    [[nodiscard]] auto needs_sync() const noexcept -> bool { return _dirty || _header_dirty; }
     // The errno of the failure; 0 while the store is healthy.
     [[nodiscard]] auto failure() const noexcept -> int { return _failed_errno; }
     // Blocks holding written data (allocated bytes = this * block size).

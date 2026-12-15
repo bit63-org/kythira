@@ -252,9 +252,13 @@ spec.
     the read, re-reads the leader's own copy within the same term);
     writes to ranges under reconcile answer `repairing`; sim cases
     `leader_eio_write`, `leader_eio_read`, `follower_eio` and random
-    `eio_read`/`eio_write` faults. Left: fail-slow, region copy, learner
+    `eio_read`/`eio_write` faults; fail-slow (the leader times its own
+    syncs and its followers' data acknowledgements, holds a slow data
+    follower lagging through `node::hold_lagging`, hands leadership over
+    when it is slow itself, reports `fail_slow`; sim `slow_disk_follower`,
+    `slow_disk_leader` and random slow disks). Left: region copy, learner
     rebuild, paced rebuild traffic, moves and `evacuate`, `drive_loss`,
-    `server_loss`, `slow_disk_*`; `controller_link_cut` and
+    `server_loss`; `controller_link_cut` and
     `controller_outage` need task 11's controller; `log_full` needs a
     log device model in the sim (its log is in memory).
 

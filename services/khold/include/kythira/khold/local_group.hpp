@@ -40,7 +40,12 @@
 //     member reports `media_error`, refuses every part with `not_leader`,
 //     hands leadership to the other data member if it leads, and never
 //     campaigns again (`node::set_campaign_suppressed`) while it lives:
-//     it keeps voting and replicating its log (Requirement 9.3).
+//     it keeps voting and replicating its log (Requirement 9.3);
+//   - fail-slow (Requirement 9.5, fail_slow.hpp): the leader times its own
+//     store syncs and its followers' data acknowledgements; a data
+//     follower judged slow is held lagging (node::hold_lagging) so writes
+//     stop waiting for it, a slow leader hands leadership to the other
+//     data member, and each verdict is reported as `fail_slow`.
 //
 // Threading: every member function runs on the owner's driving thread.
 // Raft futures complete on other threads; their callbacks hand their work
@@ -48,6 +53,7 @@
 // (dropping the work if the owner is gone) until every future settles.
 // The queued work holds only a weak reference to the group.
 
+#include "kythira/khold/fail_slow.hpp"
 #include "kythira/khold/group_command.hpp"
 #include "kythira/khold/khold_proto.hpp"
 #include "kythira/khold/stripe_group.hpp"
@@ -144,6 +150,10 @@ struct RaftLocalGroupOptions {
     // simply steps down (its followers then elect after their timeout).
     std::chrono::milliseconds handover_timeout{std::chrono::milliseconds{1000}};
     FaultReport report;
+    // Fail-slow detection (Requirement 9.5); nothing turns it off. The
+    // leader holds a slow data follower lagging, hands leadership over
+    // when it is the slow one, and reports `fail_slow` either way.
+    std::optional<FailSlowOptions> fail_slow{FailSlowOptions{}};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -161,7 +171,19 @@ public:
           _group{std::move(group)},
           _post{std::move(post)},
           _peer_copy{std::move(peer_copy)},
-          _options{options} {}
+          _options{options} {
+        if (_options.fail_slow) {
+            _slow = std::make_shared<FailSlowDetector>(*_options.fail_slow);
+            const auto self = _node.get_node_id();
+            _group->set_sync_observer([slow = _slow, self](std::chrono::nanoseconds d) {
+                slow->record(self, d, clock::now());
+            });
+            _node.set_append_ack_observer(
+                [slow = _slow](std::uint64_t member, std::chrono::nanoseconds d) {
+                    slow->record(member, d, clock::now());
+                });
+        }
+    }
 
     [[nodiscard]] auto group_id() const -> std::uint64_t override { return _group->group_id(); }
     [[nodiscard]] auto layout() const -> std::optional<proto::VolumeLayout> override {
@@ -288,9 +310,15 @@ public:
         for (auto& w : waiting) {
             finish_read(std::move(w));
         }
+        check_fail_slow();
         if (_node.is_leader() && !_group->is_witness() && !_store_failed) {
             lead();
         }
+    }
+
+    // The members fail-slow detection holds lagging now (on a leader).
+    [[nodiscard]] auto held_slow() const -> std::vector<std::uint64_t> {
+        return {_held.begin(), _held.end()};
     }
 
     // The block store failed (Requirement 9.3), seen once.
@@ -474,6 +502,64 @@ private:
             .detach();
     }
 
+    // Requirement 9.5, on the leader: act on the fail-slow verdicts. The
+    // evidence is this leader's own, so a new term starts it over and
+    // releases what the last one held.
+    auto check_fail_slow() -> void {
+        if (!_slow) {
+            return;
+        }
+        const auto term = _node.get_current_term();
+        const bool leading = _node.is_leader() && !_group->is_witness() && !_store_failed;
+        if (!leading || term != _slow_term) {
+            for (const auto id : _held) {
+                _node.hold_lagging(id, false);
+            }
+            _held.clear();
+            _slow_reported.clear();
+            _slow->clear();
+            _slow_term = term;
+            if (!leading) {
+                return;
+            }
+        }
+        const auto verdict = _slow->slow(clock::now());
+        const auto slow = [&](std::uint64_t id) {
+            return std::ranges::find(verdict, id) != verdict.end();
+        };
+        for (auto it = _held.begin(); it != _held.end();) {
+            if (slow(*it)) {
+                ++it;
+            } else {
+                _node.hold_lagging(*it, false);  // the usual catch-up marks it in sync
+                _slow_reported.erase(*it);
+                it = _held.erase(it);
+            }
+        }
+        const auto self = _node.get_node_id();
+        const auto peers = data_peers();
+        for (const auto id : verdict) {
+            if (!_slow_reported.insert(id).second) {
+                continue;  // acted on already
+            }
+            report(proto::GroupFaultKind::fail_slow, id);
+            if (id == self) {
+                // The other data member leads from here; this one, still
+                // slow, is then held lagging by it.
+                if (!peers.empty()) {
+                    _node.transfer_leadership(peers.front(), _options.handover_timeout)
+                        .thenValue([](auto&&) {})
+                        .thenError([](const std::exception_ptr&) {})
+                        .detach();
+                }
+            } else if (std::ranges::find(peers, id) != peers.end()) {
+                _node.hold_lagging(id, true);
+                _held.insert(id);
+            }
+            // A slow witness is only reported: it holds no data to lag.
+        }
+    }
+
     auto suppress() -> void {
         if (_suppressed) {
             return;
@@ -614,6 +700,10 @@ private:
     bool _store_failed{false};
     bool _suppressed{false};
     clock::time_point _suppress_at{};
+    std::shared_ptr<FailSlowDetector> _slow;
+    std::uint64_t _slow_term{0};
+    std::set<std::uint64_t> _held;           // followers held lagging as slow
+    std::set<std::uint64_t> _slow_reported;  // verdicts acted on this term
     std::uint64_t _reconciled_term{0};
     std::set<std::uint64_t> _unreadable;
     std::uint64_t _unreadable_term{0};

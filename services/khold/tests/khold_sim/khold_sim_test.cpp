@@ -21,6 +21,7 @@
 #include <folly/init/Init.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -183,6 +184,35 @@ BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     World w{p};
     const auto out = w.run();
     BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(slow_disk_follower, *boost::unit_test::timeout(120)) {
+    // The data follower's fsyncs crawl: the leader judges it slow, holds it
+    // lagging so writes stop waiting for it, and reports fail_slow.
+    auto p = quiet(first_named_seed + 11);
+    p.workload = 2500ms;
+    p.schedule = {at(200ms, {.kind = K::slow_disk, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE_EQUAL(out.fault_nodes.size(), 1U);
+    BOOST_CHECK(std::ranges::find(out.fail_slow, out.fault_nodes[0]) != out.fail_slow.end());
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(slow_disk_leader, *boost::unit_test::timeout(120)) {
+    // The leader's own fsyncs crawl: it judges itself slow, reports
+    // fail_slow and hands leadership to the other data member.
+    auto p = quiet(first_named_seed + 12);
+    p.workload = 2500ms;
+    p.schedule = {at(200ms, {.kind = K::slow_disk, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE_EQUAL(out.fault_nodes.size(), 1U);
+    const auto slowed = out.fault_nodes[0];
+    BOOST_CHECK(std::ranges::find(out.fail_slow, slowed) != out.fail_slow.end());
+    const auto other = slowed == 1 ? std::uint64_t{2} : std::uint64_t{1};
+    BOOST_CHECK(std::ranges::find(out.leaders, other) != out.leaders.end());
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 

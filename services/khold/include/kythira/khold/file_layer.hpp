@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,12 +37,14 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
 #include <span>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -336,7 +339,10 @@ public:
 // Faults (add_fault) make chosen operations on chosen byte ranges of
 // chosen files fail with a chosen errno, without taking effect: a bad
 // sector (EIO on read), a failing write path, an fsync error, a full
-// device (ENOSPC). set_capacity() bounds the pages all files may occupy;
+// device (ENOSPC). A fault with a `delay` first stalls the operation for
+// that long, and with `error` 0 then lets it go through: a slow disk.
+// Faults may be changed from another thread while operations run.
+// set_capacity() bounds the pages all files may occupy;
 // a write that would allocate past it fails with ENOSPC.
 //
 // Storage is in 4 KiB pages, so allocated_bytes(), punch() and
@@ -355,7 +361,8 @@ struct MemFault {
     MemOp op{MemOp::read};
     std::uint64_t offset{0};  // the byte range it applies to (read, write, punch)
     std::uint64_t length{std::numeric_limits<std::uint64_t>::max()};
-    int error{EIO};
+    int error{EIO};                      // 0: only the delay
+    std::chrono::microseconds delay{0};  // stall before failing or going through
 };
 
 class MemFileLayer final : public FileLayer {
@@ -435,8 +442,14 @@ public:
     }
 
     auto fail_after(std::uint64_t ops) -> void { _fail_in = ops; }
-    auto add_fault(MemFault fault) -> void { _faults.push_back(std::move(fault)); }
-    auto clear_faults() -> void { _faults.clear(); }
+    auto add_fault(MemFault fault) -> void {
+        const std::lock_guard lock{_faults_mu};
+        _faults.push_back(std::move(fault));
+    }
+    auto clear_faults() -> void {
+        const std::lock_guard lock{_faults_mu};
+        _faults.clear();
+    }
     auto set_capacity(std::uint64_t bytes) -> void { _capacity_pages = bytes / page_size; }
     // Mutating operations so far (to enumerate crash points).
     [[nodiscard]] auto ops() const noexcept -> std::uint64_t { return _ops; }
@@ -501,19 +514,30 @@ public:
     // The fault matching an operation on `path` over [offset, offset+len).
     [[nodiscard]] auto fault(const std::string& path, MemOp op, std::uint64_t offset,
                              std::uint64_t length) const -> std::optional<int> {
-        for (const auto& f : _faults) {
-            if (f.op != op || !path.ends_with(f.path_suffix)) {
-                continue;
-            }
-            const auto f_end = f.length > std::numeric_limits<std::uint64_t>::max() - f.offset
-                                   ? std::numeric_limits<std::uint64_t>::max()
-                                   : f.offset + f.length;
-            const auto end = offset + std::max<std::uint64_t>(length, 1);
-            if (offset < f_end && f.offset < end) {
-                return f.error;
+        std::chrono::microseconds delay{0};
+        std::optional<int> error;
+        {
+            const std::lock_guard lock{_faults_mu};
+            for (const auto& f : _faults) {
+                if (f.op != op || !path.ends_with(f.path_suffix)) {
+                    continue;
+                }
+                const auto f_end = f.length > std::numeric_limits<std::uint64_t>::max() - f.offset
+                                       ? std::numeric_limits<std::uint64_t>::max()
+                                       : f.offset + f.length;
+                const auto end = offset + std::max<std::uint64_t>(length, 1);
+                if (offset < f_end && f.offset < end) {
+                    delay = std::max(delay, f.delay);
+                    if (f.error != 0 && !error) {
+                        error = f.error;
+                    }
+                }
             }
         }
-        return std::nullopt;
+        if (delay.count() > 0) {
+            std::this_thread::sleep_for(delay);
+        }
+        return error;
     }
 
     // Counts a mutating operation; false once the crash point is hit.
@@ -590,6 +614,7 @@ public:
 private:
     std::map<std::string, std::shared_ptr<FileState>> _files;
     std::set<std::string> _dirs;
+    mutable std::mutex _faults_mu;
     std::vector<MemFault> _faults;
     std::uint64_t _ops{0};
     std::uint64_t _fail_in{0};  // 0: never
