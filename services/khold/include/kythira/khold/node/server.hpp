@@ -1,0 +1,1227 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// A khold node's stripe groups (.kiro/specs/khold-block-service/ task 13;
+// design "Layouts, authority and fencing", "Gateway and the co-located
+// path"; Requirements 2.2, 6.3, 14.1).
+//
+// `Server` hosts every stripe group the controller's layouts place on
+// this server, as one multi_raft host, and does for them what the task 8
+// simulator's front did by hand:
+//
+//   - Layouts. Verified layouts (LayoutInbox, signed for this server)
+//     arrive through accept_layout(). A group this server is a member of
+//     and does not yet host is created (below); the leader of each hosted
+//     group proposes the newest layout into the group's log until the
+//     group has applied it; a hosted group the newest layout no longer
+//     names is retired once its own configuration no longer lists this
+//     server, or the group's leader says its configuration does not
+//     (asked every `probe_retry`: a removed member hears nothing more).
+//   - Creating a replica. The block store goes on the layout's drive, the
+//     Raft log through `log_factory`, and the log is seeded with a
+//     snapshot at `seed_index` whose configuration comes from the layout's
+//     members: data and witness members vote, the witness is a witness,
+//     learners learn. Every member creating the group from the same
+//     members writes the same seed. A member that finds the group already
+//     running (a peer `established`, or founded from other members) joins
+//     as a learner in its own eyes instead, and the leader's membership
+//     driver brings it in (RaftLocalGroup::drive_membership). Before
+//     deciding, it probes every other member (peer_wire.hpp) and founds the
+//     group only when every one answered and none is past the seed or
+//     seeded from other members; while some cannot answer or know a newer
+//     layout, it waits. A seed record written last marks a replica whose
+//     creation finished, so a restart opens it rather than seeding again.
+//   - Opening a replica (every start): the store, then the log entries
+//     past the store's apply mark recorded suspect
+//     (StripeGroup::recover_suspect), then the node.
+//   - Peers. PeerCopy asks the other data members for a range's content
+//     (a member answers only in the leader's term once it has applied the
+//     leader's last index); members relay their suspect ranges to the
+//     leader every `suspect_interval`.
+//   - Reports. Group faults as RaftLocalGroup raises them, a GroupStatus
+//     of every hosted group every `status_interval`, and the drives'
+//     capacity (allocated, reserved, replicas) as often.
+//   - Scrub: one ScrubScheduler per drive, paced by this node (task 12).
+//
+// Threading: one driving thread owns the groups, the gateway and every
+// table here. Everything else (peer requests, gateway sessions, layouts)
+// reaches it through post(), whose work runs in order.
+//
+// The multi_raft host's definitions (raft/multi_raft_impl.hpp) come from
+// the composition root that instantiates Server, as the module boundary
+// requires.
+
+#include <kythira/khold/block_store.hpp>
+#include <kythira/khold/file_layer.hpp>
+#include <kythira/khold/gateway.hpp>
+#include <kythira/khold/group_command.hpp>
+#include <kythira/khold/local_group.hpp>
+#include <kythira/khold/node/peer_wire.hpp>
+#include <kythira/khold/scrub.hpp>
+#include <kythira/khold/stripe_group.hpp>
+
+#include <proto/report.hpp>
+#include <proto/volume_layout.hpp>
+
+#include <raft/append_sink.hpp>
+#include <raft/multi_raft.hpp>
+#include <raft/service_module.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace kythira::khold::node {
+
+// How a node reaches another member: `send` delivers `request` to the
+// server `to` names (its endpoint) and calls `done` once, on any thread,
+// with the answer or nullopt when it could not get one.
+class PeerLink {
+public:
+    PeerLink() = default;
+    PeerLink(const PeerLink&) = delete;
+    PeerLink(PeerLink&&) = delete;
+    auto operator=(const PeerLink&) -> PeerLink& = delete;
+    auto operator=(PeerLink&&) -> PeerLink& = delete;
+    virtual ~PeerLink() = default;
+
+    using Done = std::function<void(std::optional<std::vector<std::byte>>)>;
+    virtual auto send(const proto::LayoutMember& to, std::vector<std::byte> request, Done done)
+        -> void = 0;
+};
+
+// The seed every founding member writes: a snapshot at this index and term
+// holding the group's first configuration.
+inline constexpr std::uint64_t seed_index = 10;
+inline constexpr std::uint64_t seed_term = 1;
+
+// Who the layout makes members of a group, in a form that two members
+// compare to know they would seed the same configuration.
+[[nodiscard]] inline auto members_digest(const proto::StripeGroup& g) -> std::uint64_t {
+    // FNV-1a over (server id, kind) in the layout's (ascending) order.
+    std::uint64_t h = 1469598103934665603ULL;
+    auto mix = [&h](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (8 * i)) & 0xFFU;
+            h *= 1099511628211ULL;
+        }
+    };
+    for (const auto& m : g.members) {
+        mix(m.server_id);
+        mix(static_cast<std::uint64_t>(m.kind));
+    }
+    return h == 0 ? 1 : h;
+}
+
+[[nodiscard]] inline auto group_dir_name(std::uint64_t group) -> std::string {
+    std::array<char, 24> buf{};
+    std::snprintf(buf.data(), buf.size(), "g%016llx", static_cast<unsigned long long>(group));
+    return buf.data();
+}
+
+template<typename LogEngine> struct ServerOptions {
+    std::uint64_t server_id{0};
+    // Block stores live in drives[member.drive]/g<group>.
+    std::vector<std::filesystem::path> drives;
+    // Where seed records live (one small file per group).
+    std::filesystem::path state_dir;
+    std::shared_ptr<FileLayer> files;
+    // The Raft log of a group, created empty or opened as it was left.
+    std::function<LogEngine(std::uint64_t group)> log_factory;
+    // Deletes a retired group's log.
+    std::function<void(std::uint64_t group)> log_remove;
+    std::shared_ptr<PeerLink> peers;
+    // The groups' ids inside the multi_raft host (khold's module space).
+    service_node::group_space space{
+        service_node::group_space::composite(service_node::module_numbers::khold)};
+
+    RaftLocalGroupOptions group;
+    GatewayOptions gateway;
+    std::optional<ScrubOptions> scrub{ScrubOptions{}};
+    std::size_t window_limit{std::size_t{256} << 20U};
+    // Every report the node makes (ReportOutbox::put in the daemon). Runs
+    // on the driving thread.
+    std::function<void(proto::ReportBody)> report;
+
+    std::chrono::milliseconds turn{std::chrono::milliseconds{2}};
+    std::chrono::milliseconds layout_retry{std::chrono::milliseconds{300}};
+    std::chrono::milliseconds probe_retry{std::chrono::milliseconds{500}};
+    std::chrono::milliseconds suspect_interval{std::chrono::milliseconds{200}};
+    std::chrono::milliseconds status_interval{std::chrono::milliseconds{1000}};
+    std::chrono::milliseconds copy_wait{std::chrono::milliseconds{300}};
+    std::chrono::milliseconds propose_timeout{std::chrono::milliseconds{1000}};
+};
+
+// The counters /metrics shows.
+struct ServerStats {
+    std::uint64_t layouts{0};
+    std::uint64_t groups{0};
+    std::uint64_t leading{0};
+    std::uint64_t founded{0};
+    std::uint64_t joined{0};
+    std::uint64_t opened{0};
+    std::uint64_t retired{0};
+    std::uint64_t create_failures{0};
+    std::uint64_t peer_requests{0};
+    std::uint64_t copies_served{0};
+    std::uint64_t scrub_found{0};
+    std::uint64_t sessions{0};
+    std::uint64_t store_failed{0};
+};
+
+// `Types` are multi_raft host types whose persistence engine is
+// append_sink_persistence<LogEngine, StripeGroupSink<...>> and whose state
+// machine is StripeGroupStateMachine.
+template<typename Types> class Server {
+public:
+    using raft_host = kythira::multi_raft<Types, std::string, std::uint64_t>;
+    using raft_config = kythira::multi_raft_config<Types, std::string, std::uint64_t>;
+    using node_type =
+        std::remove_pointer_t<decltype(std::declval<raft_host&>().group_node(std::uint64_t{}))>;
+    using engine_type = typename Types::persistence_engine_type;
+    using log_engine = typename engine_type::engine_type;
+    using sink_type = typename engine_type::sink_type;
+    using options_type = ServerOptions<log_engine>;
+    using clock = std::chrono::steady_clock;
+    using Layout = std::pair<proto::VolumeLayout, std::vector<std::byte>>;
+
+    // `base` carries the node id, the transport and the Raft tuning; the
+    // server fills in storage and state machines. Groups must not hibernate
+    // (leases and leader duties tick), nor split or merge.
+    Server(raft_config base, options_type options) : _o{std::move(options)} {
+        base.store_factory = [this](const std::uint64_t&) { return take_opening(); };
+        base.state_machine_factory = [this](const std::uint64_t&) {
+            return StripeGroupStateMachine{_opening_group};
+        };
+        base.hibernation = kythira::hibernation_mode::off;
+        base.automatic_split_merge_enabled = false;
+        _host = std::make_unique<raft_host>(std::move(base));
+        _gateway = std::make_unique<Gateway>(_o.gateway);
+    }
+
+    Server(const Server&) = delete;
+    Server(Server&&) = delete;
+    auto operator=(const Server&) -> Server& = delete;
+    auto operator=(Server&&) -> Server& = delete;
+    ~Server() { stop(); }
+
+    auto start() -> void {
+        if (_running.exchange(true)) {
+            return;
+        }
+        _host->start();
+        _thread = std::thread([this] { run(); });
+    }
+
+    auto stop() -> void {
+        if (!_running.exchange(false)) {
+            return;
+        }
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+        _inbox->close();
+        for (auto& [id, h] : _hosted) {
+            _gateway->remove_group(id);
+            h.local.reset();
+        }
+        _host->stop();
+        _hosted.clear();
+    }
+
+    // Runs `fn` on the driving thread, in order with everything else
+    // posted. Dropped once the server stops.
+    auto post(std::function<void()> fn) -> void { _inbox->post(std::move(fn)); }
+
+    // A layout this server's inbox accepted (signature, server, epoch).
+    auto accept_layout(proto::VolumeLayout l, std::vector<std::byte> frame) -> void {
+        post([this, l = std::move(l), frame = std::move(frame)]() mutable {
+            on_layout(std::move(l), std::move(frame));
+        });
+    }
+
+    // A request from peer server `from` (TLS identity checked by the
+    // transport); `done` gets the answer bytes, on the driving thread.
+    auto peer_request(std::uint64_t from, std::vector<std::byte> bytes,
+                      std::function<void(std::vector<std::byte>)> done) -> void {
+        post([this, from, bytes = std::move(bytes), done = std::move(done)]() mutable {
+            serve_peer(from, bytes, std::move(done));
+        });
+    }
+
+    // Driving thread only: the gateway, for the hold v2 listener's
+    // sessions (posted).
+    [[nodiscard]] auto gateway() -> Gateway& { return *_gateway; }
+
+    // Whether Raft and peer traffic from `server` may be accepted: it is a
+    // member of some group this node hosts or is creating. Any thread.
+    [[nodiscard]] auto allowed_peer(std::uint64_t server) const -> bool {
+        const std::lock_guard lock{_peers_mu};
+        return _allowed.contains(server);
+    }
+
+    // The member entry the newest layout gives `server`, for addressing.
+    // Any thread.
+    [[nodiscard]] auto peer_member(std::uint64_t server) const
+        -> std::optional<proto::LayoutMember> {
+        const std::lock_guard lock{_peers_mu};
+        const auto it = _addresses.find(server);
+        return it == _addresses.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    [[nodiscard]] auto stats() const -> ServerStats {
+        const std::lock_guard lock{_stats_mu};
+        return _stats;
+    }
+
+    [[nodiscard]] auto healthy() const -> bool { return _running.load() && !_stalled.load(); }
+
+    // Tests: the hosted group's pieces (driving thread, or quiescent).
+    [[nodiscard]] auto raft() -> raft_host& { return *_host; }
+    [[nodiscard]] auto local(std::uint64_t group) -> std::shared_ptr<RaftLocalGroup<node_type>> {
+        const auto it = _hosted.find(group);
+        return it == _hosted.end() ? nullptr : it->second.local;
+    }
+    [[nodiscard]] auto hosted_groups() const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        for (const auto& [id, h] : _hosted) {
+            out.push_back(id);
+        }
+        return out;
+    }
+
+private:
+    // The work queue the driving thread drains; a closed inbox drops work
+    // posted after the server stopped (Raft callbacks may still fire).
+    struct Inbox {
+        std::mutex mu;
+        std::deque<std::function<void()>> work;
+        bool closed{false};
+        auto post(std::function<void()> fn) -> void {
+            const std::lock_guard lock{mu};
+            if (!closed) {
+                work.push_back(std::move(fn));
+            }
+        }
+        auto take() -> std::deque<std::function<void()>> {
+            std::deque<std::function<void()>> out;
+            const std::lock_guard lock{mu};
+            out.swap(work);
+            return out;
+        }
+        auto close() -> void {
+            std::deque<std::function<void()>> dropped;
+            const std::lock_guard lock{mu};
+            closed = true;
+            dropped.swap(work);
+        }
+    };
+
+    struct Hosted {
+        std::uint64_t volume{0};
+        proto::MemberKind kind{proto::MemberKind::data};
+        std::uint8_t drive{0};
+        std::shared_ptr<StripeGroup> group;
+        std::shared_ptr<RaftLocalGroup<node_type>> local;
+        clock::time_point next_layout{};
+        clock::time_point next_check{};  // dropped: when to ask the leader again
+        bool dropped{false};             // the newest layout no longer names us
+        std::uint64_t reported_fail{0};  // store failure reported
+    };
+
+    // A group being created: probing its peers.
+    struct Creating {
+        std::uint64_t volume{0};
+        std::uint64_t epoch{0};
+        std::uint64_t digest{0};
+        clock::time_point next_probe{};
+        std::uint64_t round{0};
+        std::map<std::uint64_t, std::optional<ProbeAnswer>> answers;  // by server
+        std::size_t outstanding{0};
+    };
+
+    struct WaitingCopy {
+        CopyRequest req;
+        clock::time_point deadline;
+        std::function<void(std::vector<std::byte>)> done;
+    };
+
+    struct SeedRecord {
+        std::uint64_t epoch{0};
+        std::uint64_t digest{0};
+        bool founder{false};
+    };
+
+    // ── the driving loop ────────────────────────────────────────────────────
+
+    auto run() -> void {
+        while (_running.load()) {
+            const auto started = clock::now();
+            _host->tick();
+            for (auto& fn : _inbox->take()) {
+                fn();
+            }
+            turn();
+            _stalled.store(clock::now() - started > std::chrono::seconds{5});
+            std::this_thread::sleep_for(_o.turn);
+        }
+    }
+
+    auto turn() -> void {
+        const auto now = clock::now();
+        for (auto& [id, c] : _creating) {
+            probe_if_due(id, c, now);
+        }
+        std::vector<std::uint64_t> retire;
+        std::uint64_t leading = 0;
+        for (auto& [id, h] : _hosted) {
+            h.local->tick();
+            auto* n = _host->group_node(_o.space.to_host(id));
+            if (n == nullptr) {
+                continue;
+            }
+            if (h.local->leadership().leading) {
+                ++leading;
+                propose_layout(id, h, *n, now);
+            }
+            if (h.local->store_failed() && h.reported_fail == 0) {
+                h.reported_fail = 1;
+                bump(&ServerStats::store_failed);
+            }
+            if (h.dropped && removed(*n)) {
+                retire.push_back(id);
+            } else if (h.dropped && now >= h.next_check) {
+                h.next_check = now + _o.probe_retry;
+                ask_leader(id, h);
+            }
+        }
+        for (const auto id : retire) {
+            retire_group(id);
+        }
+        _gateway->tick();
+        serve_waiting_copies(now);
+        if (now >= _next_suspect) {
+            _next_suspect = now + _o.suspect_interval;
+            relay_suspect();
+        }
+        if (now >= _next_status) {
+            _next_status = now + _o.status_interval;
+            report_status();
+        }
+        scrub_step(now);
+        {
+            const std::lock_guard lock{_stats_mu};
+            _stats.groups = _hosted.size();
+            _stats.leading = leading;
+            _stats.sessions = _gateway->session_count();
+        }
+    }
+
+    auto bump(std::uint64_t ServerStats::* field) -> void {
+        const std::lock_guard lock{_stats_mu};
+        ++(_stats.*field);
+    }
+
+    // ── layouts ─────────────────────────────────────────────────────────────
+
+    [[nodiscard]] auto self_in(const proto::StripeGroup& g) const -> const proto::LayoutMember* {
+        const auto it = std::ranges::find(g.members, _o.server_id, &proto::LayoutMember::server_id);
+        return it == g.members.end() ? nullptr : &*it;
+    }
+
+    auto on_layout(proto::VolumeLayout l, std::vector<std::byte> frame) -> void {
+        auto& slot = _layouts[l.volume_id];
+        if (!slot.second.empty() && slot.first.epoch >= l.epoch) {
+            return;
+        }
+        slot = {std::move(l), std::move(frame)};
+        bump(&ServerStats::layouts);
+        const auto& layout = slot.first;
+        for (const auto& g : layout.groups) {
+            const auto* me = self_in(g);
+            if (me == nullptr) {
+                continue;
+            }
+            if (!_o.space.contains(_o.space.first() | g.group_id) ||
+                g.group_id >= (std::uint64_t{1} << service_node::group_space::k_shift)) {
+                continue;  // outside the module's group space: cannot host it
+            }
+            if (auto h = _hosted.find(g.group_id); h != _hosted.end()) {
+                h->second.dropped = false;
+                continue;
+            }
+            if (auto seed = read_seed(g.group_id)) {
+                open_group(layout, g, *me, *seed);
+                continue;
+            }
+            auto& c = _creating[g.group_id];
+            c.volume = layout.volume_id;
+            c.epoch = layout.epoch;
+            c.digest = members_digest(g);
+            c.next_probe = clock::time_point{};
+        }
+        // Hosted groups of this volume the layout no longer names us in.
+        for (auto& [id, h] : _hosted) {
+            if (h.volume != layout.volume_id) {
+                continue;
+            }
+            const auto g = std::ranges::find(layout.groups, id, &proto::StripeGroup::group_id);
+            h.dropped = g == layout.groups.end() || self_in(*g) == nullptr;
+        }
+        std::erase_if(_creating, [&](const auto& kv) {
+            if (kv.second.volume != layout.volume_id) {
+                return false;
+            }
+            const auto g =
+                std::ranges::find(layout.groups, kv.first, &proto::StripeGroup::group_id);
+            return g == layout.groups.end() || self_in(*g) == nullptr;
+        });
+        refresh_peers();
+    }
+
+    // The newest layout's entry for group `id`, if this volume still has it.
+    [[nodiscard]] auto layout_group(std::uint64_t volume, std::uint64_t id) const
+        -> const proto::StripeGroup* {
+        const auto it = _layouts.find(volume);
+        if (it == _layouts.end()) {
+            return nullptr;
+        }
+        const auto g =
+            std::ranges::find(it->second.first.groups, id, &proto::StripeGroup::group_id);
+        return g == it->second.first.groups.end() ? nullptr : &*g;
+    }
+
+    auto refresh_peers() -> void {
+        std::set<std::uint64_t> allowed;
+        std::map<std::uint64_t, proto::LayoutMember> addresses;
+        for (const auto& [volume, l] : _layouts) {
+            for (const auto& g : l.first.groups) {
+                const bool ours = self_in(g) != nullptr || _hosted.contains(g.group_id);
+                for (const auto& m : g.members) {
+                    addresses[m.server_id] = m;
+                    if (ours && m.server_id != _o.server_id) {
+                        allowed.insert(m.server_id);
+                    }
+                }
+            }
+        }
+        const std::lock_guard lock{_peers_mu};
+        _allowed = std::move(allowed);
+        _addresses = std::move(addresses);
+    }
+
+    auto propose_layout(std::uint64_t id, Hosted& h, node_type& n, clock::time_point now) -> void {
+        const auto it = _layouts.find(h.volume);
+        if (it == _layouts.end() || now < h.next_layout ||
+            h.group->layout_epoch() >= it->second.first.epoch) {
+            return;
+        }
+        h.next_layout = now + _o.layout_retry;
+        auto c = h.group->layout_command(it->second.second);
+        if (!c) {
+            return;
+        }
+        (void)id;
+        n.submit_command(encode_command(*c), _o.propose_timeout)
+            .thenValue([](auto&&) {})
+            .thenError([](const std::exception_ptr&) {})
+            .detach();
+    }
+
+    // ── creating and opening replicas ───────────────────────────────────────
+
+    [[nodiscard]] auto seed_path(std::uint64_t group) const -> std::filesystem::path {
+        return _o.state_dir / (group_dir_name(group) + ".seed");
+    }
+    [[nodiscard]] auto store_path(std::uint8_t drive, std::uint64_t group) const
+        -> std::optional<std::filesystem::path> {
+        if (drive >= _o.drives.size()) {
+            return std::nullopt;
+        }
+        return _o.drives[drive] / group_dir_name(group);
+    }
+
+    [[nodiscard]] auto read_seed(std::uint64_t group) const -> std::optional<SeedRecord> {
+        if (!_o.files->exists(seed_path(group))) {
+            return std::nullopt;
+        }
+        auto f = _o.files->open(seed_path(group), false);
+        if (!f) {
+            return std::nullopt;
+        }
+        std::array<std::byte, 17> raw{};
+        if (!(*f)->pread(0, raw)) {
+            return std::nullopt;
+        }
+        ak::wire::Reader r{raw};
+        SeedRecord s;
+        s.epoch = r.le64().value_or(0);
+        s.digest = r.le64().value_or(0);
+        s.founder = r.u8().value_or(0) != 0;
+        return s;
+    }
+
+    [[nodiscard]] auto write_seed(std::uint64_t group, const SeedRecord& s) -> bool {
+        std::vector<std::byte> raw;
+        ak::wire::Writer w{raw};
+        w.le64(s.epoch);
+        w.le64(s.digest);
+        w.u8(s.founder ? 1 : 0);
+        auto f = _o.files->open(seed_path(group), true);
+        return f && (*f)->pwrite(0, raw) && (*f)->sync() && _o.files->sync_dir(_o.state_dir);
+    }
+
+    auto probe_if_due(std::uint64_t id, Creating& c, clock::time_point now) -> void {
+        if (c.outstanding != 0 || now < c.next_probe) {
+            return;
+        }
+        const auto* g = layout_group(c.volume, id);
+        if (g == nullptr) {
+            return;
+        }
+        c.next_probe = now + _o.probe_retry;
+        c.answers.clear();
+        ++c.round;
+        for (const auto& m : g->members) {
+            if (m.server_id == _o.server_id) {
+                continue;
+            }
+            c.answers[m.server_id] = std::nullopt;
+            ++c.outstanding;
+            _o.peers->send(m, encode(PeerRequest{ProbeRequest{id}}),
+                           [inbox = _inbox, this, id, round = c.round,
+                            server = m.server_id](std::optional<std::vector<std::byte>> answer) {
+                               inbox->post([this, id, round, server, answer = std::move(answer)] {
+                                   on_probe_answer(id, round, server, answer);
+                               });
+                           });
+        }
+        if (c.outstanding == 0) {
+            decide(id);  // a group of one
+        }
+    }
+
+    auto on_probe_answer(std::uint64_t id, std::uint64_t round, std::uint64_t server,
+                         const std::optional<std::vector<std::byte>>& bytes) -> void {
+        const auto it = _creating.find(id);
+        if (it == _creating.end() || it->second.round != round) {
+            return;
+        }
+        auto& c = it->second;
+        if (bytes) {
+            c.answers[server] = decode_probe_answer(*bytes);
+        }
+        if (--c.outstanding == 0) {
+            decide(id);
+        }
+    }
+
+    // Found the group, join it as a learner, or wait (header comment).
+    auto decide(std::uint64_t id) -> void {
+        const auto it = _creating.find(id);
+        if (it == _creating.end()) {
+            return;
+        }
+        const auto c = it->second;
+        bool join = false;
+        bool wait = false;
+        for (const auto& [server, a] : c.answers) {
+            if (!a) {
+                wait = true;
+                continue;
+            }
+            switch (a->state) {
+                case ReplicaState::established:
+                    join = true;
+                    break;
+                case ReplicaState::fresh:
+                    join = join || a->digest != c.digest;
+                    break;
+                case ReplicaState::absent:
+                    wait = wait || a->epoch > c.epoch || (a->digest != 0 && a->digest != c.digest);
+                    break;
+            }
+        }
+        if (!join && wait) {
+            return;  // probe again next round
+        }
+        const auto lit = _layouts.find(c.volume);
+        const auto* g = layout_group(c.volume, id);
+        const auto* me = g == nullptr ? nullptr : self_in(*g);
+        if (me == nullptr) {
+            _creating.erase(it);
+            return;
+        }
+        const auto layout = lit->second.first;
+        const auto group = *g;
+        const auto member = *me;
+        _creating.erase(it);
+        if (!create_group(layout, group, member, !join)) {
+            bump(&ServerStats::create_failures);
+            auto& again = _creating[id];
+            again = c;
+            again.outstanding = 0;
+            again.next_probe = clock::now() + _o.probe_retry;
+            return;
+        }
+        bump(join ? &ServerStats::joined : &ServerStats::founded);
+    }
+
+    [[nodiscard]] auto seed_configuration(const proto::StripeGroup& g, bool founder) const
+        -> kythira::cluster_configuration<std::uint64_t> {
+        kythira::cluster_configuration<std::uint64_t> c;
+        for (const auto& m : g.members) {
+            const bool self = m.server_id == _o.server_id;
+            if (m.kind == proto::MemberKind::learner || (self && !founder)) {
+                c._learners.push_back(m.server_id);
+                continue;
+            }
+            c._nodes.push_back(m.server_id);
+            if (m.kind == proto::MemberKind::witness) {
+                c._witnesses.push_back(m.server_id);
+            }
+        }
+        return c;
+    }
+
+    // Creates the store and the seeded log, then records the seed and opens
+    // the replica. A failure leaves nothing a restart would open.
+    auto create_group(const proto::VolumeLayout& l, const proto::StripeGroup& g,
+                      const proto::LayoutMember& me, bool founder) -> bool {
+        const auto geometry = ColumnGeometry::of(l, g.group_id);
+        if (!geometry) {
+            return false;
+        }
+        if (me.kind != proto::MemberKind::witness) {
+            const auto dir = store_path(me.drive, g.group_id);
+            if (!dir) {
+                return false;
+            }
+            (void)BlockStore::destroy(*_o.files, *dir);  // an unfinished earlier attempt
+            auto s = BlockStore::create(
+                *_o.files, *dir,
+                {g.group_id, _o.server_id, geometry->column_blocks(), geometry->block_size});
+            if (!s) {
+                return false;
+            }
+        }
+        if (_o.log_remove) {
+            _o.log_remove(g.group_id);
+        }
+        {
+            auto log = _o.log_factory(g.group_id);
+            log.save_current_term(seed_term);
+            log.save_snapshot(
+                typename log_engine::snapshot_t{._last_included_index = seed_index,
+                                                ._last_included_term = seed_term,
+                                                ._configuration = seed_configuration(g, founder),
+                                                ._state_machine_state = {}});
+        }
+        const SeedRecord seed{l.epoch, members_digest(g), founder};
+        if (!write_seed(g.group_id, seed)) {
+            return false;
+        }
+        return open_group(l, g, me, seed);
+    }
+
+    // Opens a replica whose creation finished: store, suspect recovery, node.
+    auto open_group(const proto::VolumeLayout& l, const proto::StripeGroup& g,
+                    const proto::LayoutMember& me, const SeedRecord& seed) -> bool {
+        const auto geometry = ColumnGeometry::of(l, g.group_id);
+        if (!geometry) {
+            return false;
+        }
+        std::shared_ptr<StripeGroup> group;
+        auto log = _o.log_factory(g.group_id);
+        if (me.kind == proto::MemberKind::witness) {
+            group = std::make_shared<StripeGroup>(g.group_id, geometry->block_size);
+        } else {
+            const auto dir = store_path(me.drive, g.group_id);
+            if (!dir) {
+                return false;
+            }
+            auto s = BlockStore::open(*_o.files, *dir);
+            if (!s) {
+                return false;
+            }
+            group = std::make_shared<StripeGroup>(g.group_id, std::move(*s));
+            group->set_window_limit(_o.window_limit);
+            std::map<std::uint64_t, std::vector<std::byte>> unapplied;
+            const auto last = log.get_last_log_index();
+            for (auto i = group->apply_mark() + 1; i <= last; ++i) {
+                auto e = log.get_log_entry(i);
+                if (e && e->type() == kythira::entry_type::normal) {
+                    unapplied[i] = e->command();
+                }
+            }
+            group->recover_suspect(unapplied);
+        }
+        _opening.emplace(std::move(log), std::make_shared<sink_type>(group));
+        _opening_group = group;
+        const auto host_id = _o.space.to_host(g.group_id);
+        try {
+            _host->create_group(typename raft_host::descriptor_type{
+                ._group_id = host_id,
+                ._range = {._start = group_dir_name(g.group_id),
+                           ._end = group_dir_name(g.group_id) + '\x01'},
+                ._epoch = {},
+                ._voters = {},
+                ._learners = {},
+                ._leader_hint = std::nullopt});
+        } catch (const std::exception&) {
+            _opening.reset();
+            _opening_group.reset();
+            return false;
+        }
+        _opening_group.reset();
+        auto* n = _host->group_node(host_id);
+        if (n == nullptr) {
+            return false;
+        }
+        auto opts = _o.group;
+        auto outer = opts.report;
+        opts.report = [this, volume = l.volume_id, drive = me.drive,
+                       outer = std::move(outer)](proto::GroupFault f) {
+            f.volume_id = f.volume_id != 0 ? f.volume_id : volume;
+            f.drive = drive;
+            if (outer) {
+                outer(f);
+            }
+            if (_o.report) {
+                _o.report(proto::ReportBody{f});
+            }
+        };
+        const auto id = g.group_id;
+        auto local = std::make_shared<RaftLocalGroup<node_type>>(
+            *n, group, [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); },
+            [this, id](BlockRange r, std::function<void(PeerCopyResult)> done) {
+                peer_copy(id, r, std::move(done));
+            },
+            opts);
+        Hosted h;
+        h.volume = l.volume_id;
+        h.kind = me.kind;
+        h.drive = me.drive;
+        h.group = group;
+        h.local = local;
+        _hosted[id] = std::move(h);
+        _gateway->add_group(local);
+        if (_o.scrub && me.kind != proto::MemberKind::witness) {
+            scrubber(me.drive).add(id, geometry->column_blocks(), geometry->block_size,
+                                   clock::now());
+        }
+        (void)seed;
+        bump(&ServerStats::opened);
+        refresh_peers();
+        return true;
+    }
+
+    auto take_opening() -> engine_type {
+        auto e = std::move(*_opening);
+        _opening.reset();
+        return engine_type{std::move(e.first), std::move(e.second)};
+    }
+
+    // This replica's own configuration in force no longer lists it.
+    [[nodiscard]] auto removed(node_type& n) const -> bool {
+        const auto cfg = n.current_configuration();
+        const auto listed = [&](const auto& ids) {
+            return std::ranges::find(ids, _o.server_id) != ids.end();
+        };
+        return !cfg.is_joint_consensus() && !listed(cfg.nodes()) && !listed(cfg.learners());
+    }
+
+    // A dropped member asks the group's other members; the leader's answer
+    // says whether its configuration still lists this server.
+    auto ask_leader(std::uint64_t id, const Hosted& h) -> void {
+        const auto* g = layout_group(h.volume, id);
+        if (g == nullptr) {
+            return;
+        }
+        for (const auto& m : g->members) {
+            if (m.server_id == _o.server_id) {
+                continue;
+            }
+            _o.peers->send(m, encode(PeerRequest{ProbeRequest{id}}),
+                           [inbox = _inbox, this, id](std::optional<std::vector<std::byte>> bytes) {
+                               const auto a = bytes ? decode_probe_answer(*bytes) : std::nullopt;
+                               if (!a || !a->leading || a->lists_you) {
+                                   return;
+                               }
+                               inbox->post([this, id] {
+                                   const auto it = _hosted.find(id);
+                                   if (it != _hosted.end() && it->second.dropped) {
+                                       retire_group(id);
+                                   }
+                               });
+                           });
+        }
+    }
+
+    auto retire_group(std::uint64_t id) -> void {
+        const auto it = _hosted.find(id);
+        if (it == _hosted.end()) {
+            return;
+        }
+        const auto drive = it->second.drive;
+        const auto kind = it->second.kind;
+        _gateway->remove_group(id);
+        if (_o.scrub) {
+            scrubber(drive).remove(id);
+        }
+        it->second.local.reset();
+        _hosted.erase(it);
+        (void)_host->destroy_group(_o.space.to_host(id),
+                                   kythira::tombstone_reason::replica_removed);
+        (void)_o.files->remove_all(seed_path(id));
+        if (kind != proto::MemberKind::witness) {
+            if (const auto dir = store_path(drive, id)) {
+                (void)BlockStore::destroy(*_o.files, *dir);
+            }
+        }
+        if (_o.log_remove) {
+            _o.log_remove(id);
+        }
+        bump(&ServerStats::retired);
+        refresh_peers();
+    }
+
+    // ── peers ───────────────────────────────────────────────────────────────
+
+    // The other data members of a hosted group in the newest layout.
+    [[nodiscard]] auto data_peers(std::uint64_t id) const -> std::vector<proto::LayoutMember> {
+        std::vector<proto::LayoutMember> out;
+        const auto it = _hosted.find(id);
+        if (it == _hosted.end()) {
+            return out;
+        }
+        const auto* g = layout_group(it->second.volume, id);
+        if (g == nullptr) {
+            return out;
+        }
+        for (const auto& m : g->members) {
+            if (m.server_id != _o.server_id && m.kind == proto::MemberKind::data) {
+                out.push_back(m);
+            }
+        }
+        return out;
+    }
+
+    // RaftLocalGroup's PeerCopy: every other data member is asked at once;
+    // the first copy wins, `corrupt` only if every one that answered says
+    // its copy reads bad.
+    auto peer_copy(std::uint64_t id, BlockRange r, std::function<void(PeerCopyResult)> done)
+        -> void {
+        const auto peers = data_peers(id);
+        const auto h = _hosted.find(id);
+        auto* n = h == _hosted.end() ? nullptr : _host->group_node(_o.space.to_host(id));
+        if (peers.empty() || n == nullptr) {
+            done(PeerCopyResult{});
+            return;
+        }
+        struct Gather {
+            std::mutex mu;
+            std::size_t waiting{0};
+            bool answered{false};
+            bool all_corrupt{true};
+            bool finished{false};
+            std::function<void(PeerCopyResult)> done;
+        };
+        auto gather = std::make_shared<Gather>();
+        gather->waiting = peers.size();
+        gather->done = std::move(done);
+        const CopyRequest req{id, r, n->get_current_term(), n->last_log_index()};
+        const auto block_size = h->second.group->block_size();
+        for (const auto& p : peers) {
+            _o.peers->send(
+                p, encode(PeerRequest{req}),
+                [gather, block_size](std::optional<std::vector<std::byte>> bytes) {
+                    // Any thread: RaftLocalGroup posts `done` itself.
+                    std::optional<CopyAnswer> a;
+                    if (bytes) {
+                        a = decode_copy_answer(*bytes, block_size);
+                    }
+                    std::function<void(PeerCopyResult)> fire;
+                    PeerCopyResult result;
+                    {
+                        const std::lock_guard lock{gather->mu};
+                        if (gather->finished) {
+                            return;
+                        }
+                        --gather->waiting;
+                        if (a && a->status == CopyStatus::copied && a->command) {
+                            gather->finished = true;
+                            result = PeerCopyResult{std::move(a->command)};
+                            fire = std::move(gather->done);
+                        } else {
+                            if (a) {
+                                gather->answered = true;
+                            }
+                            gather->all_corrupt =
+                                gather->all_corrupt && (a && a->status == CopyStatus::corrupt);
+                            if (gather->waiting == 0) {
+                                gather->finished = true;
+                                result = PeerCopyResult{std::nullopt,
+                                                        gather->answered && gather->all_corrupt};
+                                fire = std::move(gather->done);
+                            }
+                        }
+                    }
+                    if (fire) {
+                        fire(std::move(result));
+                    }
+                });
+        }
+    }
+
+    auto serve_peer(std::uint64_t from, const std::vector<std::byte>& bytes,
+                    std::function<void(std::vector<std::byte>)> done) -> void {
+        bump(&ServerStats::peer_requests);
+        auto req = decode_request(bytes);
+        // A probe tells little and must reach a member the layout dropped
+        // (it asks whether the leader still lists it); copies and suspect
+        // reports come only from members.
+        if (!req) {
+            done({});
+            return;
+        }
+        if (const auto* p = std::get_if<ProbeRequest>(&*req)) {
+            done(encode(probe(p->group, from)));
+        } else if (!allowed_peer(from)) {
+            done({});
+        } else if (auto* c = std::get_if<CopyRequest>(&*req)) {
+            _copies.push_back(WaitingCopy{*c, clock::now() + _o.copy_wait, std::move(done)});
+            serve_waiting_copies(clock::now());
+        } else {
+            const auto& s = std::get<SuspectReport>(*req);
+            const auto it = _hosted.find(s.group);
+            if (it != _hosted.end() && s.member == from) {
+                it->second.local->report_member_suspect(s.member, s.ranges);
+            }
+            done({std::byte{0}});
+        }
+    }
+
+    [[nodiscard]] auto probe(std::uint64_t id, std::uint64_t asker) const -> ProbeAnswer {
+        if (const auto it = _hosted.find(id); it != _hosted.end()) {
+            auto* n = _host->group_node(_o.space.to_host(id));
+            const auto seed = read_seed(id);
+            const bool past = n == nullptr || n->last_log_index() > seed_index ||
+                              it->second.group->apply_mark() > seed_index;
+            ProbeAnswer a{past ? ReplicaState::established : ReplicaState::fresh,
+                          seed ? seed->epoch : 0, seed ? seed->digest : 0};
+            if (n != nullptr && it->second.local->leadership().leading) {
+                a.leading = true;
+                const auto cfg = n->current_configuration();
+                const auto listed = [&](const auto& ids) {
+                    return std::ranges::find(ids, asker) != ids.end();
+                };
+                a.lists_you =
+                    cfg.is_joint_consensus() || listed(cfg.nodes()) || listed(cfg.learners());
+            }
+            return a;
+        }
+        if (const auto it = _creating.find(id); it != _creating.end()) {
+            return {ReplicaState::absent, it->second.epoch, it->second.digest};
+        }
+        return {ReplicaState::absent, 0, 0};
+    }
+
+    auto serve_waiting_copies(clock::time_point now) -> void {
+        std::erase_if(_copies, [&](WaitingCopy& w) {
+            const auto it = _hosted.find(w.req.group);
+            auto* n =
+                it == _hosted.end() ? nullptr : _host->group_node(_o.space.to_host(w.req.group));
+            CopyAnswer a;
+            if (n == nullptr || n->get_current_term() != w.req.term) {
+                w.done(encode(a));
+                return true;
+            }
+            if (n->last_applied_index() < w.req.index) {
+                if (now < w.deadline) {
+                    return false;
+                }
+                w.done(encode(a));
+                return true;
+            }
+            auto c = it->second.group->copy_out_checked(w.req.range);
+            if (c.command) {
+                a.status = CopyStatus::copied;
+                a.command = std::move(c.command);
+                bump(&ServerStats::copies_served);
+            } else if (c.corrupt) {
+                a.status = CopyStatus::corrupt;
+            }
+            w.done(encode(a));
+            return true;
+        });
+    }
+
+    // Followers tell the leader what is suspect in their columns.
+    auto relay_suspect() -> void {
+        for (auto& [id, h] : _hosted) {
+            if (h.kind == proto::MemberKind::witness) {
+                continue;
+            }
+            auto* n = _host->group_node(_o.space.to_host(id));
+            if (n == nullptr || n->is_leader()) {
+                continue;
+            }
+            const auto leader = n->known_leader();
+            if (!leader || *leader == _o.server_id) {
+                continue;
+            }
+            const auto to = peer_member(*leader);
+            if (!to) {
+                continue;
+            }
+            SuspectReport s{id, _o.server_id, h.group->suspect()};
+            _o.peers->send(*to, encode(PeerRequest{std::move(s)}),
+                           [](std::optional<std::vector<std::byte>>) {});
+        }
+    }
+
+    // ── reports ─────────────────────────────────────────────────────────────
+
+    auto report_status() -> void {
+        if (!_o.report) {
+            return;
+        }
+        proto::GroupStatus status;
+        std::map<std::uint8_t, proto::DriveCapacity> drives;
+        for (std::size_t d = 0; d < _o.drives.size(); ++d) {
+            auto& c = drives[static_cast<std::uint8_t>(d)];
+            c.drive = static_cast<std::uint8_t>(d);
+        }
+        for (auto& [id, h] : _hosted) {
+            auto* n = _host->group_node(_o.space.to_host(id));
+            if (n == nullptr) {
+                continue;
+            }
+            proto::GroupStatusEntry e;
+            e.volume_id = h.volume;
+            e.group_id = id;
+            e.epoch = h.group->layout_epoch();
+            e.term = n->get_current_term();
+            e.applied_index = n->last_applied_index();
+            e.commit_index = e.applied_index;
+            e.kind = static_cast<std::uint8_t>(h.kind);
+            e.drive = h.drive;
+            const auto cfg = n->current_configuration();
+            const bool learner =
+                std::ranges::find(cfg.learners(), _o.server_id) != cfg.learners().end();
+            if (h.local->store_failed()) {
+                e.state = proto::GroupMemberState::store_failed;
+            } else if (h.local->leadership().leading) {
+                e.state = proto::GroupMemberState::leader;
+            } else if (learner) {
+                e.state = proto::GroupMemberState::learner;
+            } else {
+                e.state = proto::GroupMemberState::follower;
+            }
+            if (h.kind != proto::MemberKind::witness) {
+                const auto bytes = h.group->written_blocks() * h.group->block_size();
+                e.allocated_bytes = bytes;
+                auto& c = drives[h.drive];
+                c.allocated_bytes += bytes;
+                if (const auto geo = h.group->geometry()) {
+                    c.reserved_bytes += geo->column_blocks() * geo->block_size;
+                }
+                ++c.replicas;
+            }
+            status.entries.push_back(e);
+        }
+        if (!status.entries.empty()) {
+            _o.report(proto::ReportBody{status});
+        }
+        proto::Capacity cap;
+        for (auto& [d, c] : drives) {
+            if (const auto free = _o.files->free_bytes(_o.drives[d])) {
+                c.capacity_bytes = *free + c.allocated_bytes;
+            }
+            cap.drives.push_back(c);
+        }
+        if (!cap.drives.empty()) {
+            _o.report(proto::ReportBody{cap});
+        }
+    }
+
+    // ── scrub ───────────────────────────────────────────────────────────────
+
+    auto scrubber(std::uint8_t drive) -> ScrubScheduler& {
+        auto it = _scrub.find(drive);
+        if (it == _scrub.end()) {
+            it = _scrub.emplace(drive, ScrubScheduler{*_o.scrub}).first;
+        }
+        return it->second;
+    }
+
+    auto scrub_step(clock::time_point now) -> void {
+        if (!_o.scrub) {
+            return;
+        }
+        for (auto& [drive, s] : _scrub) {
+            const auto t = s.next(now);
+            if (!t) {
+                continue;
+            }
+            const auto it = _hosted.find(t->group_id);
+            const auto found = it == _hosted.end() ? 0 : it->second.local->scrub(t->range);
+            s.done(*t, found, now);
+            if (found != 0) {
+                const std::lock_guard lock{_stats_mu};
+                _stats.scrub_found += found;
+            }
+        }
+    }
+
+    options_type _o;
+    std::unique_ptr<raft_host> _host;
+    std::unique_ptr<Gateway> _gateway;
+    std::shared_ptr<Inbox> _inbox{std::make_shared<Inbox>()};
+    std::atomic<bool> _running{false};
+    std::atomic<bool> _stalled{false};
+    std::thread _thread;
+
+    std::map<std::uint64_t, Layout> _layouts;  // newest per volume
+    std::map<std::uint64_t, Hosted> _hosted;   // by group id
+    std::map<std::uint64_t, Creating> _creating;
+    std::vector<WaitingCopy> _copies;
+    std::map<std::uint8_t, ScrubScheduler> _scrub;
+    clock::time_point _next_suspect{};
+    clock::time_point _next_status{};
+
+    // Handed to the host's factories during create_group().
+    std::optional<std::pair<log_engine, std::shared_ptr<sink_type>>> _opening;
+    std::shared_ptr<StripeGroup> _opening_group;
+
+    mutable std::mutex _peers_mu;
+    std::set<std::uint64_t> _allowed;
+    std::map<std::uint64_t, proto::LayoutMember> _addresses;
+
+    mutable std::mutex _stats_mu;
+    ServerStats _stats;
+};
+
+}  // namespace kythira::khold::node

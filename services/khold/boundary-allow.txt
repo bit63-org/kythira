@@ -4,6 +4,7 @@
 # Core *_impl.hpp headers the khold module may include, one per line, with
 # the reason (services/README.md, "Boundary rules"). Only the composition root
 # (cmd/khold_node) and tests that stand up an in-process cluster may be
-# listed. Empty until the daemon composes its multi-raft host (task 13).
+# listed.
 #
 # file                                   allowed core *_impl.hpp       why
+tests/khold_node_server_test.cpp               multi_raft_impl.hpp           in-process node servers on the multi-raft fabric
