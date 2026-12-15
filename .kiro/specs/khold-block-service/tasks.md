@@ -494,6 +494,11 @@ spec.
     reversal midway, under mixed load, checking Requirement 15.5
   - Version 1 initiator through a gateway ↔ version 2 initiator direct,
     on re-attach, both ways
+  - Protocol versions done: `docker/cluster/run.sh reattach` (version 1
+    through the split layout's gateway, re-attached co-located under a
+    new generation for version 2, then split again for version 1, the
+    first generation fenced). The hold ↔ khold part waits for the hold
+    side (task 19, antikythera)
   - _Requirements: 15.3-15.5, 20.4_
 
 - [ ] 21. EC2 module integration
