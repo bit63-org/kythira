@@ -367,15 +367,27 @@ public:
 private:
     // The work queue the driving thread drains; a closed inbox drops work
     // posted after the server stopped (Raft callbacks may still fire).
+    // Posting wakes the driving thread, so a request does not wait out the
+    // rest of a turn's pause before it is handled.
     struct Inbox {
         std::mutex mu;
+        std::condition_variable ready;
         std::deque<std::function<void()>> work;
         bool closed{false};
         auto post(std::function<void()> fn) -> void {
-            const std::lock_guard lock{mu};
-            if (!closed) {
+            {
+                const std::lock_guard lock{mu};
+                if (closed) {
+                    return;
+                }
                 work.push_back(std::move(fn));
             }
+            ready.notify_one();
+        }
+        // Waits up to `pause` for work; returns at once if some is queued.
+        auto wait(std::chrono::steady_clock::duration pause) -> void {
+            std::unique_lock lock{mu};
+            ready.wait_for(lock, pause, [this] { return closed || !work.empty(); });
         }
         auto take() -> std::deque<std::function<void()>> {
             std::deque<std::function<void()>> out;
@@ -385,9 +397,12 @@ private:
         }
         auto close() -> void {
             std::deque<std::function<void()>> dropped;
-            const std::lock_guard lock{mu};
-            closed = true;
-            dropped.swap(work);
+            {
+                const std::lock_guard lock{mu};
+                closed = true;
+                dropped.swap(work);
+            }
+            ready.notify_all();
         }
     };
 
@@ -431,13 +446,15 @@ private:
     auto run() -> void {
         while (_running.load()) {
             const auto started = clock::now();
-            _host->tick();
             for (auto& fn : _inbox->take()) {
                 fn();
             }
             turn();
+            // The Raft host last: what this pass proposed goes on the wire
+            // now (the send phase flushes it), not a pause later.
+            _host->tick();
             _stalled.store(clock::now() - started > std::chrono::seconds{5});
-            std::this_thread::sleep_for(_o.turn);
+            _inbox->wait(_o.turn);
         }
     }
 
