@@ -533,6 +533,11 @@ spec.
   - Scatter-gather I/O with `io_uring` (fallback `preadv`/`pwritev`),
     kernel TLS with NIC offload where present, pipelined replication;
     before and after rows from task 23's harness
+  - Done so far: the node loop wakes on posted work and ticks Raft at
+    the end of each pass (QD1 random read p50 4.7 ms to 0.35 ms; rows in
+    `services/khold/doc/measurements.md`). Left: pipelined replication
+    in the Raft core, `io_uring`, kernel TLS (needs a socket-BIO stream
+    instead of Asio's SSL stream); see the measurements doc
   - _Requirements: 12.4_
 
 - [ ] 25. Documentation
