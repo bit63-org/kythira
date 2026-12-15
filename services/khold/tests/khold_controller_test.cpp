@@ -52,6 +52,10 @@ struct FakeTransport final : kc::Transport {
         order.push_back('k');
     }
     auto destroy_lineage_key(std::uint64_t l) -> void override { destroyed.push_back(l); }
+    std::vector<std::pair<kc::MigrationRecord, bool>> migrations;
+    auto migration_changed(const kc::MigrationRecord& m, bool done) -> void override {
+        migrations.emplace_back(m, done);
+    }
 };
 
 struct World {
@@ -624,4 +628,234 @@ BOOST_AUTO_TEST_CASE(replacements_survive_restore_and_abandon_gives_space_back,
     BOOST_CHECK(c2.export_state() == state);
     BOOST_CHECK_EQUAL(total_reserved(inv2, 6), held);
     BOOST_CHECK(!inv2.server(6)->accepts);
+}
+
+// ---- mirror migrations (task 18) ----------------------------------------
+
+namespace {
+
+constexpr std::uint64_t mig = 5;
+
+auto khold_end(std::uint64_t v) -> kc::MirrorEnd {
+    return {proto::MirrorBackend::khold, v};
+}
+auto hold_end(std::uint64_t v) -> kc::MirrorEnd {
+    return {proto::MirrorBackend::hold, v};
+}
+
+// Commits what is proposed, every end reports it applied, and the
+// controller ticks: one step of a migration.
+auto step(World& w, std::initializer_list<std::uint64_t> volumes) -> void {
+    w.commit_all();
+    for (const auto v : volumes) {
+        if (w.c.volume(v) != nullptr) {
+            w.report_applied(v);
+        }
+    }
+    w.now += 10ms;
+    w.c.tick(w.now);
+    w.commit_all();
+}
+
+auto state_of(const World& w) -> kc::MigrationState {
+    const auto* m = w.c.migration(mig);
+    BOOST_REQUIRE(m != nullptr);
+    return m->state;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(khold_to_khold_attached_runs_every_state, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    BOOST_REQUIRE(w.c.attach(1, 10, 99, proto::AttachMode::rw, w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+
+    auto target = spec(2, w.c.volume(1)->layout.lineage_id);
+    BOOST_CHECK(w.c.start_migration({.id = mig, .source = khold_end(1), .target = khold_end(2)},
+                                    w.now)
+                    .error() == Error::bad_spec);  // a khold target needs its spec
+    BOOST_REQUIRE(
+        w.c.start_migration(
+               {.id = mig, .source = khold_end(1), .target = khold_end(2), .target_volume = target},
+               w.now)
+            .has_value());
+    w.commit_all();
+    BOOST_CHECK(state_of(w) == kc::MigrationState::prepare);
+    // Prepare: the target exists, a mirror target with the source's
+    // attachments; the source is marked; both name the other.
+    const auto* t = w.c.volume(2);
+    const auto* s = w.c.volume(1);
+    BOOST_REQUIRE(t != nullptr);
+    BOOST_CHECK(t->layout.attachments == s->layout.attachments);
+    BOOST_CHECK((t->layout.flags & proto::layout_flags::mirror_target) != 0);
+    BOOST_CHECK((s->layout.flags & proto::layout_flags::mirror_source) != 0);
+    BOOST_CHECK(t->layout.mirror.peer_volume == 1 && s->layout.mirror.peer_volume == 2);
+    BOOST_CHECK(s->layout.mirror.phase == proto::MirrorPhase::prepare);
+    BOOST_CHECK(proto::encode_volume_layout(w.c.layout_for(*t, 1)).has_value());
+    BOOST_CHECK(proto::encode_volume_layout(w.c.layout_for(*s, 1)).has_value());
+    // Frozen while it migrates.
+    BOOST_CHECK(w.c.attach(1, 11, 98, proto::AttachMode::ro, w.now).error() == Error::migrating);
+    BOOST_CHECK(w.c.detach(2, 10, w.now).error() == Error::migrating);
+    BOOST_CHECK(w.c.delete_volume(2, w.now).error() == Error::migrating);
+    // Nothing moves on until both ends report the state's epoch.
+    w.c.tick(w.now);
+    BOOST_CHECK(state_of(w) == kc::MigrationState::prepare);
+
+    step(w, {1, 2});  // -> mirror (attached)
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    BOOST_CHECK(w.c.volume(1)->layout.mirror.phase == proto::MirrorPhase::mirror);
+    BOOST_CHECK(w.c.copy_complete(mig, w.now).error() == Error::bad_state);
+    step(w, {1, 2});  // -> copy
+    BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
+    BOOST_CHECK(w.c.volume(2)->layout.mirror.phase == proto::MirrorPhase::copy);
+
+    // The copier's marks are committed.
+    BOOST_REQUIRE(w.c.copy_progress(mig, 1000).has_value());
+    w.commit_all();
+    BOOST_CHECK_EQUAL(w.c.migration(mig)->copied_blocks, 1000U);
+    BOOST_REQUIRE(w.c.copy_progress(mig, 500).has_value());  // never backwards
+    BOOST_CHECK(w.t.proposed.empty());
+
+    // Cut-over: the target alone, the source's attachments fenced; then
+    // the source goes.
+    step(w, {1, 2});
+    BOOST_REQUIRE(w.c.copy_complete(mig, w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(state_of(w) == kc::MigrationState::cut_over);
+    BOOST_CHECK(w.c.stop_migration(mig).error() == Error::bad_state);
+    t = w.c.volume(2);
+    s = w.c.volume(1);
+    BOOST_CHECK_EQUAL(t->layout.flags & proto::layout_flags::mirror_target, 0U);
+    BOOST_CHECK(t->layout.mirror == proto::LayoutMirror{});
+    BOOST_CHECK_EQUAL(t->layout.attachments.size(), 1U);
+    BOOST_CHECK(s->layout.attachments.empty());
+    BOOST_CHECK(!w.c.generation_fenced(1, 1));
+    w.report_applied(1);
+    BOOST_CHECK(w.c.generation_fenced(1, 1));
+    step(w, {1, 2});
+    BOOST_CHECK(w.c.migration(mig) == nullptr);
+    BOOST_CHECK(w.c.volume(1) == nullptr);
+    BOOST_CHECK(w.c.volume(2) != nullptr);
+    BOOST_CHECK(!w.c.lineage_erased(w.c.volume(2)->layout.lineage_id));  // the target holds it
+    BOOST_REQUIRE(!w.t.migrations.empty());
+    BOOST_CHECK(w.t.migrations.back().second);
+    // Free again: the target takes attachments.
+    BOOST_CHECK(w.c.attach(2, 11, 98, proto::AttachMode::ro, w.now).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(a_detached_volume_skips_the_mirror, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                       .source = khold_end(1),
+                                       .target = khold_end(2),
+                                       .target_volume = spec(2, w.c.volume(1)->layout.lineage_id)},
+                                      w.now)
+                      .has_value());
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
+    BOOST_CHECK(!w.c.migration(mig)->attached);
+}
+
+BOOST_AUTO_TEST_CASE(stop_before_cut_over_keeps_the_source, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    BOOST_REQUIRE(w.c.attach(1, 10, 99, proto::AttachMode::rw, w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                       .source = khold_end(1),
+                                       .target = khold_end(2),
+                                       .target_volume = spec(2, w.c.volume(1)->layout.lineage_id)},
+                                      w.now)
+                      .has_value());
+    step(w, {1, 2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    BOOST_REQUIRE(w.c.stop_migration(mig).has_value());
+    w.commit_all();
+    BOOST_CHECK(state_of(w) == kc::MigrationState::stop);
+    BOOST_CHECK(w.c.volume(2)->layout.attachments.empty());
+    BOOST_CHECK(w.c.volume(1)->layout.mirror == proto::LayoutMirror{});
+    BOOST_CHECK_EQUAL(w.c.volume(1)->layout.flags & proto::layout_flags::mirror_source, 0U);
+    step(w, {1, 2});
+    BOOST_CHECK(w.c.migration(mig) == nullptr);
+    BOOST_CHECK(w.c.volume(2) == nullptr);
+    BOOST_REQUIRE(w.c.volume(1) != nullptr);
+    BOOST_CHECK_EQUAL(w.c.volume(1)->layout.attachments.size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_new_leader_resumes_at_the_committed_mark, *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    step(w, {1});
+    BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                       .source = khold_end(1),
+                                       .target = khold_end(2),
+                                       .target_volume = spec(2, w.c.volume(1)->layout.lineage_id)},
+                                      w.now)
+                      .has_value());
+    step(w, {1, 2});
+    BOOST_REQUIRE(w.c.copy_progress(mig, 4096).has_value());
+    w.commit_all();
+    const auto state = w.c.export_state();
+    BOOST_REQUIRE_EQUAL(state.migrations.size(), 1U);
+
+    FakeTransport t2;
+    kc::Controller c2{t2, w.inv};
+    c2.restore(state);
+    BOOST_REQUIRE(c2.migration(mig) != nullptr);
+    BOOST_CHECK_EQUAL(c2.migration(mig)->copied_blocks, 4096U);
+    BOOST_CHECK(c2.migration(mig)->state == kc::MigrationState::copy);
+    BOOST_CHECK(c2.migrating(1) && c2.migrating(2));
+    BOOST_CHECK(c2.export_state() == state);
+}
+
+BOOST_AUTO_TEST_CASE(hold_to_khold_waits_for_the_hold_end, *boost::unit_test::timeout(30)) {
+    World w;
+    const proto::VolumeAttachment att{10, 99, 3, proto::AttachMode::rw};
+    auto target = spec(2);
+    BOOST_REQUIRE(w.c.start_migration({.id = mig,
+                                       .source = hold_end(50),
+                                       .target = khold_end(2),
+                                       .target_volume = target,
+                                       .capacity_blocks = target.capacity_blocks,
+                                       .attachments = {att}},
+                                      w.now)
+                      .has_value());
+    step(w, {2});
+    // The target holds the hold volume's attachment, generation and all;
+    // the hold end has not said it is ready, so nothing moves.
+    BOOST_REQUIRE(w.c.volume(2) != nullptr);
+    BOOST_REQUIRE_EQUAL(w.c.volume(2)->layout.attachments.size(), 1U);
+    BOOST_CHECK(w.c.volume(2)->layout.attachments.front() == att);
+    BOOST_CHECK(w.c.volume(2)->layout.mirror.peer_backend == proto::MirrorBackend::hold);
+    BOOST_CHECK(state_of(w) == kc::MigrationState::prepare);
+    BOOST_REQUIRE(!w.t.migrations.empty());
+    BOOST_CHECK(w.t.migrations.back().first.source == hold_end(50));
+    w.c.hold_end_ready(mig, kc::MigrationState::prepare);
+    step(w, {2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::mirror);
+    w.c.hold_end_ready(mig, kc::MigrationState::mirror);
+    step(w, {2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::copy);
+    w.c.hold_end_ready(mig, kc::MigrationState::copy);
+    step(w, {2});
+    BOOST_REQUIRE(w.c.copy_complete(mig, w.now).has_value());
+    step(w, {2});
+    BOOST_CHECK(state_of(w) == kc::MigrationState::cut_over);
+    w.c.hold_end_ready(mig, kc::MigrationState::cut_over);  // hold fenced its side
+    step(w, {2});
+    BOOST_CHECK(w.c.migration(mig) == nullptr);
+    BOOST_REQUIRE(w.c.volume(2) != nullptr);
+    BOOST_CHECK_EQUAL(w.c.volume(2)->layout.attachments.size(), 1U);
+    // New generations continue past the hold volume's.
+    const auto gen = w.c.attach(2, 11, 98, proto::AttachMode::ro, w.now);
+    BOOST_REQUIRE(gen.has_value());
+    BOOST_CHECK_EQUAL(*gen, 4U);
 }

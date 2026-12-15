@@ -93,6 +93,10 @@ kythira_khold_test(khold_controller_placement_test khold_controller_placement_te
 # erasure, and a controller rebuilt from its exported state.
 kythira_khold_test(khold_controller_test khold_controller_test.cpp)
 
+# The mirror migration's copier (task 18, Requirement 15.3): hydrate
+# writes in chunks, guest writes win, progress marks, retries, holes.
+kythira_khold_test(khold_copier_test khold_copier_test.cpp)
+
 # Scrub and lost blocks (task 12, Requirement 8.4): the per-drive scrub
 # scheduler's order and pacing, a group's scrub reads, and blocks recorded
 # lost when no copy reads clean.
