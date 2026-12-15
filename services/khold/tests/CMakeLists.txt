@@ -80,4 +80,16 @@ kythira_khold_test(khold_gateway_test khold_gateway_test.cpp)
 # median, the floor and the window both ways, on synthetic time.
 kythira_khold_test(khold_fail_slow_test khold_fail_slow_test.cpp)
 
+# Controller placement (task 11, Requirements 3.2, 4.3, 4.4, 5.3, 5.4 and
+# 12.2): the design's worked widths, failure domains, drive spread,
+# reservations against overcommit, watermarks and shared leader budgets.
+kythira_khold_test(khold_controller_placement_test khold_controller_placement_test.cpp)
+
+# khold_controller's volume state machine (task 11, Requirements 6.1, 6.5,
+# 6.7, 18.1, 18.2): decisions committed before acting, layouts per member
+# and attachment server, generations fenced only once every group reports
+# the layout applied, resends on tick, growth, QoS, delete with lineage
+# erasure, and a controller rebuilt from its exported state.
+kythira_khold_test(khold_controller_test khold_controller_test.cpp)
+
 kythira_scale_test_timeouts()
