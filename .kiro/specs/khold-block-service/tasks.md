@@ -324,14 +324,32 @@ spec.
     read back; a new attachment takes the next generation) and
     `overcommit_full` (the leader's drive fills: only writes needing new
     space fail, with `no_space`, and the replica moves to the spare).
-    Left: scrub scheduling (with task 12's scrub) and `khold_testctl`
-    (with task 13, whose node it drives).
+    Scrubs are paced by each node per drive (task 12), not by the
+    controller. Left: `khold_testctl` (with task 13, whose node it
+    drives).
 
 - [ ] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive
     at once; repair from peers; `checksum_unrepairable` handling
   - Sim cases: `bit_rot`, `scrub_mends`
   - _Requirements: 8.4_
+  - Done: `ScrubScheduler` (scrub.hpp) per drive hands out paced chunks
+    of one replica at a time, oldest full pass first, at the rate that
+    reads every column on the drive within 70 % of the period;
+    `RaftLocalGroup::scrub` reads a chunk and marks what reads bad
+    (unreadable on the leader, suspect on a follower, which the leader
+    then rewrites from its copy). A block that reads bad on the leader
+    and on every other data member for `unrepairable_after` (2 s) is
+    recorded lost on every member by a settling zero flagged `lost`
+    (store entry flag 2: reads fail, scrub and peer copies skip it,
+    rebuilds carry it, a write or zero ends it); the leader reports
+    `checksum_unrepairable` and reads of it answer `io_error`, that read
+    only. A peer whose copy reads bad says so (`copy_out_checked`), as
+    opposed to one that cannot vouch for a clean copy yet. Sim cases
+    `bit_rot`, `scrub_mends` and `checksum_unrepairable`. The controller
+    does not schedule scrubs: each node paces its own drives; the
+    antikythera `scrub` volume op (an operator's extra pass) waits for
+    task 13's node.
 
 - [ ] 13. `khold_node` and the co-located cluster
   - Daemon, `KYTHIRA_KHOLD_ROLES` (default `gateway,data`), TLS

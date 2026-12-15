@@ -54,8 +54,9 @@
 // `max_rebuilds_per_server` rebuilds at once, which spreads a server
 // loss's rebuilds over many sources and targets.
 //
-// Not here yet (later task 11 slices and tasks 12, 15): scrub scheduling,
-// mirror migrations, khold_testctl.
+// Scrubs are not scheduled here: each node paces its own drives
+// (scrub.hpp, task 12) so every replica is read within the period.
+// Not here yet (tasks 13 and 15): khold_testctl, mirror migrations.
 
 #include <kythira/khold/controller/placement.hpp>
 #include <kythira/khold/khold_proto.hpp>

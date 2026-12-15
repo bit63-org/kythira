@@ -130,11 +130,12 @@ public:
 }
 
 // Fetches a reconcile command carrying a data member's content of `range`
-// (StripeGroup::copy_out on a member whose log matches the leader's), or
-// nullopt if no such member can supply it now. `done` may run on any
-// thread; RaftLocalGroup posts it.
-using PeerCopy =
-    std::function<void(BlockRange range, std::function<void(std::optional<GroupCommand>)> done)>;
+// (StripeGroup::copy_out_checked on a member whose log matches the
+// leader's), or none if no such member can supply it now, flagged
+// `corrupt` when every data member that could answer holds a copy that
+// reads bad. `done` may run on any thread; RaftLocalGroup posts it.
+using PeerCopyResult = StripeGroup::PeerCopyResult;
+using PeerCopy = std::function<void(BlockRange range, std::function<void(PeerCopyResult)> done)>;
 using Post = std::function<void(std::function<void()>)>;
 
 // What a member reports about its group (antikythera's `group_fault`
@@ -164,6 +165,12 @@ struct RaftLocalGroupOptions {
     // Between membership steps that were refused or failed (the leader
     // retries the same step; a learner not yet caught up waits as long).
     std::chrono::milliseconds membership_retry{std::chrono::milliseconds{100}};
+    // Requirement 8.4: a block that reads bad here and on every other data
+    // member for this long is lost: recorded so on every member, reported
+    // `checksum_unrepairable`, and its reads fail with `io_error` until it
+    // is written again. The wait lets a drive that refused a read for a
+    // moment (a remapped sector) answer again before giving up.
+    std::chrono::milliseconds unrepairable_after{std::chrono::milliseconds{2000}};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -231,6 +238,32 @@ public:
     auto report_member_suspect(std::uint64_t member, std::span<const BlockRange> ranges) -> void {
         _member_clean[member] = ranges.empty();
         report_member_suspect(ranges);
+    }
+
+    // Scrub (task 12): reads one range of this member's column, as the
+    // node's ScrubScheduler hands it out. Blocks that read bad become
+    // suspect: on the leader as unreadable, so its next reconcile mends
+    // them from a peer (or records them lost if no copy reads clean); on a
+    // follower as plain suspect ranges, which reach the leader like any
+    // member's and are rewritten from its copy. Returns how many it found.
+    auto scrub(BlockRange r) -> std::size_t {
+        if (_group->is_witness() || _store_failed || _group->failed()) {
+            return 0;
+        }
+        auto found = _group->scrub(r);
+        if (!found || found->empty()) {
+            return 0;
+        }
+        if (_node.is_leader()) {
+            (void)_group->mark_unreadable(*found);
+        } else {
+            std::vector<BlockRange> ranges;
+            for (const auto b : *found) {
+                ranges.push_back({b, 1});
+            }
+            (void)_group->mark_suspect(ranges);
+        }
+        return found->size();
     }
 
     auto serve(Part part, PartDone done) -> void override {
@@ -417,8 +450,16 @@ private:
             return;
         }
         if (!bad->empty()) {
-            // Requirement 9.4: suspect from now on; the next reconcile
+            // Requirement 8.4: blocks no replica could mend fail this read
+            // only. Others (9.4): suspect from now on; the next reconcile
             // copies them from a peer and the initiator's retry is served.
+            const auto lost = _group->lost(*bad);
+            std::erase_if(
+                *bad, [&](std::uint64_t b) { return std::ranges::find(lost, b) != lost.end(); });
+            if (bad->empty()) {
+                answer(proto::HoldV2Status::io_error);
+                return;
+            }
             answer(_group->mark_unreadable(*bad) ? proto::HoldV2Status::repairing
                                                  : proto::HoldV2Status::not_leader);
             return;
@@ -732,16 +773,24 @@ private:
                     continue;
                 }
                 ++round->outstanding;
-                _peer_copy({at, 1}, [post = _post, self = this->weak_from_this(),
-                                     round](std::optional<GroupCommand> c) {
-                    post([self, round, c = std::move(c)] {
+                _peer_copy({at, 1}, [post = _post, self = this->weak_from_this(), round,
+                                     at](PeerCopyResult c) {
+                    post([self, round, at, c = std::move(c)] {
                         auto s = self.lock();
                         if (!s) {
                             return;
                         }
-                        if (c && s->still_leading(round->term)) {
-                            s->submit_reconcile(round, *c);
+                        if (!s->still_leading(round->term)) {
+                            round->complete = false;
+                        } else if (c.command) {
+                            s->_corrupt_since.erase(at);
+                            s->submit_reconcile(round, *c.command);
+                        } else if (c.corrupt && s->unrepairable(at)) {
+                            s->submit_reconcile(round, StripeGroup::lost_command({at, 1}));
                         } else {
+                            if (!c.corrupt) {
+                                s->_corrupt_since.erase(at);
+                            }
                             round->complete = false;
                         }
                         s->settle(round);
@@ -750,6 +799,19 @@ private:
             }
         }
         settle(round);
+    }
+
+    // Every copy of block `at` reads bad: true once that has lasted
+    // `unrepairable_after`, reporting checksum_unrepairable then.
+    auto unrepairable(std::uint64_t at) -> bool {
+        const auto now = clock::now();
+        const auto [it, fresh] = _corrupt_since.try_emplace(at, now);
+        if (fresh || now - it->second < _options.unrepairable_after) {
+            return false;
+        }
+        _corrupt_since.erase(it);
+        report(proto::GroupFaultKind::checksum_unrepairable, _node.get_node_id());
+        return true;
     }
 
     struct Round {
@@ -822,6 +884,7 @@ private:
     bool _membership_busy{false};
     clock::time_point _next_membership{};
     std::map<std::uint64_t, bool> _member_clean;
+    std::map<std::uint64_t, clock::time_point> _corrupt_since;  // blocks no copy of reads clean
 };
 
 }  // namespace kythira::khold

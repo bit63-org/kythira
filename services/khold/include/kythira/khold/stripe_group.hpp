@@ -1110,14 +1110,24 @@ public:
     // member's log matches the leader's (same last index and term), so its
     // in-place content is the leader's log's.
     [[nodiscard]] auto copy_out(BlockRange r) const -> std::optional<GroupCommand> {
+        return copy_out_checked(r).command;
+    }
+
+    // copy_out, saying why nothing came: `corrupt` when this member's
+    // copy reads bad (an EIO, a CRC mismatch, or a block recorded lost),
+    // as opposed to a range it cannot vouch for yet (suspect).
+    struct PeerCopyResult {
+        PeerCopyResult() = default;
+        // NOLINTNEXTLINE(google-explicit-constructor): a plain copy converts
+        PeerCopyResult(std::optional<GroupCommand> c, bool bad = false)
+            : command{std::move(c)}, corrupt{bad} {}
+        std::optional<GroupCommand> command;
+        bool corrupt{false};
+    };
+    [[nodiscard]] auto copy_out_checked(BlockRange r) const -> PeerCopyResult {
         const std::lock_guard lock{_mu};
         if (!_store || r.blocks == 0 || r.blocks > GroupCommand::max_blocks) {
-            return std::nullopt;
-        }
-        for (const auto& s : _store->suspect()) {
-            if (overlaps(s, r) && !only_unreadable(s, r)) {
-                return std::nullopt;
-            }
+            return {};
         }
         GroupCommand c;
         c.kind = CommandKind::reconcile;
@@ -1125,15 +1135,26 @@ public:
         c.blocks = static_cast<std::uint32_t>(r.blocks);
         c.payload.resize(static_cast<std::size_t>(r.blocks) * _block_size);
         c.crcs.resize(r.blocks);
+        // A copy that reads bad is corrupt whatever else made it suspect
+        // (this member's own scrub, say); one that reads clean still needs
+        // vouching for.
         auto bad = _store->read(r.lba, c.payload, c.crcs);
-        if (!bad || !bad->empty()) {
-            return std::nullopt;
+        if (!bad) {
+            return {};
+        }
+        if (!bad->empty()) {
+            return {std::nullopt, true};
+        }
+        for (const auto& s : _store->suspect()) {
+            if (overlaps(s, r) && !only_unreadable(s, r)) {
+                return {};
+            }
         }
         for (std::uint64_t i = 0; i < r.blocks; ++i) {
             c.crcs[i] = ak::crc32c::of(std::span{c.payload}.subspan(
                 static_cast<std::size_t>(i) * _block_size, _block_size));
         }
-        return c;
+        return {std::move(c), false};
     }
 
     // On a leader, for its own suspect blocks: a reconcile command carrying
@@ -1170,6 +1191,74 @@ public:
                 static_cast<std::size_t>(i) * _block_size, _block_size));
         }
         return c;
+    }
+
+    // Which of `blocks` are recorded lost (reads of them fail with
+    // `io_error` instead of waiting for a repair that cannot come).
+    [[nodiscard]] auto lost(std::span<const std::uint64_t> blocks) const
+        -> std::vector<std::uint64_t> {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return {};
+        }
+        return _store->lost_blocks(blocks).value_or(std::vector<std::uint64_t>{});
+    }
+
+    // A leader's reconcile command recording `r` lost on every member.
+    [[nodiscard]] static auto lost_command(BlockRange r) -> GroupCommand {
+        GroupCommand c;
+        c.kind = CommandKind::zero;
+        c.flags = command_flags::settles | command_flags::lost;
+        c.lba = r.lba;
+        c.blocks = static_cast<std::uint32_t>(r.blocks);
+        return c;
+    }
+
+    // Scrub (task 12): reads [r) and returns the blocks that read bad and
+    // are not already suspect or lost, for the caller to mark (a leader
+    // with mark_unreadable, a follower with mark_suspect, which its leader
+    // then reconciles from its own copy). Never-written blocks cost no
+    // read. Errors are the store's (a failed store).
+    [[nodiscard]] auto scrub(BlockRange r) const
+        -> std::expected<std::vector<std::uint64_t>, StoreError> {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return std::vector<std::uint64_t>{};
+        }
+        std::vector<std::uint64_t> found;
+        const auto suspect = _store->suspect();
+        for (auto at = r.lba; at < r.end();) {
+            auto next = _store->next_written(at);
+            if (!next) {
+                return std::unexpected(next.error());
+            }
+            if (!next->has_value() || **next >= r.end()) {
+                break;
+            }
+            at = **next;
+            const auto n = std::min<std::uint64_t>(r.end() - at, GroupCommand::max_blocks);
+            std::vector<std::byte> data(static_cast<std::size_t>(n) * _block_size);
+            std::vector<std::uint32_t> crcs(n);
+            auto bad = _store->read(at, data, crcs);
+            if (!bad) {
+                return std::unexpected(bad.error());
+            }
+            auto lost = _store->lost_blocks(*bad);
+            if (!lost) {
+                return std::unexpected(lost.error());
+            }
+            for (const auto b : *bad) {
+                const bool known = std::ranges::find(*lost, b) != lost->end() ||
+                                   std::ranges::any_of(suspect, [&](const BlockRange& s) {
+                                       return overlaps(s, {b, 1});
+                                   });
+                if (!known) {
+                    found.push_back(b);
+                }
+            }
+            at += n;
+        }
+        return found;
     }
 
     // The ranges reads still wait on.
@@ -1233,11 +1322,21 @@ private:
             if (!bad) {
                 return std::unexpected(bad.error());
             }
+            // Blocks recorded lost travel as lost: no copy will mend them.
+            auto lost = _store->lost_blocks(*bad);
+            if (!lost) {
+                return std::unexpected(lost.error());
+            }
             // Runs of one kind: written (CRC set), unwritten (CRC 0), bad.
             std::uint32_t i = 0;
             while (i < n) {
                 const auto lba = at + i;
                 const bool is_bad = std::ranges::find(*bad, lba) != bad->end();
+                if (is_bad && std::ranges::find(*lost, lba) != lost->end()) {
+                    plan.commands.push_back(lost_command({lba, 1}));
+                    ++i;
+                    continue;
+                }
                 if (is_bad) {
                     plan.unreadable.push_back(lba);
                     block_store_format::add_range(plan.needs_peer, {lba, 1}, unbounded);
@@ -1321,7 +1420,11 @@ private:
                 break;
             }
             case CommandKind::zero:
-                r = _store->zero(c.lba, c.blocks);
+                if ((c.flags & command_flags::lost) != 0) {
+                    r = _store->mark_lost(c.lba, c.blocks);
+                } else {
+                    r = _store->zero(c.lba, c.blocks);
+                }
                 break;
             case CommandKind::layout:
                 break;
