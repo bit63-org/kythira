@@ -470,6 +470,11 @@ spec.
     `hydrate` writes honoured by the block store's written bits
   - Sim cases: `mirror_source_failover`, `mirror_target_failover`,
     `mirror_cutover_leader_change`
+  - Controller and copier done: `Controller::start_migration` /
+    `copy_progress` / `copy_complete` / `stop_migration` /
+    `hold_end_ready`, committed `MigrationRecord`s in the exported state,
+    each khold end's layout published per state, `Transport::
+    migration_changed` for the host (hold end, copier); `copier.hpp`
   - _Requirements: 15.3, 15.5_
 
 - [ ] 19. **(antikythera)** Mirror migration, oar-blk and hold side
