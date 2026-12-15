@@ -665,12 +665,20 @@ auto read_layout(const std::filesystem::path& p) -> proto::VolumeLayout {
     return *l;
 }
 
-// One blocking TLS session to one server, opened with HELLO.
+// One TLS session to one server, opened with HELLO. Each step (connect,
+// handshake, a request out, its answer back) must finish within
+// `io_timeout`, like a real initiator's request timer: a server that took
+// a request and never answered (a gateway told it is out, a node killed
+// mid-request on a connection the kernel kept) otherwise held the load
+// past every deadline. A step that times out throws; the caller drops
+// the session and resends, as it does for any transport error.
+inline constexpr auto io_timeout = std::chrono::seconds{15};
+
 class Session {
 public:
     Session(ssl::context& ctx, const tcp::endpoint& at) : _s{_ioc, ctx} {
-        _s.next_layer().connect(at);
-        _s.handshake(ssl::stream_base::client);
+        timed("connect", [&](auto done) { _s.next_layer().async_connect(at, done); });
+        timed("handshake", [&](auto done) { _s.async_handshake(ssl::stream_base::client, done); });
     }
     // The answer. Its block data points into this session's buffer, so it
     // is good until the next call.
@@ -679,15 +687,15 @@ public:
         if (!bytes) {
             fail("a request does not encode");
         }
-        net::write(_s, net::buffer(*bytes));
+        send(*bytes);
         _in.resize(proto::hold_v2_header_size);
-        net::read(_s, net::buffer(_in));
+        receive(_in);
         const auto h = proto::decode_hold_v2_header(_in);
         if (!h) {
             fail("the server sent a bad header");
         }
         _in.resize(proto::hold_v2_header_size + h->payload_len);
-        net::read(_s, net::buffer(_in.data() + proto::hold_v2_header_size, h->payload_len));
+        receive(std::span{_in}.subspan(proto::hold_v2_header_size));
         auto r = proto::decode_hold_v2_frame(_in);
         if (!r) {
             fail("the server sent a bad frame");
@@ -701,15 +709,15 @@ public:
         if (!bytes) {
             fail("a version 1 request does not encode");
         }
-        net::write(_s, net::buffer(*bytes));
+        send(*bytes);
         _in.resize(proto::hold_header_size);
-        net::read(_s, net::buffer(_in));
+        receive(_in);
         const auto h = proto::decode_hold_header(_in);
         if (!h) {
             fail("the server sent a bad version 1 header");
         }
         _in.resize(proto::hold_header_size + h->payload_len);
-        net::read(_s, net::buffer(_in.data() + proto::hold_header_size, h->payload_len));
+        receive(std::span{_in}.subspan(proto::hold_header_size));
         auto r = proto::decode_hold_frame(_in);
         if (!r) {
             fail("the server sent a bad version 1 frame");
@@ -718,6 +726,43 @@ public:
     }
 
 private:
+    auto send(std::span<const std::byte> bytes) -> void {
+        timed("send", [&](auto done) { net::async_write(_s, net::buffer(bytes), done); });
+    }
+    auto receive(std::span<std::byte> into) -> void {
+        timed("answer", [&](auto done) { net::async_read(_s, net::buffer(into), done); });
+    }
+
+    // Runs one asynchronous step to completion or to io_timeout. On a
+    // timeout the socket is closed and the aborted handler is run before
+    // returning, since it writes to this frame.
+    template<typename Start> auto timed(const char* what, Start start) -> void {
+        std::optional<boost::system::error_code> result;
+        start([&result](const boost::system::error_code& ec, auto&&...) { result = ec; });
+        _ioc.restart();
+        const auto until = std::chrono::steady_clock::now() + io_timeout;
+        while (!result) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
+                break;
+            }
+            _ioc.run_one_for(until - now);
+        }
+        if (!result) {
+            boost::system::error_code ignored;
+            _s.next_layer().close(ignored);
+            while (!result) {
+                _ioc.restart();
+                _ioc.run_one();
+            }
+            throw std::runtime_error(std::string{what} + ": no progress within " +
+                                     std::to_string(io_timeout.count()) + " s");
+        }
+        if (*result) {
+            throw boost::system::system_error(*result);
+        }
+    }
+
     net::io_context _ioc;
     ssl::stream<tcp::socket> _s;
     std::vector<std::byte> _in;
