@@ -24,6 +24,7 @@
 #include "khold_test_layout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -549,4 +550,37 @@ BOOST_AUTO_TEST_CASE(sink_and_state_machine_adaptors, *boost::unit_test::timeout
     (void)sm.apply(e.command(), 1);
     BOOST_CHECK_EQUAL(r.group->apply_mark(), 1U);
     BOOST_CHECK(!sm.get_state().empty());
+}
+
+// A leader whose drive refused a read may settle the block from its own
+// copy once it reads back clean, but never while an unapplied entry still
+// moves the block's content.
+BOOST_AUTO_TEST_CASE(reread_settles_only_a_clean_block_with_nothing_pending,
+                     *boost::unit_test::timeout(30)) {
+    Replica r;
+    auto first = kh::encode_command(write_cmd(10, 2, 41));
+    (void)r.group->on_append(1, first);
+    r.group->sync();
+    r.group->apply(first, 1);
+
+    r.files.add_fault({"/data", kh::MemOp::read});
+    BOOST_CHECK(!r.group->reread({10, 1}).has_value());
+    const std::array<kh::BlockRange, 1> bad{{{10, 1}}};
+    BOOST_REQUIRE(r.group->mark_suspect(bad));
+    r.files.clear_faults();
+
+    auto second = kh::encode_command(write_cmd(10, 1, 42));
+    (void)r.group->on_append(2, second);
+    r.group->sync();
+    BOOST_CHECK(!r.group->reread({10, 1}).has_value());
+    r.group->apply(second, 2);
+
+    auto c = r.group->reread({10, 1});
+    BOOST_REQUIRE(c.has_value());
+    BOOST_CHECK(c->kind == kh::CommandKind::reconcile);
+    BOOST_CHECK_EQUAL(c->lba, 10U);
+    BOOST_REQUIRE_EQUAL(c->crcs.size(), 1U);
+    const auto now = r.read(10, 1);
+    BOOST_CHECK(std::ranges::equal(c->payload, now));
+    BOOST_CHECK_EQUAL(c->crcs[0], ak::crc32c::of(std::span{now}));
 }

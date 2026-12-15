@@ -243,6 +243,20 @@ spec.
   - Measured: 1 TiB volume back to full redundancy after a server loss
     (loopback and, later, task 23's hardware)
   - _Requirements: 9.1-9.8, 10.1-10.6_
+  - In progress. Done so far: store failure on a member (`media_error`
+    report, `not_leader` to every part, leadership handed to the other
+    data member, then `node::set_campaign_suppressed` so it never
+    campaigns again while it keeps voting and replicating); a read that
+    finds bad blocks marks them suspect, answers `repairing` and the next
+    reconcile copies them from a peer (or, for a drive that only refused
+    the read, re-reads the leader's own copy within the same term);
+    writes to ranges under reconcile answer `repairing`; sim cases
+    `leader_eio_write`, `leader_eio_read`, `follower_eio` and random
+    `eio_read`/`eio_write` faults. Left: fail-slow, region copy, learner
+    rebuild, paced rebuild traffic, moves and `evacuate`, `drive_loss`,
+    `server_loss`, `slow_disk_*`; `controller_link_cut` and
+    `controller_outage` need task 11's controller; `log_full` needs a
+    log device model in the sim (its log is in memory).
 
 - [ ] 11. `khold_controller` and the test controller
   - Deterministic library: placement with failure domains, drives,

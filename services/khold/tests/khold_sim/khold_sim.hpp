@@ -300,14 +300,16 @@ private:
 
 struct Fault {
     enum class Kind : std::uint8_t {
-        crash,         // process restart; `power_loss` also drops unsynced data
-        isolate,       // cut a node from both peers
-        cut_one_way,   // drop a -> b only
-        lossy,         // a <-> b drops some messages and adds latency
-        heal,          // every link back, clean
-        stop,          // the node stays down until heal_all()
-        start,         // a stopped node starts again
-        cut_initiator  // the initiator can no longer reach a node
+        crash,          // process restart; `power_loss` also drops unsynced data
+        isolate,        // cut a node from both peers
+        cut_one_way,    // drop a -> b only
+        lossy,          // a <-> b drops some messages and adds latency
+        heal,           // every link back, clean
+        stop,           // the node stays down until heal_all()
+        start,          // a stopped node starts again
+        cut_initiator,  // the initiator can no longer reach a node
+        eio_write,      // the node's data file refuses writes: its store fails
+        eio_read,       // the node's data file refuses reads for a while (bad blocks)
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -335,7 +337,15 @@ struct Outcome {
     std::size_t ok_reads{0};
     std::size_t faults{0};
     std::size_t elections{0};
+    std::size_t media_errors{0};  // group_fault media_error reports
+    std::size_t repairing{0};     // parts answered `repairing`
 };
+
+// A fault's node: 0 is whoever leads (see World::inject), and
+// `data_follower` the data member that does not.
+inline constexpr std::uint64_t data_follower = 4;
+// How long an injected read error lasts before the drive "remaps" it.
+inline constexpr auto read_error_life = 300ms;
 
 class World {
 public:
@@ -483,6 +493,7 @@ private:
     // the initiator's timeouts and retries, and the lease invariant.
     auto step() -> void {
         _cluster.tick();
+        expire_read_errors();
         run_inbox();
         std::size_t lease_holders = 0;
         for (std::uint64_t id = 1; id <= 3; ++id) {
@@ -539,6 +550,11 @@ private:
         }
         kh::RaftLocalGroupOptions o;
         o.attempt_timeout = attempt_ms();
+        o.report = [this](const proto::GroupFault& f) {
+            if (f.kind == proto::GroupFaultKind::media_error) {
+                ++_out.media_errors;  // runs on the driving thread
+            }
+        };
         m.local = std::make_shared<kh::RaftLocalGroup<krg::node_t>>(
             *n, g, [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); },
             [this, id](kh::BlockRange r,
@@ -744,6 +760,9 @@ private:
                 // already holds the newest layout, so it resends
                 // (design: "waits for its helm's layout; resends").
             case proto::HoldV2Status::repairing:
+                if (status == proto::HoldV2Status::repairing) {
+                    ++_out.repairing;
+                }
             case proto::HoldV2Status::throttled:
                 g.attempt.reset();
                 g.retry_at = clock_type::now() + 20ms;
@@ -816,7 +835,7 @@ private:
     }
 
     auto random_fault() -> Fault {
-        std::uniform_int_distribution<int> kind(0, 6);
+        std::uniform_int_distribution<int> kind(0, 8);
         std::uniform_int_distribution<std::uint64_t> pick(1, 3);
         Fault f;
         f.node = pick(_rng);
@@ -837,6 +856,17 @@ private:
                 break;
             case 4:
                 f.kind = Fault::Kind::cut_initiator;
+                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                break;
+            case 7:
+                f.kind = Fault::Kind::eio_read;
+                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                break;
+            case 8:
+                // A failed store stays failed until the end of the run, so
+                // keep these rarer than the rest.
+                f.kind = std::bernoulli_distribution{0.3}(_rng) ? Fault::Kind::eio_write
+                                                                : Fault::Kind::heal;
                 f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
                 break;
             default:
@@ -863,6 +893,10 @@ private:
                 f.node = l != nullptr ? l->get_node_id() : 1;
                 _last_aimed = f.node;
             }
+        }
+        if (f.node == data_follower) {
+            auto* l = _cluster.leader();
+            f.node = l != nullptr && l->get_node_id() == 1 ? 2 : 1;
         }
         if (f.kind == Fault::Kind::cut_one_way && f.other == 0) {
             for (std::uint64_t o = 1; o <= 3; ++o) {
@@ -913,6 +947,15 @@ private:
             case Fault::Kind::cut_initiator:
                 _initiator_link[f.node - 1] = false;
                 break;
+            case Fault::Kind::eio_write:
+                add_file_fault(f.node, {.path_suffix = "data", .op = kh::MemOp::write});
+                break;
+            case Fault::Kind::eio_read: {
+                const kh::MemFault fault{.path_suffix = "data", .op = kh::MemOp::read};
+                add_file_fault(f.node, fault);
+                _expiring.push_back({clock_type::now() + read_error_life, f.node});
+                break;
+            }
             case Fault::Kind::heal:
                 heal_links();
                 break;
@@ -920,8 +963,9 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 8> names = {
-            "crash", "isolate", "cut_one_way", "lossy", "heal", "stop", "start", "cut_initiator"};
+        static constexpr std::array<const char*, 10> names = {
+            "crash", "isolate", "cut_one_way",   "lossy",     "heal",
+            "stop",  "start",   "cut_initiator", "eio_write", "eio_read"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -932,6 +976,34 @@ private:
             os << " power_loss";
         }
         return os.str();
+    }
+
+    // Each member's injected file faults, so one can expire alone.
+    auto add_file_fault(std::uint64_t id, kh::MemFault f) -> void {
+        _file_faults[id - 1].push_back(f);
+        _cluster.members[id - 1].files.add_fault(std::move(f));
+    }
+    auto set_file_faults(std::uint64_t id, std::vector<kh::MemFault> faults) -> void {
+        auto& files = _cluster.members[id - 1].files;
+        files.clear_faults();
+        for (const auto& f : faults) {
+            files.add_fault(f);
+        }
+        _file_faults[id - 1] = std::move(faults);
+    }
+    // Read errors end after `read_error_life` (the drive remaps the block).
+    auto expire_read_errors() -> void {
+        const auto now = clock_type::now();
+        while (!_expiring.empty() && _expiring.front().first <= now) {
+            const auto id = _expiring.front().second;
+            _expiring.pop_front();
+            auto kept = _file_faults[id - 1];
+            const auto it = std::ranges::find(kept, kh::MemOp::read, &kh::MemFault::op);
+            if (it != kept.end()) {
+                kept.erase(it);
+            }
+            set_file_faults(id, std::move(kept));
+        }
     }
 
     auto cut(std::uint64_t a, std::uint64_t b) -> void {
@@ -960,11 +1032,33 @@ private:
         _live[id - 1] = true;
     }
 
+    // Every link back, every fault gone, every member running. A member
+    // whose store failed restarts on the same drive, now healthy: its
+    // writes were refused, not torn, so its log replays from the leader.
+    // (Replacing it with a rebuilt learner is task 10's region copy.)
+    // Faults go before links come back: Raft runs on its own threads, so
+    // an append arriving between the two would still meet the fault.
     auto heal_all() -> void {
+        _expiring.clear();
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            set_file_faults(id, {});
+        }
         heal_links();
         for (std::uint64_t id = 1; id <= 3; ++id) {
             if (!_live[id - 1]) {
                 start(id);
+            }
+        }
+        restart_failed();
+    }
+
+    // Restart every member whose store has failed. quiesce() calls it on
+    // each pass too: a write already in flight when the faults were
+    // cleared can still fail the store a moment after heal_all looked.
+    auto restart_failed() -> void {
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            if (_live[id - 1] && group(id) != nullptr && group(id)->failed()) {
+                restart(id, false);
             }
         }
     }
@@ -999,6 +1093,7 @@ private:
         const bool settled = krg::wait_until(
             [&] {
                 step();
+                restart_failed();
                 auto* l = _cluster.leader();
                 if (l == nullptr || l->get_node_id() == krg::witness_id) {
                     return false;
@@ -1026,7 +1121,9 @@ private:
                        idle(other);
             },
             15s);
-        BOOST_REQUIRE_MESSAGE(settled, "the group did not quiesce after healing");
+        BOOST_REQUIRE_MESSAGE(settled, "seed " << _p.seed
+                                               << ": the group did not quiesce after healing"
+                                               << diagnose_leader());
     }
 
     // One read of every block after the faults: lost acknowledged writes
@@ -1102,6 +1199,22 @@ private:
                << (m.gateway ? m.gateway->in_flight() : 0) << ", queued "
                << (m.gateway ? m.gateway->queued() : 0) << ", log tail "
                << _cluster.log_tail(id).first;
+            if (auto* g = group(id); g != nullptr) {
+                os << ", apply mark " << g->apply_mark() << ", suspect ranges "
+                   << g->suspect().size() << (g->failed() ? ", store failed" : "")
+                   << (n->campaign_suppressed() ? ", campaign suppressed" : "");
+                if (!g->is_witness()) {
+                    const auto n_blocks = g->geometry()->column_blocks();
+                    os << ", read gate waits for " << g->read_gate(0, n_blocks).wait_for_index;
+                }
+                for (const auto& r : g->suspect()) {
+                    os << " [" << r.lba << "+" << r.blocks << "]";
+                }
+            }
+        }
+        os << "\n  faults:";
+        for (const auto& f : _fault_log) {
+            os << " [" << f << "]";
         }
         return os.str();
     }
@@ -1170,6 +1283,8 @@ private:
     std::array<Member, 3> _members{};
     std::set<std::uint64_t> _leader_terms;
     std::vector<std::string> _fault_log;
+    std::array<std::vector<kh::MemFault>, 3> _file_faults{};
+    std::deque<std::pair<clock_type::time_point, std::uint64_t>> _expiring;
     clock_type::time_point _t0{};
     std::array<bool, 3> _live{};
     std::array<bool, 3> _initiator_link{};
