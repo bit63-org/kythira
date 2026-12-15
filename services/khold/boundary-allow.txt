@@ -7,4 +7,5 @@
 # listed.
 #
 # file                                   allowed core *_impl.hpp       why
+cmd/khold_node/khold_module.hpp                multi_raft_impl.hpp           instantiates the module's multi-raft host
 tests/khold_node_server_test.cpp               multi_raft_impl.hpp           in-process node servers on the multi-raft fabric

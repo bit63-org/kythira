@@ -2,12 +2,59 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The khold module's composition root (.kiro/specs/khold-block-service/).
-# khold_node is a placeholder until the stripe group state machine (task 7)
-# and the co-located cluster (task 13) make it the daemon. Like the other
-# module daemons it runs from the build tree and is in no install target.
+# khold_node is the daemon (task 13): kythira_node with only the khold
+# module. Like the other module daemons it runs from the build tree and is
+# in no install target.
+
+# What the module needs beyond its headers: the node's Beast transport
+# (Raft, the peer service), OpenSSL (TLS, controller keys) and a future
+# backend. Without them khold_node is the self-test only.
+set(KYTHIRA_KHOLD_NODE_DAEMON OFF)
+if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND OpenSSL_FOUND AND Boost_FOUND
+   AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND TARGET kythira_host_node_id)
+    set(KYTHIRA_KHOLD_NODE_DAEMON ON)
+    find_package(Threads REQUIRED)
+    add_library(kythira_khold_node_common INTERFACE)
+    target_include_directories(kythira_khold_node_common INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/khold_node")
+    target_link_libraries(kythira_khold_node_common INTERFACE
+        kythira_khold
+        kythira_core_headers
+        network_simulator       # the future backend's libraries
+        kythira_host_node_id    # KYTHIRA_NODE_ID_KIND
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads)
+    if(TARGET boost_json)
+        target_link_libraries(kythira_khold_node_common INTERFACE boost_json)  # node endpoint, peer service
+    endif()
+
+    # khold_module<kythira_node_host>, compiled once and linked by both the
+    # kythira_node registrar and khold_node (khold_module_factory.hpp). The
+    # one heavy TU, so it stays in the heavy_tu pool.
+    add_library(kythira_khold_module_stack OBJECT khold_node/khold_module_kythira_node.cpp)
+    target_link_libraries(kythira_khold_module_stack PUBLIC kythira_khold_node_common)
+    target_compile_features(kythira_khold_module_stack PUBLIC cxx_std_23)
+    set_target_properties(kythira_khold_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
+
+    add_library(kythira_khold_module STATIC khold_node/khold_module_registrar.cpp)
+    target_link_libraries(kythira_khold_module PUBLIC kythira_khold_node_common)
+    target_link_libraries(kythira_khold_module PRIVATE kythira_khold_module_stack)
+    set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_khold_module)
+    set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES khold)
+endif()
 
 add_executable(khold_node khold_node/main.cpp)
-target_link_libraries(khold_node PRIVATE kythira_khold)
 target_compile_features(khold_node PRIVATE cxx_std_23)
 set_target_properties(khold_node PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(KYTHIRA_KHOLD_NODE_DAEMON)
+    target_link_libraries(khold_node PRIVATE kythira_khold_node_common kythira_khold_module_stack)
+    target_compile_definitions(khold_node PRIVATE KYTHIRA_KHOLD_NODE_DAEMON=1)
+    message(STATUS "khold_node: the daemon (kythira_node with only the khold module)")
+else()
+    target_link_libraries(khold_node PRIVATE kythira_khold)
+    message(STATUS "khold_node: self-test only (the daemon needs the Beast transport, OpenSSL, "
+                   "Boost and a future backend)")
+endif()
+set(KYTHIRA_KHOLD_NODE_DAEMON ${KYTHIRA_KHOLD_NODE_DAEMON} PARENT_SCOPE)

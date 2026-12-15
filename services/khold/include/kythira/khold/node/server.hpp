@@ -270,6 +270,33 @@ public:
         });
     }
 
+    // Hold v2 sessions (hold_listener.hpp), from any thread; the work runs
+    // on the driving thread in the order each connection posts it.
+    // `peer_server` is the server the connection's certificate names (0:
+    // none). `fail` closes the connection when a frame is refused.
+    auto session_open(std::uint64_t conn, std::uint64_t peer_server, Gateway::Send send) -> void {
+        post([this, conn, peer_server, send = std::move(send)]() mutable {
+            _sessions[conn] = _gateway->open_session(peer_server, std::move(send));
+        });
+    }
+    auto session_frame(std::uint64_t conn, std::vector<std::byte> frame, std::function<void()> fail)
+        -> void {
+        post([this, conn, frame = std::move(frame), fail = std::move(fail)] {
+            const auto it = _sessions.find(conn);
+            if (it == _sessions.end() || !_gateway->on_frame(it->second, frame)) {
+                fail();
+            }
+        });
+    }
+    auto session_close(std::uint64_t conn) -> void {
+        post([this, conn] {
+            if (const auto it = _sessions.find(conn); it != _sessions.end()) {
+                _gateway->close_session(it->second);
+                _sessions.erase(it);
+            }
+        });
+    }
+
     // Driving thread only: the gateway, for the hold v2 listener's
     // sessions (posted).
     [[nodiscard]] auto gateway() -> Gateway& { return *_gateway; }
@@ -1208,6 +1235,7 @@ private:
     std::map<std::uint64_t, Hosted> _hosted;   // by group id
     std::map<std::uint64_t, Creating> _creating;
     std::vector<WaitingCopy> _copies;
+    std::map<std::uint64_t, Gateway::SessionId> _sessions;  // by listener connection
     std::map<std::uint8_t, ScrubScheduler> _scrub;
     clock::time_point _next_suspect{};
     clock::time_point _next_status{};

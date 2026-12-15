@@ -363,8 +363,12 @@ spec.
     reports out, antikythera task 17) is `node/file_contract.hpp`; group
     hosting from layouts (founding or joining by probing peers, restart,
     retirement, peer copies, suspect relay, reports, scrub) is
-    `node/server.hpp` over `node/peer_wire.hpp`;
-    `khold_testctl` (deferred from task 11) is built here too.
+    `node/server.hpp` over `node/peer_wire.hpp`; the hold v2 TLS
+    listener (peer identity from the certificate's server URI) is
+    `node/hold_listener.hpp`, peer RPC over HTTPS on the hold port + 1 is
+    `node/peer_https.hpp`, and `khold_node` runs as a `kythira_node`
+    module (`cmd/khold_node/khold_module.hpp`, SIGHUP reloads TLS).
+    Left: `khold_testctl` (deferred from task 11) and the container test.
 
 - [ ] 14. Split layout
   - Gateway-only nodes, layer identities (`khold` service, per-route role
