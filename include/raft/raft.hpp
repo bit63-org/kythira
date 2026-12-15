@@ -759,6 +759,19 @@ public:
     /// elects without the founder.
     auto set_campaign_requires_log_entries(bool required) -> void;
 
+    /// @brief Keep this node from ever leading while set: it votes, but never
+    ///        starts an election and refuses TimeoutNow, and a leader steps
+    ///        down at once, in its current term (its followers elect after
+    ///        their election timeout).
+    ///
+    /// For a replica whose state machine can no longer serve: a khold
+    /// member whose block store failed (.kiro/specs/khold-block-service/
+    /// Requirement 9.3) still has a log the others may need, so it keeps
+    /// voting and replicating, but must not lead. Not persisted: the owner
+    /// sets it again after a restart if the reason still holds.
+    auto set_campaign_suppressed(bool suppressed) -> void;
+    [[nodiscard]] auto campaign_suppressed() const -> bool;
+
     /// @brief The voting members and learners of this replica's latest
     ///        configuration, and whether it is a joint one.
     struct membership_view {
@@ -1356,6 +1369,8 @@ private:
 
     // See set_campaign_requires_log_entries().
     bool _campaign_requires_log_entries{false};
+    // See set_campaign_suppressed().
+    bool _campaign_suppressed{false};
 
     // Whether stop() was requested before start() completed (cancels bootstrap loop)
     std::atomic<bool> _stop_requested{false};
@@ -3920,6 +3935,26 @@ auto node<Types>::set_campaign_requires_log_entries(bool required) -> void {
     _campaign_requires_log_entries = required;
 }
 
+template<raft_types Types> auto node<Types>::set_campaign_suppressed(bool suppressed) -> void {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _campaign_suppressed = suppressed;
+    if (!suppressed) {
+        return;
+    }
+    _timeout_now_pending = false;
+    if (_state == kythira::server_state::leader) {
+        _logger.info(
+            "Stepping down: campaigning is suppressed",
+            {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
+        become_follower(_current_term);
+    }
+}
+
+template<raft_types Types> auto node<Types>::campaign_suppressed() const -> bool {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _campaign_suppressed;
+}
+
 template<raft_types Types> auto node<Types>::log_bounds() const -> log_bounds_view {
     std::lock_guard<std::mutex> lock(_mutex);
     return log_bounds_view{.last_log_index = get_last_log_index(),
@@ -4258,7 +4293,7 @@ auto node<Types>::handle_timeout_now(const timeout_now_request_type& request)
     if (request.term() < _current_term) {
         return timeout_now_response_type{_current_term, false};
     }
-    if (is_learner() || is_witness()) {
+    if (is_learner() || is_witness() || _campaign_suppressed) {
         return timeout_now_response_type{_current_term, false};
     }
     if (request.term() > _current_term) {
@@ -6080,6 +6115,13 @@ auto node<Types>::check_election_timeout() -> void {
     // Nor does a node told to wait for its first log entry, while it has none
     // (set_campaign_requires_log_entries()).
     if (_campaign_requires_log_entries && get_last_log_index() == 0) {
+        return;
+    }
+
+    // Nor does a node whose owner suppressed campaigning
+    // (set_campaign_suppressed()), TimeoutNow included.
+    if (_campaign_suppressed) {
+        _timeout_now_pending = false;
         return;
     }
 
