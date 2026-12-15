@@ -60,6 +60,7 @@
 #include <kythira/khold/v1_translator.hpp>
 #include <kythira/khold/group_command.hpp>
 #include <kythira/khold/local_group.hpp>
+#include <kythira/khold/node_id.hpp>
 #include <kythira/khold/node/peer_wire.hpp>
 #include <kythira/khold/scrub.hpp>
 #include <kythira/khold/stripe_group.hpp>
@@ -216,6 +217,7 @@ public:
     using raft_config = kythira::multi_raft_config<Types, std::string, std::uint64_t>;
     using node_type =
         std::remove_pointer_t<decltype(std::declval<raft_host&>().group_node(std::uint64_t{}))>;
+    using node_id = typename Types::node_id_type;
     using engine_type = typename Types::persistence_engine_type;
     using log_engine = typename engine_type::engine_type;
     using sink_type = typename engine_type::sink_type;
@@ -847,17 +849,18 @@ private:
     }
 
     [[nodiscard]] auto seed_configuration(const proto::StripeGroup& g, bool founder) const
-        -> kythira::cluster_configuration<std::uint64_t> {
-        kythira::cluster_configuration<std::uint64_t> c;
+        -> kythira::cluster_configuration<node_id> {
+        kythira::cluster_configuration<node_id> c;
         for (const auto& m : g.members) {
             const bool self = m.server_id == _o.server_id;
+            const auto id = to_node_id<node_id>(m.server_id);
             if (m.kind == proto::MemberKind::learner || (self && !founder)) {
-                c._learners.push_back(m.server_id);
+                c._learners.push_back(id);
                 continue;
             }
-            c._nodes.push_back(m.server_id);
+            c._nodes.push_back(id);
             if (m.kind == proto::MemberKind::witness) {
-                c._witnesses.push_back(m.server_id);
+                c._witnesses.push_back(id);
             }
         }
         return c;
@@ -1005,7 +1008,7 @@ private:
     [[nodiscard]] auto removed(node_type& n) const -> bool {
         const auto cfg = n.current_configuration();
         const auto listed = [&](const auto& ids) {
-            return std::ranges::find(ids, _o.server_id) != ids.end();
+            return std::ranges::find(ids, to_node_id<node_id>(_o.server_id)) != ids.end();
         };
         return !cfg.is_joint_consensus() && !listed(cfg.nodes()) && !listed(cfg.learners());
     }
@@ -1193,7 +1196,7 @@ private:
                 a.leading = true;
                 const auto cfg = n->current_configuration();
                 const auto listed = [&](const auto& ids) {
-                    return std::ranges::find(ids, asker) != ids.end();
+                    return std::ranges::find(ids, to_node_id<node_id>(asker)) != ids.end();
                 };
                 a.lists_you =
                     cfg.is_joint_consensus() || listed(cfg.nodes()) || listed(cfg.learners());
@@ -1246,11 +1249,12 @@ private:
             if (n == nullptr || n->is_leader()) {
                 continue;
             }
-            const auto leader = n->known_leader();
-            if (!leader || *leader == _o.server_id) {
+            const auto known = n->known_leader();
+            const auto leader = known ? to_server_id(*known) : std::uint64_t{0};
+            if (leader == 0 || leader == _o.server_id) {
                 continue;
             }
-            const auto to = peer_member(*leader);
+            const auto to = peer_member(leader);
             if (!to) {
                 continue;
             }
@@ -1288,7 +1292,8 @@ private:
             e.drive = h.drive;
             const auto cfg = n->current_configuration();
             const bool learner =
-                std::ranges::find(cfg.learners(), _o.server_id) != cfg.learners().end();
+                std::ranges::find(cfg.learners(), to_node_id<node_id>(_o.server_id)) !=
+                cfg.learners().end();
             if (h.local->store_failed()) {
                 e.state = proto::GroupMemberState::store_failed;
             } else if (h.local->leadership().leading) {
