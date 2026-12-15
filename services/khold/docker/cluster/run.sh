@@ -57,7 +57,11 @@
 # same), nothing has a static IP (Raft peers and certificates use the
 # container names; khold_testctl resolves them to the addresses layouts
 # carry), no privileged mode, host networking or added capabilities.
-# Faults are kill and start only.
+# Faults are kill and start only. A restart SIGKILLs khold_node inside
+# its container and starts it again there, rather than killing and
+# starting the container: a container started again may get another
+# address (rootless podman does), and the layouts and node certificates
+# carry the address it had.
 #
 # Certificates: the CA, the controller key and the initiator's
 # certificate are made here before the nodes start (the nodes need the
@@ -159,7 +163,13 @@ start_node() {
         -e KYTHIRA_KHOLD_LAYOUT_DIR="/work/layouts/$n" \
         -e KYTHIRA_KHOLD_REPORT_DIR="/work/reports/$n" \
         -e KYTHIRA_KHOLD_BIND=0.0.0.0 \
-        "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done; exec /opt/khold/khold_node" \
+        "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done
+            while :; do
+                while [ -e /work/down-$n ]; do sleep 0.2; done
+                /opt/khold/khold_node &
+                echo \$! >/tmp/khold_node.pid
+                wait \$!
+            done" \
         >/dev/null
 }
 
@@ -347,11 +357,12 @@ if [[ "$mode" == split ]]; then
 fi
 
 restart() {
-    log "SIGKILL ${prefix}-$1"
-    "$runtime" kill "${prefix}-$1" >/dev/null
+    log "SIGKILL khold_node in ${prefix}-$1"
+    touch "$work/down-$1"
+    "$runtime" exec "${prefix}-$1" sh -c 'kill -KILL "$(cat /tmp/khold_node.pid)"' >/dev/null
     sleep 6
-    log "start ${prefix}-$1"
-    "$runtime" start "${prefix}-$1" >/dev/null
+    log "start khold_node in ${prefix}-$1"
+    rm -f "$work/down-$1"
 }
 
 if [[ "$mode" == migrate ]]; then
