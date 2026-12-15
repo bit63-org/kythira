@@ -13,10 +13,10 @@
 #     instead of after the full build-and-test legs;
 #   - a module-off configure (configs/ci_no_khold_defconfig) that asserts
 #     no khold target or khold-module test exists with the switch off;
-#   - a container smoke test: khold_node --self-test inside a container
-#     under rootful Docker and rootless Podman (CLAUDE.md, "Container
-#     runtime compatibility"). The compose scenarios join with the first
-#     task whose daemon serves requests (task 13).
+#   - container jobs under rootful Docker and rootless Podman (CLAUDE.md,
+#     "Container runtime compatibility"): khold_node --self-test, then
+#     services/khold/docker/cluster/run.sh, a three-node cluster under
+#     load with every member killed and restarted (task 13).
 #
 # g++-13, not clang++-18 like the other module workflows: antikythera's
 # headers use std::expected, which libstdc++ 13 hides from Clang 18, so the
@@ -213,7 +213,7 @@ jobs:
           # no target of their own; build the tests that are targets, plus
           # the daemon the self-test runs.
           mapfile -t known < <(ninja -C build -t targets all | sed -n 's/^\([^:]*\):.*/\1/p')
-          targets=(khold_node)
+          targets=(khold_node khold_testctl)
           for t in "${tests[@]}"; do
             if printf '%s\n' "${known[@]}" | grep -qxF "$t"; then
               targets+=("$t")
@@ -225,12 +225,14 @@ jobs:
       - name: Run the module's tests
         run: ctest --test-dir build -L '^khold$' --output-on-failure --no-tests=error
 
-      # The container job below runs this binary under both runtimes.
+      # The container job below runs these binaries under both runtimes.
       - name: Upload khold_node
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: khold-node
-          path: build/khold_node
+          path: |
+            build/khold_node
+            build/khold_testctl
           retention-days: 3
           if-no-files-found: error
 
@@ -271,7 +273,7 @@ jobs:
     name: khold_node in a container (${{ matrix.runtime }})
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -305,3 +307,20 @@ jobs:
           "$RUNTIME" run --rm --network none \
             -v "$PWD/bin:/opt/khold:ro,Z" \
             docker.io/library/ubuntu:24.04 /opt/khold/khold_node --self-test
+
+      - name: Check out the cluster scenario
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          sparse-checkout: services/khold/docker
+          persist-credentials: false
+
+      # Task 13: three khold_node containers and khold_testctl on one
+      # network, wired by container name: load, a SIGKILL and restart of
+      # every member under load, then a full read-back.
+      - name: A three-node cluster under load (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          chmod +x bin/khold_node bin/khold_testctl
+          src/services/khold/docker/cluster/run.sh bin

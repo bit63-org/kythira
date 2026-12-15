@@ -9,11 +9,11 @@
 # What the module needs beyond its headers: the node's Beast transport
 # (Raft, the peer service), OpenSSL (TLS, controller keys) and a future
 # backend. Without them khold_node is the self-test only.
+find_package(Threads REQUIRED)
 set(KYTHIRA_KHOLD_NODE_DAEMON OFF)
 if(KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND OpenSSL_FOUND AND Boost_FOUND
    AND KYTHIRA_FUTURE_BACKEND_AVAILABLE AND TARGET kythira_host_node_id)
     set(KYTHIRA_KHOLD_NODE_DAEMON ON)
-    find_package(Threads REQUIRED)
     add_library(kythira_khold_node_common INTERFACE)
     target_include_directories(kythira_khold_node_common INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/khold_node")
@@ -58,3 +58,13 @@ else()
                    "Boost and a future backend)")
 endif()
 set(KYTHIRA_KHOLD_NODE_DAEMON ${KYTHIRA_KHOLD_NODE_DAEMON} PARENT_SCOPE)
+
+# khold_testctl (tasks 11 and 13): the stand-in controller, ak-khold and
+# initiator for test clusters (services/khold/docker/cluster/run.sh). It
+# needs OpenSSL (keys, certificates, TLS) and Boost.Asio.
+if(OpenSSL_FOUND AND Boost_FOUND)
+    add_executable(khold_testctl khold_testctl/main.cpp)
+    target_compile_features(khold_testctl PRIVATE cxx_std_23)
+    target_link_libraries(khold_testctl PRIVATE kythira_khold OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    set_target_properties(khold_testctl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
