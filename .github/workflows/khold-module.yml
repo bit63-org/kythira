@@ -17,7 +17,8 @@
 #     "Container runtime compatibility"): khold_node --self-test, then
 #     services/khold/docker/cluster/run.sh, a cluster under load with
 #     every node killed and restarted, co-located (task 13) and split
-#     with a gateway-only node (task 14).
+#     with a gateway-only node (task 14), and one moved between the two
+#     layouts under load (task 15).
 #
 # g++-13, not clang++-18 like the other module workflows: antikythera's
 # headers use std::expected, which libstdc++ 13 hides from Clang 18, so the
@@ -274,7 +275,7 @@ jobs:
     name: khold_node in a container (${{ matrix.runtime }})
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -332,3 +333,10 @@ jobs:
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin split
+
+      # Task 15: co-located -> split -> co-located under load, the
+      # gateway and a data member killed while split.
+      - name: A cluster moved between layouts under load (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: src/services/khold/docker/cluster/run.sh bin migrate

@@ -418,6 +418,13 @@ spec.
   - Replica move and node evacuation, leader and follower, both ways
   - docker-chaos: the full layout path killing one node per layer, on
     Docker and rootless Podman
+  - Layouts done: khold_sim moves the volume co-located → split → back
+    through a gateway-only node (named cases incl. a reversal before the
+    guests' helm delivered the split and gateway plus leader kills while
+    split; random runs mix in layout moves), and
+    `docker/cluster/run.sh migrate` does the same with containers. Found
+    on the way: a gateway that lost a forwarded write's answer gave up
+    `not_leader` ("never applied"); it now answers `io_suspended`
   - _Requirements: 15.1, 15.2, 15.5, 20.4_
 
 - [x] 16. **(antikythera)** oar-blk initiator version 2

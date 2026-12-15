@@ -405,6 +405,49 @@ BOOST_AUTO_TEST_CASE(checksum_unrepairable, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_GE(out.io_errors, 1U);
 }
 
+// Task 15: the volume moves between layouts under load. Split adds a
+// gateway-only node (5) that forwards every part to the leader;
+// colocate drops it again. Guests follow the helm's newest layout and
+// resend what went unanswered on the old path.
+
+BOOST_AUTO_TEST_CASE(layout_colocated_to_split_and_back, *boost::unit_test::timeout(180)) {
+    auto p = quiet(first_named_seed + 24);
+    p.helm_delay = 50ms;
+    p.workload = 1600ms;
+    p.schedule = {at(300ms, {.kind = K::split}), at(1000ms, {.kind = K::colocate})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.via_gateway, 10U);
+    BOOST_CHECK_GT(out.forwarded, 0U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(layout_split_reversed_midway, *boost::unit_test::timeout(180)) {
+    // The controller reverses the move before the guests' helm delivered
+    // the split: the run ends co-located with nothing lost.
+    auto p = quiet(first_named_seed + 25);
+    p.helm_delay = 100ms;
+    p.schedule = {at(300ms, {.kind = K::split}), at(330ms, {.kind = K::colocate})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(layout_split_with_node_kills, *boost::unit_test::timeout(180)) {
+    // One node per layer dies while split: the gateway node, then the
+    // leader; forwards re-route to the new leader and guests reopen
+    // their sessions on the restarted gateway.
+    auto p = quiet(first_named_seed + 26);
+    p.helm_delay = 50ms;
+    p.workload = 2000ms;
+    p.schedule = {at(200ms, {.kind = K::split}), at(600ms, {.kind = K::crash, .node = gateway_id}),
+                  at(1100ms, {.kind = K::crash}), at(1700ms, {.kind = K::colocate})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.via_gateway, 10U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);

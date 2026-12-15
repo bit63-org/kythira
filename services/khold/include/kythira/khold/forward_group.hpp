@@ -23,7 +23,10 @@
 // a session fails or a member answers without naming a leader. A part
 // tries at most `attempts` times within `deadline`; when it runs out it
 // answers `not_leader` with no leader, which the initiator treats as
-// "retry shortly".
+// "retry shortly" and as proof that nothing was applied. A write whose
+// part went out and got no answer (a lost session) may have committed
+// all the same, so once that happened it gives up with `io_suspended`
+// instead: the initiator's "may have taken effect, resend" answer.
 //
 // Threading: like every LocalGroup, everything runs on the driving
 // thread. The Forward transport's callbacks may come from any thread;
@@ -149,6 +152,9 @@ private:
         std::size_t tries{0};
         clock::time_point deadline;
         std::uint64_t to{0};  // the member this try went to
+        // A try of this (mutating) part went out and its answer was lost:
+        // a leader may have logged it.
+        bool maybe_applied{false};
     };
 
     [[nodiscard]] auto data_members() const -> std::vector<const proto::LayoutMember*> {
@@ -189,6 +195,9 @@ private:
 
     auto give_up(const std::shared_ptr<Job>& job, proto::HoldV2Status status) -> void {
         ++_stats->gave_up;
+        if (job->maybe_applied) {
+            status = proto::HoldV2Status::io_suspended;
+        }
         job->done(PartResult{.status = status, .term = _term, .data = {}, .crcs = {}});
     }
 
@@ -204,19 +213,24 @@ private:
         }
         ++job->tries;
         job->to = to->server_id;
-        _forward(*to, _layout, job->part,
-                 [weak = weak_from_this(), post = _post, job](ForwardResult r) mutable {
-                     post([weak, job, r = std::move(r)]() mutable {
-                         if (auto self = weak.lock()) {
-                             self->answered(job, std::move(r));
-                         } else {
-                             job->done(PartResult{.status = proto::HoldV2Status::not_leader,
-                                                  .term = 0,
-                                                  .data = {},
-                                                  .crcs = {}});
-                         }
-                     });
-                 });
+        _forward(
+            *to, _layout, job->part,
+            [weak = weak_from_this(), post = _post, job](ForwardResult r) mutable {
+                post([weak, job, r = std::move(r)]() mutable {
+                    if (auto self = weak.lock()) {
+                        self->answered(job, std::move(r));
+                    } else {
+                        // The gateway dropped the group while the
+                        // try was out: a write may have applied.
+                        const auto mutating = job->part.header.opcode != proto::HoldV2Opcode::read;
+                        job->done(PartResult{.status = mutating ? proto::HoldV2Status::io_suspended
+                                                                : proto::HoldV2Status::not_leader,
+                                             .term = 0,
+                                             .data = {},
+                                             .crcs = {}});
+                    }
+                });
+            });
     }
 
     auto later(const std::shared_ptr<Job>& job) -> void {
@@ -226,6 +240,9 @@ private:
     auto answered(const std::shared_ptr<Job>& job, ForwardResult r) -> void {
         using S = proto::HoldV2Status;
         if (!r) {
+            if (job->part.header.opcode != proto::HoldV2Opcode::read) {
+                job->maybe_applied = true;
+            }
             ++_stats->failovers;
             _routes->forget(_id, job->to);
             attempt(job);  // pick() moves past job->to

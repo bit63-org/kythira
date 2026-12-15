@@ -31,6 +31,7 @@
 #include "../khold_raft_group.hpp"
 #include "../khold_test_layout.hpp"
 
+#include <kythira/khold/forward_group.hpp>
 #include <kythira/khold/gateway.hpp>
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/local_group.hpp>
@@ -329,6 +330,8 @@ struct Fault {
         compute_loss,   // the compute server dies: detach, fence, attach anew
         drive_full,     // `node`'s drive has no free space left (overcommit)
         bit_rot,        // a written block's bytes change under its CRC on `node`
+        split,          // a layout naming the gateway node: guests move to it (task 15)
+        colocate,       // a layout without it: guests move back to the leaders
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -391,6 +394,8 @@ struct Outcome {
     std::size_t scrub_found{0};   // bad blocks scrubbing found
     std::size_t io_errors{0};     // reads answered io_error (lost blocks)
     std::size_t unrepairable{0};  // checksum_unrepairable reports
+    std::size_t via_gateway{0};   // ops a guest completed through the gateway node
+    std::uint64_t forwarded{0};   // parts the gateway node forwarded
     // What members answered the dead compute server's late requests.
     std::vector<proto::HoldV2Status> late_answers;
 };
@@ -398,6 +403,9 @@ struct Outcome {
 // A fault's node: 0 is whoever leads (see World::inject), and
 // `data_follower` the data member that does not.
 inline constexpr std::uint64_t data_follower = 99;
+// The gateway-only node of a split layout (task 15): no replica, no Raft,
+// a Gateway whose group is a ForwardGroup.
+inline constexpr std::uint64_t gateway_id = krg::max_members + 1;
 // ... and `last_hit` the node the previous fault hit.
 inline constexpr std::uint64_t last_hit = 98;
 // How long an injected read error lasts before the drive "remaps" it.
@@ -507,8 +515,30 @@ public:
         quiesce();
         final_reads();
         check();
+        check_one_layout();
         _out.data = _data;
+        _out.forwarded = _forward_stats->forwarded;
         return _out;
+    }
+
+    // Requirement 15.5: however a layout migration was stopped or
+    // reversed, the volume ends served by exactly one layout: the one
+    // the controller published last, which the guests hold, every member
+    // applied, and the gateway node serves exactly when it names it.
+    auto check_one_layout() -> void {
+        BOOST_REQUIRE_MESSAGE(
+            _helm_epoch == _layout.epoch,
+            "the guests hold epoch " << _helm_epoch << ", the controller " << _layout.epoch);
+        for (const auto id : _data) {
+            BOOST_REQUIRE_MESSAGE(
+                group(id) != nullptr && group(id)->layout_epoch() == _layout.epoch,
+                "member " << id << " did not apply the last layout");
+        }
+        const bool split = !_layout.gateways.empty();
+        BOOST_REQUIRE_MESSAGE(static_cast<bool>(_gw_group) == split,
+                              "the gateway node serves the volume: "
+                                  << (_gw_group ? 1 : 0) << ", layout split: " << split);
+        BOOST_REQUIRE(guests_split() == split);
     }
 
     [[nodiscard]] auto cluster() -> krg::cluster& { return _cluster; }
@@ -550,8 +580,8 @@ private:
         std::optional<Attempt> attempt;
         clock_type::time_point retry_at{};
         Bytes data;  // the write's blocks, or the read's buffer
-        std::array<Session, krg::max_members> sessions{};
-        std::optional<proto::HoldV2Status> last_status;  // for failure messages
+        std::array<Session, krg::max_members + 1> sessions{};  // the last: the gateway node
+        std::optional<proto::HoldV2Status> last_status;        // for failure messages
     };
 
     // Deferred work from future callbacks, run on the driving thread. The
@@ -634,9 +664,31 @@ private:
                 m.gateway->tick();
             }
         }
+        if (_gw) {
+            _gw->tick();
+            prune_gateway_sessions();
+        }
         _out.elections = _leader_terms.size();
         tick_guests();
         std::this_thread::sleep_for(2ms);
+    }
+
+    // The gateway's per-part sessions on members, closed in age order once
+    // many have piled up (each part's answer comes long before).
+    auto prune_gateway_sessions() -> void {
+        constexpr std::size_t keep = 256;
+        if (_gw_sessions.size() <= keep * 2) {
+            return;
+        }
+        for (std::size_t i = 0; i + keep < _gw_sessions.size(); ++i) {
+            const auto [to, incarnation, sid] = _gw_sessions[i];
+            auto& m = _members[to - 1];
+            if (m.gateway && m.incarnation == incarnation) {
+                m.gateway->close_session(sid);
+            }
+        }
+        _gw_sessions.erase(_gw_sessions.begin(),
+                           _gw_sessions.end() - static_cast<std::ptrdiff_t>(keep));
     }
 
     // What task 13's node will relay: members' suspect ranges reach the
@@ -815,26 +867,41 @@ private:
         });
     }
 
+    // Where guest requests go: the gateway node while the helm's newest
+    // layout names it, else the members (task 15: initiators move their
+    // sessions when the layout does, resending what was unanswered).
+    [[nodiscard]] auto front(std::uint64_t target) -> std::pair<kh::Gateway*, std::uint64_t> {
+        if (target == gateway_id) {
+            return {_gw.get(), _gw_incarnation};
+        }
+        auto& m = _members[target - 1];
+        return {m.gateway.get(), m.incarnation};
+    }
+
     auto send(std::size_t gi) -> void {
         auto& g = _guests_state[gi];
+        if (guests_split()) {
+            g.target = gateway_id;
+        } else if (g.target == gateway_id) {
+            g.target = _data[0];
+        }
         const auto target = g.target;
-        auto& m = _members[target - 1];
+        const auto [gateway, incarnation] = front(target);
         const auto now = clock_type::now();
         auto& ss = g.sessions[target - 1];
-        if (ss.incarnation != m.incarnation ||
+        if (ss.incarnation != incarnation ||
             (ss.state == Session::State::hello_sent && now - ss.hello_at > _p.attempt_timeout)) {
             ss = Session{};  // that incarnation is gone, or its HELLO went unanswered
         }
-        if (!_initiator_link[target - 1] || !m.gateway) {
+        if (!_initiator_link[target - 1] || gateway == nullptr) {
             // Nothing reaches the member: the attempt times out.
             g.attempt = Attempt{.op = g.op, .node = target, .request = {}, .sent = now};
             return;
         }
         if (ss.state != Session::State::open) {
             if (ss.state == Session::State::none) {
-                ss.incarnation = m.incarnation;
-                ss.id =
-                    m.gateway->open_session(_att.server_id, responder(gi, target, m.incarnation));
+                ss.incarnation = incarnation;
+                ss.id = gateway->open_session(_att.server_id, responder(gi, target, incarnation));
                 ss.state = Session::State::hello_sent;
                 ss.hello_at = now;
                 auto h = header(proto::HoldV2Opcode::hello);
@@ -842,7 +909,7 @@ private:
                 auto bytes = proto::encode_hold_v2_frame(
                     {.header = h, .payload = proto::HoldV2Hello{proto::HoldV2Role::initiator}});
                 BOOST_REQUIRE(bytes.has_value());
-                BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
+                BOOST_REQUIRE(gateway->on_frame(ss.id, *bytes).has_value());
             }
             g.retry_at = now + 2ms;  // send once the session is open
             return;
@@ -862,7 +929,7 @@ private:
         auto bytes = proto::encode_hold_v2_frame({.header = h, .payload = payload});
         BOOST_REQUIRE(bytes.has_value());
         g.attempt = Attempt{.op = g.op, .node = target, .request = *bytes, .sent = now};
-        BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
+        BOOST_REQUIRE(gateway->on_frame(ss.id, *bytes).has_value());
     }
 
     [[nodiscard]] auto header(proto::HoldV2Opcode op) const -> proto::HoldV2Header {
@@ -930,6 +997,9 @@ private:
                     o.got.push_back(writer_of(block, o.lba + b));
                 }
             }
+            if (member == gateway_id) {
+                ++_out.via_gateway;
+            }
             complete(gi, true);
             return;
         }
@@ -954,6 +1024,10 @@ private:
                 // (fresh from a restart) refuses it; the guest's helm
                 // already holds the newest layout, so it resends
                 // (design: "waits for its helm's layout; resends").
+            case proto::HoldV2Status::unknown_group:
+                // A gateway node the controller just dropped from the
+                // layout (task 15): the helm's next layout moves the
+                // guest back to the members, and it resends.
             case proto::HoldV2Status::repairing:
                 if (status == proto::HoldV2Status::repairing) {
                     ++_out.repairing;
@@ -1111,6 +1185,10 @@ private:
                     f.node = _data[std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng)-1];
                 } else if (u < 0.5) {
                     f.kind = Fault::Kind::slow_disk;  // the witness's too
+                } else if (u < 0.65) {
+                    // Task 15: the controller moves the volume between
+                    // co-located and split layouts under the other faults.
+                    f.kind = _layout.gateways.empty() ? Fault::Kind::split : Fault::Kind::colocate;
                 } else {
                     f.kind = Fault::Kind::heal;
                 }
@@ -1147,6 +1225,21 @@ private:
         if (f.node == data_follower) {
             auto* l = _cluster.leader();
             f.node = l != nullptr ? other_data(l->get_node_id()) : _data.front();
+        }
+        if (f.node == gateway_id) {
+            // The gateway-only node restarts: its sessions, routes and
+            // forwards in flight are gone; the controller's layout is back
+            // at once. Late forward answers still land on the old objects.
+            if (f.kind == Fault::Kind::crash && _gw) {
+                _fault_log.push_back(describe(f));
+                _gw_dead.emplace_back(std::move(_gw), std::move(_gw_group));
+                _routes = std::make_shared<kh::RouteCache>();
+                ++_gw_incarnation;
+                if (!_layout.gateways.empty()) {
+                    refresh_gateway(_layout);
+                }
+            }
+            return;
         }
         if (std::ranges::find(_present, f.node) == _present.end() && f.kind != Fault::Kind::start) {
             return;  // moved away and stopped
@@ -1231,6 +1324,18 @@ private:
                 set_layout(next);
                 break;
             }
+            case Fault::Kind::split:
+            case Fault::Kind::colocate: {
+                auto next = _layout;
+                ++next.epoch;
+                next.gateways.clear();
+                if (f.kind == Fault::Kind::split) {
+                    next.gateways.push_back(
+                        {gateway_id, khold_test::endpoint(gateway_id), khold_test::port});
+                }
+                set_layout(next);
+                break;
+            }
             case Fault::Kind::compute_loss:
                 lose_compute();
                 break;
@@ -1276,12 +1381,120 @@ private:
         _layout = next;
         _layout_due = true;
         _helm_due = {next.epoch, clock_type::now() + _p.helm_delay};
+        _split_at[next.epoch] = !next.gateways.empty();
+        refresh_gateway(next);
     }
     auto deliver_helm() -> void {
         if (_helm_due && clock_type::now() >= _helm_due->second) {
             _helm_epoch = std::max(_helm_epoch, _helm_due->first);
             _helm_due.reset();
         }
+    }
+    // Whether the layout the guests' helm delivered last names the gateway.
+    [[nodiscard]] auto guests_split() const -> bool {
+        const auto it = _split_at.find(_helm_epoch);
+        return it != _split_at.end() && it->second;
+    }
+
+    // ── the gateway node of a split layout (task 15) ───────────────────────
+
+    // The controller's layout reaches the gateway node at once: it serves
+    // the volume while a layout names it, and nothing once one drops it.
+    auto refresh_gateway(const proto::VolumeLayout& l) -> void {
+        if (!_gw) {
+            _gw = std::make_unique<kh::Gateway>();
+        }
+        const auto id = khold_test::first_group_id;
+        if (l.gateways.empty()) {
+            _gw->remove_group(id);
+            _gw_group.reset();
+            return;
+        }
+        if (_gw_group) {
+            _gw_group->set_layout(l);
+            return;
+        }
+        kh::ForwardOptions fo;
+        fo.deadline = std::chrono::duration_cast<std::chrono::milliseconds>(_p.attempt_timeout);
+        _gw_group = std::make_shared<kh::ForwardGroup>(
+            id, l,
+            [this](const proto::LayoutMember& to, const proto::VolumeLayout& layout,
+                   const kh::Part& part, kh::ForwardDone done) {
+                // One hop to the member, one back.
+                post([this, to = to.server_id, epoch = layout.epoch, part,
+                      done = std::move(done)]() mutable {
+                    forward_to(to, epoch, part, std::move(done));
+                });
+            },
+            [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); }, _routes,
+            _forward_stats, fo);
+        _gw->add_group(_gw_group);
+    }
+
+    // The gateway's internal session to member `to`: HELLO with role
+    // gateway at `epoch`, the part, its answer; a session per part.
+    auto forward_to(std::uint64_t to, std::uint64_t epoch, const kh::Part& part,
+                    kh::ForwardDone done) -> void {
+        auto* m = to >= 1 && to <= krg::max_members ? &_members[to - 1] : nullptr;
+        if (m == nullptr || !m->gateway || !_initiator_link[to - 1]) {
+            done(std::unexpected(std::string("member unreachable")));
+            return;
+        }
+        struct State {
+            bool hello_done{false};
+            kh::ForwardDone done;
+        };
+        auto st = std::make_shared<State>(State{false, std::move(done)});
+        auto* gw = m->gateway.get();
+        const auto sid = gw->open_session(
+            gateway_id, [inbox = _inbox, st, incarnation = m->incarnation, this, to](Bytes b) {
+                inbox->post([st, b = std::move(b), this, to, incarnation] {
+                    const auto f = proto::decode_hold_v2_frame(b);
+                    if (!st->hello_done) {
+                        st->hello_done = true;
+                        if (!f || f->header.status != proto::HoldV2Status::ok) {
+                            st->done(std::unexpected(std::string("gateway HELLO refused")));
+                            st->done = nullptr;
+                        }
+                        return;
+                    }
+                    if (!st->done) {
+                        return;
+                    }
+                    if (!f || !_initiator_link[to - 1] ||
+                        _members[to - 1].incarnation != incarnation) {
+                        st->done(std::unexpected(std::string("answer lost")));
+                        return;
+                    }
+                    kh::ForwardAnswer a;
+                    a.header = f->header;
+                    if (const auto* r = std::get_if<proto::HoldV2Redirect>(&f->payload)) {
+                        a.redirect = *r;
+                    }
+                    if (const auto* d = std::get_if<proto::BlockData>(&f->payload)) {
+                        a.data.assign(d->data.begin(), d->data.end());
+                        for (std::uint32_t i = 0; i < f->header.blocks; ++i) {
+                            a.crcs.push_back(crc_at(d->crcs, i));
+                        }
+                    }
+                    st->done(std::move(a));
+                });
+            });
+        _gw_sessions.emplace_back(to, m->incarnation, sid);
+        proto::HoldV2Frame hello;
+        hello.header.opcode = proto::HoldV2Opcode::hello;
+        hello.header.volume_id = khold_test::volume_id;
+        hello.header.epoch = epoch;
+        hello.payload = proto::HoldV2Hello{proto::HoldV2Role::gateway};
+        (void)gw->on_frame(sid, *proto::encode_hold_v2_frame(hello));
+        proto::HoldV2Frame f;
+        f.header = part.header;
+        Bytes crcs;
+        if (part.header.opcode == proto::HoldV2Opcode::write) {
+            crcs = crc_bytes(part.data);
+            f.payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = part.data};
+        }
+        (void)gw->on_frame(sid, *proto::encode_hold_v2_frame(f));
     }
 
     // The compute server dies (design "Compute server dies"): its ops end
@@ -1484,10 +1697,10 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 16> names = {
+        static constexpr std::array<const char*, 18> names = {
             "crash",       "isolate",       "cut_one_way", "lossy",    "heal",      "stop",
             "start",       "cut_initiator", "eio_write",   "eio_read", "slow_disk", "replace",
-            "layout_bump", "compute_loss",  "drive_full",  "bit_rot"};
+            "layout_bump", "compute_loss",  "drive_full",  "bit_rot",  "split",     "colocate"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -1827,7 +2040,7 @@ private:
     std::deque<std::pair<clock_type::time_point, std::uint64_t>> _expiring;
     clock_type::time_point _t0{};
     std::array<bool, krg::max_members> _live{};
-    std::array<bool, krg::max_members> _initiator_link{};
+    std::array<bool, krg::max_members + 1> _initiator_link{};  // the last: the gateway node
     // Members with a node (the spare joins on a `replace`), the layout's
     // data members now, and members the layout moved away from that stop
     // once the group's configuration no longer holds them.
@@ -1857,6 +2070,17 @@ private:
                                  khold_test::generation, proto::AttachMode::rw};
     std::uint64_t _helm_epoch{layout_epoch};
     std::optional<std::pair<std::uint64_t, clock_type::time_point>> _helm_due;
+    std::map<std::uint64_t, bool> _split_at;  // layout epoch -> names the gateway node
+    std::unique_ptr<kh::Gateway> _gw;
+    std::shared_ptr<kh::ForwardGroup> _gw_group;
+    std::uint64_t _gw_incarnation{1};
+    std::vector<std::pair<std::unique_ptr<kh::Gateway>, std::shared_ptr<kh::ForwardGroup>>>
+        _gw_dead;
+    std::shared_ptr<kh::RouteCache> _routes{std::make_shared<kh::RouteCache>()};
+    std::shared_ptr<kh::ForwardStats> _forward_stats{std::make_shared<kh::ForwardStats>()};
+    // The gateway's sessions on members: (member, incarnation, session),
+    // closed once a few hundred have piled up.
+    std::vector<std::tuple<std::uint64_t, std::uint64_t, kh::Gateway::SessionId>> _gw_sessions;
     std::uint64_t _fence_epoch{0};
     std::set<std::uint64_t> _late;  // the dead compute server's late writes
     std::array<kh::ScrubScheduler, krg::max_members> _scrub{};
