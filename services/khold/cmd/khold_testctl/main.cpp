@@ -17,10 +17,14 @@
 //   load         an initiator: HELLO, writes of a known pattern, reads
 //                back and compares, following REDIRECTs; exits non-zero on
 //                a mismatch or when the cluster stops answering
+//   bench        measurement rows (task 23)
+//   controller   the controller library for one volume: placement,
+//                attach, replacements of lost or drained servers (task 11)
 //
 // Every command prints what it did, one line, so a scenario's log reads as
 // a transcript.
 
+#include <kythira/khold/controller/controller.hpp>
 #include <kythira/khold/gateway.hpp>
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/node/dev_pki.hpp>
@@ -41,6 +45,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -49,6 +54,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -61,6 +67,7 @@ namespace {
 
 namespace kn = kythira::khold::node;
 namespace kh = kythira::khold;
+namespace kc = kythira::khold::controller;
 namespace proto = ak::proto;
 namespace net = boost::asio;
 namespace ssl = boost::asio::ssl;
@@ -407,6 +414,243 @@ auto cmd_layout(const Args& a) -> int {
     return 0;
 }
 
+// ---- controller ---------------------------------------------------------------
+
+// The khold controller library (task 11) run for a container cluster: one
+// volume on the storage servers it is given, placed, attached to the
+// compute server (this process's initiator), and kept whole. It plays
+// what the deployment around it would: decisions commit at once (one
+// controller, no Raft group of its own), layouts are signed and written
+// where ak-khold would put them, reports are read from each server's
+// report directory with the capacity fields ak-khold's self-test would
+// add, and operator commands arrive as files.
+//
+//   <out>/<server>/<volume>.vlay   each recipient's layout
+//   <out>/initiator.vlay           the compute server's copy, for `load`
+//   <out>/status                   one line, rewritten on every change:
+//                                  "epoch E members A,B,C retiring N attached 0|1"
+//   <reports>/<server>/*.rpt       read in name order, then deleted
+//   <commands>/lost-<id>           declare server <id> lost
+//   <commands>/drain-<id>          drain it
+//   <commands>/stop                exit 0
+class TestTransport final : public kc::Transport {
+public:
+    TestTransport(const kn::KeySigner& signer, std::filesystem::path out, std::uint64_t volume,
+                  std::uint64_t compute)
+        : _signer{&signer}, _out{std::move(out)}, _volume{volume}, _compute{compute} {}
+
+    auto propose(const kc::Decision& d) -> void override { _proposed.push_back(d); }
+    auto send_layout(const proto::VolumeLayout& l) -> void override {
+        const auto frame = _signer->sign_layout(l);
+        if (!frame) {
+            fail("a layout does not encode");
+        }
+        char name[32];
+        std::snprintf(name, sizeof name, "%016llx.vlay",
+                      static_cast<unsigned long long>(l.volume_id));
+        const auto dir = _out / std::to_string(l.server_id);
+        std::filesystem::create_directories(dir);
+        write_atomic(dir / name, *frame);
+        if (l.server_id == _compute) {
+            write_atomic(_out / "initiator.vlay", *frame);
+        }
+        std::cout << "controller: layout epoch " << l.epoch << " to " << l.server_id << "\n"
+                  << std::flush;
+    }
+    auto send_volume_deleted(std::uint64_t server, std::uint64_t volume) -> void override {
+        std::cout << "controller: volume " << volume << " deleted at " << server << "\n";
+    }
+    auto send_volume_key(const kc::KeyGrant& g) -> void override {
+        std::cout << "controller: key for volume " << g.volume_id << " to " << g.server_id << "\n";
+    }
+    auto destroy_lineage_key(std::uint64_t lineage) -> void override {
+        std::cout << "controller: lineage " << lineage << " key destroyed\n";
+    }
+
+    // Commits what was proposed, including what committing proposes.
+    auto commit(kc::Controller& c, kc::Time now) -> void {
+        while (!_proposed.empty()) {
+            auto d = std::move(_proposed.front());
+            _proposed.pop_front();
+            c.committed(d, now);
+        }
+    }
+
+private:
+    const kn::KeySigner* _signer;
+    std::filesystem::path _out;
+    std::uint64_t _volume;
+    std::uint64_t _compute;
+    std::deque<kc::Decision> _proposed;
+};
+
+auto read_file(const std::filesystem::path& p) -> std::vector<std::byte> {
+    std::ifstream in(p, std::ios::binary);
+    std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<std::byte> b(raw.size());
+    std::memcpy(b.data(), raw.data(), raw.size());
+    return b;
+}
+
+auto cmd_controller(const Args& a) -> int {
+    const kn::KeySigner signer{load_seed(a.get("key"))};
+    const std::filesystem::path out = a.get("out");
+    const std::filesystem::path reports = a.get("reports");
+    const std::filesystem::path commands = a.get("commands");
+    std::filesystem::create_directories(commands);
+    const auto volume = a.num<std::uint64_t>("volume");
+    const auto attach = a.get("attach");  // ATTACHMENT=SERVER
+    const auto eq = attach.find('=');
+    if (eq == std::string::npos) {
+        fail("--attach '" + attach + "' is not ATTACHMENT=SERVER");
+    }
+    const auto attachment = Args::parse<std::uint64_t>("attach", attach.substr(0, eq));
+    const auto compute = Args::parse<std::uint64_t>("attach", attach.substr(eq + 1));
+    const auto link = a.num<std::uint32_t>("link-mbps", 25000);
+    const auto drive_bytes = a.num<std::uint64_t>("drive-gib", 64) << 30U;
+    const auto port = a.num<std::uint16_t>("port", 7460);
+    const auto limit = std::chrono::seconds{a.num<std::uint32_t>("seconds", 1800)};
+
+    kc::Inventory inv;
+    std::vector<std::uint64_t> servers;
+    for (const auto& s : a.all("server")) {  // ID=HOST
+        const auto m = parse_member(s, port);
+        kc::StorageServer srv;
+        srv.server_id = m.server_id;
+        srv.endpoint = m.endpoint;
+        srv.port = port;
+        srv.host_id = m.server_id;  // one container, one "host"
+        srv.link_mbps = link;
+        srv.drives.push_back({.index = 0,
+                              .capacity_bytes = drive_bytes,
+                              .read_iops = 400'000,
+                              .write_iops = 200'000});
+        if (!inv.set_server(srv)) {
+            fail("--server " + s + ": that host already has a node");
+        }
+        servers.push_back(m.server_id);
+    }
+    kc::Options options;
+    options.key_id = a.num<std::uint16_t>("key-id", 1);
+    options.retry = kc::Time{500};
+    TestTransport t{signer, out, volume, compute};
+    kc::Controller c{t, inv, options};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto now = [&] {
+        return std::chrono::duration_cast<kc::Time>(std::chrono::steady_clock::now() - t0);
+    };
+
+    kc::VolumeSpec spec;
+    spec.volume_id = volume;
+    spec.lineage_id = a.num<std::uint64_t>("lineage", volume);
+    spec.capacity_blocks = a.num<std::uint64_t>("capacity-blocks");
+    spec.stripe_unit = a.num<std::uint32_t>("stripe-unit", 1U << 20U);
+    if (auto r = c.create_volume(spec, now()); !r) {
+        fail(std::string("create_volume: ") + kc::to_string(r.error()));
+    }
+    t.commit(c, now());
+    if (c.volume(volume) == nullptr) {
+        fail(std::string("no placement: ") +
+             (c.last_placement_error() ? kc::to_string(*c.last_placement_error()) : "?"));
+    }
+    bool attached = false;
+    bool attach_asked = false;
+    std::string last_status;
+    while (std::chrono::steady_clock::now() - t0 < limit) {
+        // Reports, with what ak-khold's self-test adds to capacity.
+        for (const auto id : servers) {
+            const auto dir = reports / std::to_string(id);
+            if (!std::filesystem::is_directory(dir)) {
+                continue;
+            }
+            std::vector<std::filesystem::path> files;
+            for (const auto& e : std::filesystem::directory_iterator(dir)) {
+                if (e.path().extension() == ".rpt") {
+                    files.push_back(e.path());
+                }
+            }
+            std::ranges::sort(files);
+            for (const auto& f : files) {
+                auto r = proto::decode_report(read_file(f));
+                std::filesystem::remove(f);
+                if (!r) {
+                    continue;
+                }
+                if (auto* cap = std::get_if<proto::Capacity>(&r->body)) {
+                    cap->link_mbps = link;
+                    for (auto& d : cap->drives) {
+                        d.read_iops = d.read_iops != 0 ? d.read_iops : 400'000;
+                        d.write_iops = d.write_iops != 0 ? d.write_iops : 200'000;
+                    }
+                }
+                c.on_report(*r, now());
+            }
+        }
+        // Operator commands.
+        for (const auto& e : std::filesystem::directory_iterator(commands)) {
+            const auto name = e.path().filename().string();
+            std::filesystem::remove(e.path());
+            if (name == "stop") {
+                std::cout << "controller: stop\n";
+                return 0;
+            }
+            const auto dash = name.find('-');
+            if (dash == std::string::npos) {
+                continue;
+            }
+            const auto id = Args::parse<std::uint64_t>("command", name.substr(dash + 1));
+            const auto verb = name.substr(0, dash);
+            std::expected<void, kc::Error> r;
+            if (verb == "lost") {
+                r = c.declare_lost(id, now());
+            } else if (verb == "drain") {
+                r = c.drain(id, now());
+            } else {
+                continue;
+            }
+            std::cout << "controller: " << verb << " " << id << " "
+                      << (r ? "accepted" : kc::to_string(r.error())) << "\n"
+                      << std::flush;
+        }
+        t.commit(c, now());
+        c.tick(now());
+        t.commit(c, now());
+        if (!attach_asked) {
+            if (auto g = c.attach(volume, attachment, compute, proto::AttachMode::rw, now())) {
+                attach_asked = true;
+                std::cout << "controller: attach " << attachment << " at " << compute
+                          << " generation " << *g << "\n"
+                          << std::flush;
+                t.commit(c, now());
+            }
+        }
+        attached = attached || c.attached(volume, attachment);
+        // The status line run.sh waits on.
+        const auto* rec = c.volume(volume);
+        std::set<std::uint64_t> members;
+        for (const auto& g : rec->layout.groups) {
+            for (const auto& m : g.members) {
+                members.insert(m.server_id);
+            }
+        }
+        std::string list;
+        for (const auto m : members) {
+            list += (list.empty() ? "" : ",") + std::to_string(m);
+        }
+        const auto status = "epoch " + std::to_string(rec->layout.epoch) + " members " + list +
+                            " retiring " + std::to_string(rec->retiring.size()) + " attached " +
+                            (attached ? "1" : "0");
+        if (status != last_status) {
+            last_status = status;
+            const auto bytes = std::as_bytes(std::span{status.data(), status.size()});
+            write_atomic(out / "status", bytes);
+            std::cout << "controller: " << status << "\n" << std::flush;
+        }
+        std::this_thread::sleep_for(50ms);
+    }
+    fail("ran out of time");
+}
+
 // ---- load -------------------------------------------------------------------
 
 auto read_layout(const std::filesystem::path& p) -> proto::VolumeLayout {
@@ -570,6 +814,9 @@ public:
                 // The volume moved to another layout (task 15: between
                 // co-located and split): the helm's copy is the newest.
                 refresh();
+                if (status == S::unknown_group) {
+                    next_guess(p.group_id);  // or this server left the group
+                }
             } else if (status == S::not_leader) {
                 next_guess(p.group_id);
             } else if (status != S::repairing && status != S::throttled &&
@@ -710,16 +957,44 @@ private:
     // echoes it and fences by attachment generation instead.
     static constexpr std::uint64_t v1_epoch = 1;
 
+    // Where a group's parts may go: the gateways of a split layout, else
+    // the group's own data members (groups placed by the controller do
+    // not all have the same members).
+    [[nodiscard]] auto candidates(std::uint64_t group) const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        if (!_l.gateways.empty()) {
+            for (const auto& g : _l.gateways) {
+                out.push_back(g.server_id);
+            }
+        } else {
+            for (const auto& g : _l.groups) {
+                if (g.group_id != group) {
+                    continue;
+                }
+                for (const auto& m : g.members) {
+                    if (m.kind == proto::MemberKind::data) {
+                        out.push_back(m.server_id);
+                    }
+                }
+            }
+        }
+        std::ranges::sort(out);
+        if (out.empty()) {
+            out.push_back(_where.begin()->first);
+        }
+        return out;
+    }
     auto leader_for(std::uint64_t group) -> std::uint64_t {
         auto& l = _leader[group];
         if (l == 0) {
-            l = _where.begin()->first;
+            l = candidates(group).front();
         }
         return l;
     }
     auto next_guess(std::uint64_t group) -> void {
-        auto it = _where.upper_bound(leader_for(group));
-        _leader[group] = it == _where.end() ? _where.begin()->first : it->first;
+        const auto c = candidates(group);
+        const auto it = std::ranges::upper_bound(c, leader_for(group));
+        _leader[group] = it == c.end() ? c.front() : *it;
     }
     static auto pause() -> void { std::this_thread::sleep_for(200ms); }
 
@@ -1017,7 +1292,11 @@ auto usage() -> const char* {
            "  bench     --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
            "            --generation N [--pattern randread|randwrite|seqread|seqwrite]\n"
            "            [--qd 1] [--io-blocks 1] [--blocks 16384] [--seconds 10]\n"
-           "            [--warmup-ms 1000] [--label TEXT]   prints one markdown row\n";
+           "            [--warmup-ms 1000] [--label TEXT]   prints one markdown row\n"
+           "  controller --key SEEDFILE [--key-id N] --volume ID --capacity-blocks N\n"
+           "            --server ID=HOST... --attach ATTACHMENT=SERVER --out DIR\n"
+           "            --reports DIR --commands DIR [--link-mbps 25000] [--drive-gib 64]\n"
+           "            [--seconds 1800]   runs the controller library for one volume\n";
 }
 
 }  // namespace
@@ -1047,6 +1326,9 @@ auto main(int argc, char** argv) -> int {
         }
         if (cmd == "bench") {
             return cmd_bench(a);
+        }
+        if (cmd == "controller") {
+            return cmd_controller(a);
         }
         std::cerr << "khold_testctl: unknown command '" << cmd << "'\n" << usage();
         return 2;
