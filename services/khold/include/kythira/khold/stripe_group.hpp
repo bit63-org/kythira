@@ -138,6 +138,10 @@ struct ColumnGeometry {
 enum class Access : std::uint8_t {
     read,
     write,  // write, zero
+    // A mirror migration's copier (task 18): reads of the source and
+    // hydrate writes to the target, under no attachment (0). Admitted
+    // only while the layout is an end of a migration.
+    copy,
 };
 
 [[nodiscard]] inline auto admit(const proto::VolumeLayout* applied, std::uint64_t epoch,
@@ -151,6 +155,11 @@ enum class Access : std::uint8_t {
     }
     if ((applied->flags & proto::layout_flags::io_suspended) != 0) {
         return S::io_suspended;
+    }
+    if (access == Access::copy) {
+        const auto mirror = proto::layout_flags::mirror_source | proto::layout_flags::mirror_target;
+        return attachment_id == 0 && generation == 0 && (applied->flags & mirror) != 0 ? S::ok
+                                                                                       : S::fenced;
     }
     const auto a = std::ranges::find(applied->attachments, attachment_id,
                                      &proto::VolumeAttachment::attachment_id);

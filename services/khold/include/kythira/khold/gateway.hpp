@@ -18,12 +18,13 @@
 //     session's TLS certificate (task 13): an initiator only for a current
 //     attachment of that server, with its generation (`fenced` otherwise);
 //     a gateway only if the layout names it; a copier only from a server
-//     the layout names (a member or a gateway; task 18 may widen this).
+//     the layout names (a member or a gateway).
 //     The answer is HELLO_OK with the volume's geometry, or a status.
 //   - Attachment checks. Every request of an initiator session carries the
 //     session's attachment and generation; a new generation needs a new
-//     session. Only copier sessions send hydrate writes, and they send
-//     nothing else. The group then checks epoch, attachment, generation
+//     session. Only copier sessions send hydrate writes, and besides
+//     those they only read (the source side of a mirror migration's copy,
+//     task 18). The group then checks epoch, attachment, generation
 //     and read-only against its applied layout.
 //   - Per-attachment QoS (Requirement 13.1): token buckets with the
 //     volume's whole limit per attachment of an initiator session, in
@@ -430,8 +431,12 @@ private:
             reply(s, h, S::bad_request);
             return;
         }
-        if (hydrate != (s.role == proto::HoldV2Role::copier)) {
-            reply(s, h, S::bad_request);  // copiers hydrate, and only copiers
+        // Copiers hydrate, and only copiers; besides that they only read
+        // (the source of a mirror migration's copy, task 18).
+        const bool copier = s.role == proto::HoldV2Role::copier;
+        if ((hydrate && (!copier || h.opcode != proto::HoldV2Opcode::write)) ||
+            (copier && !hydrate && h.opcode != proto::HoldV2Opcode::read)) {
+            reply(s, h, S::bad_request);
             return;
         }
         auto g = group(h.group_id);

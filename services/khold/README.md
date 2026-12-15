@@ -72,6 +72,7 @@ could supply. As a result:
 | `include/kythira/khold/gateway.hpp` | the gateway function: sessions and `HELLO` (who may open one per Requirement 16.2), attachment checks, per-attachment QoS, `REDIRECT`s naming only layout members, per-volume fair queueing with tenant I/O before background, an in-flight bound, and `split_at_stripe_units` | 9 |
 | `include/kythira/khold/copier.hpp` | the mirror migration's copier: source chunks written to the target as `hydrate` writes (guest writes win), a progress mark over finished chunks only, retries, holes skipped, resume from a mark | 18 |
 | `tests/khold_copier_test.cpp` | the copier against in-memory volumes: everything arrives, racing guest writes win, retries, holes, resume | 18 |
+| `tests/khold_sim/khold_mirror_sim_test.cpp` | a mirror migration between two khold volumes under load: the controller's states per end, guests writing both ends while mirroring, the real copier, leader failover on either end mid-copy, both leaders and the controller lost at cut-over, a stop midway; linearizable over both ends and exactly one end serving at the end | 18 |
 | `tests/khold_forward_group_test.cpp` | what a gateway-only node answers when it runs out of tries: `io_suspended` once a write's answer was lost, `not_leader` otherwise | 14, 15 |
 | `tests/khold_gateway_test.cpp` | the gateway against scripted groups: session admission, attachment checks, redirects, QoS, fair order, bounds, splitting | 9 |
 
