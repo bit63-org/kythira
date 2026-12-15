@@ -359,6 +359,9 @@ spec.
   - Container test of a co-located cluster under load, Docker and
     rootless Podman, wired by service name
   - _Requirements: 1.2, 2.2, 6.3, 14.1, 16.1-16.3_
+  - Progress: the file contract with `ak-khold` (signed layouts in,
+    reports out, antikythera task 17) is `node/file_contract.hpp`;
+    `khold_testctl` (deferred from task 11) is built here too.
 
 - [ ] 14. Split layout
   - Gateway-only nodes, layer identities (`khold` service, per-route role
