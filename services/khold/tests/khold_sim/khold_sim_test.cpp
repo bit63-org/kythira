@@ -148,6 +148,44 @@ BOOST_AUTO_TEST_CASE(no_up_to_date_replica, *boost::unit_test::timeout(180)) {
     (void)w.run();
 }
 
+// Task 10: disk failures (design "Failure cases"; Requirements 9.3, 9.4).
+
+BOOST_AUTO_TEST_CASE(leader_eio_write, *boost::unit_test::timeout(120)) {
+    // The leader's data file refuses writes: its store fails, it reports
+    // media_error, hands leadership to the other data replica and never
+    // leads again; the guests see a pause, never an error.
+    auto p = quiet(first_named_seed + 8);
+    p.schedule = {at(400ms, {.kind = K::eio_write, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GE(out.elections, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(leader_eio_read, *boost::unit_test::timeout(120)) {
+    // The leader's data file refuses reads for a while: each bad block
+    // becomes suspect, the read answers repairing, the leader copies the
+    // block from the follower, and the guest's retry is served.
+    auto p = quiet(first_named_seed + 9);
+    p.write_ratio = 0.3;  // mostly reads, so they meet the bad blocks
+    p.schedule = {at(500ms, {.kind = K::eio_read, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.repairing, 0U);
+    BOOST_CHECK_EQUAL(out.media_errors, 0U);  // a read error alone fails nothing
+}
+
+BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
+    // The data follower's store fails: it stops acknowledging, the leader
+    // records it lagging after the member deadline, and writes go on.
+    auto p = quiet(first_named_seed + 10);
+    p.schedule = {at(300ms, {.kind = K::eio_write, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);

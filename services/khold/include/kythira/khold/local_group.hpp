@@ -22,10 +22,25 @@
 //     leads in the same term, since another leader's entries could
 //     otherwise have reached the store meanwhile;
 //   - after an election, and whenever a member reports suspect ranges,
-//     the leader reconciles them before serving reads there: its own
-//     known-good content goes into the log as `reconcile` commands, and
-//     its own suspect blocks are copied from an up-to-date data member
-//     through `PeerCopy` (the node fetches them; task 13).
+//     the leader reconciles them before serving reads or writes there:
+//     its own known-good content goes into the log as `reconcile`
+//     commands, and its own suspect blocks are copied from an up-to-date
+//     data member through `PeerCopy` (the node fetches them; task 13).
+//     Writes to a range under reconcile answer `repairing` like reads: a
+//     reconcile command built before such a write but appended after it
+//     would roll it back;
+//   - a block that reads bad (EIO or CRC mismatch) becomes suspect, the
+//     read answers `repairing`, and the next reconcile copies the block
+//     from a peer (Requirement 9.4; the initiator's retry then succeeds).
+//     When the drive merely refused the read, a leader that has led
+//     without a break since may settle the block from its own copy once
+//     it reads back clean (StripeGroup::reread): with the peer's copy
+//     unreadable too, nothing else could;
+//   - when the block store fails (EIO on a write, metadata or fsync), the
+//     member reports `media_error`, refuses every part with `not_leader`,
+//     hands leadership to the other data member if it leads, and never
+//     campaigns again (`node::set_campaign_suppressed`) while it lives:
+//     it keeps voting and replicating its log (Requirement 9.3).
 //
 // Threading: every member function runs on the owner's driving thread.
 // Raft futures complete on other threads; their callbacks hand their work
@@ -45,6 +60,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -114,12 +130,20 @@ using PeerCopy =
     std::function<void(BlockRange range, std::function<void(std::optional<GroupCommand>)> done)>;
 using Post = std::function<void(std::function<void()>)>;
 
+// What a member reports about its group (antikythera's `group_fault`
+// report; task 13's node sends it to helm, which fills `slot`).
+using FaultReport = std::function<void(proto::GroupFault)>;
+
 struct RaftLocalGroupOptions {
     // How long a proposal or a leadership check may take before the part
     // answers `io_suspended` (writes) or `not_leader` (reads).
     std::chrono::milliseconds attempt_timeout{std::chrono::milliseconds{1000}};
     // Between reconcile rounds that left blocks waiting for a peer.
     std::chrono::milliseconds reconcile_retry{std::chrono::milliseconds{50}};
+    // How long a failed leader tries to hand leadership over before it
+    // simply steps down (its followers then elect after their timeout).
+    std::chrono::milliseconds handover_timeout{std::chrono::milliseconds{1000}};
+    FaultReport report;
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -175,7 +199,7 @@ public:
         const auto& h = part.header;
         const auto term = _node.get_current_term();
         const auto answer = [&](proto::HoldV2Status s) { done(PartResult{s, term, {}, {}}); };
-        if (!_node.is_leader() || _group->is_witness()) {
+        if (!_node.is_leader() || _group->is_witness() || _store_failed || _group->failed()) {
             answer(proto::HoldV2Status::not_leader);
             return;
         }
@@ -208,6 +232,10 @@ public:
             default:
                 answer(proto::HoldV2Status::bad_request);
                 return;
+        }
+        if (_group->read_gate(*col, h.blocks).status == proto::HoldV2Status::repairing) {
+            answer(proto::HoldV2Status::repairing);
+            return;
         }
         GroupCommand c;
         c.lba = *col;
@@ -253,16 +281,20 @@ public:
     }
 
     auto tick() -> void override {
+        check_store();
         // Waiting reads first: an apply may have released them.
         auto waiting = std::move(_waiting);
         _waiting.clear();
         for (auto& w : waiting) {
             finish_read(std::move(w));
         }
-        if (_node.is_leader() && !_group->is_witness()) {
+        if (_node.is_leader() && !_group->is_witness() && !_store_failed) {
             lead();
         }
     }
+
+    // The block store failed (Requirement 9.3), seen once.
+    [[nodiscard]] auto store_failed() const -> bool { return _store_failed; }
 
 private:
     struct Read {
@@ -335,8 +367,20 @@ private:
         out.data.resize(std::size_t{h.blocks} * _group->block_size());
         out.crcs.resize(h.blocks);
         auto bad = _group->read(r.column_lba, out.data, out.crcs);
-        if (!bad || !bad->empty()) {
-            answer(proto::HoldV2Status::checksum);
+        if (!bad) {
+            answer(proto::HoldV2Status::not_leader);  // the store failed
+            return;
+        }
+        if (!bad->empty()) {
+            // Requirement 9.4: suspect from now on; the next reconcile
+            // copies them from a peer and the initiator's retry is served.
+            std::vector<BlockRange> ranges;
+            for (const auto b : *bad) {
+                ranges.push_back({b, 1});
+            }
+            note_unreadable(r.term, *bad);
+            answer(_group->mark_suspect(ranges) ? proto::HoldV2Status::repairing
+                                                : proto::HoldV2Status::not_leader);
             return;
         }
         // The store gives a never-written block CRC 0; the wire carries the
@@ -355,6 +399,87 @@ private:
             return;
         }
         r.done(std::move(out));
+    }
+
+    auto report(proto::GroupFaultKind kind, std::uint64_t suspect) -> void {
+        if (!_options.report) {
+            return;
+        }
+        proto::GroupFault f;
+        const auto l = _group->layout();
+        f.volume_id = l ? l->volume_id : 0;
+        f.group_id = _group->group_id();
+        f.epoch = l ? l->epoch : 0;
+        f.term = _node.get_current_term();
+        f.suspect = suspect;
+        f.kind = kind;
+        _options.report(f);
+    }
+
+    // The other data members of this group in its applied layout.
+    [[nodiscard]] auto data_peers() const -> std::vector<std::uint64_t> {
+        std::vector<std::uint64_t> out;
+        const auto l = _group->layout();
+        if (!l) {
+            return out;
+        }
+        const auto g =
+            std::ranges::find(l->groups, _group->group_id(), &proto::StripeGroup::group_id);
+        if (g == l->groups.end()) {
+            return out;
+        }
+        for (const auto& m : g->members) {
+            if (m.kind == proto::MemberKind::data && m.server_id != _node.get_node_id()) {
+                out.push_back(m.server_id);
+            }
+        }
+        return out;
+    }
+
+    auto check_store() -> void {
+        if (_store_failed) {
+            if (!_suppressed && clock::now() >= _suppress_at) {
+                suppress();  // the hand-over did not finish in time
+            }
+            return;
+        }
+        if (!_group->failed()) {
+            return;
+        }
+        _store_failed = true;
+        report(proto::GroupFaultKind::media_error, _node.get_node_id());
+        const auto peers = data_peers();
+        if (!_node.is_leader() || peers.empty()) {
+            suppress();
+            return;
+        }
+        // Hand over first: TimeoutNow lets the target campaign at once,
+        // where a plain step-down waits out the followers' election timers.
+        _suppress_at = clock::now() + _options.handover_timeout;
+        _node.transfer_leadership(peers.front(), _options.handover_timeout)
+            .thenValue([post = _post, self = this->weak_from_this()](auto&&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->suppress();
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this()](const std::exception_ptr&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->suppress();
+                    }
+                });
+            })
+            .detach();
+    }
+
+    auto suppress() -> void {
+        if (_suppressed) {
+            return;
+        }
+        _suppressed = true;
+        _node.set_campaign_suppressed(true);
     }
 
     // After an election, and whenever a member reports suspect ranges: the
@@ -383,8 +508,19 @@ private:
         for (const auto& cmd : plan->commands) {
             submit_reconcile(round, cmd);
         }
+        note_unreadable(term, plan->unreadable);
         for (const auto& r : plan->needs_peer) {
             for (auto at = r.lba; at < r.end(); ++at) {
+                if (_unreadable.contains(at)) {
+                    // The drive refused this leader's own read: a retry
+                    // that reads clean settles it without a peer, which
+                    // matters when the peer's copy is unreadable too.
+                    if (auto c = _group->reread({at, 1})) {
+                        _unreadable.erase(at);
+                        submit_reconcile(round, *c);
+                        continue;
+                    }
+                }
                 if (!_peer_copy) {
                     round->complete = false;
                     continue;
@@ -408,6 +544,17 @@ private:
             }
         }
         settle(round);
+    }
+
+    // Blocks this leader marked suspect after its own drive refused a read
+    // in `term` (see StripeGroup::reread). Forgotten when the term moves
+    // on: after a break in leadership the block may have gone stale.
+    auto note_unreadable(std::uint64_t term, const std::vector<std::uint64_t>& blocks) -> void {
+        if (_unreadable_term != term) {
+            _unreadable.clear();
+            _unreadable_term = term;
+        }
+        _unreadable.insert(blocks.begin(), blocks.end());
     }
 
     struct Round {
@@ -464,7 +611,12 @@ private:
     std::optional<std::uint32_t> _zero_crc;
     bool _reconciling{false};
     bool _member_reported{false};
+    bool _store_failed{false};
+    bool _suppressed{false};
+    clock::time_point _suppress_at{};
     std::uint64_t _reconciled_term{0};
+    std::set<std::uint64_t> _unreadable;
+    std::uint64_t _unreadable_term{0};
     clock::time_point _next_reconcile{};
 };
 

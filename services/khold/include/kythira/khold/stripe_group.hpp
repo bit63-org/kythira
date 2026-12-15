@@ -764,6 +764,17 @@ public:
         return _store ? _store->suspect() : _witness_suspect;
     }
 
+    // Blocks this replica found bad (a read's EIO or CRC mismatch): suspect
+    // from now on, durably, so the next reconcile copies them from a peer
+    // (Requirement 9.4). False if the store could not record them.
+    [[nodiscard]] auto mark_suspect(std::span<const BlockRange> ranges) -> bool {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return true;
+        }
+        return _store->add_suspect(ranges).has_value();
+    }
+
     // A new leader adds what a member reported.
     auto add_member_suspect(std::span<const BlockRange> ranges) -> void {
         const std::lock_guard lock{_mu};
@@ -884,6 +895,41 @@ public:
         }
         for (const auto& s : _store->suspect()) {
             if (overlaps(s, r)) {
+                return std::nullopt;
+            }
+        }
+        GroupCommand c;
+        c.kind = CommandKind::reconcile;
+        c.lba = r.lba;
+        c.blocks = static_cast<std::uint32_t>(r.blocks);
+        c.payload.resize(static_cast<std::size_t>(r.blocks) * _block_size);
+        c.crcs.resize(r.blocks);
+        auto bad = _store->read(r.lba, c.payload, c.crcs);
+        if (!bad || !bad->empty()) {
+            return std::nullopt;
+        }
+        for (std::uint64_t i = 0; i < r.blocks; ++i) {
+            c.crcs[i] = ak::crc32c::of(std::span{c.payload}.subspan(
+                static_cast<std::size_t>(i) * _block_size, _block_size));
+        }
+        return c;
+    }
+
+    // On a leader, for a block it marked suspect itself because the drive
+    // refused a read in its current term: a reconcile command carrying the
+    // block if it now reads back clean against its stored CRC. Only that
+    // case is safe to settle from this member's own copy. A block suspect
+    // for any other reason (a crash, a truncated entry) may be stale, and
+    // a leader that has led without a break since the read held the
+    // block's current content when the drive refused it. Nothing while an
+    // unapplied entry overlaps the block: its content is still moving.
+    [[nodiscard]] auto reread(BlockRange r) const -> std::optional<GroupCommand> {
+        const std::lock_guard lock{_mu};
+        if (!_store || r.blocks == 0 || r.blocks > GroupCommand::max_blocks) {
+            return std::nullopt;
+        }
+        for (const auto& [_, p] : _pending) {
+            if (overlaps(p, r)) {
                 return std::nullopt;
             }
         }
