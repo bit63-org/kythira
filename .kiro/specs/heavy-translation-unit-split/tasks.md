@@ -1,6 +1,6 @@
 # Implementation Plan — Split the Heaviest Translation Units
 
-## Status: 7/8 tasks complete
+## Status: 8/8 tasks complete
 
 **Last Updated**: December 14, 2026 (task 2: `ca_cluster_node`'s two
 stacks compile apart from `main.cpp`; task 3 closed; task 5: the HTTP
@@ -245,8 +245,45 @@ Reference material to read before starting:
     `s3_migration_test`, `s3_aws_interop_tool`, `s3_differential_tool`,
     `s3_measure_tool`) are the S3 tasks 20b-23 that landed in between.
 
-- [ ] 8. After measurement (Requirement 6)
+- [x] 8. After measurement (Requirement 6)
   - Re-run task 1's workflow on the same runner class. Report the serial
     tail and Build time for clang++-18 and g++-14 x64 here and in
     `doc/TODO.md`.
   - _Requirements: 6.1, 6.2_
+  - Done December 15, 2026: run 49468441016 of the same throwaway
+    `tu-inventory.yml` (scratch branch
+    `claude/project-thread-ex17yb-tu-after`, never merged) at `b4d2645`,
+    `main` after #1194, on the same GitHub-hosted x64 runners, cold, six
+    shards per leg; full report in `inventory-2026-12-15.md`.
+
+    | Leg | TUs | Summed compile | `heavy_tu` TUs | Their summed compile (serial floor) | Largest RSS |
+    |---|---|---|---|---|---|
+    | clang++-18, December 11 | 1,160 | 752 min | 119 | 292 min | 5.8 GiB |
+    | clang++-18, December 15 | 1,183 | 759 min | 121 | 268 min (-8%) | 6.2 GiB |
+    | g++-14, December 11 | 1,162 | 706 min | 119 | 289 min | 12.5 GiB |
+    | g++-14, December 15 | 1,185 | 666 min | 121 | 246 min (-15%) | 12.3 GiB |
+
+  - The serial floor (the pooled TUs' summed compile, which the
+    `heavy_tu=1` pool runs one at a time) is the serial tail measure, as
+    in task 1. This workflow compiles shards on separate runners and
+    links nothing, so it has no single Build step to time; CI's own
+    Build steps are cache-warm and cannot compare cold cost.
+  - The two runs are four days of `main` apart: 23 more TUs, mostly S3
+    tasks 20b-23 and new tests. Counting only TUs over 60 s in both
+    reports, the pooled ones went from 285 to 250 min on clang++-18 and
+    from 280 to 228 min on g++-14; 91 TUs fell under 60 s or went away.
+    Hosted runners vary a lot run to run (task 2 of
+    `test-optimization-level` saw the same shard take 118-202 min), so
+    single TUs move both ways: `run_cbor_file.cpp` took 1,080 s on
+    clang++-18 here against 575 s on December 11.
+  - Against Requirement 2's budget (120 s and 3 GiB on g++-14), 105 TUs
+    over 60 s are over (64 on time, 103 on RSS), against 109; 73 of them
+    are pooled, against 80. RSS, not time, is what keeps most of the
+    pool: the Beast and Redis gateway stacks still need 5-12 GiB on
+    g++-14 whichever file compiles them.
+  - What is left for a later spec: the Redis gateway daemon's file-store
+    runs (`run_cbor_file.cpp`, two copies over 350 s), the daemon module
+    stacks that remain one per service (IAM, Kinesis, SNS, metal, about
+    250-570 s each), the DynamoDB daemon and registrar (JSON wire, so no
+    sharing with `kythira_node`), and Beast-heavy tests outside the pool
+    such as `kinesis_gateway_test` (345 s).
