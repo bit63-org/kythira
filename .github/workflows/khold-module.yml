@@ -348,3 +348,16 @@ jobs:
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin reattach
+
+      # Task 23: loopback measurement rows (no thresholds: numbers from a
+      # shared runner only show trends), co-located and split, on the
+      # job summary. Docker only: one runtime's rows are enough.
+      - name: Loopback measurement rows
+        if: matrix.runtime == 'docker'
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: docker
+          KHOLD_BENCH_SECONDS: "5"
+          KHOLD_BENCH_OUT: ${{ runner.temp }}/khold-bench.md
+        run: |
+          src/services/khold/docker/cluster/run.sh bin bench
+          { echo "### khold loopback rows"; echo; cat "$KHOLD_BENCH_OUT"; } >> "$GITHUB_STEP_SUMMARY"

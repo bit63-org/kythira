@@ -522,6 +522,11 @@ spec.
     hardware when ready (Clark's go per run)
   - Settle the default stripe unit (design open question 1) and the
     25 GbE `provisioned` case (one leader cannot carry it; `G` ≥ 3 can)
+  - Loopback done: `khold_testctl bench`, `docker/cluster/run.sh bench`
+    (co-located and split, on the khold Module job summary), first rows
+    in `services/khold/doc/measurements.md`. Left: many volumes, khold
+    beside hold, hardware rows (Clark's go) and the two settlements,
+    which need them
   - _Requirements: 12.3, 20.6_
 
 - [ ] 24. Data path performance
