@@ -242,9 +242,13 @@ struct cluster {
     // Changes every node's Raft configuration from make_config() (leases,
     // timings), including nodes started later by restart().
     std::function<void(kythira::raft_configuration&)> tweak;
+    // The groups' changed-region grain (StripeGroup::set_region_blocks):
+    // small, so that a test column has several regions.
+    std::uint32_t region_blocks;
 
-    explicit cluster(std::function<void(kythira::raft_configuration&)> adjust = {})
-        : tweak(std::move(adjust)) {
+    explicit cluster(std::function<void(kythira::raft_configuration&)> adjust = {},
+                     std::uint32_t regions_of = 16)
+        : tweak(std::move(adjust)), region_blocks(regions_of) {
         sim.start();
         kythira::cluster_configuration<std::uint64_t> initial{{1, 2, 3}, false, std::nullopt, {}};
         initial._witnesses = {witness_id};
@@ -284,10 +288,12 @@ struct cluster {
         auto& m = members[id - 1];
         if (id == witness_id) {
             m.group = std::make_shared<kh::StripeGroup>(group_id, block_size);
+            m.group->set_region_blocks(region_blocks);
         } else {
             auto s = kh::BlockStore::open(m.files, store_dir);
             BOOST_REQUIRE(s.has_value());
             m.group = std::make_shared<kh::StripeGroup>(group_id, std::move(*s));
+            m.group->set_region_blocks(region_blocks);
             std::map<std::uint64_t, std::vector<std::byte>> unapplied;
             {
                 const std::lock_guard lock(m.log->mu);
@@ -435,8 +441,14 @@ struct cluster {
         auto& log = *members[id - 1].log;
         const std::lock_guard lock(log.mu);
         const auto last = log.state.get_last_log_index();
-        const auto e = log.state.get_log_entry(last);
-        return {last, e ? e->term() : 0};
+        if (const auto e = log.state.get_log_entry(last)) {
+            return {last, e->term()};
+        }
+        // Nothing past a snapshot: its last entry is the tail.
+        if (const auto snap = log.state.load_snapshot()) {
+            return {snap->last_included_index(), snap->last_included_term()};
+        }
+        return {last, 0};
     }
 
     // Every normal entry member `id` stores past the seed.

@@ -149,6 +149,19 @@ BOOST_AUTO_TEST_CASE(no_up_to_date_replica, *boost::unit_test::timeout(180)) {
     (void)w.run();
 }
 
+BOOST_AUTO_TEST_CASE(follower_rebuilt_from_a_snapshot, *boost::unit_test::timeout(180)) {
+    // With compaction on, a follower cut off long enough comes back to a
+    // leader whose log no longer holds what it missed: it installs a
+    // snapshot, marks the regions written since its own applied index,
+    // and the leader rebuilds them a chunk at a time.
+    auto p = quiet(first_named_seed + 8);
+    p.snapshot_threshold = 64 * 1024;
+    p.schedule = {at(200ms, {.kind = K::isolate, .node = 2}), at(900ms, {.kind = K::heal})};
+    World w{p};
+    (void)w.run();
+    BOOST_CHECK_GT(w.snapshot_index(2), krg::seed_index);
+}
+
 // Task 10: disk failures (design "Failure cases"; Requirements 9.3, 9.4).
 
 BOOST_AUTO_TEST_CASE(leader_eio_write, *boost::unit_test::timeout(120)) {

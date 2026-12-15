@@ -415,6 +415,25 @@ public:
         return _window_bytes;
     }
 
+    // The changed-region map's grain: the group remembers, per region of
+    // this many blocks, the newest entry that wrote it, and a snapshot
+    // carries the map so that a member installing one rebuilds only the
+    // regions written since its own applied index (64 MiB of 4 KiB blocks
+    // by default; a 1 TiB column then needs at most 16 Ki regions, 256 KiB
+    // of snapshot). Set before the first entry applies: the map's regions
+    // are not re-cut.
+    static constexpr std::uint32_t default_region_blocks = 16384;
+    auto set_region_blocks(std::uint32_t blocks) -> void {
+        const std::lock_guard lock{_mu};
+        if (blocks != 0 && _region_written.empty()) {
+            _region_blocks = blocks;
+        }
+    }
+    [[nodiscard]] auto region_blocks() const -> std::uint32_t {
+        const std::lock_guard lock{_mu};
+        return _region_blocks;
+    }
+
     [[nodiscard]] auto group_id() const noexcept -> std::uint64_t { return _group_id; }
     [[nodiscard]] auto block_size() const noexcept -> std::uint32_t { return _block_size; }
     [[nodiscard]] auto is_witness() const noexcept -> bool { return !_store; }
@@ -608,6 +627,7 @@ public:
     auto on_truncate(std::uint64_t index) -> void {
         const std::lock_guard lock{_mu};
         truncate_pending(index);
+        _installed.reset();
     }
 
 private:
@@ -649,6 +669,18 @@ public:
     auto release_before(std::uint64_t index) -> void {
         const std::lock_guard lock{_mu};
         erase_window(_window.begin(), _window.lower_bound(index));
+        if (_installed && index == _installed->index + 1) {
+            // The node kept its log past the snapshot it just installed:
+            // its entry at the snapshot's index matched the leader's, so
+            // every entry through it was the leader's (Log Matching) and
+            // was written here at append time. The regions restore marked
+            // hold the leader's bytes after all.
+            for (const auto& r : _installed->added) {
+                (void)_store->clear_suspect(r);
+            }
+            _pending.erase(_pending.begin(), _pending.upper_bound(_installed->index));
+        }
+        _installed.reset();
     }
 
     // ── state machine ───────────────────────────────────────────────────────
@@ -661,7 +693,23 @@ public:
         if (c && c->kind == CommandKind::layout) {
             apply_layout(c->payload);
         }
-        if (c && c->kind == CommandKind::reconcile) {
+        // A reconcile (or settling zero) rewrites blocks with the content
+        // every clean replica already holds; a member that missed it keeps
+        // its own suspect mark for whatever it had wrong. Counting it as a
+        // change would have a snapshot from the member doing the rebuild
+        // mark the very regions it copied from the other replica.
+        const bool rebuilds =
+            c && (c->kind == CommandKind::reconcile ||
+                  (c->kind == CommandKind::zero && (c->flags & command_flags::settles) != 0));
+        if (c && !rebuilds && c->touches_blocks() && c->blocks != 0) {
+            const auto last = (c->lba + c->blocks - 1) / _region_blocks;
+            for (auto region = c->lba / _region_blocks; region <= last; ++region) {
+                auto& newest = _region_written[region];
+                newest = std::max(newest, index);
+            }
+        }
+        if (c && (c->kind == CommandKind::reconcile ||
+                  (c->kind == CommandKind::zero && (c->flags & command_flags::settles) != 0))) {
             // The range is settled, except where a later entry, not applied
             // yet, touches it: that entry's own bytes decide there (a node
             // replaying its log after a restart applies old reconciles
@@ -702,20 +750,47 @@ public:
         }
     }
 
-    // A group snapshot: the applied index and the newest layout frame.
+    // A group snapshot: the applied index, the newest layout frame and the
+    // changed-region map (grain, count, then region and newest writing
+    // index per written region). The store's apply mark is made durable
+    // first, so that this replica, restarting from the snapshot, knows its
+    // column already holds it.
     [[nodiscard]] auto snapshot_state() const -> std::vector<std::byte> {
         const std::lock_guard lock{_mu};
+        if (_store) {
+            (void)_store->sync();  // a failure shows through failed()
+        }
         std::vector<std::byte> out;
         ak::wire::Writer w{out};
         w.le64(_applied);
         w.le32(static_cast<std::uint32_t>(_layout_frame.size()));
         w.bytes(_layout_frame);
+        w.le32(_region_blocks);
+        w.le64(_region_written.size());
+        for (const auto& [region, index] : _region_written) {
+            w.le64(region);
+            w.le64(index);
+        }
         return out;
     }
 
-    // Installed from a leader's snapshot: entries this member never saw are
-    // gone from the log, so a data replica's whole column is suspect until
-    // reconciled (task 10 replaces this with a rebuild by region copy).
+    // A snapshot installed. Restarting from its own snapshot, a data
+    // replica's store already holds everything to the snapshot's index
+    // (its apply mark says so, made durable by snapshot_state()), and
+    // recover_suspect() handled what lies past it. From a leader's
+    // snapshot, entries this member may never have seen are gone from the
+    // log: the regions the snapshot's map says were written after this
+    // member's own applied index become suspect until the leader's
+    // reconcile rebuilds them a chunk at a time with sparse ranges skipped
+    // (begin_reconcile). What the node does with its log next settles the
+    // rest. Discarding it (its entry at the snapshot's index did not match)
+    // truncates from 1, so on_truncate() marks every entry it had appended
+    // and not applied. Keeping it (the entry matched) releases the entries
+    // through the snapshot's index, so release_before() clears the marked
+    // regions again: those entries were the leader's and were written here
+    // at append time. The column is synced first, so that the apply mark
+    // moving past it never covers blocks a power loss could still roll
+    // back.
     auto restore_snapshot(std::span<const std::byte> state, std::uint64_t index) -> void {
         const std::lock_guard lock{_mu};
         ak::wire::Reader r{state};
@@ -728,21 +803,64 @@ public:
         if (!frame) {
             throw StripeGroupError("khold: bad group snapshot");
         }
-        _pending.clear();
-        erase_window(_window.begin(), _window.end());
-        _unreadable.clear();
+        const auto grain = r.le32();
+        const auto count = r.le64();
+        if (!grain || !count || *grain == 0) {
+            throw StripeGroupError("khold: bad group snapshot");
+        }
+        std::map<std::uint64_t, std::uint64_t> written;
+        for (std::uint64_t i = 0; i < *count; ++i) {
+            const auto region = r.le64();
+            const auto newest = r.le64();
+            if (!region || !newest) {
+                throw StripeGroupError("khold: bad group snapshot");
+            }
+            written[*region] = *newest;
+        }
+        const bool own = _store && _store->apply_mark() >= index;
+        const auto mine = _applied;
         _applied = std::max(index, *applied);
+        _region_blocks = *grain;
+        _region_written = std::move(written);
         if (!frame->empty()) {
             _layout.reset();
             apply_layout(*frame);
         }
-        if (_store) {
-            const std::array<BlockRange, 1> all{{{0, _store->capacity_blocks()}}};
-            if (!_store->add_suspect(all)) {
-                throw StripeGroupError("khold: recording suspect ranges failed");
-            }
-            _store->set_apply_mark(_applied);
+        if (own) {
+            _pending.erase(_pending.begin(), _pending.upper_bound(index));
+            return;
         }
+        if (!_store) {
+            // A witness holds no blocks; its log decides nothing here.
+            _pending.erase(_pending.begin(), _pending.upper_bound(index));
+            return;
+        }
+        constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+        std::vector<BlockRange> suspect;
+        const auto capacity = _store->capacity_blocks();
+        for (const auto& [region, newest] : _region_written) {
+            const auto lba = region * _region_blocks;
+            if (newest > mine && lba < capacity) {
+                block_store_format::add_range(
+                    suspect, {lba, std::min<std::uint64_t>(_region_blocks, capacity - lba)},
+                    unbounded);
+            }
+        }
+        // What this install adds, so that keeping the log can take back
+        // exactly that.
+        Installed installed{.index = index, .added = suspect};
+        for (const auto& r : _store->suspect()) {
+            block_store_format::remove_range(installed.added, r);
+        }
+        erase_window(_window.begin(), _window.upper_bound(index));
+        if (!_store->sync()) {
+            throw StripeGroupError("khold: syncing before a snapshot install failed");
+        }
+        if (!suspect.empty() && !_store->add_suspect(suspect)) {
+            throw StripeGroupError("khold: recording suspect ranges failed");
+        }
+        _store->set_apply_mark(_applied);
+        _installed = std::move(installed);
     }
 
     // ── layouts ─────────────────────────────────────────────────────────────
@@ -894,104 +1012,87 @@ public:
         }
     }
 
-    // On election: the union of this leader's suspect ranges, its members'
-    // and its own unapplied entries' ranges is under reconcile from now on
-    // (reads there answer `repairing`). Returns the reconcile commands
-    // carrying this leader's current content where that content is known
-    // good, at most `max_blocks` blocks each. Its own suspect blocks, and
-    // any it cannot read correctly, are not: a crash may have torn or
-    // rolled them back, so they are listed in `needs_peer`, to be copied
-    // from a data member whose log matches this leader's and whose blocks
-    // are not suspect (peer_reconcile()). They stay under reconcile until
-    // then. `unreadable` lists the blocks among them that read bad here.
+    // Each round of a leader's reconcile (RaftLocalGroup::lead). Under
+    // reconcile, so reads and writes there answer `repairing` until the
+    // round's commands apply: this leader's own suspect ranges, its own
+    // unapplied entries' ranges, and the next chunk of what its members
+    // reported (add_member_suspect). The reports wait in a queue and go
+    // out `chunk_blocks` at a time, so a member rebuilding a whole column
+    // (a learner, a restored snapshot) never puts the volume under
+    // reconcile, and the leader never reads it all into memory at once.
+    //
+    // Returns the reconcile commands carrying this leader's current
+    // content where that content is known good, at most `max_blocks`
+    // blocks each: blocks it holds unwritten go as `zero` commands flagged
+    // `settles` (sparse ranges cost no payload and stay unwritten on the
+    // member). Its own suspect blocks, and any it cannot read correctly,
+    // are not: a crash may have torn or rolled them back, so they are
+    // listed in `needs_peer`, to be copied from a data member whose log
+    // matches this leader's (copy_out) or settled from its own copy if
+    // only a failed read made them suspect (reread). They stay under
+    // reconcile until then. `unreadable` lists the blocks among them that
+    // read bad here; `more` says reported ranges still wait.
     struct ReconcilePlan {
         std::vector<GroupCommand> commands;
         std::vector<BlockRange> needs_peer;
         std::vector<std::uint64_t> unreadable;
+        bool more{false};
+        std::uint64_t payload_blocks{0};  // blocks the commands carry
     };
-    [[nodiscard]] auto begin_reconcile(std::uint32_t max_blocks = GroupCommand::max_blocks)
+    [[nodiscard]] auto begin_reconcile(
+        std::uint32_t max_blocks = GroupCommand::max_blocks,
+        std::uint64_t chunk_blocks = std::numeric_limits<std::uint64_t>::max())
         -> std::expected<ReconcilePlan, StoreError> {
         const std::lock_guard lock{_mu};
         if (!_store) {
             return std::unexpected(StoreError::bad_request);
         }
         constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+        max_blocks = std::max<std::uint32_t>(max_blocks, 1);
         const std::vector<BlockRange> own = _store->suspect();
-        std::vector<BlockRange> all = own;
-        std::vector<BlockRange> from_here;
-        auto merge = [&](const BlockRange& r) {
-            block_store_format::add_range(all, r, unbounded);
-            block_store_format::add_range(from_here, r, unbounded);
-        };
         for (const auto& r : _remote_suspect) {
-            merge(r);
+            block_store_format::add_range(_remote_todo, r, unbounded);
         }
+        _remote_suspect.clear();
+        for (const auto& r : own) {
+            block_store_format::remove_range(_remote_todo, r);
+        }
+        std::vector<BlockRange> from_here;
         for (const auto& [_, r] : _pending) {
-            merge(r);
+            block_store_format::add_range(from_here, r, unbounded);
+        }
+        // The next chunk of reported ranges, lowest LBA first.
+        std::uint64_t budget = std::max<std::uint64_t>(chunk_blocks, 1);
+        while (budget > 0 && !_remote_todo.empty()) {
+            const auto r = _remote_todo.front();
+            const BlockRange take{r.lba, std::min(r.blocks, budget)};
+            block_store_format::add_range(from_here, take, unbounded);
+            block_store_format::remove_range(_remote_todo, take);
+            budget -= take.blocks;
         }
         for (const auto& r : own) {
             block_store_format::remove_range(from_here, r);
         }
-        _remote_suspect.clear();
+        std::vector<BlockRange> gated = own;
+        for (const auto& r : from_here) {
+            block_store_format::add_range(gated, r, unbounded);
+        }
         ReconcilePlan plan;
         plan.needs_peer = own;
+        plan.more = !_remote_todo.empty();
         for (const auto& r : from_here) {
-            for (auto at = r.lba; at < r.end();) {
-                const auto n = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(r.end() - at, std::max<std::uint32_t>(max_blocks, 1)));
-                GroupCommand c;
-                c.kind = CommandKind::reconcile;
-                c.lba = at;
-                c.blocks = n;
-                c.payload.resize(static_cast<std::size_t>(n) * _block_size);
-                c.crcs.resize(n);
-                auto bad = _store->read(at, c.payload, c.crcs);
-                if (!bad) {
-                    return std::unexpected(bad.error());
-                }
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    // A never-written block reads with CRC 0: give it its
-                    // real checksum so the command is self-consistent.
-                    c.crcs[i] = ak::crc32c::of(std::span{c.payload}.subspan(
-                        static_cast<std::size_t>(i) * _block_size, _block_size));
-                }
-                if (bad->empty()) {
-                    plan.commands.push_back(std::move(c));
-                } else {
-                    // Split around the bad blocks: they need a peer.
-                    plan.unreadable.insert(plan.unreadable.end(), bad->begin(), bad->end());
-                    for (const auto lba : *bad) {
-                        block_store_format::add_range(plan.needs_peer, {lba, 1}, unbounded);
-                    }
-                    std::uint64_t run = at;
-                    for (std::uint64_t b = at; b <= at + n; ++b) {
-                        const bool is_bad = b < at + n && std::ranges::find(*bad, b) != bad->end();
-                        if (b == at + n || is_bad) {
-                            if (b > run) {
-                                GroupCommand part;
-                                part.kind = CommandKind::reconcile;
-                                part.lba = run;
-                                part.blocks = static_cast<std::uint32_t>(b - run);
-                                const auto off = static_cast<std::size_t>(run - at) * _block_size;
-                                part.payload.assign(
-                                    c.payload.begin() + static_cast<std::ptrdiff_t>(off),
-                                    c.payload.begin() +
-                                        static_cast<std::ptrdiff_t>(
-                                            off + (part.blocks * std::size_t{_block_size})));
-                                part.crcs.assign(
-                                    c.crcs.begin() + static_cast<std::ptrdiff_t>(run - at),
-                                    c.crcs.begin() + static_cast<std::ptrdiff_t>(b - at));
-                                plan.commands.push_back(std::move(part));
-                            }
-                            run = b + 1;
-                        }
-                    }
-                }
-                at += n;
+            if (auto ok = plan_range(r, max_blocks, plan); !ok) {
+                return std::unexpected(ok.error());
             }
         }
-        _reconciling = all;
+        _reconciling = std::move(gated);
         return plan;
+    }
+
+    // Whether reported ranges still wait for a reconcile round.
+    [[nodiscard]] auto reconcile_queued() const -> bool {
+        const std::lock_guard lock{_mu};
+        return !_remote_todo.empty() || !_remote_suspect.empty();
     }
 
     // On a data member asked for a leader's `needs_peer` range: a reconcile
@@ -1075,6 +1176,7 @@ public:
         const std::lock_guard lock{_mu};
         _reconciling.clear();
         _remote_suspect.clear();
+        _remote_todo.clear();
     }
 
     // Allocated bytes and status for reports.
@@ -1084,6 +1186,85 @@ public:
     }
 
 private:
+    // begin_reconcile()'s commands for `r` (lock held): written runs as
+    // reconcile commands with this leader's content, unwritten runs as
+    // settling zeros, bad blocks to needs_peer.
+    auto plan_range(const BlockRange& r, std::uint32_t max_blocks, ReconcilePlan& plan)
+        -> std::expected<void, StoreError> {
+        constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+        auto settle_zero = [&](std::uint64_t lba, std::uint64_t n) {
+            while (n > 0) {
+                const auto k = static_cast<std::uint32_t>(std::min<std::uint64_t>(n, max_blocks));
+                GroupCommand z;
+                z.kind = CommandKind::zero;
+                z.flags = command_flags::settles;
+                z.lba = lba;
+                z.blocks = k;
+                plan.commands.push_back(std::move(z));
+                lba += k;
+                n -= k;
+            }
+        };
+        for (auto at = r.lba; at < r.end();) {
+            // Skip what the store's metadata says was never written.
+            auto next = _store->next_written(at);
+            if (!next) {
+                return std::unexpected(next.error());
+            }
+            const auto data_at = next->has_value() ? std::min(**next, r.end()) : r.end();
+            if (data_at > at) {
+                settle_zero(at, data_at - at);
+                at = data_at;
+                continue;
+            }
+            const auto n =
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(r.end() - at, max_blocks));
+            std::vector<std::byte> data(static_cast<std::size_t>(n) * _block_size);
+            std::vector<std::uint32_t> crcs(n);
+            auto bad = _store->read(at, data, crcs);
+            if (!bad) {
+                return std::unexpected(bad.error());
+            }
+            // Runs of one kind: written (CRC set), unwritten (CRC 0), bad.
+            std::uint32_t i = 0;
+            while (i < n) {
+                const auto lba = at + i;
+                const bool is_bad = std::ranges::find(*bad, lba) != bad->end();
+                if (is_bad) {
+                    plan.unreadable.push_back(lba);
+                    block_store_format::add_range(plan.needs_peer, {lba, 1}, unbounded);
+                    ++i;
+                    continue;
+                }
+                const bool unwritten = crcs[i] == 0;
+                auto j = i + 1;
+                while (j < n && (crcs[j] == 0) == unwritten &&
+                       std::ranges::find(*bad, at + j) == bad->end()) {
+                    ++j;
+                }
+                if (unwritten) {
+                    settle_zero(lba, j - i);
+                } else {
+                    GroupCommand c;
+                    c.kind = CommandKind::reconcile;
+                    c.lba = lba;
+                    c.blocks = j - i;
+                    const auto off = static_cast<std::size_t>(i) * _block_size;
+                    c.payload.assign(
+                        data.begin() + static_cast<std::ptrdiff_t>(off),
+                        data.begin() + static_cast<std::ptrdiff_t>(
+                                           off + (std::size_t{c.blocks} * _block_size)));
+                    c.crcs.assign(crcs.begin() + i, crcs.begin() + j);
+                    plan.payload_blocks += c.blocks;
+                    plan.commands.push_back(std::move(c));
+                }
+                i = j;
+            }
+            at += n;
+        }
+        return {};
+    }
+
     // Whether every block of `s` within `r` is suspect only as unreadable.
     [[nodiscard]] auto only_unreadable(const BlockRange& s, const BlockRange& r) const -> bool {
         const auto from = std::max(s.lba, r.lba);
@@ -1172,6 +1353,17 @@ private:
     std::uint64_t _applied{0};
     std::function<void(std::chrono::nanoseconds)> _sync_observer;
     std::map<std::uint64_t, BlockRange> _pending;
+    // Per region of _region_blocks blocks: the newest applied entry that
+    // wrote it (see set_region_blocks).
+    std::uint32_t _region_blocks{default_region_blocks};
+    std::map<std::uint64_t, std::uint64_t> _region_written;
+    // The snapshot just installed from a leader, until the node either
+    // keeps its log past it (release_before) or discards it (on_truncate).
+    struct Installed {
+        std::uint64_t index{0};
+        std::vector<BlockRange> added;
+    };
+    std::optional<Installed> _installed;
     // Ranges of truncated entries and the truncation point: a reconcile
     // below it does not settle them (apply()). Dropped once applied past.
     std::vector<std::pair<BlockRange, std::uint64_t>> _settle_floor;
@@ -1183,6 +1375,7 @@ private:
     std::size_t _window_limit{default_window_limit};
     std::vector<BlockRange> _witness_suspect;
     std::vector<BlockRange> _remote_suspect;
+    std::vector<BlockRange> _remote_todo;  // reported, not yet reconciled
     std::vector<BlockRange> _reconciling;
     std::optional<proto::VolumeLayout> _layout;
     std::vector<std::byte> _layout_frame;

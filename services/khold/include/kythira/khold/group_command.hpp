@@ -57,7 +57,11 @@ inline constexpr std::uint32_t descriptor = 0x1;
 // later entries that were never committed. The receiver records the range
 // as suspect (design "Suspect ranges").
 inline constexpr std::uint32_t restored = 0x2;
-inline constexpr std::uint32_t all = descriptor | restored;
+// On a zero only: a leader's reconcile of blocks it holds unwritten, so
+// applying it settles the range like a reconcile (a rebuild skips sparse
+// ranges this way instead of sending their zeros).
+inline constexpr std::uint32_t settles = 0x4;
+inline constexpr std::uint32_t all = descriptor | restored | settles;
 }  // namespace command_flags
 
 enum class CommandError : std::uint8_t {
@@ -158,6 +162,9 @@ struct GroupCommand {
     c.generation = *gen;
     c.epoch = *epoch;
     c.attachment_id = *att;
+    if ((c.flags & command_flags::settles) != 0 && c.kind != CommandKind::zero) {
+        return std::unexpected(CommandError::bad_flags);
+    }
     if (c.kind == CommandKind::layout) {
         if (c.blocks != 0 || c.lba != 0 || (c.flags & command_flags::restored) != 0) {
             return std::unexpected(CommandError::bad_length);

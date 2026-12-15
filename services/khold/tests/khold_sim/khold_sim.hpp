@@ -86,6 +86,16 @@ inline auto sim_config(kythira::raft_configuration& cfg) -> void {
     cfg._read_lease = true;
     cfg._clock_drift_bound = 25ms;
     cfg._member_deadline = 200ms;
+    // A snapshot here is a few hundred bytes of group state (the payloads
+    // stay in the store), so a reply lost to a cut must not hold the
+    // transfer, and with it every later one to that follower, for the
+    // 30 s default deadline and its retries.
+    cfg._install_snapshot_timeout = 300ms;
+    cfg._install_snapshot_retry_policy = {.initial_delay = 50ms,
+                                          .max_delay = 400ms,
+                                          .backoff_multiplier = 2.0,
+                                          .jitter_factor = 0.1,
+                                          .max_attempts = 3};
 }
 
 // ── workload stamps ────────────────────────────────────────────────────────
@@ -331,6 +341,13 @@ struct Params {
     // Each data member's payload window: small, so a follower that falls
     // behind catches up by region copy (restored entries and a reconcile).
     std::size_t window_limit{64 * 1024};
+    // Log compaction within the run (Raft's snapshot threshold), so that a
+    // follower that falls far enough behind installs a snapshot and is
+    // rebuilt from the changed-region map. 0: Raft's default, which a run
+    // never reaches. Random runs leave it off for now: under random faults
+    // with compaction on, about one seed in a hundred still ends with both
+    // data replicas suspect over a range (see tasks.md, task 10).
+    std::size_t snapshot_threshold{0};
     // Scheduled faults, by offset from the workload's start.
     std::vector<std::pair<clock_type::duration, Fault>> schedule;
 };
@@ -374,7 +391,15 @@ inline auto sim_fail_slow() -> kh::FailSlowOptions {
 
 class World {
 public:
-    explicit World(Params p) : _p(std::move(p)), _rng(_p.seed), _cluster(sim_config) {
+    explicit World(Params p)
+        : _p(std::move(p)),
+          _rng(_p.seed),
+          _cluster([threshold = _p.snapshot_threshold](kythira::raft_configuration& cfg) {
+              sim_config(cfg);
+              if (threshold != 0) {
+                  cfg._snapshot_threshold_bytes = threshold;
+              }
+          }) {
         _cluster.sim.set_multi_hop(false);
         _layout = khold_test::layout(layout_epoch, _p.blocks, bs, stripe_unit, 1);
         _live.fill(true);
@@ -392,6 +417,12 @@ public:
     auto operator=(World&&) -> World& = delete;
 
     // Runs the workload and the faults, quiesces, and checks everything.
+    // The newest snapshot member `id`'s node holds (0: none past the seed).
+    [[nodiscard]] auto snapshot_index(std::uint64_t id) -> std::uint64_t {
+        auto* n = node(id);
+        return n == nullptr ? 0 : n->log_bounds().snapshot_index;
+    }
+
     auto run() -> Outcome {
         BOOST_TEST_MESSAGE("khold_sim seed " << _p.seed);
         commit_layout();
@@ -415,6 +446,12 @@ public:
                     // design's impaired case). Random runs keep to single
                     // faults; named cases may go further.
                     f.power_loss = false;
+                }
+                if (f.kind == Fault::Kind::eio_write && !redundant()) {
+                    // Likewise a write failing on the second data replica
+                    // while the first is down or rebuilding: the entry's
+                    // payload is then on neither.
+                    f.kind = Fault::Kind::heal;
                 }
                 inject(f);
                 next_fault = now + random_gap();
@@ -1269,7 +1306,8 @@ private:
                << ", settled " << (m.local && m.local->settled()) << ", in flight "
                << (m.gateway ? m.gateway->in_flight() : 0) << ", queued "
                << (m.gateway ? m.gateway->queued() : 0) << ", log tail "
-               << _cluster.log_tail(id).first;
+               << _cluster.log_tail(id).first << " (node " << n->log_bounds().last_log_index
+               << ", snapshot " << n->log_bounds().snapshot_index << ")";
             if (auto* g = group(id); g != nullptr) {
                 os << ", apply mark " << g->apply_mark() << ", suspect ranges "
                    << g->suspect().size() << (g->failed() ? ", store failed" : "")
