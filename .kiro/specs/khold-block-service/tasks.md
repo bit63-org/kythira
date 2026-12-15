@@ -360,7 +360,10 @@ spec.
     rootless Podman, wired by service name
   - _Requirements: 1.2, 2.2, 6.3, 14.1, 16.1-16.3_
   - Progress: the file contract with `ak-khold` (signed layouts in,
-    reports out, antikythera task 17) is `node/file_contract.hpp`;
+    reports out, antikythera task 17) is `node/file_contract.hpp`; group
+    hosting from layouts (founding or joining by probing peers, restart,
+    retirement, peer copies, suspect relay, reports, scrub) is
+    `node/server.hpp` over `node/peer_wire.hpp`;
     `khold_testctl` (deferred from task 11) is built here too.
 
 - [ ] 14. Split layout

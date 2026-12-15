@@ -103,4 +103,14 @@ kythira_khold_test(khold_scrub_test khold_scrub_test.cpp)
 # only), reports written to the report directory in name order.
 kythira_khold_test(khold_node_files_test khold_node_files_test.cpp OpenSSL::Crypto)
 
+# Task 13, Requirements 2.2, 6.3 and 14.1: khold_node's group hosting.
+# Three node servers on the in-process multi_raft fabric found a group
+# from the controller's layouts, serve writes and reads, reopen their
+# replicas after a restart, and let a replacement join as a learner while
+# the member it replaces retires; plus the peer wire's codecs.
+kythira_khold_test(khold_node_server_test khold_node_server_test.cpp)
+target_link_libraries(khold_node_server_test PRIVATE kythira_test_support)
+set_tests_properties(khold_node_server_test PROPERTIES
+    LABELS "integration;khold;khold-module" TIMEOUT 300)
+
 kythira_scale_test_timeouts()
