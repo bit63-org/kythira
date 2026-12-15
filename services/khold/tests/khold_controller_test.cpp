@@ -4,7 +4,9 @@
 // khold_controller's volume state machine (task 11; Requirements 6.1, 6.5,
 // 6.7 and 18): decisions before acting, layouts and epochs, attachments,
 // generations and fencing, keys, growth, deletion and lineage erasure,
-// export and restore.
+// export and restore; then replacements (Requirements 4.4, 9.6, 10.2-10.6):
+// failed stores, the resync window, lost servers, ordering and spread,
+// drains, full drives, operator moves, abandon and restore.
 
 #define BOOST_TEST_MODULE khold_controller_test
 #include <boost/test/unit_test.hpp>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -54,11 +57,11 @@ struct FakeTransport final : kc::Transport {
 struct World {
     FakeTransport t;
     kc::Inventory inv;
-    kc::Controller c{t, inv};
+    kc::Controller c;
     kc::Time now{0};
 
-    World() {
-        for (std::uint64_t id = 1; id <= 6; ++id) {
+    explicit World(std::uint64_t servers = 6, kc::Options options = {}) : c{t, inv, options} {
+        for (std::uint64_t id = 1; id <= servers; ++id) {
             kc::StorageServer s;
             s.server_id = id;
             s.port = 7000;
@@ -99,6 +102,23 @@ struct World {
         }
     }
 };
+
+// Bytes reserved over every drive of servers 1..n.
+auto total_reserved(const kc::Inventory& inv, std::uint64_t n) -> std::uint64_t {
+    std::uint64_t sum = 0;
+    for (std::uint64_t id = 1; id <= n; ++id) {
+        sum += inv.reserved_bytes(id, 0);
+    }
+    return sum;
+}
+
+auto fault(std::uint64_t reporter, std::uint64_t group, std::uint64_t suspect,
+           proto::GroupFaultKind kind) -> proto::Report {
+    proto::Report r;
+    r.server_id = reporter;
+    r.body = proto::GroupFault{.group_id = group, .suspect = suspect, .kind = kind};
+    return r;
+}
 
 auto spec(std::uint64_t id, std::uint64_t lineage = 0) -> kc::VolumeSpec {
     return {.volume_id = id,
@@ -266,4 +286,342 @@ BOOST_AUTO_TEST_CASE(export_and_restore_rebuild_the_controller, *boost::unit_tes
     w.t.proposed.pop_back();
     BOOST_CHECK_LE(w.inv.reserved_bytes(5, 0) + w.inv.reserved_bytes(6, 0), before);
     BOOST_CHECK(w.c.create_volume(spec(5), w.now).has_value());
+}
+
+// ---- replacements, moves and drains (Requirements 4.4, 9.6, 10.2-10.6) ----
+
+BOOST_AUTO_TEST_CASE(a_failed_store_is_replaced_and_released_once_in_sync,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    const auto reserved = total_reserved(w.inv, 6);
+    const auto g0 = w.c.volume(1)->layout.groups[0];
+    const auto leader = w.c.volume(1)->leaders[0];
+    // The other data replica's store fails.
+    std::uint64_t victim = 0;
+    std::uint8_t victim_drive = 0;
+    for (const auto& m : g0.members) {
+        if (m.kind == proto::MemberKind::data && m.server_id != leader) {
+            victim = m.server_id;
+            victim_drive = m.drive;
+        }
+    }
+    BOOST_REQUIRE(victim != 0);
+    w.c.on_report(fault(leader, g0.group_id, victim, proto::GroupFaultKind::media_error), w.now);
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    const auto d = w.t.proposed.front();
+    BOOST_REQUIRE_EQUAL(d.retiring.size(), 1U);
+    BOOST_CHECK_EQUAL(d.retiring[0].member.server_id, victim);
+    BOOST_CHECK_EQUAL(d.retiring[0].source, leader);
+    BOOST_CHECK(w.c.last_moves().at({g0.group_id, victim}) == kc::MoveReason::store_failed);
+    const auto& ng = d.layout->groups[0];
+    BOOST_CHECK(std::ranges::find(ng.members, victim, &proto::LayoutMember::server_id) ==
+                ng.members.end());
+    BOOST_CHECK_EQUAL(ng.members.size(), g0.members.size());
+    // Ascending server IDs, distinct servers: the layout still encodes.
+    BOOST_CHECK(proto::encode_volume_layout(*d.layout).has_value());
+    // The old column stays reserved beside the new one.
+    const auto column = 10 * gib / w.c.volume(1)->layout.groups.size();
+    BOOST_CHECK_EQUAL(total_reserved(w.inv, 6), reserved + column);
+    w.commit_all();
+    BOOST_CHECK_EQUAL(w.c.rebuilding(), 1U);
+    BOOST_CHECK_GE(w.inv.reserved_bytes(victim, victim_drive), column);
+    // Nothing more to do while the rebuild runs.
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_CHECK(w.t.proposed.empty());
+    // Every member in sync on the new layout: the old column is released.
+    w.report_applied(1);
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_CHECK_EQUAL(w.c.rebuilding(), 0U);
+    BOOST_CHECK_EQUAL(total_reserved(w.inv, 6), reserved);
+    BOOST_CHECK(w.t.proposed.empty());
+}
+
+BOOST_AUTO_TEST_CASE(silence_alone_moves_nothing_and_lagging_waits_for_the_window,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    const auto& g0 = w.c.volume(1)->layout.groups[0];
+    const auto group = g0.group_id;
+    const auto leader = w.c.volume(1)->leaders[0];
+    std::uint64_t quiet = 0;
+    for (const auto& m : g0.members) {
+        if (m.server_id != leader) {
+            quiet = m.server_id;
+            break;
+        }
+    }
+    // Requirement 9.6: silent to the controller only.
+    w.now += 20s;
+    w.c.tick(w.now);
+    BOOST_CHECK(w.c.server_health(quiet, w.now) == kc::ServerHealth::unreachable_from_controller);
+    BOOST_CHECK(w.t.proposed.empty());
+    // Its leader holds it lagging: still nothing until the resync window
+    // (15 minutes) passes.
+    w.c.on_report(fault(leader, group, quiet, proto::GroupFaultKind::lagging), w.now);
+    w.now += 14min;
+    w.c.tick(w.now);
+    BOOST_CHECK(w.t.proposed.empty());
+    // Back in time: caught up, and the window starts over next time.
+    w.c.on_report(fault(leader, group, quiet, proto::GroupFaultKind::caught_up), w.now);
+    w.c.on_report(fault(leader, group, quiet, proto::GroupFaultKind::lagging), w.now);
+    w.now += 14min;
+    w.c.tick(w.now);
+    BOOST_CHECK(w.t.proposed.empty());
+    w.now += 2min;
+    w.c.tick(w.now);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    BOOST_CHECK(w.c.last_moves().at({group, quiet}) == kc::MoveReason::lagging);
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_server_rebuilds_spread_and_fewest_in_sync_first,
+                     *boost::unit_test::timeout(60)) {
+    kc::Options o;
+    o.max_rebuilds_per_server = 1;
+    World w{12, o};
+    for (std::uint64_t v = 1; v <= 8; ++v) {
+        BOOST_REQUIRE(w.c.create_volume(spec(v), w.now).has_value());
+        w.commit_all();
+        w.report_applied(v);
+    }
+    // The most loaded server is lost.
+    std::uint64_t lost = 0;
+    std::size_t most = 0;
+    std::map<std::uint64_t, std::size_t> held;
+    for (std::uint64_t v = 1; v <= 8; ++v) {
+        for (const auto& g : w.c.volume(v)->layout.groups) {
+            for (const auto& m : g.members) {
+                if (++held[m.server_id] > most) {
+                    most = held[m.server_id];
+                    lost = m.server_id;
+                }
+            }
+        }
+    }
+    BOOST_REQUIRE_GE(most, 2U);
+    BOOST_REQUIRE(w.c.declare_lost(lost, w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(w.c.server_health(lost, w.now) == kc::ServerHealth::lost);
+    BOOST_CHECK(!w.inv.server(lost)->accepts);
+    // Round after round: each server sources or receives at most one
+    // rebuild at once, targets spread, and the lost server empties.
+    std::set<std::uint64_t> targets;
+    std::set<std::uint64_t> sources;
+    for (int round = 0; round < 40 && !w.c.drained(lost); ++round) {
+        w.now += 1s;
+        w.c.tick(w.now);
+        std::map<std::uint64_t, std::size_t> busy;
+        for (const auto& d : w.t.proposed) {
+            for (const auto& r : d.retiring) {
+                BOOST_CHECK_EQUAL(r.member.server_id, lost);
+                BOOST_CHECK_NE(r.replacement, lost);
+                ++busy[r.replacement];
+                ++busy[r.source];
+                targets.insert(r.replacement);
+                sources.insert(r.source);
+                BOOST_CHECK(proto::encode_volume_layout(*d.layout).has_value());
+            }
+        }
+        for (const auto& [_, n] : busy) {
+            BOOST_CHECK_LE(n, 1U);
+        }
+        w.commit_all();
+        for (std::uint64_t v = 1; v <= 8; ++v) {
+            w.report_applied(v);
+        }
+    }
+    BOOST_CHECK(w.c.drained(lost));
+    BOOST_CHECK_GE(targets.size(), 2U);
+    BOOST_CHECK_GE(sources.size(), 2U);
+    BOOST_CHECK_EQUAL(w.c.rebuilding(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(fewest_in_sync_replicas_go_first, *boost::unit_test::timeout(30)) {
+    kc::Options o;
+    o.max_rebuilds_per_server = 1;
+    World w{4, o};
+    // One volume, G = 2, on four servers: two groups share members.
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    const auto rec = *w.c.volume(1);
+    // Both groups lose a data replica to a failed store; in group 1 the
+    // remaining data replica is also lagging (no in-sync copy left), so
+    // only group 0 can rebuild, while in group 1 the move waits (9.8).
+    const auto& a = rec.layout.groups[0];
+    const auto& b = rec.layout.groups[1];
+    auto other_data = [&](const proto::StripeGroup& g, std::uint64_t not_this) {
+        for (const auto& m : g.members) {
+            if (m.kind == proto::MemberKind::data && m.server_id != not_this) {
+                return m.server_id;
+            }
+        }
+        return std::uint64_t{0};
+    };
+    const auto la = rec.leaders[0];
+    const auto lb = rec.leaders[1];
+    w.c.on_report(fault(la, a.group_id, other_data(a, la), proto::GroupFaultKind::media_error),
+                  w.now);
+    w.c.on_report(fault(lb, b.group_id, other_data(b, lb), proto::GroupFaultKind::media_error),
+                  w.now);
+    w.c.on_report(fault(lb, b.group_id, lb, proto::GroupFaultKind::lagging), w.now);
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    const auto& d = w.t.proposed.front();
+    BOOST_REQUIRE_EQUAL(d.retiring.size(), 1U);
+    BOOST_CHECK_EQUAL(d.retiring[0].group, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(a_drain_empties_the_server_and_keeps_replica_counts,
+                     *boost::unit_test::timeout(60)) {
+    World w{8};
+    for (std::uint64_t v = 1; v <= 3; ++v) {
+        BOOST_REQUIRE(w.c.create_volume(spec(v), w.now).has_value());
+        w.commit_all();
+        w.report_applied(v);
+    }
+    const auto target = w.c.volume(1)->layout.groups[0].members[0].server_id;
+    BOOST_CHECK(!w.c.drained(target));
+    BOOST_REQUIRE(w.c.drain(target, w.now).has_value());
+    BOOST_CHECK(w.c.server_health(target, w.now) == kc::ServerHealth::ok);  // not committed yet
+    w.commit_all();
+    BOOST_CHECK(w.c.server_health(target, w.now) == kc::ServerHealth::draining);
+    for (int round = 0; round < 40 && !w.c.drained(target); ++round) {
+        w.now += 1s;
+        w.c.tick(w.now);
+        w.commit_all();
+        for (std::uint64_t v = 1; v <= 3; ++v) {
+            w.report_applied(v);
+        }
+    }
+    BOOST_CHECK(w.c.drained(target));
+    for (std::uint64_t v = 1; v <= 3; ++v) {
+        for (const auto& g : w.c.volume(v)->layout.groups) {
+            BOOST_CHECK_EQUAL(g.members.size(), 3U);
+        }
+    }
+    BOOST_CHECK_EQUAL(w.inv.reserved_bytes(target, 0), 0U);
+    // New placements avoid it until it is undrained.
+    BOOST_REQUIRE(w.c.create_volume(spec(9), w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(w.inv.reserved_bytes(target, 0) == 0);
+    BOOST_REQUIRE(w.c.undrain(target, w.now).has_value());
+    w.commit_all();
+    BOOST_CHECK(w.inv.server(target)->accepts);
+    BOOST_CHECK(w.c.server_health(target, w.now) == kc::ServerHealth::ok);
+}
+
+BOOST_AUTO_TEST_CASE(a_full_drive_sheds_one_group_at_a_time, *boost::unit_test::timeout(30)) {
+    World w;
+    for (std::uint64_t v = 1; v <= 3; ++v) {
+        BOOST_REQUIRE(w.c.create_volume(spec(v), w.now).has_value());
+        w.commit_all();
+        w.report_applied(v);
+    }
+    // The server holding the most columns reports its drive 95 % used.
+    std::map<std::uint64_t, std::size_t> held;
+    for (std::uint64_t v = 1; v <= 3; ++v) {
+        for (const auto& g : w.c.volume(v)->layout.groups) {
+            for (const auto& m : g.members) {
+                if (m.kind == proto::MemberKind::data) {
+                    ++held[m.server_id];
+                }
+            }
+        }
+    }
+    const auto full =
+        std::ranges::max_element(held, {}, [](const auto& kv) { return kv.second; })->first;
+    BOOST_REQUIRE_GE(held[full], 2U);
+    proto::Report r;
+    r.server_id = full;
+    proto::Capacity cap;
+    cap.link_mbps = 25'000;
+    cap.drives.push_back({.drive = 0,
+                          .capacity_bytes = 4096 * gib,
+                          .allocated_bytes = 3900 * gib,
+                          .read_iops = 400'000,
+                          .write_iops = 200'000});
+    r.body = cap;
+    w.c.on_report(r, w.now);
+    w.now += 1s;
+    w.c.tick(w.now);
+    std::size_t moves = 0;
+    for (const auto& d : w.t.proposed) {
+        for (const auto& x : d.retiring) {
+            BOOST_CHECK_EQUAL(x.member.server_id, full);
+            ++moves;
+        }
+    }
+    BOOST_CHECK_EQUAL(moves, 1U);
+    // While that move runs, no second one starts off the same drive.
+    w.commit_all();
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_CHECK(w.t.proposed.empty());
+    // Once it is done, the next group moves.
+    for (std::uint64_t v = 1; v <= 3; ++v) {
+        w.report_applied(v);
+    }
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_CHECK_EQUAL(w.t.proposed.size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(replacements_survive_restore_and_abandon_gives_space_back,
+                     *boost::unit_test::timeout(30)) {
+    World w;
+    BOOST_REQUIRE(w.c.create_volume(spec(1), w.now).has_value());
+    w.commit_all();
+    w.report_applied(1);
+    const auto reserved = total_reserved(w.inv, 6);
+    const auto& g0 = w.c.volume(1)->layout.groups[0];
+    const auto leader = w.c.volume(1)->leaders[0];
+    // An operator move of the preferred leader: leadership (and its
+    // budget) passes to the other data replica, which is the source.
+    BOOST_CHECK(w.c.move_replica(1, 0, 77).error() == Error::unknown_member);
+    BOOST_REQUIRE(w.c.move_replica(1, 0, leader).has_value());
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    auto d = w.t.proposed.front();
+    BOOST_CHECK(w.c.last_moves().at({g0.group_id, leader}) == kc::MoveReason::requested);
+    BOOST_CHECK_NE(d.leaders[0], leader);
+    BOOST_CHECK_EQUAL(d.retiring[0].source, d.leaders[0]);
+    // Abandoned: the reservations are as before, and the request stands.
+    w.c.abandoned(d);
+    w.t.proposed.clear();
+    BOOST_CHECK_EQUAL(total_reserved(w.inv, 6), reserved);
+    w.now += 1s;
+    w.c.tick(w.now);
+    BOOST_REQUIRE_EQUAL(w.t.proposed.size(), 1U);
+    w.commit_all();
+    BOOST_REQUIRE(w.c.drain(6, w.now).has_value());
+    w.commit_all();
+    const auto state = w.c.export_state();
+    BOOST_CHECK_EQUAL(state.volumes[0].retiring.size(), 1U);
+    BOOST_CHECK(state.draining == std::vector<std::uint64_t>{6});
+    const auto held = total_reserved(w.inv, 6);
+    BOOST_CHECK_GT(held, reserved);
+
+    FakeTransport t2;
+    kc::Inventory inv2;
+    for (std::uint64_t id = 1; id <= 6; ++id) {
+        auto s = *w.inv.server(id);
+        s.accepts = true;
+        inv2.set_server(s);
+    }
+    kc::Controller c2{t2, inv2};
+    c2.restore(state);
+    BOOST_CHECK(c2.export_state() == state);
+    BOOST_CHECK_EQUAL(total_reserved(inv2, 6), held);
+    BOOST_CHECK(!inv2.server(6)->accepts);
 }
