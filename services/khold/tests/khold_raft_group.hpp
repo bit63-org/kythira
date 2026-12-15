@@ -260,19 +260,7 @@ struct cluster {
         for (std::uint64_t id = 1; id <= max_members; ++id) {
             auto& m = members[id - 1];
             if (id == spare_id) {
-                // A learner in its own eyes until a configuration entry
-                // says otherwise, so it never campaigns while it joins.
-                auto as_spare = initial;
-                as_spare._learners = {spare_id};
-                m.log->state.save_current_term(seed_term);
-                m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
-                                                      ._last_included_term = seed_term,
-                                                      ._configuration = as_spare,
-                                                      ._state_machine_state = {}});
-                BOOST_REQUIRE(m.files.make_dir("/drive0").has_value());
-                auto s = kh::BlockStore::create(m.files, store_dir,
-                                                {group_id, id, column_blocks, block_size});
-                BOOST_REQUIRE(s.has_value());
+                seed_learner(id);
                 continue;
             }
             m.log->state.save_current_term(seed_term);
@@ -378,6 +366,37 @@ struct cluster {
                 link(a, b, true);
             }
         }
+    }
+
+    // A member whose drive and log are new, a learner in its own eyes
+    // until a configuration entry says otherwise, so it never campaigns
+    // while it joins: the spare from the start, and a server a replica
+    // moves back to after it left (rejoin).
+    auto seed_learner(std::uint64_t id) -> void {
+        auto& m = members[id - 1];
+        kythira::cluster_configuration<std::uint64_t> joining{{1, 2, 3}, false, std::nullopt, {}};
+        joining._witnesses = {witness_id};
+        joining._learners = {id};
+        m.log->state.save_current_term(seed_term);
+        m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
+                                              ._last_included_term = seed_term,
+                                              ._configuration = joining,
+                                              ._state_machine_state = {}});
+        BOOST_REQUIRE(m.files.make_dir("/drive0").has_value());
+        auto s =
+            kh::BlockStore::create(m.files, store_dir, {group_id, id, column_blocks, block_size});
+        BOOST_REQUIRE(s.has_value());
+    }
+
+    // Server `id` left the group (its node stopped); it comes back with a
+    // wiped drive and log, as the controller's target for a replica.
+    auto rejoin(std::uint64_t id) -> void {
+        crash(id);
+        std::destroy_at(&members[id - 1]);  // the drive is not assignable
+        std::construct_at(&members[id - 1]);
+        seed_learner(id);
+        nodes[id - 1] = make_node(id);
+        nodes[id - 1]->start();
     }
 
     // Starts the spare's node (see spare_id).

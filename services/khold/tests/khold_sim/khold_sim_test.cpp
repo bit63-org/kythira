@@ -448,6 +448,37 @@ BOOST_AUTO_TEST_CASE(layout_split_with_node_kills, *boost::unit_test::timeout(18
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+// Task 15, data role both ways: a replica moves to the spare and back to
+// the server it left, which rejoins with a wiped drive (learner, rebuild,
+// promotion, removal of the spare). In one group, evacuating a server is
+// this move; the controller's drain is khold_controller_test's.
+
+BOOST_AUTO_TEST_CASE(follower_moved_there_and_back, *boost::unit_test::timeout(240)) {
+    auto p = quiet(first_named_seed + 27);
+    p.workload = 2500ms;
+    p.schedule = {at(300ms, {.kind = K::replace, .node = data_follower}),
+                  at(1500ms, {.kind = K::move_back})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE(!out.fault_nodes.empty());
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) == out.data.end());
+    BOOST_CHECK(std::ranges::find(out.data, out.fault_nodes.front()) != out.data.end());
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(leader_moved_there_and_back, *boost::unit_test::timeout(240)) {
+    auto p = quiet(first_named_seed + 28);
+    p.workload = 2500ms;
+    p.schedule = {at(300ms, {.kind = K::replace, .node = leader}),
+                  at(1500ms, {.kind = K::move_back})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE(!out.fault_nodes.empty());
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) == out.data.end());
+    BOOST_CHECK(std::ranges::find(out.data, out.fault_nodes.front()) != out.data.end());
+    BOOST_CHECK_GE(out.leaders.size(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);
