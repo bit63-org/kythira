@@ -321,6 +321,7 @@ struct Fault {
         eio_write,      // the node's data file refuses writes: its store fails
         eio_read,       // the node's data file refuses reads for a while (bad blocks)
         slow_disk,      // the node's syncs take `slow_disk_delay` until heal_all()
+        replace,        // the controller moves `node`'s replica to the spare
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
@@ -366,11 +367,15 @@ struct Outcome {
     std::vector<std::uint64_t> leaders;
     // The node each injected fault hit, once 0 and `data_follower` resolved.
     std::vector<std::uint64_t> fault_nodes;
+    // The data members at the end (a `replace` puts the spare in).
+    std::vector<std::uint64_t> data;
 };
 
 // A fault's node: 0 is whoever leads (see World::inject), and
 // `data_follower` the data member that does not.
-inline constexpr std::uint64_t data_follower = 4;
+inline constexpr std::uint64_t data_follower = 99;
+// ... and `last_hit` the node the previous fault hit.
+inline constexpr std::uint64_t last_hit = 98;
 // How long an injected read error lasts before the drive "remaps" it.
 inline constexpr auto read_error_life = 300ms;
 // A slow disk: 10 ms per file synced (a store sync syncs two), far above
@@ -403,8 +408,9 @@ public:
         _cluster.sim.set_multi_hop(false);
         _layout = khold_test::layout(layout_epoch, _p.blocks, bs, stripe_unit, 1);
         _live.fill(true);
+        _live[krg::spare_id - 1] = false;
         _initiator_link.fill(true);
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             rebuild(id);
         }
     }
@@ -447,6 +453,15 @@ public:
                     // faults; named cases may go further.
                     f.power_loss = false;
                 }
+                if (f.kind == Fault::Kind::crash && group(f.node) != nullptr &&
+                    group(f.node)->has_unreadable() && !redundant()) {
+                    // A restart forgets that a block is suspect only
+                    // because it would not read, so with the other copy
+                    // suspect too (a truncated entry) neither can settle
+                    // it: a third fault on top of the two. Kept out until
+                    // the store records why a block is suspect.
+                    f.kind = Fault::Kind::heal;
+                }
                 if (f.kind == Fault::Kind::eio_write && !redundant()) {
                     // Likewise a write failing on the second data replica
                     // while the first is down or rebuilding: the entry's
@@ -468,6 +483,7 @@ public:
         quiesce();
         final_reads();
         check();
+        _out.data = _data;
         return _out;
     }
 
@@ -510,7 +526,7 @@ private:
         std::optional<Attempt> attempt;
         clock_type::time_point retry_at{};
         Bytes data;  // the write's blocks, or the read's buffer
-        std::array<Session, 3> sessions{};
+        std::array<Session, krg::max_members> sessions{};
         std::optional<proto::HoldV2Status> last_status;  // for failure messages
     };
 
@@ -566,8 +582,10 @@ private:
         _cluster.tick();
         expire_read_errors();
         run_inbox();
+        propose_layout();
+        retire_removed();
         std::size_t lease_holders = 0;
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             auto* n = node(id);
             if (n == nullptr) {
                 continue;
@@ -601,10 +619,10 @@ private:
         if (!m.local) {
             return;
         }
-        for (std::uint64_t o = 1; o <= 3; ++o) {
+        for (const auto o : _present) {
             if (o != id && group(o) != nullptr && _live[o - 1] && reachable(id, o)) {
                 const auto s = group(o)->suspect();
-                m.local->report_member_suspect(s);
+                m.local->report_member_suspect(o, s);
             }
         }
     }
@@ -646,10 +664,18 @@ private:
 
     // The other data replica's content, once its log matches the leader's.
     auto peer_copy(std::uint64_t id, kh::BlockRange r) -> std::optional<kh::GroupCommand> {
-        const auto peer = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
-        const bool ready = group(peer) != nullptr && _live[peer - 1] && reachable(id, peer) &&
-                           _cluster.log_tail(peer) == _cluster.log_tail(id);
-        return ready ? group(peer)->copy_out(r) : std::nullopt;
+        for (const auto peer : _data) {
+            const bool ready = peer != id && group(peer) != nullptr && _live[peer - 1] &&
+                               reachable(id, peer) &&
+                               _cluster.log_tail(peer) == _cluster.log_tail(id);
+            if (!ready) {
+                continue;
+            }
+            if (auto c = group(peer)->copy_out(r)) {
+                return c;
+            }
+        }
+        return std::nullopt;
     }
 
     // ── the initiator ─────────────────────────────────────────────────────
@@ -755,11 +781,11 @@ private:
         BOOST_REQUIRE(m.gateway->on_frame(ss.id, *bytes).has_value());
     }
 
-    [[nodiscard]] static auto header(proto::HoldV2Opcode op) -> proto::HoldV2Header {
+    [[nodiscard]] auto header(proto::HoldV2Opcode op) const -> proto::HoldV2Header {
         proto::HoldV2Header h;
         h.opcode = op;
         h.volume_id = khold_test::volume_id;
-        h.epoch = layout_epoch;
+        h.epoch = _layout.epoch;
         h.attachment_id = khold_test::attachment_id;
         h.generation = khold_test::generation;
         return h;
@@ -827,9 +853,9 @@ private:
                 // ever names layout members (the gateway checks).
                 const auto* r = std::get_if<proto::HoldV2Redirect>(&f->payload);
                 const auto named = r != nullptr ? r->leader_server : 0;
-                BOOST_REQUIRE_MESSAGE(named == 0 || named == 1 || named == 2,
+                BOOST_REQUIRE_MESSAGE(named == 0 || is_data_ever(named),
                                       "a redirect named " << named);
-                g.target = named != 0 ? named : (g.target == 1 ? 2 : 1);
+                g.target = named != 0 ? named : other_data(g.target);
             }
                 [[fallthrough]];
             case proto::HoldV2Status::stale_epoch:
@@ -883,7 +909,7 @@ private:
                 if (o.write) {
                     o.maybe_applied = true;
                 }
-                g.target = g.target == 1 ? 2 : 1;
+                g.target = other_data(g.target);
                 g.attempt.reset();
                 g.retry_at = now;
             }
@@ -915,7 +941,7 @@ private:
     // Whether both data replicas hold everything: live, healthy stores,
     // nothing suspect, no drive faults and no lagging mark.
     [[nodiscard]] auto redundant() -> bool {
-        for (std::uint64_t id = 1; id <= 2; ++id) {
+        for (const auto id : _data) {
             auto* g = group(id);
             if (!_live[id - 1] || g == nullptr || g->failed() || !g->suspect().empty() ||
                 !_file_faults[id - 1].empty()) {
@@ -948,11 +974,11 @@ private:
                 break;
             case 4:
                 f.kind = Fault::Kind::cut_initiator;
-                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                f.node = _data[std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng)-1];
                 break;
             case 7:
                 f.kind = Fault::Kind::eio_read;
-                f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                f.node = _data[std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng)-1];
                 break;
             case 8: {
                 // A failed store or a slow disk stays until the end of the
@@ -960,7 +986,7 @@ private:
                 const auto u = std::uniform_real_distribution<double>{0.0, 1.0}(_rng);
                 if (u < 0.3) {
                     f.kind = Fault::Kind::eio_write;
-                    f.node = std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng);
+                    f.node = _data[std::uniform_int_distribution<std::uint64_t>{1, 2}(_rng)-1];
                 } else if (u < 0.5) {
                     f.kind = Fault::Kind::slow_disk;  // the witness's too
                 } else {
@@ -993,12 +1019,18 @@ private:
                 _last_aimed = f.node;
             }
         }
+        if (f.node == last_hit) {
+            f.node = _out.fault_nodes.empty() ? _data.front() : _out.fault_nodes.back();
+        }
         if (f.node == data_follower) {
             auto* l = _cluster.leader();
-            f.node = l != nullptr && l->get_node_id() == 1 ? 2 : 1;
+            f.node = l != nullptr ? other_data(l->get_node_id()) : _data.front();
+        }
+        if (std::ranges::find(_present, f.node) == _present.end() && f.kind != Fault::Kind::start) {
+            return;  // moved away and stopped
         }
         if (f.kind == Fault::Kind::cut_one_way && f.other == 0) {
-            for (std::uint64_t o = 1; o <= 3; ++o) {
+            for (const auto o : _present) {
                 if (o != f.node) {
                     cut(f.node, o);
                 }
@@ -1028,7 +1060,7 @@ private:
                 }
                 break;
             case Fault::Kind::isolate:
-                for (std::uint64_t o = 1; o <= 3; ++o) {
+                for (const auto o : _present) {
                     if (o != f.node) {
                         cut(f.node, o);
                         cut(o, f.node);
@@ -1067,13 +1099,117 @@ private:
             case Fault::Kind::heal:
                 heal_links();
                 break;
+            case Fault::Kind::replace:
+                replace(f.node);
+                break;
         }
     }
 
+    // ── membership (task 10: moves, drive and server loss) ─────────────────
+
+    // The controller's move of data member `x` to the spare: a layout one
+    // epoch newer naming the spare in its place, proposed through whoever
+    // leads (propose_layout, from step()), and the spare's node started.
+    // The leader's membership driver does the rest: learner, rebuild,
+    // promotion, then `x`'s removal, handing leadership over first when
+    // `x` leads.
+    auto replace(std::uint64_t x) -> void {
+        if (std::ranges::find(_data, x) == _data.end() ||
+            std::ranges::find(_present, krg::spare_id) != _present.end()) {
+            return;
+        }
+        auto next = _layout;
+        ++next.epoch;
+        for (auto& g : next.groups) {
+            for (auto& m : g.members) {
+                if (m.server_id == x) {
+                    m.server_id = krg::spare_id;
+                    m.endpoint = khold_test::endpoint(krg::spare_id);
+                }
+            }
+            std::ranges::sort(g.members, {}, &proto::LayoutMember::server_id);
+        }
+        _layout = next;
+        _layout_due = true;
+        _cluster.add_spare();
+        _present.push_back(krg::spare_id);
+        _live[krg::spare_id - 1] = true;
+        rebuild(krg::spare_id);
+        std::ranges::replace(_data, x, krg::spare_id);
+        _ever_data.push_back(krg::spare_id);
+        _retiring.push_back(x);
+    }
+
+    auto propose_layout() -> void {
+        auto* l = _cluster.leader();
+        const auto now = clock_type::now();
+        if (!_layout_due || l == nullptr || now < _layout_retry) {
+            return;
+        }
+        if (group(l->get_node_id())->layout_epoch() >= _layout.epoch) {
+            _layout_due = false;
+            return;
+        }
+        kh::GroupCommand c;
+        c.kind = kh::CommandKind::layout;
+        c.payload = khold_test::frame(_layout);
+        l->submit_command(kh::encode_command(c), attempt_ms())
+            .thenValue([](auto&&) {})
+            .thenError([](const std::exception_ptr&) {})
+            .detach();
+        _layout_retry = now + 300ms;
+    }
+
+    // A member the layout moved away from stops once the configuration in
+    // force no longer holds it, as task 13's node would drop the group.
+    auto retire_removed() -> void {
+        auto* l = _cluster.leader();
+        if (_retiring.empty() || l == nullptr) {
+            return;
+        }
+        const auto cfg = l->current_configuration();
+        if (cfg.is_joint_consensus()) {
+            return;
+        }
+        std::erase_if(_retiring, [&](std::uint64_t x) {
+            if (std::ranges::find(cfg.nodes(), x) != cfg.nodes().end() ||
+                std::ranges::find(cfg.learners(), x) != cfg.learners().end()) {
+                return false;
+            }
+            _members[x - 1].gateway.reset();
+            _members[x - 1].local.reset();
+            _cluster.crash(x);
+            _live[x - 1] = false;
+            set_file_faults(x, {});
+            std::erase(_present, x);
+            return true;
+        });
+    }
+
+    // The configuration in force is the layout's: its data members and the
+    // witness vote, nobody else is in it, and the moved member stopped.
+    [[nodiscard]] auto membership_done(krg::node_t& l) const -> bool {
+        const auto cfg = l.current_configuration();
+        auto voters = cfg.nodes();
+        std::ranges::sort(voters);
+        std::vector<std::uint64_t> want = _data;
+        want.push_back(krg::witness_id);
+        std::ranges::sort(want);
+        return !cfg.is_joint_consensus() && cfg.learners().empty() && voters == want &&
+               _retiring.empty() && !_layout_due;
+    }
+
+    [[nodiscard]] auto other_data(std::uint64_t id) const -> std::uint64_t {
+        return _data[0] == id ? _data[1] : _data[0];
+    }
+    [[nodiscard]] auto is_data_ever(std::uint64_t id) const -> bool {
+        return std::ranges::find(_ever_data, id) != _ever_data.end();
+    }
+
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 11> names = {
-            "crash", "isolate",       "cut_one_way", "lossy",    "heal",     "stop",
-            "start", "cut_initiator", "eio_write",   "eio_read", "slow_disk"};
+        static constexpr std::array<const char*, 12> names = {
+            "crash", "isolate",       "cut_one_way", "lossy",    "heal",      "stop",
+            "start", "cut_initiator", "eio_write",   "eio_read", "slow_disk", "replace"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -1148,11 +1284,11 @@ private:
     // an append arriving between the two would still meet the fault.
     auto heal_all() -> void {
         _expiring.clear();
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             set_file_faults(id, {});
         }
         heal_links();
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             if (!_live[id - 1]) {
                 start(id);
             }
@@ -1164,7 +1300,7 @@ private:
     // each pass too: a write already in flight when the faults were
     // cleared can still fail the store a moment after heal_all looked.
     auto restart_failed() -> void {
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             if (_live[id - 1] && group(id) != nullptr && group(id)->failed()) {
                 restart(id, false);
             }
@@ -1186,8 +1322,8 @@ private:
         BOOST_REQUIRE(_cluster.submit(*l, kh::encode_command(c)));
         BOOST_REQUIRE(krg::wait_until([&] {
             step();
-            for (std::uint64_t id = 1; id <= 3; ++id) {
-                if (group(id) == nullptr || group(id)->layout_epoch() != layout_epoch) {
+            for (const auto id : _present) {
+                if (group(id) == nullptr || group(id)->layout_epoch() != _layout.epoch) {
                     return false;
                 }
             }
@@ -1217,7 +1353,10 @@ private:
                 // (Raft's retry backoff), had not received.
                 // (The apply mark counts group commands only, so "nothing
                 // pending" comes from the read gate over the whole column.)
-                const auto other = id == 1 ? std::uint64_t{2} : std::uint64_t{1};
+                const auto other = other_data(id);
+                if (!membership_done(*l)) {
+                    return false;
+                }
                 const auto n = group(id)->geometry()->column_blocks();
                 const auto idle = [&](std::uint64_t m) {
                     return group(m)->read_gate(0, n).wait_for_index == 0;
@@ -1273,15 +1412,15 @@ private:
         BOOST_REQUIRE_MESSAGE(!bad, "seed " << _p.seed << ": " << bad.value_or(""));
 
         // The data replicas hold the same bytes, every block.
-        const auto geo = group(1)->geometry();
+        const auto geo = group(_data[0])->geometry();
         BOOST_REQUIRE(geo.has_value());
         const auto n = geo->column_blocks();
         Bytes a(n * bs);
         Bytes b(n * bs);
         std::vector<std::uint32_t> ca(n);
         std::vector<std::uint32_t> cb(n);
-        auto ra = group(1)->read(0, a, ca);
-        auto rb = group(2)->read(0, b, cb);
+        auto ra = group(_data[0])->read(0, a, ca);
+        auto rb = group(_data[1])->read(0, b, cb);
         BOOST_REQUIRE(ra.has_value() && rb.has_value());
         BOOST_CHECK_MESSAGE(ra->empty() && rb->empty(), "seed " << _p.seed << ": bad blocks");
         for (std::uint64_t blk = 0; blk < n; ++blk) {
@@ -1295,7 +1434,7 @@ private:
 
     [[nodiscard]] auto diagnose_leader() -> std::string {
         std::ostringstream os;
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             auto* n = node(id);
             if (n == nullptr) {
                 continue;
@@ -1332,11 +1471,11 @@ private:
     // apply mark, log tail and the log entries that touch it, and the
     // faults of the run. Only built for a failure.
     auto diagnose(std::uint64_t blk) -> std::string {
-        const auto geo = group(1)->geometry();
+        const auto geo = group(_data[0])->geometry();
         const auto vol = geo->to_volume(blk);
         std::ostringstream os;
         os << " (volume block " << vol << ")";
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (const auto id : _present) {
             auto* g = group(id);
             if (g == nullptr) {
                 continue;
@@ -1389,14 +1528,23 @@ private:
     std::mt19937_64 _rng;
     krg::cluster _cluster;
     proto::VolumeLayout _layout;
-    std::array<Member, 3> _members{};
+    std::array<Member, krg::max_members> _members{};
     std::set<std::uint64_t> _leader_terms;
     std::vector<std::string> _fault_log;
-    std::array<std::vector<kh::MemFault>, 3> _file_faults{};
+    std::array<std::vector<kh::MemFault>, krg::max_members> _file_faults{};
     std::deque<std::pair<clock_type::time_point, std::uint64_t>> _expiring;
     clock_type::time_point _t0{};
-    std::array<bool, 3> _live{};
-    std::array<bool, 3> _initiator_link{};
+    std::array<bool, krg::max_members> _live{};
+    std::array<bool, krg::max_members> _initiator_link{};
+    // Members with a node (the spare joins on a `replace`), the layout's
+    // data members now, and members the layout moved away from that stop
+    // once the group's configuration no longer holds them.
+    std::vector<std::uint64_t> _present{1, 2, 3};
+    std::vector<std::uint64_t> _data{1, 2};
+    std::vector<std::uint64_t> _retiring;
+    std::vector<std::uint64_t> _ever_data{1, 2};
+    bool _layout_due{false};
+    clock_type::time_point _layout_retry{};
     std::set<std::pair<std::uint64_t, std::uint64_t>> _cut;
     std::vector<Guest> _guests_state;
     std::map<std::uint64_t, Op> _ops;

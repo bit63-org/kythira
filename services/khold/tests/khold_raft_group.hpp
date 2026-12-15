@@ -51,6 +51,11 @@ using log_entry_t = memory_engine_t::log_entry_t;
 using snapshot_t = memory_engine_t::snapshot_t;
 
 inline constexpr std::uint64_t seed_index = 10;
+// A data replica the controller may bring in to replace a member (task 10
+// moves, drive and server loss): its drive is ready from the start, its
+// node starts only in add_spare(), knowing itself a learner.
+inline constexpr std::uint64_t spare_id = 4;
+inline constexpr std::size_t max_members = 4;
 inline constexpr std::uint64_t seed_term = 1;
 inline constexpr std::uint64_t witness_id = 3;
 inline constexpr std::uint64_t group_id = 100;
@@ -237,7 +242,7 @@ struct member {
 
 struct cluster {
     sim_t sim;
-    std::array<member, 3> members;
+    std::array<member, max_members> members;
     std::vector<std::unique_ptr<node_t>> nodes;
     // Changes every node's Raft configuration from make_config() (leases,
     // timings), including nodes started later by restart().
@@ -252,8 +257,24 @@ struct cluster {
         sim.start();
         kythira::cluster_configuration<std::uint64_t> initial{{1, 2, 3}, false, std::nullopt, {}};
         initial._witnesses = {witness_id};
-        for (std::uint64_t id = 1; id <= 3; ++id) {
+        for (std::uint64_t id = 1; id <= max_members; ++id) {
             auto& m = members[id - 1];
+            if (id == spare_id) {
+                // A learner in its own eyes until a configuration entry
+                // says otherwise, so it never campaigns while it joins.
+                auto as_spare = initial;
+                as_spare._learners = {spare_id};
+                m.log->state.save_current_term(seed_term);
+                m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
+                                                      ._last_included_term = seed_term,
+                                                      ._configuration = as_spare,
+                                                      ._state_machine_state = {}});
+                BOOST_REQUIRE(m.files.make_dir("/drive0").has_value());
+                auto s = kh::BlockStore::create(m.files, store_dir,
+                                                {group_id, id, column_blocks, block_size});
+                BOOST_REQUIRE(s.has_value());
+                continue;
+            }
             m.log->state.save_current_term(seed_term);
             m.log->state.save_snapshot(snapshot_t{._last_included_index = seed_index,
                                                   ._last_included_term = seed_term,
@@ -267,9 +288,11 @@ struct cluster {
             }
         }
         heal();
-        for (std::uint64_t id = 1; id <= 3; ++id) {
-            nodes.push_back(make_node(id));
-            nodes.back()->start();
+        for (std::uint64_t id = 1; id <= max_members; ++id) {
+            nodes.push_back(id == spare_id ? nullptr : make_node(id));
+            if (nodes.back()) {
+                nodes.back()->start();
+            }
         }
     }
     ~cluster() {
@@ -343,17 +366,25 @@ struct cluster {
         }
     }
     auto isolate(std::uint64_t id) -> void {
-        for (std::uint64_t other = 1; other <= 3; ++other) {
+        for (std::uint64_t other = 1; other <= max_members; ++other) {
             if (other != id) {
                 link(id, other, false);
             }
         }
     }
     auto heal() -> void {
-        for (std::uint64_t a = 1; a <= 3; ++a) {
-            for (std::uint64_t b = a + 1; b <= 3; ++b) {
+        for (std::uint64_t a = 1; a <= max_members; ++a) {
+            for (std::uint64_t b = a + 1; b <= max_members; ++b) {
                 link(a, b, true);
             }
+        }
+    }
+
+    // Starts the spare's node (see spare_id).
+    auto add_spare() -> void {
+        if (!nodes[spare_id - 1]) {
+            nodes[spare_id - 1] = make_node(spare_id);
+            nodes[spare_id - 1]->start();
         }
     }
 

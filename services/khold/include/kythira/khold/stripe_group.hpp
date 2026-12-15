@@ -1004,6 +1004,14 @@ public:
         return true;
     }
 
+    // Whether some block is suspect only because it would not read (see
+    // mark_unreadable). A restart forgets that reason: the block stays
+    // suspect and needs a peer's copy.
+    [[nodiscard]] auto has_unreadable() const -> bool {
+        const std::lock_guard lock{_mu};
+        return !_unreadable.empty();
+    }
+
     // A new leader adds what a member reported.
     auto add_member_suspect(std::span<const BlockRange> ranges) -> void {
         const std::lock_guard lock{_mu};

@@ -274,9 +274,20 @@ spec.
     over a range (a member installs a snapshot while the other's rebuild
     of the same region is still running), which needs block-level change
     tracking or a leader that hands over while its own column is
-    suspect. Left: that, learner rebuild for a new member, yielding
-    rebuild to tenant I/O, moves and `evacuate`, `drive_loss`,
-    `server_loss`; `controller_link_cut` and
+    suspect. Membership follows the layout: the leader's
+    `RaftLocalGroup` takes one `next_membership_step` at a time (learner,
+    promotion, removal), promotes a data learner only once it holds the
+    leader's log and has reported a clean column (the leader rebuilt
+    what it reported), and hands leadership to a data voter that stays
+    before the layout moves it away (`node::current_configuration` in
+    the Raft core). Sim cases `follower_replaced`, `leader_moved`,
+    `drive_loss` and `server_loss` move a replica to a spare server while
+    writes run. A restart forgets that a block is suspect only because
+    it would not read, so random runs leave out a crash of a member that
+    has such blocks (with the other copy suspect too, neither could
+    settle it) until the store records why a block is suspect. Left:
+    that, yielding rebuild to tenant I/O, `evacuate` (task 11 drives it
+    through layouts), `controller_link_cut` and
     `controller_outage` need task 11's controller; `log_full` needs a
     log device model in the sim (its log is in memory).
 

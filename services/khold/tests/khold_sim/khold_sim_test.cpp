@@ -200,6 +200,58 @@ BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+// Task 10: moves and replacements (design "Failure cases": follower
+// replaced, whole drive and whole server lost; Requirement 10.1). The
+// controller's part is the layout change; the group does the rest.
+
+BOOST_AUTO_TEST_CASE(follower_replaced, *boost::unit_test::timeout(180)) {
+    // The data follower moves to the spare while writes run: the spare
+    // joins as a learner, is rebuilt, promoted, and the old one removed.
+    auto p = quiet(first_named_seed + 14);
+    p.schedule = {at(300ms, {.kind = K::replace, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) != out.data.end());
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(leader_moved, *boost::unit_test::timeout(180)) {
+    // The leader's replica moves: it hands leadership to the other data
+    // member before the configuration drops it, so the move needs no
+    // election timeout.
+    auto p = quiet(first_named_seed + 15);
+    p.schedule = {at(300ms, {.kind = K::replace, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_REQUIRE(!out.fault_nodes.empty());
+    BOOST_CHECK(std::ranges::find(out.data, out.fault_nodes.front()) == out.data.end());
+    BOOST_CHECK_GE(out.leaders.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(drive_loss, *boost::unit_test::timeout(180)) {
+    // The data follower's drive fails for good; the controller moves its
+    // replica to the spare, rebuilt from the leader.
+    auto p = quiet(first_named_seed + 16);
+    p.schedule = {at(300ms, {.kind = K::eio_write, .node = data_follower}),
+                  at(600ms, {.kind = K::replace, .node = last_hit})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.media_errors, 1U);
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) != out.data.end());
+}
+
+BOOST_AUTO_TEST_CASE(server_loss, *boost::unit_test::timeout(180)) {
+    // The leader's server goes dark with its unsynced writes; the others
+    // elect, and the controller declares it lost and replaces it.
+    auto p = quiet(first_named_seed + 17);
+    p.schedule = {at(300ms, {.kind = K::stop, .node = leader, .power_loss = true}),
+                  at(800ms, {.kind = K::replace, .node = last_hit})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK(std::ranges::find(out.data, krg::spare_id) != out.data.end());
+    BOOST_CHECK_GE(out.leaders.size(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(follower_returns, *boost::unit_test::timeout(120)) {
     // The data follower is down while writes run far past the payload
     // window: it comes back, catches up by region copy, and converges.
