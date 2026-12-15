@@ -98,5 +98,6 @@ A volume moves between the two by a new layout (see
 containers and `khold_testctl` under Docker or rootless Podman
 (`KYTHIRA_CONTAINER_RUNTIME`). `khold_testctl` stands in for the
 controller and `ak-khold`: `keygen`, `pki-ca`, `pki-issue`, `layout`
-(signs layouts per member, `--notify` to signal a node), `load` and
-`bench`.
+(signs layouts per member, `--notify` to signal a node), `load`,
+`bench`, and `controller`, which runs the controller library itself for
+one volume (`run.sh BIN controller`).

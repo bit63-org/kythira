@@ -300,7 +300,7 @@ spec.
     log engine throws) and a log device model in the sim (its log is in
     memory).
 
-- [ ] 11. `khold_controller` and the test controller
+- [x] 11. `khold_controller` and the test controller
   - Deterministic library: placement with failure domains, drives,
     reservations and overcommit watermarks; stripe width selection from
     capacity reports; layouts and epochs; attachments and generations;
@@ -335,9 +335,16 @@ spec.
     space fail, with `no_space`, and the replica moves to the spare).
     Scrubs are paced by each node per drive (task 12), not by the
     controller. `khold_testctl` (task 13) drives the container cluster
-    in CI with layouts it signs itself. Left: running the controller
-    library from it, so docker-chaos and harbor runs get replacements
-    and moves rather than fixed layouts.
+    in CI with layouts it signs itself, and `khold_testctl controller`
+    runs the controller library itself (decisions commit at once,
+    layouts signed into each server's layout directory, reports read
+    from the nodes' report directories with the capacity fields
+    `ak-khold`'s self-test would add, operator commands as files):
+    `run.sh controller` places and attaches the volume and replaces a
+    server lost for good under load, under Docker and Podman in CI. The
+    controller publishes layouts to members first and to gateways and
+    attachment servers once every group committed (found building
+    `controller_link_cut`).
 
 - [x] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive

@@ -5,7 +5,7 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench]
+#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -43,6 +43,15 @@
 # over the loopback of one host. Rows go to stdout and, when set, to
 # $KHOLD_BENCH_OUT; KHOLD_BENCH_SECONDS sets each row's window (10).
 #
+# Controller (task 11) hands the volume to the controller library
+# instead of fixed layouts: `khold_testctl controller` runs in its own
+# container on four storage servers, places the volume (three of the
+# four per group), attaches the initiator once every group committed,
+# and reads the nodes' reports from /work/reports. Under load one member
+# is removed for good and declared lost (a command file); every group
+# that held it gets the server it did not use, the load follows the new
+# layouts, and everything reads back.
+#
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
 # same), nothing has a static IP (Raft peers and certificates use the
@@ -59,13 +68,15 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
     migrate | reattach | bench) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    *) echo "run.sh: mode must be colocated, split, migrate, reattach or bench" >&2; exit 2 ;;
+    controller) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split, migrate, reattach, bench or controller" >&2
+       exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
 image=${KHOLD_CLUSTER_IMAGE:-docker.io/library/ubuntu:24.04}
@@ -88,8 +99,12 @@ cleanup() {
             "$runtime" logs "${prefix}-$n" 2>&1 | tail -n 60 || true
         done
     fi
+    if ((rc != 0)) && [[ "$mode" == controller ]]; then
+        log "---- ${prefix}-ctl log (last 60 lines)"
+        "$runtime" logs "${prefix}-ctl" 2>&1 | tail -n 60 || true
+    fi
     "$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
-        >/dev/null 2>&1 || true
+        "${prefix}-ctl" >/dev/null 2>&1 || true
     "$runtime" network rm "$net" >/dev/null 2>&1 || true
     rm -rf "$work" 2>/dev/null || true
     exit "$rc"
@@ -97,12 +112,13 @@ cleanup() {
 trap cleanup EXIT
 
 "$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
-    >/dev/null 2>&1 || true
+    "${prefix}-ctl" >/dev/null 2>&1 || true
 "$runtime" network rm "$net" >/dev/null 2>&1 || true
 
 # Shared with the containers, which run as another uid: world-writable
 # directories, world-readable files.
-mkdir -p "$work/pki" "$work/layouts/1" "$work/layouts/2" "$work/layouts/3" "$work/layouts/4"
+mkdir -p "$work/pki" "$work/layouts/1" "$work/layouts/2" "$work/layouts/3" "$work/layouts/4" \
+    "$work/reports/1" "$work/reports/2" "$work/reports/3" "$work/reports/4" "$work/commands"
 chmod -R 0777 "$work"
 "$bin/khold_testctl" pki-ca --dir "$work/pki"
 "$bin/khold_testctl" pki-issue --dir "$work/pki" --name initiator --server "$initiator"
@@ -114,10 +130,16 @@ peers="1=${prefix}-1:7100,2=${prefix}-2:7100,3=${prefix}-3:7100"
 if [[ "$mode" != colocated ]]; then
     peers+=",4=${prefix}-4:7100"
 fi
+# In controller mode node 4 is a storage server like the others: the
+# controller decides who holds what.
+gateway_only=4
+if [[ "$mode" == controller || "$mode" == migrate || "$mode" == reattach || "$mode" == bench ]]; then
+    gateway_only=0
+fi
 
 start_node() {
     local n=$1 roles=$member_roles
-    if ((n == 4)); then
+    if ((n == gateway_only)); then
         roles=gateway
     fi
     "$runtime" run -d --name "${prefix}-$n" --network "$net" --network-alias "${prefix}-$n" \
@@ -135,6 +157,7 @@ start_node() {
         -e KYTHIRA_NODE_TLS_CA=/work/pki/ca.pem \
         -e KYTHIRA_KHOLD_CONTROLLER_KEYS="$controller_key" \
         -e KYTHIRA_KHOLD_LAYOUT_DIR="/work/layouts/$n" \
+        -e KYTHIRA_KHOLD_REPORT_DIR="/work/reports/$n" \
         -e KYTHIRA_KHOLD_BIND=0.0.0.0 \
         "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done; exec /opt/khold/khold_node" \
         >/dev/null
@@ -182,8 +205,74 @@ layout() {
 }
 if [[ "$mode" == split || "$mode" == reattach ]]; then
     layout 1 --gateway "4=${prefix}-4"
-else
+elif [[ "$mode" != controller ]]; then
     layout 1
+fi
+
+if [[ "$mode" == controller ]]; then
+    # Task 11: the controller library places the volume on three of the
+    # four servers per group, attaches the initiator, and when a member
+    # is lost for good replaces it with the server the group does not
+    # use, while the load runs.
+    "$runtime" run -d --name "${prefix}-ctl" --network "$net" --user "$uid:$uid" \
+        -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
+        "$image" /opt/khold/khold_testctl controller --key /work/pki/controller.seed --key-id 1 \
+        --volume "$volume" --capacity-blocks 262144 --stripe-unit 1048576 \
+        --server "1=${prefix}-1" --server "2=${prefix}-2" --server "3=${prefix}-3" \
+        --server "4=${prefix}-4" --attach "$attachment=$initiator" --out /work/layouts \
+        --reports /work/reports --commands /work/commands >/dev/null
+    status() { cat "$work/layouts/status" 2>/dev/null || true; }
+    wait_status() {  # PATTERN SECONDS
+        local i
+        for ((i = 0; i < $2 * 5; i++)); do
+            if [[ "$(status)" =~ $1 ]]; then
+                return 0
+            fi
+            sleep 0.2
+        done
+        log "the controller did not reach '$1' in $2 s (status: $(status))"
+        return 1
+    }
+    wait_status "attached 1" 120
+    log "controller: $(status)"
+    log "step 1: write and read back $blocks blocks"
+    testctl load "${load_args[@]}" --rounds 1
+    "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
+        -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
+        "$image" /opt/khold/khold_testctl load "${load_args[@]}" --rounds 8 >/dev/null
+    sleep 6
+    members=$(status | sed -n 's/.* members \([0-9,]*\) .*/\1/p')
+    victim=${members%%,*}
+    log "step 2: ${prefix}-$victim lost for good under load (members $members)"
+    "$runtime" rm -f "${prefix}-$victim" >/dev/null
+    touch "$work/commands/lost-$victim"
+    chmod a+rw "$work/commands/lost-$victim"
+    # Every group that held it gets the server it did not use; the old
+    # member leaves once the new one is in sync.
+    for ((i = 0; i < 3000; i++)); do
+        cur=$(status)
+        if [[ ! "$cur" =~ members[^r]*$victim ]] && [[ "$cur" =~ "retiring 0" ]]; then
+            break
+        fi
+        sleep 0.2
+    done
+    if [[ "$(status)" =~ members[^r]*$victim ]]; then
+        log "server $victim is still a member: $(status)"
+        exit 1
+    fi
+    log "controller: $(status)"
+    rc=$("$runtime" wait "${prefix}-load")
+    out=$("$runtime" logs "${prefix}-load" 2>&1)
+    printf '%s\n' "$out"
+    if [[ "$rc" != 0 ]]; then
+        log "the load under the replacement failed ($rc)"
+        exit 1
+    fi
+    log "step 3: read everything back"
+    testctl load "${load_args[@]}" --rounds 8 --mode read
+    touch "$work/commands/stop"
+    log "passed ($mode)"
+    exit 0
 fi
 
 if [[ "$mode" == bench ]]; then

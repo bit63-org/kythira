@@ -18,8 +18,9 @@
 #     services/khold/docker/cluster/run.sh, a cluster under load with
 #     every node killed and restarted, co-located (task 13) and split
 #     with a gateway-only node (task 14), one moved between the two
-#     layouts under load (task 15), and one re-attached across hold wire
-#     versions (task 20).
+#     layouts under load (task 15), one re-attached across hold wire
+#     versions (task 20), and one run by the controller library, which
+#     replaces a server lost under load (task 11).
 #
 # g++-13, not clang++-18 like the other module workflows: antikythera's
 # headers use std::expected, which libstdc++ 13 hides from Clang 18, so the
@@ -276,7 +277,7 @@ jobs:
     name: khold_node in a container (${{ matrix.runtime }})
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -348,6 +349,13 @@ jobs:
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin reattach
+
+      # Task 11: the controller library places and attaches the volume,
+      # then replaces a server lost for good while the load runs.
+      - name: A cluster run by the controller, one server lost (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: src/services/khold/docker/cluster/run.sh bin controller
 
       # Task 23: loopback measurement rows (no thresholds: numbers from a
       # shared runner only show trends), co-located and split, on the
