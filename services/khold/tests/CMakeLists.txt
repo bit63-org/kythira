@@ -113,4 +113,10 @@ target_link_libraries(khold_node_server_test PRIVATE kythira_test_support)
 set_tests_properties(khold_node_server_test PROPERTIES
     LABELS "integration;khold;khold-module" TIMEOUT 300)
 
+# Task 13, Requirements 2.1 and 16.2: the hold v2 TLS listener. Peers
+# must present a certificate naming an antikythera server; frames arrive
+# in order and answers go back in order; a bad header or a refused frame
+# closes the connection; plaintext (tests only) reports peer 0.
+kythira_khold_test(khold_hold_listener_test khold_hold_listener_test.cpp OpenSSL::SSL OpenSSL::Crypto)
+
 kythira_scale_test_timeouts()
