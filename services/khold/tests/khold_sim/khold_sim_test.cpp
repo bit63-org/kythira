@@ -349,6 +349,62 @@ BOOST_AUTO_TEST_CASE(overcommit_full, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+// Task 12: latent bad blocks (design "Failure cases": latent bad block;
+// Requirement 8.4).
+
+BOOST_AUTO_TEST_CASE(bit_rot, *boost::unit_test::timeout(120)) {
+    // Blocks rot under their CRCs on the leader and on the follower while
+    // reads and writes run, scrubbing on: reads that meet rot on the leader
+    // answer repairing and are served once the block is copied back from
+    // the follower; the follower's rot is found by its scrub and rewritten
+    // from the leader. Nothing bad is ever returned (every read's CRC is
+    // checked), and the replicas end identical.
+    auto p = quiet(first_named_seed + 21);
+    p.scrub = true;
+    p.workload = 2000ms;
+    p.schedule = {at(400ms, {.kind = K::bit_rot, .node = leader}),
+                  at(500ms, {.kind = K::bit_rot, .node = leader}),
+                  at(700ms, {.kind = K::bit_rot, .node = data_follower}),
+                  at(800ms, {.kind = K::bit_rot, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.scrub_found, 0U);
+    BOOST_CHECK_EQUAL(out.unrepairable, 0U);
+    BOOST_CHECK_EQUAL(out.io_errors, 0U);
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
+BOOST_AUTO_TEST_CASE(scrub_mends, *boost::unit_test::timeout(120)) {
+    // Rot on the follower alone, where no read ever goes: only scrub
+    // finds it; the run fails its replica comparison if it does not.
+    auto p = quiet(first_named_seed + 22);
+    p.scrub = true;
+    p.write_ratio = 0.9;
+    p.schedule = {at(600ms, {.kind = K::bit_rot, .node = data_follower}),
+                  at(650ms, {.kind = K::bit_rot, .node = data_follower}),
+                  at(700ms, {.kind = K::bit_rot, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.scrub_found, 1U);
+    BOOST_CHECK_EQUAL(out.io_errors, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(checksum_unrepairable, *boost::unit_test::timeout(120)) {
+    // The same block rots on both data replicas: after the wait, the
+    // leader records it lost on every member and reports
+    // checksum_unrepairable; reads of it fail with io_error (that read
+    // only, and the final reads tolerate it there alone).
+    auto p = quiet(first_named_seed + 23);
+    p.scrub = true;
+    p.workload = 2000ms;
+    p.write_ratio = 0.3;
+    p.schedule = {at(500ms, {.kind = K::bit_rot, .everywhere = true})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GE(out.unrepairable, 1U);
+    BOOST_CHECK_GE(out.io_errors, 1U);
+}
+
 BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto first = env_number("KYTHIRA_KHOLD_SIM_FIRST_SEED").value_or(1);
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);

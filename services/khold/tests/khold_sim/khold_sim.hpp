@@ -34,6 +34,7 @@
 #include <kythira/khold/gateway.hpp>
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/local_group.hpp>
+#include <kythira/khold/scrub.hpp>
 
 #include <boost/test/unit_test.hpp>
 
@@ -327,11 +328,15 @@ struct Fault {
         layout_bump,    // a new layout epoch (a QoS change) that guests learn late
         compute_loss,   // the compute server dies: detach, fence, attach anew
         drive_full,     // `node`'s drive has no free space left (overcommit)
+        bit_rot,        // a written block's bytes change under its CRC on `node`
     };
     Kind kind{Kind::heal};
     std::uint64_t node{0};
     std::uint64_t other{0};
     bool power_loss{false};
+    // bit_rot: the same block rots on every data replica (no good copy
+    // left: Requirement 8.4's unrepairable case).
+    bool everywhere{false};
 };
 
 struct Params {
@@ -354,6 +359,9 @@ struct Params {
     // with compaction on, about one seed in a hundred still ends with both
     // data replicas suspect over a range (see tasks.md, task 10).
     std::size_t snapshot_threshold{0};
+    // Each data member scrubs its column (task 12), a full pass in about
+    // 125 ms at the sim's scale; off unless a case asks.
+    bool scrub{false};
     // How long after a layout change the guests' helm delivers it: while
     // it has not, guests speak the older epoch and members answer
     // stale_epoch (sim `stale_layout`).
@@ -380,6 +388,9 @@ struct Outcome {
     std::vector<std::uint64_t> data;
     std::size_t stale_epochs{0};  // parts answered stale_epoch
     std::size_t no_space{0};      // writes refused with no_space
+    std::size_t scrub_found{0};   // bad blocks scrubbing found
+    std::size_t io_errors{0};     // reads answered io_error (lost blocks)
+    std::size_t unrepairable{0};  // checksum_unrepairable reports
     // What members answered the dead compute server's late requests.
     std::vector<proto::HoldV2Status> late_answers;
 };
@@ -599,6 +610,7 @@ private:
         retire_removed();
         deliver_helm();
         advance_compute();
+        scrub_step();
         std::size_t lease_holders = 0;
         for (const auto id : _present) {
             auto* n = node(id);
@@ -664,33 +676,84 @@ private:
                 ++_out.media_errors;
             } else if (f.kind == proto::GroupFaultKind::fail_slow) {
                 _out.fail_slow.push_back(f.suspect);
+            } else if (f.kind == proto::GroupFaultKind::checksum_unrepairable) {
+                ++_out.unrepairable;
             }
         };
+        o.unrepairable_after = 300ms;
         m.local = std::make_shared<kh::RaftLocalGroup<krg::node_t>>(
             *n, g, [inbox = _inbox](std::function<void()> fn) { inbox->post(std::move(fn)); },
-            [this, id](kh::BlockRange r,
-                       const std::function<void(std::optional<kh::GroupCommand>)>& done) {
+            [this, id](kh::BlockRange r, const std::function<void(kh::PeerCopyResult)>& done) {
                 done(peer_copy(id, r));
             },
             o);
         m.gateway = std::make_unique<kh::Gateway>();
         m.gateway->add_group(m.local);
+        _scrub[id - 1] = kh::ScrubScheduler{sim_scrub()};
+        if (!g->is_witness()) {
+            _scrub[id - 1].add(g->group_id(), krg::column_blocks, bs, clock_type::now());
+        }
+    }
+
+    [[nodiscard]] static auto sim_scrub() -> kh::ScrubOptions {
+        kh::ScrubOptions o;
+        o.min_rate = std::uint64_t{8} << 20U;
+        o.max_rate = o.min_rate;
+        o.chunk_bytes = std::uint64_t{64} << 10U;
+        return o;
+    }
+
+    auto scrub_step() -> void {
+        if (!_p.scrub) {
+            return;
+        }
+        const auto now = clock_type::now();
+        for (const auto id : _present) {
+            auto& m = _members[id - 1];
+            if (!_live[id - 1] || !m.local) {
+                continue;
+            }
+            if (const auto t = _scrub[id - 1].next(now)) {
+                const auto found = m.local->scrub(t->range);
+                _out.scrub_found += found;
+                _scrub[id - 1].done(*t, found, now);
+            }
+        }
+    }
+
+    // Bit rot on `id`: a block some guest wrote changes under its CRC.
+    auto rot(std::uint64_t id, std::uint64_t lba) -> void {
+        auto f = _cluster.members[id - 1].files.open(std::string{krg::store_dir} + "/data", false);
+        BOOST_REQUIRE(f.has_value());
+        std::array<std::byte, 16> junk{};
+        junk.fill(std::byte{0xA5});
+        BOOST_REQUIRE((*f)->pwrite((lba * bs) + 64, junk).has_value());
     }
 
     // The other data replica's content, once its log matches the leader's.
-    auto peer_copy(std::uint64_t id, kh::BlockRange r) -> std::optional<kh::GroupCommand> {
+    // `corrupt` when every other data member could answer and its copy
+    // reads bad.
+    auto peer_copy(std::uint64_t id, kh::BlockRange r) -> kh::PeerCopyResult {
+        bool every_copy_bad = true;
+        bool asked = false;
         for (const auto peer : _data) {
-            const bool ready = peer != id && group(peer) != nullptr && _live[peer - 1] &&
-                               reachable(id, peer) &&
-                               _cluster.log_tail(peer) == _cluster.log_tail(id);
-            if (!ready) {
+            if (peer == id) {
                 continue;
             }
-            if (auto c = group(peer)->copy_out(r)) {
+            const bool ready = group(peer) != nullptr && _live[peer - 1] && reachable(id, peer) &&
+                               _cluster.log_tail(peer) == _cluster.log_tail(id);
+            if (!ready) {
+                every_copy_bad = false;
+                continue;
+            }
+            asked = true;
+            auto c = group(peer)->copy_out_checked(r);
+            if (c.command) {
                 return c;
             }
+            every_copy_bad = every_copy_bad && c.corrupt;
         }
-        return std::nullopt;
+        return {std::nullopt, asked && every_copy_bad};
     }
 
     // ── the initiator ─────────────────────────────────────────────────────
@@ -713,6 +776,12 @@ private:
         }
         for (std::uint64_t b = op.lba; b < op.lba + op.blocks; ++b) {
             ++_block_ops[b];
+        }
+        if (op.write && touches(_rotted, op.lba, op.blocks)) {
+            // A rotted block stays rotted until scrub, a read or the
+            // leader's loss record deals with it: a guest write in place
+            // would mend it silently and the case would test nothing.
+            op.write = false;
         }
         if (op.write && write_in_flight(op.lba, op.blocks)) {
             // Guests, like the file systems they run, never keep two
@@ -893,6 +962,14 @@ private:
                 g.attempt.reset();
                 g.retry_at = clock_type::now() + 20ms;
                 return;
+            case proto::HoldV2Status::io_error:
+                // Requirement 8.4: a block no replica could mend fails the
+                // read, only where the world rotted every copy.
+                BOOST_REQUIRE_MESSAGE(!o.write && touches_lost(o.lba, o.blocks),
+                                      "op " << op << " failed with io_error");
+                ++_out.io_errors;
+                complete(gi, false);
+                return;
             case proto::HoldV2Status::no_space:
                 // Refused before the log (Requirement 4.5): this write
                 // only fails, and never takes effect.
@@ -914,9 +991,25 @@ private:
         ++_out.ops;
         if (ok) {
             ++(o.write ? _out.acked_writes : _out.ok_reads);
+            if (o.write) {
+                for (std::uint32_t b = 0; b < o.blocks; ++b) {
+                    _acked_blocks.insert(o.lba + b);
+                    // Rewritten: no longer lost wherever it rotted.
+                    _lost_expected.erase(o.lba + b);
+                }
+            }
         }
         g.busy = false;
         g.attempt.reset();
+    }
+
+    [[nodiscard]] static auto touches(const std::set<std::uint64_t>& set, std::uint64_t lba,
+                                      std::uint32_t blocks) -> bool {
+        const auto it = set.lower_bound(lba);
+        return it != set.end() && *it < lba + blocks;
+    }
+    [[nodiscard]] auto touches_lost(std::uint64_t lba, std::uint32_t blocks) const -> bool {
+        return touches(_lost_expected, lba, blocks);
     }
 
     auto tick_guests() -> void {
@@ -1141,6 +1234,32 @@ private:
             case Fault::Kind::compute_loss:
                 lose_compute();
                 break;
+            case Fault::Kind::bit_rot: {
+                // A block with an acknowledged write; the first one after a
+                // random start, so the seed picks it.
+                std::uniform_int_distribution<std::uint64_t> start(0, _p.blocks - 1);
+                const auto from = start(_rng);
+                std::optional<std::uint64_t> lba;
+                for (std::uint64_t i = 0; i < _p.blocks && !lba; ++i) {
+                    const auto b = (from + i) % _p.blocks;
+                    if (_acked_blocks.contains(b) && !_rotted.contains(b)) {
+                        lba = b;
+                    }
+                }
+                if (!lba) {
+                    break;
+                }
+                _rotted.insert(*lba);
+                if (f.everywhere) {
+                    _lost_expected.insert(*lba);
+                    for (const auto d : _data) {
+                        rot(d, *lba);
+                    }
+                } else {
+                    rot(f.node, *lba);
+                }
+                break;
+            }
             case Fault::Kind::drive_full: {
                 auto& files = _cluster.members[f.node - 1].files;
                 files.set_capacity(files.used_pages() * kh::MemFileLayer::page_size);
@@ -1365,10 +1484,10 @@ private:
     }
 
     [[nodiscard]] auto describe(const Fault& f) const -> std::string {
-        static constexpr std::array<const char*, 15> names = {
-            "crash",     "isolate", "cut_one_way",   "lossy",        "heal",
-            "stop",      "start",   "cut_initiator", "eio_write",    "eio_read",
-            "slow_disk", "replace", "layout_bump",   "compute_loss", "drive_full"};
+        static constexpr std::array<const char*, 16> names = {
+            "crash",       "isolate",       "cut_one_way", "lossy",    "heal",      "stop",
+            "start",       "cut_initiator", "eio_write",   "eio_read", "slow_disk", "replace",
+            "layout_bump", "compute_loss",  "drive_full",  "bit_rot"};
         std::ostringstream os;
         os << std::chrono::duration_cast<std::chrono::milliseconds>(clock_type::now() - _t0).count()
            << "ms " << names.at(static_cast<std::size_t>(f.kind)) << " " << f.node;
@@ -1558,7 +1677,8 @@ private:
                 send(0);
                 drain(_p.op_deadline + 500ms);
                 BOOST_REQUIRE_MESSAGE(
-                    _ops.at(g.op).ok,
+                    _ops.at(g.op).ok ||
+                        (g.last_status == proto::HoldV2Status::io_error && touches_lost(at, 4)),
                     "seed " << _p.seed << ": the final read at " << at << " failed; last status "
                             << (g.last_status ? static_cast<int>(*g.last_status) : -1)
                             << ", target " << g.target << ", leader "
@@ -1587,8 +1707,15 @@ private:
         auto ra = group(_data[0])->read(0, a, ca);
         auto rb = group(_data[1])->read(0, b, cb);
         BOOST_REQUIRE(ra.has_value() && rb.has_value());
-        BOOST_CHECK_MESSAGE(ra->empty() && rb->empty(), "seed " << _p.seed << ": bad blocks");
+        // Only blocks rotted on every copy may read bad, on both alike.
+        BOOST_CHECK_MESSAGE(
+            *ra == *rb && std::ranges::all_of(
+                              *ra, [&](std::uint64_t b) { return _lost_expected.contains(b); }),
+            "seed " << _p.seed << ": bad blocks");
         for (std::uint64_t blk = 0; blk < n; ++blk) {
+            if (_lost_expected.contains(blk)) {
+                continue;
+            }
             const auto x = std::span{a}.subspan(blk * bs, bs);
             const auto y = std::span{b}.subspan(blk * bs, bs);
             BOOST_CHECK_MESSAGE(std::ranges::equal(x, y), "seed " << _p.seed
@@ -1732,6 +1859,10 @@ private:
     std::optional<std::pair<std::uint64_t, clock_type::time_point>> _helm_due;
     std::uint64_t _fence_epoch{0};
     std::set<std::uint64_t> _late;  // the dead compute server's late writes
+    std::array<kh::ScrubScheduler, krg::max_members> _scrub{};
+    std::set<std::uint64_t> _acked_blocks;   // blocks some acknowledged write covers
+    std::set<std::uint64_t> _rotted;         // blocks bit_rot changed somewhere
+    std::set<std::uint64_t> _lost_expected;  // ... on every data replica
     Outcome _out;
 };
 

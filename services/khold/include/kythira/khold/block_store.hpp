@@ -163,6 +163,9 @@ inline constexpr std::size_t range_size = 16;
 inline constexpr std::size_t crc_size = 4;
 inline constexpr std::size_t max_suspect = (slot_size - fixed_size - crc_size) / range_size;
 inline constexpr std::uint32_t flag_written = 1;
+// The block's content is gone (no replica held a copy that passed its CRC):
+// it reads bad, needs space again to be written, and is not to be repaired.
+inline constexpr std::uint32_t flag_lost = 2;
 inline constexpr std::uint8_t shift_512 = 9;
 inline constexpr std::uint8_t shift_4k = 12;
 // 16 TiB of 512-byte blocks, twice over: a group holds at most a volume.
@@ -694,6 +697,58 @@ public:
         return bad;
     }
 
+    // Records blocks as lost (command_flags::lost): their bytes are freed
+    // and they read bad until written or zeroed. Durable at the next
+    // sync().
+    [[nodiscard]] auto mark_lost(std::uint64_t lba, std::uint64_t blocks)
+        -> std::expected<void, StoreError> {
+        if (auto r = usable(lba, blocks); !r) {
+            return r;
+        }
+        auto entries = read_entries(lba, blocks);
+        if (!entries) {
+            return std::unexpected(entries.error());
+        }
+        std::array<std::byte, block_store_format::entry_size> raw{};
+        block_store_format::store_entry(raw, {0, block_store_format::flag_lost});
+        for (std::uint64_t i = 0; i < blocks; ++i) {
+            const auto e = (*entries)[i];
+            if (e.flags == block_store_format::flag_lost) {
+                continue;
+            }
+            if ((e.flags & block_store_format::flag_written) != 0) {
+                --_written_blocks;
+            }
+            if (auto r = _data->punch((lba + i) * block_size(), block_size()); !r) {
+                return fail(r.error());
+            }
+            if (auto r = _meta->pwrite(entry_offset(lba + i), raw); !r) {
+                return fail(r.error());
+            }
+        }
+        _dirty = true;
+        return {};
+    }
+
+    // Which of `blocks` are recorded lost.
+    [[nodiscard]] auto lost_blocks(std::span<const std::uint64_t> blocks)
+        -> std::expected<std::vector<std::uint64_t>, StoreError> {
+        std::vector<std::uint64_t> out;
+        for (const auto b : blocks) {
+            if (auto r = usable(b, 1); !r) {
+                return std::unexpected(r.error());
+            }
+            auto e = read_entries(b, 1);
+            if (!e) {
+                return std::unexpected(e.error());
+            }
+            if ((*e)[0].flags == block_store_format::flag_lost) {
+                out.push_back(b);
+            }
+        }
+        return out;
+    }
+
     // Replaces one block with a good copy from a peer (checksum repair,
     // Requirement 8.4): durable on return.
     [[nodiscard]] auto repair(std::uint64_t lba, std::span<const std::byte> block,
@@ -813,7 +868,9 @@ public:
                 return std::unexpected(entries.error());
             }
             for (std::size_t i = 0; i < entries->size(); ++i) {
-                if (((*entries)[i].flags & block_store_format::flag_written) != 0) {
+                // Lost blocks count: they are not zeros, and a rebuild
+                // must carry their state, not skip them as sparse.
+                if ((*entries)[i].flags != 0) {
                     return std::optional<std::uint64_t>{from + i};
                 }
             }

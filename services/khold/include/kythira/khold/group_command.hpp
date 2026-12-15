@@ -61,7 +61,12 @@ inline constexpr std::uint32_t restored = 0x2;
 // applying it settles the range like a reconcile (a rebuild skips sparse
 // ranges this way instead of sending their zeros).
 inline constexpr std::uint32_t settles = 0x4;
-inline constexpr std::uint32_t all = descriptor | restored | settles;
+// On a settling zero only: the blocks are lost (Requirement 8.4: no data
+// replica holds a copy that passes its CRC). Applying it records them
+// lost instead of zero: reads of them fail with `io_error` until a write
+// or zero replaces them, and nothing tries to repair them again.
+inline constexpr std::uint32_t lost = 0x8;
+inline constexpr std::uint32_t all = descriptor | restored | settles | lost;
 }  // namespace command_flags
 
 enum class CommandError : std::uint8_t {
@@ -163,6 +168,9 @@ struct GroupCommand {
     c.epoch = *epoch;
     c.attachment_id = *att;
     if ((c.flags & command_flags::settles) != 0 && c.kind != CommandKind::zero) {
+        return std::unexpected(CommandError::bad_flags);
+    }
+    if ((c.flags & command_flags::lost) != 0 && (c.flags & command_flags::settles) == 0) {
         return std::unexpected(CommandError::bad_flags);
     }
     if (c.kind == CommandKind::layout) {
