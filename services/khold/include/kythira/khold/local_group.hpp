@@ -64,6 +64,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -160,6 +161,9 @@ struct RaftLocalGroupOptions {
     // leader holds a slow data follower lagging, hands leadership over
     // when it is the slow one, and reports `fail_slow` either way.
     std::optional<FailSlowOptions> fail_slow{FailSlowOptions{}};
+    // Between membership steps that were refused or failed (the leader
+    // retries the same step; a learner not yet caught up waits as long).
+    std::chrono::milliseconds membership_retry{std::chrono::milliseconds{100}};
 };
 
 // `Node` is a kythira::node whose state machine is StripeGroupStateMachine
@@ -221,6 +225,12 @@ public:
         }
         _group->add_member_suspect(ranges);
         _member_reported = true;
+    }
+    // The same, naming the member: a data learner is promoted only once it
+    // has reported a clean column since it was added.
+    auto report_member_suspect(std::uint64_t member, std::span<const BlockRange> ranges) -> void {
+        _member_clean[member] = ranges.empty();
+        report_member_suspect(ranges);
     }
 
     auto serve(Part part, PartDone done) -> void override {
@@ -319,6 +329,7 @@ public:
         check_fail_slow();
         if (_node.is_leader() && !_group->is_witness() && !_store_failed) {
             lead();
+            drive_membership();
         }
     }
 
@@ -445,24 +456,126 @@ private:
         _options.report(f);
     }
 
-    // The other data members of this group in its applied layout.
+    // The other data members of this group in its applied layout that are
+    // voters now (a learner still being rebuilt cannot take leadership).
     [[nodiscard]] auto data_peers() const -> std::vector<std::uint64_t> {
         std::vector<std::uint64_t> out;
-        const auto l = _group->layout();
-        if (!l) {
+        const auto g = layout_group();
+        if (!g) {
             return out;
         }
-        const auto g =
-            std::ranges::find(l->groups, _group->group_id(), &proto::StripeGroup::group_id);
-        if (g == l->groups.end()) {
-            return out;
-        }
+        const auto cfg = _node.current_configuration();
+        const auto& voters = cfg.nodes();
+        const auto& witnesses = cfg.witnesses();
         for (const auto& m : g->members) {
-            if (m.kind == proto::MemberKind::data && m.server_id != _node.get_node_id()) {
+            if (m.kind == proto::MemberKind::data && m.server_id != _node.get_node_id() &&
+                std::ranges::find(voters, m.server_id) != voters.end() &&
+                std::ranges::find(witnesses, m.server_id) == witnesses.end()) {
                 out.push_back(m.server_id);
             }
         }
         return out;
+    }
+
+    [[nodiscard]] auto layout_group() const -> std::optional<proto::StripeGroup> {
+        const auto l = _group->layout();
+        if (!l) {
+            return std::nullopt;
+        }
+        const auto g =
+            std::ranges::find(l->groups, _group->group_id(), &proto::StripeGroup::group_id);
+        if (g == l->groups.end()) {
+            return std::nullopt;
+        }
+        return *g;
+    }
+
+    // On the leader: one step at a time toward the applied layout's
+    // membership (Requirement 10.1, design "Membership"): the controller
+    // decides who is in the group, this only carries it out. A data
+    // learner is promoted once it holds the leader's log and has reported
+    // a clean column (the leader rebuilt what it reported suspect); a
+    // leader the layout moves away hands leadership to a data voter that
+    // stays before its own removal, so a move never waits for an election.
+    auto drive_membership() -> void {
+        if (_membership_busy || clock::now() < _next_membership) {
+            return;
+        }
+        const auto g = layout_group();
+        if (!g) {
+            return;
+        }
+        const auto cfg = _node.current_configuration();
+        const GroupMembership current{.voters = cfg.nodes(),
+                                      .witnesses = cfg.witnesses(),
+                                      .learners = cfg.learners(),
+                                      .joint = cfg.is_joint_consensus()};
+        const auto step = next_membership_step(*g, current);
+        if (!step) {
+            return;
+        }
+        using A = MembershipAction;
+        const auto self = _node.get_node_id();
+        auto wait = [&] { _next_membership = clock::now() + _options.membership_retry; };
+        switch (step->action) {
+            case A::add_learner:
+                _member_clean.erase(step->member);
+                issue(_node.add_learner(step->member));
+                return;
+            case A::promote_to_voter:
+            case A::promote_to_witness: {
+                const auto match = _node.match_index_of(step->member);
+                const auto caught_up = match && *match >= _group->apply_mark();
+                const auto clean = _member_clean.find(step->member);
+                const bool rebuilt = step->action == A::promote_to_witness ||
+                                     (clean != _member_clean.end() && clean->second &&
+                                      !_reconciling && !_group->reconcile_queued());
+                if (!caught_up || !rebuilt) {
+                    wait();
+                    return;
+                }
+                issue(step->action == A::promote_to_voter ? _node.promote_to_voter(step->member)
+                                                          : _node.promote_to_witness(step->member));
+                return;
+            }
+            case A::remove_voter: {
+                if (step->member != self) {
+                    issue(_node.remove_server(step->member));
+                    return;
+                }
+                const auto peers = data_peers();
+                if (peers.empty()) {
+                    wait();
+                    return;
+                }
+                issue(_node.transfer_leadership(peers.front(), _options.handover_timeout));
+                return;
+            }
+            case A::remove_learner:
+                issue(_node.remove_learner(step->member));
+                return;
+        }
+    }
+
+    template<typename Future> auto issue(Future f) -> void {
+        _membership_busy = true;
+        std::move(f)
+            .thenValue([post = _post, self = this->weak_from_this()](auto&&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->_membership_busy = false;
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this()](const std::exception_ptr&) {
+                post([self] {
+                    if (auto s = self.lock()) {
+                        s->_membership_busy = false;
+                        s->_next_membership = clock::now() + s->_options.membership_retry;
+                    }
+                });
+            })
+            .detach();
     }
 
     auto check_store() -> void {
@@ -705,6 +818,10 @@ private:
     std::set<std::uint64_t> _slow_reported;  // verdicts acted on this term
     std::uint64_t _reconciled_term{0};
     clock::time_point _next_reconcile{};
+    // Membership driver: one step in flight; members' latest reports.
+    bool _membership_busy{false};
+    clock::time_point _next_membership{};
+    std::map<std::uint64_t, bool> _member_clean;
 };
 
 }  // namespace kythira::khold
