@@ -57,6 +57,7 @@
 #include <kythira/khold/file_layer.hpp>
 #include <kythira/khold/forward_group.hpp>
 #include <kythira/khold/gateway.hpp>
+#include <kythira/khold/v1_translator.hpp>
 #include <kythira/khold/group_command.hpp>
 #include <kythira/khold/local_group.hpp>
 #include <kythira/khold/node/peer_wire.hpp>
@@ -168,6 +169,7 @@ template<typename LogEngine> struct ServerOptions {
     bool gateway_role{true};
     Forward forward;
     ForwardOptions forward_options;
+    V1Options v1;
     std::optional<ScrubOptions> scrub{ScrubOptions{}};
     std::size_t window_limit{std::size_t{256} << 20U};
     // Every report the node makes (ReportOutbox::put in the daemon). Runs
@@ -289,20 +291,23 @@ public:
         });
     }
 
-    // Hold v2 sessions (hold_listener.hpp), from any thread; the work runs
+    // Hold wire sessions (hold_listener.hpp), from any thread; the work runs
     // on the driving thread in the order each connection posts it.
     // `peer_server` is the server the connection's certificate names (0:
-    // none). `fail` closes the connection when a frame is refused.
+    // none). `fail` closes the connection when a frame is refused. The
+    // first frame's version decides what the connection is: a version 2
+    // session on the gateway, or (gateway role only) a version 1
+    // initiator served by translation (v1_translator.hpp, task 14).
     auto session_open(std::uint64_t conn, std::uint64_t peer_server, Gateway::Send send) -> void {
         post([this, conn, peer_server, send = std::move(send)]() mutable {
-            _sessions[conn] = _gateway->open_session(peer_server, std::move(send));
+            _sessions[conn] = Connection{peer_server, std::move(send), std::nullopt, nullptr};
         });
     }
     auto session_frame(std::uint64_t conn, std::vector<std::byte> frame, std::function<void()> fail)
         -> void {
         post([this, conn, frame = std::move(frame), fail = std::move(fail)] {
             const auto it = _sessions.find(conn);
-            if (it == _sessions.end() || !_gateway->on_frame(it->second, frame)) {
+            if (it == _sessions.end() || !connection_frame(it->second, frame)) {
                 fail();
             }
         });
@@ -310,7 +315,9 @@ public:
     auto session_close(std::uint64_t conn) -> void {
         post([this, conn] {
             if (const auto it = _sessions.find(conn); it != _sessions.end()) {
-                _gateway->close_session(it->second);
+                if (it->second.v2) {
+                    _gateway->close_session(*it->second.v2);
+                }
                 _sessions.erase(it);
             }
         });
@@ -466,6 +473,11 @@ private:
             retire_group(id);
         }
         _gateway->tick();
+        for (auto& [conn, c] : _sessions) {
+            if (c.v1) {
+                c.v1->tick();
+            }
+        }
         serve_waiting_copies(now);
         if (now >= _next_suspect) {
             _next_suspect = now + _o.suspect_interval;
@@ -492,6 +504,40 @@ private:
     auto bump(std::uint64_t ServerStats::* field) -> void {
         const std::lock_guard lock{_stats_mu};
         ++(_stats.*field);
+    }
+
+    // A listener connection: a version 2 gateway session or a version 1
+    // translator, made on its first frame.
+    struct Connection {
+        std::uint64_t peer{0};
+        Gateway::Send send;
+        std::optional<Gateway::SessionId> v2;
+        std::unique_ptr<V1Translator> v1;
+    };
+
+    auto connection_frame(Connection& c, std::span<const std::byte> frame) -> bool {
+        constexpr std::size_t version_at = 4;
+        if (frame.size() <= version_at) {
+            return false;
+        }
+        const bool v1 = std::to_integer<std::uint8_t>(frame[version_at]) == proto::hold_version;
+        if (!c.v2 && !c.v1) {
+            if (v1) {
+                if (!_o.gateway_role) {
+                    return false;
+                }
+                c.v1 = std::make_unique<V1Translator>(
+                    *_gateway, c.peer, c.send,
+                    [this](std::uint64_t volume) { return _gateway->volume_layout(volume); },
+                    _o.v1);
+            } else {
+                c.v2 = _gateway->open_session(c.peer, c.send);
+            }
+        }
+        if (v1 != static_cast<bool>(c.v1)) {
+            return false;  // one version per connection
+        }
+        return c.v1 ? c.v1->on_frame(frame) : _gateway->on_frame(*c.v2, frame).has_value();
     }
 
     // ── layouts ─────────────────────────────────────────────────────────────
@@ -1310,7 +1356,7 @@ private:
     std::shared_ptr<RouteCache> _routes{std::make_shared<RouteCache>()};
     std::shared_ptr<ForwardStats> _forward_stats{std::make_shared<ForwardStats>()};
     std::vector<WaitingCopy> _copies;
-    std::map<std::uint64_t, Gateway::SessionId> _sessions;  // by listener connection
+    std::map<std::uint64_t, Connection> _sessions;  // by listener connection
     std::map<std::uint8_t, ScrubScheduler> _scrub;
     clock::time_point _next_suspect{};
     clock::time_point _next_status{};

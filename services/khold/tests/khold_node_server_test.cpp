@@ -694,3 +694,121 @@ BOOST_AUTO_TEST_CASE(a_gateway_only_server_forwards_parts_to_the_leader) {
     BOOST_TEST(
         (proto::decode_hold_v2_frame(refused)->header.status == proto::HoldV2Status::bad_request));
 }
+
+// Task 14 (Requirement 14.5): a hold wire version 1 initiator, which sees
+// one endpoint per volume, served by the gateway translating to version
+// 2: a request across a stripe unit boundary splits into parts, reads
+// come back assembled, and the initiator's own epoch is echoed.
+BOOST_AUTO_TEST_CASE(a_version_1_initiator_is_served_by_translation) {
+    Cluster c;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.start(id);
+    }
+    c.start(4, true);
+    auto l = base_layout(1);
+    l.gateways = {{4, khold_test::endpoint(4), khold_test::port}};
+    for (std::uint64_t id = 1; id <= 4; ++id) {
+        c.send_layout(id, l);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    BOOST_REQUIRE(krg::wait_until([&] { return c.servers[4]->stats().forward_groups == 1U; }));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::vector<std::byte>> answers;
+    c.servers[4]->session_open(1, khold_test::attachment_server, [&](std::vector<std::byte> b) {
+        const std::lock_guard lock{mu};
+        answers.push_back(std::move(b));
+        cv.notify_all();
+    });
+    // Returns the raw answer: its BlockData points into it.
+    auto call = [&](const proto::HoldFrame& f) -> std::vector<std::byte> {
+        std::unique_lock lock{mu};
+        const auto n = answers.size();
+        lock.unlock();
+        bool refused = false;
+        c.servers[4]->session_frame(1, *proto::encode_hold_frame(f), [&] { refused = true; });
+        lock.lock();
+        BOOST_REQUIRE(cv.wait_for(lock, 15s, [&] { return answers.size() > n; }));
+        BOOST_REQUIRE(!refused);
+        return answers.back();
+    };
+    constexpr std::uint64_t v1_epoch = 77;  // the initiator's, not the layout's
+    proto::HoldFrame hello;
+    hello.header.opcode = proto::HoldOpcode::hello;
+    hello.header.request_id = 1;
+    hello.header.volume_id = khold_test::volume_id;
+    hello.header.epoch = v1_epoch;
+    hello.header.attachment_id = khold_test::attachment_id;
+    hello.header.generation = khold_test::generation;
+    hello.payload = proto::HoldHello{proto::HoldPeerRole::initiator, 0};
+    {
+        const auto raw = call(hello);
+        const auto ok = proto::decode_hold_frame(raw);
+        BOOST_REQUIRE(ok.has_value());
+        BOOST_TEST((ok->header.status == proto::HoldStatus::ok));
+        BOOST_TEST(ok->header.epoch == v1_epoch);
+        BOOST_TEST(std::get<proto::HoldHelloOk>(ok->payload).capacity_blocks == capacity);
+    }
+
+    // Blocks 14..17 cross the 16-block stripe unit: two parts.
+    constexpr std::uint64_t lba = 14;
+    constexpr std::uint32_t blocks = 4;
+    std::vector<std::byte> data(std::size_t{blocks} * bs);
+    std::vector<std::byte> crcs;
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+        std::fill_n(data.begin() + static_cast<std::ptrdiff_t>(std::size_t{b} * bs), bs,
+                    std::byte{static_cast<std::uint8_t>(0x60 + b)});
+        const auto c32 =
+            ak::crc32c::of(std::span<const std::byte>(data).subspan(std::size_t{b} * bs, bs));
+        for (unsigned i = 0; i < 4; ++i) {
+            crcs.push_back(std::byte{static_cast<std::uint8_t>(c32 >> (8U * i))});
+        }
+    }
+    auto block = [&](proto::HoldOpcode op, std::uint64_t id) {
+        proto::HoldFrame f;
+        f.header = hello.header;
+        f.header.opcode = op;
+        f.header.request_id = id;
+        f.header.lba = lba;
+        f.header.blocks = blocks;
+        if (op == proto::HoldOpcode::write) {
+            f.payload = proto::BlockData{.block_size = bs, .crcs = crcs, .data = data};
+        }
+        return call(f);
+    };
+    {
+        const auto raw = block(proto::HoldOpcode::write, 2);
+        const auto w = proto::decode_hold_frame(raw);
+        BOOST_REQUIRE(w.has_value());
+        BOOST_TEST((w->header.status == proto::HoldStatus::ok));
+        BOOST_TEST(w->header.request_id == 2U);
+        BOOST_TEST(w->header.epoch == v1_epoch);
+    }
+    {
+        const auto raw = block(proto::HoldOpcode::read, 3);
+        const auto r = proto::decode_hold_frame(raw);
+        BOOST_REQUIRE(r.has_value());
+        BOOST_REQUIRE((r->header.status == proto::HoldStatus::ok));
+        const auto& d = std::get<proto::BlockData>(r->payload);
+        BOOST_TEST((std::ranges::equal(d.data, data)));
+        BOOST_TEST((std::ranges::equal(d.crcs, crcs)));
+    }
+    proto::HoldFrame flush;
+    flush.header = hello.header;
+    flush.header.opcode = proto::HoldOpcode::flush;
+    flush.header.request_id = 4;
+    BOOST_TEST((proto::decode_hold_frame(call(flush))->header.status == proto::HoldStatus::ok));
+    // Past the capacity.
+    proto::HoldFrame far = flush;
+    far.header.opcode = proto::HoldOpcode::read;
+    far.header.request_id = 5;
+    far.header.lba = capacity;
+    far.header.blocks = 1;
+    BOOST_TEST((proto::decode_hold_frame(call(far))->header.status == proto::HoldStatus::range));
+    // Another attachment's frames on this session.
+    far.header.lba = 0;
+    far.header.attachment_id = khold_test::attachment_id + 1;
+    BOOST_TEST(
+        (proto::decode_hold_frame(call(far))->header.status == proto::HoldStatus::bad_request));
+}

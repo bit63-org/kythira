@@ -16,7 +16,8 @@
 # only, khold-4 runs the gateway role only, the layout names it as the
 # volume's gateway, and the initiator talks to it alone. The scenario:
 #
-#   1. writes the volume's first 64 MiB and reads it back;
+#   1. writes the volume's first 64 MiB and reads it back (split: also
+#      through hold wire version 1, which the gateway translates);
 #   2. writes and reads it again while each node in turn is SIGKILLed
 #      and started again;
 #   3. reads everything back once all are up.
@@ -157,6 +158,15 @@ testctl layout --key /work/pki/controller.seed --key-id 1 --volume "$volume" \
 log "step 1: write and read back $blocks blocks"
 testctl load "${load_args[@]}" --rounds 1
 
+if [[ "$mode" == split ]]; then
+    # Requirement 14.5: a hold wire version 1 initiator, one endpoint per
+    # volume, served by the gateway translating; then version 2 reads
+    # what it wrote.
+    log "step 1b: a version 1 initiator through the gateway"
+    testctl load "${load_args[@]}" --rounds 2 --wire 1
+    testctl load "${load_args[@]}" --rounds 2 --mode read
+fi
+
 log "step 2: the same under member restarts"
 "$runtime" run -d --name "${prefix}-load" --network "$net" --user "$uid:$uid" \
     -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
@@ -178,4 +188,7 @@ fi
 
 log "step 3: read everything back"
 testctl load "${load_args[@]}" --rounds 8 --mode read
+if [[ "$mode" == split ]]; then
+    testctl load "${load_args[@]}" --rounds 8 --mode read --wire 1
+fi
 log "passed ($mode)"

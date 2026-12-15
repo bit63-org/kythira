@@ -445,6 +445,28 @@ public:
         return *std::move(r);
     }
 
+    // The same for hold wire version 1 (a gateway translating, task 14).
+    auto call1(const proto::HoldFrame& f) -> proto::HoldFrame {
+        const auto bytes = proto::encode_hold_frame(f);
+        if (!bytes) {
+            fail("a version 1 request does not encode");
+        }
+        net::write(_s, net::buffer(*bytes));
+        _in.resize(proto::hold_header_size);
+        net::read(_s, net::buffer(_in));
+        const auto h = proto::decode_hold_header(_in);
+        if (!h) {
+            fail("the server sent a bad version 1 header");
+        }
+        _in.resize(proto::hold_header_size + h->payload_len);
+        net::read(_s, net::buffer(_in.data() + proto::hold_header_size, h->payload_len));
+        auto r = proto::decode_hold_frame(_in);
+        if (!r) {
+            fail("the server sent a bad version 1 frame");
+        }
+        return *std::move(r);
+    }
+
 private:
     net::io_context _ioc;
     ssl::stream<tcp::socket> _s;
@@ -459,6 +481,9 @@ struct LoadOptions {
     std::uint32_t rounds{1};     // full write + read passes
     std::uint32_t threads{4};
     std::chrono::seconds op_deadline{60};
+    // Hold wire version: 2 (parts to leaders or gateways) or 1 (whole
+    // requests to a gateway that translates; the layout must name one).
+    unsigned wire{2};
 };
 
 struct Stats {
@@ -559,6 +584,10 @@ public:
 
     auto request(proto::HoldV2Opcode op, std::uint64_t lba, std::uint32_t blocks,
                  std::span<const std::byte> data) -> std::vector<std::byte> {
+        if (_o.wire == 1) {
+            return request_v1(static_cast<proto::HoldOpcode>(static_cast<std::uint8_t>(op)), lba,
+                              blocks, data);
+        }
         const auto parts = kh::split_at_stripe_units(_l, lba, blocks);
         if (!parts) {
             fail("cannot split lba " + std::to_string(lba));
@@ -582,7 +611,73 @@ public:
         return out;
     }
 
+    // A whole volume-relative request to a gateway, version 1: one
+    // endpoint, no redirects; io_suspended and throttled mean "again
+    // shortly", a failed connection moves to the next gateway.
+    auto request_v1(proto::HoldOpcode op, std::uint64_t lba, std::uint32_t blocks,
+                    std::span<const std::byte> data) -> std::vector<std::byte> {
+        using S = proto::HoldStatus;
+        if (_l.gateways.empty()) {
+            fail("--wire 1 needs a layout that names a gateway");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + _o.op_deadline;
+        std::string last = "no answer";
+        std::vector<std::byte> crcs;
+        if (op == proto::HoldOpcode::write) {
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                const auto c =
+                    ak::crc32c::of(data.subspan(std::size_t{b} * _l.block_size, _l.block_size));
+                for (unsigned i = 0; i < 4; ++i) {
+                    crcs.push_back(std::byte{static_cast<std::uint8_t>(c >> (8U * i))});
+                }
+            }
+        }
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto server = leader_for(0);
+            proto::HoldFrame f;
+            f.header.opcode = op;
+            f.header.request_id = ++_request;
+            f.header.volume_id = _l.volume_id;
+            f.header.epoch = v1_epoch;
+            f.header.attachment_id = _o.attachment;
+            f.header.generation = _o.generation;
+            f.header.blocks = blocks;
+            f.header.lba = lba;
+            if (op == proto::HoldOpcode::write) {
+                f.payload = proto::BlockData{_l.block_size, crcs, data};
+            }
+            proto::HoldFrame r;
+            try {
+                r = session(server).call1(f);
+            } catch (const std::exception& e) {
+                last = "gateway " + std::to_string(server) + ": " + e.what();
+                _sessions.erase(server);
+                next_guess(0);
+                pause();
+                continue;
+            }
+            if (r.header.status == S::ok) {
+                if (const auto* d = std::get_if<proto::BlockData>(&r.payload)) {
+                    return {d->data.begin(), d->data.end()};
+                }
+                return {};
+            }
+            last = "gateway " + std::to_string(server) + " status " +
+                   std::to_string(static_cast<unsigned>(r.header.status));
+            if (r.header.status != S::io_suspended && r.header.status != S::throttled) {
+                fail("lba " + std::to_string(lba) + ": " + last);
+            }
+            ++_st->retries;
+            pause();
+        }
+        fail("lba " + std::to_string(lba) + ": no answer within the deadline (" + last + ")");
+    }
+
 private:
+    // A version 1 initiator's epoch is its own (hold-side); the gateway
+    // echoes it and fences by attachment generation instead.
+    static constexpr std::uint64_t v1_epoch = 1;
+
     auto leader_for(std::uint64_t group) -> std::uint64_t {
         auto& l = _leader[group];
         if (l == 0) {
@@ -601,6 +696,23 @@ private:
         if (!s) {
             const auto& [addr, port] = _where.at(server);
             auto fresh = std::make_unique<Session>(*_ctx, tcp::endpoint{addr, port});
+            if (_o.wire == 1) {
+                proto::HoldFrame hello;
+                hello.header.opcode = proto::HoldOpcode::hello;
+                hello.header.request_id = ++_request;
+                hello.header.volume_id = _l.volume_id;
+                hello.header.epoch = v1_epoch;
+                hello.header.attachment_id = _o.attachment;
+                hello.header.generation = _o.generation;
+                hello.payload = proto::HoldHello{proto::HoldPeerRole::initiator, 0};
+                const auto r = fresh->call1(hello);
+                if (r.header.status != proto::HoldStatus::ok) {
+                    fail("version 1 HELLO refused by gateway " + std::to_string(server) +
+                         ": status " + std::to_string(static_cast<unsigned>(r.header.status)));
+                }
+                s = std::move(fresh);
+                return *s;
+            }
             proto::HoldV2Frame hello;
             hello.header.opcode = proto::HoldV2Opcode::hello;
             hello.header.request_id = ++_request;
@@ -655,6 +767,10 @@ auto cmd_load(const Args& a) -> int {
     o.rounds = a.num<std::uint32_t>("rounds", 1);
     o.threads = std::max<std::uint32_t>(1, a.num<std::uint32_t>("threads", 4));
     o.op_deadline = std::chrono::seconds{a.num<std::uint32_t>("op-deadline-s", 60)};
+    o.wire = a.num<unsigned>("wire", 2);
+    if (o.wire != 1 && o.wire != 2) {
+        fail("--wire is 1 or 2");
+    }
     const bool verify_only = a.get("mode", "write-read") == "read";
 
     Stats st;
@@ -731,9 +847,9 @@ auto cmd_load(const Args& a) -> int {
     }
     const auto secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::cout << "load: volume " << l.volume_id << " wrote " << st.writes << " read " << st.reads
-              << " blocks in " << secs << " s, redirects " << st.redirects << ", retries "
-              << st.retries << ", mismatches " << st.mismatches << "\n";
+    std::cout << "load: volume " << l.volume_id << " (wire " << o.wire << ") wrote " << st.writes
+              << " read " << st.reads << " blocks in " << secs << " s, redirects " << st.redirects
+              << ", retries " << st.retries << ", mismatches " << st.mismatches << "\n";
     if (!error.empty()) {
         std::cerr << "load: FAILED: " << error << "\n";
         return 1;
@@ -753,7 +869,7 @@ auto usage() -> const char* {
            "            --out DIR       writes DIR/<server>/<volume>.vlay and DIR/initiator.vlay\n"
            "  load      --layout FILE --ca PEM --cert PEM --key PEM --attachment ID\n"
            "            --generation N [--blocks N] [--io-blocks 8] [--rounds 1] [--threads 4]\n"
-           "            [--mode write-read|read] [--op-deadline-s 60]\n";
+           "            [--mode write-read|read] [--op-deadline-s 60] [--wire 2|1]\n";
 }
 
 }  // namespace

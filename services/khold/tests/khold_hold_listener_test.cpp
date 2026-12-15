@@ -47,6 +47,7 @@ public:
     std::map<std::uint64_t, Send> sends;
     std::size_t frames{0};
     std::size_t closed{0};
+    std::vector<std::vector<std::byte>> v1;  // version 1 frames, kept, not echoed
 
     auto open(std::uint64_t conn, std::uint64_t peer, Send send) -> void override {
         const std::lock_guard lock{mu};
@@ -59,6 +60,10 @@ public:
         {
             const std::lock_guard lock{mu};
             ++frames;
+            if (f.size() > 4 && f[4] == std::byte{proto::hold_version}) {
+                v1.push_back(std::move(f));
+                return;
+            }
             s = sends[conn];
         }
         const auto h = proto::decode_hold_v2_header(f);
@@ -199,6 +204,40 @@ BOOST_AUTO_TEST_CASE(frames_reach_the_sink_and_answers_come_back_in_order) {
     BOOST_REQUIRE(sink->peers.size() == 1U);
     BOOST_TEST(sink->peers.begin()->second == 7U);
     BOOST_TEST(sink->frames == 20U);
+}
+
+// Gateways translate version 1 (task 14): the listener frames both
+// versions on one connection by the header's version byte.
+BOOST_AUTO_TEST_CASE(version_1_frames_are_framed_by_their_own_header) {
+    const Pki pki;
+    auto sink = std::make_shared<Echo>();
+    kn::HoldListener l{pki.options(), sink};
+    l.start();
+    Client c{pki, "client", l.port()};
+    proto::HoldFrame hello;
+    hello.header.opcode = proto::HoldOpcode::hello;
+    hello.header.request_id = 1;
+    hello.header.volume_id = 0x200;
+    hello.header.epoch = 1;
+    hello.header.attachment_id = 9;
+    hello.header.generation = 1;
+    hello.payload = proto::HoldHello{proto::HoldPeerRole::initiator, 0};
+    const auto v1_hello = *proto::encode_hold_frame(hello);  // shorter than a v2 header
+    proto::HoldFrame flush;
+    flush.header = hello.header;
+    flush.header.opcode = proto::HoldOpcode::flush;
+    flush.header.request_id = 2;
+    BOOST_REQUIRE(c.write(v1_hello));
+    BOOST_REQUIRE(c.write(*proto::encode_hold_frame(flush)));
+    BOOST_REQUIRE(c.write(ping(3)));
+    const auto echoed = c.read();
+    BOOST_REQUIRE(echoed.has_value());
+    BOOST_TEST(proto::decode_hold_v2_header(*echoed)->request_id == 3U);
+    const std::lock_guard lock{sink->mu};
+    BOOST_REQUIRE(sink->v1.size() == 2U);
+    BOOST_TEST((sink->v1[0] == v1_hello));
+    BOOST_TEST(sink->v1[1].size() == proto::hold_header_size);
+    BOOST_TEST(proto::decode_hold_frame(sink->v1[1])->header.request_id == 2U);
 }
 
 BOOST_AUTO_TEST_CASE(a_certificate_naming_no_server_is_refused) {

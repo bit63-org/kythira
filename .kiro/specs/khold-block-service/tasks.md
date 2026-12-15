@@ -376,12 +376,12 @@ spec.
     groups, every member SIGKILLed and restarted under load), run by the
     khold Module workflow under Docker and rootless Podman.
 
-- [ ] 14. Split layout
+- [x] 14. Split layout
   - Gateway-only nodes, layer identities (`khold` service, per-route role
     checks), route cache refreshed by `REDIRECT`s, layouts naming gateway
     endpoints, version 1 initiators served by translation
   - _Requirements: 14.1, 14.3-14.5_
-  - In progress. Done so far: `KYTHIRA_KHOLD_ROLES=gateway` nodes host
+  - Done: `KYTHIRA_KHOLD_ROLES=gateway` nodes host
     no replica and no Raft membership; for a volume whose layout names
     them as a gateway they serve each group through a `ForwardGroup`
     (`forward_group.hpp`), so admission, per-attachment QoS and fair
@@ -398,8 +398,19 @@ spec.
     refuse a gateway HELLO from any other server). Every node now listens
     for hold v2 whatever its roles, since gateways reach data-only
     members there. `khold_testctl layout --gateway` and the container
-    scenario's `split` mode. Left: version 1 initiators served by
-    translation.
+    scenario's `split` mode. Version 1 initiators are served by
+    translation (`v1_translator.hpp`): the listener frames both wire
+    versions by the header's version byte, and a connection whose first
+    frame is version 1 gets a translator that opens its own version 2
+    initiator session on the gateway (so admission, QoS and fair
+    queueing are unchanged), splits each request at stripe units and
+    answers once every part has. The initiator's version 1 epoch is
+    echoed, not checked: it is hold-side and means nothing to khold;
+    fencing is by attachment generation. `not_leader`, `repairing`,
+    `unknown_group` and `io_suspended` parts are retried for up to 5 s
+    and then answer `io_suspended`; `no_space` answers `io_error`.
+    `khold_testctl load --wire 1`; the split scenario writes through
+    version 1 and reads back through version 2 and the other way.
 
 - [ ] 15. Migration tests: layouts and data role
   - Co-located → split → co-located with a stop and a reversal midway,
