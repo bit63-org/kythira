@@ -818,6 +818,11 @@ public:
                 if (e.state == proto::GroupMemberState::store_failed) {
                     _failed.insert(key);
                 }
+                // The last group to commit the epoch lets everyone else
+                // have the layout now, not at the next tick.
+                if (const auto it = _volumes.find(e.volume_id); it != _volumes.end()) {
+                    publish_outer(it->second);
+                }
             }
         } else if (const auto* f = std::get_if<proto::GroupFault>(&report.body)) {
             const std::pair key{f->group_id, f->suspect};
@@ -868,6 +873,7 @@ public:
         drive_migrations(now);
         for (auto& [id, rec] : _volumes) {
             if (complete(rec, rec.layout.epoch)) {
+                publish_outer(rec);
                 continue;
             }
             auto& last = _published[id];
@@ -1003,6 +1009,7 @@ public:
         _pending_change.clear();
         _proposed.clear();
         _published.clear();
+        _outer_sent.clear();
         _requested.clear();
         _migrations.clear();
         _proposed_migrations.clear();
@@ -1513,6 +1520,7 @@ private:
         const auto lineage = it->second.layout.lineage_id;
         _volumes.erase(it);
         _published.erase(d.volume_id);
+        _outer_sent.erase(d.volume_id);
         const bool last = std::ranges::none_of(
             _volumes, [&](const auto& kv) { return kv.second.layout.lineage_id == lineage; });
         if (last && !std::ranges::binary_search(_erased, lineage)) {
@@ -1545,13 +1553,33 @@ private:
         return out;
     }
 
+    // Members first, then everyone else (gateways and attachment servers)
+    // once every group has committed the epoch, as hold's master does. A
+    // compute server's helm that got a layout its groups have not applied
+    // would have its guests sent `stale_epoch` by every member until they
+    // did: a leader cut off from the controller (design "Failure cases",
+    // `controller_link_cut`) would stall the volume over a QoS change. In
+    // this order a fence also reaches every group before the attachment
+    // that replaces it is told.
     auto publish(const VolumeRecord& rec, Time now) -> void {
         _published[rec.layout.volume_id] = now;
         for (const auto server : recipients(rec)) {
-            if (is_member(rec, server) && applied(rec, server) >= rec.layout.epoch) {
-                continue;
+            if (is_member(rec, server) && applied(rec, server) < rec.layout.epoch) {
+                _transport->send_layout(layout_for(rec, server));
             }
-            _transport->send_layout(layout_for(rec, server));
+        }
+        publish_outer(rec);
+    }
+    auto publish_outer(const VolumeRecord& rec) -> void {
+        auto& sent = _outer_sent[rec.layout.volume_id];
+        if (sent >= rec.layout.epoch || !complete(rec, rec.layout.epoch)) {
+            return;
+        }
+        sent = rec.layout.epoch;
+        for (const auto server : recipients(rec)) {
+            if (!is_member(rec, server)) {
+                _transport->send_layout(layout_for(rec, server));
+            }
         }
     }
 
@@ -1785,6 +1813,9 @@ private:
     std::vector<std::uint64_t> _erased;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> _applied;  // (group, server)
     std::map<std::uint64_t, Time> _published;
+    // The newest epoch sent to each volume's gateways and attachment
+    // servers (soft state: a new leader sends again).
+    std::map<std::uint64_t, std::uint64_t> _outer_sent;
     std::optional<PlacementError> _last_placement_error;
     std::map<std::uint64_t, PendingChange> _pending_change;
     // Soft state from reports and operator requests, rebuilt after restore.

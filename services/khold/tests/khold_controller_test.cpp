@@ -174,13 +174,25 @@ BOOST_AUTO_TEST_CASE(attach_and_detach_follow_every_group, *boost::unit_test::ti
     BOOST_REQUIRE_EQUAL(w.t.keys.size(), 1U);
     BOOST_CHECK_EQUAL(w.t.keys[0].server_id, 99U);
     BOOST_CHECK_EQUAL(w.t.order.front(), 'k');
-    BOOST_CHECK(std::ranges::any_of(w.t.layouts, [](const auto& l) { return l.server_id == 99; }));
     BOOST_CHECK(w.c.key_allowed(99, 1, 10, 1));
     BOOST_CHECK(!w.c.key_allowed(98, 1, 10, 1));
-    // Not attached until every group reports the epoch.
+    // Members first: the attaching server gets the layout, and the
+    // attachment counts, only once every group reports the epoch (a
+    // compute server ahead of its groups would only be told stale_epoch).
+    auto to_99 = [&] {
+        return std::ranges::count_if(w.t.layouts, [](const auto& l) { return l.server_id == 99; });
+    };
+    BOOST_CHECK_EQUAL(to_99(), 0);
     BOOST_CHECK(!w.c.attached(1, 10));
+    w.now += 5s;
+    w.c.tick(w.now);  // members are sent it again; the attachment still waits
+    BOOST_CHECK_EQUAL(to_99(), 0);
     w.report_applied(1);
     BOOST_CHECK(w.c.attached(1, 10));
+    BOOST_CHECK_EQUAL(to_99(), 1);
+    w.now += 5s;
+    w.c.tick(w.now);  // once
+    BOOST_CHECK_EQUAL(to_99(), 1);
 
     // A second read-write attachment needs multi-attach.
     BOOST_CHECK(w.c.attach(1, 11, 98, proto::AttachMode::rw, w.now).error() ==
