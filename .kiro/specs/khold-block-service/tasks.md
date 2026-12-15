@@ -540,13 +540,13 @@ spec.
     instead of Asio's SSL stream); see the measurements doc
   - _Requirements: 12.4_
 
-- [ ] 25. Documentation
+- [x] 25. Documentation
   - `services/khold/doc/`: configuration, layers and sizing, striping and
     `G`, thin provisioning, overcommit settings and alarms, capacity
     reports, failure handling, migration runbooks, measured rows
   - _Requirements: 21.1_
 
-- [ ] 26. Parity table
+- [x] 26. Parity table
   - `services/khold/doc/hold-parity.md`: every block-volume requirement
     and criterion, and every hold unit, simulation and harbor test,
     mapped to khold's equivalent and status; kept current by each task
