@@ -5,7 +5,7 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split|migrate]
+#   run.sh BIN_DIR [colocated|split|migrate|reattach]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -30,6 +30,13 @@
 # follows each new layout as the helm would (it re-reads its copy on
 # stale_epoch and unknown_group) and must see the split.
 #
+# Reattach (task 20, Requirement 15.4) switches the initiator protocol on
+# re-attach, both ways: a version 1 initiator writes through khold-4 as
+# the split layout's gateway; the volume is re-attached co-located with
+# a new generation and a version 2 initiator reads that back and writes
+# again; then split again under a third generation, version 1 reads the
+# version 2 writes, and the first generation is refused (fenced).
+#
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
 # same), nothing has a static IP (Raft peers and certificates use the
@@ -46,13 +53,13 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
-    migrate) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    *) echo "run.sh: mode must be colocated, split or migrate" >&2; exit 2 ;;
+    migrate | reattach) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split, migrate or reattach" >&2; exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
 image=${KHOLD_CLUSTER_IMAGE:-docker.io/library/ubuntu:24.04}
@@ -155,20 +162,44 @@ for n in "${nodes[@]}"; do
     testctl pki-issue --dir /work/pki --name "node-$n" --server "$n" \
         --dns "${prefix}-$n" --dns localhost --ip "${prefix}-$n" --ip 127.0.0.1
 done
-# The controller's layout at `epoch`; extra arguments name a gateway
-# (--gateway) or a server that must learn it is out (--notify).
+# The controller's layout at `epoch`, attaching the initiator under
+# generation $gen; extra arguments name a gateway (--gateway) or a server
+# that must learn it is out (--notify).
+gen=1
 layout() {
     local epoch=$1
     shift
     testctl layout --key /work/pki/controller.seed --key-id 1 --volume "$volume" \
         --epoch "$epoch" --capacity-blocks 262144 --width 2 --stripe-unit 1048576 --port 7460 \
         --member "1=${prefix}-1" --member "2=${prefix}-2" --member "3=${prefix}-3:witness" \
-        "$@" --attach "$attachment=$initiator:1" --out /work/layouts
+        "$@" --attach "$attachment=$initiator:$gen" --out /work/layouts
 }
-if [[ "$mode" == split ]]; then
+if [[ "$mode" == split || "$mode" == reattach ]]; then
     layout 1 --gateway "4=${prefix}-4"
 else
     layout 1
+fi
+
+if [[ "$mode" == reattach ]]; then
+    log "step 1: version 1 through the gateway, generation 1"
+    testctl load "${load_args[@]}" --rounds 1 --wire 1
+    log "step 2: re-attached co-located, generation 2: version 2 direct"
+    gen=2
+    layout 2 --notify 4
+    testctl load "${load_args[@]}" --generation 2 --rounds 1 --mode read
+    testctl load "${load_args[@]}" --generation 2 --rounds 2
+    log "step 3: re-attached split, generation 3: version 1 again"
+    gen=3
+    layout 3 --gateway "4=${prefix}-4"
+    testctl load "${load_args[@]}" --generation 3 --rounds 2 --mode read --wire 1
+    if refused=$(testctl load "${load_args[@]}" --generation 1 --rounds 1 --mode read \
+        --wire 1 --op-deadline-s 10 2>&1); then
+        log "generation 1 was not fenced"
+        exit 1
+    fi
+    log "generation 1 refused: $(printf '%s\n' "$refused" | tail -n 1)"
+    log "passed ($mode)"
+    exit 0
 fi
 
 log "step 1: write and read back $blocks blocks"
