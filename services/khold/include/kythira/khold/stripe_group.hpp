@@ -24,14 +24,16 @@
 //     uncommitted write waits for it; a range under reconcile answers
 //     `repairing`), space checks, and block reads.
 //
-// **Payloads past a restart.** The leader keeps every payload it appended
-// since it started, by index, until the log drops the entry (the payload
-// window; task 10 bounds it with compaction and region copy). An entry
-// whose payload is gone, because the node restarted, is rebuilt from the
-// block store's current content and flagged `restored`: that content can
-// hold bytes of later entries that never committed, so a member that
-// receives it records the range as suspect, and the next reconcile
-// rewrites it.
+// **Payloads past a restart, and region copy.** A data replica keeps the
+// payloads it appended, by index, until the log drops the entry or the
+// window's bound (set_window_limit, 256 MiB by default) pushes the oldest
+// out. An entry whose payload is gone, because the node restarted or the
+// window moved past it, is rebuilt from the block store's current content
+// and flagged `restored`: that content can hold bytes of later entries,
+// some never committed, so a member that receives it records the range as
+// suspect, and the next reconcile rewrites it. That is the design's region
+// copy for a follower behind the window: the current content of each
+// range written since its match index, on the same ordered stream.
 //
 // **Suspect ranges and reconcile.** A data replica records as suspect,
 // durably, the ranges of entries it truncates, of every entry past its
@@ -384,7 +386,10 @@ class StripeGroup {
 public:
     // A data replica over its block store.
     StripeGroup(std::uint64_t group_id, std::unique_ptr<BlockStore> store)
-        : _group_id{group_id}, _block_size{store->block_size()}, _store{std::move(store)} {}
+        : _group_id{group_id},
+          _block_size{store->block_size()},
+          _store{std::move(store)},
+          _replayed_through{_store->apply_mark()} {}
 
     // A witness: descriptors only, no store.
     StripeGroup(std::uint64_t group_id, std::uint32_t block_size)
@@ -395,6 +400,20 @@ public:
     StripeGroup(StripeGroup&&) = delete;
     auto operator=(StripeGroup&&) -> StripeGroup& = delete;
     ~StripeGroup() = default;
+
+    // The payload window's bound (design: 256 MiB per node by default).
+    static constexpr std::size_t default_window_limit = std::size_t{256} << 20U;
+    auto set_window_limit(std::size_t bytes) -> void {
+        const std::lock_guard lock{_mu};
+        _window_limit = bytes;
+        while (_window_bytes > _window_limit && !_window.empty()) {
+            erase_window(_window.begin(), std::next(_window.begin()));
+        }
+    }
+    [[nodiscard]] auto window_bytes() const -> std::size_t {
+        const std::lock_guard lock{_mu};
+        return _window_bytes;
+    }
 
     [[nodiscard]] auto group_id() const noexcept -> std::uint64_t { return _group_id; }
     [[nodiscard]] auto block_size() const noexcept -> std::uint32_t { return _block_size; }
@@ -493,7 +512,15 @@ public:
         }
         if (_store && c->touches_blocks() && !c->is_descriptor()) {
             store_command(*c);
+            _window_bytes += bytes.size();
             _window[index] = std::vector<std::byte>(bytes.begin(), bytes.end());
+            // Oldest first: a follower that far behind gets `restored`
+            // entries instead, the store's current content of each range,
+            // marks them suspect, and the next reconcile settles them (the
+            // design's region copy).
+            while (_window_bytes > _window_limit && !_window.empty()) {
+                erase_window(_window.begin(), std::next(_window.begin()));
+            }
         }
         return encode_command(describe_command(std::move(*c)));
     }
@@ -589,11 +616,17 @@ private:
         std::vector<BlockRange> ranges;
         for (auto it = _pending.lower_bound(index); it != _pending.end();) {
             ranges.push_back(it->second);
+            // Its bytes stay in the store: a reconcile from before the
+            // truncation point must not settle them (see apply()).
+            _settle_floor.emplace_back(it->second, index);
             it = _pending.erase(it);
         }
-        _window.erase(_window.lower_bound(index), _window.end());
+        erase_window(_window.lower_bound(index), _window.end());
         if (ranges.empty()) {
             return;
+        }
+        for (const auto& r : ranges) {
+            forget_unreadable(r);
         }
         if (_store) {
             if (!_store->add_suspect(ranges)) {
@@ -606,10 +639,16 @@ private:
         }
     }
 
+    // A block that became suspect for another reason, or was settled, is
+    // no longer only unreadable.
+    auto forget_unreadable(const BlockRange& r) -> void {
+        _unreadable.erase(_unreadable.lower_bound(r.lba), _unreadable.lower_bound(r.end()));
+    }
+
 public:
     auto release_before(std::uint64_t index) -> void {
         const std::lock_guard lock{_mu};
-        _window.erase(_window.begin(), _window.lower_bound(index));
+        erase_window(_window.begin(), _window.lower_bound(index));
     }
 
     // ── state machine ───────────────────────────────────────────────────────
@@ -627,11 +666,25 @@ public:
             // yet, touches it: that entry's own bytes decide there (a node
             // replaying its log after a restart applies old reconciles
             // under newer, possibly torn, writes).
+            // Nor where a later entry was truncated before this applied: its
+            // bytes are in the store and only a reconcile proposed after the
+            // truncation point settles them. And a node replaying entries
+            // its store had applied before a restart settles nothing: the
+            // floors those truncations set are gone with the old process.
             std::vector<BlockRange> settled{{c->lba, c->blocks}};
+            if (index <= _replayed_through) {
+                settled.clear();
+            }
             for (auto it = _pending.upper_bound(index); it != _pending.end(); ++it) {
                 block_store_format::remove_range(settled, it->second);
             }
+            for (const auto& [r, floor] : _settle_floor) {
+                if (floor > index) {
+                    block_store_format::remove_range(settled, r);
+                }
+            }
             for (const auto& r : settled) {
+                forget_unreadable(r);
                 if (_store) {
                     (void)_store->clear_suspect(r);
                 } else {
@@ -640,6 +693,8 @@ public:
                 block_store_format::remove_range(_reconciling, r);
             }
         }
+        // Every reconcile from now on comes after these truncation points.
+        std::erase_if(_settle_floor, [&](const auto& f) { return f.second <= _applied; });
         if (_store) {
             // A restarted node applies its log again from its snapshot; the
             // mark never moves back.
@@ -674,7 +729,8 @@ public:
             throw StripeGroupError("khold: bad group snapshot");
         }
         _pending.clear();
-        _window.clear();
+        erase_window(_window.begin(), _window.end());
+        _unreadable.clear();
         _applied = std::max(index, *applied);
         if (!frame->empty()) {
             _layout.reset();
@@ -799,7 +855,35 @@ public:
         if (!_store) {
             return true;
         }
+        for (const auto& r : ranges) {
+            forget_unreadable(r);
+        }
         return _store->add_suspect(ranges).has_value();
+    }
+
+    // The blocks a leader's read found bad (EIO or CRC mismatch): suspect,
+    // as mark_suspect, and remembered in memory as suspect only because
+    // they would not read. The content of such a block was current when
+    // the leader read it, and stays current while this member applies
+    // every entry, so once it reads back clean against its stored CRC it
+    // may settle the range (reread() on a leader, copy_out() on a peer),
+    // even when the other data replica's copy is suspect too. Any other
+    // reason to suspect the block (a truncated entry, a restored payload,
+    // a snapshot, a restart) forgets it. A CRC mismatch never reads clean.
+    [[nodiscard]] auto mark_unreadable(std::span<const std::uint64_t> blocks) -> bool {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return true;
+        }
+        std::vector<BlockRange> ranges;
+        for (const auto b : blocks) {
+            block_store_format::add_range(ranges, {b, 1}, std::numeric_limits<std::size_t>::max());
+        }
+        if (!_store->add_suspect(ranges)) {
+            return false;
+        }
+        _unreadable.insert(blocks.begin(), blocks.end());
+        return true;
     }
 
     // A new leader adds what a member reported.
@@ -912,7 +996,8 @@ public:
 
     // On a data member asked for a leader's `needs_peer` range: a reconcile
     // command carrying this member's content of `r`, or nothing when any of
-    // it is suspect or reads bad here. The caller must first make sure this
+    // it reads bad here or is suspect for a reason other than a read that
+    // failed (mark_unreadable). The caller must first make sure this
     // member's log matches the leader's (same last index and term), so its
     // in-place content is the leader's log's.
     [[nodiscard]] auto copy_out(BlockRange r) const -> std::optional<GroupCommand> {
@@ -921,7 +1006,7 @@ public:
             return std::nullopt;
         }
         for (const auto& s : _store->suspect()) {
-            if (overlaps(s, r)) {
+            if (overlaps(s, r) && !only_unreadable(s, r)) {
                 return std::nullopt;
             }
         }
@@ -942,17 +1027,18 @@ public:
         return c;
     }
 
-    // On a leader, for a block it marked suspect itself because the drive
-    // refused a read in its current term: a reconcile command carrying the
-    // block if it now reads back clean against its stored CRC. Only that
-    // case is safe to settle from this member's own copy. A block suspect
-    // for any other reason (a crash, a truncated entry) may be stale, and
-    // a leader that has led without a break since the read held the
-    // block's current content when the drive refused it. Nothing while an
-    // unapplied entry overlaps the block: its content is still moving.
+    // On a leader, for its own suspect blocks: a reconcile command carrying
+    // them if every one is suspect only because it would not read
+    // (mark_unreadable) and now reads back clean. A block suspect for any
+    // other reason (a crash, a truncated entry) may be stale and needs a
+    // peer. Nothing while an unapplied entry overlaps the range: its
+    // content is still moving.
     [[nodiscard]] auto reread(BlockRange r) const -> std::optional<GroupCommand> {
         const std::lock_guard lock{_mu};
         if (!_store || r.blocks == 0 || r.blocks > GroupCommand::max_blocks) {
+            return std::nullopt;
+        }
+        if (!only_unreadable(r, r)) {
             return std::nullopt;
         }
         for (const auto& [_, p] : _pending) {
@@ -998,6 +1084,26 @@ public:
     }
 
 private:
+    // Whether every block of `s` within `r` is suspect only as unreadable.
+    [[nodiscard]] auto only_unreadable(const BlockRange& s, const BlockRange& r) const -> bool {
+        const auto from = std::max(s.lba, r.lba);
+        const auto to = std::min(s.end(), r.end());
+        for (auto b = from; b < to; ++b) {
+            if (!_unreadable.contains(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    using Window = std::map<std::uint64_t, std::vector<std::byte>>;
+    auto erase_window(Window::iterator first, Window::iterator last) -> void {
+        for (auto it = first; it != last; ++it) {
+            _window_bytes -= it->second.size();
+        }
+        _window.erase(first, last);
+    }
+
     [[nodiscard]] static constexpr auto overlaps(const BlockRange& a, const BlockRange& b) noexcept
         -> bool {
         return a.lba < b.end() && b.lba < a.end();
@@ -1007,6 +1113,7 @@ private:
     auto store_command(const GroupCommand& c) -> void {
         if ((c.flags & command_flags::restored) != 0) {
             const std::array<BlockRange, 1> r{{{c.lba, c.blocks}}};
+            forget_unreadable(r[0]);
             if (!_store->add_suspect(r)) {
                 throw StripeGroupError("khold: recording suspect ranges failed");
             }
@@ -1064,8 +1171,16 @@ private:
     std::unique_ptr<BlockStore> _store;  // null on a witness
     std::uint64_t _applied{0};
     std::function<void(std::chrono::nanoseconds)> _sync_observer;
-    std::map<std::uint64_t, BlockRange> _pending;             // appended, not applied
+    std::map<std::uint64_t, BlockRange> _pending;
+    // Ranges of truncated entries and the truncation point: a reconcile
+    // below it does not settle them (apply()). Dropped once applied past.
+    std::vector<std::pair<BlockRange, std::uint64_t>> _settle_floor;
+    // The store's apply mark when this process opened it.
+    std::uint64_t _replayed_through{0};                       // appended, not applied
     std::map<std::uint64_t, std::vector<std::byte>> _window;  // payloads by index
+    std::size_t _window_bytes{0};
+    std::set<std::uint64_t> _unreadable;  // see mark_unreadable()
+    std::size_t _window_limit{default_window_limit};
     std::vector<BlockRange> _witness_suspect;
     std::vector<BlockRange> _remote_suspect;
     std::vector<BlockRange> _reconciling;

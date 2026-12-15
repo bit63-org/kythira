@@ -187,6 +187,19 @@ BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_GT(out.acked_writes, 20U);
 }
 
+BOOST_AUTO_TEST_CASE(follower_returns, *boost::unit_test::timeout(120)) {
+    // The data follower is down while writes run far past the payload
+    // window: it comes back, catches up by region copy, and converges.
+    auto p = quiet(first_named_seed + 13);
+    p.workload = 2500ms;
+    p.window_limit = 16 * 1024;
+    p.schedule = {at(200ms, {.kind = K::stop, .node = data_follower}),
+                  at(1400ms, {.kind = K::start, .node = data_follower})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+}
+
 BOOST_AUTO_TEST_CASE(slow_disk_follower, *boost::unit_test::timeout(120)) {
     // The data follower's fsyncs crawl: the leader judges it slow, holds it
     // lagging so writes stop waiting for it, and reports fail_slow.

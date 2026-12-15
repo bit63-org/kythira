@@ -256,7 +256,11 @@ spec.
     syncs and its followers' data acknowledgements, holds a slow data
     follower lagging through `node::hold_lagging`, hands leadership over
     when it is slow itself, reports `fail_slow`; sim `slow_disk_follower`,
-    `slow_disk_leader` and random slow disks). Left: region copy, learner
+    `slow_disk_leader` and random slow disks); the payload window is
+    bounded (256 MiB) and entries past it go out `restored`, so a follower
+    behind it catches up by region copy (sim `follower_returns`); blocks
+    suspect only because a read failed settle from any copy that reads
+    clean. Left: changed-region bitmaps after compaction, learner
     rebuild, paced rebuild traffic, moves and `evacuate`, `drive_loss`,
     `server_loss`; `controller_link_cut` and
     `controller_outage` need task 11's controller; `log_full` needs a

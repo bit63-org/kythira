@@ -32,10 +32,10 @@
 //   - a block that reads bad (EIO or CRC mismatch) becomes suspect, the
 //     read answers `repairing`, and the next reconcile copies the block
 //     from a peer (Requirement 9.4; the initiator's retry then succeeds).
-//     When the drive merely refused the read, a leader that has led
-//     without a break since may settle the block from its own copy once
-//     it reads back clean (StripeGroup::reread): with the peer's copy
-//     unreadable too, nothing else could;
+//     A block suspect only because it would not read settles from the
+//     leader's own copy, or a peer's, once it reads back clean
+//     (StripeGroup::mark_unreadable): with both copies unreadable for a
+//     while, nothing else could;
 //   - when the block store fails (EIO on a write, metadata or fsync), the
 //     member reports `media_error`, refuses every part with `not_leader`,
 //     hands leadership to the other data member if it leads, and never
@@ -402,13 +402,8 @@ private:
         if (!bad->empty()) {
             // Requirement 9.4: suspect from now on; the next reconcile
             // copies them from a peer and the initiator's retry is served.
-            std::vector<BlockRange> ranges;
-            for (const auto b : *bad) {
-                ranges.push_back({b, 1});
-            }
-            note_unreadable(r.term, *bad);
-            answer(_group->mark_suspect(ranges) ? proto::HoldV2Status::repairing
-                                                : proto::HoldV2Status::not_leader);
+            answer(_group->mark_unreadable(*bad) ? proto::HoldV2Status::repairing
+                                                 : proto::HoldV2Status::not_leader);
             return;
         }
         // The store gives a never-written block CRC 0; the wire carries the
@@ -594,18 +589,14 @@ private:
         for (const auto& cmd : plan->commands) {
             submit_reconcile(round, cmd);
         }
-        note_unreadable(term, plan->unreadable);
         for (const auto& r : plan->needs_peer) {
             for (auto at = r.lba; at < r.end(); ++at) {
-                if (_unreadable.contains(at)) {
-                    // The drive refused this leader's own read: a retry
-                    // that reads clean settles it without a peer, which
-                    // matters when the peer's copy is unreadable too.
-                    if (auto c = _group->reread({at, 1})) {
-                        _unreadable.erase(at);
-                        submit_reconcile(round, *c);
-                        continue;
-                    }
+                // A block suspect only because a read failed settles from
+                // this leader's own copy once it reads clean, which matters
+                // when the peer's copy is suspect too.
+                if (auto c = _group->reread({at, 1})) {
+                    submit_reconcile(round, *c);
+                    continue;
                 }
                 if (!_peer_copy) {
                     round->complete = false;
@@ -630,17 +621,6 @@ private:
             }
         }
         settle(round);
-    }
-
-    // Blocks this leader marked suspect after its own drive refused a read
-    // in `term` (see StripeGroup::reread). Forgotten when the term moves
-    // on: after a break in leadership the block may have gone stale.
-    auto note_unreadable(std::uint64_t term, const std::vector<std::uint64_t>& blocks) -> void {
-        if (_unreadable_term != term) {
-            _unreadable.clear();
-            _unreadable_term = term;
-        }
-        _unreadable.insert(blocks.begin(), blocks.end());
     }
 
     struct Round {
@@ -705,8 +685,6 @@ private:
     std::set<std::uint64_t> _held;           // followers held lagging as slow
     std::set<std::uint64_t> _slow_reported;  // verdicts acted on this term
     std::uint64_t _reconciled_term{0};
-    std::set<std::uint64_t> _unreadable;
-    std::uint64_t _unreadable_term{0};
     clock::time_point _next_reconcile{};
 };
 
