@@ -325,8 +325,10 @@ spec.
     `overcommit_full` (the leader's drive fills: only writes needing new
     space fail, with `no_space`, and the replica moves to the spare).
     Scrubs are paced by each node per drive (task 12), not by the
-    controller. Left: `khold_testctl` (with task 13, whose node it
-    drives).
+    controller. `khold_testctl` (task 13) drives the container cluster
+    in CI with layouts it signs itself. Left: running the controller
+    library from it, so docker-chaos and harbor runs get replacements
+    and moves rather than fixed layouts.
 
 - [ ] 12. Scrub
   - Every replica scrubbed at least every 14 days, paced, one per drive
@@ -351,7 +353,7 @@ spec.
     antikythera `scrub` volume op (an operator's extra pass) waits for
     task 13's node.
 
-- [ ] 13. `khold_node` and the co-located cluster
+- [x] 13. `khold_node` and the co-located cluster
   - Daemon, `KYTHIRA_KHOLD_ROLES` (default `gateway,data`), TLS
     identities (storage CA certificates on antikythera, static in CI),
     controller keys, Raft traffic accepted only from layout members,
@@ -368,7 +370,11 @@ spec.
     `node/hold_listener.hpp`, peer RPC over HTTPS on the hold port + 1 is
     `node/peer_https.hpp`, and `khold_node` runs as a `kythira_node`
     module (`cmd/khold_node/khold_module.hpp`, SIGHUP reloads TLS).
-    Left: `khold_testctl` (deferred from task 11) and the container test.
+    `khold_testctl` (deferred from task 11) signs layouts, issues test
+    certificates and drives an initiator load; the container test is
+    `services/khold/docker/cluster/run.sh` (three nodes, two stripe
+    groups, every member SIGKILLed and restarted under load), run by the
+    khold Module workflow under Docker and rootless Podman.
 
 - [ ] 14. Split layout
   - Gateway-only nodes, layer identities (`khold` service, per-route role
