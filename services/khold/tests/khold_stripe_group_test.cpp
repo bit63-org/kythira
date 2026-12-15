@@ -19,6 +19,7 @@
 #include <kythira/khold/block_store.hpp>
 #include <kythira/khold/file_layer.hpp>
 #include <kythira/khold/group_command.hpp>
+#include <kythira/khold/node_id.hpp>
 #include <kythira/khold/stripe_group.hpp>
 
 #include "khold_test_layout.hpp"
@@ -32,6 +33,7 @@
 #include <memory>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace kh = kythira::khold;
@@ -785,4 +787,22 @@ BOOST_AUTO_TEST_CASE(reconcile_goes_a_chunk_at_a_time_and_skips_unwritten_blocks
     auto bad = write_cmd(0, 1, 83);
     bad.flags = kh::command_flags::settles;
     BOOST_CHECK(!kh::decode_command(kh::encode_command(bad), bs).has_value());
+}
+
+// Raft names members by the host's node id type, which host binaries build
+// as text by default; khold's text id for a server is its decimal server id.
+BOOST_AUTO_TEST_CASE(server_ids_round_trip_through_both_node_id_kinds) {
+    BOOST_CHECK_EQUAL(kh::to_node_id<std::uint64_t>(42), 42U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::uint64_t{42}), 42U);
+    BOOST_CHECK_EQUAL(kh::to_node_id<std::string>(42), "42");
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"42"}), 42U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"18446744073709551615"}),
+                      18446744073709551615ULL);
+    // Text that is no server id names no khold server.
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"aws-ec2:us-east-1:i-0123456789abcdef0"}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"42x"}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{""}), 0U);
+    BOOST_CHECK_EQUAL(kh::to_server_id(std::string{"18446744073709551616"}), 0U);
+    const auto ids = kh::to_server_ids(std::vector<std::string>{"1", "2", "x"});
+    BOOST_CHECK((ids == std::vector<std::uint64_t>{1, 2, 0}));
 }

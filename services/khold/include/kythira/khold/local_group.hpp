@@ -56,6 +56,7 @@
 #include "kythira/khold/fail_slow.hpp"
 #include "kythira/khold/group_command.hpp"
 #include "kythira/khold/khold_proto.hpp"
+#include "kythira/khold/node_id.hpp"
 #include "kythira/khold/stripe_group.hpp"
 
 #include <algorithm>
@@ -68,6 +69,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <type_traits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -191,13 +193,13 @@ public:
           _options{options} {
         if (_options.fail_slow) {
             _slow = std::make_shared<FailSlowDetector>(*_options.fail_slow);
-            const auto self = _node.get_node_id();
+            const auto self = self_id();
             _group->set_sync_observer([slow = _slow, self](std::chrono::nanoseconds d) {
                 slow->record(self, d, clock::now());
             });
             _node.set_append_ack_observer(
-                [slow = _slow](std::uint64_t member, std::chrono::nanoseconds d) {
-                    slow->record(member, d, clock::now());
+                [slow = _slow](const node_id& member, std::chrono::nanoseconds d) {
+                    slow->record(to_server_id(member), d, clock::now());
                 });
         }
     }
@@ -211,9 +213,9 @@ public:
         l.leading = _node.is_leader() && !_group->is_witness();
         l.term = _node.get_current_term();
         if (l.leading) {
-            l.leader_server = _node.get_node_id();
+            l.leader_server = self_id();
         } else if (const auto k = _node.known_leader()) {
-            l.leader_server = *k;
+            l.leader_server = to_server_id(*k);
         }
         return l;
     }
@@ -383,6 +385,17 @@ public:
     [[nodiscard]] auto store_failed() const -> bool { return _store_failed; }
 
 private:
+    using node_id = std::remove_cvref_t<decltype(std::declval<const Node&>().get_node_id())>;
+
+    // Raft names members by the host's node id type; the layout and khold's
+    // bookkeeping by the u64 server id (kythira/khold/node_id.hpp).
+    [[nodiscard]] static auto to_node(std::uint64_t server) -> node_id {
+        return khold::to_node_id<node_id>(server);
+    }
+    [[nodiscard]] auto self_id() const -> std::uint64_t {
+        return khold::to_server_id(_node.get_node_id());
+    }
+
     struct Read {
         proto::HoldV2Header header;
         std::uint64_t column_lba{0};
@@ -514,10 +527,11 @@ private:
             return out;
         }
         const auto cfg = _node.current_configuration();
-        const auto& voters = cfg.nodes();
-        const auto& witnesses = cfg.witnesses();
+        const auto voters = to_server_ids(cfg.nodes());
+        const auto witnesses = to_server_ids(cfg.witnesses());
+        const auto self = self_id();
         for (const auto& m : g->members) {
-            if (m.kind == proto::MemberKind::data && m.server_id != _node.get_node_id() &&
+            if (m.kind == proto::MemberKind::data && m.server_id != self &&
                 std::ranges::find(voters, m.server_id) != voters.end() &&
                 std::ranges::find(witnesses, m.server_id) == witnesses.end()) {
                 out.push_back(m.server_id);
@@ -555,25 +569,26 @@ private:
             return;
         }
         const auto cfg = _node.current_configuration();
-        const GroupMembership current{.voters = cfg.nodes(),
-                                      .witnesses = cfg.witnesses(),
-                                      .learners = cfg.learners(),
+        const GroupMembership current{.voters = to_server_ids(cfg.nodes()),
+                                      .witnesses = to_server_ids(cfg.witnesses()),
+                                      .learners = to_server_ids(cfg.learners()),
                                       .joint = cfg.is_joint_consensus()};
         const auto step = next_membership_step(*g, current);
         if (!step) {
             return;
         }
         using A = MembershipAction;
-        const auto self = _node.get_node_id();
+        const auto self = self_id();
+        const auto member = to_node(step->member);
         auto wait = [&] { _next_membership = clock::now() + _options.membership_retry; };
         switch (step->action) {
             case A::add_learner:
                 _member_clean.erase(step->member);
-                issue(_node.add_learner(step->member));
+                issue(_node.add_learner(member));
                 return;
             case A::promote_to_voter:
             case A::promote_to_witness: {
-                const auto match = _node.match_index_of(step->member);
+                const auto match = _node.match_index_of(member);
                 const auto caught_up = match && *match >= _group->apply_mark();
                 const auto clean = _member_clean.find(step->member);
                 const bool rebuilt = step->action == A::promote_to_witness ||
@@ -583,13 +598,13 @@ private:
                     wait();
                     return;
                 }
-                issue(step->action == A::promote_to_voter ? _node.promote_to_voter(step->member)
-                                                          : _node.promote_to_witness(step->member));
+                issue(step->action == A::promote_to_voter ? _node.promote_to_voter(member)
+                                                          : _node.promote_to_witness(member));
                 return;
             }
             case A::remove_voter: {
                 if (step->member != self) {
-                    issue(_node.remove_server(step->member));
+                    issue(_node.remove_server(member));
                     return;
                 }
                 const auto peers = data_peers();
@@ -597,11 +612,11 @@ private:
                     wait();
                     return;
                 }
-                issue(_node.transfer_leadership(peers.front(), _options.handover_timeout));
+                issue(_node.transfer_leadership(to_node(peers.front()), _options.handover_timeout));
                 return;
             }
             case A::remove_learner:
-                issue(_node.remove_learner(step->member));
+                issue(_node.remove_learner(member));
                 return;
         }
     }
@@ -638,7 +653,7 @@ private:
             return;
         }
         _store_failed = true;
-        report(proto::GroupFaultKind::media_error, _node.get_node_id());
+        report(proto::GroupFaultKind::media_error, self_id());
         const auto peers = data_peers();
         if (!_node.is_leader() || peers.empty()) {
             suppress();
@@ -647,7 +662,7 @@ private:
         // Hand over first: TimeoutNow lets the target campaign at once,
         // where a plain step-down waits out the followers' election timers.
         _suppress_at = clock::now() + _options.handover_timeout;
-        _node.transfer_leadership(peers.front(), _options.handover_timeout)
+        _node.transfer_leadership(to_node(peers.front()), _options.handover_timeout)
             .thenValue([post = _post, self = this->weak_from_this()](auto&&) {
                 post([self] {
                     if (auto s = self.lock()) {
@@ -676,7 +691,7 @@ private:
         const bool leading = _node.is_leader() && !_group->is_witness() && !_store_failed;
         if (!leading || term != _slow_term) {
             for (const auto id : _held) {
-                _node.hold_lagging(id, false);
+                _node.hold_lagging(to_node(id), false);
             }
             _held.clear();
             _slow_reported.clear();
@@ -694,12 +709,12 @@ private:
             if (slow(*it)) {
                 ++it;
             } else {
-                _node.hold_lagging(*it, false);  // the usual catch-up marks it in sync
+                _node.hold_lagging(to_node(*it), false);  // the usual catch-up marks it in sync
                 _slow_reported.erase(*it);
                 it = _held.erase(it);
             }
         }
-        const auto self = _node.get_node_id();
+        const auto self = self_id();
         const auto peers = data_peers();
         for (const auto id : verdict) {
             if (!_slow_reported.insert(id).second) {
@@ -710,13 +725,13 @@ private:
                 // The other data member leads from here; this one, still
                 // slow, is then held lagging by it.
                 if (!peers.empty()) {
-                    _node.transfer_leadership(peers.front(), _options.handover_timeout)
+                    _node.transfer_leadership(to_node(peers.front()), _options.handover_timeout)
                         .thenValue([](auto&&) {})
                         .thenError([](const std::exception_ptr&) {})
                         .detach();
                 }
             } else if (std::ranges::find(peers, id) != peers.end()) {
-                _node.hold_lagging(id, true);
+                _node.hold_lagging(to_node(id), true);
                 _held.insert(id);
             }
             // A slow witness is only reported: it holds no data to lag.
@@ -818,7 +833,7 @@ private:
             return false;
         }
         _corrupt_since.erase(it);
-        report(proto::GroupFaultKind::checksum_unrepairable, _node.get_node_id());
+        report(proto::GroupFaultKind::checksum_unrepairable, self_id());
         return true;
     }
 
