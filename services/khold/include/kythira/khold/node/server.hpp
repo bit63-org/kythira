@@ -55,6 +55,7 @@
 
 #include <kythira/khold/block_store.hpp>
 #include <kythira/khold/file_layer.hpp>
+#include <kythira/khold/forward_group.hpp>
 #include <kythira/khold/gateway.hpp>
 #include <kythira/khold/group_command.hpp>
 #include <kythira/khold/local_group.hpp>
@@ -158,6 +159,15 @@ template<typename LogEngine> struct ServerOptions {
 
     RaftLocalGroupOptions group;
     GatewayOptions gateway;
+    // KYTHIRA_KHOLD_ROLES (Requirement 14.1). Without `data` the server
+    // hosts no replica whatever a layout says; with `gateway` and a
+    // `forward` transport it serves, for every volume whose layout names
+    // it as a gateway, the groups it does not host by forwarding parts to
+    // their leaders (forward_group.hpp, task 14).
+    bool data_role{true};
+    bool gateway_role{true};
+    Forward forward;
+    ForwardOptions forward_options;
     std::optional<ScrubOptions> scrub{ScrubOptions{}};
     std::size_t window_limit{std::size_t{256} << 20U};
     // Every report the node makes (ReportOutbox::put in the daemon). Runs
@@ -188,6 +198,11 @@ struct ServerStats {
     std::uint64_t scrub_found{0};
     std::uint64_t sessions{0};
     std::uint64_t store_failed{0};
+    std::uint64_t forward_groups{0};
+    std::uint64_t forwarded{0};
+    std::uint64_t forward_redirects{0};
+    std::uint64_t forward_failovers{0};
+    std::uint64_t forward_gave_up{0};
 };
 
 // `Types` are multi_raft host types whose persistence engine is
@@ -242,6 +257,10 @@ public:
             _thread.join();
         }
         _inbox->close();
+        for (const auto& [id, f] : _forwards) {
+            _gateway->remove_group(id);
+        }
+        _forwards.clear();
         for (auto& [id, h] : _hosted) {
             _gateway->remove_group(id);
             h.local.reset();
@@ -462,6 +481,11 @@ private:
             _stats.groups = _hosted.size();
             _stats.leading = leading;
             _stats.sessions = _gateway->session_count();
+            _stats.forward_groups = _forwards.size();
+            _stats.forwarded = _forward_stats->forwarded;
+            _stats.forward_redirects = _forward_stats->redirects;
+            _stats.forward_failovers = _forward_stats->failovers;
+            _stats.forward_gave_up = _forward_stats->gave_up;
         }
     }
 
@@ -487,7 +511,7 @@ private:
         const auto& layout = slot.first;
         for (const auto& g : layout.groups) {
             const auto* me = self_in(g);
-            if (me == nullptr) {
+            if (me == nullptr || !_o.data_role) {
                 continue;
             }
             if (!_o.space.contains(_o.space.first() | g.group_id) ||
@@ -524,7 +548,51 @@ private:
                 std::ranges::find(layout.groups, kv.first, &proto::StripeGroup::group_id);
             return g == layout.groups.end() || self_in(*g) == nullptr;
         });
+        refresh_forwards(layout);
         refresh_peers();
+    }
+
+    // Task 14: the groups of `layout` this server serves as a named
+    // gateway without hosting them. A group it hosts (or is creating) is
+    // served locally; one it neither hosts nor forwards is unknown here.
+    auto refresh_forwards(const proto::VolumeLayout& layout) -> void {
+        const bool named = _o.gateway_role && _o.forward &&
+                           std::ranges::any_of(layout.gateways, [&](const proto::LayoutGateway& g) {
+                               return g.server_id == _o.server_id;
+                           });
+        for (auto it = _forwards.begin(); it != _forwards.end();) {
+            const auto g =
+                std::ranges::find(layout.groups, it->first, &proto::StripeGroup::group_id);
+            const bool keep = it->second.volume != layout.volume_id ||
+                              (named && g != layout.groups.end() && !_hosted.contains(it->first) &&
+                               !_creating.contains(it->first));
+            if (keep) {
+                ++it;
+                continue;
+            }
+            if (!_hosted.contains(it->first)) {
+                _gateway->remove_group(it->first);
+            }
+            it = _forwards.erase(it);
+        }
+        if (!named) {
+            return;
+        }
+        for (const auto& g : layout.groups) {
+            if (_hosted.contains(g.group_id) || _creating.contains(g.group_id)) {
+                continue;
+            }
+            if (auto it = _forwards.find(g.group_id); it != _forwards.end()) {
+                it->second.group->set_layout(layout);
+                continue;
+            }
+            auto fg = std::make_shared<ForwardGroup>(
+                g.group_id, layout, _o.forward,
+                [this](std::function<void()> fn) { post(std::move(fn)); }, _routes, _forward_stats,
+                _o.forward_options);
+            _gateway->add_group(fg);
+            _forwards[g.group_id] = {layout.volume_id, std::move(fg)};
+        }
     }
 
     // The newest layout's entry for group `id`, if this volume still has it.
@@ -1234,6 +1302,13 @@ private:
     std::map<std::uint64_t, Layout> _layouts;  // newest per volume
     std::map<std::uint64_t, Hosted> _hosted;   // by group id
     std::map<std::uint64_t, Creating> _creating;
+    struct Forwarded {
+        std::uint64_t volume{0};
+        std::shared_ptr<ForwardGroup> group;
+    };
+    std::map<std::uint64_t, Forwarded> _forwards;  // by group id (task 14)
+    std::shared_ptr<RouteCache> _routes{std::make_shared<RouteCache>()};
+    std::shared_ptr<ForwardStats> _forward_stats{std::make_shared<ForwardStats>()};
     std::vector<WaitingCopy> _copies;
     std::map<std::uint64_t, Gateway::SessionId> _sessions;  // by listener connection
     std::map<std::uint8_t, ScrubScheduler> _scrub;
