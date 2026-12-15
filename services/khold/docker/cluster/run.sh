@@ -95,6 +95,17 @@ initiator=100
 
 log() { printf '%s run.sh: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
+# One name at a time, so a name that does not exist cannot keep the
+# others from going: under podman the split run found the co-located
+# run's nodes, and so its network, still there.
+remove_all() {
+    local c
+    for c in "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
+        "${prefix}-ctl"; do
+        "$runtime" rm -f "$c" >/dev/null 2>&1 || true
+    done
+}
+
 cleanup() {
     local rc=$?
     if ((rc != 0)); then
@@ -107,16 +118,14 @@ cleanup() {
         log "---- ${prefix}-ctl log (last 60 lines)"
         "$runtime" logs "${prefix}-ctl" 2>&1 | tail -n 60 || true
     fi
-    "$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
-        "${prefix}-ctl" >/dev/null 2>&1 || true
+    remove_all
     "$runtime" network rm "$net" >/dev/null 2>&1 || true
     rm -rf "$work" 2>/dev/null || true
     exit "$rc"
 }
 trap cleanup EXIT
 
-"$runtime" rm -f "${prefix}-1" "${prefix}-2" "${prefix}-3" "${prefix}-4" "${prefix}-load" \
-    "${prefix}-ctl" >/dev/null 2>&1 || true
+remove_all
 "$runtime" network rm "$net" >/dev/null 2>&1 || true
 
 # Shared with the containers, which run as another uid: world-writable
@@ -164,11 +173,13 @@ start_node() {
         -e KYTHIRA_KHOLD_REPORT_DIR="/work/reports/$n" \
         -e KYTHIRA_KHOLD_BIND=0.0.0.0 \
         "$image" sh -c "until [ -s /work/pki/node-$n.key ]; do sleep 0.2; done
+            trap 'kill -TERM \$pid 2>/dev/null; exit 0' TERM
             while :; do
                 while [ -e /work/down-$n ]; do sleep 0.2; done
                 /opt/khold/khold_node &
-                echo \$! >/tmp/khold_node.pid
-                wait \$!
+                pid=\$!
+                echo \$pid >/tmp/khold_node.pid
+                wait \$pid
             done" \
         >/dev/null
 }
