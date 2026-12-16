@@ -132,6 +132,11 @@ foreach(_rdb_test IN ITEMS redis_rdb_file_unit_test redis_rdb_golden_test redis_
         KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
     set_tests_properties(${_rdb_test} PROPERTIES LABELS "unit;redis" TIMEOUT 300)
 endforeach()
+# redis-migration-tooling task 8: KYTHIRA.MIGRATE VERIFY's options,
+# canonical digests and comparison.
+kythira_redis_test(redis_verify_unit_test redis_verify_unit_test.cpp)
+target_link_libraries(redis_verify_unit_test PRIVATE OpenSSL::Crypto)
+set_tests_properties(redis_verify_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 120)
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)
