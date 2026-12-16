@@ -1650,6 +1650,15 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "ROLE") {
         return handle_role(s, cmd);
     }
+    if (upper == "SYNC" || upper == "PSYNC") {
+        return handle_psync(s, cmd);
+    }
+    if (upper == "REPLCONF") {
+        return handle_replconf(s, cmd);
+    }
+    if (upper == "WAIT") {
+        return handle_wait(s, cmd);
+    }
     if (upper == "KYTHIRA.FORMAT") {
         return handle_format(s, cmd);
     }
@@ -2208,10 +2217,20 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
         if (replica) {
             out << redis_replica_info(*replica, now_ms());
         } else {
-            out << "role:master\r\n"
-                << "connected_slaves:0\r\n"
-                << "master_replid:" << std::string(40, '0') << "\r\n"
-                << "master_repl_offset:0\r\n";
+            // External replicas of this gateway (task 6, Requirement 6.6).
+            std::string replid;
+            std::int64_t offset = 0;
+            {
+                std::lock_guard lock(_feed_mutex);
+                for (const auto& r : _feed_replicas) {
+                    if (r->_offset.load() >= offset) {
+                        offset = r->_offset.load();
+                        replid = r->_replid;
+                    }
+                }
+            }
+            out << redis_primary_info(feed_replica_views(), replid, offset,
+                                      _config._repl_backlog_bytes);
         }
     }
     if (wanted("commandstats", false)) {
@@ -13062,10 +13081,646 @@ auto redis_front_end<Host, Logger, Metrics>::handle_role(session& s, const resp_
     }
     const auto& w = s._writer;
     if (!replica) {
-        return w.array({w.bulk("master"), w.integer(0), w.array({})});
+        // A primary, with the external replicas streaming from this gateway
+        // (task 6): each one's address and acknowledged offset.
+        std::vector<std::string> rows;
+        std::int64_t offset = 0;
+        {
+            std::lock_guard lock(_feed_mutex);
+            for (const auto& r : _feed_replicas) {
+                offset = std::max(offset, r->_offset.load());
+                rows.push_back(
+                    w.array({w.bulk(r->_ip), w.bulk(std::to_string(r->_listening_port)),
+                             w.bulk(std::to_string(std::max<std::int64_t>(r->_acked.load(), 0)))}));
+            }
+        }
+        return w.array({w.bulk("master"), w.integer(offset), w.array(rows)});
     }
     return w.array({w.bulk("slave"), w.bulk(replica->_host), w.integer(replica->_port),
                     w.bulk(replica->_state), w.integer(replica->_offset)});
+}
+
+// ── Outbound replication (redis-migration-tooling task 6) ───────────────────
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_psync(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto name = resp_to_upper(cmd._argv[0]);
+    if (auto e = authorize(s, name, {})) {
+        return *e;
+    }
+    if constexpr (k_string_only_store) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        auto parsed = parse_redis_psync_request(cmd._argv);
+        if (const auto* err = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*err);
+        }
+        if (!s._link) {
+            return s._writer.error("ERR " + name + " needs a client connection");
+        }
+        if (s._feed_replica) {
+            return s._writer.error("ERR this connection is already a replica's stream");
+        }
+        auto replica = std::make_shared<redis_feed_replica>();
+        replica->_id = ++_feed_next_id;
+        replica->_ip = s._source.substr(0, s._source.rfind(':'));
+        replica->_listening_port = s._repl_listening_port;
+        std::vector<std::thread> finished;
+        {
+            std::lock_guard lock(_feed_mutex);
+            if (_feed_stopping.load()) {
+                return s._writer.error("ERR the gateway is stopping");
+            }
+            for (auto it = _feed_threads.begin(); it != _feed_threads.end();) {
+                if (it->second.second->_done.load()) {
+                    finished.push_back(std::move(it->second.first));
+                    it = _feed_threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            _feed_replicas.push_back(replica);
+            _feed_threads.emplace(
+                replica->_id,
+                std::pair{std::thread([this, replica, link = s._link,
+                                       request = std::get<redis_psync_request>(parsed),
+                                       eof = s._repl_capa_eof] {
+                              run_feed_stream(replica, link, request, eof);
+                          }),
+                          replica});
+        }
+        for (auto& t : finished) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        s._feed_replica = std::move(replica);
+        audit(s, name, "external replica stream started");
+        // The stream answers: +FULLRESYNC or +CONTINUE, then the data.
+        return {};
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_replconf(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (auto e = authorize(s, "REPLCONF", {})) {
+        return *e;
+    }
+    if (a.size() % 2 == 0) {
+        return s._writer.error("ERR syntax error");
+    }
+    for (std::size_t i = 1; i + 1 < a.size(); i += 2) {
+        const auto opt = resp_to_upper(a[i]);
+        const auto& v = a[i + 1];
+        if (opt == "LISTENING-PORT") {
+            unsigned port = 0;
+            if (std::from_chars(v.data(), v.data() + v.size(), port).ptr != v.data() + v.size() ||
+                port > 65535) {
+                return s._writer.error("ERR value is not an integer or out of range");
+            }
+            s._repl_listening_port = static_cast<std::uint16_t>(port);
+        } else if (opt == "CAPA") {
+            if (resp_iequals(v, "eof")) {
+                s._repl_capa_eof = true;
+            }
+        } else if (opt == "ACK") {
+            // A replica's acknowledgement gets no answer, as in Redis.
+            std::int64_t offset = 0;
+            if (s._feed_replica &&
+                std::from_chars(v.data(), v.data() + v.size(), offset).ptr == v.data() + v.size()) {
+                auto& r = *s._feed_replica;
+                auto seen = r._acked.load();
+                while (offset > seen && !r._acked.compare_exchange_weak(seen, offset)) {
+                }
+                r._acked_ms.store(now_ms());
+            }
+            return {};
+        } else if (opt == "GETACK") {
+            return {};  // only a primary asks for one
+        }
+        // ip-address, rdb-only, version and the rest change nothing here.
+    }
+    return s._writer.simple_string("OK");
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::handle_wait(session& s, const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    if (a.size() != 3) {
+        return s._writer.error("ERR wrong number of arguments for 'wait' command");
+    }
+    if (auto e = authorize(s, "WAIT", {})) {
+        return *e;
+    }
+    std::int64_t wanted = 0;
+    std::int64_t timeout_ms = 0;
+    if (std::from_chars(a[1].data(), a[1].data() + a[1].size(), wanted).ptr !=
+            a[1].data() + a[1].size() ||
+        std::from_chars(a[2].data(), a[2].data() + a[2].size(), timeout_ms).ptr !=
+            a[2].data() + a[2].size()) {
+        return s._writer.error("ERR value is not an integer or out of range");
+    }
+    if (timeout_ms < 0) {
+        return s._writer.error("ERR timeout is negative");
+    }
+    // Every write applied so far: the index each fed group has reached.
+    // A replica counts once it acknowledged the offset the stream had when
+    // it carried all of them.
+    std::map<std::string, std::uint64_t> targets;
+    std::vector<std::shared_ptr<redis_feed_replica>> replicas;
+    {
+        std::lock_guard lock(_feed_mutex);
+        for (const auto& [group, slot] : _feed_slots) {
+            std::ostringstream n;
+            n << group;
+            targets[n.str()] = slot._tap->feed()->applied();
+        }
+        replicas = _feed_replicas;
+    }
+    const auto count = [&] {
+        std::int64_t n = 0;
+        for (const auto& r : replicas) {
+            if (r->_state.load() != redis_feed_replica::state::online) {
+                continue;
+            }
+            const auto at = r->offset_covering(targets);
+            if (at && r->_acked.load() >= *at) {
+                ++n;
+            } else {
+                r->_getack.store(true);
+            }
+        }
+        return n;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+    auto n = count();
+    while (n < wanted && !replicas.empty() && _running.load() && !_feed_stopping.load() &&
+           (timeout_ms == 0 || std::chrono::steady_clock::now() < deadline)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        n = count();
+    }
+    return s._writer.integer(n);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::feed_take_locked(const group_id_type& group,
+                                                              kv_store_type& kv,
+                                                              std::uint64_t applied)
+    -> std::shared_ptr<redis_feed_tap> {
+    std::lock_guard lock(_feed_mutex);
+    auto& slot = _feed_slots[group];
+    if (!slot._tap || kv.apply_tap().get() != slot._tap.get()) {
+        // None yet, or the store was replaced since: a feed that starts at
+        // the store's applied index. A stream on the old one sees its tap
+        // gone and drops its replica.
+        slot._tap = std::make_shared<redis_feed_tap>(std::make_shared<redis_change_feed>(
+            _config._repl_backlog_bytes, applied, _feed_signal));
+        kv.set_apply_tap(slot._tap);
+    }
+    ++slot._users;
+    return slot._tap;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::feed_release(const std::vector<feed_group>& groups)
+    -> void {
+    for (const auto& g : groups) {
+        const auto drop = [&](kv_store_type* kv) {
+            std::lock_guard lock(_feed_mutex);
+            auto it = _feed_slots.find(g._group);
+            if (it == _feed_slots.end() || it->second._tap != g._tap) {
+                return;
+            }
+            if (--it->second._users == 0) {
+                if (kv != nullptr && kv->apply_tap().get() == g._tap.get()) {
+                    kv->set_apply_tap(nullptr);
+                }
+                _feed_slots.erase(it);
+            }
+        };
+        auto done = _data.with_local_state_machine(g._group, [&](auto& sm, const auto&) {
+            drop(&redis_gateway_detail::kv_of(sm));
+            return true;
+        });
+        if (!done) {
+            drop(nullptr);
+        }
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::feed_groups_intact(
+    const std::vector<feed_group>& groups) -> bool {
+    std::string from;
+    std::size_t i = 0;
+    for (;;) {
+        auto route = _data.route(from);
+        if (!route || i >= groups.size() || route->group_id() != groups[i]._group) {
+            return false;
+        }
+        std::optional<std::string> next;
+        auto ok = _data.with_local_state_machine(groups[i]._group, [&](auto& sm, const auto& d) {
+            next = d._range._end;
+            return redis_gateway_detail::kv_of(sm).apply_tap().get() == groups[i]._tap.get();
+        });
+        if (!ok || !*ok) {
+            return false;
+        }
+        ++i;
+        if (!next) {
+            return i == groups.size();
+        }
+        from = *next;
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::feed_replica_views()
+    -> std::vector<redis_feed_replica_view> {
+    std::vector<redis_feed_replica_view> out;
+    std::lock_guard lock(_feed_mutex);
+    const auto now = now_ms();
+    for (const auto& r : _feed_replicas) {
+        out.push_back(redis_feed_view(*r, now));
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::stop_feed_streams() -> void {
+    std::map<std::uint64_t, std::pair<std::thread, std::shared_ptr<redis_feed_replica>>> threads;
+    {
+        std::lock_guard lock(_feed_mutex);
+        _feed_stopping.store(true);
+        for (auto& r : _feed_replicas) {
+            r->_stop.store(true);
+        }
+        threads.swap(_feed_threads);
+    }
+    _feed_signal->notify();
+    for (auto& [id, t] : threads) {
+        if (t.first.joinable()) {
+            t.first.join();
+        }
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_feed_stream(
+    std::shared_ptr<redis_feed_replica> replica, std::shared_ptr<redis_session_link> link,
+    redis_psync_request request, bool capa_eof) -> void {
+    struct link_closed {};
+    const auto format = redis_rdb_export_format(std::to_string(_config._repl_rdb_version))
+                            .value_or(rdb_format{rdb_magic::redis, 11});
+    // Bytes waiting in the connection stay under a quarter of its output
+    // limit, so the connection never cuts the replica off for it.
+    const std::size_t chunk =
+        std::max<std::size_t>(_config._max_output_buffer_bytes / 4, 64U * 1024U);
+    const auto stopping = [&] {
+        return replica->_stop.load() || _feed_stopping.load() || !_running.load();
+    };
+    const auto send = [&](std::string bytes) {
+        while (link->_queued() > chunk) {
+            if (stopping()) {
+                throw link_closed{};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        if (!link->_push(std::move(bytes))) {
+            throw link_closed{};
+        }
+    };
+    std::vector<feed_group> groups;
+    std::map<std::string, std::uint64_t> cursors;
+    std::string replid;
+    std::int64_t offset = 0;
+    std::string why = "stopped";
+    try {
+        // Take every group's tap and, for a full sync, its keys at the
+        // index the feed starts from (one pass under each group's lock).
+        struct group_read {
+            std::uint64_t _index = 0;
+            std::vector<std::pair<std::string, entry_handle>> _entries;
+            value_context _context;
+        };
+        std::vector<group_read> reads;
+        const auto take_groups = [&](bool with_entries) {
+            std::string from;
+            int replans = 0;
+            for (;;) {
+                if (stopping()) {
+                    throw link_closed{};
+                }
+                auto route = _data.route(from);
+                if (!route) {
+                    throw std::runtime_error("no group owns key '" + from + "'");
+                }
+                const auto group = route->group_id();
+                // As the export does: on a group this node leads, the full
+                // sync holds every write committed before it began. A
+                // follower's replica is read at its own applied index; what
+                // it lacks then comes in the stream.
+                if (auto* node = _data.local_replica(group);
+                    with_entries && node != nullptr && node->is_leader()) {
+                    (void)_data.read_barrier(from, _config._command_timeout).get();
+                }
+                const auto now = now_ms();
+                group_read read;
+                std::optional<std::string> next;
+                std::shared_ptr<redis_feed_tap> tap;
+                auto served =
+                    _data.with_local_state_machine(group, [&](auto& sm, const auto& d) -> bool {
+                        if (!d._range.contains(from)) {
+                            return false;
+                        }
+                        auto& kv = redis_gateway_detail::kv_of(sm);
+                        // On the types, not the locals (clang 18; see the
+                        // export job).
+                        using sm_type = std::remove_cvref_t<decltype(sm)>;
+                        using kv_type = std::remove_cvref_t<decltype(kv)>;
+                        if constexpr (requires(sm_type& m) { m.last_applied_index(); }) {
+                            read._index = static_cast<std::uint64_t>(sm.last_applied_index());
+                        } else if constexpr (requires(kv_type& k) { k.last_applied_index(); }) {
+                            read._index = static_cast<std::uint64_t>(kv.last_applied_index());
+                        } else if constexpr (requires(kv_type& k) { k.applied_index(); }) {
+                            read._index = static_cast<std::uint64_t>(kv.applied_index());
+                        }
+                        tap = feed_take_locked(group, kv, read._index);
+                        read._context = value_access::context_of(sm);
+                        if (with_entries) {
+                            kv.scan_keys(from, d._range._end,
+                                         [&](const std::string& key, std::uint64_t expire,
+                                             redis_value_type) {
+                                             if (expire != 0 && expire <= now) {
+                                                 return true;
+                                             }
+                                             if (auto e = kv.lookup(key)) {
+                                                 read._entries.emplace_back(key, std::move(e));
+                                             }
+                                             return true;
+                                         });
+                        }
+                        next = d._range._end;
+                        return true;
+                    });
+                if (!served) {
+                    throw std::runtime_error(
+                        "no replica here of the group owning '" + from +
+                        "'; replicate from a gateway with a replica of every group");
+                }
+                if (!*served) {
+                    if (++replans > 16) {
+                        throw std::runtime_error("the groups kept moving; retry");
+                    }
+                    continue;
+                }
+                std::ostringstream n;
+                n << group;
+                groups.push_back({n.str(), group, std::move(tap)});
+                reads.push_back(std::move(read));
+                if (!next) {
+                    return;
+                }
+                from = *next;
+            }
+        };
+
+        // A resume (Requirement 6.4): the replica's offset is the last byte
+        // it has; the newest checkpoint at or before it, if every group is
+        // the same and its feed still holds the checkpoint's index.
+        bool resumed = false;
+        if (request._replid != "?" && request._offset > 0) {
+            if (auto cp = _feed_checkpoints.at_or_before(request._replid, request._offset - 1)) {
+                take_groups(false);
+                bool ok = cp->second.size() == groups.size();
+                for (const auto& g : groups) {
+                    auto it = cp->second.find(g._name);
+                    ok = ok && it != cp->second.end() &&
+                         !g._tap->feed()->read_after(it->second, 0)._lost;
+                }
+                if (ok) {
+                    replid = request._replid;
+                    offset = request._offset - 1;
+                    cursors = cp->second;
+                    _feed_checkpoints.truncate_after(replid, offset);
+                    send("+CONTINUE " + replid + "\r\n");
+                    replica->_partial_syncs.fetch_add(1);
+                    resumed = true;
+                } else {
+                    feed_release(groups);
+                    groups.clear();
+                    reads.clear();
+                }
+            }
+        }
+        if (!resumed) {
+            // A full sync (Requirement 6.1).
+            take_groups(true);
+            replid = redis_new_replid();
+            replica->_state.store(redis_feed_replica::state::send_bulk);
+            send("+FULLRESYNC " + replid + " 0\r\n");
+            std::vector<std::pair<std::string, std::string>> aux{
+                {"redis-ver", "7.2.0"},
+                {"kythira-ver", std::to_string(k_redis_format_level)},
+                {"ctime", std::to_string(now_ms() / 1000)},
+                {"kythira-consistency", "per-group"},
+            };
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                aux.emplace_back("kythira-group",
+                                 groups[i]._name + ":" + std::to_string(reads[i]._index));
+            }
+            // Disk-less (`$EOF:<mark>`) when the replica takes it: the file
+            // goes out as it is written. Otherwise its length comes first.
+            class link_sink final : public rdb_byte_sink {
+            public:
+                link_sink(std::function<void(std::string)> out, std::size_t at)
+                    : _out(std::move(out)), _at(at) {}
+                void write(std::span<const std::uint8_t> bytes) override {
+                    _buf.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    if (_buf.size() >= _at) {
+                        _out(std::exchange(_buf, {}));
+                    }
+                }
+                void finish() override {
+                    if (!_buf.empty()) {
+                        _out(std::exchange(_buf, {}));
+                    }
+                }
+
+            private:
+                std::function<void(std::string)> _out;
+                std::size_t _at;
+                std::string _buf;
+            };
+            std::string whole;
+            const auto mark = redis_new_replid();
+            const auto acks_before = replica->_acked_ms.load();
+            link_sink sink(
+                [&](std::string bytes) {
+                    if (capa_eof) {
+                        send(std::move(bytes));
+                    } else {
+                        whole += bytes;
+                    }
+                },
+                chunk);
+            if (capa_eof) {
+                send("$EOF:" + mark + "\r\n");
+            }
+            std::uint64_t refused = 0;
+            {
+                redis_rdb_export_writer writer(sink, format, aux);
+                writer.select_db(0);
+                for (auto& r : reads) {
+                    for (auto& [key, entry] : r._entries) {
+                        std::string bytes;
+                        if (redis_entry_type(*entry) == redis_value_type::string) {
+                            auto value = value_access::read(r._context, *entry);
+                            if (!value) {
+                                continue;
+                            }
+                            const auto view = value->view();
+                            bytes.assign(reinterpret_cast<const char*>(view.data()), view.size());
+                        }
+                        if (writer.add(key, redis_rdb_value_of(*entry, bytes),
+                                       entry->_expire_at_ms)) {
+                            ++refused;
+                        }
+                    }
+                    r._entries.clear();
+                }
+                writer.finish();
+            }
+            if (capa_eof) {
+                send(mark);
+                // The replica finds the end by the mark being the last
+                // bytes it has read, so nothing may follow it until the
+                // replica loaded the file and said so with its first ACK
+                // (as Redis puts a disk-less replica online).
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+                while (replica->_acked_ms.load() == acks_before) {
+                    if (stopping()) {
+                        throw link_closed{};
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline || !link->_push({})) {
+                        why = "the replica did not acknowledge the sync within 60 s";
+                        throw link_closed{};
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                }
+            } else {
+                send("$" + std::to_string(whole.size()) + "\r\n");
+                for (std::size_t at = 0; at < whole.size(); at += chunk) {
+                    send(whole.substr(at, chunk));
+                }
+            }
+            if (refused != 0) {
+                _logger.log(log_level::warning,
+                            "redis replication out: values the RDB version cannot hold were left "
+                            "out",
+                            {{"refused", std::to_string(refused)},
+                             {"version", std::to_string(format._version)}});
+            }
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                cursors[groups[i]._name] = reads[i]._index;
+            }
+            offset = 0;
+            _feed_checkpoints.record(replid, 0, cursors);
+            replica->_full_syncs.fetch_add(1);
+        }
+        reads.clear();
+        {
+            std::lock_guard lock(_feed_mutex);
+            replica->_replid = replid;
+        }
+        replica->_offset.store(offset);
+        replica->_state.store(redis_feed_replica::state::online);
+        _logger.log(log_level::info, "redis replication out: replica online",
+                    {{"replica", replica->_ip + ":" + std::to_string(replica->_listening_port)},
+                     {"replid", replid},
+                     {"sync", resumed ? "partial" : "full"},
+                     {"groups", std::to_string(groups.size())}});
+
+        // The stream (Requirements 6.2-6.3).
+        std::int64_t last_checkpoint = offset;
+        auto last_check = std::chrono::steady_clock::now();
+        auto last_sent = last_check;
+        const auto stream = [&](std::string bytes) {
+            offset += static_cast<std::int64_t>(bytes.size());
+            send(std::move(bytes));
+            replica->_offset.store(offset);
+            replica->mark(offset, cursors);
+            if (offset - last_checkpoint >= 64 * 1024) {
+                _feed_checkpoints.record(replid, offset, cursors);
+                last_checkpoint = offset;
+            }
+            last_sent = std::chrono::steady_clock::now();
+        };
+        stream("*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n");
+        while (!stopping()) {
+            const auto seen = _feed_signal->generation();
+            std::string out;
+            for (const auto& g : groups) {
+                auto& cursor = cursors[g._name];
+                auto read = g._tap->feed()->read_after(cursor, chunk);
+                if (read._lost) {
+                    why = "group " + g._name + "'s feed no longer holds index " +
+                          std::to_string(cursor);
+                    throw link_closed{};
+                }
+                for (const auto& b : read._blocks) {
+                    redis_feed_render(b, format, out);
+                }
+                cursor = std::max(cursor, read._applied);
+                if (out.size() >= chunk) {
+                    break;
+                }
+            }
+            if (replica->_getack.exchange(false)) {
+                out += "*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (out.empty() && now - last_sent >= std::chrono::seconds{10}) {
+                out = "*1\r\n$4\r\nPING\r\n";
+            }
+            if (!out.empty()) {
+                stream(std::move(out));
+                continue;
+            }
+            if (now - last_check >= std::chrono::seconds{1}) {
+                last_check = now;
+                if (!feed_groups_intact(groups)) {
+                    why = "the groups changed (a split, merge or snapshot install)";
+                    throw link_closed{};
+                }
+                if (!link->_push({})) {
+                    why = "the replica disconnected";
+                    throw link_closed{};
+                }
+            }
+            (void)_feed_signal->wait(seen, std::chrono::milliseconds{100});
+        }
+    } catch (const link_closed&) {
+    } catch (const std::exception& e) {
+        why = e.what();
+        // Redis answers a refused sync with an error line the replica logs.
+        (void)link->_push("-ERR " + why + "\r\n");
+    }
+    _logger.log(log_level::info, "redis replication out: replica stream ended",
+                {{"replica", replica->_ip + ":" + std::to_string(replica->_listening_port)},
+                 {"offset", std::to_string(offset)},
+                 {"reason", why}});
+    feed_release(groups);
+    {
+        std::lock_guard lock(_feed_mutex);
+        std::erase(_feed_replicas, replica);
+    }
+    link->_close();
+    replica->_done.store(true);
 }
 
 template<typename Host, typename Logger, typename Metrics>

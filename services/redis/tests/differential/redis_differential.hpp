@@ -577,6 +577,13 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"REPLICAOF", "migration task 5; makes the cluster a replica, checked by the PSYNC tests"},
         {"SLAVEOF", "migration task 5; alias of REPLICAOF, checked by the PSYNC tests"},
         {"ROLE", "migration task 5; describes the whole server's replication role"},
+        // Migration task 6: the replica side of the replication protocol.
+        {"SYNC",
+         "migration task 6; starts a replication stream, checked by the replicate-out tests"},
+        {"PSYNC",
+         "migration task 6; starts a replication stream, checked by the replicate-out tests"},
+        {"REPLCONF", "migration task 6; replica handshake, checked by the replicate-out tests"},
+        {"WAIT", "migration task 6; counts external replicas, checked by the replicate-out tests"},
     };
     return table;
 }
