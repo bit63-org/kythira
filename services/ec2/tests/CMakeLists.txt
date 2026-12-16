@@ -95,4 +95,18 @@ kythira_ec2_test(ec2_gateway_inputs_test ec2_gateway_inputs_test.cpp)
 kythira_ec2_test(ec2_catalog_test ec2_catalog_test.cpp)
 kythira_ec2_test(ec2_describe_test ec2_describe_test.cpp)
 
+# Tasks 1 and 4, Requirements 1.4 and 4.1: EC2 IDs render and parse through
+# antikythera's proto::ec2_id (every toolchain: that header needs nothing
+# newer than C++20).
+kythira_ec2_test(ec2_ids_test ec2_ids_test.cpp)
+
+# The tests below use antikythera's link codecs, which need std::expected:
+# only where the top level set KYTHIRA_EC2_FLEET (GCC 13+, Clang 19+).
+if(KYTHIRA_EC2_FLEET)
+    # Task 1, Requirement 1.4: antikythera's signing test vectors reproduce
+    # byte for byte through the overlay port, signed with OpenSSL.
+    kythira_ec2_test(ec2_proto_vectors_test ec2_proto_vectors_test.cpp)
+    target_link_libraries(ec2_proto_vectors_test PRIVATE kythira_ec2_fleet)
+endif()
+
 kythira_scale_test_timeouts()

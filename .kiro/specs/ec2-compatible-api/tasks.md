@@ -39,11 +39,18 @@ is one PR unless noted.
   - Part done (November 27, 2026): the recording stub and wire evidence
     from the AWS CLI v2, boto3 and the Java, JS and Go SDKs, one
     25-request scenario each, checked by `ec2_wire_evidence`
-    (`services/ec2/tests/evidence/README.md`). Still open: the
-    antikythera `src/proto/` port with the test-vector test (the
-    `antikythera-proto` overlay port arrives with the khold module), and
-    Terraform's recording, which needs a much larger stub and joins task
-    18's Terraform suite.
+    (`services/ec2/tests/evidence/README.md`).
+  - Part done (December 16, 2026): the module consumes the
+    `antikythera-proto` overlay port (from khold, PR #971), moved to
+    antikythera main `0927b1f` and widened to helm's mailbox slot codec
+    (its source is installed uncompiled and built by the module as
+    `kythira_ec2_ak_mailbox`, because vcpkg would compile it with Clang 18,
+    which lacks `std::expected`); `ec2_proto_vectors_test` reproduces every
+    controller-signed vector of `src/proto/test_vectors.hpp` (23 cases,
+    envelope through instance metadata) with OpenSSL Ed25519. The parts of
+    the module that use the link codecs build under `KYTHIRA_EC2_FLEET`
+    (GCC 13+, Clang 19+). Still open: Terraform's recording, which needs a
+    much larger stub and joins task 18's Terraform suite.
 
 - [ ] 2. EC2 query protocol codec
   - Core `aws_ec2_protocol.hpp`: `Name.N` flattening, EC2 response and
@@ -118,12 +125,13 @@ is one PR unless noted.
     sealed paging scoped to the operation and account); `ec2_region.hpp`
     (the region, zones and instance-type catalog with AWS aliases, and
     DescribeRegions, DescribeAvailabilityZones and DescribeInstanceTypes
-    registered on the front end). Still open: rendering IDs with
-    antikythera's `proto::ec2_id`, which needs the `antikythera-proto`
-    port (khold PR #971) bumped to a commit that has `ec2_id.hpp`; serving
-    these from `ec2_node` (and then moving the three describes to
-    `implemented-operations.txt`); and CreateTags, DeleteTags and
-    DescribeTags, which need the resource groups of tasks 10-13.
+    registered on the front end).
+  - Part done (December 16, 2026): `ec2_ids.hpp` renders and parses IDs
+    through antikythera's `proto::ec2_id` (with each kind's
+    `InvalidXxxID.Malformed` code). Still open: serving the describes from
+    `ec2_node` (and then moving them to `implemented-operations.txt`); and
+    CreateTags, DeleteTags and DescribeTags, which need the resource groups
+    of tasks 10-13.
 
 - [ ] 5. Fleet layer, server records and the simulated backend
   - Link server over core TLS (TLS 1.3, client certificates from Kythira's
