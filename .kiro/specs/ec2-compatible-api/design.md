@@ -175,9 +175,14 @@ grow.
 
 This needs `ak_hold_master` to restore from an exported state and to
 report the decisions it wants committed before acting on them. Task 9
-adds that interface in antikythera (or ports the master into
-`services/ec2/` if the interface would distort it), and the simulation
-`hold_sim_test` keeps checking the rules on the antikythera side.
+added that interface in antikythera: `export_state` returns every field
+a decision writes, and nothing a report or tick alone changes, so the
+adapter (`ec2_volume_master.hpp`) diffs exports to find decisions,
+commits the changed records as one batch against the group's version,
+and only then releases what the master's transport was given; a lost or
+stale commit drops it and rebuilds the master from the log. The
+simulation `hold_sim_test` keeps checking the rules on the antikythera
+side, leader changes included.
 
 ### Leases
 
@@ -558,9 +563,11 @@ billed as zero.
 ## Open questions
 
 1. Port `ak_hold_master` into `services/ec2/`, or link antikythera's
-   library with an export/restore interface? The design prefers linking
-   (one set of rules, checked by antikythera's simulation); task 9
-   decides once the interface is drafted.
+   library with an export/restore interface? Decided in task 9: linked.
+   The interface (`export_state`, `restore`, `reconnecting`, the
+   committed-state encoding) fitted without changing the master's rules
+   (bit63-org/antikythera#224), and the overlay port installs the master's
+   sources for kythira to compile.
 2. Should `RebootInstances` wait for a hull reset command, or be
    implemented as stop and start on the same server? The spec refuses it
    until hull has a reset.

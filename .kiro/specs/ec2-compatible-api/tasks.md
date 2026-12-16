@@ -231,7 +231,7 @@ is one PR unless noted.
     `CreateVolume`
   - _Requirements: 10.2, 10.3_
 
-- [ ] 9. Volume master
+- [x] 9. Volume master
   - Decide port versus link (design open question 1); add the
     export/restore and decisions-before-actions interface to
     `ak_hold_master` in antikythera if linking
@@ -243,6 +243,24 @@ is one PR unless noted.
     primaries hold leases across leader changes and fleet failover; a
     planned fleet drain triggers no failover
   - _Requirements: 9.3-9.5, 16.2_
+  - Done (December 16, 2026): linked, not ported. antikythera
+    bit63-org/antikythera#224 adds `Master::export_state` / `restore` /
+    `reconnecting` and `hold/master/master_state.hpp` (per-record
+    encodings), with leader changes in `hold_sim_test`; the overlay port
+    installs the master's sources and kythira compiles them as
+    `kythira_ec2_ak_hold_master` under `KYTHIRA_EC2_FLEET`.
+    `ec2_volume_group.hpp` keeps the master's committed records (batches
+    against a version, so a deposed leader's diff cannot land);
+    `ec2_volume_master.hpp` buffers the master's transport, commits the
+    diff of every call that decided something before releasing anything,
+    drops and rebuilds from the log on a lost or stale commit, grants only
+    under the Raft leader lease, and resends a volume key only while
+    `key_allowed`. `ec2_volume_master_test` covers the rules and the
+    three properties on simulated holds. Left for ec2_node (task 4b and
+    later): routing replica reports from the fleet layer to the group
+    leader, the link side of the sink (signing configs and ops, the
+    `lease_grant` record, KMS-wrapped volume keys), and the fleet drain
+    repeating `reconnecting` to each new leader until its deadline.
 
 - [ ] 10. VPCs, subnets, route tables and network interfaces
   - `CreateVpc` / `DeleteVpc` with VNIs and `CREATE_NETWORK` /
