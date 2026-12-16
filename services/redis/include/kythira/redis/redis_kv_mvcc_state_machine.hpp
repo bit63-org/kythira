@@ -51,6 +51,7 @@
 /// applied command time, and carry collections as their own version kind.
 
 #include <raft/multi_version_state_machine.hpp>
+#include <kythira/redis/redis_apply_tap.hpp>
 #include <kythira/redis/redis_key_order.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -110,7 +111,22 @@ public:
     /// comment). One status byte, as `redis_kv_state_machine` returns.
     auto apply(const std::vector<std::byte>& command, LogIndex index) -> std::vector<std::byte> {
         _last_applied_index = index;
+        if (_apply_tap) [[unlikely]] {
+            // The change feed (redis-migration-tooling task 6).
+            const redis_apply_tap_scope<redis_kv_mvcc_state_machine> tap(
+                _apply_tap.get(), *this, command, static_cast<std::uint64_t>(index));
+            return apply_at(command, _max_commit_ts);
+        }
         return apply_at(command, _max_commit_ts);
+    }
+
+    /// The change feed's tap (redis_apply_tap.hpp); null removes it. Set
+    /// under the group's lock.
+    auto set_apply_tap(std::shared_ptr<redis_apply_tap> tap) noexcept -> void {
+        _apply_tap = std::move(tap);
+    }
+    [[nodiscard]] auto apply_tap() const noexcept -> const std::shared_ptr<redis_apply_tap>& {
+        return _apply_tap;
     }
 
     /// The whole store: `u64 BE` newest commit timestamp, `u32 BE` key
@@ -140,6 +156,9 @@ public:
         _applied_time_ms = head._applied_time_ms;
         recount();
         _last_applied_index = index;
+        if (_apply_tap) {
+            _apply_tap->on_reset(static_cast<std::uint64_t>(index));
+        }
     }
 
     [[nodiscard]] auto last_applied_index() const noexcept -> LogIndex {
@@ -172,6 +191,11 @@ public:
     auto apply_at(const std::vector<std::byte>& command, std::uint64_t commit_ts, LogIndex index)
         -> std::vector<std::byte> {
         _last_applied_index = index;
+        if (_apply_tap) [[unlikely]] {
+            const redis_apply_tap_scope<redis_kv_mvcc_state_machine> tap(
+                _apply_tap.get(), *this, command, static_cast<std::uint64_t>(index));
+            return apply_at(command, commit_ts);
+        }
         return apply_at(command, commit_ts);
     }
 
@@ -337,6 +361,9 @@ public:
         enable_format(head._format_level);
         advance_command_time(head._applied_time_ms);
         recount();
+        if (_apply_tap) {
+            _apply_tap->on_reset(static_cast<std::uint64_t>(_last_applied_index));
+        }
     }
 
     // ---- read path, as redis_kv_state_machine's ------------------------------
@@ -737,6 +764,7 @@ private:
     std::uint16_t _format_level{0};
     std::uint64_t _applied_time_ms{0};
     LogIndex _last_applied_index{};
+    std::shared_ptr<redis_apply_tap> _apply_tap;
 };
 
 static_assert(state_machine<redis_kv_mvcc_state_machine<std::uint64_t>, std::uint64_t>,

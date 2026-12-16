@@ -26,6 +26,7 @@
 ///     An 8 MiB compiler artefact copied under that mutex would stall every
 ///     AppendEntries for the shard.
 
+#include <kythira/redis/redis_apply_tap.hpp>
 #include <kythira/redis/redis_expiry_exec.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_hash_exec.hpp>
@@ -226,6 +227,28 @@ public:
     /// concept requires them; a single status byte is returned so a caller
     /// through `node::read_state`-style paths can tell a no-op from a change.
     auto apply(const std::vector<std::byte>& command, LogIndex index) -> std::vector<std::byte> {
+        if (_apply_tap) [[unlikely]] {
+            // The change feed (redis-migration-tooling task 6): names the
+            // keys first, records what they hold after.
+            const redis_apply_tap_scope<redis_kv_state_machine> tap(
+                _apply_tap.get(), *this, command, static_cast<std::uint64_t>(index));
+            return apply_entry(command, index);
+        }
+        return apply_entry(command, index);
+    }
+
+    /// The change feed's tap (redis_apply_tap.hpp); null removes it. Set
+    /// under the group's lock.
+    auto set_apply_tap(std::shared_ptr<redis_apply_tap> tap) noexcept -> void {
+        _apply_tap = std::move(tap);
+    }
+    [[nodiscard]] auto apply_tap() const noexcept -> const std::shared_ptr<redis_apply_tap>& {
+        return _apply_tap;
+    }
+
+private:
+    auto apply_entry(const std::vector<std::byte>& command, LogIndex index)
+        -> std::vector<std::byte> {
         _last_applied_index = index;
         require_redis_record_level(command);
         if (is_redis_kv_v3_record(command)) {
@@ -255,6 +278,7 @@ public:
         return {changed ? std::byte{1} : std::byte{0}};
     }
 
+public:
     /// Serialize the whole store in key order: for each key `u32 BE keylen,
     /// key, u64 BE expire_at_ms, u32 BE value len, value`, preceded by a
     /// `u32 BE` entry count. This is also the format of every blob
@@ -284,6 +308,9 @@ public:
             _expiring += entry->_expire_at_ms != 0 ? 1 : 0;
         }
         _last_applied_index = index;
+        if (_apply_tap) {
+            _apply_tap->on_reset(static_cast<std::uint64_t>(index));
+        }
     }
 
     /// The transaction layer's check of a write at prepare
@@ -450,6 +477,9 @@ public:
         advance_command_time(head._applied_time_ms);
         for (auto& [key, entry] : incoming) {
             insert_or_replace(key, std::move(entry));
+        }
+        if (_apply_tap) {
+            _apply_tap->on_reset(static_cast<std::uint64_t>(_last_applied_index));
         }
     }
 
@@ -768,6 +798,7 @@ private:
     std::size_t _bytes = 0;
     std::size_t _expiring = 0;
     LogIndex _last_applied_index{};
+    std::shared_ptr<redis_apply_tap> _apply_tap;
     std::uint16_t _format_level = 0;
     std::uint64_t _applied_time_ms = 0;
 };

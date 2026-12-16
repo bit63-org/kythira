@@ -87,6 +87,7 @@
 
 #include <raft/memory_kv_engine.hpp>
 #include <raft/persistent_state_machine.hpp>
+#include <kythira/redis/redis_apply_tap.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
@@ -475,6 +476,16 @@ public:
         // A record from a newer format halts the group rather than being
         // skipped (redis-general-data-types Requirement 14.4).
         require_redis_record_level(command);
+        if (_apply_tap) [[unlikely]] {
+            // The change feed (redis-migration-tooling task 6): the keys
+            // and their committed values before the entry.
+            try {
+                _apply_tap->on_write(command,
+                                     redis_apply_tap_reader_of<persistent_kv_state_machine>(*this));
+            } catch (...) {
+                _apply_tap->on_reset(_meta.applied);
+            }
+        }
         _batch = &batch;
         try {
             std::vector<std::byte> reply;
@@ -506,11 +517,32 @@ public:
             remember(key, std::move(l));
         }
         _overlay.clear();
+        if (_apply_tap) [[unlikely]] {
+            try {
+                _apply_tap->on_applied(
+                    static_cast<std::uint64_t>(index),
+                    redis_apply_tap_reader_of<persistent_kv_state_machine>(*this));
+            } catch (...) {
+                _apply_tap->on_reset(static_cast<std::uint64_t>(index));
+            }
+        }
     }
 
     auto discard_staged() -> void {
         _staged.reset();
         _overlay.clear();
+        if (_apply_tap) {
+            _apply_tap->on_discard();
+        }
+    }
+
+    /// The change feed's tap (redis_apply_tap.hpp); null removes it. Set
+    /// under the group's lock.
+    auto set_apply_tap(std::shared_ptr<redis_apply_tap> tap) noexcept -> void {
+        _apply_tap = std::move(tap);
+    }
+    [[nodiscard]] auto apply_tap() const noexcept -> const std::shared_ptr<redis_apply_tap>& {
+        return _apply_tap;
     }
 
     [[nodiscard]] auto key_prefix() const noexcept -> const std::string& { return _ns; }
@@ -568,6 +600,7 @@ public:
         write_batch batch;
         batch.put(column_family::meta, meta_key(), next.encode());
         commit(batch, next);
+        tap_reset();
     }
 
     /// Deletes every key of the range, meta record included.
@@ -578,6 +611,7 @@ public:
         _meta = {};
         _seqs.clear();
         _durable_floor = LogIndex{};
+        tap_reset();
     }
 
     // ---- persistent_splittable_state_machine -------------------------------
@@ -592,6 +626,7 @@ public:
     /// each part. A cut containing `0x00` is dropped (`can_split_at`).
     auto split_at(const std::vector<std::string>& keys) -> std::vector<key_range> {
         require_open();
+        tap_reset();
         std::vector<std::string> cuts = keys;
         std::ranges::sort(cuts);
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -642,6 +677,7 @@ public:
     /// is refused with `persistent_storage_error`.
     auto adopt(const key_range& range) -> void {
         require_open();
+        tap_reset();
         if (_range.contains(range)) {
             return;
         }
@@ -1383,6 +1419,14 @@ private:
         _cache.emplace(key, std::move(l));
     }
 
+    /// The store changed other than by an entry: the change feed's effects
+    /// before now no longer describe it.
+    auto tap_reset() noexcept -> void {
+        if (_apply_tap) {
+            _apply_tap->on_reset(_meta.applied);
+        }
+    }
+
     auto clear_cache() -> void {
         _cache.clear();
         _cache_bytes = 0;
@@ -1487,6 +1531,7 @@ private:
     write_batch* _batch = nullptr;
     /// Committed collections, decoded (see the file comment).
     std::map<std::string, loaded, std::less<>> _cache;
+    std::shared_ptr<redis_apply_tap> _apply_tap;
     std::size_t _cache_bytes = 0;
 };
 
