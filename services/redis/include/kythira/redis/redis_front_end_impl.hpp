@@ -2183,6 +2183,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
             << "kythira_pubsub_received:" << _stats._pubsub_received.load() << "\r\n"
             << "kythira_pubsub_forward_failures:" << _stats._pubsub_forward_failures.load()
             << "\r\n"
+            << "kythira_pubsub_forward_retries:" << _stats._pubsub_forward_retries.load() << "\r\n"
             << "kythira_pubsub_dropped:" << (_pubsub_outbox ? _pubsub_outbox->dropped() : 0)
             << "\r\n"
             << "kythira_pubsub_slow_disconnects:" << _stats._pubsub_slow_disconnects.load()
@@ -11012,6 +11013,53 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
     constexpr std::size_t k_batch_bytes = 1U << 20U;
     constexpr std::chrono::milliseconds k_wait{250};
     constexpr std::chrono::milliseconds k_send_budget{500};
+    // How long a batch that never left keeps being offered to its peer, and
+    // the pause before the first retry, doubled up to the cap after each.
+    constexpr std::chrono::milliseconds k_resend_budget{5000};
+    constexpr std::chrono::milliseconds k_resend_first{50};
+    constexpr std::chrono::milliseconds k_resend_cap{400};
+    // Peers that used up a whole resend budget: until one of their sends
+    // gets through, they get one attempt per batch, so a gateway that is
+    // gone costs the thread one budget, not one per batch.
+    std::set<std::string> unreachable;
+    // One batch to one peer. A send that never left (the name lookup, the
+    // dial, TLS or AUTH failed before the request was written) is tried
+    // again: the peer cannot have it, so this delivers nothing twice, and
+    // the batches after it wait, so the peer still gets them in order. A
+    // cold dial is the usual cause: under rootless Podman the first lookup
+    // of a peer's name can take longer than the 500 ms budget, and the
+    // first SPUBLISH batch a leader sent a newly registered gateway was
+    // lost to all of that gateway's shard subscribers. A send that may have
+    // arrived is not repeated (at most once).
+    const auto send_one = [&](const std::vector<std::string>& argv, const std::string& peer) {
+        const auto give_up = std::chrono::steady_clock::now() + k_resend_budget;
+        auto pause = k_resend_first;
+        for (;;) {
+            const auto r = exchange(argv, peer, k_send_budget);
+            if (r._kind == exchange_result::kind::answered && !r._reply.starts_with('-')) {
+                ++_stats._pubsub_forwarded;
+                unreachable.erase(peer);
+                return;
+            }
+            const bool retry = r._kind == exchange_result::kind::not_sent &&
+                               !unreachable.contains(peer) && !_pubsub_outbox->closed();
+            if (!retry || std::chrono::steady_clock::now() + pause >= give_up) {
+                ++_stats._pubsub_forward_failures;
+                if (r._kind == exchange_result::kind::not_sent && !unreachable.contains(peer) &&
+                    !_pubsub_outbox->closed()) {
+                    unreachable.insert(peer);
+                    _logger.log(log_level::warning,
+                                "redis pub/sub: a gateway stayed unreachable, its messages are "
+                                "lost until it answers",
+                                {{"endpoint", peer}, {"error", r._error}});
+                }
+                return;
+            }
+            ++_stats._pubsub_forward_retries;
+            std::this_thread::sleep_for(pause);
+            pause = std::min(pause * 2, k_resend_cap);
+        }
+    };
     // Sends `messages` to each of `peers` as `command`, in batches.
     const auto send = [&](const char* command, std::vector<redis_pubsub::outgoing>& messages,
                           const std::vector<std::string>& peers) {
@@ -11027,12 +11075,7 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
                 argv.push_back(std::move(messages[at]._payload));
             }
             for (const auto& peer : peers) {
-                const auto r = exchange(argv, peer, k_send_budget);
-                if (r._kind == exchange_result::kind::answered && !r._reply.starts_with('-')) {
-                    ++_stats._pubsub_forwarded;
-                } else {
-                    ++_stats._pubsub_forward_failures;
-                }
+                send_one(argv, peer);
             }
         }
     };

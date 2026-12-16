@@ -1908,9 +1908,16 @@ in the log.
   nodes holding its groups. Each gateway delivers to its own subscribers.
   Messages from one gateway go out in order, batched, on the internal link.
 - **Delivery is at most once,** as in Redis. A message waiting to go to
-  other gateways is dropped (and counted) once 64 MiB of them is queued,
-  and one a gateway cannot reach in 500 ms is lost to that gateway's
-  subscribers. Nothing is retried.
+  other gateways is dropped (and counted) once 64 MiB of them is queued.
+  A batch that never left this gateway (the peer's name did not resolve,
+  or the dial, TLS or `AUTH` failed, within 500 ms) is sent again, with
+  a pause that grows from 50 to 400 ms, for up to 5 seconds, and the
+  batches after it wait, so the peer still gets them in order: a cold
+  first dial, which under rootless Podman can outlast 500 ms, otherwise
+  lost a whole batch. A batch that may have arrived is never sent again,
+  and one still unsent after 5 seconds is lost to that gateway's
+  subscribers. Until that gateway answers again its batches get one try
+  each, so a gateway that is gone holds the others' messages up once.
 - **The reply counts this gateway's receivers,** as a Redis Cluster node's
   does: a subscriber elsewhere receives the message but is not counted.
   `PUBSUB CHANNELS`, `NUMSUB` and `NUMPAT` answer for this gateway only,
@@ -2010,6 +2017,7 @@ other name is refused as unknown, and `CONFIG` needs the admin role.
 `INFO` reports `pubsub_channels` and `pubsub_patterns` (this gateway's),
 and counters `kythira_pubsub_published`, `kythira_pubsub_forwarded` and
 `kythira_pubsub_forward_failures` (message batches sent to other gateways),
+`kythira_pubsub_forward_retries` (sends tried again after they never left),
 `kythira_pubsub_received`, `kythira_pubsub_dropped`,
 `kythira_pubsub_slow_disconnects`, `kythira_pubsub_revoked` and
 `kythira_notify_events` (keyspace events this node raised).
