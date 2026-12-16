@@ -34,23 +34,38 @@
 ///   the command, so every replica decides alike. Silence changes nothing
 ///   on the server and is not loss: a silent server's instances stay
 ///   `running` with status checks `insufficient-data`. Loss is the
-///   operator's decision (`declare_lost`), or, when a cluster opts in with
-///   `_auto_lost_after_ms`, a worker's after that much silence; it stays
-///   until the operator reinstates the server.
+///   operator's decision (`declare_lost`; a worker may propose it after a
+///   cluster-set silence where a cluster opts in); it stays until the
+///   operator reinstates the server.
 /// - **Enrollment** (Requirement 5.7): each helm's secure-element transport
 ///   key from its `enrollment` report, the storage roles' pending
 ///   `cert_request`s, and the certificates the storage CA issued
 ///   (`record_certificate`), which the fleet sends back as
 ///   `role_certificate` records.
-/// - **Command sequence floor** (Requirement 5.5): the `last_command_seq`
-///   the newest inventory reported; task 6's sequence numbers resume from
-///   the larger of it and the committed number.
+/// - **Outbox** (task 6, Requirements 5.5 and 6.3, design "Only the data
+///   layer signs, and signs before it sends"): `record_command` commits a
+///   command's full content with the server's next sequence number, the
+///   larger of the last one recorded and the `last_command_seq` the newest
+///   inventory reported, plus one, so a sequence number is never reused
+///   and never skipped. `store_envelope` then commits the signed envelope
+///   for it (checked against what was recorded), and the fleet sends the
+///   envelopes in order. Frames are full snapshots with their own
+///   versions: `store_frame` keeps only the newest per key. A
+///   `command_outcome` report moves the command out of the outbox into the
+///   bounded outcome list workflows read; an inventory whose
+///   `last_command_seq` passed a signed command whose outcome never came
+///   (helm restarted) closes it as `k_outcome_unreported`. Every outcome
+///   other than a signature, decode or server refusal shows that hull
+///   accepted the key that signed it, which is what key retirement waits
+///   for (`_accepted_keys`).
 ///
 /// Built only under `KYTHIRA_EC2_FLEET`: reports are decoded with
 /// antikythera's codecs.
 
 #include <kythira/ec2/ec2_codec.hpp>
 
+#include "helm/mailbox.hpp"
+#include "proto/envelope.hpp"
 #include "proto/report.hpp"
 
 #include <algorithm>
@@ -187,6 +202,39 @@ struct transport_key_record {
 };
 
 inline constexpr std::size_t k_max_reports = 1024;
+inline constexpr std::size_t k_max_outcomes = 1024;
+/// The status of a command hull ran (the inventory says so) whose outcome
+/// report never arrived.
+inline constexpr std::uint16_t k_outcome_unreported = 0xFFFF;
+
+/// A command recorded for a server, and once signed its envelope.
+struct outbox_command {
+    std::uint16_t _type = 0;             ///< helm::mailbox::Type
+    std::vector<std::byte> _body{};      ///< the slot body, at most mailbox::max_body
+    std::string _origin{};               ///< who waits for it (a workflow step)
+    std::uint16_t _key_id = 0;           ///< 0 until signed
+    std::vector<std::byte> _envelope{};  ///< proto::Envelope payload; empty until signed
+    friend auto operator==(const outbox_command&, const outbox_command&) -> bool = default;
+};
+
+/// The newest signed frame under one key (a VPC's map, a policy).
+struct outbox_frame {
+    std::uint16_t _type = 0;  ///< proto::RecordType
+    std::uint64_t _version = 0;
+    std::uint16_t _key_id = 0;
+    std::vector<std::byte> _payload{};
+    friend auto operator==(const outbox_frame&, const outbox_frame&) -> bool = default;
+};
+
+/// What became of a command.
+struct command_result {
+    std::uint64_t _seq = 0;
+    std::uint16_t _type = 0;
+    std::uint16_t _status = 0;  ///< proto::CommandStatus, or k_outcome_unreported
+    std::string _origin{};
+    std::vector<std::byte> _payload{};
+    friend auto operator==(const command_result&, const command_result&) -> bool = default;
+};
 
 struct server_record {
     std::uint64_t _server_id = 0;
@@ -212,7 +260,13 @@ struct server_record {
     // enrollment
     std::optional<transport_key_record> _transport_key{};
     std::map<std::uint8_t, cert_request_record> _pending_certs{};
-    std::map<std::uint8_t, std::vector<std::byte>> _certificates;  ///< slot -> DER chain
+    std::map<std::uint8_t, std::vector<std::byte>> _certificates{};  ///< slot -> DER chain
+    // outbox
+    std::uint64_t _command_seq = 0;  ///< the last sequence number recorded
+    std::map<std::uint64_t, outbox_command> _commands{};
+    std::map<std::string, outbox_frame> _frames{};
+    std::deque<command_result> _outcomes{};
+    std::set<std::uint16_t> _accepted_keys{};  ///< controller keys hull has accepted
 
     friend auto operator==(const server_record&, const server_record&) -> bool = default;
 };
@@ -257,10 +311,35 @@ struct set_expected_command {
     std::uint64_t _server_id = 0;
     expected_state _expected{};
 };
+/// Records a command; the result's `_seq` is its sequence number.
+struct record_command_command {
+    std::uint64_t _server_id = 0;
+    std::uint16_t _type = 0;
+    std::vector<std::byte> _body{};
+    std::string _origin{};
+};
+/// The signed envelope of a recorded command.
+struct store_envelope_command {
+    std::uint64_t _server_id = 0;
+    std::uint64_t _seq = 0;
+    std::uint16_t _key_id = 0;
+    std::vector<std::byte> _envelope{};
+};
+/// A signed frame; replaces an older version under the same key.
+struct store_frame_command {
+    std::uint64_t _server_id = 0;
+    std::string _key{};
+    std::uint16_t _type = 0;
+    std::uint64_t _version = 0;
+    std::uint16_t _key_id = 0;
+    std::vector<std::byte> _payload{};
+};
 
-using server_command = std::variant<register_server_command, link_up_command, link_down_command,
-                                    submit_reports_command, declare_lost_command, reinstate_command,
-                                    record_certificate_command, set_expected_command>;
+using server_command =
+    std::variant<register_server_command, link_up_command, link_down_command,
+                 submit_reports_command, declare_lost_command, reinstate_command,
+                 record_certificate_command, set_expected_command, record_command_command,
+                 store_envelope_command, store_frame_command>;
 
 enum class server_group_status : std::uint8_t {
     ok,
@@ -268,10 +347,13 @@ enum class server_group_status : std::uint8_t {
     unknown_server,  ///< nobody registered this server
     wrong_server,    ///< a report names another server
     lost,            ///< the server was declared lost; reinstate it first
-    stale,           ///< an answer to a request that is no longer pending
+    stale,           ///< an answer to a request that is no longer pending, an
+                     ///< envelope for a command already signed or closed, an
+                     ///< older frame
+    mismatch,        ///< an envelope that is not the recorded command
 };
 inline constexpr std::uint8_t k_max_server_group_status =
-    static_cast<std::uint8_t>(server_group_status::stale);
+    static_cast<std::uint8_t>(server_group_status::mismatch);
 
 struct server_group_result {
     server_group_status _status = server_group_status::ok;
@@ -281,12 +363,13 @@ struct server_group_result {
     std::uint32_t _accepted = 0;    ///< reports newly recorded
     std::uint32_t _duplicates = 0;  ///< reports already recorded
     std::uint32_t _findings = 0;    ///< after an inventory: differences found
+    std::uint64_t _seq = 0;         ///< record_command: the command's sequence number
     friend auto operator==(const server_group_result&, const server_group_result&)
         -> bool = default;
 };
 
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 1;
+inline constexpr std::uint8_t k_server_snapshot_version = 2;
 
 namespace detail {
 
@@ -376,6 +459,13 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             } else if constexpr (std::is_same_v<T, set_expected_command>) {
                 w.u64(v._server_id);
                 detail::write_expected(w, v._expected);
+            } else if constexpr (std::is_same_v<T, record_command_command>) {
+                w.u64(v._server_id).u16(v._type).bytes(v._body).str(v._origin);
+            } else if constexpr (std::is_same_v<T, store_envelope_command>) {
+                w.u64(v._server_id).u64(v._seq).u16(v._key_id).bytes(v._envelope);
+            } else if constexpr (std::is_same_v<T, store_frame_command>) {
+                w.u64(v._server_id).str(v._key).u16(v._type).u64(v._version).u16(v._key_id);
+                w.bytes(v._payload);
             }
         },
         c);
@@ -455,6 +545,35 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             out = std::move(c);
             break;
         }
+        case 8: {
+            record_command_command c;
+            c._server_id = r.u64();
+            c._type = r.u16();
+            c._body = r.bytes();
+            c._origin = r.str();
+            out = std::move(c);
+            break;
+        }
+        case 9: {
+            store_envelope_command c;
+            c._server_id = r.u64();
+            c._seq = r.u64();
+            c._key_id = r.u16();
+            c._envelope = r.bytes();
+            out = std::move(c);
+            break;
+        }
+        case 10: {
+            store_frame_command c;
+            c._server_id = r.u64();
+            c._key = r.str();
+            c._type = r.u16();
+            c._version = r.u64();
+            c._key_id = r.u16();
+            c._payload = r.bytes();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown server command");
     }
@@ -468,7 +587,8 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
         .u64(r._acked_seq)
         .u32(r._accepted)
         .u32(r._duplicates)
-        .u32(r._findings);
+        .u32(r._findings)
+        .u64(r._seq);
     return w.take();
 }
 
@@ -481,6 +601,7 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
     out._accepted = r.u32();
     out._duplicates = r.u32();
     out._findings = r.u32();
+    out._seq = r.u64();
     r.expect_end("server group result");
     return out;
 }
@@ -538,6 +659,23 @@ public:
             w.u32(static_cast<std::uint32_t>(s._certificates.size()));
             for (const auto& [slot, chain] : s._certificates) {
                 w.u8(slot).bytes(chain);
+            }
+            w.u64(s._command_seq).u32(static_cast<std::uint32_t>(s._commands.size()));
+            for (const auto& [seq, c] : s._commands) {
+                w.u64(seq).u16(c._type).bytes(c._body).str(c._origin).u16(c._key_id);
+                w.bytes(c._envelope);
+            }
+            w.u32(static_cast<std::uint32_t>(s._frames.size()));
+            for (const auto& [key, f] : s._frames) {
+                w.str(key).u16(f._type).u64(f._version).u16(f._key_id).bytes(f._payload);
+            }
+            w.u32(static_cast<std::uint32_t>(s._outcomes.size()));
+            for (const auto& o : s._outcomes) {
+                w.u64(o._seq).u16(o._type).u16(o._status).str(o._origin).bytes(o._payload);
+            }
+            w.u32(static_cast<std::uint32_t>(s._accepted_keys.size()));
+            for (const auto k : s._accepted_keys) {
+                w.u16(k);
             }
         }
         return w.take();
@@ -597,6 +735,38 @@ public:
             for (auto m = r.count(5); m > 0; --m) {
                 const auto slot = r.u8();
                 s._certificates[slot] = r.bytes();
+            }
+            s._command_seq = r.u64();
+            for (auto m = r.count(24); m > 0; --m) {
+                const auto seq = r.u64();
+                outbox_command c;
+                c._type = r.u16();
+                c._body = r.bytes();
+                c._origin = r.str();
+                c._key_id = r.u16();
+                c._envelope = r.bytes();
+                s._commands[seq] = std::move(c);
+            }
+            for (auto m = r.count(24); m > 0; --m) {
+                auto key = r.str();
+                outbox_frame f;
+                f._type = r.u16();
+                f._version = r.u64();
+                f._key_id = r.u16();
+                f._payload = r.bytes();
+                s._frames[std::move(key)] = std::move(f);
+            }
+            for (auto m = r.count(20); m > 0; --m) {
+                command_result o;
+                o._seq = r.u64();
+                o._type = r.u16();
+                o._status = r.u16();
+                o._origin = r.str();
+                o._payload = r.bytes();
+                s._outcomes.push_back(std::move(o));
+            }
+            for (auto m = r.count(2); m > 0; --m) {
+                s._accepted_keys.insert(r.u16());
             }
             const auto id = s._server_id;
             servers.emplace(id, std::move(s));
@@ -742,7 +912,27 @@ private:
             s._reports.clear();
             s._findings = reconcile(s._expected, *inv);
             out._findings = static_cast<std::uint32_t>(s._findings.size());
+            // hull ran every signed command up to last_command_seq; one
+            // whose outcome never came (helm restarted) is closed here.
+            while (!s._commands.empty() && s._commands.begin()->first <= inv->last_command_seq &&
+                   !s._commands.begin()->second._envelope.empty()) {
+                auto node = s._commands.extract(s._commands.begin());
+                close_command(s, node.key(), node.mapped(), k_outcome_unreported, {});
+            }
             return;
+        }
+        if (const auto* o = std::get_if<p::CommandOutcome>(&rep.body)) {
+            if (const auto it = s._commands.find(o->in_reply_to);
+                it != s._commands.end() && !it->second._envelope.empty()) {
+                const auto st = o->status;
+                if (st != p::CommandStatus::bad_signature && st != p::CommandStatus::malformed &&
+                    st != p::CommandStatus::wrong_server) {
+                    s._accepted_keys.insert(it->second._key_id);
+                }
+                auto node = s._commands.extract(it);
+                close_command(s, node.key(), node.mapped(), static_cast<std::uint16_t>(st),
+                              o->payload);
+            }
         }
         if (const auto* e = std::get_if<p::Enrollment>(&rep.body)) {
             s._transport_key = transport_key_record{._kem = e->kem, ._key = e->transport_key};
@@ -816,6 +1006,91 @@ private:
             }
         }
         return {._findings = static_cast<std::uint32_t>(s->_findings.size())};
+    }
+
+    static auto close_command(server_record& s, std::uint64_t seq, const outbox_command& c,
+                              std::uint16_t status, const std::vector<std::byte>& payload) -> void {
+        s._outcomes.push_back(command_result{._seq = seq,
+                                             ._type = c._type,
+                                             ._status = status,
+                                             ._origin = c._origin,
+                                             ._payload = payload});
+        while (s._outcomes.size() > k_max_outcomes) {
+            s._outcomes.pop_front();
+        }
+    }
+
+    auto apply_one(const record_command_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        if (s->_status == server_status::lost) {
+            return {._status = server_group_status::lost};
+        }
+        if (c._type == 0 || c._body.size() > ak::helm::mailbox::max_body) {
+            return {._status = server_group_status::invalid};
+        }
+        // Requirement 5.5: never below what hull already ran.
+        const auto seq = std::max(s->_command_seq, s->_reported_command_seq) + 1;
+        s->_command_seq = seq;
+        s->_commands[seq] =
+            outbox_command{._type = c._type, ._body = c._body, ._origin = c._origin};
+        return {._seq = seq};
+    }
+
+    auto apply_one(const store_envelope_command& c) -> server_group_result {
+        namespace mb = ak::helm::mailbox;
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        const auto it = s->_commands.find(c._seq);
+        if (it == s->_commands.end()) {
+            return {._status = server_group_status::stale};  // closed, or never recorded
+        }
+        if (!it->second._envelope.empty()) {
+            // Signed already (another leader got there first). Ed25519 is
+            // deterministic, so the same key gives the same bytes.
+            return {._status = it->second._envelope == c._envelope ? server_group_status::ok
+                                                                   : server_group_status::stale,
+                    ._seq = c._seq};
+        }
+        // The envelope must be exactly the recorded command: this server,
+        // this sequence number, type, key and body.
+        const auto env = ak::proto::decode_envelope(c._envelope);
+        if (!env || env->server_id != c._server_id || env->key_id != c._key_id) {
+            return {._status = server_group_status::mismatch};
+        }
+        const auto msg = mb::decode(env->slot);
+        if (!msg || msg->header.seq != c._seq || msg->header.server_id != c._server_id ||
+            msg->header.key_id != c._key_id ||
+            static_cast<std::uint16_t>(msg->header.type) != it->second._type ||
+            !std::ranges::equal(msg->body_bytes(), it->second._body)) {
+            return {._status = server_group_status::mismatch};
+        }
+        it->second._key_id = c._key_id;
+        it->second._envelope = c._envelope;
+        return {._seq = c._seq};
+    }
+
+    auto apply_one(const store_frame_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        if (c._key.empty() || c._payload.empty() || c._version == 0) {
+            return {._status = server_group_status::invalid};
+        }
+        auto& f = s->_frames[c._key];
+        if (f._version >= c._version) {
+            return {._status = f._version == c._version && f._payload == c._payload
+                                   ? server_group_status::ok
+                                   : server_group_status::stale};
+        }
+        f = outbox_frame{
+            ._type = c._type, ._version = c._version, ._key_id = c._key_id, ._payload = c._payload};
+        return {};
     }
 
     auto find(std::uint64_t id) -> server_record* {

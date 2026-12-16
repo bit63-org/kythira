@@ -47,6 +47,8 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_enrollment.hpp` | storage-role certificates (hold, khold, initiator) issued by the storage CA from what the server group registered, never from what a request asks for | 5 |
 | `include/kythira/ec2/ec2_sim_fleet.hpp` | simulated helms and hulls over the real link codecs, with link, report and command faults | 5 |
 | `tests/ec2_fleet_test.cpp`, `tests/ec2_link_listener_test.cpp` | the server group, sessions, signed envelopes on the hull model, the seeded exactly-once property test, enrollment; the listener end to end over TLS | 5 |
+| `include/kythira/ec2/ec2_signer.hpp` | the signing key table (add, sign with, retire; rotation waits for every server's acceptance), signers over KMS or the virtual HSM (the private key never enters the module; every signature is checked against the table), envelope and frame signing, and `sign_pending`, which signs recorded outbox commands in order | 6 |
+| `tests/ec2_signer_test.cpp`, `tests/ec2_fleet_test_support.hpp` | the key table, signers, outbox rules, forgery by a fleet node, rotation, and a property test for sequence holes and reuse; the in-process server group both fleet tests share | 6 |
 | `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
 
 ## Upgrading the authorization reference

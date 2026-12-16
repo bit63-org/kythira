@@ -175,6 +175,11 @@ public:
         _fail_next[type] = status;
     }
     auto drop_next_reports(std::size_t n) -> void { _drop_next = n; }
+    /// The operator reconfigures the controller keys hull accepts
+    /// (rotation, Requirement 6.2).
+    auto set_controller_keys(std::map<std::uint16_t, ed25519_public> keys) -> void {
+        _keys = std::move(keys);
+    }
     auto partition(std::int64_t now_ms) -> void { disconnect(now_ms); }
     auto heal(fleet_backend& backend, std::int64_t now_ms) -> void { connect(backend, now_ms); }
     /// A new helm boot: report sequence restarts, unacknowledged reports
