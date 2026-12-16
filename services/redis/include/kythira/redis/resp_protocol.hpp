@@ -226,9 +226,12 @@ public:
 
 private:
     // Inline command: a single line of whitespace-separated words. Only used
-    // by hand-written probes; quoting is intentionally not supported.
+    // by hand-written probes and by a Redis replica's keepalive, a bare
+    // "\n" it sends its primary while it loads a sync; as in Redis, LF
+    // alone ends an inline line, and an empty one is no command. Quoting
+    // is intentionally not supported.
     auto parse_inline() -> std::optional<resp_command> {
-        auto line = read_line("too big inline request");
+        auto line = read_line("too big inline request", true);
         if (!line.has_value()) {
             return std::nullopt;
         }
@@ -253,7 +256,7 @@ private:
     // Take one CRLF-terminated line off the front of the buffer, without the
     // terminator, or return nullopt if it is not complete yet. The search
     // resumes at `_scan`, so an incomplete line is never rescanned.
-    auto read_line(const char* too_long) -> std::optional<std::string> {
+    auto read_line(const char* too_long, bool bare_lf = false) -> std::optional<std::string> {
         auto from = std::max(_scan, _consumed);
         auto nl = _buffer.find('\n', from);
         if (nl == std::string::npos) {
@@ -263,13 +266,15 @@ private:
             }
             return std::nullopt;
         }
-        if (nl == _consumed || _buffer[nl - 1] != '\r') {
+        const bool crlf = nl != _consumed && _buffer[nl - 1] == '\r';
+        if (!crlf && !bare_lf) {
             throw resp_protocol_error("expected CRLF line terminator");
         }
-        if (nl - 1 - _consumed > _limits._max_line_len) {
+        const auto end = crlf ? nl - 1 : nl;
+        if (end - _consumed > _limits._max_line_len) {
             throw resp_protocol_error(too_long);
         }
-        std::string line = _buffer.substr(_consumed, nl - 1 - _consumed);
+        std::string line = _buffer.substr(_consumed, end - _consumed);
         _pending_raw += nl + 1 - _consumed;
         _consumed = nl + 1;
         _scan = _consumed;
