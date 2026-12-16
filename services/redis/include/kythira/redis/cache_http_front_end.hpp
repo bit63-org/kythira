@@ -52,6 +52,7 @@
 
 #include <raft/asio_listeners.hpp>
 #include <kythira/redis/cache_chunk_store.hpp>
+#include <raft/beast_deadline.hpp>
 #include <raft/bounded_resolver.hpp>
 #include <kythira/redis/cache_http_auth.hpp>
 #include <kythira/redis/cache_kv_state_machine.hpp>
@@ -436,17 +437,7 @@ inline auto dial(asio::io_context& ioc, beast::tcp_stream& up, const std::string
             ec = asio::error::host_not_found;
             continue;
         }
-        std::vector<asio::ip::tcp::endpoint> endpoints;
-        endpoints.reserve(addresses->size());
-        for (const auto& a : *addresses) {
-            asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
-            }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            endpoints.push_back(ep);
-        }
+        const auto endpoints = kythira::beast_deadline::endpoints_of(*addresses);
         up.expires_after(connect_timeout);
         ec = drive(ioc, [&](auto h) { up.async_connect(endpoints, std::move(h)); });
         if (!ec) {

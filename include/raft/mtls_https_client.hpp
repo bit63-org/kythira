@@ -52,9 +52,7 @@
 /// learns of a request that may have arrived, as on any connection.
 
 #include <raft/beast_deadline.hpp>
-#include <raft/bounded_resolver.hpp>
 
-#include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
@@ -630,14 +628,8 @@ private:
             }
             c->stream.set_verify_callback(ssl::host_name_verification(e.host));
         }
-        const auto dialled_at = std::chrono::steady_clock::now();
-        const auto endpoints = resolve(e);
-        if (!endpoints) {
-            return nullptr;
-        }
-        c->lowest().expires_after(remaining(start));
-        if (run(c->ioc, [&](auto h) { c->lowest().async_connect(*endpoints, std::move(h)); })) {
-            kythira::net_resolve::mark_unreachable(e.host, e.port, SOCK_STREAM, dialled_at);
+        if (kythira::beast_deadline::dial_until(c->ioc, c->lowest(), e.host, e.port,
+                                                start + _config.timeout)) {
             return nullptr;
         }
         set_no_delay(c->lowest().socket());
@@ -983,32 +975,6 @@ private:
 
     [[nodiscard]] static auto parse(std::string_view url) -> std::optional<endpoint> {
         return parse_base_url(url);
-    }
-
-    /// `e`'s addresses within the exchange's timeout, from the bounded
-    /// resolver, or nothing when none came in time.
-    [[nodiscard]] auto resolve(const endpoint& e) const
-        -> std::optional<std::vector<boost::asio::ip::tcp::endpoint>> {
-        auto addresses =
-            kythira::net_resolve::resolve(e.host, e.port, SOCK_STREAM, _config.timeout);
-        if (!addresses || addresses->empty()) {
-            return std::nullopt;
-        }
-        std::vector<boost::asio::ip::tcp::endpoint> out;
-        out.reserve(addresses->size());
-        for (const auto& a : *addresses) {
-            boost::asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
-            }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            out.push_back(ep);
-        }
-        if (out.empty()) {
-            return std::nullopt;
-        }
-        return out;
     }
 
     /// What is left of the exchange's timeout since `start`, the

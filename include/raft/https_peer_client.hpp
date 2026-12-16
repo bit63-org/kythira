@@ -17,9 +17,6 @@
 /// timeout, bad certificate, unparseable response) is nullopt: the callers
 /// treat a peer they cannot reach as unavailable.
 
-#include <raft/bounded_resolver.hpp>
-
-#include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
@@ -33,12 +30,10 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
 #include <utility>
 #include <vector>
 
@@ -181,32 +176,13 @@ private:
     /// Asio's bare getaddrinfo() per call: under rootless Podman
     /// aardvark-dns can stall every lookup on the network for tens of
     /// seconds, and each forwarded write would wait it out
-    /// (bounded_resolver.hpp). The resolver answers from its last lookup at
-    /// once, and a failed dial tells it the address went stale.
+    /// (bounded_resolver.hpp). The lookup and the dial share the
+    /// exchange's timeout, which the stream's deadline then carries
+    /// through the handshake, write and read (beast_deadline::dial_until).
     [[nodiscard]] auto connect(boost::asio::io_context& ioc, boost::beast::tcp_stream& stream,
                                const std::string& host, const std::string& port) const -> bool {
-        const auto dialled_at = std::chrono::steady_clock::now();
-        const auto addresses = net_resolve::resolve(host, port, SOCK_STREAM, _config._timeout);
-        if (!addresses || addresses->empty()) {
-            return false;
-        }
-        std::vector<boost::asio::ip::tcp::endpoint> endpoints;
-        endpoints.reserve(addresses->size());
-        for (const auto& a : *addresses) {
-            boost::asio::ip::tcp::endpoint ep;
-            if (a.len > ep.capacity()) {
-                continue;
-            }
-            std::memcpy(ep.data(), &a.addr, a.len);
-            ep.resize(a.len);
-            endpoints.push_back(ep);
-        }
-        if (beast_deadline::run(ioc,
-                                [&](auto h) { stream.async_connect(endpoints, std::move(h)); })) {
-            net_resolve::mark_unreachable(host, port, SOCK_STREAM, dialled_at);
-            return false;
-        }
-        return true;
+        return !beast_deadline::dial_until(ioc, stream, host, port,
+                                           std::chrono::steady_clock::now() + _config._timeout);
     }
 
     template<typename Request>
@@ -215,7 +191,6 @@ private:
         -> std::optional<peer_response> {
         boost::asio::io_context ioc;
         boost::beast::tcp_stream stream(ioc);
-        stream.expires_after(_config._timeout);
         if (!connect(ioc, stream, host, port)) {
             return std::nullopt;
         }
@@ -248,7 +223,6 @@ private:
         }
         stream.set_verify_callback(ssl::host_name_verification(host));
         auto& lowest = boost::beast::get_lowest_layer(stream);
-        lowest.expires_after(_config._timeout);
         if (!connect(ioc, lowest, host, port)) {
             return std::nullopt;
         }
