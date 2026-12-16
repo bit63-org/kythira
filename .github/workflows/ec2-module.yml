@@ -42,6 +42,7 @@ on:
       - "scripts/tests/test_check_module_boundaries.py"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_ec2_defconfig"
+      - "vcpkg-overlays/antikythera-proto/**"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/ec2-module.yml"
@@ -57,6 +58,7 @@ on:
       - "scripts/tests/test_check_module_boundaries.py"
       - "configs/ci_full_defconfig"
       - "configs/ci_no_ec2_defconfig"
+      - "vcpkg-overlays/antikythera-proto/**"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/ec2-module.yml"
@@ -195,7 +197,10 @@ jobs:
             -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
 
       # Every test labelled ec2, built by name. The list comes from ctest, so
-      # a new test joins without an edit here.
+      # a new test joins without an edit here. Clang 18 has no
+      # std::expected, so the module's fleet-link tests (KYTHIRA_EC2_FLEET:
+      # the vectors test, signing, the fleet layer) are not configured here;
+      # ci.yml's g++-14 x64 and g++-13 arm64 legs build and run them.
       # Build & Test (clang++-18, x64) in ci.yml builds this same
       # configuration (ci_full_defconfig, clang++-18, Release) on every push
       # and pull request, and runs every test it does not label slow,

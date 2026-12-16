@@ -953,17 +953,38 @@ endif()
 kythira_kconfig_require(SNS KYTHIRA_BUILD_SNS "OpenSSL and Boost")
 # ec2-compatible-api spec: the services/ec2/ module (an Amazon EC2-compatible
 # compute API, antikythera's controller). Off unless CONFIG_EC2=y, like every
-# new module; needs OpenSSL (SigV4, the link's TLS) and Boost (the Beast front
-# end). Entered with add_subdirectory(services/ec2) below, after tests/.
+# new module; needs OpenSSL (SigV4, the link's TLS), Boost (the Beast front
+# end) and antikythera's wire formats from the antikythera-proto overlay port
+# (proto::ec2_id for every ID it renders). Unlike khold it builds on every
+# toolchain: the parts that need std::expected (antikythera's link codecs, so
+# the vectors test, signing and the fleet layer) are switched on inside
+# services/ec2/ by KYTHIRA_EC2_FLEET, set here from the same probe khold
+# uses. Entered with add_subdirectory(services/ec2) below, after tests/.
 kythira_kconfig_gate(EC2)
 set(KYTHIRA_BUILD_EC2 FALSE)
+set(KYTHIRA_EC2_FLEET FALSE)
 if(_KYTHIRA_GATE_EC2 AND DEFINED KCONFIG_EC2 AND OpenSSL_FOUND AND Boost_FOUND)
-    set(KYTHIRA_BUILD_EC2 TRUE)
-    message(STATUS "EC2 module enabled (services/ec2/, .kiro/specs/ec2-compatible-api/)")
-else()
-    message(STATUS "EC2 module disabled (CONFIG_EC2=n, or OpenSSL/Boost not found)")
+    find_package(antikythera-proto CONFIG QUIET)
 endif()
-kythira_kconfig_require(EC2 KYTHIRA_BUILD_EC2 "OpenSSL and Boost")
+if(_KYTHIRA_GATE_EC2 AND DEFINED KCONFIG_EC2 AND OpenSSL_FOUND AND Boost_FOUND
+   AND antikythera-proto_FOUND)
+    set(KYTHIRA_BUILD_EC2 TRUE)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles(
+        "#include <expected>\nint main() { std::expected<int, int> e{1}; return *e - 1; }"
+        KYTHIRA_HAS_STD_EXPECTED)
+    if(KYTHIRA_HAS_STD_EXPECTED)
+        set(KYTHIRA_EC2_FLEET TRUE)
+        message(STATUS "EC2 module enabled (services/ec2/, .kiro/specs/ec2-compatible-api/)")
+    else()
+        message(STATUS "EC2 module enabled without its fleet link: ${CMAKE_CXX_COMPILER_ID} "
+                       "${CMAKE_CXX_COMPILER_VERSION} does not provide std::expected, which "
+                       "antikythera's link codecs need")
+    endif()
+else()
+    message(STATUS "EC2 module disabled (CONFIG_EC2=n, or OpenSSL/Boost/antikythera-proto not found)")
+endif()
+kythira_kconfig_require(EC2 KYTHIRA_BUILD_EC2 "OpenSSL, Boost and the antikythera-proto overlay port")
 
 # metal-host-lifecycle spec: the services/metal/ module (the bare-metal host
 # registry, enrollment and the LAN-side boot layer). Off unless
@@ -2796,6 +2817,13 @@ file(GLOB_RECURSE TIDY_SOURCES
 # (services/khold/README.md).
 if(NOT KYTHIRA_BUILD_KHOLD)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX "/services/khold/")
+endif()
+# The same holds for the EC2 sources that use antikythera's link codecs
+# (KYTHIRA_EC2_FLEET, services/ec2/README.md "Toolchains"); the rest of the
+# module is analysed as usual.
+if(NOT KYTHIRA_EC2_FLEET)
+    list(FILTER TIDY_SOURCES EXCLUDE REGEX
+        "/services/ec2/tests/ec2_proto_vectors_test\\.cpp$")
 endif()
 list(SORT TIDY_SOURCES)
 

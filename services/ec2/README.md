@@ -38,6 +38,9 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_region.hpp` | the region, its zones and the instance-type catalog (Kythira types, AWS aliases), and DescribeRegions, DescribeAvailabilityZones and DescribeInstanceTypes | 4 |
 | `include/kythira/ec2/ec2_codec.hpp` | the byte codec of the module's Raft commands and snapshots | 4 |
 | `tests/ec2_catalog_test.cpp`, `tests/ec2_describe_test.cpp` | the catalog with its property tests (no ID reuse across leader changes and splits; a retried token returns its first result); tags, filters, paging and the three describes | 4 |
+| `include/kythira/ec2/ec2_ids.hpp` | EC2 IDs rendered from and parsed back to the catalog's 64-bit IDs through antikythera's `proto::ec2_id`, and each kind's `InvalidXxxID.Malformed` code | 4 |
+| `include/kythira/ec2/ec2_ed25519.hpp` | pure Ed25519 through OpenSSL: a signing key from a raw secret, verification under a raw public key | 1, 6 |
+| `tests/ec2_ids_test.cpp`, `tests/ec2_proto_vectors_test.cpp` | IDs through `proto::ec2_id`; antikythera's signing vectors (every frame the controller signs) reproduced byte for byte through the overlay port | 1, 4 |
 | `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
 
 ## Upgrading the authorization reference
@@ -56,8 +59,20 @@ condition key that changed.
 |---|---|
 | `kythira_core_headers` | the public headers; `aws_ec2_protocol.hpp` (the EC2 query codec, task 2) over `aws_query_protocol.hpp`; later SigV4, the authorizer and the multi-raft host |
 | `aws_request_authorizer.hpp`, `sigv4_verifier.hpp`, `static_key_authorizer.hpp` | authentication and authorization in the front end (task 3) |
-| `OpenSSL::Crypto` | SigV4, request ids, the link's TLS |
+| `OpenSSL::Crypto` | SigV4, request ids, the link's TLS, Ed25519 |
+| `antikythera::proto` (overlay port `vcpkg-overlays/antikythera-proto`) | `proto::ec2_id` for every rendered ID; the link framing, envelopes, reports and the frames the controller signs; helm's mailbox slot codec, compiled here as `kythira_ec2_ak_mailbox` |
 | `cmake/kythira_test_helpers.cmake` | `kythira_scale_test_timeouts()` |
+
+## Toolchains
+
+The module builds wherever kythira does. antikythera's link codecs and
+helm's mailbox codec need `std::expected` (GCC 13+, Clang 19+ over
+libstdc++), so the parts that use them (the vectors test, and the signing,
+fleet and volume-master code of tasks 5, 6 and 9) build only where the top
+level sets `KYTHIRA_EC2_FLEET`; Clang 18 builds (the clang legs and
+clang-tidy) leave them out with a status line. `kythira_ec2_fleet` is the
+target those parts link. The g++-14 x64 and g++-13 arm64 legs of ci.yml run
+them.
 
 ## What a split into its own repository would still need
 

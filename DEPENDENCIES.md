@@ -70,17 +70,20 @@ This document lists the dependencies required to build and use the network simul
   `vcpkg-overlays/libcoap`, a copy of that registry's port plus a patch for an upstream
   release-build regression in its certificate callback (see that directory's README).
 
-#### antikythera-proto (Apache-2.0) — khold module
-- **Status**: Default vcpkg dependency; used only when `CONFIG_KHOLD=y`
+#### antikythera-proto (Apache-2.0) — khold and EC2 modules
+- **Status**: Default vcpkg dependency; used only when `CONFIG_KHOLD=y` or `CONFIG_EC2=y`
 - **Purpose**: antikythera's header-only wire formats (hold wire versions 1 and 2,
-  `VolumeLayout`, reports, signing test vectors), which the khold block service
-  (`services/khold/`, `.kiro/specs/khold-block-service/` Requirement 1.4) speaks with
+  `VolumeLayout`, reports, the link, envelopes and controller frames, `ec2_id`,
+  signing test vectors) and helm's mailbox slot codec, which the khold block service
+  (`services/khold/`, `.kiro/specs/khold-block-service/` Requirement 1.4) and the EC2
+  controller (`services/ec2/`, `.kiro/specs/ec2-compatible-api/` task 1) speak with
   oar-blk and helm. Exported as `antikythera::proto`.
 - **Notes**: Supplied by `vcpkg-overlays/antikythera-proto`, which fetches
   `bit63-org/antikythera` at a pinned commit with `vcpkg_from_git` and installs
-  `src/proto/*.hpp` plus `src/common/{wire,crc32c}.hpp`; nothing is compiled. The
-  headers need `std::expected` (GCC 13+, Clang 19+ over libstdc++), so khold is skipped
-  on Clang 18 builds (see the port's README).
+  `src/proto/*.hpp`, `src/common/{wire,crc32c}.hpp` and `src/helm/mailbox.hpp`;
+  nothing is compiled. Most headers need `std::expected` (GCC 13+, Clang 19+ over
+  libstdc++), so khold, and EC2's fleet-link parts, are skipped on Clang 18 builds
+  (see the port's README).
 
 ## Optional Dependencies
 
