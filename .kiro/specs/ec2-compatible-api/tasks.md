@@ -158,7 +158,7 @@ is one PR unless noted.
     the backend by `KYTHIRA_EC2_BACKEND` waits for `ec2_node` to serve
     (task 4's remainder).
 
-- [ ] 6. Signing and outboxes
+- [x] 6. Signing and outboxes
   - Ed25519 through Kythira KMS (`ECC_NIST_EDWARDS25519`) or the virtual
     HSM; the signing key table, `key_id`s and a rotation procedure
   - Per-server sequence numbers committed with the recorded command
@@ -169,6 +169,20 @@ is one PR unless noted.
     with no KMS rights can relay but never produce an accepted command;
     no sequence hole or reuse under injected leader changes
   - _Requirements: 5.5, 6.1-6.4_
+  - Done (December 16, 2026): `ec2_signer.hpp` (key table, rotation,
+    `remote_signer` for KMS and the HSM, `sign_envelope`, `sign_frame`,
+    `sign_pending`) and the outbox in the server group
+    (`record_command`, `store_envelope`, `store_frame`, outcomes), tested
+    by `ec2_signer_test`. Every signature a backend returns is verified
+    against the key table before it is committed. Retirement waits for
+    every server not lost to have accepted a command signed by the new
+    key (`_accepted_keys`, from command outcomes). Envelopes go out in
+    sequence order and stop at the first unsigned command, since hull
+    treats a lower number after a higher one as stale. Kythira KMS has
+    no `ECC_NIST_EDWARDS25519` signing yet (its model lists the key spec;
+    the HSM module has Ed25519), so `ec2_node` wires `remote_signer` to
+    the HSM until the KMS module adds it; wiring waits for `ec2_node` to
+    serve (task 4's remainder).
 
 - [ ] 7. Workflows and placement
   - Workflow records, the leader-side worker, idempotent steps,

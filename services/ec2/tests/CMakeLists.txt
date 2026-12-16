@@ -121,6 +121,13 @@ if(KYTHIRA_EC2_FLEET)
     else()
         message(STATUS "ec2_fleet_test, ec2_link_listener_test: skipped (needs certificate_authority)")
     endif()
+
+    # Task 6, Requirements 5.5 and 6.1-6.4: the signing key table and
+    # rotation, KMS / HSM signers checked against the table, the outbox
+    # (sequence numbers, envelopes, frames, outcomes) and a property test
+    # for sequence holes and reuse under leader changes.
+    kythira_ec2_test(ec2_signer_test ec2_signer_test.cpp)
+    target_link_libraries(ec2_signer_test PRIVATE kythira_ec2_fleet)
 endif()
 
 kythira_scale_test_timeouts()

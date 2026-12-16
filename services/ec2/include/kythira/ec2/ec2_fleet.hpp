@@ -357,6 +357,28 @@ public:
                          ._payload = std::move(*payload)});
                 }
             }
+            // Frames are full snapshots: only the newest per key is kept,
+            // and a new version is a new record key, so it is sent again.
+            for (const auto& [key, f] : rec->_frames) {
+                out.push_back({._key = "frame/" + key + "/" + std::to_string(f._version),
+                               ._type = static_cast<ak::proto::RecordType>(f._type),
+                               ._payload = f._payload});
+            }
+            // Envelopes in sequence order, stopping at the first command not
+            // signed yet: hull runs a sequence number only above the last
+            // one it ran, so sending seq n+1 before n would make n stale.
+            // What hull already ran (the inventory says so) is not resent.
+            for (const auto& [seq, c] : rec->_commands) {
+                if (c._envelope.empty()) {
+                    break;
+                }
+                if (seq <= rec->_reported_command_seq) {
+                    continue;
+                }
+                out.push_back({._key = "env/" + std::to_string(seq),
+                               ._type = ak::proto::RecordType::envelope,
+                               ._payload = c._envelope});
+            }
         }
         if (_extra) {
             auto more = _extra(server);
