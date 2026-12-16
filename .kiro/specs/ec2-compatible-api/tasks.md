@@ -133,7 +133,7 @@ is one PR unless noted.
     CreateTags, DeleteTags and DescribeTags, which need the resource groups
     of tasks 10-13.
 
-- [ ] 5. Fleet layer, server records and the simulated backend
+- [x] 5. Fleet layer, server records and the simulated backend
   - Link server over core TLS (TLS 1.3, client certificates from Kythira's
     CA naming the `server_id`), antikythera link framing, `hello`,
     reports, acks after commit, `(boot_id, report_seq)` dedup
@@ -145,6 +145,18 @@ is one PR unless noted.
     codecs, run commands against a model of hull and the roles, and can
     fail commands, drop reports, lose and partition servers
   - _Requirements: 5.1-5.4, 5.6, 5.7, 15.7, 17.2_
+  - Done (December 16, 2026): `ec2_server_group.hpp`, `ec2_fleet.hpp`,
+    `ec2_link_listener.hpp`, `ec2_enrollment.hpp`, `ec2_sim_fleet.hpp`,
+    tested by `ec2_fleet_test` (with a 40-seed exactly-once property test)
+    and `ec2_link_listener_test`. Reports are accepted in sequence only: a
+    hole (a proposal that timed out, a report lost with its batch) closes
+    the link and helm replays everything unacknowledged, because acks are
+    cumulative. Loss is an operator decision (`declare_lost` /
+    `reinstate`); silence only makes a server unreachable. The hull model
+    runs VM, volume and network commands; the storage roles are modelled
+    by their enrollment only, until tasks 9 and 10 need more. Selecting
+    the backend by `KYTHIRA_EC2_BACKEND` waits for `ec2_node` to serve
+    (task 4's remainder).
 
 - [ ] 6. Signing and outboxes
   - Ed25519 through Kythira KMS (`ECC_NIST_EDWARDS25519`) or the virtual

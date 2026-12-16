@@ -1,0 +1,411 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file ec2_sim_fleet.hpp
+/// @brief The simulated backend: fake helms that speak the real link with
+///        antikythera's codecs, over a model of hull
+///        (`.kiro/specs/ec2-compatible-api/` task 5, Requirement 17.2).
+///
+/// A `sim_helm` does what helm does on the link:
+///
+/// - on every connection it sends `hello` (server_id, boot_id), then every
+///   report it has not seen acknowledged and a fresh `inventory`, in
+///   sequence order (a report older than one already committed would be
+///   dropped as a duplicate, so the order matters);
+/// - it forgets reports only when a `report_ack` covers them;
+/// - it runs `envelope`s against its hull model the way hull does: the slot
+///   must decode, name this server, be signed by a known controller key
+///   over bytes `[0x00, 0xC0)`, and carry a sequence above the last one
+///   accepted; then CREATE_VM, DESTROY_VM, CREATE_NETWORK, DELETE_NETWORK,
+///   CREATE_VOLUME and DELETE_VOLUME change the model, and every command
+///   gets a `command_outcome` report;
+/// - it keeps every other record it receives (role certificates, frames)
+///   for the test to inspect.
+///
+/// The test owns time and every fault (Requirement 17.2): `fail_next`
+/// makes hull refuse the next command of a type with a given status,
+/// `drop_next_reports` loses reports on the wire (helm still holds them and
+/// replays them on the next connection), `partition` cuts the link and
+/// `heal` restores it with the same boot, `reboot` starts a new helm boot
+/// (its unacknowledged reports are lost, as on real hardware), and `lose`
+/// takes the server away for good.
+///
+/// Each connection is a `link_session` on the fleet backend the test gives
+/// it, created as the listener would after verifying a certificate that
+/// names this server; `connect_as` lets a test present another server's
+/// certificate to check the hello rule.
+///
+/// Built only under `KYTHIRA_EC2_FLEET`.
+
+#include <kythira/ec2/ec2_ed25519.hpp>
+#include <kythira/ec2/ec2_fleet.hpp>
+
+#include "helm/mailbox.hpp"
+#include "proto/envelope.hpp"
+#include "proto/link.hpp"
+#include "proto/report.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace kythira::ec2 {
+
+/// The model of one server's hull.
+struct sim_hull {
+    std::uint16_t _cores_total = 64;
+    std::uint32_t _pages_1g_total = 256;
+    std::map<std::uint64_t, ak::proto::InventoryVm> _vms{};
+    std::map<std::uint64_t, ak::proto::InventoryVolume> _volumes;  ///< local volumes
+    std::map<std::uint32_t, std::uint64_t> _networks;              ///< vni -> map_version
+    std::uint64_t _last_command_seq = 0;
+    std::vector<std::uint64_t> _executed;  ///< sequence numbers run, in order
+
+    [[nodiscard]] auto cores_used() const -> std::uint32_t {
+        std::uint32_t n = 0;
+        for (const auto& [id, vm] : _vms) {
+            n += vm.vcpus;
+        }
+        return n;
+    }
+};
+
+class sim_helm {
+public:
+    sim_helm(std::uint64_t server_id, std::map<std::uint16_t, ed25519_public> controller_keys,
+             std::uint64_t seed = 1)
+        : _server{server_id}, _keys{std::move(controller_keys)}, _rng{seed ^ server_id} {
+        _boot = next_boot();
+    }
+
+    // ---- link --------------------------------------------------------------
+
+    /// Connects through `backend` as a fleet node would, after verifying a
+    /// certificate naming this server.
+    auto connect(fleet_backend& backend, std::int64_t now_ms) -> void {
+        connect_as(_server, backend, now_ms);
+    }
+
+    /// Connects presenting a certificate that names `cert_server`.
+    auto connect_as(std::uint64_t cert_server, fleet_backend& backend, std::int64_t now_ms)
+        -> void {
+        if (_lost) {
+            return;
+        }
+        disconnect(now_ms);
+        _session = std::make_unique<link_session>(cert_server, backend);
+        _decoder = ak::proto::RecordDecoder{};
+        _close_reason.clear();
+        std::vector<std::byte> bytes;
+        append(bytes, ak::proto::RecordType::hello,
+               *ak::proto::encode_hello({.server_id = _server, .boot_id = _boot}));
+        // Everything not acknowledged, then a fresh inventory, in sequence
+        // order.
+        queue(inventory_body());
+        for (const auto& [seq, payload] : _unacked) {
+            if (_drop_next > 0) {
+                --_drop_next;
+                continue;
+            }
+            append(bytes, ak::proto::RecordType::report, payload);
+        }
+        deliver(bytes, now_ms);
+    }
+
+    auto disconnect(std::int64_t now_ms) -> void {
+        if (_session) {
+            _session->closed(now_ms);
+            _session.reset();
+        }
+    }
+
+    [[nodiscard]] auto connected() const -> bool { return _session && _session->open(); }
+    [[nodiscard]] auto close_reason() const -> const std::string& { return _close_reason; }
+
+    /// Fetches what the fleet has for this server and sends any reports
+    /// queued since the last call.
+    auto pump(std::int64_t now_ms) -> void {
+        if (!connected()) {
+            return;
+        }
+        std::vector<std::byte> bytes;
+        for (const auto seq : _to_send) {
+            const auto it = _unacked.find(seq);
+            if (it == _unacked.end()) {
+                continue;
+            }
+            if (_drop_next > 0) {
+                --_drop_next;
+                continue;
+            }
+            append(bytes, ak::proto::RecordType::report, it->second);
+        }
+        _to_send.clear();
+        if (!bytes.empty()) {
+            deliver(bytes, now_ms);
+        }
+        if (connected()) {
+            take(_session->poll(now_ms), now_ms);
+        }
+    }
+
+    // ---- reports -----------------------------------------------------------
+
+    /// Queues a report helm would send; it goes out on the next pump.
+    auto report(ak::proto::ReportBody body) -> std::uint64_t { return queue(std::move(body)); }
+
+    [[nodiscard]] auto unacked() const -> std::size_t { return _unacked.size(); }
+    [[nodiscard]] auto acked() const -> std::uint64_t { return _acked; }
+    [[nodiscard]] auto boot_id() const -> std::uint64_t { return _boot; }
+    [[nodiscard]] auto server_id() const -> std::uint64_t { return _server; }
+
+    // ---- faults ------------------------------------------------------------
+
+    auto fail_next(ak::helm::mailbox::Type type, ak::proto::CommandStatus status) -> void {
+        _fail_next[type] = status;
+    }
+    auto drop_next_reports(std::size_t n) -> void { _drop_next = n; }
+    auto partition(std::int64_t now_ms) -> void { disconnect(now_ms); }
+    auto heal(fleet_backend& backend, std::int64_t now_ms) -> void { connect(backend, now_ms); }
+    /// A new helm boot: report sequence restarts, unacknowledged reports
+    /// are gone. hull keeps running, so its model stays.
+    auto reboot(std::int64_t now_ms) -> void {
+        disconnect(now_ms);
+        _boot = next_boot();
+        _next_seq = 1;
+        _unacked.clear();
+        _to_send.clear();
+        _acked = 0;
+    }
+    auto lose(std::int64_t now_ms) -> void {
+        disconnect(now_ms);
+        _lost = true;
+    }
+
+    // ---- inspection --------------------------------------------------------
+
+    [[nodiscard]] auto hull() -> sim_hull& { return _hull; }
+    [[nodiscard]] auto hull() const -> const sim_hull& { return _hull; }
+    [[nodiscard]] auto received() const -> const std::vector<ak::proto::Record>& {
+        return _received;
+    }
+    [[nodiscard]] auto outcomes() const -> const std::vector<ak::proto::CommandOutcome>& {
+        return _outcomes;
+    }
+
+private:
+    auto next_boot() -> std::uint64_t {
+        std::uint64_t b = 0;
+        while (b == 0) {
+            b = _rng();
+        }
+        return b;
+    }
+
+    auto inventory_body() const -> ak::proto::Inventory {
+        ak::proto::Inventory inv;
+        inv.boot_id = _boot;
+        inv.last_command_seq = _hull._last_command_seq;
+        inv.cores_total = _hull._cores_total;
+        const auto used = _hull.cores_used();
+        inv.cores_free =
+            static_cast<std::uint16_t>(used >= _hull._cores_total ? 0 : _hull._cores_total - used);
+        inv.pages_1g_total = _hull._pages_1g_total;
+        inv.pages_1g_free = _hull._pages_1g_total;
+        for (const auto& [id, vm] : _hull._vms) {
+            inv.vms.push_back(vm);
+        }
+        for (const auto& [id, v] : _hull._volumes) {
+            inv.volumes.push_back(v);
+        }
+        for (const auto& [vni, version] : _hull._networks) {
+            inv.networks.push_back({.vni = vni, .map_version = version});
+        }
+        return inv;
+    }
+
+    auto queue(ak::proto::ReportBody body) -> std::uint64_t {
+        const auto seq = _next_seq;
+        auto bytes = ak::proto::encode_report(
+            {.server_id = _server, .report_seq = seq, .body = std::move(body)});
+        if (!bytes) {
+            return 0;
+        }
+        ++_next_seq;
+        _unacked[seq] = std::move(*bytes);
+        _to_send.push_back(seq);
+        return seq;
+    }
+
+    static auto append(std::vector<std::byte>& out, ak::proto::RecordType type,
+                       std::span<const std::byte> payload) -> void {
+        auto framed = ak::proto::encode_record(type, payload);
+        out.insert(out.end(), framed->begin(), framed->end());
+    }
+
+    auto deliver(std::span<const std::byte> bytes, std::int64_t now_ms) -> void {
+        if (!_session) {
+            return;
+        }
+        // The hello path sent the inventory with the replay: drop it from
+        // the pending list so pump does not send it twice.
+        _to_send.clear();
+        take(_session->receive(bytes, now_ms), now_ms);
+    }
+
+    auto take(link_session::step s, std::int64_t now_ms) -> void {
+        if (!s._out.empty()) {
+            _decoder.feed(s._out);
+            for (;;) {
+                auto rec = _decoder.next();
+                if (!rec || !rec->has_value()) {
+                    break;
+                }
+                handle(**rec);
+            }
+        }
+        if (s._close) {
+            _close_reason = s._reason;
+            disconnect(now_ms);
+        }
+    }
+
+    auto handle(const ak::proto::Record& rec) -> void {
+        namespace p = ak::proto;
+        if (rec.type == p::RecordType::report_ack) {
+            const auto ack = p::decode_report_ack(rec.payload);
+            if (ack && ack->server_id == _server) {
+                _acked = std::max(_acked, ack->report_seq);
+                _unacked.erase(_unacked.begin(), _unacked.upper_bound(ack->report_seq));
+            }
+            return;
+        }
+        _received.push_back(rec);
+        if (rec.type == p::RecordType::envelope) {
+            run_envelope(rec.payload);
+        }
+    }
+
+    auto run_envelope(std::span<const std::byte> payload) -> void {
+        namespace p = ak::proto;
+        namespace mb = ak::helm::mailbox;
+        const auto env = p::decode_envelope(payload);
+        if (!env) {
+            return;  // helm drops what it cannot decode; nothing reaches hull
+        }
+        const auto msg = mb::decode(env->slot);
+        const auto seq = p::slot_seq(env->slot);
+        if (!msg) {
+            outcome(seq, 0, p::CommandStatus::malformed);
+            return;
+        }
+        const auto type = static_cast<std::uint16_t>(msg->header.type);
+        if (msg->header.server_id != _server) {
+            outcome(seq, type, p::CommandStatus::wrong_server);
+            return;
+        }
+        const auto key = _keys.find(msg->header.key_id);
+        const auto signed_bytes = std::span<const std::byte>{env->slot}.first(mb::signature_offset);
+        if (key == _keys.end() || !ed25519_verify(key->second, signed_bytes, msg->signature)) {
+            outcome(seq, type, p::CommandStatus::bad_signature);
+            return;
+        }
+        if (seq <= _hull._last_command_seq) {
+            outcome(seq, type, p::CommandStatus::stale_sequence);
+            return;
+        }
+        _hull._last_command_seq = seq;
+        _hull._executed.push_back(seq);
+        if (const auto f = _fail_next.find(msg->header.type); f != _fail_next.end()) {
+            const auto status = f->second;
+            _fail_next.erase(f);
+            outcome(seq, type, status);
+            return;
+        }
+        const auto body = mb::decode_body(*msg);
+        if (!body) {
+            outcome(seq, type, p::CommandStatus::malformed);
+            return;
+        }
+        outcome(seq, type, execute(*body));
+    }
+
+    auto execute(const ak::helm::mailbox::Body& body) -> ak::proto::CommandStatus {
+        namespace p = ak::proto;
+        namespace mb = ak::helm::mailbox;
+        if (const auto* c = std::get_if<mb::CreateVm>(&body)) {
+            if (_hull._vms.contains(c->vm_id)) {
+                return p::CommandStatus::conflict;
+            }
+            if (_hull.cores_used() + c->vcpus > _hull._cores_total) {
+                return p::CommandStatus::insufficient_resources;
+            }
+            _hull._vms[c->vm_id] = {
+                .vm_id = c->vm_id, .vcpus = c->vcpus, .memory_mib = c->memory_mib};
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::DestroyVm>(&body)) {
+            return _hull._vms.erase(c->vm_id) > 0 ? p::CommandStatus::ok
+                                                  : p::CommandStatus::unknown_vm;
+        }
+        if (const auto* c = std::get_if<mb::CreateNetwork>(&body)) {
+            _hull._networks.try_emplace(c->vni, 0);
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::DeleteNetwork>(&body)) {
+            _hull._networks.erase(c->vni);
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::CreateVolume>(&body)) {
+            if (_hull._volumes.contains(c->volume_id)) {
+                return p::CommandStatus::conflict;
+            }
+            _hull._volumes[c->volume_id] = {
+                .volume_id = c->volume_id, .owner_vm = c->owner_vm, .size_gib = c->size_gib};
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::DeleteVolume>(&body)) {
+            return _hull._volumes.erase(c->volume_id) > 0 ? p::CommandStatus::ok
+                                                          : p::CommandStatus::unknown_volume;
+        }
+        return p::CommandStatus::ok;  // the model accepts what it does not track
+    }
+
+    auto outcome(std::uint64_t seq, std::uint16_t command, ak::proto::CommandStatus status)
+        -> void {
+        ak::proto::CommandOutcome o{
+            .in_reply_to = seq, .command = command, .status = status, .payload = {}};
+        _outcomes.push_back(o);
+        queue(std::move(o));
+    }
+
+    std::uint64_t _server;
+    std::map<std::uint16_t, ed25519_public> _keys{};
+    std::mt19937_64 _rng;
+    std::uint64_t _boot = 0;
+    std::uint64_t _next_seq = 1;
+    std::uint64_t _acked = 0;
+    std::map<std::uint64_t, std::vector<std::byte>> _unacked{};
+    std::vector<std::uint64_t> _to_send{};
+    std::size_t _drop_next = 0;
+    bool _lost = false;
+    std::map<ak::helm::mailbox::Type, ak::proto::CommandStatus> _fail_next{};
+    std::unique_ptr<link_session> _session;
+    ak::proto::RecordDecoder _decoder;
+    std::string _close_reason{};
+    sim_hull _hull;
+    std::vector<ak::proto::Record> _received{};
+    std::vector<ak::proto::CommandOutcome> _outcomes{};
+};
+
+}  // namespace kythira::ec2
