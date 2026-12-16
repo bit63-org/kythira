@@ -49,6 +49,10 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `tests/ec2_fleet_test.cpp`, `tests/ec2_link_listener_test.cpp` | the server group, sessions, signed envelopes on the hull model, the seeded exactly-once property test, enrollment; the listener end to end over TLS | 5 |
 | `include/kythira/ec2/ec2_signer.hpp` | the signing key table (add, sign with, retire; rotation waits for every server's acceptance), signers over KMS or the virtual HSM (the private key never enters the module; every signature is checked against the table), envelope and frame signing, and `sign_pending`, which signs recorded outbox commands in order | 6 |
 | `tests/ec2_signer_test.cpp`, `tests/ec2_fleet_test_support.hpp` | the key table, signers, outbox rules, forgery by a fleet node, rotation, and a property test for sequence holes and reuse; the in-process server group both fleet tests share | 6 |
+| `include/kythira/ec2/ec2_placement.hpp` | failure-domain paths with defaults, the per-account footprint group, and the first placement policy with its best-effort spread (cell, spine, rack, host, then free cores) and `MinCount` / `MaxCount` | 7 |
+| `include/kythira/ec2/ec2_workflows.hpp` | workflows as committed sagas: the record (one result per step, compensation in reverse), its state machine, and the leader-side worker | 7 |
+| `include/kythira/ec2/ec2_launch.hpp` | the launch workflow (reserve, `CREATE_VM`, `ATTACH_DEVICE` per NIC, compensated in reverse) and the placement call that starts it | 7 |
+| `tests/ec2_placement_test.cpp`, `tests/ec2_workflow_test.cpp` | spread by one call and by many, capacity first, defaulted levels, the footprint rebuilt; workflow records, launches with a refusal at each step, and a property test under lost proposals, leader changes, link cuts and refusals | 7 |
 | `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
 
 ## Upgrading the authorization reference
