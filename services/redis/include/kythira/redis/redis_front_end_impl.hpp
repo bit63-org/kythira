@@ -12276,6 +12276,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
     if (sub == "FROM" || sub == "TO") {
         return copy_from_command(s, cmd);
     }
+    if (sub == "VERIFY") {
+        return verify_command(s, cmd);
+    }
     auto store = migration_store();
     try {
         if (sub == "STATUS" && a.size() <= 3) {
@@ -12498,6 +12501,8 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
                 run_copy_in_job(std::move(job));
             } else if (job._kind == redis_migration_kind::copy_out) {
                 run_copy_out_job(std::move(job));
+            } else if (job._kind == redis_migration_kind::verify) {
+                run_verify_job(std::move(job));
             }
         } catch (const std::exception& e) {
             _logger.log(log_level::error, "redis migration: worker failed",
@@ -12555,7 +12560,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                                          j._kind != redis_migration_kind::rdb_export &&
                                          j._kind != redis_migration_kind::replicate_in &&
                                          j._kind != redis_migration_kind::copy_in &&
-                                         j._kind != redis_migration_kind::copy_out)) {
+                                         j._kind != redis_migration_kind::copy_out &&
+                                         j._kind != redis_migration_kind::verify)) {
                 continue;
             }
             const bool orphaned = j._state == redis_migration_state::running &&
@@ -12565,8 +12571,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
             }
             if (j._kind == redis_migration_kind::replicate_in ||
                 j._kind == redis_migration_kind::copy_in ||
-                j._kind == redis_migration_kind::copy_out) {
-                // Replication and copies run where their credentials are
+                j._kind == redis_migration_kind::copy_out ||
+                j._kind == redis_migration_kind::verify) {
+                // Replication, copies and verifications run where their credentials are
                 // (task 8 moves them to a reference any worker can use).
                 std::lock_guard lock(_replica_mutex);
                 if (!_migration_credentials.contains(j._id) || _replica_stops.contains(j._id)) {
@@ -15749,6 +15756,643 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                     {{"job", job._id},
                      {"written", std::to_string(counts["keys-written"])},
                      {"refused", std::to_string(counts["keys-refused"])}});
+        finish(std::nullopt);
+    }
+}
+
+/// `KYTHIRA.MIGRATE VERIFY host:port ...` (task 8, Requirement 9): create
+/// the verification job; with `WAIT`, answer its status once it ends.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const resp_command& cmd)
+    -> std::string {
+    if constexpr (k_string_only_store) {
+        return s._writer.error(std::string(k_redis_string_only_store_error));
+    } else {
+        auto parsed = parse_redis_verify(cmd._argv);
+        if (const auto* err = std::get_if<std::string>(&parsed)) {
+            return s._writer.error(*err);
+        }
+        auto o = std::get<redis_verify_options>(std::move(parsed));
+        auto& e = o._endpoint;
+        if (is_own_endpoint(e._host, e._port)) {
+            return s._writer.error(
+                "ERR KYTHIRA.MIGRATE VERIFY against a gateway of this Kythira cluster is "
+                "pointless: the keyspace is shared");
+        }
+        for (auto* file : {&e._ca_file, &e._cert_file, &e._key_file}) {
+            if (file->empty()) {
+                continue;
+            }
+            auto path = migration_path(*file);
+            if (const auto* err = std::get_if<std::string>(&path)) {
+                return s._writer.error(*err);
+            }
+            *file = std::get<std::filesystem::path>(path).string();
+        }
+        if (e._tls) {
+            try {
+                (void)redis_gateway_detail::replica_tls_context(e);
+            } catch (const std::exception& ex) {
+                return s._writer.error(std::string("ERR TLS: ") + ex.what());
+            }
+        }
+        redis_migration_job job;
+        const auto now = now_ms();
+        {
+            static std::atomic<std::uint64_t> serial{0};
+            std::ostringstream id;
+            id << "verify-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU) << "-"
+               << serial.fetch_add(1);
+            job._id = id.str();
+        }
+        const auto endpoint = e._host + ":" + std::to_string(e._port);
+        job._kind = redis_migration_kind::verify;
+        job._db = o._db;
+        job._source = endpoint;
+        job._destination = "this cluster";
+        job._operator = s._identity ? s._identity->_user : std::string{};
+        job._options["db"] = std::to_string(o._db);
+        job._options["count"] = std::to_string(o._count);
+        job._options["sample"] = std::to_string(o._sample);
+        job._options["tolerance-ms"] = std::to_string(o._tolerance_ms);
+        job._options["limit"] = std::to_string(o._limit);
+        if (!o._match.empty()) {
+            job._options["match"] = o._match;
+        }
+        if (o._keys_per_second != 0) {
+            job._options["rate"] = std::to_string(o._keys_per_second);
+        }
+        if (e._user) {
+            job._options["user"] = *e._user;
+        }
+        if (e._tls) {
+            job._options["tls"] = "1";
+        }
+        auto store = migration_store();
+        {
+            std::lock_guard lock(_replica_mutex);
+            _migration_credentials[job._id] = e;
+        }
+        const auto forget = [&] {
+            std::lock_guard lock(_replica_mutex);
+            _migration_credentials.erase(job._id);
+        };
+        try {
+            if (!redis_migration_create(*store, job, now)) {
+                forget();
+                return s._writer.error("ERR migration job id taken, retry");
+            }
+            auto claimed = redis_migration_claim(*store, job._id, migration_owner(), now,
+                                                 k_migration_lease_ms);
+            if (!claimed) {
+                forget();
+                return s._writer.error("ERR could not claim the new migration job");
+            }
+            audit(s, "KYTHIRA.MIGRATE", "VERIFY " + job._source + " as job " + job._id);
+            _logger.log(log_level::info, "redis migration: job created",
+                        {{"job", job._id},
+                         {"kind", redis_migration_kind_name(job._kind)},
+                         {"source", job._source},
+                         {"operator", job._operator}});
+            start_migration_worker(std::move(*claimed));
+        } catch (const std::exception& ex) {
+            forget();
+            return s._writer.error(std::string("ERR migration job store: ") + ex.what());
+        }
+        if (!o._wait) {
+            return s._writer.bulk(job._id);
+        }
+        for (;;) {
+            auto read = store->get(job._id);
+            if (!read) {
+                return s._writer.error("ERR migration job '" + job._id + "' disappeared");
+            }
+            const auto state = read->_job._state;
+            if (redis_migration_finished(state) || state == redis_migration_state::paused ||
+                !_running.load()) {
+                return migration_job_reply(s, read->_job);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+}
+
+/// One verification job (design Component 7). Phase `here` walks this
+/// cluster with SCAN and reads every page's keys on both sides (here PTTL
+/// + DUMP as the operator; there one pipeline of PTTL, TYPE and DUMP per
+/// primary, following redirects); phase `there` walks each primary of the
+/// other side and looks for its keys here. The SCAN cursor (and, for the
+/// second phase, the primary being walked) is recorded under the lease
+/// after each page, so a resumed job goes on from there; differences are
+/// counted (`keys-missing`, `keys-extra`, `keys-differing`, `diff.<kind>`)
+/// and named in the job's refusal list up to the LIMIT, as
+/// `<kind> <key> <detail>`. The job ends `done` either way; its counts
+/// say whether the sides agree (`keys-differing` + `keys-missing` +
+/// `keys-extra` = 0).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job job) -> void {
+    if constexpr (k_string_only_store) {
+        return;
+    } else {
+        auto store = migration_store();
+        const auto epoch = job._lease._epoch;
+        const auto forget_credentials = [&] {
+            std::lock_guard lock(_replica_mutex);
+            _migration_credentials.erase(job._id);
+        };
+        const auto finish = [&](std::optional<std::string> error) {
+            try {
+                redis_migration_finish(*store, job._id, epoch, now_ms(), std::move(error));
+            } catch (const redis_migration_lease_lost&) {
+            }
+            forget_credentials();
+        };
+        auto identity = _acl.identity_of(job._operator);
+        redis_replicaof_options endpoint;
+        bool have_credentials = false;
+        {
+            std::lock_guard lock(_replica_mutex);
+            if (auto it = _migration_credentials.find(job._id);
+                it != _migration_credentials.end()) {
+                endpoint = it->second;
+                have_credentials = true;
+            }
+        }
+        if (!identity || !have_credentials) {
+            finish(!identity ? "the operator '" + job._operator + "' no longer exists"
+                             : std::string("the other side's credentials are gone; verify again"));
+            return;
+        }
+        const auto option = [&](const std::string& k, const std::string& dflt) {
+            auto it = job._options.find(k);
+            return it == job._options.end() ? dflt : it->second;
+        };
+        const auto number = [&](const std::string& k, std::uint64_t dflt) -> std::uint64_t {
+            auto it = job._options.find(k);
+            if (it == job._options.end()) {
+                return dflt;
+            }
+            std::uint64_t n = dflt;
+            (void)std::from_chars(it->second.data(), it->second.data() + it->second.size(), n);
+            return n;
+        };
+        const auto db = static_cast<std::int64_t>(number("db", 0));
+        const auto count = std::max<std::uint64_t>(number("count", 1000), 1);
+        const auto sample = number("sample", 0);
+        const auto tolerance = number("tolerance-ms", 1000);
+        const auto limit = static_cast<std::size_t>(number("limit", 100));
+        const auto match = option("match", "");
+        std::shared_ptr<boost::asio::ssl::context> tls;
+        if (endpoint._tls) {
+            try {
+                tls = redis_gateway_detail::replica_tls_context(endpoint);
+            } catch (const std::exception& e) {
+                finish(std::string("TLS: ") + e.what());
+                return;
+            }
+        }
+        session rs;
+        rs._identity = identity;
+        rs._source = "migration:" + job._id;
+        const auto local = [&](std::vector<std::string> argv) -> redis_reply {
+            resp_command cmd;
+            const auto upper = resp_to_upper(argv[0]);
+            cmd._argv = std::move(argv);
+            auto parsed = parse_resp2_reply(execute_command(rs, upper, cmd));
+            return parsed ? std::move(*parsed) : redis_reply::error("ERR unreadable reply");
+        };
+
+        struct remote {
+            std::unique_ptr<redis_forward_link> _link;
+            std::unique_ptr<redis_gateway_detail::forward_psync_link> _io;
+            std::unique_ptr<redis_remote_client> _client;
+        };
+        struct stop_now {
+            bool _release = false;
+            bool _cancelled = false;
+        };
+        struct job_failure {
+            std::string _what;
+        };
+        bool cluster = false;
+        bool discovered = false;
+        const auto connect = [&](const std::string& host, std::uint16_t port) {
+            remote r;
+            r._link = std::make_unique<redis_forward_link>(tls);
+            r._link->set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+            r._link->connect(host, port);
+            r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
+            r._client = std::make_unique<redis_remote_client>(*r._io);
+            if (endpoint._password) {
+                auto reply = endpoint._user
+                                 ? r._client->call({"AUTH", *endpoint._user, *endpoint._password})
+                                 : r._client->call({"AUTH", *endpoint._password});
+                if (reply.is_error()) {
+                    throw job_failure{"the other side refused AUTH: " + reply._text};
+                }
+            }
+            if (db != 0 && discovered && !cluster) {
+                if (auto reply = r._client->call({"SELECT", std::to_string(db)});
+                    reply.is_error()) {
+                    throw job_failure{"the other side refused SELECT " + std::to_string(db) + ": " +
+                                      reply._text};
+                }
+            }
+            return r;
+        };
+        std::map<std::pair<std::string, std::uint16_t>, remote> pool;
+        const auto conn = [&](const std::string& host, std::uint16_t port) -> redis_remote_client& {
+            auto it = pool.find({host, port});
+            if (it == pool.end()) {
+                it = pool.emplace(std::make_pair(host, port), connect(host, port)).first;
+            }
+            return *it->second._client;
+        };
+
+        std::string phase = option("phase", "here");
+        std::uint64_t cursor = job._position;
+        std::uint64_t primary = number("primary", 0);
+        auto counts = job._counts;
+        auto findings = job._refusals;
+        std::uint64_t last_record = 0;
+        const auto found = [&](const std::string& key, const redis_verify_finding& f) {
+            const auto kind = redis_verify_diff_name(f._diff);
+            ++counts["diff." + std::string(kind)];
+            if (f._diff == redis_verify_diff::missing) {
+                ++counts["keys-missing"];
+            } else if (f._diff == redis_verify_diff::extra) {
+                ++counts["keys-extra"];
+            } else {
+                ++counts["keys-differing"];
+            }
+            if (findings.size() < limit) {
+                auto line = std::string(kind) + " " + key + " " + f._detail;
+                if (std::ranges::find(findings, line) == findings.end()) {
+                    findings.push_back(std::move(line));
+                }
+            }
+        };
+        const auto record = [&](bool force) {
+            const auto now = now_ms();
+            if (_migration_stopping.load() || !_running.load()) {
+                throw stop_now{true};
+            }
+            if (!force && now < last_record + 1000) {
+                return;
+            }
+            last_record = now;
+            const auto signal = redis_migration_record(
+                *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
+                    j._position = cursor;
+                    j._options["phase"] = phase;
+                    j._options["primary"] = std::to_string(primary);
+                    j._counts = counts;
+                    j._refusals = findings;
+                });
+            if (signal != redis_migration_signal::carry_on) {
+                throw stop_now{false, signal == redis_migration_signal::cancel};
+            }
+        };
+        const auto pause_for = [&](std::uint64_t ms) {
+            const auto until = now_ms() + ms;
+            while (now_ms() < until) {
+                record(false);
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds{std::min<std::uint64_t>(50, until - now_ms())});
+            }
+        };
+        const redis_copy_pacer key_pacer(number("rate", 0), now_ms());
+        const auto key_base = counts["keys-checked"];
+        const auto pace = [&] {
+            const auto wait = key_pacer.wait_ms(counts["keys-checked"] - key_base, now_ms());
+            if (wait > 0) {
+                pause_for(wait);
+            }
+        };
+        // SAMPLE n: each walked key is checked with probability n / DBSIZE
+        // of the side being walked, until n are checked on that side.
+        std::mt19937_64 rng{std::random_device{}()};
+        double chance = 1.0;
+        const auto set_chance = [&](const redis_reply& dbsize) {
+            chance = 1.0;
+            if (sample != 0 && !dbsize.is_error() && dbsize._integer > 0) {
+                chance = std::min(
+                    1.0, static_cast<double>(sample) / static_cast<double>(dbsize._integer));
+            }
+        };
+        const auto picked = [&](const char* side_count) {
+            if (sample == 0) {
+                return true;
+            }
+            if (counts[side_count] >= sample) {
+                return false;
+            }
+            return std::uniform_real_distribution<double>{0.0, 1.0}(rng) < chance;
+        };
+
+        std::vector<redis_cluster_shard> shards;
+        const auto shard_for = [&](const std::string& key) -> const redis_cluster_shard& {
+            std::size_t at = 0;
+            if (cluster) {
+                at = redis_shard_of(shards, redis_key_slot(key)).value_or(0);
+            }
+            return shards[at];
+        };
+        // This cluster's side of a key.
+        const auto read_here = [&](const std::string& key) -> redis_verify_side {
+            auto pttl = local({"PTTL", key});
+            auto dump = local({"DUMP", key});
+            if (pttl.is_error() || dump.is_error()) {
+                throw job_failure{"reading '" + key +
+                                  "' here: " + (pttl.is_error() ? pttl._text : dump._text)};
+            }
+            if (pttl._integer == -2 || dump._kind == redis_reply_kind::null) {
+                return {};
+            }
+            try {
+                return redis_verify_present(rdb_restore_value(dump._text), pttl._integer, true);
+            } catch (const rdb_error& e) {
+                throw job_failure{"decoding the DUMP of '" + key + "' here: " + e.what()};
+            }
+        };
+        // The other side's answers for keys, one pipeline per primary,
+        // redirects followed one key at a time.
+        std::function<redis_verify_side(redis_remote_client&, const std::string&, int)> read_one;
+        const auto settle_there = [&](redis_remote_client& c, const std::string& key,
+                                      const std::array<redis_reply, 3>& r,
+                                      int depth) -> redis_verify_side {
+            for (const auto& reply : r) {
+                if (auto to = redis_parse_redirect(reply); to && depth < 3) {
+                    auto& there = conn(to->_host, to->_port);
+                    if (to->_ask) {
+                        (void)there.call({"ASKING"});
+                    }
+                    return read_one(there, key, depth + 1);
+                }
+                if (reply.is_error() &&
+                    (reply._text.starts_with("BUSY") || reply._text.starts_with("LOADING") ||
+                     reply._text.starts_with("TRYAGAIN"))) {
+                    pause_for(500);
+                    return read_one(c, key, depth);
+                }
+            }
+            if (r[0].is_error() || r[1].is_error()) {
+                throw job_failure{"reading '" + key +
+                                  "' there: " + (r[0].is_error() ? r[0]._text : r[1]._text)};
+            }
+            std::optional<std::vector<std::string>> fallback;
+            auto side = redis_verify_remote_side(r[0], r[1], r[2], key, fallback);
+            if (fallback) {
+                auto reply = c.call(*fallback);
+                if (reply.is_error()) {
+                    throw job_failure{"reading '" + key + "' there with " + (*fallback)[0] + ": " +
+                                      reply._text};
+                }
+                auto value = redis_copy_fallback_value(side._type, reply);
+                if (!value) {
+                    return {};  // gone between the reads
+                }
+                side._value = std::move(*value);
+            }
+            return side;
+        };
+        read_one = [&](redis_remote_client& c, const std::string& key,
+                       int depth) -> redis_verify_side {
+            auto r = c.pipeline({{"PTTL", key}, {"TYPE", key}, {"DUMP", key}});
+            return settle_there(c, key, {std::move(r[0]), std::move(r[1]), std::move(r[2])}, depth);
+        };
+        const auto read_there = [&](const std::vector<std::string>& keys) {
+            std::map<std::size_t, std::vector<std::size_t>> by_shard;
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                const auto& sh = shard_for(keys[i]);
+                by_shard[static_cast<std::size_t>(&sh - shards.data())].push_back(i);
+            }
+            std::vector<redis_verify_side> out(keys.size());
+            for (const auto& [at, idx] : by_shard) {
+                auto& c = conn(shards[at]._host, shards[at]._port);
+                std::vector<std::vector<std::string>> cmds;
+                cmds.reserve(idx.size() * 3);
+                for (auto i : idx) {
+                    cmds.push_back({"PTTL", keys[i]});
+                    cmds.push_back({"TYPE", keys[i]});
+                    cmds.push_back({"DUMP", keys[i]});
+                }
+                auto replies = c.pipeline(cmds);
+                for (std::size_t n = 0; n < idx.size(); ++n) {
+                    out[idx[n]] =
+                        settle_there(c, keys[idx[n]],
+                                     {std::move(replies[n * 3]), std::move(replies[n * 3 + 1]),
+                                      std::move(replies[n * 3 + 2])},
+                                     0);
+                }
+            }
+            return out;
+        };
+        const auto scan_args = [&](std::uint64_t at) {
+            std::vector<std::string> scan{"SCAN", std::to_string(at)};
+            if (!match.empty()) {
+                scan.insert(scan.end(), {"MATCH", match});
+            }
+            scan.insert(scan.end(), {"COUNT", std::to_string(count)});
+            return scan;
+        };
+        const auto page_of = [&](const redis_reply& page, const std::string& where) {
+            if (page.is_error() || page._elements.size() != 2) {
+                throw job_failure{"SCAN " + where + " answered " +
+                                  (page.is_error() ? page._text : std::string("a non-page"))};
+            }
+            std::vector<std::string> keys;
+            for (const auto& k : page._elements[1]._elements) {
+                keys.push_back(k._text);
+            }
+            const auto& next = page._elements[0]._text;
+            std::uint64_t n = 0;
+            (void)std::from_chars(next.data(), next.data() + next.size(), n);
+            return std::make_pair(n, std::move(keys));
+        };
+        // Phase here: every (or a sampled) key of this cluster, both sides.
+        const auto walk_here = [&] {
+            set_chance(local({"DBSIZE"}));
+            for (;;) {
+                auto page = local(scan_args(cursor));
+                if (page.is_error() && cursor != 0 &&
+                    page._text.find("invalid cursor") != std::string::npos) {
+                    cursor = 0;
+                    ++counts["walks-restarted"];
+                    continue;
+                }
+                auto [next, keys] = page_of(page, "here");
+                std::vector<std::string> chosen;
+                for (auto& k : keys) {
+                    if (picked("keys-checked-here")) {
+                        chosen.push_back(std::move(k));
+                        ++counts["keys-checked-here"];
+                    }
+                }
+                std::vector<redis_verify_side> ours;
+                ours.reserve(chosen.size());
+                for (const auto& k : chosen) {
+                    ours.push_back(read_here(k));
+                }
+                auto theirs = read_there(chosen);
+                for (std::size_t i = 0; i < chosen.size(); ++i) {
+                    ++counts["keys-checked"];
+                    if (auto f = redis_verify_compare(ours[i], theirs[i], tolerance)) {
+                        found(chosen[i], *f);
+                    }
+                }
+                cursor = next;
+                ++counts["pages"];
+                record(true);
+                pace();
+                if (cursor == 0 || (sample != 0 && counts["keys-checked-here"] >= sample)) {
+                    break;
+                }
+            }
+        };
+        // Phase there: each primary's keys looked for here.
+        const auto walk_there = [&] {
+            for (; primary < shards.size(); ++primary, cursor = 0) {
+                auto& c = conn(shards[primary]._host, shards[primary]._port);
+                set_chance(c.call({"DBSIZE"}));
+                for (;;) {
+                    // A primary that lost its slots answers for none: its
+                    // SCAN is its own keys, which is what is wanted.
+                    auto [next, keys] = page_of(c.call(scan_args(cursor)), "there");
+                    std::vector<std::string> chosen;
+                    for (auto& k : keys) {
+                        if (picked("keys-checked-there")) {
+                            chosen.push_back(std::move(k));
+                            ++counts["keys-checked-there"];
+                        }
+                    }
+                    for (const auto& k : chosen) {
+                        auto here = local({"EXISTS", k});
+                        if (here.is_error()) {
+                            throw job_failure{"EXISTS '" + k + "' here answered " + here._text};
+                        }
+                        if (here._integer != 0) {
+                            continue;  // compared in the first phase
+                        }
+                        auto theirs = read_one(c, k, 0);
+                        ++counts["keys-checked"];
+                        if (auto f = redis_verify_compare({}, theirs, tolerance)) {
+                            found(k, *f);
+                        }
+                    }
+                    cursor = next;
+                    ++counts["pages-there"];
+                    record(true);
+                    pace();
+                    if (cursor == 0 || (sample != 0 && counts["keys-checked-there"] >= sample)) {
+                        break;
+                    }
+                }
+                if (sample != 0 && counts["keys-checked-there"] >= sample) {
+                    break;
+                }
+            }
+        };
+
+        int failures = 0;
+        try {
+            for (;;) {
+                try {
+                    pool.clear();
+                    discovered = false;
+                    {
+                        auto& seed = conn(endpoint._host, endpoint._port);
+                        auto slots = seed.call({"CLUSTER", "SLOTS"});
+                        shards.clear();
+                        if (!slots.is_error()) {
+                            shards = redis_cluster_shards(slots, endpoint._host);
+                        }
+                        cluster = !shards.empty();
+                        discovered = true;
+                        if (!cluster) {
+                            shards.push_back({endpoint._host, endpoint._port, {}});
+                            if (db != 0) {
+                                if (auto r = seed.call({"SELECT", std::to_string(db)});
+                                    r.is_error()) {
+                                    throw job_failure{"the other side refused SELECT " +
+                                                      std::to_string(db) + ": " + r._text};
+                                }
+                            }
+                        } else if (db != 0) {
+                            throw job_failure{"a cluster-mode server has only database 0"};
+                        }
+                    }
+                    record(true);
+                    if (phase == "here") {
+                        walk_here();
+                        phase = "there";
+                        cursor = 0;
+                        primary = 0;
+                        record(true);
+                    }
+                    if (phase == "there") {
+                        walk_there();
+                        phase = "done";
+                        record(true);
+                    }
+                    break;
+                } catch (const redis_psync_error& e) {
+                    if (!e.retry() || ++failures > 10) {
+                        throw job_failure{e.what()};
+                    }
+                    _logger.log(log_level::warning,
+                                "redis migration: link to the other side failed",
+                                {{"job", job._id}, {"error", e.what()}});
+                } catch (const stop_now&) {
+                    throw;
+                } catch (const job_failure&) {
+                    throw;
+                } catch (const redis_migration_lease_lost&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    if (++failures > 10) {
+                        throw job_failure{e.what()};
+                    }
+                    _logger.log(log_level::warning,
+                                "redis migration: link to the other side failed",
+                                {{"job", job._id}, {"error", e.what()}});
+                }
+                // The page being read when the link failed is read again
+                // from its recorded cursor; keys it had counted are counted
+                // once more (a resumed verification may over-count).
+                pause_for(std::min<std::uint64_t>(500U << std::min(failures, 6), 30000));
+            }
+        } catch (const stop_now& stop) {
+            if (stop._release) {
+                redis_migration_release(*store, job._id, epoch, now_ms());
+            }
+            if (stop._cancelled) {
+                forget_credentials();
+            }
+            return;
+        } catch (const job_failure& f) {
+            try {
+                record(true);
+            } catch (const std::exception&) {
+            } catch (const stop_now&) {
+            }
+            finish(f._what);
+            return;
+        } catch (const redis_migration_lease_lost&) {
+            _logger.log(log_level::warning, "redis migration: lease lost", {{"job", job._id}});
+            return;
+        }
+        const auto differences =
+            counts["keys-missing"] + counts["keys-extra"] + counts["keys-differing"];
+        emit("redis.migration_keys_verified", "verify",
+             static_cast<std::int64_t>(counts["keys-checked"]));
+        _logger.log(differences == 0 ? log_level::info : log_level::warning,
+                    "redis migration: verification ended",
+                    {{"job", job._id},
+                     {"checked", std::to_string(counts["keys-checked"])},
+                     {"missing", std::to_string(counts["keys-missing"])},
+                     {"extra", std::to_string(counts["keys-extra"])},
+                     {"differing", std::to_string(counts["keys-differing"])}});
         finish(std::nullopt);
     }
 }

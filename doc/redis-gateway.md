@@ -1594,6 +1594,44 @@ stays on Redis):
   resending a page harmless); a walk the cluster has forgotten starts
   again (`walks-restarted`).
 
+### Verifying a migration
+
+`KYTHIRA.MIGRATE VERIFY` compares the cluster with another
+Redis-protocol server key by key, for a check after a copy, an import or
+a replication, and the full check the cut-over runbook needs with writes
+stopped:
+
+    KYTHIRA.MIGRATE VERIFY host:port [USER name] [PASSWORD secret]
+                  [TLS [CACERT file] [CERT file KEY file]]
+                  [DB n] [MATCH pattern] [COUNT n]
+                  [SAMPLE n | FULL] [TOLERANCE ms] [LIMIT n]
+                  [RATE keys-per-second] [WAIT]
+
+- Each key is compared by type, by a SHA-256 digest of its value in
+  canonical order (strings as bytes, lists in order, sets sorted, hashes
+  sorted by field), and by deadline within `TOLERANCE` milliseconds
+  (default 1000: the two sides are read a few milliseconds apart). Hash
+  field deadlines are held to the same tolerance when the other side
+  answers `DUMP`.
+- The other side is the reference. The job (`verify-...`) first walks this
+  cluster with `SCAN` and reads each key here (`PTTL`, `DUMP`, as the
+  operator) and there (one pipeline of `PTTL`, `TYPE` and `DUMP` per
+  primary; `MOVED` and `ASK` followed; a type-specific read where `DUMP`
+  is refused). Then it walks the other side (each primary of a
+  cluster-mode server) and looks for its keys here.
+- Counts: `keys-checked`, `keys-missing` (there, not here), `keys-extra`
+  (here, not there), `keys-differing`, and `diff.missing`, `diff.extra`,
+  `diff.type`, `diff.value`, `diff.ttl`. The first `LIMIT` differences
+  (default 100) are named in the job's `refusals` as `<kind> <key>
+  <detail>`, for example `type k:4 here string, there list`. A key of a
+  type Kythira does not hold (a sorted set, a stream) is `missing` with
+  that type in the detail. The job ends `done` whether or not the sides
+  agree; they agree when the three key counts are 0.
+- `SAMPLE n` checks about `n` keys on each side, each walked key picked
+  with probability `n` / `DBSIZE` of its side, instead of every key.
+- Under writes, keys that change between the two reads are reported too.
+  A resumed job goes on from its last page and may count that page twice.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with
