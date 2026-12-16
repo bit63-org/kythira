@@ -24,6 +24,7 @@
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
 #include "support/redis_raft_bundles.hpp"
+#include "test_ports.hpp"
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
 #include <folly/init/Init.h>
@@ -35,7 +36,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -260,6 +263,12 @@ public:
             _gateways.push_back(std::make_unique<gateway_type>(
                 *_hosts[id - 1], _acl, _logger, _metrics, cfg,
                 [this](const node_id_t& to) -> std::optional<std::string> {
+                    {
+                        std::lock_guard lock(_overrides_mu);
+                        if (auto it = _overrides.find(to); it != _overrides.end()) {
+                            return it->second;
+                        }
+                    }
                     if (to < 1 || to > _gateways.size() || !_gateways[to - 1]) {
                         return std::nullopt;
                     }
@@ -317,6 +326,13 @@ public:
     auto operator=(const cluster&) -> cluster& = delete;
 
     [[nodiscard]] auto port(node_id_t id) -> std::uint16_t { return _gateways.at(id - 1)->port(); }
+
+    /// Every node now reaches node `id`'s gateway at `endpoint`, and so
+    /// does `id` itself when it names its own address to others.
+    void set_endpoint(node_id_t id, std::string endpoint) {
+        std::lock_guard lock(_overrides_mu);
+        _overrides[id] = std::move(endpoint);
+    }
 
     [[nodiscard]] auto leader_of(group_id_type g) -> node_id_t {
         for (node_id_t id = 1; id <= k_nodes; ++id) {
@@ -432,6 +448,89 @@ private:
     std::vector<std::unique_ptr<gateway_type>> _gateways;
     std::vector<std::thread> _drivers;
     std::atomic<bool> _running{false};
+    std::mutex _overrides_mu;
+    std::map<node_id_t, std::string> _overrides;
+};
+
+/// Listens on `port` and relays every connection to `upstream`, both ways,
+/// until destroyed. Until it starts, nothing listens on the port, so a
+/// dial to it is refused before any byte is sent.
+class tcp_relay {
+public:
+    tcp_relay(std::uint16_t port, std::uint16_t upstream)
+        : _acceptor(_io, {boost::asio::ip::make_address("127.0.0.1"), port}), _upstream(upstream) {
+        _thread = std::thread([this] { accept_loop(); });
+    }
+
+    ~tcp_relay() {
+        _stopping = true;
+        // A blocking accept() ignores close() from another thread; a
+        // connection wakes it, and it sees _stopping.
+        boost::system::error_code ec;
+        {
+            boost::asio::ip::tcp::socket wake(_io);
+            std::ignore = wake.connect(_acceptor.local_endpoint(ec), ec);
+            _thread.join();
+        }
+        std::ignore = _acceptor.close(ec);
+        std::lock_guard lock(_mu);
+        // Shutting a socket down wakes the pump blocked reading it; the
+        // sockets close once both pumps are done with them.
+        for (auto& s : _sockets) {
+            std::ignore = s->shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+        }
+        for (auto& t : _pumps) {
+            t.join();
+        }
+    }
+
+    tcp_relay(const tcp_relay&) = delete;
+    auto operator=(const tcp_relay&) -> tcp_relay& = delete;
+
+private:
+    using socket_ptr = std::shared_ptr<boost::asio::ip::tcp::socket>;
+
+    void accept_loop() {
+        while (!_stopping) {
+            auto down = std::make_shared<boost::asio::ip::tcp::socket>(_io);
+            boost::system::error_code ec;
+            std::ignore = _acceptor.accept(*down, ec);
+            if (ec || _stopping) {
+                return;
+            }
+            auto up = std::make_shared<boost::asio::ip::tcp::socket>(_io);
+            std::ignore = up->connect({boost::asio::ip::make_address("127.0.0.1"), _upstream}, ec);
+            if (ec) {
+                continue;
+            }
+            std::lock_guard lock(_mu);
+            _sockets.push_back(down);
+            _sockets.push_back(up);
+            _pumps.emplace_back([down, up] { pump(down, up); });
+            _pumps.emplace_back([down, up] { pump(up, down); });
+        }
+    }
+
+    static void pump(const socket_ptr& from, const socket_ptr& to) {
+        std::array<char, 16 * 1024> chunk{};
+        boost::system::error_code ec;
+        for (;;) {
+            const auto n = from->read_some(boost::asio::buffer(chunk), ec);
+            if (ec || boost::asio::write(*to, boost::asio::buffer(chunk.data(), n), ec) != n) {
+                break;
+            }
+        }
+        std::ignore = to->shutdown(boost::asio::ip::tcp::socket::shutdown_send, ec);
+    }
+
+    boost::asio::io_context _io;
+    boost::asio::ip::tcp::acceptor _acceptor;
+    std::uint16_t _upstream;
+    std::atomic<bool> _stopping{false};
+    std::thread _thread;
+    std::mutex _mu;
+    std::vector<socket_ptr> _sockets;
+    std::vector<std::thread> _pumps;
 };
 
 auto message(const std::string& channel, const std::string& payload) -> std::string {
@@ -623,6 +722,43 @@ BOOST_AUTO_TEST_CASE(shard_subscriptions_follow_a_new_leader, *boost::unit_test:
     BOOST_CHECK_EQUAL(publisher->call({"SPUBLISH", "alpha", "after"}), ":1\r\n");
     BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
                       arr({bulk("smessage"), bulk("alpha"), bulk("after")}));
+}
+
+// A leader's first batch for a gateway it never dialled used to be lost
+// when the dial missed the sender's 500 ms budget: under rootless Podman a
+// cold lookup of the gateway's name took that long, and both shard
+// subscribers on that gateway missed the first SPUBLISHes (client suites'
+// pubsub.sharded, Redis Module run 49468317167). Here the subscriber's
+// gateway is unreachable at first, so the leader's sends never leave; once
+// it can be reached, every message arrives, in order.
+BOOST_AUTO_TEST_CASE(shard_messages_wait_out_a_gateway_that_cannot_be_dialled_yet,
+                     *boost::unit_test::timeout(120)) {
+    cluster c;
+    // "alpha" is in group 1 (the range below "m").
+    const auto leader = c.leader_of(1);
+    BOOST_REQUIRE(leader != 0);
+    const node_id_t far = leader % k_nodes + 1;
+    const auto relay_port = kythira::testing::free_port();
+    c.set_endpoint(far, "127.0.0.1:" + std::to_string(relay_port));
+    auto sub = c.client(far);
+    BOOST_CHECK_EQUAL(sub->call({"SSUBSCRIBE", "alpha"}),
+                      arr({bulk("ssubscribe"), bulk("alpha"), ":1\r\n"}));
+    const auto retries_before = c.info(leader, "kythira_pubsub_forward_retries");
+    auto publisher = c.client(leader);
+    for (int i = 0; i < 10; ++i) {
+        BOOST_CHECK_EQUAL(publisher->call({"SPUBLISH", "alpha", "s" + std::to_string(i)}),
+                          ":1\r\n");
+    }
+    // The leader is retrying a batch that never left.
+    BOOST_CHECK(c.await(
+        [&] { return c.info(leader, "kythira_pubsub_forward_retries") > retries_before; }, 3s));
+    BOOST_CHECK(!sub->read(100ms).has_value());
+    tcp_relay relay(relay_port, c.port(far));
+    for (int i = 0; i < 10; ++i) {
+        BOOST_CHECK_EQUAL(sub->read().value_or("timeout"),
+                          arr({bulk("smessage"), bulk("alpha"), bulk("s" + std::to_string(i))}));
+    }
+    BOOST_CHECK(!sub->read(300ms).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(channel_permissions_hold_and_revocation_disconnects,

@@ -583,12 +583,14 @@ struct redis_gateway_stats {
     /// `FCALL`s (task 28).
     std::atomic<std::uint64_t> _functions_called{0};
     /// Pub/sub (task 29): `PUBLISH`es here, message batches sent to and
-    /// received from other gateways, sends that failed, and subscribers
-    /// disconnected for a full output buffer or a revoked permission.
+    /// received from other gateways, sends that failed, sends tried again
+    /// after they never left, and subscribers disconnected for a full
+    /// output buffer or a revoked permission.
     std::atomic<std::uint64_t> _pubsub_published{0};
     std::atomic<std::uint64_t> _pubsub_forwarded{0};
     std::atomic<std::uint64_t> _pubsub_received{0};
     std::atomic<std::uint64_t> _pubsub_forward_failures{0};
+    std::atomic<std::uint64_t> _pubsub_forward_retries{0};
     std::atomic<std::uint64_t> _pubsub_slow_disconnects{0};
     std::atomic<std::uint64_t> _pubsub_revoked{0};
     /// Keyspace notification events published (task 30).
