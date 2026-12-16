@@ -24,6 +24,13 @@ controller signs, and helm's mailbox slot codec for the commands.
   the consumer's compiler, and kythira's Clang 18 legs lack it. The config
   file names it in `ANTIKYTHERA_PROTO_MAILBOX_SOURCE`, and kythira's EC2
   module compiles it where the toolchain can.
+- `include/antikythera/hold/master/{master,master_state}.hpp` and
+  `share/antikythera-proto/src/hold/master/{master,master_state}.cpp`: the
+  hold volume master (`ak_hold_master`) and its committed-state encoding.
+  The EC2 module links it on each volume group's leader
+  (`.kiro/specs/ec2-compatible-api/` task 9) rather than porting the rules.
+  Installed as source for the same reason as the mailbox codec, named in
+  `ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES`.
 - `share/antikythera-proto/antikythera-proto-config.cmake`: the
   `antikythera::proto` interface target, whose include directory is
   `include/antikythera`, so a consumer writes `#include "proto/volume_layout.hpp"`

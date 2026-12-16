@@ -141,6 +141,15 @@ if(KYTHIRA_EC2_FLEET)
     # commands): every launch finishes or compensates, cleanly.
     kythira_ec2_test(ec2_workflow_test ec2_workflow_test.cpp)
     target_link_libraries(ec2_workflow_test PRIVATE kythira_ec2_fleet)
+
+    # Task 9, Requirements 9.3-9.5 and 16.2: the volume group's committed
+    # state, the adapter around antikythera's volume master (decisions
+    # committed before release, lost and stale commits, the lease rule
+    # after a takeover) and property tests on simulated holds: epochs only
+    # grow, one lease holder at a time across leader changes and
+    # failovers, no failover from a planned fleet drain.
+    kythira_ec2_test(ec2_volume_master_test ec2_volume_master_test.cpp)
+    target_link_libraries(ec2_volume_master_test PRIVATE kythira_ec2_fleet)
 endif()
 
 kythira_scale_test_timeouts()

@@ -53,6 +53,9 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_workflows.hpp` | workflows as committed sagas: the record (one result per step, compensation in reverse), its state machine, and the leader-side worker | 7 |
 | `include/kythira/ec2/ec2_launch.hpp` | the launch workflow (reserve, `CREATE_VM`, `ATTACH_DEVICE` per NIC, compensated in reverse) and the placement call that starts it | 7 |
 | `tests/ec2_placement_test.cpp`, `tests/ec2_workflow_test.cpp` | spread by one call and by many, capacity first, defaulted levels, the footprint rebuilt; workflow records, launches with a refusal at each step, and a property test under lost proposals, leader changes, link cuts and refusals | 7 |
+| `include/kythira/ec2/ec2_volume_group.hpp` | the volume master's committed state: one record per server, volume, snapshot, lineage and op, committed as batches against a version | 9 |
+| `include/kythira/ec2/ec2_volume_master.hpp` | antikythera's volume master (linked from the overlay port) on the volume group's leader: decisions committed before release, rebuilt from the log on a leader change, grants only under the leader lease, planned reconnects | 9 |
+| `tests/ec2_volume_master_test.cpp` | the group's batches; commit-before-release, lost and stale commits, the lease after a takeover; property tests on simulated holds (epochs only grow, one lease holder, no failover from a planned fleet drain) | 9 |
 | `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
 
 ## Upgrading the authorization reference
@@ -73,7 +76,7 @@ condition key that changed.
 | `aws_request_authorizer.hpp`, `sigv4_verifier.hpp`, `static_key_authorizer.hpp` | authentication and authorization in the front end (task 3) |
 | `OpenSSL::Crypto`, `OpenSSL::SSL` | SigV4, request ids, the link's TLS, Ed25519 |
 | `certificate_authority` (`raft/certificate_authority.hpp`) | the storage CA that signs storage-role certificates (task 5) |
-| `antikythera::proto` (overlay port `vcpkg-overlays/antikythera-proto`) | `proto::ec2_id` for every rendered ID; the link framing, envelopes, reports and the frames the controller signs; helm's mailbox slot codec, compiled here as `kythira_ec2_ak_mailbox` |
+| `antikythera::proto` (overlay port `vcpkg-overlays/antikythera-proto`) | `proto::ec2_id` for every rendered ID; the link framing, envelopes, reports and the frames the controller signs; helm's mailbox slot codec, compiled here as `kythira_ec2_ak_mailbox`; the hold volume master, compiled here as `kythira_ec2_ak_hold_master` |
 | `cmake/kythira_test_helpers.cmake` | `kythira_scale_test_timeouts()` |
 
 ## Toolchains

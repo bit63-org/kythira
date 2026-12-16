@@ -31,8 +31,8 @@ target_compile_features(kythira_ec2 INTERFACE cxx_std_23)
 # tests.
 #
 # Under it, kythira_ec2_fleet adds helm's mailbox slot codec (the commands
-# inside an Envelope), compiled here from the source the overlay port
-# installs: the port cannot compile it, because vcpkg would build it with the
+# inside an Envelope) and the hold volume master, compiled here from the
+# sources the overlay port installs: the port cannot compile it, because vcpkg would build it with the
 # consumer's compiler, Clang 18 included.
 if(KYTHIRA_EC2_FLEET)
     target_compile_definitions(kythira_ec2 INTERFACE KYTHIRA_EC2_FLEET=1)
@@ -41,8 +41,15 @@ if(KYTHIRA_EC2_FLEET)
     target_compile_features(kythira_ec2_ak_mailbox PUBLIC cxx_std_23)
     # antikythera's code, checked by antikythera's own tidy and fuzz legs.
     set_target_properties(kythira_ec2_ak_mailbox PROPERTIES CXX_CLANG_TIDY "")
+    # antikythera's hold volume master (task 9 links it rather than
+    # porting it), likewise compiled here from the installed sources.
+    add_library(kythira_ec2_ak_hold_master STATIC ${ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES})
+    target_link_libraries(kythira_ec2_ak_hold_master PUBLIC antikythera::proto)
+    target_compile_features(kythira_ec2_ak_hold_master PUBLIC cxx_std_23)
+    set_target_properties(kythira_ec2_ak_hold_master PROPERTIES CXX_CLANG_TIDY "")
     add_library(kythira_ec2_fleet INTERFACE)
-    target_link_libraries(kythira_ec2_fleet INTERFACE kythira_ec2 kythira_ec2_ak_mailbox)
+    target_link_libraries(kythira_ec2_fleet INTERFACE kythira_ec2 kythira_ec2_ak_mailbox
+                                                      kythira_ec2_ak_hold_master)
 endif()
 
 # ec2_node (task 1 placeholder; the daemon grows from task 3 on), before the

@@ -11,11 +11,12 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/bit63-org/antikythera.git
-    # main on 2026-12-16 (hold wire v2 and VolumeLayout unchanged since
-    # bit63-org/antikythera#117; adds proto/ec2_id.hpp, the link, envelope,
-    # report and frame formats the EC2 controller sends, and vectors 12 to
-    # 111).
-    REF 0927b1fe27c8441ace560b2348f641a1348b4a84
+    # main on 2026-12-16 with bit63-org/antikythera#224 (the hold volume
+    # master's export/restore interface and state encoding; hold wire v2
+    # and VolumeLayout unchanged since #117; proto/ec2_id.hpp, the link,
+    # envelope, report and frame formats the EC2 controller sends, vectors
+    # 12 to 111).
+    REF c3ff274e9fef599b56b40b338361f7b3526a92f9
     FETCH_REF main
 )
 
@@ -46,6 +47,19 @@ file(INSTALL
      DESTINATION "${CURRENT_PACKAGES_DIR}/include/antikythera/helm")
 file(INSTALL "${SOURCE_PATH}/src/helm/mailbox.cpp"
      DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}/src/helm")
+# The hold volume master (ec2-compatible-api task 9 links it rather than
+# porting it): its headers beside the proto ones, and its two sources
+# (standard library and proto headers only) as source, for the same reason
+# as the mailbox codec. kythira compiles them under KYTHIRA_EC2_FLEET from
+# ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES.
+file(INSTALL
+     "${SOURCE_PATH}/src/hold/master/master.hpp"
+     "${SOURCE_PATH}/src/hold/master/master_state.hpp"
+     DESTINATION "${CURRENT_PACKAGES_DIR}/include/antikythera/hold/master")
+file(INSTALL
+     "${SOURCE_PATH}/src/hold/master/master.cpp"
+     "${SOURCE_PATH}/src/hold/master/master_state.cpp"
+     DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}/src/hold/master")
 
 file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/antikythera-proto-config.cmake"
      DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
