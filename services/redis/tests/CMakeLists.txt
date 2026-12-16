@@ -61,6 +61,10 @@ kythira_redis_test(persistent_kv_state_machine_test persistent_kv_state_machine_
 target_link_libraries(persistent_kv_state_machine_test PRIVATE OpenSSL::Crypto)
 # multi-raft-transactions task 11: the multi-version variant.
 kythira_redis_test(redis_kv_mvcc_state_machine_test redis_kv_mvcc_state_machine_test.cpp)
+# redis-migration-tooling task 6: the change feed each store records
+# through its apply tap.
+kythira_redis_test(redis_change_feed_unit_test redis_change_feed_unit_test.cpp)
+target_link_libraries(redis_change_feed_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 2: the format gate in every store.
 kythira_redis_test(redis_format_gate_unit_test redis_format_gate_unit_test.cpp)
 # redis-general-data-types task 3: the typed reply tree and its codec.
