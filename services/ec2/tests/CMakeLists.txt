@@ -100,6 +100,12 @@ kythira_ec2_test(ec2_describe_test ec2_describe_test.cpp)
 # newer than C++20).
 kythira_ec2_test(ec2_ids_test ec2_ids_test.cpp)
 
+# Task 7, Requirements 7.2, 7.9 and 7a: placement's spread across cells,
+# spines, racks and hosts, by one call and by many; capacity first;
+# MinCount / MaxCount; defaulted levels; the footprint rebuilt. Needs no
+# antikythera types, so it runs on every toolchain.
+kythira_ec2_test(ec2_placement_test ec2_placement_test.cpp)
+
 # The tests below use antikythera's link codecs, which need std::expected:
 # only where the top level set KYTHIRA_EC2_FLEET (GCC 13+, Clang 19+).
 if(KYTHIRA_EC2_FLEET)
@@ -128,6 +134,13 @@ if(KYTHIRA_EC2_FLEET)
     # for sequence holes and reuse under leader changes.
     kythira_ec2_test(ec2_signer_test ec2_signer_test.cpp)
     target_link_libraries(ec2_signer_test PRIVATE kythira_ec2_fleet)
+
+    # Task 7, Requirements 7.1, 7.2, 7a and 16.4: the workflow record, the
+    # launch workflow on simulated helms with a refusal at each step, and
+    # a property test (lost proposals, leader changes, link cuts, refused
+    # commands): every launch finishes or compensates, cleanly.
+    kythira_ec2_test(ec2_workflow_test ec2_workflow_test.cpp)
+    target_link_libraries(ec2_workflow_test PRIVATE kythira_ec2_fleet)
 endif()
 
 kythira_scale_test_timeouts()

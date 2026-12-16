@@ -42,12 +42,23 @@
 ///   `cert_request`s, and the certificates the storage CA issued
 ///   (`record_certificate`), which the fleet sends back as
 ///   `role_certificate` records.
+/// - **Reservations** (task 7, design "Placement reserves before it
+///   commands"): placement commits a reservation (cores, 1 GiB pages, NIC
+///   functions, by reservation ID, which is the launch's workflow ID)
+///   before any `CREATE_VM`. `reserve` is idempotent by ID and refused with
+///   `insufficient` when the server cannot take it; `release` frees it.
+///   A reservation whose VM the newest inventory lists is consumed: the
+///   inventory's free counts already include it. `capacity_of` gives
+///   placement its view: the inventory's free counts minus unconsumed
+///   reservations, and the NIC functions no reservation holds.
 /// - **Outbox** (task 6, Requirements 5.5 and 6.3, design "Only the data
 ///   layer signs, and signs before it sends"): `record_command` commits a
 ///   command's full content with the server's next sequence number, the
 ///   larger of the last one recorded and the `last_command_seq` the newest
 ///   inventory reported, plus one, so a sequence number is never reused
-///   and never skipped. `store_envelope` then commits the signed envelope
+///   and never skipped (a command with the origin of one already recorded
+///   returns that one's number, so a workflow step retried after a lost
+///   answer records nothing new). `store_envelope` then commits the signed envelope
 ///   for it (checked against what was recorded), and the fleet sends the
 ///   envelopes in order. Frames are full snapshots with their own
 ///   versions: `store_frame` keeps only the newest per key. A
@@ -63,6 +74,7 @@
 /// antikythera's codecs.
 
 #include <kythira/ec2/ec2_codec.hpp>
+#include <kythira/ec2/ec2_placement.hpp>
 
 #include "helm/mailbox.hpp"
 #include "proto/envelope.hpp"
@@ -83,15 +95,6 @@
 #include <vector>
 
 namespace kythira::ec2 {
-
-/// Where a server sits (design "Placement spreads each account down the
-/// failure-domain path"). Zero means the level was not reported.
-struct failure_domain {
-    std::uint32_t _cell = 0;
-    std::uint32_t _spine = 0;
-    std::uint32_t _rack = 0;
-    friend auto operator==(const failure_domain&, const failure_domain&) -> bool = default;
-};
 
 /// The controller's own view of a server (not what it reported).
 enum class server_status : std::uint8_t {
@@ -207,6 +210,16 @@ inline constexpr std::size_t k_max_outcomes = 1024;
 /// report never arrived.
 inline constexpr std::uint16_t k_outcome_unreported = 0xFFFF;
 
+/// Capacity held for one instance until it runs or its launch compensates.
+struct reservation {
+    std::string _account{};
+    std::uint64_t _vm_id = 0;
+    std::uint32_t _vcpus = 0;
+    std::uint32_t _pages_1g = 0;
+    std::vector<std::uint16_t> _nic_functions{};  ///< on the server's NIC slot
+    friend auto operator==(const reservation&, const reservation&) -> bool = default;
+};
+
 /// A command recorded for a server, and once signed its envelope.
 struct outbox_command {
     std::uint16_t _type = 0;             ///< helm::mailbox::Type
@@ -240,6 +253,8 @@ struct server_record {
     std::uint64_t _server_id = 0;
     failure_domain _domain{};
     std::vector<std::string> _storage_addresses{};
+    std::uint8_t _nic_slot = 0;        ///< backplane slot of the NIC VFs
+    std::uint16_t _nic_functions = 0;  ///< VFs on it placement may hand out
     server_status _status = server_status::registered;
     // link
     bool _connected = false;
@@ -267,6 +282,8 @@ struct server_record {
     std::map<std::string, outbox_frame> _frames{};
     std::deque<command_result> _outcomes{};
     std::set<std::uint16_t> _accepted_keys{};  ///< controller keys hull has accepted
+    // placement
+    std::map<std::string, reservation> _reservations{};
 
     friend auto operator==(const server_record&, const server_record&) -> bool = default;
 };
@@ -277,6 +294,8 @@ struct register_server_command {
     std::uint64_t _server_id = 0;
     failure_domain _domain{};
     std::vector<std::string> _storage_addresses{};
+    std::uint8_t _nic_slot = 0;
+    std::uint16_t _nic_functions = 0;
 };
 struct link_up_command {
     std::uint64_t _server_id = 0;
@@ -335,11 +354,26 @@ struct store_frame_command {
     std::vector<std::byte> _payload{};
 };
 
+/// Holds capacity for one instance (idempotent by `_id`).
+struct reserve_command {
+    std::uint64_t _server_id = 0;
+    std::string _id{};
+    std::string _account{};
+    std::uint64_t _vm_id = 0;
+    std::uint32_t _vcpus = 0;
+    std::uint32_t _pages_1g = 0;
+    std::uint16_t _nics = 0;
+};
+struct release_command {
+    std::uint64_t _server_id = 0;
+    std::string _id{};
+};
+
 using server_command =
     std::variant<register_server_command, link_up_command, link_down_command,
                  submit_reports_command, declare_lost_command, reinstate_command,
                  record_certificate_command, set_expected_command, record_command_command,
-                 store_envelope_command, store_frame_command>;
+                 store_envelope_command, store_frame_command, reserve_command, release_command>;
 
 enum class server_group_status : std::uint8_t {
     ok,
@@ -351,9 +385,10 @@ enum class server_group_status : std::uint8_t {
                      ///< envelope for a command already signed or closed, an
                      ///< older frame
     mismatch,        ///< an envelope that is not the recorded command
+    insufficient,    ///< the server cannot take the reservation
 };
 inline constexpr std::uint8_t k_max_server_group_status =
-    static_cast<std::uint8_t>(server_group_status::mismatch);
+    static_cast<std::uint8_t>(server_group_status::insufficient);
 
 struct server_group_result {
     server_group_status _status = server_group_status::ok;
@@ -369,7 +404,7 @@ struct server_group_result {
 };
 
 inline constexpr std::uint8_t k_server_command_version = 1;
-inline constexpr std::uint8_t k_server_snapshot_version = 2;
+inline constexpr std::uint8_t k_server_snapshot_version = 3;
 
 namespace detail {
 
@@ -440,6 +475,7 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
                 w.u64(v._server_id);
                 detail::write_domain(w, v._domain);
                 detail::write_strings(w, v._storage_addresses);
+                w.u8(v._nic_slot).u16(v._nic_functions);
             } else if constexpr (std::is_same_v<T, link_up_command>) {
                 w.u64(v._server_id).u64(v._boot_id).i64(v._now_ms);
             } else if constexpr (std::is_same_v<T, link_down_command>) {
@@ -466,6 +502,11 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             } else if constexpr (std::is_same_v<T, store_frame_command>) {
                 w.u64(v._server_id).str(v._key).u16(v._type).u64(v._version).u16(v._key_id);
                 w.bytes(v._payload);
+            } else if constexpr (std::is_same_v<T, reserve_command>) {
+                w.u64(v._server_id).str(v._id).str(v._account).u64(v._vm_id).u32(v._vcpus);
+                w.u32(v._pages_1g).u16(v._nics);
+            } else if constexpr (std::is_same_v<T, release_command>) {
+                w.u64(v._server_id).str(v._id);
             }
         },
         c);
@@ -486,6 +527,8 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             c._server_id = r.u64();
             c._domain = detail::read_domain(r);
             c._storage_addresses = detail::read_strings(r);
+            c._nic_slot = r.u8();
+            c._nic_functions = r.u16();
             out = std::move(c);
             break;
         }
@@ -574,6 +617,25 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             out = std::move(c);
             break;
         }
+        case 11: {
+            reserve_command c;
+            c._server_id = r.u64();
+            c._id = r.str();
+            c._account = r.str();
+            c._vm_id = r.u64();
+            c._vcpus = r.u32();
+            c._pages_1g = r.u32();
+            c._nics = r.u16();
+            out = std::move(c);
+            break;
+        }
+        case 12: {
+            release_command c;
+            c._server_id = r.u64();
+            c._id = r.str();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown server command");
     }
@@ -606,6 +668,42 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
     return out;
 }
 
+/// Placement's view of a server (design "Placement reserves before it
+/// commands"): what the newest inventory says is free, minus every
+/// reservation whose VM it does not list yet, and the NIC functions no
+/// reservation holds. A server with no inventory, or not up, offers
+/// nothing.
+[[nodiscard]] inline auto capacity_of(const server_record& s) -> placement_candidate {
+    placement_candidate c{._server = s._server_id, ._domain = s._domain};
+    if (s._status != server_status::up || s._inventory.empty()) {
+        return c;
+    }
+    const auto rep = ak::proto::decode_report(s._inventory);
+    if (!rep) {
+        return c;
+    }
+    const auto& inv = std::get<ak::proto::Inventory>(rep->body);
+    std::set<std::uint64_t> running;
+    for (const auto& vm : inv.vms) {
+        running.insert(vm.vm_id);
+    }
+    std::int64_t cores = inv.cores_free;
+    std::int64_t pages = inv.pages_1g_free;
+    std::size_t nics = 0;
+    for (const auto& [id, r] : s._reservations) {
+        nics += r._nic_functions.size();
+        if (!running.contains(r._vm_id)) {
+            cores -= r._vcpus;
+            pages -= r._pages_1g;
+        }
+    }
+    c._free_cores = static_cast<std::uint32_t>(std::max<std::int64_t>(cores, 0));
+    c._free_pages_1g = static_cast<std::uint32_t>(std::max<std::int64_t>(pages, 0));
+    c._free_nics =
+        nics >= s._nic_functions ? 0U : static_cast<std::uint32_t>(s._nic_functions - nics);
+    return c;
+}
+
 /// The server group's state machine (kythira::state_machine shape: apply,
 /// get_state, restore_from_snapshot).
 class server_group_state_machine {
@@ -631,6 +729,7 @@ public:
             w.u64(id);
             detail::write_domain(w, s._domain);
             detail::write_strings(w, s._storage_addresses);
+            w.u8(s._nic_slot).u16(s._nic_functions);
             w.u8(static_cast<std::uint8_t>(s._status)).boolean(s._connected);
             w.u64(s._boot_id).u64(s._last_report_seq).i64(s._last_seen_ms).i64(s._lost_at_ms);
             w.bytes(s._inventory).u64(s._inventory_boot_id).u64(s._reported_command_seq);
@@ -677,6 +776,14 @@ public:
             for (const auto k : s._accepted_keys) {
                 w.u16(k);
             }
+            w.u32(static_cast<std::uint32_t>(s._reservations.size()));
+            for (const auto& [rid, res] : s._reservations) {
+                w.str(rid).str(res._account).u64(res._vm_id).u32(res._vcpus).u32(res._pages_1g);
+                w.u32(static_cast<std::uint32_t>(res._nic_functions.size()));
+                for (const auto f : res._nic_functions) {
+                    w.u16(f);
+                }
+            }
         }
         return w.take();
     }
@@ -692,6 +799,8 @@ public:
             s._server_id = r.u64();
             s._domain = detail::read_domain(r);
             s._storage_addresses = detail::read_strings(r);
+            s._nic_slot = r.u8();
+            s._nic_functions = r.u16();
             s._status =
                 r.enumeration<server_status>(static_cast<std::uint8_t>(server_status::lost));
             s._connected = r.boolean();
@@ -768,6 +877,18 @@ public:
             for (auto m = r.count(2); m > 0; --m) {
                 s._accepted_keys.insert(r.u16());
             }
+            for (auto m = r.count(32); m > 0; --m) {
+                auto id = r.str();
+                reservation res;
+                res._account = r.str();
+                res._vm_id = r.u64();
+                res._vcpus = r.u32();
+                res._pages_1g = r.u32();
+                for (auto f = r.count(2); f > 0; --f) {
+                    res._nic_functions.push_back(r.u16());
+                }
+                s._reservations[std::move(id)] = std::move(res);
+            }
             const auto id = s._server_id;
             servers.emplace(id, std::move(s));
         }
@@ -822,6 +943,8 @@ private:
         s._server_id = c._server_id;
         s._domain = c._domain;
         s._storage_addresses = c._storage_addresses;
+        s._nic_slot = c._nic_slot;
+        s._nic_functions = c._nic_functions;
         return {};
     }
 
@@ -1031,6 +1154,18 @@ private:
         if (c._type == 0 || c._body.size() > ak::helm::mailbox::max_body) {
             return {._status = server_group_status::invalid};
         }
+        if (!c._origin.empty()) {
+            for (const auto& [seq, cmd] : s->_commands) {
+                if (cmd._origin == c._origin) {
+                    return {._seq = seq};
+                }
+            }
+            for (const auto& o : s->_outcomes) {
+                if (o._origin == c._origin) {
+                    return {._seq = o._seq};
+                }
+            }
+        }
         // Requirement 5.5: never below what hull already ran.
         const auto seq = std::max(s->_command_seq, s->_reported_command_seq) + 1;
         s->_command_seq = seq;
@@ -1090,6 +1225,51 @@ private:
         }
         f = outbox_frame{
             ._type = c._type, ._version = c._version, ._key_id = c._key_id, ._payload = c._payload};
+        return {};
+    }
+
+    auto apply_one(const reserve_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        if (c._id.empty() || c._vm_id == 0) {
+            return {._status = server_group_status::invalid};
+        }
+        if (s->_reservations.contains(c._id)) {
+            return {};  // a retried step
+        }
+        if (s->_status == server_status::lost) {
+            return {._status = server_group_status::lost};
+        }
+        const auto cap = capacity_of(*s);
+        if (cap._free_cores < c._vcpus || cap._free_pages_1g < c._pages_1g ||
+            cap._free_nics < c._nics) {
+            return {._status = server_group_status::insufficient};
+        }
+        std::set<std::uint16_t> held;
+        for (const auto& [id, r] : s->_reservations) {
+            held.insert(r._nic_functions.begin(), r._nic_functions.end());
+        }
+        reservation r{._account = c._account,
+                      ._vm_id = c._vm_id,
+                      ._vcpus = c._vcpus,
+                      ._pages_1g = c._pages_1g};
+        for (std::uint16_t f = 0; f < s->_nic_functions && r._nic_functions.size() < c._nics; ++f) {
+            if (!held.contains(f)) {
+                r._nic_functions.push_back(f);
+            }
+        }
+        s->_reservations[c._id] = std::move(r);
+        return {};
+    }
+
+    auto apply_one(const release_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        s->_reservations.erase(c._id);
         return {};
     }
 

@@ -275,7 +275,11 @@ BOOST_AUTO_TEST_CASE(commands_run_in_order_and_outcomes_close_them) {
     for (std::uint64_t vm = 1; vm <= 3; ++vm) {
         g.run(create_vm(vm));
     }
-    g.run(create_vm(1));  // a conflict on hull
+    auto again = create_vm(1);
+    again._origin = "test/again";
+    g.run(again);  // a conflict on hull
+    // The same origin twice records one command (a retried workflow step).
+    BOOST_TEST(g.run(create_vm(1))._seq == 1U);
     const auto propose = [&g](std::uint64_t s, std::vector<std::byte> c) {
         return g.propose(s, std::move(c));
     };

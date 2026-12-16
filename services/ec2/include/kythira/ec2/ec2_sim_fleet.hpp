@@ -68,6 +68,7 @@ struct sim_hull {
     std::map<std::uint64_t, ak::proto::InventoryVm> _vms{};
     std::map<std::uint64_t, ak::proto::InventoryVolume> _volumes;  ///< local volumes
     std::map<std::uint32_t, std::uint64_t> _networks;              ///< vni -> map_version
+    std::map<std::uint32_t, std::uint64_t> _devices{};  ///< (slot << 16 | function) -> VM
     std::uint64_t _last_command_seq = 0;
     std::vector<std::uint64_t> _executed;  ///< sequence numbers run, in order
 
@@ -171,8 +172,11 @@ public:
 
     // ---- faults ------------------------------------------------------------
 
-    auto fail_next(ak::helm::mailbox::Type type, ak::proto::CommandStatus status) -> void {
-        _fail_next[type] = status;
+    /// hull refuses the next command of `type` with `status`, after
+    /// letting `skip` of them through.
+    auto fail_next(ak::helm::mailbox::Type type, ak::proto::CommandStatus status,
+                   std::uint32_t skip = 0) -> void {
+        _fail_next[type] = {status, skip};
     }
     auto drop_next_reports(std::size_t n) -> void { _drop_next = n; }
     /// The operator reconfigures the controller keys hull accepts
@@ -332,10 +336,14 @@ private:
         _hull._last_command_seq = seq;
         _hull._executed.push_back(seq);
         if (const auto f = _fail_next.find(msg->header.type); f != _fail_next.end()) {
-            const auto status = f->second;
-            _fail_next.erase(f);
-            outcome(seq, type, status);
-            return;
+            if (f->second.second > 0) {
+                --f->second.second;
+            } else {
+                const auto status = f->second.first;
+                _fail_next.erase(f);
+                outcome(seq, type, status);
+                return;
+            }
         }
         const auto body = mb::decode_body(*msg);
         if (!body) {
@@ -360,8 +368,30 @@ private:
             return p::CommandStatus::ok;
         }
         if (const auto* c = std::get_if<mb::DestroyVm>(&body)) {
-            return _hull._vms.erase(c->vm_id) > 0 ? p::CommandStatus::ok
-                                                  : p::CommandStatus::unknown_vm;
+            if (_hull._vms.erase(c->vm_id) == 0) {
+                return p::CommandStatus::unknown_vm;
+            }
+            std::erase_if(_hull._devices, [c](const auto& kv) { return kv.second == c->vm_id; });
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::AttachDevice>(&body)) {
+            if (!_hull._vms.contains(c->vm_id)) {
+                return p::CommandStatus::unknown_vm;
+            }
+            const auto key = (std::uint32_t{c->device.slot} << 16U) | c->device.function;
+            if (!_hull._devices.try_emplace(key, c->vm_id).second) {
+                return p::CommandStatus::conflict;
+            }
+            return p::CommandStatus::ok;
+        }
+        if (const auto* c = std::get_if<mb::DetachDevice>(&body)) {
+            const auto key = (std::uint32_t{c->device.slot} << 16U) | c->device.function;
+            const auto it = _hull._devices.find(key);
+            if (it == _hull._devices.end() || it->second != c->vm_id) {
+                return p::CommandStatus::unknown_device;
+            }
+            _hull._devices.erase(it);
+            return p::CommandStatus::ok;
         }
         if (const auto* c = std::get_if<mb::CreateNetwork>(&body)) {
             _hull._networks.try_emplace(c->vni, 0);
@@ -404,7 +434,8 @@ private:
     std::vector<std::uint64_t> _to_send{};
     std::size_t _drop_next = 0;
     bool _lost = false;
-    std::map<ak::helm::mailbox::Type, ak::proto::CommandStatus> _fail_next{};
+    std::map<ak::helm::mailbox::Type, std::pair<ak::proto::CommandStatus, std::uint32_t>>
+        _fail_next{};
     std::unique_ptr<link_session> _session;
     ak::proto::RecordDecoder _decoder;
     std::string _close_reason{};

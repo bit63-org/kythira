@@ -184,7 +184,7 @@ is one PR unless noted.
     the HSM until the KMS module adds it; wiring waits for `ec2_node` to
     serve (task 4's remainder).
 
-- [ ] 7. Workflows and placement
+- [x] 7. Workflows and placement
   - Workflow records, the leader-side worker, idempotent steps,
     compensation in reverse; cross-group steps as tier-1 transactions
   - Server reservations and the first placement policy; `MinCount` /
@@ -199,6 +199,19 @@ is one PR unless noted.
   - Property tests: every workflow finishes or compensates under leader
     changes, fleet reconnects and failed commands at every step
   - _Requirements: 7.1, 7.2, 7a.1-7a.8, 16.4_
+  - Done (December 16, 2026): `ec2_placement.hpp`, `ec2_workflows.hpp`,
+    `ec2_launch.hpp`, reservations in the server group, tested by
+    `ec2_placement_test` (every toolchain) and `ec2_workflow_test`. The
+    launch workflow is reserve, `CREATE_VM`, `ATTACH_DEVICE` per NIC;
+    task 13 adds the instance record, the root volume and the API around
+    it. Cross-group steps are proposals keyed by the workflow ID
+    (reservations by ID, commands by origin), so a re-run is the same
+    proposal; running them through `multi_raft_txn_client` as tier-1
+    transactions waits for `ec2_node` to host the groups (task 4's
+    remainder). An undo hull refuses for a passing reason is retried
+    twice, then left to reconciliation. The defaulted-level count is
+    returned with each placement (`_defaulted_servers`) for the metric
+    `ec2_node` exports.
 
 - [x] 8. KMS recipient decrypt
   - In `services/kms/`: the Kythira extension of `Decrypt`'s `Recipient`
