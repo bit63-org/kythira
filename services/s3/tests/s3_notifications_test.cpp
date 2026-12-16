@@ -299,7 +299,7 @@ BOOST_AUTO_TEST_CASE(events_carry_s3s_documented_fields) {
                         "abc", "111122223333", "", 1'700'000'000'123}};
     const auto rec =
         first_record(event_json(c, {"eu-west-1", "aws", "photos", "111122223333", "cfg-1"}));
-    BOOST_TEST(rec.at("eventVersion").as_string() == "2.1");
+    BOOST_TEST(rec.at("eventVersion").as_string() == "2.7");
     BOOST_TEST(rec.at("eventSource").as_string() == "aws:s3");
     BOOST_TEST(rec.at("awsRegion").as_string() == "eu-west-1");
     BOOST_TEST(rec.at("eventTime").as_string() == "2023-11-14T22:13:20.123Z");
@@ -324,12 +324,13 @@ BOOST_AUTO_TEST_CASE(events_carry_s3s_documented_fields) {
     BOOST_TEST(!del.at("s3").at("object").as_object().contains("size"));
     BOOST_TEST(!del.at("s3").at("object").as_object().contains("versionId"));
 
-    // Lifecycle events are version 2.3 and say where a transition went.
+    // Lifecycle events carry the same version (S3 unified them at 2.4) and
+    // say where a transition went.
     c.record.event = change_event::lifecycle_transition;
     c.record.storage_class = "GLACIER";
     c.record.requester.clear();
     const auto lc = first_record(event_json(c, {}));
-    BOOST_TEST(lc.at("eventVersion").as_string() == "2.3");
+    BOOST_TEST(lc.at("eventVersion").as_string() == "2.7");
     BOOST_TEST(lc.at("userIdentity").at("principalId").as_string() == "AmazonS3");
     BOOST_TEST(lc.at("lifecycleEventData")
                    .at("transitionEventData")

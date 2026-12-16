@@ -39,8 +39,8 @@
 /// stays unavailable). The cursor advances through the log after each run,
 /// so a new leader resumes there: delivery is at least once.
 ///
-/// **Event JSON** follows S3's documented structure (event version 2.1;
-/// 2.3 for lifecycle, tagging, ACL and restore-deletion events), with the
+/// **Event JSON** follows S3's documented structure (event version 2.7,
+/// one version for every event type, as S3 sends since 2.4), with the
 /// key form-encoded as S3 does and the change log sequence as the
 /// `sequencer`. `userIdentity` is the account the write was made for, not
 /// the IAM principal, and `sourceIPAddress` is empty: the index does not
@@ -556,20 +556,13 @@ struct event_context {
     std::string configuration_id;
 };
 
-[[nodiscard]] inline auto event_version(change_event e) -> std::string_view {
-    switch (e) {
-        case change_event::lifecycle_expiration_delete:
-        case change_event::lifecycle_expiration_delete_marker_created:
-        case change_event::lifecycle_transition:
-        case change_event::object_restore_delete:
-        case change_event::object_tagging_put:
-        case change_event::object_tagging_delete:
-        case change_event::object_acl_put:
-            return "2.3";
-        default:
-            return "2.1";
-    }
-}
+/// The event version every record carries. S3 used 2.1, 2.2 (replication)
+/// and 2.3 (lifecycle, tagging, ACL, restore deletion) per event type until
+/// 2.4; since then one version for all events, raised whenever the
+/// structure gains a field. 2.7 is what real S3 sent in the interop run of
+/// 2026-12-16 (services/s3/aws-interop/), whose records had no field these
+/// lack.
+inline constexpr std::string_view event_version = "2.7";
 
 /// One record's event message (`{"Records":[...]}`).
 [[nodiscard]] inline auto event_json(const sequenced_change& c, const event_context& ctx)
@@ -599,7 +592,7 @@ struct event_context {
                              {"arn", "arn:" + ctx.partition + ":s3:::" + ctx.bucket}}},
                            {"object", std::move(object)}};
     boost::json::object rec{
-        {"eventVersion", event_version(r.event)},
+        {"eventVersion", event_version},
         {"eventSource", "aws:s3"},
         {"awsRegion", ctx.region},
         {"eventTime", aws_rest_xml::iso8601_ms(when)},
