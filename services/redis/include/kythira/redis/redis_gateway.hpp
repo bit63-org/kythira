@@ -49,6 +49,7 @@
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
 #include <kythira/redis/redis_txn_view.hpp>
+#include <kythira/redis/redis_verify.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_layer_membership.hpp>
 #include <kythira/redis/redis_key_writer.hpp>
@@ -1287,6 +1288,11 @@ protected:
     /// the key writer here, then the final pass.
     auto run_copy_in_job(redis_migration_job job) -> void;
     auto run_copy_out_job(redis_migration_job job) -> void;
+    /// `KYTHIRA.MIGRATE VERIFY` (task 8): create the verification job.
+    auto verify_command(session& s, const resp_command& cmd) -> std::string;
+    /// One verification: this cluster's keys read on both sides and
+    /// compared, then the other side's keys looked for here.
+    auto run_verify_job(redis_migration_job job) -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;

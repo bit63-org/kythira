@@ -60,6 +60,7 @@ enum class redis_migration_kind : std::uint8_t {
     replicate_out = 4,
     copy_in = 5,
     copy_out = 6,
+    verify = 7,
 };
 
 enum class redis_migration_state : std::uint8_t {
@@ -85,6 +86,8 @@ enum class redis_migration_state : std::uint8_t {
             return "copy-in";
         case redis_migration_kind::copy_out:
             return "copy-out";
+        case redis_migration_kind::verify:
+            return "verify";
     }
     return "unknown";
 }
@@ -273,7 +276,7 @@ private:
     redis_migration_job j;
     j._id = r.str();
     const auto kind = r.u8();
-    if (kind < 1 || kind > 6) {
+    if (kind < 1 || kind > 7) {
         throw redis_migration_decode_error("migration job record: unknown kind");
     }
     j._kind = static_cast<redis_migration_kind>(kind);

@@ -4620,6 +4620,261 @@ BOOST_AUTO_TEST_CASE(copy_out_to_redis_server, *boost::unit_test::timeout(300)) 
                       "a cluster-mode target has only database 0");
 }
 
+namespace {
+/// A verification job's findings (`<kind> <key> <detail>` lines).
+auto findings_of(const kythira::redis_reply& job) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if (auto r = status_field(job, "refusals")) {
+        for (const auto& e : r->_elements) {
+            out.push_back(e._text);
+        }
+    }
+    std::ranges::sort(out);
+    return out;
+}
+}  // namespace
+
+// KYTHIRA.MIGRATE VERIFY (redis-migration-tooling task 8, Requirement 9)
+// against another Kythira cluster: agreement after a copy, then every
+// kind of difference by name and count, LIMIT, SAMPLE and TOLERANCE.
+BOOST_AUTO_TEST_CASE(verify_against_another_cluster, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto c = typed_cluster();
+    const auto own = std::to_string(c->port(c->leader_of(k_sccache_group)));
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "sccache/s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HSET", "sccache/h", "f", "v", "g", "w"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SADD", "sccache/set", "a", "b", "c"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "sccache/l", "x", "y", "x"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "sccache/ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    for (int i = 0; i < 20; ++i) {
+        BOOST_CHECK_EQUAL(r.call({"SET", "k:" + std::to_string(i), std::to_string(i)}), "+OK\r\n");
+    }
+    constexpr std::int64_t k_keys = 25;
+
+    auto other = typed_cluster();
+    const auto there = "127.0.0.1:" + std::to_string(other->port(1));
+    resp_client t(other->port(1));
+    BOOST_REQUIRE_EQUAL(t.auth("ops", "ops-secret"), "+OK\r\n");
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    const std::vector<std::string> creds{"USER", "ops", "PASSWORD", "ops-secret"};
+    const auto verify = [&](std::vector<std::string> extra) {
+        std::vector<std::string> argv{"KYTHIRA.MIGRATE", "VERIFY", there};
+        argv.insert(argv.end(), creds.begin(), creds.end());
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        argv.emplace_back("WAIT");
+        return status(argv);
+    };
+
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + own})
+                    .starts_with("-ERR KYTHIRA.MIGRATE VERIFY against a gateway of this Kythira"));
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "VERIFY", there, "SAMPLE", "0"}),
+                      "-ERR SAMPLE must be a positive key count\r\n");
+    auto denied =
+        status({"KYTHIRA.MIGRATE", "VERIFY", there, "USER", "ops", "PASSWORD", "wrong", "WAIT"});
+    BOOST_REQUIRE(status_field(denied, "state"));
+    BOOST_CHECK_EQUAL(status_field(denied, "state")->_text, "failed");
+    BOOST_CHECK(status_field(denied, "error")->_text.starts_with("the other side refused AUTH"));
+
+    // An empty other side: every key is extra.
+    auto empty = verify({"COUNT", "7"});
+    BOOST_REQUIRE_EQUAL(status_field(empty, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_field(empty, "kind")->_text, "verify");
+    BOOST_CHECK_EQUAL(status_field(empty, "source")->_text, there);
+    BOOST_CHECK_EQUAL(status_count(empty, "keys-extra"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(empty, "keys-checked"), k_keys);
+    BOOST_CHECK_EQUAL(findings_of(empty).size(), static_cast<std::size_t>(k_keys));
+
+    // Copied: the sides agree.
+    auto copy =
+        status({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD", "ops-secret", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(copy, "state")->_text, "done");
+    auto same = verify({});
+    BOOST_REQUIRE_EQUAL(status_field(same, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(same, "keys-checked"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-checked-here"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-checked-there"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-differing"), 0);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-missing"), 0);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-extra"), 0);
+    BOOST_CHECK(findings_of(same).empty());
+
+    // One of each difference.
+    BOOST_CHECK_EQUAL(t.call({"SET", "k:1", "theirs"}), "+OK\r\n");       // value
+    BOOST_CHECK_EQUAL(t.call({"DEL", "k:2"}), ":1\r\n");                  // extra
+    BOOST_CHECK_EQUAL(t.call({"SET", "k:only-there", "x"}), "+OK\r\n");   // missing
+    BOOST_CHECK_EQUAL(t.call({"PEXPIRE", "k:3", "50000000"}), ":1\r\n");  // ttl
+    BOOST_CHECK_EQUAL(t.call({"DEL", "k:4"}), ":1\r\n");                  // type
+    BOOST_CHECK_EQUAL(t.call({"RPUSH", "k:4", "4"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(t.call({"SADD", "sccache/set", "d"}), ":1\r\n");  // value
+    // Half a second apart: within the default tolerance.
+    const auto here_ttl = std::stoll(r.call({"PTTL", "sccache/ttl"}).substr(1));
+    BOOST_CHECK_EQUAL(t.call({"PEXPIRE", "sccache/ttl", std::to_string(here_ttl - 500)}), ":1\r\n");
+    auto diff = verify({});
+    BOOST_REQUIRE_EQUAL(status_field(diff, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(diff, "keys-differing"), 4);
+    BOOST_CHECK_EQUAL(status_count(diff, "keys-missing"), 1);
+    BOOST_CHECK_EQUAL(status_count(diff, "keys-extra"), 1);
+    BOOST_CHECK_EQUAL(status_count(diff, "diff.value"), 2);
+    BOOST_CHECK_EQUAL(status_count(diff, "diff.ttl"), 1);
+    BOOST_CHECK_EQUAL(status_count(diff, "diff.type"), 1);
+    const auto lines = findings_of(diff);
+    BOOST_REQUIRE_EQUAL(lines.size(), 6U);
+    BOOST_CHECK_EQUAL(lines[0], "extra k:2 a string here");
+    BOOST_CHECK_EQUAL(lines[1], "missing k:only-there a string there");
+    BOOST_CHECK(lines[2].starts_with("ttl k:3 here none, there "));
+    BOOST_CHECK_EQUAL(lines[3], "type k:4 here string, there list");
+    BOOST_CHECK(lines[4].starts_with("value k:1 digest here "));
+    BOOST_CHECK(lines[5].starts_with("value sccache/set digest here "));
+
+    // A tight tolerance flags the deadline half a second apart; LIMIT names
+    // fewer, the counts stay whole; MATCH narrows both walks.
+    auto tight = verify({"TOLERANCE", "0", "LIMIT", "2"});
+    BOOST_CHECK_EQUAL(status_count(tight, "diff.ttl"), 2);
+    BOOST_CHECK_EQUAL(findings_of(tight).size(), 2U);
+    auto narrow = verify({"MATCH", "sccache/*"});
+    BOOST_CHECK_EQUAL(status_count(narrow, "keys-checked"), 5);
+    BOOST_CHECK_EQUAL(status_count(narrow, "keys-differing"), 1);
+
+    // SAMPLE checks at most n keys per side.
+    auto sampled = verify({"SAMPLE", "5"});
+    BOOST_REQUIRE_EQUAL(status_field(sampled, "state")->_text, "done");
+    BOOST_CHECK(status_count(sampled, "keys-checked-here") <= 5);
+    BOOST_CHECK(status_count(sampled, "keys-checked-there") <= 5);
+}
+
+// The same against a real redis-server when KYTHIRA_REDIS_SERVER names one,
+// standalone (with a sorted set Kythira does not hold, and a user that may
+// not DUMP) and as a three-primary Redis Cluster (keys read from their
+// slot's primary).
+BOOST_AUTO_TEST_CASE(verify_against_redis_server, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto server = redis_server_process::start();
+    if (!server) {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
+        return;
+    }
+    auto c = typed_cluster();
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HSET", "h", "f", "v", "g", "w"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "l", "x", "y"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    for (int i = 0; i < 40; ++i) {
+        BOOST_CHECK_EQUAL(r.call({"SET", "n:" + std::to_string(i), std::to_string(i)}), "+OK\r\n");
+    }
+    constexpr std::int64_t k_keys = 45;
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+    auto& dst = server->client();
+    const auto target = "127.0.0.1:" + std::to_string(server->port());
+    auto copy = status({"KYTHIRA.MIGRATE", "TO", target, "DB", "2", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(copy, "state")->_text, "done");
+    auto same = status({"KYTHIRA.MIGRATE", "VERIFY", target, "DB", "2", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(same, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(same, "keys-checked"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(same, "keys-differing") + status_count(same, "keys-missing") +
+                          status_count(same, "keys-extra"),
+                      0);
+    BOOST_CHECK(findings_of(same).empty());
+
+    // A sorted set only there; a user that may not DUMP reads type by type.
+    BOOST_CHECK_EQUAL(dst->call({"SELECT", "2"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(dst->call({"ZADD", "z", "1", "m"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(dst->call({"HSET", "h", "g", "changed"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(
+        dst->call({"ACL", "SETUSER", "nodump", "on", ">pw", "~*", "&*", "+@all", "-dump"}),
+        "+OK\r\n");
+    for (const auto& user : {std::string("default"), std::string("nodump")}) {
+        std::vector<std::string> argv{"KYTHIRA.MIGRATE", "VERIFY", target, "DB", "2", "WAIT"};
+        if (user == "nodump") {
+            argv.insert(argv.begin() + 3, {"USER", "nodump", "PASSWORD", "pw"});
+        }
+        auto diff = status(argv);
+        BOOST_REQUIRE_EQUAL(status_field(diff, "state")->_text, "done");
+        BOOST_CHECK_EQUAL(status_count(diff, "keys-missing"), 1);
+        BOOST_CHECK_EQUAL(status_count(diff, "keys-differing"), 1);
+        const auto lines = findings_of(diff);
+        BOOST_REQUIRE_EQUAL(lines.size(), 2U);
+        BOOST_CHECK_EQUAL(lines[0], "missing z a zset there");
+        BOOST_CHECK(lines[1].starts_with("value h digest here "));
+    }
+
+    // A three-primary cluster.
+    std::vector<std::unique_ptr<redis_server_process>> nodes;
+    std::vector<std::string> buses;
+    for (int i = 0; i < 3; ++i) {
+        const auto bus = buses.emplace_back(std::to_string(kythira::testing::free_port()));
+        nodes.push_back(redis_server_process::start({"--cluster-enabled", "yes", "--cluster-port",
+                                                     bus, "--cluster-config-file",
+                                                     "kythira-verify-" + bus + ".conf"}));
+    }
+    const std::array<std::pair<int, int>, 3> ranges{{{0, 5460}, {5461, 10922}, {10923, 16383}}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        BOOST_REQUIRE_EQUAL(
+            nodes[i]->client()->call({"CLUSTER", "ADDSLOTSRANGE", std::to_string(ranges[i].first),
+                                      std::to_string(ranges[i].second)}),
+            "+OK\r\n");
+    }
+    for (std::size_t i = 1; i < 3; ++i) {
+        BOOST_REQUIRE_EQUAL(nodes[0]->client()->call({"CLUSTER", "MEET", "127.0.0.1",
+                                                      std::to_string(nodes[i]->port()), buses[i]}),
+                            "+OK\r\n");
+    }
+    for (int w = 0; w < 1000; ++w) {
+        bool ok = true;
+        for (auto& n : nodes) {
+            ok = ok && n->client()->call({"CLUSTER", "INFO"}).find("cluster_state:ok") !=
+                           std::string::npos;
+            ok = ok && n->client()->call({"CLUSTER", "SLOTS"}).starts_with("*3");
+        }
+        if (ok) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    const auto seed = "127.0.0.1:" + std::to_string(nodes[1]->port());
+    auto clustered = status({"KYTHIRA.MIGRATE", "TO", seed, "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(clustered, "state")->_text, "done");
+    auto agree = status({"KYTHIRA.MIGRATE", "VERIFY", seed, "COUNT", "8", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(agree, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(agree, "keys-checked"), k_keys);
+    BOOST_CHECK_EQUAL(status_count(agree, "keys-checked-there"), k_keys);
+    BOOST_CHECK(findings_of(agree).empty());
+    // n:5's primary loses it; another primary gains a key.
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto slot = kythira::redis_key_slot("n:5");
+        if (slot >= ranges[i].first && slot <= ranges[i].second) {
+            BOOST_CHECK_EQUAL(nodes[i]->client()->call({"DEL", "n:5"}), ":1\r\n");
+        }
+        const auto extra_slot = kythira::redis_key_slot("only-there");
+        if (extra_slot >= ranges[i].first && extra_slot <= ranges[i].second) {
+            BOOST_CHECK_EQUAL(nodes[i]->client()->call({"SET", "only-there", "1"}), "+OK\r\n");
+        }
+    }
+    auto split = status({"KYTHIRA.MIGRATE", "VERIFY", seed, "WAIT"});
+    const auto split_lines = findings_of(split);
+    BOOST_REQUIRE_EQUAL(split_lines.size(), 2U);
+    BOOST_CHECK_EQUAL(split_lines[0], "extra n:5 a string here");
+    BOOST_CHECK_EQUAL(split_lines[1], "missing only-there a string there");
+}
+
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
     if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
         return;

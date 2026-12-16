@@ -133,6 +133,12 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
   - Peer detection (Redis, Valkey, ElastiCache, MemoryDB, Kythira) and
     Kythira self-identification in every handshake
   - _Requirements: 1.5, 8.1-8.5, 9.1-9.3, 10.1-10.3_
+  - In progress 2026-12-16: `KYTHIRA.MIGRATE VERIFY` built
+    (`redis_verify.hpp`, job kind `verify`; Requirements 9.1-9.2),
+    gateway tests against another Kythira cluster and (`KYTHIRA_REDIS_SERVER`)
+    a real server and a three-primary Redis Cluster. Left: the stand-alone
+    tool, the `migration` role, credentials by reference, IAM tokens, peer
+    detection, and a `VERIFY` option on every job (9.3).
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,
