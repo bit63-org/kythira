@@ -2823,7 +2823,7 @@ endif()
 # module is analysed as usual.
 if(NOT KYTHIRA_EC2_FLEET)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX
-        "/services/ec2/tests/ec2_proto_vectors_test\\.cpp$")
+        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener)_test\\.cpp$")
 endif()
 list(SORT TIDY_SOURCES)
 

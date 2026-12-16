@@ -41,6 +41,12 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_ids.hpp` | EC2 IDs rendered from and parsed back to the catalog's 64-bit IDs through antikythera's `proto::ec2_id`, and each kind's `InvalidXxxID.Malformed` code | 4 |
 | `include/kythira/ec2/ec2_ed25519.hpp` | pure Ed25519 through OpenSSL: a signing key from a raw secret, verification under a raw public key | 1, 6 |
 | `tests/ec2_ids_test.cpp`, `tests/ec2_proto_vectors_test.cpp` | IDs through `proto::ec2_id`; antikythera's signing vectors (every frame the controller signs) reproduced byte for byte through the overlay port | 1, 4 |
+| `include/kythira/ec2/ec2_server_group.hpp` | the server group's state machine: registration (failure domain, storage addresses), link up and down, reports deduplicated by (boot_id, report_seq) and accepted only in sequence, the newest inventory replacing what came before, reconciliation findings against the expected state, silence versus loss, enrollment (transport key, certificate requests and answers) | 5 |
+| `include/kythira/ec2/ec2_fleet.hpp` | the fleet layer's link session (hello rule, strict records, acks only after commit, closing on a hole), the backend interface, and the co-located backend over the server group | 5 |
+| `include/kythira/ec2/ec2_link_listener.hpp` | the TLS 1.3 listener helm connects to; the server comes from the client certificate's `urn:antikythera:server:<id>` | 5 |
+| `include/kythira/ec2/ec2_enrollment.hpp` | storage-role certificates (hold, khold, initiator) issued by the storage CA from what the server group registered, never from what a request asks for | 5 |
+| `include/kythira/ec2/ec2_sim_fleet.hpp` | simulated helms and hulls over the real link codecs, with link, report and command faults | 5 |
+| `tests/ec2_fleet_test.cpp`, `tests/ec2_link_listener_test.cpp` | the server group, sessions, signed envelopes on the hull model, the seeded exactly-once property test, enrollment; the listener end to end over TLS | 5 |
 | `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
 
 ## Upgrading the authorization reference
@@ -59,7 +65,8 @@ condition key that changed.
 |---|---|
 | `kythira_core_headers` | the public headers; `aws_ec2_protocol.hpp` (the EC2 query codec, task 2) over `aws_query_protocol.hpp`; later SigV4, the authorizer and the multi-raft host |
 | `aws_request_authorizer.hpp`, `sigv4_verifier.hpp`, `static_key_authorizer.hpp` | authentication and authorization in the front end (task 3) |
-| `OpenSSL::Crypto` | SigV4, request ids, the link's TLS, Ed25519 |
+| `OpenSSL::Crypto`, `OpenSSL::SSL` | SigV4, request ids, the link's TLS, Ed25519 |
+| `certificate_authority` (`raft/certificate_authority.hpp`) | the storage CA that signs storage-role certificates (task 5) |
 | `antikythera::proto` (overlay port `vcpkg-overlays/antikythera-proto`) | `proto::ec2_id` for every rendered ID; the link framing, envelopes, reports and the frames the controller signs; helm's mailbox slot codec, compiled here as `kythira_ec2_ak_mailbox` |
 | `cmake/kythira_test_helpers.cmake` | `kythira_scale_test_timeouts()` |
 

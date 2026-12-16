@@ -107,6 +107,20 @@ if(KYTHIRA_EC2_FLEET)
     # byte for byte through the overlay port, signed with OpenSSL.
     kythira_ec2_test(ec2_proto_vectors_test ec2_proto_vectors_test.cpp)
     target_link_libraries(ec2_proto_vectors_test PRIVATE kythira_ec2_fleet)
+
+    # Task 5, Requirements 5.1-5.4, 5.6, 5.7, 6.4, 17.1, 17.2: the server
+    # group, link sessions over the real link codecs, simulated helms (with
+    # the seeded exactly-once property test) and storage-role enrollment
+    # through the storage CA; then the TLS 1.3 link listener end to end.
+    if(TARGET certificate_authority)
+        kythira_ec2_test(ec2_fleet_test ec2_fleet_test.cpp)
+        target_link_libraries(ec2_fleet_test PRIVATE kythira_ec2_fleet certificate_authority)
+        kythira_ec2_test(ec2_link_listener_test ec2_link_listener_test.cpp)
+        target_link_libraries(ec2_link_listener_test PRIVATE kythira_ec2_fleet
+            certificate_authority OpenSSL::SSL)
+    else()
+        message(STATUS "ec2_fleet_test, ec2_link_listener_test: skipped (needs certificate_authority)")
+    endif()
 endif()
 
 kythira_scale_test_timeouts()
