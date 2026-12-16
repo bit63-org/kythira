@@ -73,6 +73,27 @@ public:
 
     auto start() -> void {
         auto self = this->shared_from_this();
+        {
+            // Outbound replication's stream (task 6) writes from its own
+            // thread, as pub/sub does, but waits for room instead of being
+            // cut off at the output buffer limit.
+            std::weak_ptr<connection> weak = self;
+            auto link = std::make_shared<redis_session_link>();
+            link->_push = [weak](std::string bytes) {
+                auto c = weak.lock();
+                return c && c->push(std::move(bytes));
+            };
+            link->_queued = [weak]() -> std::size_t {
+                auto c = weak.lock();
+                return c ? c->queued_bytes() : 0;
+            };
+            link->_close = [weak] {
+                if (auto c = weak.lock()) {
+                    c->close();
+                }
+            };
+            _session._link = std::move(link);
+        }
         // Pub/sub (task 29): set once, before the first command can run.
         if (_gw._config._pubsub) {
             std::weak_ptr<connection> weak = self;
@@ -132,6 +153,12 @@ public:
         }
         flush();
         return true;
+    }
+
+    /// Bytes waiting to be written to the socket.
+    [[nodiscard]] auto queued_bytes() -> std::size_t {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _out.size() + _writing_bytes;
     }
 
     /// Nothing received is left to run or to send: no queued command, no
@@ -901,6 +928,7 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
     this->stop_blocking();
     this->stop_pubsub();
     this->stop_migration_workers();
+    this->stop_feed_streams();
     if constexpr (k_transactional) {
         // Both hosts' hooks, so neither resolver calls a stopped gateway.
         _data.host().set_txn_forwarder({});

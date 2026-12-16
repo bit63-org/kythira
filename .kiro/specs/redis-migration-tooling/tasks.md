@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 6/16 tasks complete (phase A: 6/11, phase B: 0/5)
+## Status: 7/16 tasks complete (phase A: 7/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -78,12 +78,32 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     read-only and stops sweeping); credentials by reference (task 8);
     cluster-mode sources (one stream per primary).
 
-- [ ] 6. Change feed and outbound replication
+- [x] 6. Change feed and outbound replication
   - Effects ring on data leaders (rebuilt on leader change), zero cost
     without consumers; `feed_server` for `SYNC`/`PSYNC`, transaction
     blocks, offset checkpoints and resume (M1, M2); `WAIT` counts
     external replicas
   - _Requirements: 6.1-6.7_
+  - Done: `redis_apply_tap.hpp` (a hook in the three typed stores'
+    apply, stage and commit, reset on snapshot, split, merge and drop)
+    and `redis_change_feed.hpp` (state-based effects per log index read
+    before and after each entry, bounded ring, renderer to `SET PXAT`,
+    `DEL`, `HSET`/`HDEL`, `RESTORE ... REPLACE ABSTTL` and `MULTI`/`EXEC`);
+    `redis_feed_server.hpp` and `SYNC`/`PSYNC`/`REPLCONF`/`WAIT` (ids
+    209-212) in the front end: full sync at per-group indexes in both
+    framings, stream held until the disk-less replica's first `ACK`,
+    offset checkpoints every 64 KiB and `+CONTINUE`, `GETACK`, `INFO
+    replication` and `ROLE` as a primary; a tap exists only while a
+    stream reads it. Unit tests, and gateway tests against a scripted
+    replica and (`KYTHIRA_REDIS_SERVER`) a real one, in the memory and
+    engine stores; on 2026-12-16 the real-server case passed against
+    Redis 7.0 (full sync at RDB 10, stream, `WAIT`, partial resync after
+    the replica dropped the link). Deviations and follow-ups: the feed
+    is every replica's (not only leaders'), so the serving gateway needs
+    a replica of every group; a transaction spanning groups arrives as
+    one `MULTI`/`EXEC` per group, not one block; checkpoints live in the
+    serving front end's memory (a restart means a full sync); the RESP
+    parser now takes a bare-LF inline line, a replica's keepalive.
 
 - [x] 7. Bulk copy
   - `KYTHIRA.MIGRATE FROM|TO`, `SCAN`+`DUMP`/`RESTORE`, cluster-mode

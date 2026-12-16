@@ -56,6 +56,8 @@
 #include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
+#include <kythira/redis/redis_change_feed.hpp>
+#include <kythira/redis/redis_feed_server.hpp>
 #include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
 #include <kythira/redis/resp_protocol.hpp>
@@ -192,6 +194,15 @@ struct redis_gateway_config {
     /// (redis-migration-tooling tasks 3-4). Paths are taken relative to it
     /// and may not leave it. Empty: both are refused.
     std::string _migration_dir;
+    /// Outbound replication (redis-migration-tooling task 6): each group's
+    /// change feed keeps at most this many bytes of effects
+    /// (`KYTHIRA_REDIS_REPL_BACKLOG_BYTES`); a replica further behind takes
+    /// a full sync.
+    std::size_t _repl_backlog_bytes = 64U * 1024U * 1024U;
+    /// The RDB version of an external replica's full sync and of its
+    /// `RESTORE` payloads (`KYTHIRA_REDIS_REPL_RDB_VERSION`): 11 by default,
+    /// which Redis 7.2 and later and every Valkey load; 10 for Redis 7.0.
+    std::uint16_t _repl_rdb_version = 11;
 
     /// Identity forwarded commands authenticate as on the peer gateway. A
     /// command arriving on a connection authenticated as this user is never
@@ -880,6 +891,16 @@ protected:
         /// The inbound replication stream's session (task 5): its writes
         /// pass the read-only mode that refuses clients'.
         bool _replication = false;
+        /// A client connection's output, for a stream the front end
+        /// writes from its own thread (outbound replication, task 6); null
+        /// where nothing can be pushed (a `KYTHIRA.CALL`'s session, a
+        /// test's).
+        std::shared_ptr<redis_session_link> _link;
+        /// An external replica's handshake (`REPLCONF listening-port`,
+        /// `capa eof`), and once it sent `PSYNC`, its stream's record.
+        std::uint16_t _repl_listening_port = 0;
+        bool _repl_capa_eof = false;
+        std::shared_ptr<redis_feed_replica> _feed_replica;
     };
 
     /// A parked client (task 24). The gateway sets `_resume` before it
@@ -1222,6 +1243,37 @@ protected:
     auto handle_replicaof(session& s, const resp_command& cmd) -> std::string;
     /// `ROLE`: `master`, or this cluster as a primary's replica.
     auto handle_role(session& s, const resp_command& cmd) -> std::string;
+    /// Outbound replication (task 6, redis_feed_server.hpp). `SYNC` and
+    /// `PSYNC` from an external replica start its stream on a thread of
+    /// its own and answer nothing themselves: the stream does.
+    auto handle_psync(session& s, const resp_command& cmd) -> std::string;
+    /// `REPLCONF`: a replica's handshake options, and its `ACK`s (which
+    /// get no answer).
+    auto handle_replconf(session& s, const resp_command& cmd) -> std::string;
+    /// `WAIT numreplicas timeout` (Requirement 6.6): how many external
+    /// replicas acknowledged every write applied before it.
+    auto handle_wait(session& s, const resp_command& cmd) -> std::string;
+    auto run_feed_stream(std::shared_ptr<redis_feed_replica> replica,
+                         std::shared_ptr<redis_session_link> link, redis_psync_request request,
+                         bool capa_eof) -> void;
+    /// One group a stream reads: its feed, and the tap that fills it.
+    struct feed_group {
+        std::string _name;
+        group_id_type _group{};
+        std::shared_ptr<redis_feed_tap> _tap;
+    };
+    /// Under the group's lock: this stream's use of the group's feed,
+    /// installing the tap when none is (or another replaced ours).
+    auto feed_take_locked(const group_id_type& group, kv_store_type& kv, std::uint64_t applied)
+        -> std::shared_ptr<redis_feed_tap>;
+    /// The end of a stream's use of `groups`; the last user removes the
+    /// tap, so the store pays nothing again (Requirement 6.7).
+    auto feed_release(const std::vector<feed_group>& groups) -> void;
+    /// The groups as the stream took them are still every group, each
+    /// with this stream's tap in place.
+    [[nodiscard]] auto feed_groups_intact(const std::vector<feed_group>& groups) -> bool;
+    auto stop_feed_streams() -> void;
+    [[nodiscard]] auto feed_replica_views() -> std::vector<redis_feed_replica_view>;
     /// One inbound replication job: sync, then apply the stream until
     /// `REPLICAOF NO ONE`, a pause or a cancel.
     auto run_replicate_in_job(redis_migration_job job) -> void;
@@ -1893,6 +1945,22 @@ protected:
     std::set<std::string> _replica_stops;
     std::optional<redis_replica_status> _replica;
     std::map<std::string, redis_replicaof_options> _migration_credentials;
+    /// Outbound replication (task 6): the taps in use and their users,
+    /// the external replicas and their threads, and the checkpoints that
+    /// let a replica resume.
+    std::mutex _feed_mutex;
+    struct feed_slot {
+        std::shared_ptr<redis_feed_tap> _tap;
+        std::size_t _users = 0;
+    };
+    std::map<group_id_type, feed_slot> _feed_slots;
+    std::shared_ptr<redis_feed_signal> _feed_signal = std::make_shared<redis_feed_signal>();
+    std::vector<std::shared_ptr<redis_feed_replica>> _feed_replicas;
+    std::map<std::uint64_t, std::pair<std::thread, std::shared_ptr<redis_feed_replica>>>
+        _feed_threads;
+    redis_feed_checkpoints _feed_checkpoints;
+    std::atomic<std::uint64_t> _feed_next_id{0};
+    std::atomic<bool> _feed_stopping{false};
     /// SCAN-family cursors this front end issued (task 12): a key walk's
     /// next key and end, or a collection walk's key and last element.
     struct scan_cursor {
