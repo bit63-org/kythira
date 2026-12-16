@@ -135,6 +135,17 @@ BOOST_AUTO_TEST_CASE(rejects_bare_lf, *boost::unit_test::timeout(10)) {
     BOOST_CHECK_THROW(p.consume("*1\n"), resp_protocol_error);
 }
 
+// A Redis replica sends its primary a bare "\n" now and then while it
+// loads a sync; Redis takes LF alone as the end of an (empty) inline line.
+BOOST_AUTO_TEST_CASE(inline_line_may_end_in_bare_lf, *boost::unit_test::timeout(10)) {
+    resp_parser p;
+    auto cmds = p.consume("\n*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\nPING\n");
+    BOOST_REQUIRE_EQUAL(cmds.size(), 3u);
+    BOOST_CHECK(cmds[0]._argv.empty());
+    BOOST_CHECK(argv_of(cmds[1]) == (std::vector<std::string>{"REPLCONF", "ACK", "0"}));
+    BOOST_CHECK(argv_of(cmds[2]) == (std::vector<std::string>{"PING"}));
+}
+
 // Audit H3: a request trickled in small reads must cost time linear in its
 // size. The first parser restarted from the command's first byte on every
 // read and re-copied each finished argument, so a 32 MiB argument followed by
