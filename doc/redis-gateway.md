@@ -191,6 +191,8 @@ The Redis front end:
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
 | `KYTHIRA_REDIS_MIGRATION_DIR` | (empty) | The directory `KYTHIRA.RDB IMPORT` reads RDB files from and `KYTHIRA.RDB EXPORT` writes them to; paths are relative to it and may not leave it. Empty refuses both |
+| `KYTHIRA_REDIS_REPL_BACKLOG_BYTES` | `67108864` | Each group's change feed for outbound replication keeps at most this many bytes of effects; a replica further behind takes a full sync |
+| `KYTHIRA_REDIS_REPL_RDB_VERSION` | `11` | The RDB version of an outbound replica's full sync and `RESTORE` payloads: 10, 11, 12 or 80 (Valkey). 11 suits Redis 7.2+ and Valkey; 10 Redis 7.0 |
 | `KYTHIRA_REDIS_FORWARDING` | `true` | Forward a command whose shard this node does not lead to the leader's gateway, one hop. Off, the client gets a retryable error instead |
 | `KYTHIRA_REDIS_INTERNAL_USER` | `kythira-internal` | The ACL user forwarded commands authenticate as on the peer |
 | `KYTHIRA_REDIS_INTERNAL_SECRET` | none | That user's secret. Empty disables forwarding. The daemon appends the user to the loaded ACL itself, so the file never carries it |
@@ -1424,6 +1426,69 @@ front end's that ran `REPLICAOF`: other front ends stay writable and keep
 sweeping, so point clients at that gateway (or keep them away) while
 replicating, and a gateway restart needs `REPLICAOF` again. A source Redis
 Cluster (one stream per primary) is a follow-up.
+
+### Replicating to a Redis replica
+
+A self-managed Redis or Valkey server can be a replica of the cluster:
+point it at a gateway with `REPLICAOF host port`, with `masteruser` and
+`masterauth` naming a Kythira user allowed `SYNC`, `PSYNC`, `REPLCONF`
+(all `@admin @dangerous`, as in Redis). This is how a cluster is
+migrated *out* with no downtime: the replica follows every write until
+clients move to it and it runs `REPLICAOF NO ONE`.
+
+- The gateway it connects to must be a front end that holds a replica of
+  every group (a data node with every group, as for `KYTHIRA.RDB
+  EXPORT`); anywhere else the sync ends with an error naming a key whose
+  group has no replica there. The string-only cache store refuses it.
+- `PSYNC ? -1` (or `SYNC`, or an unknown history) gets `+FULLRESYNC
+  <replid> 0` and an RDB of every group, each read at a known log index:
+  a group this node leads first applies every write committed before
+  the sync began; a follower's replica is read at its own applied index
+  and what it lacks comes in the stream. The file's AUX fields name each
+  group's index (`kythira-group <group>:<index>`,
+  `kythira-consistency per-group`). Its version is
+  `KYTHIRA_REDIS_REPL_RDB_VERSION`: 11 by default, which Redis 7.2 and
+  later and every Valkey load; set 10 for Redis 7.0. A value the version
+  cannot hold is left out and logged.
+- A replica that sent `REPLCONF capa eof` (Redis 6 and later) gets the
+  disk-less framing (`$EOF:<mark>`), written as it is produced; the
+  stream then starts once the replica acknowledged loading it with its
+  first `REPLCONF ACK`, as Redis puts a disk-less replica online. Others
+  get `$<length>` and the file is built in memory first.
+- The stream is `SELECT 0`, then the effect of each write as an absolute
+  command: `SET key value [PXAT ms]` for strings, `DEL`, `HSET`/`HDEL`
+  for field writes to a hash, and `RESTORE key 0 <payload> REPLACE
+  [ABSTTL]` for any other change to a collection. Expiry, sweeps and
+  evictions arrive as the `DEL` or `PXAT` they caused, as a Redis primary
+  propagates them. A log entry with several effects (a `MULTI` block, a
+  script, a multi-key command) is sent as one `MULTI`/`EXEC`. Order is
+  kept per group, so per key, but not across groups, and a transaction
+  spanning groups arrives as one block per group (a replica can briefly
+  show a cross-group order no Kythira reader could).
+- Each group's effects come from a change feed fed by its state machine
+  on this node, bounded by `KYTHIRA_REDIS_REPL_BACKLOG_BYTES` (64 MiB)
+  per group. The feed exists only while a replica streams from it: with
+  none, applying a write costs nothing extra.
+- The offset counts the stream's bytes from the full sync. Every 64 KiB
+  the gateway records the offset with each group's index; a replica that
+  reconnects with `PSYNC <replid> <offset>` gets `+CONTINUE` from the
+  newest record at or before its offset when every group and its feed
+  are still there, and may first see again effects it already applied
+  (each is absolute, so applying it twice changes nothing). Otherwise,
+  or once its feed dropped the record's index, it gets a full sync.
+  The records are this front end's, in memory: after a gateway restart
+  a replica takes a full sync.
+- A split, merge or snapshot install of a group ends the streams that
+  read it (within a second); the replica reconnects and takes a full
+  sync. So does a replica too far behind for the backlog.
+- `WAIT numreplicas timeout` counts the replicas that acknowledged every
+  write applied on this node when it was called, asking a lagging one
+  for an `ACK` (`REPLCONF GETACK *`). The stream sends `PING` after ten
+  idle seconds.
+- `INFO replication` on that gateway reports `role:master`,
+  `connected_slaves`, a `slaveN:ip=…,port=…,state=…,offset=…,lag=…` line
+  per replica, `master_replid`, `master_repl_offset` and the backlog
+  size; `ROLE` lists the replicas as Redis does.
 
 ### Copying keys in from a server
 

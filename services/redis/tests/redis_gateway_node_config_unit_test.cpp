@@ -142,6 +142,8 @@ struct gateway_env {
         "KYTHIRA_REDIS_CAPACITY_DOCKER_CLUSTER",
         "KYTHIRA_REDIS_CAPACITY_NODE_PORT",
         "KYTHIRA_REDIS_CAPACITY_JOIN_ENV",
+        "KYTHIRA_REDIS_REPL_BACKLOG_BYTES",
+        "KYTHIRA_REDIS_REPL_RDB_VERSION",
     };
     gateway_env(const gateway_env&) = delete;
     auto operator=(const gateway_env&) -> gateway_env& = delete;
@@ -226,6 +228,30 @@ BOOST_AUTO_TEST_CASE(server_identity_settings) {
     BOOST_TEST(from_env()._gateway._redis_compat_version == "7.2.4");
     for (const char* bad : {"7.2.4-kythira", "7.2", "seven", ""}) {
         ::setenv("KYTHIRA_REDIS_COMPAT_VERSION", bad, 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+    }
+}
+
+// Outbound replication (redis-migration-tooling task 6): each group's
+// change feed backlog, and the RDB version replicas get, one of the
+// versions the export writes.
+BOOST_AUTO_TEST_CASE(outbound_replication_settings) {
+    gateway_env env;
+    ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+    {
+        auto opt = from_env();
+        BOOST_TEST(opt._gateway._repl_backlog_bytes == 64U * 1024U * 1024U);
+        BOOST_TEST(opt._gateway._repl_rdb_version == 11U);
+    }
+    ::setenv("KYTHIRA_REDIS_REPL_BACKLOG_BYTES", "1048576", 1);
+    ::setenv("KYTHIRA_REDIS_REPL_RDB_VERSION", "10", 1);
+    {
+        auto opt = from_env();
+        BOOST_TEST(opt._gateway._repl_backlog_bytes == 1048576U);
+        BOOST_TEST(opt._gateway._repl_rdb_version == 10U);
+    }
+    for (const char* bad : {"9", "13", "eleven", ""}) {
+        ::setenv("KYTHIRA_REDIS_REPL_RDB_VERSION", bad, 1);
         BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
     }
 }

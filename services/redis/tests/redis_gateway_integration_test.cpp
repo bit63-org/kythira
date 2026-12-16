@@ -3556,7 +3556,9 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_a_primary, *boost::unit_test::timeout(240
 
 namespace {
 /// A redis-server (or valkey-server) that KYTHIRA_REDIS_SERVER names, on a
-/// free port without persistence; nullopt when the variable is unset.
+/// free port without persistence, in a directory of its own (a replica
+/// that loads its sync from disk writes the file there); nullopt when the
+/// variable is unset.
 class redis_server_process {
 public:
     static auto start(const std::vector<std::string>& extra = {})
@@ -3567,6 +3569,10 @@ public:
         }
         auto p = std::unique_ptr<redis_server_process>(new redis_server_process());
         p->_port = kythira::testing::free_port();
+        p->_dir =
+            std::filesystem::temp_directory_path() /
+            ("kythira-redis-server-" + std::to_string(::getpid()) + "-" + std::to_string(p->_port));
+        std::filesystem::create_directories(p->_dir);
         p->_pid = ::fork();
         BOOST_REQUIRE(p->_pid >= 0);
         if (p->_pid == 0) {
@@ -3580,7 +3586,9 @@ public:
                                           "--appendonly",
                                           "no",
                                           "--repl-diskless-sync-delay",
-                                          "0"};
+                                          "0",
+                                          "--dir",
+                                          p->_dir.string()};
             args.insert(args.end(), extra.begin(), extra.end());
             std::vector<char*> argv;
             for (auto& a : args) {
@@ -3609,12 +3617,15 @@ public:
         ::kill(_pid, SIGTERM);
         int st = 0;
         ::waitpid(_pid, &st, 0);
+        std::error_code ec;
+        std::filesystem::remove_all(_dir, ec);
     }
     [[nodiscard]] auto port() const -> std::uint16_t { return _port; }
     [[nodiscard]] auto client() -> std::unique_ptr<resp_client>& { return _client; }
 
 private:
     redis_server_process() = default;
+    std::filesystem::path _dir;
     std::uint16_t _port = 0;
     pid_t _pid = -1;
     std::unique_ptr<resp_client> _client;
@@ -3694,6 +3705,343 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_redis_server, *boost::unit_test::timeout(
 
     BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(r.call({"SET", "s", "mine"}), "+OK\r\n");
+}
+
+// redis-migration-tooling task 6: an external replica of a gateway. A
+// scripted replica checks the protocol byte by byte: the full sync (both
+// framings), the stream of effects, ACKs and WAIT, INFO and ROLE, and a
+// resume with +CONTINUE.
+namespace {
+using tcp = boost::asio::ip::tcp;
+
+class fake_replica {
+public:
+    explicit fake_replica(std::uint16_t port) : _sock(_io) {
+        _sock.connect(tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+    }
+
+    auto call(const std::vector<std::string>& argv) -> std::string {
+        send(resp_client::encode(argv));
+        return line() + "\r\n";
+    }
+
+    void send(const std::string& bytes) { boost::asio::write(_sock, boost::asio::buffer(bytes)); }
+
+    /// One CRLF-terminated line, without the CRLF.
+    auto line() -> std::string {
+        for (;;) {
+            if (const auto at = _buf.find("\r\n"); at != std::string::npos) {
+                auto out = _buf.substr(0, at);
+                _buf.erase(0, at + 2);
+                return out;
+            }
+            fill();
+        }
+    }
+
+    /// Exactly `n` bytes.
+    auto bytes(std::size_t n) -> std::string {
+        while (_buf.size() < n) {
+            fill();
+        }
+        auto out = _buf.substr(0, n);
+        _buf.erase(0, n);
+        return out;
+    }
+
+    /// The snapshot after +FULLRESYNC, in either framing.
+    auto snapshot() -> std::string {
+        const auto head = line();
+        BOOST_REQUIRE(head.starts_with("$"));
+        if (head.starts_with("$EOF:")) {
+            const auto mark = head.substr(5);
+            BOOST_REQUIRE_EQUAL(mark.size(), 40U);
+            for (;;) {
+                if (const auto at = _buf.find(mark); at != std::string::npos) {
+                    auto out = _buf.substr(0, at);
+                    _buf.erase(0, at + mark.size());
+                    return out;
+                }
+                fill();
+            }
+        }
+        return bytes(std::stoull(head.substr(1)));
+    }
+
+    /// The stream's next command; its bytes count toward the offset.
+    auto command() -> std::vector<std::string> {
+        for (;;) {
+            if (!_pending.empty()) {
+                auto out = std::move(_pending.front());
+                _pending.erase(_pending.begin());
+                return out;
+            }
+            if (!_buf.empty()) {
+                _offset += static_cast<std::int64_t>(_buf.size());
+                for (auto& c : _parser.consume(std::string_view(_buf))) {
+                    _pending.push_back(std::move(c._argv));
+                }
+                _buf.clear();
+                continue;
+            }
+            fill();
+        }
+    }
+
+    /// The next command other than PING and REPLCONF GETACK.
+    auto write() -> std::vector<std::string> {
+        for (;;) {
+            auto c = command();
+            if (c.front() != "PING" && c.front() != "REPLCONF") {
+                return c;
+            }
+        }
+    }
+
+    /// Bytes of the stream consumed so far (complete commands only: the
+    /// test reads whole commands).
+    [[nodiscard]] auto offset() const -> std::int64_t { return _offset; }
+    void start_offset(std::int64_t o) { _offset = o; }
+
+    void ack() { send(resp_client::encode({"REPLCONF", "ACK", std::to_string(_offset)})); }
+
+    auto closed() -> bool {
+        try {
+            for (int i = 0; i < 100; ++i) {
+                fill();
+            }
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    }
+
+private:
+    void fill() {
+        std::array<char, 65536> chunk{};
+        const auto n = _sock.read_some(boost::asio::buffer(chunk));
+        _buf.append(chunk.data(), n);
+    }
+
+    boost::asio::io_context _io;
+    tcp::socket _sock;
+    std::string _buf;
+    kythira::resp_parser _parser;
+    std::vector<std::vector<std::string>> _pending;
+    std::int64_t _offset = 0;
+};
+
+/// Every key of an RDB file, by name, as its decoded value.
+auto rdb_keys(const std::string& file) -> std::map<std::string, kythira::rdb_value> {
+    kythira::rdb_memory_source src(file);
+    kythira::rdb_reader reader(src);
+    std::map<std::string, kythira::rdb_value> out;
+    while (auto rec = reader.next()) {
+        if (auto* k = std::get_if<kythira::rdb_key>(&*rec)) {
+            out[k->_key] = kythira::rdb_decode_value(reader.format(), k->_type, k->_payload);
+        }
+    }
+    return out;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(replicate_out_to_a_scripted_replica, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto c = typed_cluster();
+    const auto port = c->port(c->leader_of(k_sccache_group));
+    resp_client r(port);
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HSET", "h", "f", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "0", "0"}), ":0\r\n");
+    BOOST_CHECK_EQUAL(r.call({"PSYNC", "?"}),
+                      "-ERR wrong number of arguments for 'psync' command\r\n");
+
+    // The full sync is read from this node's replica of each group, which
+    // may trail a group another node leads; such a write would come in the
+    // stream instead. The checks below want all four in the file, so the
+    // replica syncs again until they are.
+    std::unique_ptr<fake_replica> sync;
+    std::string full;
+    std::map<std::string, kythira::rdb_value> keys;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        sync = std::make_unique<fake_replica>(port);
+        BOOST_REQUIRE_EQUAL(sync->call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(sync->call({"REPLCONF", "listening-port", "7777"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(sync->call({"REPLCONF", "capa", "eof", "capa", "psync2"}), "+OK\r\n");
+        sync->send(resp_client::encode({"PSYNC", "?", "-1"}));
+        full = sync->line();
+        BOOST_REQUIRE(full.starts_with("+FULLRESYNC "));
+        keys = rdb_keys(sync->snapshot());
+        if (keys.size() == 4) {
+            break;
+        }
+        sync.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    auto& rep = *sync;
+    const auto replid = full.substr(12, 40);
+    BOOST_CHECK(full.ends_with(" 0"));
+    // A disk-less replica says it loaded the file before the stream starts.
+    BOOST_CHECK(bulk_body(r.call({"INFO", "replication"})).find("state=send_bulk") !=
+                std::string::npos);
+    rep.ack();
+    BOOST_CHECK_EQUAL(keys.count("s"), 1U);
+    BOOST_CHECK_EQUAL(keys.count("h"), 1U);
+    BOOST_CHECK_EQUAL(keys.count("set"), 1U);
+    BOOST_CHECK_EQUAL(keys.count("ttl"), 1U);
+
+    // The stream: SELECT, then each write as an absolute one.
+    BOOST_CHECK((rep.command() == std::vector<std::string>{"SELECT", "0"}));
+    BOOST_CHECK_EQUAL(r.call({"SET", "a", "1"}), "+OK\r\n");
+    BOOST_CHECK((rep.write() == std::vector<std::string>{"SET", "a", "1"}));
+    BOOST_CHECK_EQUAL(r.call({"HSET", "h", "g", "w"}), ":1\r\n");
+    BOOST_CHECK((rep.write() == std::vector<std::string>{"HSET", "h", "g", "w"}));
+    BOOST_CHECK_EQUAL(r.call({"EXPIRE", "s", "1000"}), ":1\r\n");
+    const auto expire = rep.write();
+    BOOST_REQUIRE_EQUAL(expire.size(), 5U);
+    BOOST_CHECK_EQUAL(expire[0], "SET");
+    BOOST_CHECK_EQUAL(expire[3], "PXAT");
+    BOOST_CHECK_EQUAL(r.call({"DEL", "set"}), ":1\r\n");
+    BOOST_CHECK((rep.write() == std::vector<std::string>{"DEL", "set"}));
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "l", "x", "y"}), ":2\r\n");
+    const auto restore = rep.write();
+    BOOST_REQUIRE_EQUAL(restore.size(), 5U);
+    BOOST_CHECK_EQUAL(restore[0], "RESTORE");
+    BOOST_CHECK_EQUAL(restore[4], "REPLACE");
+
+    // ACKs: WAIT counts the replica once it acknowledged every write.
+    const auto info = [&] { return bulk_body(r.call({"INFO", "replication"})); };
+    BOOST_CHECK_EQUAL(info_field(info(), "connected_slaves"), "1");
+    BOOST_CHECK(info_field(info(), "slave0").starts_with("ip=127.0.0.1,port=7777,state=online"));
+    BOOST_CHECK_EQUAL(info_field(info(), "master_replid"), replid);
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "1", "50"}), ":0\r\n");
+    rep.ack();
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "1", "5000"}), ":1\r\n");
+    BOOST_CHECK(r.call({"ROLE"}).starts_with("*3\r\n$6\r\nmaster\r\n:"));
+    BOOST_CHECK_EQUAL(r.call({"SET", "b", "2"}), "+OK\r\n");
+    // A WAIT with the replica behind asks it for an ACK.
+    std::thread acker([&] {
+        for (;;) {
+            auto cmd = rep.command();
+            if (cmd.size() == 3 && cmd[0] == "REPLCONF" && cmd[1] == "GETACK") {
+                rep.ack();
+                return;
+            }
+        }
+    });
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "1", "5000"}), ":1\r\n");
+    acker.join();
+
+    // The replica drops its link and resumes where it was.
+    const auto at = rep.offset();
+    {
+        fake_replica again(port);
+        BOOST_CHECK_EQUAL(again.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+        again.send(resp_client::encode({"PSYNC", replid, std::to_string(at + 1)}));
+        BOOST_CHECK_EQUAL(again.line(), "+CONTINUE " + replid);
+        BOOST_CHECK_EQUAL(r.call({"SET", "c", "3"}), "+OK\r\n");
+        // Effects the replica may hold already can come again first.
+        for (;;) {
+            auto w = again.write();
+            if (w == std::vector<std::string>{"SET", "c", "3"}) {
+                break;
+            }
+            BOOST_CHECK(w.front() == "SET" || w.front() == "SELECT" || w.front() == "HSET" ||
+                        w.front() == "DEL" || w.front() == "RESTORE" || w.front() == "MULTI" ||
+                        w.front() == "EXEC");
+        }
+    }
+    // An unknown history gets a full sync, here with its length first.
+    fake_replica other(port);
+    BOOST_CHECK_EQUAL(other.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    other.send(resp_client::encode({"PSYNC", std::string(40, 'f'), "100"}));
+    BOOST_CHECK(other.line().starts_with("+FULLRESYNC "));
+    keys = rdb_keys(other.snapshot());
+    BOOST_CHECK_EQUAL(keys.count("c"), 1U);
+    BOOST_CHECK_EQUAL(keys.count("set"), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(replicate_out_to_redis_server, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    auto server =
+        redis_server_process::start({"--masteruser", "ops", "--masterauth", "ops-secret"});
+    if (!server) {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER is not set; skipped");
+        return;
+    }
+    auto& rep = server->client();
+    // Redis before 7.2 loads RDB 10 at most; 7.2 and later (and every
+    // Valkey, which reports 7.2.4) load the default 11.
+    redis_gateway_config cfg;
+    const auto version = info_field(bulk_body(rep->call({"INFO", "server"})), "redis_version");
+    if (version < "7.2") {
+        cfg._repl_rdb_version = 10;
+    }
+    auto c = typed_cluster(cfg);
+    const auto port = c->port(c->leader_of(k_sccache_group));
+    resp_client r(port);
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "s", "1"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HSET", "h", "f", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SADD", "set", "a", "b"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "l", "x", "y"}), ":2\r\n");
+    const auto wait_for = [&](const std::vector<std::string>& argv, const std::string& want) {
+        std::string got;
+        for (int i = 0; i < 1000; ++i) {
+            got = rep->call(argv);
+            if (got == want) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        return got;
+    };
+    BOOST_CHECK_EQUAL(rep->call({"REPLICAOF", "127.0.0.1", std::to_string(port)}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(wait_for({"GET", "s"}, bulk("1")), bulk("1"));
+    BOOST_CHECK_EQUAL(rep->call({"HGET", "h", "f"}), bulk("v"));
+    BOOST_CHECK_EQUAL(rep->call({"SCARD", "set"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(rep->call({"LRANGE", "l", "0", "-1"}), "*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+
+    // The stream, and WAIT once the replica acknowledged it.
+    BOOST_CHECK_EQUAL(r.call({"HSET", "h", "g", "w"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "l", "z"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(r.call({"DEL", "set"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "t", "v", "EX", "1000"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "1", "10000"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(rep->call({"HGET", "h", "g"}), bulk("w"));
+    BOOST_CHECK_EQUAL(rep->call({"LLEN", "l"}), ":3\r\n");
+    BOOST_CHECK_EQUAL(rep->call({"EXISTS", "set"}), ":0\r\n");
+    const auto ttl = rep->call({"TTL", "t"});
+    BOOST_CHECK(ttl == ":1000\r\n" || ttl == ":999\r\n");
+    const auto info = bulk_body(rep->call({"INFO", "replication"}));
+    BOOST_CHECK_EQUAL(info_field(info, "master_link_status"), "up");
+
+    // The replica's link drops; it comes back with a partial resync.
+    BOOST_CHECK(rep->call({"CLIENT", "KILL", "TYPE", "master"}).starts_with(":"));
+    BOOST_CHECK_EQUAL(r.call({"SET", "after", "kill"}), "+OK\r\n");
+    BOOST_CHECK_EQUAL(wait_for({"GET", "after"}, bulk("kill")), bulk("kill"));
+    const auto stats = bulk_body(rep->call({"INFO", "stats"}));
+    BOOST_TEST_MESSAGE("replica stats: " << info_field(stats, "sync_partial_ok"));
+    BOOST_CHECK_EQUAL(rep->call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+    // The stream notices the closed link within its one-second check.
+    std::string slaves;
+    for (int i = 0; i < 300; ++i) {
+        slaves = info_field(bulk_body(r.call({"INFO", "replication"})), "connected_slaves");
+        if (slaves == "0") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK_EQUAL(slaves, "0");
 }
 
 // redis-migration-tooling task 7: KYTHIRA.MIGRATE FROM copies a server's

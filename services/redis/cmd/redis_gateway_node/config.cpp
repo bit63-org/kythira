@@ -5,6 +5,7 @@
 
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_notify.hpp>
+#include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <raft/layer_identity_uri.hpp>
 #include <raft/net_bind.hpp>
@@ -733,6 +734,20 @@ auto from_env() -> node_options {
     g._forwarding =
         to_bool("KYTHIRA_REDIS_FORWARDING", get_opt("KYTHIRA_REDIS_FORWARDING", "true"));
     g._migration_dir = get_opt("KYTHIRA_REDIS_MIGRATION_DIR", "");
+    g._repl_backlog_bytes =
+        static_cast<std::size_t>(to_u64("KYTHIRA_REDIS_REPL_BACKLOG_BYTES",
+                                        get_opt("KYTHIRA_REDIS_REPL_BACKLOG_BYTES", "67108864")));
+    {
+        const auto version = get_opt("KYTHIRA_REDIS_REPL_RDB_VERSION", "11");
+        if (!kythira::redis_rdb_export_format(version)) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_REPL_RDB_VERSION must be 10, 11, 12 or 80, "
+                "got " +
+                version);
+        }
+        g._repl_rdb_version =
+            static_cast<std::uint16_t>(to_u64("KYTHIRA_REDIS_REPL_RDB_VERSION", version));
+    }
     g._internal_user = get_opt("KYTHIRA_REDIS_INTERNAL_USER", "kythira-internal");
     g._internal_secret = get_opt("KYTHIRA_REDIS_INTERNAL_SECRET", "");
     // Forwarding carries the internal secret, so it follows the listener: a
@@ -1347,6 +1362,8 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_IMMUTABLE_VALUES                                           [true]\n"
            "  KYTHIRA_REDIS_FORWARDING                                                 [true]\n"
            "  KYTHIRA_REDIS_MIGRATION_DIR      KYTHIRA.RDB IMPORT/EXPORT files; empty refuses\n"
+           "  KYTHIRA_REDIS_REPL_BACKLOG_BYTES change feed per group, replicas  [67108864]\n"
+           "  KYTHIRA_REDIS_REPL_RDB_VERSION   full sync + RESTORE RDB version (10/11/12/80) [11]\n"
            "  KYTHIRA_REDIS_INTERNAL_USER      ACL user forwarded commands run as     "
            "[kythira-internal]\n"
            "  KYTHIRA_REDIS_INTERNAL_SECRET    that user's secret; empty disables forwarding\n"
