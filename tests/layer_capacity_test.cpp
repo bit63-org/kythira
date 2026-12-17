@@ -377,8 +377,13 @@ BOOST_AUTO_TEST_CASE(latency_alone_does_not_hold_a_scale_in_back_by_projection) 
         m.load.backlog = 100;
         m.load.latency_ms = 390.0;
     }
+    // With no requests reported, the member with the least backlog goes,
+    // not the greatest id.
+    members[0].load.backlog = 40;
     std::int64_t now = 0;
-    BOOST_TEST(run(p, members, now, 12, cfg).is_scale_in());
+    const auto d = run(p, members, now, 12, cfg);
+    BOOST_REQUIRE(d.is_scale_in());
+    BOOST_TEST((d.node() == std::optional<std::string>{"a"}));
     // Bad marks are reported by name.
     cfg.latency_ms = {._high = 100.0, ._low = 200.0};
     BOOST_TEST(!layer_capacity_policy<>(cfg).validate());

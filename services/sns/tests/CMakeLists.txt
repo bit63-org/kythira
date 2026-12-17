@@ -167,6 +167,10 @@ kythira_sns_test(sns_gateway_test sns_gateway_test.cpp)
 # RSS for the Redis gateway's cluster tests.
 if(KYTHIRA_SNS_MODULE_AVAILABLE)
     add_beast_test(sns_module_test sns_module_test.cpp)
+    # sns_module.hpp calls the capacity loop's factory, defined in its own
+    # unit beside the module.
+    target_sources(sns_module_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../cmd/sns_node/sns_delivery_capacity_docker.cpp")
     target_link_libraries(sns_module_test PRIVATE
         kythira_sns_node_common kythira_test_support Threads::Threads)
     set_target_properties(sns_module_test PROPERTIES
@@ -176,6 +180,14 @@ if(KYTHIRA_SNS_MODULE_AVAILABLE)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         LABELS "integration;sns;sns-module" TIMEOUT 300)
 endif()
+
+# Task 9, Requirement 10.4: the delivery layer's capacity loop on the topic
+# group's leader, against the scripted quorum manager (a sustained backlog
+# or latency adds a delivery node, a quiet layer drains one through the
+# member list before its machine goes, only the leader acts, other layers'
+# members do not count).
+kythira_sns_test(sns_delivery_capacity_test sns_delivery_capacity_test.cpp)
+target_link_libraries(sns_delivery_capacity_test PRIVATE kythira_test_support)  # the mock manager
 
 # Task 3: the checked-in action table is what tools/gen_sns_actions.py makes
 # of the pinned service reference.

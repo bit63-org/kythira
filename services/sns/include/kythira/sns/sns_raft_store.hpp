@@ -123,6 +123,17 @@ public:
         return node != nullptr && node->is_leader();
     }
 
+    /// This replica's current term; 0 with no replica. With `leads`, the
+    /// capacity loop's lease (fenced by the term).
+    [[nodiscard]] auto term() const -> std::uint64_t {
+        const auto d = _host.resolve(std::string(k_key));
+        if (!d) {
+            return 0;
+        }
+        auto* node = _host.group_node(d->_group_id);
+        return node == nullptr ? 0 : static_cast<std::uint64_t>(node->get_current_term());
+    }
+
     /// The index this node's replica has applied; 0 with no replica.
     [[nodiscard]] auto applied_index() const -> std::uint64_t {
         return any_read([](const auto& sm) { return std::uint64_t{sm.last_applied_index()}; },

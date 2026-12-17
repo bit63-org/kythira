@@ -429,6 +429,97 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
     BOOST_TEST(refusal(with({{"SNS_FORWARD_SECRET", "short"}})).starts_with("SNS_FORWARD_SECRET"));
 }
 
+BOOST_AUTO_TEST_CASE(the_delivery_capacity_loop_is_off_by_default_and_read_whole) {
+    auto o = std::get<sns::sns_node_options>(options(base()));
+    BOOST_TEST(!o._capacity._enabled);
+    BOOST_TEST(o._capacity._dry_run);
+    BOOST_TEST(o._capacity._min_members == 1U);
+
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_CAPACITY", "delivery"},
+                      {"KYTHIRA_SNS_CAPACITY_DRY_RUN", "off"},
+                      {"KYTHIRA_SNS_CAPACITY_SCALE_IN", "off"},
+                      {"KYTHIRA_SNS_CAPACITY_MIN_MEMBERS", "2"},
+                      {"KYTHIRA_SNS_CAPACITY_MAX_MEMBERS", "8"},
+                      {"KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH", "5000"},
+                      {"KYTHIRA_SNS_CAPACITY_BACKLOG_LOW", "500"},
+                      {"KYTHIRA_SNS_CAPACITY_LATENCY_HIGH_MS", "2000.5"},
+                      {"KYTHIRA_SNS_CAPACITY_LATENCY_LOW_MS", "250"},
+                      {"KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU", "0.9"},
+                      {"KYTHIRA_SNS_CAPACITY_SUSTAINED_MS", "60000"},
+                      {"KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS", "600000"},
+                      {"KYTHIRA_SNS_CAPACITY_COOLDOWN_MS", "120000"},
+                      {"KYTHIRA_SNS_CAPACITY_DRAIN_DEADLINE_MS", "300000"},
+                      {"KYTHIRA_SNS_CAPACITY_INTERVAL_MS", "1000"},
+                      {"KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE", "kythira/sns_node:dev"},
+                      {"KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK", "sns"},
+                      {"KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER", "east"},
+                      {"KYTHIRA_SNS_CAPACITY_NODE_PORT", "7401"},
+                      {"KYTHIRA_SNS_CAPACITY_JOIN_ENV",
+                       "KYTHIRA_SNS_ROLES=delivery;SNS_DATA_ENDPOINTS=https://d1:9911,https://"
+                       "d2:9911"}})));
+    const auto& c = o._capacity;
+    BOOST_TEST(c._enabled);
+    BOOST_TEST(!c._dry_run);
+    BOOST_TEST(!c._scale_in);
+    BOOST_TEST(c._min_members == 2U);
+    BOOST_TEST(c._max_members == 8U);
+    BOOST_TEST(c._backlog_high == 5000.0);
+    BOOST_TEST(c._latency_high_ms == 2000.5);
+    BOOST_TEST(c._overload_cpu == 0.9);
+    BOOST_TEST(c._sustained.count() == 60000);
+    BOOST_TEST(c._interval.count() == 1000);
+    BOOST_TEST(c._docker_image == "kythira/sns_node:dev");
+    BOOST_TEST(c._node_port == 7401U);
+    BOOST_TEST((c._join_env ==
+                std::vector<std::string>{"KYTHIRA_SNS_ROLES=delivery",
+                                         "SNS_DATA_ENDPOINTS=https://d1:9911,https://d2:9911"}));
+
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_CAPACITY", "gateway"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY must"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_CAPACITY", "delivery"},
+                             {"KYTHIRA_SNS_ROLES", "delivery"},
+                             {"SNS_DATA_ENDPOINTS", "https://d1:9911"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY needs the data role"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_CAPACITY", "delivery"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE is required"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_CAPACITY", "delivery"},
+                             {"KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE", "i"},
+                             {"KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK", "n"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER is required"));
+    const auto docker = [](std::initializer_list<std::pair<const std::string, std::string>> x) {
+        auto vars = with(x);
+        vars["KYTHIRA_SNS_CAPACITY"] = "delivery";
+        vars["KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE"] = "i";
+        vars["KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK"] = "n";
+        vars["KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER"] = "c";
+        return vars;
+    };
+    BOOST_TEST(refusal(docker({})) == "<accepted>");
+    BOOST_TEST(refusal(docker({{"KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH", "0"},
+                               {"KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU", "0"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY: set at least one"));
+    BOOST_TEST(refusal(docker({{"KYTHIRA_SNS_CAPACITY_BACKLOG_LOW", "5000"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY: each low mark"));
+    BOOST_TEST(refusal(docker({{"KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS", "1000"}}))
+                   .starts_with("KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS"));
+    for (const auto& [name, value] : std::vector<std::pair<std::string, std::string>>{
+             {"KYTHIRA_SNS_CAPACITY_DRY_RUN", "maybe"},
+             {"KYTHIRA_SNS_CAPACITY_MIN_MEMBERS", "0"},
+             {"KYTHIRA_SNS_CAPACITY_MAX_MEMBERS", "x"},
+             {"KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH", "-1"},
+             {"KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU", "1.5"},
+             {"KYTHIRA_SNS_CAPACITY_INTERVAL_MS", "5"},
+             {"KYTHIRA_SNS_CAPACITY_NODE_PORT", "70000"},
+             {"KYTHIRA_SNS_CAPACITY_JOIN_ENV", "KYTHIRA_NODE_ID=9"},
+         }) {
+        BOOST_TEST_CONTEXT(name) {
+            BOOST_TEST(refusal(with({{name, value}})).starts_with(name));
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     namespace L = kythira::layers;
     auto o = std::get<sns::sns_node_options>(options(base()));
