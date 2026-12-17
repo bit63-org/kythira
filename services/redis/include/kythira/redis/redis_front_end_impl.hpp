@@ -87,8 +87,6 @@ private:
     redis_forward_link& _link;
 };
 
-/// A TLS client context for an outside primary: its certificate must chain
-/// to `CACERT` (or the system's roots) and name the host dialled.
 /// The process environment, for `PASSWORD-ENV`.
 inline auto process_env(const std::string& name) -> std::optional<std::string> {
     const char* v = std::getenv(name.c_str());  // NOLINT(concurrency-mt-unsafe)
@@ -98,25 +96,10 @@ inline auto process_env(const std::string& name) -> std::optional<std::string> {
     return std::string(v);
 }
 
+/// A TLS client context for an outside server (redis_endpoint_tls.hpp).
 inline auto replica_tls_context(const redis_replicaof_options& o)
     -> std::shared_ptr<boost::asio::ssl::context> {
-    namespace ssl = boost::asio::ssl;
-    auto ctx = std::make_shared<ssl::context>(ssl::context::tls_client);
-    ctx->set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
-                     ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
-    ctx->set_verify_mode(o._insecure ? ssl::verify_none : ssl::verify_peer);
-    if (o._insecure) {
-        // INSECURE: no CA needed; the worker logs every such connection.
-    } else if (o._ca_file.empty()) {
-        ctx->set_default_verify_paths();
-    } else {
-        ctx->load_verify_file(o._ca_file);
-    }
-    if (!o._cert_file.empty()) {
-        ctx->use_certificate_chain_file(o._cert_file);
-        ctx->use_private_key_file(o._key_file, ssl::context::pem);
-    }
-    return ctx;
+    return redis_endpoint_tls_context(o);
 }
 
 inline auto to_bytes(std::string_view s) -> std::vector<std::byte> {

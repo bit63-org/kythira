@@ -33,6 +33,7 @@
 #include <kythira/redis/redis_blocking.hpp>
 #include <kythira/redis/redis_script_exec.hpp>
 #include <kythira/redis/redis_catalog_access.hpp>
+#include <kythira/redis/redis_endpoint_tls.hpp>
 #include <kythira/redis/redis_cluster.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
