@@ -89,14 +89,25 @@ private:
 
 /// A TLS client context for an outside primary: its certificate must chain
 /// to `CACERT` (or the system's roots) and name the host dialled.
+/// The process environment, for `PASSWORD-ENV`.
+inline auto process_env(const std::string& name) -> std::optional<std::string> {
+    const char* v = std::getenv(name.c_str());  // NOLINT(concurrency-mt-unsafe)
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    return std::string(v);
+}
+
 inline auto replica_tls_context(const redis_replicaof_options& o)
     -> std::shared_ptr<boost::asio::ssl::context> {
     namespace ssl = boost::asio::ssl;
     auto ctx = std::make_shared<ssl::context>(ssl::context::tls_client);
     ctx->set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
                      ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
-    ctx->set_verify_mode(ssl::verify_peer);
-    if (o._ca_file.empty()) {
+    ctx->set_verify_mode(o._insecure ? ssl::verify_none : ssl::verify_peer);
+    if (o._insecure) {
+        // INSECURE: no CA needed; the worker logs every such connection.
+    } else if (o._ca_file.empty()) {
         ctx->set_default_verify_paths();
     } else {
         ctx->load_verify_file(o._ca_file);
@@ -12383,6 +12394,74 @@ auto redis_front_end<Host, Logger, Metrics>::migration_path(const std::string& s
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::prepare_migration_endpoint(
+    redis_replicaof_options& e) const -> std::optional<std::string> {
+    // Certificate and password files come from the migration directory,
+    // like dump files.
+    for (auto* file : {&e._ca_file, &e._cert_file, &e._key_file, &e._password_file}) {
+        if (file->empty()) {
+            continue;
+        }
+        auto path = migration_path(*file);
+        if (const auto* err = std::get_if<std::string>(&path)) {
+            return *err;
+        }
+        *file = std::get<std::filesystem::path>(path).string();
+    }
+    if (e._tls) {
+        try {
+            (void)redis_gateway_detail::replica_tls_context(e);
+        } catch (const std::exception& ex) {
+            return std::string("ERR TLS: ") + ex.what();
+        }
+    }
+    auto probe = e;
+    if (auto err = redis_resolve_password(probe, redis_gateway_detail::process_env)) {
+        return "ERR " + *err;
+    }
+    return std::nullopt;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::migration_endpoint(const redis_migration_job& job,
+                                                                std::string& error) const
+    -> std::optional<redis_replicaof_options> {
+    std::optional<redis_replicaof_options> e;
+    {
+        std::lock_guard lock(_replica_mutex);
+        if (auto it = _migration_credentials.find(job._id); it != _migration_credentials.end()) {
+            e = it->second;
+        }
+    }
+    if (!e && !job._credentials_ref.empty()) {
+        e = redis_endpoint_ref_decode(job._credentials_ref);
+        if (!e) {
+            error = "the job's credentials reference is unreadable";
+            return std::nullopt;
+        }
+    }
+    if (!e) {
+        return std::nullopt;
+    }
+    if (auto err = redis_resolve_password(*e, redis_gateway_detail::process_env)) {
+        error = *err;
+        return std::nullopt;
+    }
+    return e;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::note_insecure(const std::string& job,
+                                                           const redis_replicaof_options& e) const
+    -> void {
+    if (e._insecure) {
+        _logger.log(log_level::warning,
+                    "redis migration: TLS without verifying the server's certificate (INSECURE)",
+                    {{"job", job}, {"endpoint", e._host + ":" + std::to_string(e._port)}});
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::handle_rdb(session& s, const resp_command& cmd)
     -> std::string {
     const auto& a = cmd._argv;
@@ -12569,14 +12648,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
             if (j._state != redis_migration_state::pending && !orphaned) {
                 continue;
             }
-            if (j._kind == redis_migration_kind::replicate_in ||
-                j._kind == redis_migration_kind::copy_in ||
-                j._kind == redis_migration_kind::copy_out ||
-                j._kind == redis_migration_kind::verify) {
-                // Replication, copies and verifications run where their credentials are
-                // (task 8 moves them to a reference any worker can use).
+            if (j._kind == redis_migration_kind::replicate_in) {
+                // Replication runs where it was started.
                 std::lock_guard lock(_replica_mutex);
                 if (!_migration_credentials.contains(j._id) || _replica_stops.contains(j._id)) {
+                    continue;
+                }
+            } else if (j._kind == redis_migration_kind::copy_in ||
+                       j._kind == redis_migration_kind::copy_out ||
+                       j._kind == redis_migration_kind::verify) {
+                // Copies and verifications run where their credentials are:
+                // anywhere for a reference, here for an inline password.
+                std::lock_guard lock(_replica_mutex);
+                if (j._credentials_ref.empty() && !_migration_credentials.contains(j._id)) {
                     continue;
                 }
             } else {
@@ -13818,23 +13902,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_replicaof(session& s, const 
                 }
             }
         }
-        // Certificate files come from the migration directory, like files.
-        for (auto* file : {&o._ca_file, &o._cert_file, &o._key_file}) {
-            if (file->empty()) {
-                continue;
-            }
-            auto path = migration_path(*file);
-            if (const auto* err = std::get_if<std::string>(&path)) {
-                return s._writer.error(*err);
-            }
-            *file = std::get<std::filesystem::path>(path).string();
-        }
-        if (o._tls) {
-            try {
-                (void)redis_gateway_detail::replica_tls_context(o);
-            } catch (const std::exception& e) {
-                return s._writer.error(std::string("ERR TLS: ") + e.what());
-            }
+        if (auto err = prepare_migration_endpoint(o)) {
+            return s._writer.error(*err);
         }
         // One primary at a time: replicating from another ends the first.
         stop_replication(s, name + " " + o._host + ":" + std::to_string(o._port));
@@ -13858,8 +13927,13 @@ auto redis_front_end<Host, Logger, Metrics>::handle_replicaof(session& s, const 
         if (o._tls) {
             job._options["tls"] = "1";
         }
+        if (redis_endpoint_portable(o)) {
+            job._credentials_ref = redis_endpoint_ref_encode(o);
+        }
         {
             std::lock_guard lock(_replica_mutex);
+            // Replication keeps the endpoint here too: the cluster's
+            // replica state belongs to this front end.
             _migration_credentials[job._id] = o;
             redis_replica_status r;
             r._host = o._host;
@@ -13950,19 +14024,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
             }
         };
         auto identity = _acl.identity_of(job._operator);
-        redis_replicaof_options opt;
-        bool have_credentials = false;
-        {
-            std::lock_guard lock(_replica_mutex);
-            if (auto it = _migration_credentials.find(job._id);
-                it != _migration_credentials.end()) {
-                opt = it->second;
-                have_credentials = true;
-            }
-        }
+        std::string credentials_error;
+        auto found_endpoint = migration_endpoint(job, credentials_error);
+        const bool have_credentials = found_endpoint.has_value();
+        redis_replicaof_options opt = found_endpoint.value_or(redis_replicaof_options{});
         if (!identity || !have_credentials) {
             finish(!identity ? "the operator '" + job._operator + "' no longer exists"
-                             : std::string("the primary's credentials are gone; REPLICAOF again"));
+                   : !credentials_error.empty()
+                       ? credentials_error
+                       : std::string("the primary's credentials are gone; REPLICAOF again"));
             epilogue();
             return;
         }
@@ -14177,6 +14247,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                     redis_forward_link link(tls);
                     link.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
                     link.connect(opt._host, opt._port);
+                    note_insecure(job._id, opt);
                     redis_gateway_detail::forward_psync_link stream(link);
                     redis_psync_client client(stream);
                     const auto start = client.handshake(opt, listening_port, replid, applied);
@@ -14434,22 +14505,8 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
                                    " a gateway of this Kythira cluster is pointless: the "
                                    "keyspace is shared");
         }
-        for (auto* file : {&e._ca_file, &e._cert_file, &e._key_file}) {
-            if (file->empty()) {
-                continue;
-            }
-            auto path = migration_path(*file);
-            if (const auto* err = std::get_if<std::string>(&path)) {
-                return s._writer.error(*err);
-            }
-            *file = std::get<std::filesystem::path>(path).string();
-        }
-        if (e._tls) {
-            try {
-                (void)redis_gateway_detail::replica_tls_context(e);
-            } catch (const std::exception& ex) {
-                return s._writer.error(std::string("ERR TLS: ") + ex.what());
-            }
+        if (auto err = prepare_migration_endpoint(e)) {
+            return s._writer.error(*err);
         }
         redis_migration_job job;
         const auto now = now_ms();
@@ -14493,7 +14550,11 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
             job._options["tls"] = "1";
         }
         auto store = migration_store();
-        {
+        // Credentials by reference go into the job, so any worker can run
+        // it; an inline password stays in this front end's memory only.
+        if (redis_endpoint_portable(e)) {
+            job._credentials_ref = redis_endpoint_ref_encode(e);
+        } else {
             std::lock_guard lock(_replica_mutex);
             _migration_credentials[job._id] = e;
         }
@@ -14573,19 +14634,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
             forget_credentials();
         };
         auto identity = _acl.identity_of(job._operator);
-        redis_replicaof_options endpoint;
-        bool have_credentials = false;
-        {
-            std::lock_guard lock(_replica_mutex);
-            if (auto it = _migration_credentials.find(job._id);
-                it != _migration_credentials.end()) {
-                endpoint = it->second;
-                have_credentials = true;
-            }
-        }
+        std::string credentials_error;
+        auto found_endpoint = migration_endpoint(job, credentials_error);
+        const bool have_credentials = found_endpoint.has_value();
+        redis_replicaof_options endpoint = found_endpoint.value_or(redis_replicaof_options{});
         if (!identity || !have_credentials) {
             finish(!identity ? "the operator '" + job._operator + "' no longer exists"
-                             : std::string("the source's credentials are gone; copy again"));
+                   : !credentials_error.empty()
+                       ? credentials_error
+                       : std::string("the source's credentials are gone; copy again"));
             return;
         }
         const auto option = [&](const std::string& k, const std::string& dflt) {
@@ -14663,6 +14720,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
             r._link = std::make_unique<redis_forward_link>(tls);
             r._link->set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
             r._link->connect(host, port);
+            note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (endpoint._password) {
@@ -15278,19 +15336,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
             forget_credentials();
         };
         auto identity = _acl.identity_of(job._operator);
-        redis_replicaof_options endpoint;
-        bool have_credentials = false;
-        {
-            std::lock_guard lock(_replica_mutex);
-            if (auto it = _migration_credentials.find(job._id);
-                it != _migration_credentials.end()) {
-                endpoint = it->second;
-                have_credentials = true;
-            }
-        }
+        std::string credentials_error;
+        auto found_endpoint = migration_endpoint(job, credentials_error);
+        const bool have_credentials = found_endpoint.has_value();
+        redis_replicaof_options endpoint = found_endpoint.value_or(redis_replicaof_options{});
         if (!identity || !have_credentials) {
             finish(!identity ? "the operator '" + job._operator + "' no longer exists"
-                             : std::string("the target's credentials are gone; copy again"));
+                   : !credentials_error.empty()
+                       ? credentials_error
+                       : std::string("the target's credentials are gone; copy again"));
             return;
         }
         const auto option = [&](const std::string& k, const std::string& dflt) {
@@ -15352,6 +15406,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
             r._link = std::make_unique<redis_forward_link>(tls);
             r._link->set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
             r._link->connect(host, port);
+            note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (endpoint._password) {
@@ -15779,22 +15834,8 @@ auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const re
                 "ERR KYTHIRA.MIGRATE VERIFY against a gateway of this Kythira cluster is "
                 "pointless: the keyspace is shared");
         }
-        for (auto* file : {&e._ca_file, &e._cert_file, &e._key_file}) {
-            if (file->empty()) {
-                continue;
-            }
-            auto path = migration_path(*file);
-            if (const auto* err = std::get_if<std::string>(&path)) {
-                return s._writer.error(*err);
-            }
-            *file = std::get<std::filesystem::path>(path).string();
-        }
-        if (e._tls) {
-            try {
-                (void)redis_gateway_detail::replica_tls_context(e);
-            } catch (const std::exception& ex) {
-                return s._writer.error(std::string("ERR TLS: ") + ex.what());
-            }
+        if (auto err = prepare_migration_endpoint(e)) {
+            return s._writer.error(*err);
         }
         redis_migration_job job;
         const auto now = now_ms();
@@ -15829,7 +15870,11 @@ auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const re
             job._options["tls"] = "1";
         }
         auto store = migration_store();
-        {
+        // Credentials by reference go into the job, so any worker can run
+        // it; an inline password stays in this front end's memory only.
+        if (redis_endpoint_portable(e)) {
+            job._credentials_ref = redis_endpoint_ref_encode(e);
+        } else {
             std::lock_guard lock(_replica_mutex);
             _migration_credentials[job._id] = e;
         }
@@ -15908,19 +15953,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
             forget_credentials();
         };
         auto identity = _acl.identity_of(job._operator);
-        redis_replicaof_options endpoint;
-        bool have_credentials = false;
-        {
-            std::lock_guard lock(_replica_mutex);
-            if (auto it = _migration_credentials.find(job._id);
-                it != _migration_credentials.end()) {
-                endpoint = it->second;
-                have_credentials = true;
-            }
-        }
+        std::string credentials_error;
+        auto found_endpoint = migration_endpoint(job, credentials_error);
+        const bool have_credentials = found_endpoint.has_value();
+        redis_replicaof_options endpoint = found_endpoint.value_or(redis_replicaof_options{});
         if (!identity || !have_credentials) {
             finish(!identity ? "the operator '" + job._operator + "' no longer exists"
-                             : std::string("the other side's credentials are gone; verify again"));
+                   : !credentials_error.empty()
+                       ? credentials_error
+                       : std::string("the other side's credentials are gone; verify again"));
             return;
         }
         const auto option = [&](const std::string& k, const std::string& dflt) {
@@ -15981,6 +16022,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
             r._link = std::make_unique<redis_forward_link>(tls);
             r._link->set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
             r._link->connect(host, port);
+            note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (endpoint._password) {

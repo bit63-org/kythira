@@ -7,8 +7,9 @@
 /// Verification of a migration (.kiro/specs/redis-migration-tooling/
 /// task 8, design Component 7; Requirements 9.1-9.3).
 ///
-///     KYTHIRA.MIGRATE VERIFY host:port [USER name] [PASSWORD secret]
-///                     [TLS [CACERT file] [CERT file KEY file]]
+///     KYTHIRA.MIGRATE VERIFY <endpoint> [USER name]
+///                     [PASSWORD secret | PASSWORD-FILE file | PASSWORD-ENV name]
+///                     [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
 ///                     [DB n] [MATCH pattern] [COUNT n]
 ///                     [SAMPLE n | FULL] [TOLERANCE ms] [LIMIT n]
 ///                     [RATE keys-per-second] [WAIT]
@@ -77,12 +78,17 @@ struct redis_verify_options {
     if (argv.size() < 3) {
         return std::string("ERR wrong number of arguments for 'kythira.migrate|verify' command");
     }
-    auto ep = redis_parse_endpoint(argv[2]);
-    if (!ep) {
+    std::string url_error;
+    if (redis_parse_endpoint_url(argv[2], o._endpoint, url_error)) {
+        if (!url_error.empty()) {
+            return url_error;
+        }
+    } else if (auto ep = redis_parse_endpoint(argv[2])) {
+        o._endpoint._host = ep->first;
+        o._endpoint._port = ep->second;
+    } else {
         return std::string("ERR the other side must be host:port");
     }
-    o._endpoint._host = ep->first;
-    o._endpoint._port = ep->second;
     const auto number = [](const std::string& s) -> std::optional<std::uint64_t> {
         std::uint64_t v = 0;
         const auto* end = s.data() + s.size();
@@ -94,19 +100,10 @@ struct redis_verify_options {
     for (std::size_t i = 3; i < argv.size(); ++i) {
         const auto opt = resp_to_upper(argv[i]);
         const bool has_next = i + 1 < argv.size();
-        if (opt == "USER" && has_next) {
-            o._endpoint._user = argv[++i];
-        } else if (opt == "PASSWORD" && has_next) {
-            o._endpoint._password = argv[++i];
-        } else if (opt == "TLS") {
-            o._endpoint._tls = true;
-        } else if (opt == "CACERT" && has_next) {
-            o._endpoint._ca_file = argv[++i];
-        } else if (opt == "CERT" && has_next) {
-            o._endpoint._cert_file = argv[++i];
-        } else if (opt == "KEY" && has_next) {
-            o._endpoint._key_file = argv[++i];
-        } else if (opt == "DB" && has_next) {
+        if (redis_take_endpoint_option(opt, argv, i, o._endpoint)) {
+            continue;
+        }
+        if (opt == "DB" && has_next) {
             auto n = number(argv[++i]);
             if (!n || *n > 1U << 20U) {
                 return std::string("ERR DB must be a database number");
@@ -152,15 +149,8 @@ struct redis_verify_options {
             return std::string("ERR syntax error");
         }
     }
-    const auto& e = o._endpoint;
-    if (e._user && !e._password) {
-        return std::string("ERR USER needs PASSWORD");
-    }
-    if (e._cert_file.empty() != e._key_file.empty()) {
-        return std::string("ERR CERT and KEY go together");
-    }
-    if (!e._tls && (!e._ca_file.empty() || !e._cert_file.empty())) {
-        return std::string("ERR CACERT, CERT and KEY need TLS");
+    if (auto err = redis_check_endpoint_options(o._endpoint)) {
+        return *err;
     }
     return o;
 }

@@ -156,7 +156,8 @@ BOOST_AUTO_TEST_CASE(options_refused) {
                "ERR THRESHOLD must be a key count");
     BOOST_TEST(error_of(parse({"h:1", "USER", "a"})) == "ERR USER needs PASSWORD");
     BOOST_TEST(error_of(parse({"h:1", "TLS", "CERT", "c"})) == "ERR CERT and KEY go together");
-    BOOST_TEST(error_of(parse({"h:1", "CACERT", "ca"})) == "ERR CACERT, CERT and KEY need TLS");
+    BOOST_TEST(error_of(parse({"h:1", "CACERT", "ca"})) ==
+               "ERR CACERT, CERT, KEY and INSECURE need TLS");
     BOOST_TEST(error_of(parse({"h:1", "PREFIX", "only-one"})) == "ERR syntax error");
     BOOST_TEST(error_of(parse({"h:1", "MATCH"})) == "ERR syntax error");
     BOOST_TEST(error_of(parse({"h:1", "BOGUS"})) == "ERR syntax error");
