@@ -235,14 +235,41 @@ public:
     /// Every routing row overlapping `range`, in key order, with each row's
     /// leader hint replaced by the leader a local replica knows (fresher
     /// than the map's hint): the `KYTHIRA.DATA ROUTES` answer.
+    ///
+    /// A row of a group held here also takes the members its replica runs
+    /// under. The map keeps the voters a group was founded or joined with
+    /// (only a split or merge rewrites a descriptor), so once replicas
+    /// moved it named nodes that left the data layer. A front end that
+    /// lost the leader hint then walked only those, and every one answered
+    /// that it holds no data (Redis layer-paths podman run 49713324493).
+    /// Outgoing voters of a joint configuration still hold replicas (one
+    /// may lead), so they stay listed until the change commits.
     [[nodiscard]] auto routes(const shard_range<std::string>& range) const {
-        return routes_answer(_host.shard_map_snapshot(), range,
-                             [this](const group_id_type& g) -> std::optional<node_id_type> {
-                                 if (auto* node = _host.group_node(g); node != nullptr) {
-                                     return leader_seen_by(*node);
-                                 }
-                                 return std::nullopt;
-                             });
+        auto rows = routes_answer(_host.shard_map_snapshot(), range,
+                                  [this](const group_id_type& g) -> std::optional<node_id_type> {
+                                      if (auto* node = _host.group_node(g); node != nullptr) {
+                                          return leader_seen_by(*node);
+                                      }
+                                      return std::nullopt;
+                                  });
+        for (auto& row : rows) {
+            auto* node = _host.group_node(row._group_id);
+            if (node == nullptr) {
+                continue;
+            }
+            auto m = node->current_membership();
+            if (m.voters.empty()) {
+                continue;
+            }
+            for (const auto& v : m.old_voters) {
+                if (std::ranges::find(m.voters, v) == m.voters.end()) {
+                    m.voters.push_back(v);
+                }
+            }
+            row._voters = std::move(m.voters);
+            row._learners = std::move(m.learners);
+        }
+        return rows;
     }
     /// The full routing row (descriptor) that owns `key`, as `routes` gives
     /// it; empty when no group owns it.
@@ -674,6 +701,13 @@ public:
             return {*l};
         }
         return {};
+    }
+    /// Notes that no node `txn_targets` named took a transaction message
+    /// for `key`: the remote route is fetched afresh before the next try.
+    void txn_unanswered(const std::string& key) {
+        if (remote_for(key)) {
+            _remote->unanswered(key);
+        }
     }
     /// Notes the node that answered a transaction message for `key`.
     void txn_answered(const std::string& key, const node_id_type& node) {

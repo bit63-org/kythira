@@ -39,12 +39,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,6 +105,11 @@ public:
         std::chrono::milliseconds timeout{5000};
         /// Pause between rounds when every target refused.
         std::chrono::milliseconds retry_pause{10};
+        /// How often a group's row may be dropped because a round of calls
+        /// went unanswered (`propose`, `unanswered`). Each drop costs a
+        /// ROUTES call, and its retry may dial a node that is down (a name
+        /// lookup under rootless Podman), so it is bounded per group.
+        std::chrono::milliseconds refetch_interval{1000};
         route_cache_options cache{};
         /// A key's position in routing order, which the cached ranges are
         /// in: the key itself when unset (the ordered keyspace), `u16 BE
@@ -169,6 +176,19 @@ public:
         }
         return _cache.write_targets(at(key));
     }
+    /// A caller making its own hops (`targets_of`) found no node that would
+    /// take the call for `key`: every target refused or could not be
+    /// reached. The cached row is dropped, as `read` and `propose` do after
+    /// such a round, so the next call fetches it afresh. Kept, a row whose
+    /// leader hint a connection failure dropped names only the voters it
+    /// was learned with, and a same-generation answer never replaces those:
+    /// after replicas moved, every one may be a node that left the data
+    /// layer, and calls would walk them until their deadline, forever.
+    void unanswered(const std::string& key) {
+        if (auto r = _cache.lookup(at(key))) {
+            refetch(r->_group_id);
+        }
+    }
     /// Records that `node` led `key`'s group when it last answered, so the
     /// next call tries it first.
     void led_by(const std::string& key, const NodeId& node) {
@@ -201,8 +221,16 @@ public:
         for (;;) {
             if (auto r = _cache.ensure(at(key))) {
                 last_group = r->_group_id;
-                if (auto result = propose_round(key, *r, entry_text, timeout)) {
+                bool learned = false;
+                if (auto result = propose_round(key, *r, entry_text, timeout, learned)) {
                     return std::move(*result);
+                }
+                if (!learned) {
+                    // Every node the row names refused or was unreachable:
+                    // the row may be stale (a move, a lost leader hint).
+                    // Fetch it afresh, as `read` does, at most once a
+                    // `refetch_interval`.
+                    refetch(r->_group_id);
                 }
             }
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -332,16 +360,18 @@ private:
         return outcome;
     }
 
-    /// One pass over `r`'s write targets. The result bytes when one applied
-    /// the entry; `nullopt` to go round again (the cache has learned
-    /// something, or nobody answered).
     /// `key`'s position, the cache's lookup key.
     [[nodiscard]] auto at(const std::string& key) const -> std::string {
         return _opts.position ? _opts.position(key) : key;
     }
 
+    /// One pass over `r`'s write targets. The result bytes when one applied
+    /// the entry; `nullopt` to go round again, with `learned` set when the
+    /// cache learned something (a new leader hint, a newer route, a dropped
+    /// row) and left clear when nobody took it.
     auto propose_round(const std::string& key, const route_type& r, const std::string& entry,
-                       std::chrono::milliseconds timeout) -> std::optional<std::vector<std::byte>> {
+                       std::chrono::milliseconds timeout, bool& learned)
+        -> std::optional<std::vector<std::byte>> {
         const std::vector<std::string> argv{"KYTHIRA.DATA",
                                             "PROPOSE",
                                             std::to_string(static_cast<std::uint64_t>(r._group_id)),
@@ -382,14 +412,17 @@ private:
                 case status::not_leader:
                     _cache.on_not_leader(r._group_id, outcome->leader);
                     if (outcome->leader && *outcome->leader != target) {
+                        learned = true;
                         return std::nullopt;  // the hint goes first next round
                     }
                     continue;
                 case status::stale_route:
                     learn(outcome->routes);
+                    learned = true;
                     return std::nullopt;
                 case status::unknown_group:
                     _cache.on_unknown_group(r._group_id);
+                    learned = true;
                     return std::nullopt;
                 case status::key_locked:
                     throw key_locked_exception<std::string>(outcome->locked_key, outcome->holder,
@@ -405,6 +438,26 @@ private:
             }
         }
         return std::nullopt;
+    }
+
+    /// Drops `group`'s row so the next call fetches it, unless one was
+    /// dropped for the same reason within `refetch_interval`. Dropping on
+    /// every 10 ms round sent each front end's callers to ROUTES (and to
+    /// the down node the refresh tried first) hundreds of times a second
+    /// while a data node was killed, which starved the cluster.
+    void refetch(const GroupId& group) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            const std::lock_guard lock(_refetch_mu);
+            auto [it, fresh] = _refetched.try_emplace(group, now);
+            if (!fresh) {
+                if (now - it->second < _opts.refetch_interval) {
+                    return;
+                }
+                it->second = now;
+            }
+        }
+        _cache.on_unknown_group(group);
     }
 
     void learn(const routes_payload& routes) {
@@ -442,6 +495,9 @@ private:
     options _opts;
     std::vector<std::string> _seeds;
     cache_type _cache;
+    std::mutex _refetch_mu;
+    /// When each group's row was last dropped by `refetch`.
+    std::unordered_map<GroupId, std::chrono::steady_clock::time_point> _refetched;
 };
 
 }  // namespace kythira

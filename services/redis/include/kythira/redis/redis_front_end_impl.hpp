@@ -2727,26 +2727,40 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read_at(const std::string& key,
         if (auto local = txn_read_at_local(key, ts, left())) {
             return std::move(*local);
         }
-        if (auto to = txn_leader_of(data().keyspace(), key); to && *to != data().self()) {
-            if (auto reply = forward_argv({"KYTHIRA.TXN", "READAT", std::to_string(ts), key}, *to,
-                                          "KYTHIRA.TXN")) {
-                auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
-                using kind = redis_gateway_detail::peer_reply::kind;
-                if (parsed._kind == kind::bulk) {
-                    return redis_gateway_detail::decode_txn_read(parsed._body);
-                }
-                if (parsed._kind == kind::error) {
-                    if (auto too_old = redis_gateway_detail::parse_too_old(parsed._body)) {
-                        throw *too_old;
-                    }
-                }
-                if (parsed._kind != kind::error ||
-                    parsed._body.find("retry") == std::string::npos) {
-                    throw std::runtime_error("peer gateway refused a transaction read: " +
-                                             parsed._body);
-                }
-                last = parsed._body;
+        // Each node the routes name, as txn_read walks them: the leader
+        // alone was the first voter of a row that lost its hint, which may
+        // be a node that left the data layer.
+        const auto [ks, bare] = redis_txn_keyspace::owner(key, data().keyspace());
+        auto* d = data_of(ks);
+        const auto targets = d != nullptr ? d->txn_targets(bare) : std::vector<node_id_type>{};
+        for (const auto& to : targets) {
+            if (to == d->self()) {
+                continue;
             }
+            auto reply =
+                forward_argv({"KYTHIRA.TXN", "READAT", std::to_string(ts), key}, to, "KYTHIRA.TXN");
+            if (!reply) {
+                continue;
+            }
+            auto parsed = redis_gateway_detail::parse_peer_reply(*reply);
+            using kind = redis_gateway_detail::peer_reply::kind;
+            if (parsed._kind == kind::bulk) {
+                d->txn_answered(bare, to);
+                return redis_gateway_detail::decode_txn_read(parsed._body);
+            }
+            if (parsed._kind == kind::error) {
+                if (auto too_old = redis_gateway_detail::parse_too_old(parsed._body)) {
+                    throw *too_old;
+                }
+            }
+            if (parsed._kind != kind::error || parsed._body.find("retry") == std::string::npos) {
+                throw std::runtime_error("peer gateway refused a transaction read: " +
+                                         parsed._body);
+            }
+            last = parsed._body;
+        }
+        if (d != nullptr) {
+            d->txn_unanswered(bare);
         }
         if (!_running.load() || std::chrono::steady_clock::now() >= deadline) {
             throw std::runtime_error("redis gateway: " + last);
@@ -2977,17 +2991,6 @@ auto redis_front_end<Host, Logger, Metrics>::promote_keys(session& s, std::strin
     return std::nullopt;
 }
 
-template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::txn_leader_of(redis_keyspace frame,
-                                                           const std::string& key)
-    -> std::optional<node_id_type> {
-    const auto [ks, bare] = redis_txn_keyspace::owner(key, frame);
-    if (auto* d = data_of(ks)) {
-        return d->leader_of(bare);
-    }
-    return std::nullopt;
-}
-
 /// Local leader first; otherwise the leader's gateway over the forward link,
 /// which runs the op on its own host and never forwards it again. A peer
 /// that answers with the retry error (it lost leadership on the way) is
@@ -3112,6 +3115,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_send_to(redis_data_access<Host>
                            forward_endpoint(to).value_or("?") + ": " + parsed._body;
                 }
             }
+            // Nobody took it: the route may name nodes that left the data
+            // layer, so it is fetched afresh before the next round.
+            d.txn_unanswered(keys.front());
             if (std::chrono::steady_clock::now() >= deadline) {
                 throw std::runtime_error("redis gateway: " + last);
             }
@@ -3225,6 +3231,9 @@ auto redis_front_end<Host, Logger, Metrics>::txn_read(redis_keyspace frame, cons
                                          parsed._body);
             }
             last = parsed._body;
+        }
+        if (d != nullptr) {
+            d->txn_unanswered(bare);  // as txn_send_to does
         }
         if (!_running.load() || std::chrono::steady_clock::now() >= deadline) {
             throw std::runtime_error("redis gateway: " + last);

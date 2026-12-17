@@ -1519,8 +1519,6 @@ protected:
     auto txn_read_at_local(const std::string& key, std::uint64_t ts,
                            std::chrono::milliseconds timeout)
         -> std::optional<redis_gateway_detail::txn_typed_read>;
-    /// Who to ask about `key`'s shard when this replica does not lead it.
-    auto txn_leader_of(redis_keyspace frame, const std::string& key) -> std::optional<node_id_type>;
     /// A plain write met `holder`'s lock: finish that transaction if its
     /// time is up. True when the key may now be free.
     auto resolve_lock(const std::string& key, const txn_id& holder, const std::string& primary)
