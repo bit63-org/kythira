@@ -14,7 +14,7 @@
 ///                     [DB n] [MATCH pattern] [COUNT n]
 ///                     [RATE keys-per-second] [BYTES bytes-per-second]
 ///                     [ON-CONFLICT replace|skip|fail] [PREFIX old new]
-///                     [NOTIFY auto|enable|off] [THRESHOLD n] [WAIT]
+///                     [NOTIFY auto|enable|off] [THRESHOLD n] [VERIFY] [WAIT]
 ///
 /// The copier walks the source with `SCAN` (each primary's, for a cluster-
 /// mode source found by `CLUSTER SLOTS`), reads each key with a pipeline
@@ -109,7 +109,8 @@ struct redis_copy_options {
     redis_copy_notify _notify = redis_copy_notify::automatic;
     std::size_t _threshold = 0;
     bool _wait = false;
-    bool _out = false;  ///< `TO`: this cluster is the source
+    bool _out = false;     ///< `TO`: this cluster is the source
+    bool _verify = false;  ///< `VERIFY`: a full verification when the copy is done
 };
 
 [[nodiscard]] inline auto redis_copy_notify_name(redis_copy_notify n) -> std::string_view {
@@ -228,9 +229,14 @@ struct redis_copy_options {
             o._threshold = static_cast<std::size_t>(*n);
         } else if (opt == "WAIT") {
             o._wait = true;
+        } else if (opt == "VERIFY") {
+            o._verify = true;
         } else {
             return std::string("ERR syntax error");
         }
+    }
+    if (o._verify && o._prefix) {
+        return std::string("ERR VERIFY compares keys by name; it cannot follow PREFIX");
     }
     if (auto err = redis_check_endpoint_options(o._endpoint)) {
         return *err;

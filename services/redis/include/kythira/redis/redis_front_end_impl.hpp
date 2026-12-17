@@ -14549,6 +14549,9 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
             job._options["prefix-old"] = o._prefix->first;
             job._options["prefix-new"] = o._prefix->second;
         }
+        if (o._verify) {
+            job._options["verify"] = "1";
+        }
         if (e._user) {
             job._options["user"] = *e._user;
         }
@@ -15338,6 +15341,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                      {"written", std::to_string(writer.counts()._written)},
                      {"refused", std::to_string(writer.counts()._refused)},
                      {"final-pass", final_pass}});
+        verify_after_copy(job, endpoint);
         finish(std::nullopt);
     }
 }
@@ -15882,6 +15886,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                     {{"job", job._id},
                      {"written", std::to_string(counts["keys-written"])},
                      {"refused", std::to_string(counts["keys-refused"])}});
+        verify_after_copy(job, endpoint);
         finish(std::nullopt);
     }
 }
@@ -15908,73 +15913,15 @@ auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const re
         if (auto err = prepare_migration_endpoint(e)) {
             return s._writer.error(*err);
         }
-        redis_migration_job job;
-        const auto now = now_ms();
-        {
-            static std::atomic<std::uint64_t> serial{0};
-            std::ostringstream id;
-            id << "verify-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU) << "-"
-               << serial.fetch_add(1);
-            job._id = id.str();
+        auto started = start_verify_job(o, s._identity ? s._identity->_user : std::string{}, {});
+        if (!started._error.empty()) {
+            return s._writer.error(started._error);
         }
-        const auto endpoint = e._host + ":" + std::to_string(e._port);
-        job._kind = redis_migration_kind::verify;
-        job._db = o._db;
-        job._source = endpoint;
-        job._destination = "this cluster";
-        job._operator = s._identity ? s._identity->_user : std::string{};
-        job._options["db"] = std::to_string(o._db);
-        job._options["count"] = std::to_string(o._count);
-        job._options["sample"] = std::to_string(o._sample);
-        job._options["tolerance-ms"] = std::to_string(o._tolerance_ms);
-        job._options["limit"] = std::to_string(o._limit);
-        if (!o._match.empty()) {
-            job._options["match"] = o._match;
-        }
-        if (o._keys_per_second != 0) {
-            job._options["rate"] = std::to_string(o._keys_per_second);
-        }
-        if (e._user) {
-            job._options["user"] = *e._user;
-        }
-        if (e._tls) {
-            job._options["tls"] = "1";
-        }
+        audit(s, "KYTHIRA.MIGRATE",
+              "VERIFY " + e._host + ":" + std::to_string(e._port) + " as job " + started._id);
         auto store = migration_store();
-        // Credentials by reference go into the job, so any worker can run
-        // it; an inline password stays in this front end's memory only.
-        if (redis_endpoint_portable(e)) {
-            job._credentials_ref = redis_endpoint_ref_encode(e);
-        } else {
-            std::lock_guard lock(_replica_mutex);
-            _migration_credentials[job._id] = e;
-        }
-        const auto forget = [&] {
-            std::lock_guard lock(_replica_mutex);
-            _migration_credentials.erase(job._id);
-        };
-        try {
-            if (!redis_migration_create(*store, job, now)) {
-                forget();
-                return s._writer.error("ERR migration job id taken, retry");
-            }
-            auto claimed = redis_migration_claim(*store, job._id, migration_owner(), now,
-                                                 k_migration_lease_ms);
-            if (!claimed) {
-                forget();
-                return s._writer.error("ERR could not claim the new migration job");
-            }
-            audit(s, "KYTHIRA.MIGRATE", "VERIFY " + job._source + " as job " + job._id);
-            _logger.log(log_level::info, "redis migration: job created",
-                        {{"job", job._id},
-                         {"kind", redis_migration_kind_name(job._kind)},
-                         {"source", job._source},
-                         {"operator", job._operator}});
-            start_migration_worker(std::move(*claimed));
-        } catch (const std::exception& ex) {
-            forget();
-            return s._writer.error(std::string("ERR migration job store: ") + ex.what());
-        }
+        redis_migration_job job;
+        job._id = started._id;
         if (!o._wait) {
             return s._writer.bulk(job._id);
         }
@@ -15991,6 +15938,130 @@ auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const re
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
     }
+}
+
+/// `KYTHIRA.MIGRATE FROM|TO ... VERIFY` (Requirement 9.3): when the copy
+/// is done, a full verification against the same endpoint, database and
+/// MATCH, with the copy's own credentials (a reference stays one). Its id
+/// goes into the copy's `verify-job` option before the copy finishes, so
+/// a `WAIT` answer names it.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::verify_after_copy(
+    const redis_migration_job& job, const redis_replicaof_options& endpoint) -> void {
+    if (!job._options.contains("verify")) {
+        return;
+    }
+    redis_verify_options o;
+    o._endpoint = endpoint;
+    o._db = job._db;
+    if (auto it = job._options.find("match"); it != job._options.end()) {
+        o._match = it->second;
+    }
+    if (auto it = job._options.find("count"); it != job._options.end()) {
+        std::size_t n = 0;
+        if (std::from_chars(it->second.data(), it->second.data() + it->second.size(), n).ec ==
+                std::errc{} &&
+            n > 0) {
+            o._count = n;
+        }
+    }
+    auto started = start_verify_job(o, job._operator, job._credentials_ref);
+    _logger.log(started._error.empty() ? log_level::info : log_level::warning,
+                "redis migration: verification after the copy",
+                {{"job", job._id}, {"verify-job", started._id}, {"error", started._error}});
+    try {
+        auto store = migration_store();
+        (void)redis_migration_record(*store, job._id, job._lease._epoch, now_ms(),
+                                     k_migration_lease_ms, [&](redis_migration_job& j) {
+                                         if (started._error.empty()) {
+                                             j._options["verify-job"] = started._id;
+                                         } else {
+                                             j._options["verify-error"] = started._error;
+                                         }
+                                     });
+    } catch (const std::exception&) {
+        // The lease is gone: the copy's next owner finishes it.
+    }
+}
+
+/// Create and start a verification job (the command's, or one a copy asked
+/// for with `VERIFY`). `credentials_ref` empty: from the endpoint (a
+/// reference when it has one, else this front end's memory).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::start_verify_job(const redis_verify_options& o,
+                                                              const std::string& operator_name,
+                                                              const std::string& credentials_ref)
+    -> started_job {
+    const auto& e = o._endpoint;
+    redis_migration_job job;
+    const auto now = now_ms();
+    {
+        static std::atomic<std::uint64_t> serial{0};
+        std::ostringstream id;
+        id << "verify-" << now << "-" << std::hex << (std::random_device{}() & 0xffffU) << "-"
+           << serial.fetch_add(1);
+        job._id = id.str();
+    }
+    const auto endpoint = e._host + ":" + std::to_string(e._port);
+    job._kind = redis_migration_kind::verify;
+    job._db = o._db;
+    job._source = endpoint;
+    job._destination = "this cluster";
+    job._operator = operator_name;
+    job._options["db"] = std::to_string(o._db);
+    job._options["count"] = std::to_string(o._count);
+    job._options["sample"] = std::to_string(o._sample);
+    job._options["tolerance-ms"] = std::to_string(o._tolerance_ms);
+    job._options["limit"] = std::to_string(o._limit);
+    if (!o._match.empty()) {
+        job._options["match"] = o._match;
+    }
+    if (o._keys_per_second != 0) {
+        job._options["rate"] = std::to_string(o._keys_per_second);
+    }
+    if (e._user) {
+        job._options["user"] = *e._user;
+    }
+    if (e._tls) {
+        job._options["tls"] = "1";
+    }
+    auto store = migration_store();
+    // Credentials by reference go into the job, so any worker can run
+    // it; an inline password stays in this front end's memory only.
+    if (!credentials_ref.empty()) {
+        job._credentials_ref = credentials_ref;
+    } else if (redis_endpoint_portable(e)) {
+        job._credentials_ref = redis_endpoint_ref_encode(e);
+    } else {
+        std::lock_guard lock(_replica_mutex);
+        _migration_credentials[job._id] = e;
+    }
+    const auto forget = [&] {
+        std::lock_guard lock(_replica_mutex);
+        _migration_credentials.erase(job._id);
+    };
+    try {
+        if (!redis_migration_create(*store, job, now)) {
+            forget();
+            return {{}, "ERR migration job id taken, retry"};
+        }
+        auto claimed =
+            redis_migration_claim(*store, job._id, migration_owner(), now, k_migration_lease_ms);
+        if (!claimed) {
+            forget();
+            return {{}, "ERR could not claim the new migration job"};
+        }
+        _logger.log(log_level::info, "redis migration: job created",
+                    {{"job", job._id},
+                     {"kind", redis_migration_kind_name(job._kind)},
+                     {"source", job._source},
+                     {"operator", job._operator}});
+        start_migration_worker(std::move(*claimed));
+    } catch (const std::exception& ex) {
+        forget();
+        return {{}, std::string("ERR migration job store: ") + ex.what()};
+    }
+    return {job._id, {}};
 }
 
 /// One verification job (design Component 7). Phase `here` walks this

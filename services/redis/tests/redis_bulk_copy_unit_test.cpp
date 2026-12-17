@@ -161,6 +161,11 @@ BOOST_AUTO_TEST_CASE(options_refused) {
     BOOST_TEST(error_of(parse({"h:1", "PREFIX", "only-one"})) == "ERR syntax error");
     BOOST_TEST(error_of(parse({"h:1", "MATCH"})) == "ERR syntax error");
     BOOST_TEST(error_of(parse({"h:1", "BOGUS"})) == "ERR syntax error");
+    BOOST_TEST(error_of(parse({"h:1", "PREFIX", "a", "b", "VERIFY"})) ==
+               "ERR VERIFY compares keys by name; it cannot follow PREFIX");
+    auto verified = parse({"h:1", "VERIFY"});
+    BOOST_REQUIRE_EQUAL(error_of(verified), "");
+    BOOST_TEST(std::get<redis_copy_options>(verified)._verify);
 }
 
 BOOST_AUTO_TEST_CASE(notify_names_round_trip) {

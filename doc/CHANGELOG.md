@@ -5,6 +5,10 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 16, 2026)
 
+- **A bulk copy can finish with a verification.** `KYTHIRA.MIGRATE
+  FROM|TO ... VERIFY` starts a full `VERIFY` job against the same
+  endpoint when the copy is done and names it in the copy's `verify-job`
+  option (`.kiro/specs/redis-migration-tooling/` task 8, Requirement 9.3).
 - **Migrations log in to ElastiCache and MemoryDB IAM users.** `IAM
   elasticache|elasticache-serverless|memorydb <region> <name>` signs a
   SigV4 connect token with the gateway's AWS credentials before every
