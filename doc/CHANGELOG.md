@@ -220,6 +220,14 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **Function libraries on the gateway's migration jobs.** `KYTHIRA.RDB
+  IMPORT` and a replica's full sync load a file's `FUNCTION2` libraries;
+  `KYTHIRA.RDB EXPORT` and the sync Kythira sends a Redis replica write
+  the cluster's libraries; `KYTHIRA.MIGRATE FROM` and `TO` copy them
+  with `FUNCTION LIST WITHCODE` and `FUNCTION LOAD REPLACE`. A library
+  the other side refuses is a refusal in the job's record, never lost
+  silently (`.kiro/specs/redis-migration-tooling/` task 11b).
+
 - **`CONFIG_REDIS_MIGRATION`.** The migration tooling is now a build
   option, off by default until its path tests pass: without it
   `redis_gateway_node` answers `KYTHIRA.RDB`, `KYTHIRA.MIGRATE`,

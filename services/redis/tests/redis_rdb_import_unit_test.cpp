@@ -21,6 +21,7 @@
 
 #include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_import.hpp>
 
 #include <algorithm>
@@ -296,6 +297,59 @@ BOOST_AUTO_TEST_CASE(a_damaged_file_fails_the_import) {
     sm_sink sink;
     const auto r = import_file(path, sink);
     BOOST_TEST(r._error.find("checksum") != std::string::npos, r._error);
+    fs::remove(path);
+}
+
+// redis-migration-tooling task 11b: FUNCTION2 records go to the job's
+// loader; one it refuses is a refusal named after the library, and a dry
+// run or a caller without a loader only counts them.
+BOOST_AUTO_TEST_CASE(function_libraries_go_to_the_loader) {
+    const auto path = fs::temp_directory_path() / "kythira-import-functions.rdb";
+    {
+        rdb_file_sink out(path.string());
+        redis_rdb_export_writer w(out, *redis_rdb_export_format("11"), {});
+        w.library("#!lua name=good\nredis.register_function('f', function() return 1 end)");
+        w.library("#!lua name=bad\nnot lua");
+        w.select_db(0);
+        rdb_value v;
+        v._kind = rdb_value_kind::string;
+        v._string = "v";
+        BOOST_REQUIRE(!w.add("k", v, 0));
+        w.finish();
+    }
+    std::vector<std::string> loaded;
+    redis_rdb_import_options opt;
+    opt._load_library = [&](const std::string& code) -> std::optional<std::string> {
+        if (code.find("not lua") != std::string::npos) {
+            return std::string("ERR Error compiling function");
+        }
+        loaded.push_back(code);
+        return std::nullopt;
+    };
+    sm_sink sink;
+    auto r = import_file(path, sink, opt);
+    BOOST_TEST(r._error.empty(), r._error);
+    BOOST_TEST(r._functions_loaded == 1U);
+    BOOST_TEST(r._functions == 0U);
+    BOOST_REQUIRE_EQUAL(loaded.size(), 1U);
+    BOOST_TEST(loaded[0].starts_with("#!lua name=good"));
+    BOOST_REQUIRE_EQUAL(r._refusals.size(), 1U);
+    BOOST_TEST(r._refusals[0]._key == "(function library) bad");
+    BOOST_TEST(r._counts._written == 1U);
+    const auto counts = redis_rdb_import_counts(r._counts, 0, r._functions, 0, r._functions_loaded);
+    BOOST_TEST(counts.at("functions-loaded") == 1U);
+
+    // Without a loader, or in a dry run, they are counted and left.
+    sm_sink plain;
+    auto skipped = import_file(path, plain);
+    BOOST_TEST(skipped._functions == 2U);
+    BOOST_TEST(skipped._functions_loaded == 0U);
+    loaded.clear();
+    opt._dry_run = true;
+    sm_sink dry;
+    auto dry_run = import_file(path, dry, opt);
+    BOOST_TEST(dry_run._functions == 2U);
+    BOOST_TEST(loaded.empty());
     fs::remove(path);
 }
 

@@ -136,6 +136,11 @@ public:
 
     void select_db(std::uint64_t db) { _writer.select_db(db); }
 
+    /// One function library (`FUNCTION2`), its code as `FUNCTION LOAD`
+    /// took it (redis-migration-tooling task 11b). Written before the keys,
+    /// where Redis puts them, so a loader has the functions first.
+    void library(std::string_view code) { _writer.function(code); }
+
     /// Write one key; the reason it was left out otherwise.
     auto add(const std::string& key, const rdb_value& value, std::uint64_t expire_at_ms)
         -> std::optional<std::string> {

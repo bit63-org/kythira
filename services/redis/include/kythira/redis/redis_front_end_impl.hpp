@@ -12312,6 +12312,43 @@ auto redis_front_end<Host, Logger, Metrics>::handle_acl(session& s, const resp_c
 // ── migration jobs (redis-migration-tooling task 2) ─────────────────────────
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::job_load_library(session& op, const std::string& code)
+    -> std::optional<std::string> {
+    resp_command c;
+    c._argv = {"FUNCTION", "LOAD", "REPLACE", code};
+    std::string reply;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{100 << attempt});
+        }
+        reply = execute_command(op, "FUNCTION", c);
+        if (!reply.starts_with("-TRYAGAIN")) {
+            break;
+        }
+    }
+    if (!reply.starts_with('-')) {
+        return std::nullopt;
+    }
+    const auto end = reply.find("\r\n");
+    return reply.substr(1, end == std::string::npos ? std::string::npos : end - 1);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::catalog_libraries() -> std::vector<std::string> {
+    std::vector<std::string> out;
+    try {
+        if (auto st = catalog().read(std::chrono::milliseconds{0})) {
+            for (const auto& [name, code] : st->list(redis_catalog::section::library)) {
+                out.push_back(code);
+            }
+        }
+    } catch (const std::exception&) {
+        // No catalog reachable: a file without libraries, as before them.
+    }
+    return out;
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::wait_for_migration_job(session& s,
                                                                     redis_migration_store& store,
                                                                     const std::string& id)
@@ -12865,6 +12902,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_
     session op;
     op._identity = identity;
     op._source = "migration:" + job._id;
+    opt._load_library = [this, &op](const std::string& code) { return job_load_library(op, code); };
     migration_sink sink(*this, op);
     redis_key_writer_options w;
     w._max_value_bytes = _config._max_value_bytes;
@@ -12889,7 +12927,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_
     auto last_write = now_ms();
     auto progress = [&](const redis_key_writer_checkpoint* cp, const redis_key_writer_counts& c,
                         const std::vector<redis_key_refusal>& refusals, std::uint64_t other_db,
-                        std::uint64_t functions, std::uint64_t module_aux) {
+                        std::uint64_t functions, std::uint64_t module_aux,
+                        std::uint64_t functions_loaded = 0) {
         return redis_migration_record(
             *store, job._id, epoch, now_ms(), k_migration_lease_ms, [&](redis_migration_job& j) {
                 if (cp != nullptr) {
@@ -12898,8 +12937,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_
                     j._last_key = cp->_last_key;
                 }
                 j._counts = base_counts;
-                for (const auto& [k, v] :
-                     redis_rdb_import_counts(c, other_db, functions, module_aux)) {
+                for (const auto& [k, v] : redis_rdb_import_counts(c, other_db, functions,
+                                                                  module_aux, functions_loaded)) {
                     j._counts[k] += v;
                 }
                 j._refusals = base_refusals;
@@ -12967,7 +13006,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_import_job(redis_migration_
     }
     try {
         (void)progress(result._error.empty() ? &result._checkpoint : nullptr, result._counts,
-                       result._refusals, result._other_db, result._functions, result._module_aux);
+                       result._refusals, result._other_db, result._functions, result._module_aux,
+                       result._functions_loaded);
     } catch (const redis_migration_lease_lost&) {
         return;
     }
@@ -13109,6 +13149,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_export_job(redis_migration_
         };
         std::uint64_t keys = 0;
         std::uint64_t refused = 0;
+        std::uint64_t libraries = 0;
         std::uint64_t groups = 0;
         std::map<std::string, std::uint64_t> by_type;
         std::vector<std::string> refusals;
@@ -13205,6 +13246,10 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_export_job(redis_migration_
             {
                 rdb_file_sink sink(temp.string());
                 redis_rdb_export_writer writer(sink, format, aux);
+                for (const auto& code : catalog_libraries()) {
+                    writer.library(code);
+                    ++libraries;
+                }
                 if (db0) {
                     writer.select_db(0);
                 }
@@ -13262,6 +13307,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_rdb_export_job(redis_migration_
                                              j._counts["keys-written"] = keys;
                                              j._counts["keys-refused"] = refused;
                                              j._counts["refused.unsupported"] = refused;
+                                             if (libraries != 0) {
+                                                 j._counts["functions-written"] = libraries;
+                                             }
                                              j._counts["groups"] = groups;
                                              std::error_code ec;
                                              if (error.empty()) {
@@ -13794,6 +13842,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_feed_stream(
             std::uint64_t refused = 0;
             {
                 redis_rdb_export_writer writer(sink, format, aux);
+                for (const auto& code : catalog_libraries()) {
+                    writer.library(code);
+                }
                 writer.select_db(0);
                 for (auto& r : reads) {
                     for (auto& [key, entry] : r._entries) {
@@ -14417,6 +14468,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                         record(true);
                         redis_rdb_import_options iopt;
                         iopt._source = job._source;
+                        iopt._load_library = [this, &rs](const std::string& code) {
+                            return job_load_library(rs, code);
+                        };
                         migration_sink sink(*this, rs);
                         redis_key_writer_options w;
                         w._max_value_bytes = _config._max_value_bytes;
@@ -14426,9 +14480,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                             w._transactional = _config._transactions;
                         }
                         const auto base = counts;
-                        const auto merge = [&](const redis_key_writer_counts& c) {
+                        const auto merge = [&](const redis_key_writer_counts& c,
+                                               std::uint64_t functions = 0,
+                                               std::uint64_t functions_loaded = 0) {
                             counts = base;
-                            for (const auto& [k, v] : redis_rdb_import_counts(c, 0, 0, 0)) {
+                            for (const auto& [k, v] :
+                                 redis_rdb_import_counts(c, 0, functions, 0, functions_loaded)) {
                                 counts["sync." + k] = v;
                             }
                         };
@@ -14444,7 +14501,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                                 check_stop();
                                 record(false);
                             });
-                        merge(result._counts);
+                        merge(result._counts, result._functions, result._functions_loaded);
                         for (const auto& r : result._refusals) {
                             if (refusals.size() >= k_refusals_kept) {
                                 break;
@@ -14909,6 +14966,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
 
         // Progress: where the walk is, and the counts.
         std::string phase = option("phase", "scan");
+        bool functions_done = false;
         std::size_t shard_at = number("shard");
         std::uint64_t cursor = job._position;
         const bool resumed = phase != "scan" || shard_at != 0 || cursor != 0;
@@ -14940,7 +14998,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
         std::map<std::string, std::uint64_t> extra;
         for (const char* k :
              {"pages", "second-pass-pages", "keys-deleted", "keys-gone-kept", "keys-fallback",
-              "keys-recopied", "catch-up-rounds", "keys-changed-left", "walks-restarted"}) {
+              "keys-recopied", "catch-up-rounds", "keys-changed-left", "walks-restarted",
+              "functions-loaded", "functions-refused"}) {
             if (auto it = job._counts.find(k); it != job._counts.end()) {
                 extra[k] = it->second;
             }
@@ -14959,6 +15018,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = cursor;
                     j._options["phase"] = phase;
+                    if (functions_done) {
+                        j._options["functions"] = "done";
+                    }
                     if (!peer_text.empty()) {
                         j._options["peer"] = peer_text;
                     }
@@ -15288,6 +15350,27 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                             _logger.log(log_level::info, "redis migration: the other side",
                                         {{"job", job._id}, {"peer", peer_text}});
                             on_peer();
+                        }
+                        // Function libraries first, as an RDB carries them
+                        // (task 11b), once per job: LIST WITHCODE, not
+                        // FUNCTION DUMP, whose payload is per server.
+                        if (option("functions", "") != "done") {
+                            auto listed = seed.call({"FUNCTION", "LIST", "WITHCODE"});
+                            for (const auto& code : redis_library_codes(listed)) {
+                                if (auto why = job_load_library(rs, code)) {
+                                    ++extra["functions-refused"];
+                                    if (refusals.size() < 100) {
+                                        refusals.push_back("0 (function library) " +
+                                                           redis_library_name(code) + " error " +
+                                                           *why);
+                                    }
+                                } else {
+                                    ++extra["functions-loaded"];
+                                }
+                            }
+                            job._options["functions"] = "done";
+                            functions_done = true;
+                            record(true);
                         }
                         if (!cluster) {
                             shards.push_back({endpoint._host, endpoint._port, {}});
@@ -15628,6 +15711,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
         };
 
         std::string phase = option("phase", "scan");
+        bool functions_done = option("functions", "") == "done";
         std::uint64_t cursor = job._position;
         auto counts = job._counts;
         auto refusals = job._refusals;
@@ -15671,6 +15755,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = cursor;
                     j._options["phase"] = phase;
+                    if (functions_done) {
+                        j._options["functions"] = "done";
+                    }
                     if (!peer_text.empty()) {
                         j._options["peer"] = peer_text;
                     }
@@ -15963,6 +16050,28 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                         } else if (db != 0) {
                             throw job_failure{"a cluster-mode target has only database 0"};
                         }
+                    }
+                    // Function libraries first, on every primary (task
+                    // 11b): a cluster's functions are per node.
+                    if (!functions_done) {
+                        const auto codes = catalog_libraries();
+                        for (const auto& sh : shards) {
+                            auto& c = conn(sh._host, sh._port);
+                            for (const auto& code : codes) {
+                                auto r = c.call({"FUNCTION", "LOAD", "REPLACE", code});
+                                if (r.is_error()) {
+                                    ++counts["functions-refused"];
+                                    if (refusals.size() < 100) {
+                                        refusals.push_back("0 (function library) " +
+                                                           redis_library_name(code) + " error " +
+                                                           r._text);
+                                    }
+                                } else {
+                                    ++counts["functions-loaded"];
+                                }
+                            }
+                        }
+                        functions_done = true;
                     }
                     record(true);
                     if (phase == "scan") {
