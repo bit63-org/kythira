@@ -1304,6 +1304,16 @@ protected:
     auto run_copy_out_job(redis_migration_job job) -> void;
     /// `KYTHIRA.MIGRATE VERIFY` (task 8): create the verification job.
     auto verify_command(session& s, const resp_command& cmd) -> std::string;
+    /// A job just created: its id, or the error answer's text.
+    struct started_job {
+        std::string _id;
+        std::string _error;
+    };
+    auto start_verify_job(const redis_verify_options& o, const std::string& operator_name,
+                          const std::string& credentials_ref) -> started_job;
+    /// A copy's `VERIFY`: start the verification job when it is done.
+    auto verify_after_copy(const redis_migration_job& job, const redis_replicaof_options& endpoint)
+        -> void;
     /// One verification: this cluster's keys read on both sides and
     /// compared, then the other side's keys looked for here.
     auto run_verify_job(redis_migration_job job) -> void;

@@ -1535,7 +1535,7 @@ the cluster while it keeps serving, for sources that refuse replication
                     [DB n] [MATCH pattern] [COUNT n]
                     [RATE keys-per-second] [BYTES bytes-per-second]
                     [ON-CONFLICT replace|skip|fail] [PREFIX old new]
-                    [NOTIFY auto|enable|off] [THRESHOLD n] [WAIT]
+                    [NOTIFY auto|enable|off] [THRESHOLD n] [VERIFY] [WAIT]
 
 It answers the job's id (`copy-in-...`), or with `WAIT` the finished job,
 as `KYTHIRA.RDB IMPORT` does; `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL`
@@ -1598,7 +1598,7 @@ stays on Redis):
                   [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
                   [DB n] [MATCH pattern] [COUNT n]
                   [RATE keys-per-second] [BYTES bytes-per-second]
-                  [ON-CONFLICT replace|skip|fail] [PREFIX old new] [WAIT]
+                  [ON-CONFLICT replace|skip|fail] [PREFIX old new] [VERIFY] [WAIT]
 
 - The job (`copy-out-...`) walks the keyspace with this front end's own
   `SCAN` and reads each key with `DUMP` and `PTTL` as the operator, so the
@@ -1662,6 +1662,11 @@ stopped:
   type Kythira does not hold (a sorted set, a stream) is `missing` with
   that type in the detail. The job ends `done` whether or not the sides
   agree; they agree when the three key counts are 0.
+- `KYTHIRA.MIGRATE FROM ... VERIFY` and `TO ... VERIFY` start a full
+  verification against the same endpoint, database and `MATCH` when the
+  copy is done, with the copy's credentials; the copy's `verify-job`
+  option names it (with `WAIT`, the answer carries it). `VERIFY` cannot
+  follow `PREFIX`: the names differ by design.
 - `SAMPLE n` checks about `n` keys on each side, each walked key picked
   with probability `n` / `DBSIZE` of its side, instead of every key.
 - Under writes, keys that change between the two reads are reported too.
