@@ -15,8 +15,9 @@
 #     no EC2 target or ec2-module test exists with the switch off;
 #   - a container job that runs ec2_node --self-test under rootful Docker
 #     and rootless Podman (CLAUDE.md, "Container runtime compatibility";
-#     Requirement 1.3). It grows into the module's compose scenario once the
-#     daemon serves requests.
+#     Requirement 1.3), then runs the daemon in a container and calls
+#     DescribeRegions on it with a SigV4-signed request from the runner. It
+#     grows into the module's compose scenario with the data layer.
 #
 # The module-off configure does not build core: ci.yml's config-variants job
 # already builds every target of minimal_defconfig, where CONFIG_EC2 is
@@ -330,3 +331,39 @@ jobs:
           "$RUNTIME" run --rm --network none \
             -v "$PWD/bin:/opt/ec2:ro,Z" \
             docker.io/library/ubuntu:24.04 /opt/ec2/ec2_node --self-test
+
+      # The daemon itself: plaintext on a published port (ports, not host
+      # networking: rootless Podman publishes them too), one static key,
+      # and a SigV4-signed DescribeRegions from the runner's curl.
+      - name: ec2_node serves DescribeRegions under ${{ matrix.runtime }}
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          mkdir -p cfg
+          printf 'AKIDSMOKE smoke-secret-0123456789 111122223333 smoke read-only\n' \
+            > cfg/keys.txt
+          chmod 0644 cfg/keys.txt
+          "$RUNTIME" run -d --name ec2-node-smoke -p 127.0.0.1:19443:9443 \
+            -v "$PWD/bin:/opt/ec2:ro,Z" -v "$PWD/cfg:/etc/ec2:ro,Z" \
+            -e EC2_LISTEN=0.0.0.0:9443 -e EC2_ALLOW_PLAINTEXT=on \
+            -e EC2_STATIC_KEYS_FILE=/etc/ec2/keys.txt -e EC2_ENDPOINT=ec2.smoke.kythira \
+            docker.io/library/ubuntu:24.04 /opt/ec2/ec2_node
+          ok=0
+          for _ in $(seq 1 30); do
+            if out=$(curl -sS --max-time 5 --aws-sigv4 "aws:amz:us-east-1:ec2" \
+                       --user "AKIDSMOKE:smoke-secret-0123456789" \
+                       -d 'Action=DescribeRegions&Version=2016-11-15' \
+                       http://127.0.0.1:19443/ 2>/dev/null) \
+               && grep -q '<regionEndpoint>ec2.smoke.kythira</regionEndpoint>' <<<"$out"; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          echo "$out"
+          "$RUNTIME" logs ec2-node-smoke
+          "$RUNTIME" rm -f ec2-node-smoke
+          if [ "$ok" != 1 ]; then
+            echo "::error::ec2_node in a container did not answer DescribeRegions"
+            exit 1
+          fi
