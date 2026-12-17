@@ -98,6 +98,7 @@ kythira_redis_test(redis_acl_unit_test redis_acl_unit_test.cpp)
 kythira_redis_test(redis_pubsub_unit_test redis_pubsub_unit_test.cpp)
 # Task 30: notify-keyspace-events flags and the events each record raises.
 kythira_redis_test(redis_notify_unit_test redis_notify_unit_test.cpp)
+kythira_redis_test(redis_client_pause_unit_test redis_client_pause_unit_test.cpp)
 # Task 31: ACL SETUSER rules, the user line and the ACL LOG ring.
 kythira_redis_test(redis_acl_admin_unit_test redis_acl_admin_unit_test.cpp)
 # Task 32: hash slots, node ids, command keys and the topology text.

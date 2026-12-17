@@ -5826,6 +5826,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_catalog_data(session& s,
         // Never the import here: it writes, and the writer is waiting.
         acl_sync(false, false);
         refresh_notify_flags(false);
+        refresh_client_pause(false);
         keyspace_sync(false);
     }
     if (r.index() == 1) {
@@ -11111,6 +11112,7 @@ auto redis_front_end<Host, Logger, Metrics>::start_pubsub() -> void {
     }
     _pubsub_acl_seen = _acl.snapshot();
     refresh_notify_flags(true);
+    refresh_client_pause(true);
     _pubsub_thread = std::thread([this] { pubsub_loop(); });
 }
 
@@ -11203,6 +11205,7 @@ auto redis_front_end<Host, Logger, Metrics>::pubsub_loop() -> void {
         pubsub_revocation_sweep();
         shard_renew();
         refresh_notify_flags(false);
+        refresh_client_pause(false);
         acl_sync(false);
         if (batch.empty() || !can_call_peers()) {
             continue;
@@ -11631,6 +11634,103 @@ auto redis_front_end<Host, Logger, Metrics>::refresh_notify_flags(bool force) ->
     // single check stays false for settings such as "K" alone.
     _notify_flags = redis_notify::active(flags) ? flags : 0;
     _notify_text_flags = flags;
+}
+
+/// Reads the pause again when the catalog moved on (or `force`).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::refresh_client_pause(bool force) -> void {
+    auto& cat = catalog();
+    const auto version = cat.version();
+    std::lock_guard lock(_pause_mu);
+    if (!force && version == _pause_catalog_seen) {
+        return;
+    }
+    _pause_catalog_seen = version;
+    std::optional<redis_client_pause::record> pause;
+    if (version != 0) {
+        if (const auto st = cat.read(_config._catalog_max_age)) {
+            if (const auto text = st->get(redis_catalog::section::setting,
+                                          std::string(redis_client_pause::k_setting))) {
+                pause = redis_client_pause::parse(*text);
+            }
+        }
+    }
+    _pause_all.store(pause && pause->_mode == redis_client_pause::mode::all);
+    _pause_until_ms.store(pause ? pause->_until_ms : 0);
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::client_pause_wait(const session& s,
+                                                               const resp_command& cmd)
+    -> std::chrono::milliseconds {
+    const auto until = _pause_until_ms.load();
+    if (until == 0 || s._internal || cmd._argv.empty()) {
+        return std::chrono::milliseconds{0};
+    }
+    const auto now = static_cast<std::int64_t>(now_ms());
+    if (until <= now) {
+        return std::chrono::milliseconds{0};
+    }
+    const redis_client_pause::record pause{
+        until, _pause_all.load() ? redis_client_pause::mode::all : redis_client_pause::mode::write};
+    const auto upper = resp_to_upper(cmd._argv[0]);
+    bool queued_write = false;
+    if (s._in_multi && upper == "EXEC") {
+        queued_write = std::ranges::any_of(s._queued, [](const resp_command& q) {
+            return !q._argv.empty() && redis_client_pause::may_write(resp_to_upper(q._argv[0]));
+        });
+    }
+    if (!redis_client_pause::holds(pause, now, upper, s._in_multi, queued_write)) {
+        return std::chrono::milliseconds{0};
+    }
+    return std::chrono::milliseconds{until - now};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::client_pause(session& s, const resp_command& cmd,
+                                                          bool pause) -> std::string {
+    redis_catalog::batch b;
+    std::string what = "UNPAUSE";
+    if (pause) {
+        auto parsed = redis_client_pause::parse_request(cmd._argv);
+        if (parsed.index() == 1) {
+            return s._writer.error(std::get<1>(parsed));
+        }
+        const auto& r = std::get<0>(parsed);
+        const auto now = static_cast<std::int64_t>(now_ms());
+        std::optional<redis_client_pause::record> current;
+        if (const auto st = catalog().read(_config._catalog_max_age)) {
+            if (const auto text = st->get(redis_catalog::section::setting,
+                                          std::string(redis_client_pause::k_setting))) {
+                current = redis_client_pause::parse(*text);
+            }
+        }
+        const auto next = redis_client_pause::merge(
+            current, redis_client_pause::record{now + r._timeout_ms, r._mode}, now);
+        b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::setting,
+                                                  std::string(redis_client_pause::k_setting),
+                                                  redis_client_pause::format(next)});
+        what = "PAUSE " + std::to_string(r._timeout_ms) + " " +
+               std::string(redis_client_pause::mode_name(r._mode));
+    } else {
+        b._ops.emplace_back(redis_catalog::delete_op{redis_catalog::section::setting,
+                                                     std::string(redis_client_pause::k_setting)});
+    }
+    audit(s, "CLIENT", what);
+    auto w = catalog().write(b);
+    refresh_client_pause(true);
+    if (w.index() == 1) {
+        return s._writer.error(std::get<1>(w));
+    }
+    if (!std::get<0>(w)._unconfirmed.empty()) {
+        std::string names;
+        for (const auto& n : std::get<0>(w)._unconfirmed) {
+            names += (names.empty() ? "" : ", ") + n;
+        }
+        return s._writer.error("TRYAGAIN the pause applied but these nodes did not confirm it: " +
+                               names);
+    }
+    return s._writer.simple_string("OK");
 }
 
 template<typename Host, typename Logger, typename Metrics>
