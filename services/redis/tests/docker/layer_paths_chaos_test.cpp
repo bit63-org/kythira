@@ -182,6 +182,31 @@ std::string first_line(const std::string& r) {
     return r.substr(0, r.find('\r'));
 }
 
+/// What the case is doing now, for the step watchdog: a hung step's node
+/// logs alone did not say whether it hung in its body, waiting for writes
+/// or reading back (main run 49713324493).
+class progress_note {
+public:
+    void set(std::string what) {
+        const std::scoped_lock lock(_mu);
+        _what = std::move(what);
+        _since = std::chrono::steady_clock::now();
+    }
+    std::string get() {
+        const std::scoped_lock lock(_mu);
+        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::steady_clock::now() - _since)
+                              .count();
+        return _what + " (for " + std::to_string(secs) + " s)";
+    }
+
+private:
+    std::mutex _mu;
+    std::string _what = "starting";
+    std::chrono::steady_clock::time_point _since = std::chrono::steady_clock::now();
+};
+progress_note g_progress;
+
 /// The nodes clients may connect to: those running the gateway layer.
 class entries {
 public:
@@ -406,6 +431,8 @@ public:
         };
         std::vector<pending> batch;
         std::vector<std::string> keys;
+        std::size_t batches = 0;
+        const auto expected_batches = ops.size() / 30 + 1;
         auto check_one = [&](const pending& p, const std::vector<std::string>& got) {
             const auto v = value(p._seq);
             const std::vector<std::string> mine(
@@ -455,6 +482,10 @@ public:
             if (batch.empty()) {
                 return;
             }
+            ++batches;
+            _doing = "verify: MGET batch " + std::to_string(batches) + " of about " +
+                     std::to_string(expected_batches) + " (first key " + keys.front() + ")";
+            g_progress.set(_doing);
             const auto got = mget(keys);
             if (got.size() != keys.size()) {
                 bad.push_back("MGET of " + std::to_string(keys.size()) +
@@ -527,6 +558,10 @@ private:
                     (void)_client->call({"KYTHIRA.ISOLATION", "read_committed_wait"});
                 }
                 r = _client->call(argv);
+                if (r.front() == '-') {
+                    g_progress.set(_doing + ": attempt " + std::to_string(attempt + 1) + " of " +
+                                   argv.front() + " answered " + first_line(r));
+                }
                 const bool retry = r.rfind("-TRYAGAIN", 0) == 0 || r.rfind("-LOADING", 0) == 0 ||
                                    (r.front() == '-' && (r.find("retry") != std::string::npos ||
                                                          r.find("timed out") != std::string::npos ||
@@ -537,6 +572,8 @@ private:
             } catch (const std::exception& e) {
                 _client.reset();
                 r = std::string("-ERR ") + e.what();
+                g_progress.set(_doing + ": attempt " + std::to_string(attempt + 1) + " of " +
+                               argv.front() + " failed: " + e.what());
             }
             std::this_thread::sleep_for(250ms);
         }
@@ -545,6 +582,7 @@ private:
 
     entries& _entries;
     std::unique_ptr<resp_client> _client;
+    std::string _doing;
 };
 
 // ── the cluster ──
@@ -591,13 +629,25 @@ void export_layout(int id, const layout& l) {
 /// Each node's log lines about layers, evacuation, membership changes and
 /// failures (the Raft info lines would bury them), the last `lines` each.
 std::string node_logs(std::size_t lines = 150) {
-    static const std::array<const char*, 9> k_marks{"evacuat", "learner", "leadership",
-                                                    "redis:",  "ERROR",   "WARN",
-                                                    "joining", "drain",   "membership"};
+    static const std::array<const char*, 11> k_marks{
+        "evacuat", "learner", "leadership", "redis:",     "ERROR",        "WARN",
+        "joining", "drain",   "membership", "Transition", "configuration"};
     std::string all;
     for (int id = 1; id <= k_slots; ++id) {
         const auto r = os::real_exec(os::container_logs_all_cmd(container(id)));
+        // A line repeated back to back (a leader retrying one follower on
+        // every tick logs hundreds a second) is kept once with its count:
+        // kept whole, one such run filled the 150 lines and hid the ten
+        // minutes before it (main run 49713324493).
         std::vector<std::string> kept;
+        std::string last_body;
+        std::size_t repeats = 0;
+        auto flush_repeats = [&] {
+            if (repeats > 0) {
+                kept.push_back("  … the line above " + std::to_string(repeats) + " more time(s)");
+                repeats = 0;
+            }
+        };
         std::size_t start = 0;
         const auto& text = r.out;
         while (start < text.size()) {
@@ -605,10 +655,21 @@ std::string node_logs(std::size_t lines = 150) {
             const auto line = text.substr(start, eol - start);
             if (std::any_of(k_marks.begin(), k_marks.end(),
                             [&](const char* m) { return line.find(m) != std::string::npos; })) {
-                kept.push_back(line);
+                // "2026-12-16 04:05:01.682 ERROR: ..." compares without
+                // its timestamp.
+                const auto body =
+                    line.size() > 24 && line[4] == '-' && line[10] == ' ' ? line.substr(24) : line;
+                if (!kept.empty() && body == last_body) {
+                    ++repeats;
+                } else {
+                    flush_repeats();
+                    kept.push_back(line);
+                    last_body = body;
+                }
             }
             start = eol + 1;
         }
+        flush_repeats();
         if (kept.empty()) {
             continue;
         }
@@ -677,7 +738,7 @@ public:
               std::unique_lock lock(_mu);
               if (!_cv.wait_for(lock, limit, [this] { return _done; })) {
                   std::cerr << "── step \"" << name << "\" still running after " << limit.count()
-                            << " s; node logs ──\n"
+                            << " s, at: " << g_progress.get() << "; node logs ──\n"
                             << node_logs();
               }
           }) {}
@@ -759,8 +820,10 @@ BOOST_FIXTURE_TEST_CASE(full_path_both_ways_killing_one_node_per_layer, LayerPat
         const step_watchdog watchdog(name, 600s);
         const auto began = std::chrono::steady_clock::now();
         const auto before = l._acked.load();
+        g_progress.set("the step's body");
         body();
         const auto bodied = std::chrono::steady_clock::now();
+        g_progress.set("waiting for 20 acknowledged writes");
         BOOST_REQUIRE_MESSAGE(await([&] { return l._acked.load() > before + 20; }, 90s),
                               name << ": no writes were acknowledged");
         const auto verifying = std::chrono::steady_clock::now();
