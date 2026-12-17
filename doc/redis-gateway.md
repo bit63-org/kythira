@@ -1695,6 +1695,51 @@ stopped:
 - Under writes, keys that change between the two reads are reported too.
   A resumed job goes on from its last page and may count that page twice.
 
+### The stand-alone tool
+
+`kythira-redis-migrate` runs the bulk-copy and RDB-file paths outside any
+Kythira cluster (for example Redis to Redis, or a backup into a new
+ElastiCache cluster before Kythira exists), speaking only RESP to both
+sides. It is built next to `redis_gateway_node` and needs no Raft stack.
+
+    kythira-redis-migrate copy FROM <endpoint> [endpoint options]
+                               TO <endpoint> [endpoint options]
+                               [DB n] [MATCH pattern] [COUNT n] [RATE keys/s]
+                               [ON-CONFLICT replace|skip] [CHECKPOINT file]
+    kythira-redis-migrate import <file.rdb> TO <endpoint> [endpoint options]
+                               [DB n] [RATE keys/s] [ON-CONFLICT replace|skip]
+                               [CHECKPOINT file]
+
+- Endpoints and their options are those of `KYTHIRA.MIGRATE`
+  (`USER`, `PASSWORD-FILE`, `PASSWORD-ENV KYTHIRA_MIGRATE_<NAME>`, `IAM`,
+  `TLS`, `INSECURE`, `CACERT`, `CERT`, `KEY`, and `redis://` or
+  `rediss://` URLs). `PASSWORD` is refused, because a secret on a command
+  line shows in the process list. A password file is named relative to
+  where the tool runs, and is read again on every connection.
+- Either side may be a standalone server or a Redis Cluster. A cluster
+  source is scanned primary by primary. Writes to a cluster target go to
+  the primary of each key's slot, following `MOVED` (it asks the node that
+  answered for the new slot map) and `ASK`.
+- Keys move as `DUMP` payloads written with `RESTORE` (`REPLACE`, or
+  without it for `ON-CONFLICT skip`, which counts an existing key as
+  skipped). A copy sends deadlines relative to the source's `PTTL`, so
+  the clocks need not agree. An import sends them absolute (`ABSTTL`) and
+  skips keys whose deadline has passed.
+- A target too old for the payload's RDB version, and a source that
+  refuses `DUMP`, get strings, lists, sets and hashes type by type. The
+  value is built under a temporary name in the key's slot and renamed
+  into place. Other types are refused by name.
+- `CHECKPOINT file` keeps each source primary's `SCAN` cursor (copy), or
+  the keys of the file handled (import), and the counts. It is written
+  through a rename at most once a second and at the end. Stop the tool
+  (`SIGINT` or `SIGTERM`) and run the same command with the same file to
+  resume. A file written for another job is refused.
+- The counts go to standard output as `name value` lines, followed by the
+  first 100 refused keys (`refused key reason detail`). Progress lines go
+  to standard error. The exit status is 0 when the job is done, 4 when it
+  is done but keys were refused, 3 when it was stopped, 2 for a usage
+  error, and 1 for a failure.
+
 ## Iterating the keyspace
 
 `SCAN`, `HSCAN`, `SSCAN`, `KEYS` and `RANDOMKEY` behave as in Redis 7 with

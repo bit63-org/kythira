@@ -56,6 +56,10 @@ if(NOT ENABLE_COVERAGE AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
     add_subdirectory(cmd/redis_gateway_node)
 endif()
 
+# The stand-alone migration tool (redis-migration-tooling task 8): RESP
+# only, so it builds wherever Boost and OpenSSL are found.
+add_subdirectory(cmd/redis_migrate)
+
 # The tests, under the guard the top level enters tests/ with. tests/ defines
 # kythira_test_pch, which add_raft_completion_test links, so its presence is
 # the check.

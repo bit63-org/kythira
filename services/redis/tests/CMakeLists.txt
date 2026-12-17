@@ -146,6 +146,11 @@ set_tests_properties(redis_peer_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT
 # Task 2 follow-up: job records in the catalog's migration section.
 kythira_redis_test(redis_migration_catalog_store_unit_test redis_migration_catalog_store_unit_test.cpp)
 set_tests_properties(redis_migration_catalog_store_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Task 8: the stand-alone kythira-redis-migrate engine.
+kythira_redis_test(redis_migrate_tool_unit_test redis_migrate_tool_unit_test.cpp)
+target_compile_definitions(redis_migrate_tool_unit_test PRIVATE
+    KYTHIRA_REDIS_RDB_GOLDEN_DIR="${KYTHIRA_REDIS_RDB_GOLDEN_DIR}")
+set_tests_properties(redis_migrate_tool_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)

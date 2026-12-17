@@ -154,7 +154,10 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     copies take `VERIFY` (9.3; file jobs and replication are verified
     with a separate `VERIFY` against the endpoint). Job hand-over
     between front ends works now that job records are in the catalog
-    (task 2). Left: the stand-alone tool and the `migration` role.
+    (task 2). Stand-alone `kythira-redis-migrate` built
+    (`redis_migrate_tool.hpp`, `services/redis/cmd/redis_migrate/`):
+    copy and RDB import over RESP, cluster sides, checkpoint file,
+    type-by-type fallback. Left: the `migration` role.
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,

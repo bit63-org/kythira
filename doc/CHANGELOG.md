@@ -5,6 +5,12 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 16, 2026)
 
+- **`kythira-redis-migrate`, the stand-alone migration tool.** It copies
+  between any two RESP endpoints (standalone or cluster, `MATCH`, `DB`,
+  `RATE`, `ON-CONFLICT`) and imports an RDB file into one, with the
+  checkpoint in a local file so that a stopped run resumes. It falls back
+  to type-by-type writes for older targets
+  (`.kiro/specs/redis-migration-tooling/` task 8, Requirement 11.4).
 - **Migration jobs live in the catalog.** Once a cluster has a catalog,
   every front end answers `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL`
   for every job, and a copy or verification with credentials by

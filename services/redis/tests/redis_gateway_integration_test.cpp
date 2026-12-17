@@ -45,6 +45,7 @@
 #include <kythira/redis/redis_call_wire.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include <kythira/redis/redis_migrate_tool.hpp>
 #include <kythira/redis/redis_remote_data_access.hpp>
 #if defined(KYTHIRA_GATEWAY_TEST_DISK_STORE)
 #include <kythira/redis/cache_chunk_fetcher.hpp>
@@ -4999,6 +5000,116 @@ BOOST_AUTO_TEST_CASE(migration_credentials_by_reference, *boost::unit_test::time
         {"KYTHIRA.MIGRATE", "VERIFY", there, "USER", "ops", "PASSWORD-FILE", "ops.pw", "WAIT"});
     BOOST_CHECK_EQUAL(status_field(stale, "state")->_text, "failed");
     BOOST_CHECK(status_field(stale, "error")->_text.starts_with("the other side refused AUTH"));
+}
+
+namespace {
+/// The stand-alone tool's connection over TCP, as its main() makes one.
+class tool_conn final : public kythira::redis_migrate_conn {
+public:
+    tool_conn(const kythira::redis_replicaof_options& o, const std::string& host,
+              std::uint16_t port)
+        : _link(nullptr), _io(_link), _client(_io) {
+        _link.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{10});
+        _link.connect(host, port);
+        auto side = o;
+        if (auto err =
+                kythira::redis_resolve_password(side, kythira::redis_gateway_detail::process_env)) {
+            throw kythira::redis_psync_error(*err);
+        }
+        if (side._password) {
+            auto r = _client.call({"AUTH", side._user.value_or("default"), *side._password});
+            if (r.is_error()) {
+                throw kythira::redis_psync_error("AUTH: " + r._text);
+            }
+        }
+    }
+    auto client() -> kythira::redis_remote_client& override { return _client; }
+
+private:
+    kythira::redis_forward_link _link;
+    kythira::redis_gateway_detail::forward_psync_link _io;
+    kythira::redis_remote_client _client;
+};
+
+auto tool_hooks() -> kythira::redis_migrate_hooks {
+    kythira::redis_migrate_hooks h;
+    h._connect = [](const kythira::redis_replicaof_options& o, const std::string& host,
+                    std::uint16_t port) -> std::unique_ptr<kythira::redis_migrate_conn> {
+        return std::make_unique<tool_conn>(o, host, port);
+    };
+    h._now_ms = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count());
+    };
+    h._sleep_ms = [](std::uint64_t ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{ms});
+    };
+    return h;
+}
+}  // namespace
+
+// redis-migration-tooling Requirement 11.4: the stand-alone tool copies
+// between Kythira clusters and imports an RDB file into one, speaking only
+// RESP (redis_migrate_tool.hpp).
+BOOST_AUTO_TEST_CASE(standalone_tool_copies_and_imports_into_kythira,
+                     *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    ::setenv("KYTHIRA_MIGRATE_TOOL_OPS", "ops-secret", 1);
+    struct unset {
+        ~unset() { ::unsetenv("KYTHIRA_MIGRATE_TOOL_OPS"); }
+    } guard;
+    auto from = typed_cluster();
+    auto to = typed_cluster();
+    resp_client r(from->port(1));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(r.call({"HSET", "sccache/h", "f", "v"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"RPUSH", "sccache/l", "x", "y"}), ":2\r\n");
+    BOOST_CHECK_EQUAL(r.call({"SET", "sccache/ttl", "v", "PX", "100000000"}), "+OK\r\n");
+    for (int i = 0; i < 30; ++i) {
+        BOOST_CHECK_EQUAL(r.call({"SET", "k:" + std::to_string(i), std::to_string(i)}), "+OK\r\n");
+    }
+    const auto ep = [](auto& c) { return "127.0.0.1:" + std::to_string(c->port(1)); };
+    auto parsed = kythira::parse_redis_migrate_args(
+        {"copy", "FROM", ep(from), "USER", "ops", "PASSWORD-ENV", "KYTHIRA_MIGRATE_TOOL_OPS", "TO",
+         ep(to), "USER", "ops", "PASSWORD-ENV", "KYTHIRA_MIGRATE_TOOL_OPS", "COUNT", "7"});
+    BOOST_REQUIRE(std::holds_alternative<kythira::redis_migrate_args>(parsed));
+    kythira::redis_migrate_runner copy(std::get<kythira::redis_migrate_args>(parsed), tool_hooks());
+    auto result = copy.run();
+    BOOST_REQUIRE_MESSAGE(result._error.empty(), result._error);
+    for (const auto& x : result._refusals) {
+        BOOST_TEST_MESSAGE("refused " << x);
+    }
+    BOOST_CHECK_EQUAL(result._checkpoint._counts["keys-written"], 33U);
+    resp_client t(to->port(1));
+    BOOST_REQUIRE_EQUAL(t.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK_EQUAL(t.call({"GET", "k:7"}), bulk("7"));
+    BOOST_CHECK_EQUAL(t.call({"HGET", "sccache/h", "f"}), bulk("v"));
+    BOOST_CHECK_EQUAL(t.call({"LRANGE", "sccache/l", "0", "-1"}), "*2\r\n$1\r\nx\r\n$1\r\ny\r\n");
+    const auto pttl = t.call({"PTTL", "sccache/ttl"});
+    BOOST_CHECK(pttl.starts_with(":9"));
+
+    // An RDB file Redis 7.2 wrote, into the other cluster: the keys
+    // Kythira holds are written, the rest refused by name.
+    auto imported = typed_cluster();
+    parsed = kythira::parse_redis_migrate_args(
+        {"import", std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-7.2.rdb", "TO", ep(imported),
+         "USER", "ops", "PASSWORD-ENV", "KYTHIRA_MIGRATE_TOOL_OPS"});
+    BOOST_REQUIRE(std::holds_alternative<kythira::redis_migrate_args>(parsed));
+    kythira::redis_migrate_runner import(std::get<kythira::redis_migrate_args>(parsed),
+                                         tool_hooks());
+    result = import.run();
+    BOOST_REQUIRE_MESSAGE(result._error.empty(), result._error);
+    auto& counts = result._checkpoint._counts;
+    BOOST_CHECK_GT(counts["keys-written"], 0U);
+    BOOST_CHECK_EQUAL(counts["keys-written"] + counts["keys-refused"] + counts["keys-expired"],
+                      counts["keys-read"]);
+    resp_client i(imported->port(1));
+    BOOST_REQUIRE_EQUAL(i.auth("ops", "ops-secret"), "+OK\r\n");
+    BOOST_CHECK(i.call({"DBSIZE"}) != ":0\r\n");
 }
 
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
