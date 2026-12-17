@@ -95,6 +95,9 @@
 #include <raft/multi_raft_transport_handles.hpp>
 #include <raft/node_core.hpp>
 #include <raft/record_segment_store.hpp>
+#include <raft/remote_segment_store.hpp>
+#include <raft/segment_volume_placement.hpp>
+#include <raft/segment_volume_service.hpp>
 #include <raft/service_module.hpp>
 #include <raft/static_key_authorizer.hpp>
 #include <raft/static_keys_file.hpp>
@@ -393,6 +396,23 @@ public:
                            "starting without the data role";
                 }
             }
+            if (_opt.has(layers::role::data) && !_opt.has(layers::role::segments)) {
+                // Every voter's volume on its own segment node, settled
+                // now rather than at start.
+                std::vector<std::string> replicas;
+                for (const auto& v : _cluster_opt._voters) {
+                    replicas.push_back(kythira::host_node_id_text(v));
+                }
+                if (replicas.empty()) {
+                    replicas.emplace_back("1");
+                }
+                try {
+                    static_cast<void>(
+                        kythira::initial_volume_assignments("sns", replicas, _opt._segment_nodes));
+                } catch (const std::invalid_argument& e) {
+                    return std::string("SNS_SEGMENT_NODES: ") + e.what();
+                }
+            }
             if (_cluster_opt._voters.size() > 1 && _opt._forward_secret.empty()) {
                 return std::string(
                     "SNS_FORWARD_SECRET is required with more than one node: followers forward "
@@ -467,9 +487,21 @@ public:
                     return peer_post(url, path, body);
                 });
         }
+        if (_opt.has(layers::role::segments) &&
+            kythira::segment_node_of(_opt._segment_nodes, kythira::host_node_id_text(_self))) {
+            // A segment node: it holds the volumes of data nodes without
+            // `segments` (Requirement 10.2). A data node creates its volume
+            // here at its epoch on first use, so nothing is assigned ahead.
+            std::filesystem::create_directories(_cluster_opt._data_dir);
+            kythira::segment_volume_service_options vo;
+            vo.data_dir = _cluster_opt._data_dir;
+            // A volume's files are what a co-located store would write.
+            vo.store._max_segment_bytes = k_max_segment_body;
+            _volumes = std::make_unique<kythira::segment_volume_service>(vo);
+        }
         if (!_opt.has(layers::role::data)) {
             if (!_opt.has(layers::role::front_end) && !_opt.has(layers::role::delivery)) {
-                return;  // A gateway alone keeps no topic state.
+                return;  // A gateway or a segment node alone keeps no topic state.
             }
             // No replica here: every commit and read goes to the data
             // nodes' listeners.
@@ -480,13 +512,18 @@ public:
                 });
             return;
         }
-        for (const auto* sub : {"raft", "segments", "snapshots"}) {
+        for (const auto* sub : {"raft", "snapshots"}) {
             std::filesystem::create_directories(_cluster_opt._data_dir / sub);
         }
-        kythira::record_segment_store_options so;
-        so._data_dir = _cluster_opt._data_dir / "segments";
-        so._max_segment_bytes = k_max_segment_body;
-        _segments = std::make_unique<kythira::record_segment_store>(so);
+        if (_opt.has(layers::role::segments)) {
+            std::filesystem::create_directories(_cluster_opt._data_dir / "segments");
+            kythira::record_segment_store_options so;
+            so._data_dir = _cluster_opt._data_dir / "segments";
+            so._max_segment_bytes = k_max_segment_body;
+            _segments = std::make_unique<kythira::record_segment_store>(so);
+        } else {
+            _segments = open_volume_store();
+        }
         // A restore needs the segments its snapshot names: from any peer
         // that has them, checked by size and digest.
         _fetch = [this](const kythira::record_segment_descriptor& d) {
@@ -573,6 +610,7 @@ public:
         _raft.reset();
         _peers.reset();
         _segments.reset();
+        _volumes.reset();
         _started = false;
     }
 
@@ -611,6 +649,10 @@ public:
         if (_capacity) {
             out.push_back({"capacity_rounds", static_cast<double>(_capacity->rounds()), {}});
         }
+        if (_volumes) {
+            out.push_back({"segment_volumes", static_cast<double>(_volumes->volumes().size()), {}});
+        }
+        out.push_back({"publish_log_on_volume", _volume ? 1.0 : 0.0, {}});
         if (_store) {
             out.push_back(
                 {"proposals_forwarded", static_cast<double>(_store->forwarded_count()), {}});
@@ -643,6 +685,9 @@ private:
     /// What a gateway's call adds to the client's body: the request line,
     /// headers and principal around it.
     static constexpr std::uint64_t k_call_overhead = std::uint64_t{256} * 1024;
+    /// How long a data node waits at start for its segment node to open
+    /// its volume.
+    static constexpr std::chrono::seconds k_volume_wait{30};
 
     void start_raft() {
         _raft->start();
@@ -855,6 +900,13 @@ private:
                 return std::string(reinterpret_cast<const char*>(out.data()), out.size());
             });
         }
+        if (_volumes) {
+            _handler_owner->set_volumes(_opt._forward_secret,
+                                        [this](const std::vector<std::byte>& request) {
+                                            ++_peer_requests;
+                                            return _volumes->handle(request);
+                                        });
+        }
         // The client API: on a node with the gateway role only; a data node
         // apart serves its peers alone.
         _handler_owner->set_client_api(_opt.has(layers::role::gateway));
@@ -905,7 +957,13 @@ private:
     kythira::host_node_id _self{};
 
     std::unique_ptr<authorizer_type> _authorizer;
-    std::unique_ptr<kythira::record_segment_store> _segments;
+    /// The publish log: on this node's disk with `segments`, else its
+    /// volume on a segment node.
+    std::unique_ptr<kythira::segment_store> _segments;
+    /// The volumes this node holds for data nodes, on a segment node.
+    std::unique_ptr<kythira::segment_volume_service> _volumes;
+    /// Where this replica's volume is, without `segments`.
+    std::optional<kythira::volume_assignment> _volume;
     sns::segment_fetcher _fetch;
     std::unique_ptr<kythira::mtls::client> _peers;
     std::unique_ptr<raft_host> _raft;
@@ -1080,7 +1138,8 @@ private:
             return std::nullopt;
         }
         const auto signature =
-            sns::forward::sign(_opt._forward_secret, body, std::chrono::system_clock::now());
+            sns::forward::sign(_opt._forward_secret, sns::forward::signed_text(path, body),
+                               std::chrono::system_clock::now());
         auto r = _peers->request("POST", url, std::string(path), body, "application/octet-stream",
                                  "kythira-sns", {{std::string(sns::forward::k_header), signature}});
         if (!r) {
@@ -1088,6 +1147,63 @@ private:
         }
         return sns::peer_answer{._status = static_cast<unsigned>(r->first),
                                 ._body = std::move(r->second)};
+    }
+
+    /// This replica's publish log volume on the segment node
+    /// `SNS_SEGMENT_NODES` places it on (`initial_volume_assignments` over
+    /// the voters, so every replica of the group has its own segment node).
+    /// A segment node that is not up yet, or has not created the volume
+    /// yet, is waited for; one that stays away fails the start.
+    [[nodiscard]] auto open_volume_store() -> std::unique_ptr<kythira::segment_store> {
+        const auto self = kythira::host_node_id_text(_self);
+        _volume = kythira::assignment_of(volume_assignments(), self);
+        if (!_volume) {
+            throw std::invalid_argument("sns: no segment volume is placed for node " + self);
+        }
+        const auto node = kythira::segment_node_of(_opt._segment_nodes, _volume->_segment_node);
+        const auto url =
+            std::string(_opt._allow_plaintext ? "http://" : "https://") + node->_endpoint;
+        kythira::segment_volume_transport transport =
+            [this, url](std::vector<std::byte> request) -> std::optional<std::vector<std::byte>> {
+            const std::string body(reinterpret_cast<const char*>(request.data()), request.size());
+            const auto r = peer_post(url, sns::forward::k_volume_path, body);
+            if (!r || r->_status != 200) {
+                return std::nullopt;
+            }
+            return sns::forward::detail::to_bytes(r->_body);
+        };
+        const auto deadline = std::chrono::steady_clock::now() + k_volume_wait;
+        for (;;) {
+            try {
+                kythira::remote_segment_store::assign(transport, _volume->_volume, _volume->_epoch);
+                std::cout << "sns " << self << ": publish log on volume " << _volume->_volume
+                          << " epoch " << _volume->_epoch << " at segment node " << node->_id
+                          << " (" << node->_endpoint << ")" << std::endl;
+                return std::make_unique<kythira::remote_segment_store>(transport, _volume->_volume,
+                                                                       _volume->_epoch);
+            } catch (const kythira::record_segment_error& e) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw kythira::record_segment_error("sns: segment node " + node->_id + " (" +
+                                                        node->_endpoint + ") did not open volume " +
+                                                        _volume->_volume + ": " + e.what());
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }
+    }
+
+    /// Where each voter's volume goes: the same answer on every node with
+    /// the same settings.
+    [[nodiscard]] auto volume_assignments() const -> std::vector<kythira::volume_assignment> {
+        std::vector<std::string> replicas;
+        auto voters = _cluster_opt._voters;
+        if (voters.empty()) {
+            voters.push_back(_self);
+        }
+        for (const auto& v : voters) {
+            replicas.push_back(kythira::host_node_id_text(v));
+        }
+        return kythira::initial_volume_assignments("sns", replicas, _opt._segment_nodes);
     }
 
     /// The record segment store's fetch transport over the peers'

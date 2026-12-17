@@ -352,9 +352,20 @@ first builds it to that design). Each task is one PR unless noted.
     no requests. Tests: `sns_delivery_capacity_test` (scripted manager),
     the settings in `sns_node_test`, `layer_capacity_test`, and
     `sns_module_test` (the leader's rounds in the all-layers-apart case).
+  - Part done (December 17, 2026): the publish log on segment volumes
+    (Requirement 10.2's second half). `segments` is served: beside `data`
+    the log stays on the node's disk; a data node without it keeps the
+    log in a `remote_segment_store` volume on the segment node
+    `initial_volume_assignments` gives it from `SNS_SEGMENT_NODES` (one
+    per voter), over `/_kythira/sns/v1/volume`, signed over path and
+    body and open to `data` identities; `segments` alone is a segment
+    node serving `segment_volume_service`. The topic state machine takes
+    the `segment_store` interface. The default roles are all five. Tests:
+    the settings in `sns_node_test`, and `sns_module_test`'s data node on
+    a segment node (publish, deliver, restart and replay over the volume,
+    nothing on the data node's disk).
     Still to do: topics spread over groups (and with them hybrid access),
-    the publish log on
-    `segment_store` volumes, sealing and sharing the signing key, SSE key
+    sealing and sharing the signing key, SSE key
     providers in the daemon, and the unsigned `UnsubscribeURL` (needs
     `AuthenticateOnUnsubscribe` recorded).
 

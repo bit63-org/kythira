@@ -60,6 +60,10 @@ inline constexpr std::string_view k_identity_service = "sns";
          .allowed = layers::role_set{role::data}},
         {.path_prefix = std::string(k_call_path), .allowed = layers::role_set{role::gateway}},
         {.path_prefix = std::string(k_confirm_path), .allowed = layers::role_set{role::front_end}},
+        // A data node without `segments` reads and writes its publish log
+        // volume on a segment node.
+        {.path_prefix = std::string(forward::k_volume_path),
+         .allowed = layers::role_set{role::data}},
     };
 }
 
@@ -79,8 +83,9 @@ inline constexpr std::string_view k_identity_service = "sns";
         o.forward_secret = [secret = std::move(forward_secret),
                             clock = std::move(clock)](const https::request& req) {
             const auto header = req[forward::k_header];
+            const std::string_view target(req.target().data(), req.target().size());
             return forward::verify(secret, std::string_view(header.data(), header.size()),
-                                   req.body(), clock());
+                                   forward::signed_text(target, req.body()), clock());
         };
     }
     return layers::route_guard(std::move(o));
