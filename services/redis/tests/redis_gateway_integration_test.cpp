@@ -3282,6 +3282,135 @@ BOOST_AUTO_TEST_CASE(rdb_import_jobs, *boost::unit_test::timeout(240)) {
     BOOST_CHECK(farm.call({"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb"}).starts_with("-NOPERM"));
 }
 
+// redis-migration-tooling task 10 (Requirement 14.1): the backups that
+// ElastiCache (Redis OSS 7.1, Valkey 9.1) and MemoryDB (Redis OSS 7.1,
+// Valkey 7.3) wrote, checked in under golden/rdb/aws/ with their engine,
+// version and date (*.txt), imported into a fresh cluster each and every
+// key verified against the key listing of the seed the service loaded
+// (redis_rdb_golden_test checks that each backup holds exactly its seed).
+namespace {
+struct listed_key {
+    std::uint64_t _db = 0;
+    std::string _key;
+    std::int64_t _expire_ms = -1;
+    std::string _dump;
+};
+
+auto read_listing(const std::string& path) -> std::vector<listed_key> {
+    const auto unhex = [](const std::string& h) {
+        std::string out;
+        for (std::size_t i = 0; i + 1 < h.size(); i += 2) {
+            out.push_back(static_cast<char>(std::stoi(h.substr(i, 2), nullptr, 16)));
+        }
+        return out;
+    };
+    std::vector<listed_key> out;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream f(line);
+        std::string db;
+        std::string key;
+        std::string exp;
+        std::string dump;
+        f >> db >> key >> exp >> dump;
+        out.push_back({std::stoull(db), unhex(key), std::stoll(exp), unhex(dump)});
+    }
+    return out;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(managed_service_backups_import_and_verify, *boost::unit_test::timeout(480)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    struct backup {
+        const char* _file;
+        const char* _seed;
+        bool _db0_only;  // MemoryDB holds only database 0
+    };
+    const std::vector<backup> backups = {
+        {"aws/elasticache-redis-7.1.0.rdb", "redis-7.2", false},
+        {"aws/elasticache-valkey-9.1.0.rdb", "valkey-8.0", false},
+        {"aws/memorydb-redis-7.1.1.rdb", "redis-7.2", true},
+        {"aws/memorydb-valkey-7.3.0.rdb", "valkey-8.0", true},
+    };
+    const auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+    for (const auto& b : backups) {
+        BOOST_TEST_CONTEXT(b._file) {
+            redis_gateway_config cfg;
+            cfg._migration_dir = KYTHIRA_REDIS_RDB_GOLDEN_DIR;
+            auto c = typed_cluster(cfg);
+            resp_client r(c->port(c->leader_of(k_sccache_group)));
+            BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+            auto tree =
+                kythira::parse_resp2_reply(r.call({"KYTHIRA.RDB", "IMPORT", b._file, "WAIT"}));
+            BOOST_REQUIRE(tree.has_value());
+            BOOST_REQUIRE_EQUAL(status_field(*tree, "state")->_text, "done");
+
+            std::int64_t decodable = 0;
+            std::int64_t other_db = 0;
+            std::int64_t unsupported = 0;
+            std::int64_t expired = 0;
+            for (const auto& k : read_listing(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/" +
+                                              b._seed + ".keys")) {
+                if (b._db0_only && k._db != 0) {
+                    continue;  // never in the backup
+                }
+                BOOST_TEST_CONTEXT("db " << k._db << " key " << k._key) {
+                    if (k._db != 0) {
+                        ++other_db;  // one database until multiple databases ship
+                        continue;
+                    }
+                    const auto parts = kythira::rdb_dump_unwrap(k._dump);
+                    kythira::rdb_value want;
+                    try {
+                        want =
+                            kythira::rdb_decode_value(parts._format, parts._type, parts._payload);
+                    } catch (const kythira::rdb_error&) {
+                        ++unsupported;  // a type Kythira does not hold yet
+                        BOOST_CHECK_EQUAL(r.call({"EXISTS", k._key}), ":0\r\n");
+                        continue;
+                    }
+                    if (k._expire_ms >= 0 && k._expire_ms <= now_ms()) {
+                        ++expired;
+                        BOOST_CHECK_EQUAL(r.call({"EXISTS", k._key}), ":0\r\n");
+                        continue;
+                    }
+                    const auto dump = bulk_body(r.call({"DUMP", k._key}));
+                    BOOST_REQUIRE(!dump.empty());
+                    const auto got = kythira::rdb_dump_unwrap(dump);
+                    auto have = kythira::rdb_decode_value(got._format, got._type, got._payload);
+                    BOOST_CHECK(kythira::redis_verify_digest(have) ==
+                                kythira::redis_verify_digest(want));
+                    if (k._expire_ms >= 0) {
+                        BOOST_CHECK_EQUAL(r.call({"PEXPIRETIME", k._key}),
+                                          ":" + std::to_string(k._expire_ms) + "\r\n");
+                    } else {
+                        BOOST_CHECK_EQUAL(r.call({"PEXPIRETIME", k._key}), ":-1\r\n");
+                    }
+                    ++decodable;
+                }
+            }
+            BOOST_TEST_MESSAGE(b._file << ": " << decodable << " keys verified, " << unsupported
+                                       << " of unsupported types, " << other_db
+                                       << " in other databases, " << expired << " expired");
+            BOOST_CHECK_GT(decodable, 15);
+            BOOST_CHECK_EQUAL(status_count(*tree, "keys-written"), decodable);
+            BOOST_CHECK_EQUAL(r.call({"DBSIZE"}), ":" + std::to_string(decodable) + "\r\n");
+            if (b._db0_only) {
+                BOOST_CHECK_EQUAL(other_db, 0);
+            } else {
+                BOOST_CHECK_GT(other_db, 0);
+            }
+        }
+    }
+}
+
 // redis-migration-tooling task 4: KYTHIRA.RDB EXPORT writes what the
 // cluster holds as an RDB file another server loads; reading it back gives
 // every key, and importing it gives the same keyspace.
