@@ -287,3 +287,42 @@ Reference material to read before starting:
     250-570 s each), the DynamoDB daemon and registrar (JSON wire, so no
     sharing with `kythira_node`), and Beast-heavy tests outside the pool
     such as `kinesis_gateway_test` (345 s).
+  - Follow-up December 17, 2026 (after the spec closed): what those
+    leftovers share was core's HTTPS server and mTLS client, header-only
+    classes whose entry points instantiate every Beast and Asio operation
+    for both stream types in each of about 77 TUs. #1238 defines
+    `https::server::start`/`serve` and `mtls::client::attempt_request`/
+    `open` in `kythira_https` (`src/beast_https_server.cpp`,
+    `src/mtls_https_client.cpp`), so they compile once; and the DynamoDB
+    test fixture's handler registration now compiles once for the 22 tests
+    that use it. Local cold g++-14 -O3, before and after:
+
+    | TU | Before | After |
+    |---|---|---|
+    | `tests/layer_identity_test.cpp` | 101 s | 17 s |
+    | `services/kinesis/tests/kinesis_gateway_test.cpp` | 179 s | 88 s |
+    | `services/sns/cmd/sns_node/main.cpp` | 184 s | 101 s |
+    | `services/dynamodb/tests/dynamodb_table_keys_test.cpp` | 123 s | 72 s |
+    | `services/dynamodb/tests/dynamodb_query_test.cpp` | 54 s | 19 s |
+    | `services/dynamodb/tests/dynamodb_capacity_test.cpp` | 50 s | 21 s |
+    | `services/dynamodb/tests/dynamodb_ttl_test.cpp` | 54 s | 33 s |
+
+    The new shared TUs cost about 90 s (`kythira_https`) and 44 s (the
+    fixture), once. What stays heavy, and why no split helps it:
+    - The Redis gateway's file-store stack (`run_cbor_file.cpp`, 524 s
+      here): every type in it, Raft host, gateway and cache front end, is
+      parameterised by the storage, so it shares nothing with the memory
+      stack; a clang trace puts 80% of it in the optimizer and code
+      generation spread over thousands of functions. Splitting it into
+      explicit instantiations would leave every piece pooled (11-12 GiB
+      on g++-14 today), so the serial floor would not move.
+    - The DynamoDB daemon and registrar (379 s and 413 s here): most of
+      each is `cluster_serving<Storage, Host>`, which differs by wire.
+      Moving the four wire-independent roles (segment node, front end,
+      gateway relay, local node) into one shared TU was tried: the daemon
+      and registrar fell to 317 s and 314 s, but the shared TU took 173 s
+      and 5.1 GiB, so it needed the pool too, and the floor grew by 12 s.
+      Not merged.
+    - The per-service module stacks (IAM, Kinesis, SNS, metal) were
+      already one compile each (task 3); `kythira_https` takes their HTTPS
+      listener and outbound client out of them.
