@@ -32,10 +32,11 @@
 /// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
-/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,delivery` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica, `delivery` runs delivery workers and holds the delivery credentials (`doc/configuration.md`) |
+/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,segments,delivery` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica, `segments` holds publish logs (its own, or other data nodes' volumes), `delivery` runs delivery workers and holds the delivery credentials (`doc/configuration.md`) |
 /// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end or delivery node without the `data` role |
 /// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
 /// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
+/// | `SNS_SEGMENT_NODES` | | `id=host:port[@group]`, comma-separated: the segment nodes; a data node without `segments` keeps its publish log in a volume on one of them (`doc/configuration.md`) |
 /// | `SNS_MEMBERSHIP_INTERVAL_MS` | 5000 | how often a delivery node reports its backlog and latency to the delivery layer's member list and reads its drain state (`sns_delivery_membership.hpp`) |
 /// | `SNS_PLACEMENT_GROUP` | | the placement group (zone, rack) a delivery node reports, which the capacity controller spreads members over |
 /// | `KYTHIRA_SNS_CAPACITY` | | `delivery` runs the delivery layer's capacity loop on this data node while it leads the topic group (`sns_delivery_capacity.hpp`, `doc/configuration.md`) |
@@ -53,6 +54,7 @@
 /// variable. Secrets are read from files, never from the environment.
 
 #include <raft/layer_roles.hpp>
+#include <raft/segment_volume_placement.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -138,7 +140,10 @@ struct sns_node_options {
     std::uint64_t _delivery_idle_ms = 200;
     std::string _forward_secret;
     layers::role_set _roles{layers::role::gateway, layers::role::front_end, layers::role::data,
-                            layers::role::delivery};
+                            layers::role::segments, layers::role::delivery};
+    /// `SNS_SEGMENT_NODES`: the segment nodes holding the publish log
+    /// volumes of data nodes without `segments`.
+    std::vector<segment_node_info> _segment_nodes;
     std::vector<std::string> _data_endpoints;
     std::vector<std::string> _front_end_endpoints;
     std::vector<std::string> _delivery_endpoints;
@@ -506,14 +511,10 @@ template<typename Get>
         } catch (const std::invalid_argument& e) {
             return std::string("KYTHIRA_SNS_ROLES: ") + e.what();
         }
-        if (o._roles.has(layers::role::segments)) {
-            // The publish log on segment volumes is a later part of task 9.
-            return std::string("KYTHIRA_SNS_ROLES: segments is not served yet");
-        }
         if (o._roles.empty()) {
             return std::string(
                 "KYTHIRA_SNS_ROLES must name at least one of gateway, front_end, "
-                "data, delivery");
+                "data, segments, delivery");
         }
     }
     for (const auto* name :
@@ -529,6 +530,27 @@ template<typename Get>
             }
             into.push_back(url);
         }
+    }
+    try {
+        o._segment_nodes = parse_segment_nodes(get_or("SNS_SEGMENT_NODES", ""));
+    } catch (const std::invalid_argument& e) {
+        return std::string("SNS_SEGMENT_NODES: ") + e.what();
+    }
+    if (o.has(layers::role::data) && !o.has(layers::role::segments) && o._segment_nodes.empty()) {
+        return std::string(
+            "SNS_SEGMENT_NODES is required by a data node without the segments role: its "
+            "publish log is a volume on one of them");
+    }
+    if (o.has(layers::role::segments) && !o.has(layers::role::data) && o._segment_nodes.empty()) {
+        return std::string(
+            "SNS_SEGMENT_NODES is required by a segment node apart: it must be listed there to "
+            "hold data nodes' volumes");
+    }
+    if (!o._segment_nodes.empty() && o._forward_secret.empty() &&
+        (o.has(layers::role::segments) || o.has(layers::role::data))) {
+        return std::string(
+            "SNS_FORWARD_SECRET is required with SNS_SEGMENT_NODES: data nodes sign their "
+            "volume calls with it");
     }
     if ((o.has(layers::role::front_end) || o.has(layers::role::delivery)) &&
         !o.has(layers::role::data) && o._data_endpoints.empty()) {

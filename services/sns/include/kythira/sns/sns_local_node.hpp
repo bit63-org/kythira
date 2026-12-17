@@ -49,7 +49,7 @@ namespace kythira::sns {
 class local_node_state {
 public:
     /// `segments` holds the publish log and outlives the state.
-    explicit local_node_state(record_segment_store& segments) : _store(&segments) {}
+    explicit local_node_state(segment_store& segments) : _store(&segments) {}
 
     local_node_state(const local_node_state&) = delete;
     local_node_state(local_node_state&&) = delete;

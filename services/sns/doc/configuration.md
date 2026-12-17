@@ -86,13 +86,26 @@ SNS_SIGNING_KEY_FILE=sign.key SNS_SIGNING_CERT_FILE=sign.crt ./sns_node
 ## Layers
 
 `KYTHIRA_SNS_ROLES` picks what a durable node runs, a comma-separated
-subset of `gateway`, `front_end`, `data` and `delivery`; all four by
-default.
+subset of `gateway`, `front_end`, `data`, `segments` and `delivery`; all
+five by default.
 
 - With `data`, the node holds a replica of the topic group (it must be in
   `KYTHIRA_NODE_PEERS`) and answers the other layers' internal calls:
   commits at `/_kythira/sns/v1/propose` and the named reads of
   `sns_data_access.hpp` at `/_kythira/sns/v1/query`.
+- With `segments` beside `data`, the replica keeps its publish log on its
+  own disk. A data node without `segments` keeps it in a volume on a
+  segment node instead: `SNS_SEGMENT_NODES` lists them
+  (`id=host:port[@group]`), every voter of `KYTHIRA_NODE_PEERS` gets its
+  own (so a group needs at least as many segment nodes as voters, spread
+  over placement groups where it can), and the data node reads and writes
+  the volume at `/_kythira/sns/v1/volume`, signed with
+  `SNS_FORWARD_SECRET` over the path and body (open to `data` identities
+  over TLS). At start it waits up to 30 s for its segment node, then
+  replays its Raft log over the volume as it would over its own disk.
+  `segments` without `data` makes a segment node, which must be listed in
+  `SNS_SEGMENT_NODES` and serves only the volumes. Moving a volume or
+  giving it to a replacement is task 10's.
 - With `delivery`, the node runs a delivery worker: it takes delivery
   partitions under the leases in the topic state, reads the publish log,
   delivers, and commits cursors and retry state. With `data` too it does
@@ -142,6 +155,62 @@ default.
   node, a front end or a delivery node apart serves no clients. A front end
   serves gateways' calls whenever `SNS_FORWARD_SECRET` is set.
 
+A node started without `data` refuses to run while a replica is left in its data directory, since
+that replica would still count toward the group's quorum.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,segments,delivery` | The layers above. |
+| `SNS_SEGMENT_NODES` | | `id=host:port[@group]`, comma-separated: the segment nodes. Required by a data node without `segments` and by a segment node apart. |
+| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end or delivery node without `data`. |
+| `SNS_FRONT_END_ENDPOINTS` | | `scheme://host:port` of each front end's SNS listener, comma-separated. Required by a gateway without `front_end`. |
+| `SNS_DELIVERY_ENDPOINTS` | | `scheme://host:port` of each delivery node's SNS listener, comma-separated. Required by a front end without `delivery`. |
+| `SNS_MEMBERSHIP_INTERVAL_MS` | `5000` | How often a delivery node reports to the member list (100 to 600000). |
+| `SNS_PLACEMENT_GROUP` | | The placement group a delivery node's member record carries. |
+| `SNS_IDENTITY_CLUSTER` | `default` | The cluster part of the layer identities accepted over TLS. |
+
+Over TLS with a peer CA, internal callers are held to their layer
+identities (`raft/layer_identity.hpp`, `kythira://sns/<cluster>/<node>?roles=...`
+in the certificate): commits and reads are open to `front_end`, `data` and
+`delivery`, segment fetches to `data` alone, authenticated calls to
+`gateway`, and confirmation hand-offs to `front_end`. A caller whose
+certificate carries no identity proves `SNS_FORWARD_SECRET` instead, which
+opens every internal route, over TLS as on plaintext. `SNS_FORWARD_SECRET`
+is required on every node of a cluster whose layers run apart.
+
+Every link a notification carries (`SigningCertURL`, `UnsubscribeURL`) and
+every `SubscribeURL` is built from `SNS_ENDPOINT`, and a data node apart
+serves no clients, so in a split cluster set `SNS_ENDPOINT` on every node
+to the address clients reach the gateways at, and give every node the
+same signing key: delivery nodes sign with it and front ends serve its
+certificate. A node whose front end or delivery runs apart from the
+others needs `SNS_SIGNING_KEY_FILE` even alone.
+
+```
+# a data node (three or more, as above), and an API node
+KYTHIRA_SNS_ROLES=data,segments ...
+KYTHIRA_SNS_ROLES=gateway,front_end \
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
+
+# or every layer apart: data nodes as above, front ends, gateways and
+# delivery nodes (the only ones given SNS_SQS_*, SNS_AWS_* and SNS_SMTP_*)
+KYTHIRA_SNS_ROLES=data,segments ...
+KYTHIRA_SNS_ROLES=front_end \
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
+SNS_DELIVERY_ENDPOINTS=https://dv1:9911,https://dv2:9911 ...
+KYTHIRA_SNS_ROLES=gateway \
+SNS_FRONT_END_ENDPOINTS=https://fe1:9911,https://fe2:9911 ...
+KYTHIRA_SNS_ROLES=delivery \
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
+SNS_SMTP_RELAY=mail.internal:587 ...
+
+# data nodes whose publish logs are volumes on three segment nodes
+KYTHIRA_SNS_ROLES=segments \
+SNS_SEGMENT_NODES=s1=seg1:9911@zone-a,s2=seg2:9911@zone-b,s3=seg3:9911@zone-c ...
+KYTHIRA_SNS_ROLES=data \
+SNS_SEGMENT_NODES=s1=seg1:9911@zone-a,s2=seg2:9911@zone-b,s3=seg3:9911@zone-c ...
+```
+
 ### Delivery capacity
 
 A data node with `KYTHIRA_SNS_CAPACITY=delivery` runs the delivery layer's
@@ -182,57 +251,6 @@ containers the manager labelled.
 | `KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE`, `_NETWORK`, `_CLUSTER` | | Required: the image, network and cluster label of new delivery nodes. |
 | `KYTHIRA_SNS_CAPACITY_NODE_PORT` | this node's | New nodes' Raft port. |
 | `KYTHIRA_SNS_CAPACITY_JOIN_ENV` | | `;`-separated `KEY=VALUE` for new nodes. |
-
-The publish log on segment volumes (`segments`) is a later part of task
-9. A node started without
-`data` refuses to run while a replica is left in its data directory, since
-that replica would still count toward the group's quorum.
-
-| Variable | Default | Notes |
-|---|---|---|
-| `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,delivery` | The layers above. |
-| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end or delivery node without `data`. |
-| `SNS_FRONT_END_ENDPOINTS` | | `scheme://host:port` of each front end's SNS listener, comma-separated. Required by a gateway without `front_end`. |
-| `SNS_DELIVERY_ENDPOINTS` | | `scheme://host:port` of each delivery node's SNS listener, comma-separated. Required by a front end without `delivery`. |
-| `SNS_MEMBERSHIP_INTERVAL_MS` | `5000` | How often a delivery node reports to the member list (100 to 600000). |
-| `SNS_PLACEMENT_GROUP` | | The placement group a delivery node's member record carries. |
-| `SNS_IDENTITY_CLUSTER` | `default` | The cluster part of the layer identities accepted over TLS. |
-
-Over TLS with a peer CA, internal callers are held to their layer
-identities (`raft/layer_identity.hpp`, `kythira://sns/<cluster>/<node>?roles=...`
-in the certificate): commits and reads are open to `front_end`, `data` and
-`delivery`, segment fetches to `data` alone, authenticated calls to
-`gateway`, and confirmation hand-offs to `front_end`. A caller whose
-certificate carries no identity proves `SNS_FORWARD_SECRET` instead, which
-opens every internal route, over TLS as on plaintext. `SNS_FORWARD_SECRET`
-is required on every node of a cluster whose layers run apart.
-
-Every link a notification carries (`SigningCertURL`, `UnsubscribeURL`) and
-every `SubscribeURL` is built from `SNS_ENDPOINT`, and a data node apart
-serves no clients, so in a split cluster set `SNS_ENDPOINT` on every node
-to the address clients reach the gateways at, and give every node the
-same signing key: delivery nodes sign with it and front ends serve its
-certificate. A node whose front end or delivery runs apart from the
-others needs `SNS_SIGNING_KEY_FILE` even alone.
-
-```
-# a data node (three or more, as above), and an API node
-KYTHIRA_SNS_ROLES=data ...
-KYTHIRA_SNS_ROLES=gateway,front_end \
-SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
-
-# or every layer apart: data nodes as above, front ends, gateways and
-# delivery nodes (the only ones given SNS_SQS_*, SNS_AWS_* and SNS_SMTP_*)
-KYTHIRA_SNS_ROLES=data ...
-KYTHIRA_SNS_ROLES=front_end \
-SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
-SNS_DELIVERY_ENDPOINTS=https://dv1:9911,https://dv2:9911 ...
-KYTHIRA_SNS_ROLES=gateway \
-SNS_FRONT_END_ENDPOINTS=https://fe1:9911,https://fe2:9911 ...
-KYTHIRA_SNS_ROLES=delivery \
-SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
-SNS_SMTP_RELAY=mail.internal:587 ...
-```
 
 ## The listener
 
