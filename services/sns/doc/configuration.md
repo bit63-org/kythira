@@ -313,5 +313,22 @@ Secrets are read from files, never from the environment.
 pass that did nothing. A publish wakes it at once, so this bounds only how
 soon retries and lease renewals are looked at.
 
-Topics with `KmsMasterKeyId` answer `KMSNotFound` to Publish in this mode:
-no key provider is configured yet.
+## Encryption at rest (SSE)
+
+A topic with `KmsMasterKeyId` has each message sealed by the front end
+under a data key from the provider `SNS_KMS` names, so the Raft log, the
+publish log, snapshots, data nodes and segment nodes hold only ciphertext;
+delivery workers open it before filtering and sending (`sns_sse.hpp`,
+`sns_kms.hpp`). Set the same provider on every front end and delivery node.
+Without one, Publish to such a topic answers `KMSNotFound`, and a delivery
+node keeps a sealed message back until a node that can open it takes its
+partition.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `SNS_KMS` | `off` | `local`, `aws` or `kythira`; front end and delivery nodes only. |
+| `SNS_KMS_PASSPHRASE_FILE` | | `local`: a passphrase file every front end and delivery node shares. For development and single-site clusters. |
+| `SNS_KMS_ENDPOINT` | AWS's | `host:port`; required for `kythira`. |
+| `SNS_KMS_REGION` | `SNS_REGION` | The KMS's region. |
+| `SNS_KMS_CA` | system store | The CA the KMS's certificate chains to. |
+| `SNS_KMS_ACCESS_KEY_ID`, `SNS_KMS_SECRET_KEY_FILE`, `SNS_KMS_SESSION_TOKEN_FILE` | | `aws` and `kythira`: this node's KMS credentials, separate from the delivery credentials so a front end holds none of those. |

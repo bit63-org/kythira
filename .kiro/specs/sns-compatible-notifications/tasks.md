@@ -364,9 +364,17 @@ first builds it to that design). Each task is one PR unless noted.
     the settings in `sns_node_test`, and `sns_module_test`'s data node on
     a segment node (publish, deliver, restart and replay over the volume,
     nothing on the data node's disk).
+  - Part done (December 17, 2026): SSE key providers in the daemon.
+    `SNS_KMS` (`off`, `local`, `aws`, `kythira`) builds the shared
+    `kms_provider::key_provider` (`sns_kms.hpp`) on front ends and
+    delivery nodes, in the durable module and the in-memory mode, with
+    KMS credentials of their own (`SNS_KMS_*`) rather than the delivery
+    credentials. Tests: the settings and a local provider sealing on one
+    node and opening on another in `sns_node_test`, and an SSE topic in
+    `sns_module_test` (delivered in the clear, no plaintext anywhere in
+    the node's files).
     Still to do: topics spread over groups (and with them hybrid access),
-    sealing and sharing the signing key, SSE key
-    providers in the daemon, and the unsigned `UnsubscribeURL` (needs
+    sealing and sharing the signing key, and the unsigned `UnsubscribeURL` (needs
     `AuthenticateOnUnsubscribe` recorded).
 
 - [ ] 10. Migration operations and path tests
