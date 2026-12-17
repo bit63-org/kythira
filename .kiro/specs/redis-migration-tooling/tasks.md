@@ -183,6 +183,22 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
   - _Requirements: 13.1-13.5_
   - Functions on every path need task 11b first; the layer move and
     split/merge cases need task 11d.
+  - Built 2026-12-17 (open until 11b and 11d add the rest):
+    `services/redis/docker/migration-paths/` and
+    `migration_paths_test.cpp` cover the six paths against Redis 7.2 and
+    Valkey 8 under writes where live, several databases and deadlines,
+    round trips by each kind of path (hashes and sets compared by
+    content, D2), a cut connection per live path, and a worker plus a
+    data node killed mid-job. Runs in the Redis module's container job
+    (Docker and rootless Podman legs). The scenario runs under
+    `snapshot` isolation, the strictest mode. It first ran under
+    `read_committed`, because every snapshot read barrier copied the
+    whole group state, which stalled copies once groups held a few
+    megabytes. That was fixed in Raft (the read barrier no longer copies
+    state, 2026-12-19), and the scenario went back to `snapshot`. Running
+    it there found that `VERIFY` compared remaining times read up to a
+    page apart (slower snapshot reads made the gap more than 1 s); it now
+    compares deadlines from the moment each side was read.
 
 - [x] 10. Interoperability with real ElastiCache and MemoryDB
   - CI: checked-in backup files imported and verified

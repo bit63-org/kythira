@@ -702,6 +702,15 @@ jobs:
           path: build/redis-clients-out/
           if-no-files-found: ignore
 
+      # Every migration path between Redis or Valkey and Kythira, both
+      # ways (redis-migration-tooling task 9): RDB files, replication and
+      # bulk copy under writes, with a data node, the worker's front end
+      # and the source connection killed on the way, and round trips that
+      # keep DUMP bytes.
+      - name: docker-redis-migration-paths-tests
+        if: success() || failure()
+        run: cmake --build build --target docker-redis-migration-paths-tests -j"$(nproc)"
+
       # Rolling upgrade (redis-gateway-module task 7): build the gateway
       # from the last commit before Redis moved into services/redis/ and
       # mix it with this tree's build in one cluster. The old tree is
