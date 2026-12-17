@@ -140,6 +140,9 @@ set_tests_properties(redis_verify_unit_test PROPERTIES LABELS "unit;redis" TIMEO
 # Task 8: endpoint options, passwords by reference, credentials references.
 kythira_redis_test(redis_endpoint_credentials_unit_test redis_endpoint_credentials_unit_test.cpp)
 set_tests_properties(redis_endpoint_credentials_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Task 8: telling the other side of a migration apart.
+kythira_redis_test(redis_peer_unit_test redis_peer_unit_test.cpp)
+set_tests_properties(redis_peer_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)

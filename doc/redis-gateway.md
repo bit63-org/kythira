@@ -1393,6 +1393,17 @@ roots) and its name; `INSECURE` skips that, and the worker logs a warning
 at every connection that uses it. `CERT` and `KEY` present a client
 certificate. Certificate files come from the migration directory too.
 
+Before a copy or a verification starts, the job asks the other side
+`INFO server` and `CONFIG GET databases` and records what it found in its
+`peer` option: `redis 7.0.15`, `valkey 9.0.0`, `kythira <version>`, with
+`(ElastiCache)` or `(MemoryDB)` by the endpoint's AWS name, or `(managed:
+CONFIG refused)`. A copy out starts with the `RESTORE` payload version the
+peer reads (RDB 9 before Redis 7.0, 10 for 7.0 and 7.1, 11 otherwise) and
+still steps down if refused. Every connection a job opens names Kythira
+with `CLIENT SETINFO LIB-NAME kythira-migrate` and `LIB-VER`, so the other
+side's `CLIENT LIST` shows who is copying (Redis before 7.2 refuses
+`SETINFO`; that is ignored).
+
 ### Replicating from a Redis primary
 
 `REPLICAOF host port` (or `SLAVEOF`) makes the cluster a replica of a

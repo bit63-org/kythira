@@ -4453,6 +4453,7 @@ BOOST_AUTO_TEST_CASE(copy_out_to_another_cluster, *boost::unit_test::timeout(300
     BOOST_CHECK(status_count(skip, "pages") >= 1);
     BOOST_CHECK(status_count(skip, "second-pass-pages") >= 1);
     BOOST_CHECK_EQUAL(option(skip, "payload-version"), "11");
+    BOOST_CHECK(option(skip, "peer").starts_with("kythira "));
     BOOST_CHECK(option(skip, "final-pass").find("cut-over") != std::string::npos);
     BOOST_CHECK_EQUAL(t.call({"GET", "k:3"}), bulk("theirs"));
     BOOST_CHECK_EQUAL(t.call({"GET", "k:4"}), bulk("4"));
@@ -4538,6 +4539,8 @@ BOOST_AUTO_TEST_CASE(copy_out_to_redis_server, *boost::unit_test::timeout(300)) 
     auto done = status({"KYTHIRA.MIGRATE", "TO", target, "DB", "3", "RATE", "200", "WAIT"});
     BOOST_REQUIRE_EQUAL(status_field(done, "state")->_text, "done");
     BOOST_TEST_MESSAGE("payload version " << option(done, "payload-version"));
+    BOOST_TEST_MESSAGE("peer " << option(done, "peer"));
+    BOOST_CHECK(option(done, "peer").starts_with("redis "));
     BOOST_CHECK_EQUAL(status_count(done, "keys-written"), 2 * 45);
     BOOST_CHECK_EQUAL(dst->call({"SELECT", "3"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(dst->call({"DBSIZE"}), ":45\r\n");

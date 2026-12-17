@@ -50,6 +50,7 @@
 #include <kythira/redis/redis_string_read.hpp>
 #include <kythira/redis/redis_txn_view.hpp>
 #include <kythira/redis/redis_verify.hpp>
+#include <kythira/redis/redis_peer.hpp>
 #include <kythira/redis/redis_server_identity.hpp>
 #include <kythira/redis/redis_layer_membership.hpp>
 #include <kythira/redis/redis_key_writer.hpp>
