@@ -318,7 +318,7 @@ BOOST_AUTO_TEST_CASE(parse_replicaof) {
     BOOST_TEST(error({"REPLICAOF", "h", "1", "TLS", "CERT", "c"}) ==
                "ERR CERT and KEY go together");
     BOOST_TEST(error({"REPLICAOF", "h", "1", "CACERT", "c"}) ==
-               "ERR CACERT, CERT and KEY need TLS");
+               "ERR CACERT, CERT, KEY and INSECURE need TLS");
 }
 
 BOOST_AUTO_TEST_CASE(info_replication) {

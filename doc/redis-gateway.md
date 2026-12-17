@@ -1370,20 +1370,42 @@ Valkey 7.3 writes RDB 11), and `80` or `11` for Valkey 9 (ElastiCache's
 Valkey 9.1 writes 80). Restoring into the managed services from Kythira
 exports is exercised by the real-cloud bundle (task 10), not by CI.
 
+### Credentials for the other side
+
+`REPLICAOF` and `KYTHIRA.MIGRATE FROM`, `TO` and `VERIFY` log in to the
+other server with the same options. `<endpoint>` is `host:port`,
+`redis://[user@]host:port` or `rediss://[user@]host:port` (TLS);
+`<password>` is one of:
+
+| Option | The password |
+|---|---|
+| `PASSWORD-FILE file` | The file's contents (a trailing line break dropped), a file in the migration directory (`KYTHIRA_REDIS_MIGRATION_DIR`) |
+| `PASSWORD-ENV name` | The gateway's environment variable `name`, which must start with `KYTHIRA_MIGRATE_` (so a command cannot send another of the process's secrets to a server of its choosing) |
+| `PASSWORD secret` | Inline. It shows in no log, audit record or `SLOWLOG`, but it is on the command line of whoever runs it, and the job can only run on the front end that took it |
+
+A password by reference is read when the job starts and each time it
+resumes (a rotated secret is picked up), and the job record keeps only
+the reference, so any worker can resume the job. A password in a URL
+(`redis://user:secret@...`) is refused.
+
+`TLS` verifies the server's certificate against `CACERT` (or the system's
+roots) and its name; `INSECURE` skips that, and the worker logs a warning
+at every connection that uses it. `CERT` and `KEY` present a client
+certificate. Certificate files come from the migration directory too.
+
 ### Replicating from a Redis primary
 
 `REPLICAOF host port` (or `SLAVEOF`) makes the cluster a replica of a
 self-managed Redis or Valkey primary, as `redis-server` does:
 
-    REPLICAOF host port [USER name] [PASSWORD secret]
-              [TLS [CACERT file] [CERT file KEY file]]
+    REPLICAOF host port [USER name] [<password>]
+              [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
     REPLICAOF NO ONE
 
 Redis reads the primary's credentials from `masteruser`/`masterauth` and
-TLS from `tls-replication`; Kythira takes them on the command until
-credentials by reference arrive (redis-migration-tooling task 8). The
-password is held in memory for the job's life and never written to its
-record; certificate files come from the migration directory. The managed
+TLS from `tls-replication`; Kythira takes them on the command, the
+password preferably by reference (see "Credentials for the other side"
+below). The password is never written to the job's record. The managed
 services (ElastiCache, MemoryDB) refuse `PSYNC`; use an RDB file or bulk
 copy for them.
 
@@ -1496,8 +1518,8 @@ clients move to it and it runs `REPLICAOF NO ONE`.
 the cluster while it keeps serving, for sources that refuse replication
 (ElastiCache, MemoryDB, proxies) or when a replica is not wanted:
 
-    KYTHIRA.MIGRATE FROM host:port [USER name] [PASSWORD secret]
-                    [TLS [CACERT file] [CERT file KEY file]]
+    KYTHIRA.MIGRATE FROM <endpoint> [USER name] [<password>]
+                    [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
                     [DB n] [MATCH pattern] [COUNT n]
                     [RATE keys-per-second] [BYTES bytes-per-second]
                     [ON-CONFLICT replace|skip|fail] [PREFIX old new]
@@ -1505,9 +1527,10 @@ the cluster while it keeps serving, for sources that refuse replication
 
 It answers the job's id (`copy-in-...`), or with `WAIT` the finished job,
 as `KYTHIRA.RDB IMPORT` does; `KYTHIRA.MIGRATE STATUS|PAUSE|RESUME|CANCEL`
-work on it. The password is held in memory for the job's life and never
-written to its record, so a paused job resumes only on the front end that
-started it (credentials by reference arrive with task 8).
+work on it. With the password by reference (see "Credentials for the
+other side") any worker resumes a paused job; an inline password is held
+in the memory of the front end that started it, and only that front end
+resumes it.
 
 - **Discovery.** `CLUSTER SLOTS` finds a cluster-mode source's primaries,
   and each is walked in turn; any other answer means one server. A
@@ -1559,8 +1582,8 @@ started it (credentials by reference arrive with task 8).
 server, the reverse of `FROM` (a way back out, or a feed for a cache that
 stays on Redis):
 
-    KYTHIRA.MIGRATE TO host:port [USER name] [PASSWORD secret]
-                  [TLS [CACERT file] [CERT file KEY file]]
+    KYTHIRA.MIGRATE TO <endpoint> [USER name] [<password>]
+                  [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
                   [DB n] [MATCH pattern] [COUNT n]
                   [RATE keys-per-second] [BYTES bytes-per-second]
                   [ON-CONFLICT replace|skip|fail] [PREFIX old new] [WAIT]
@@ -1601,8 +1624,8 @@ Redis-protocol server key by key, for a check after a copy, an import or
 a replication, and the full check the cut-over runbook needs with writes
 stopped:
 
-    KYTHIRA.MIGRATE VERIFY host:port [USER name] [PASSWORD secret]
-                  [TLS [CACERT file] [CERT file KEY file]]
+    KYTHIRA.MIGRATE VERIFY <endpoint> [USER name] [<password>]
+                  [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
                   [DB n] [MATCH pattern] [COUNT n]
                   [SAMPLE n | FULL] [TOLERANCE ms] [LIMIT n]
                   [RATE keys-per-second] [WAIT]

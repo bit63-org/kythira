@@ -1234,6 +1234,19 @@ protected:
     /// `source` inside `_migration_dir`, or the error answer's text.
     [[nodiscard]] auto migration_path(const std::string& source) const
         -> std::variant<std::filesystem::path, std::string>;
+    /// Check a command's endpoint options (task 8): files into the
+    /// migration directory, the TLS context, and the password reference
+    /// readable now; the error answer's text otherwise.
+    [[nodiscard]] auto prepare_migration_endpoint(redis_replicaof_options& e) const
+        -> std::optional<std::string>;
+    /// A job's other side, from this front end's memory (an inline
+    /// password) or its credentials reference, with the password read.
+    /// nullopt with `error` set when a reference cannot be used, or empty
+    /// when the job has neither.
+    [[nodiscard]] auto migration_endpoint(const redis_migration_job& job, std::string& error) const
+        -> std::optional<redis_replicaof_options>;
+    /// Log a connection that does not verify the server (`INSECURE`).
+    auto note_insecure(const std::string& job, const redis_replicaof_options& e) const -> void;
     /// Run a claimed job on a thread of its own.
     auto start_migration_worker(redis_migration_job job) -> void;
     auto run_rdb_import_job(redis_migration_job job) -> void;

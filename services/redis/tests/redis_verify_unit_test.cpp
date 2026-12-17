@@ -84,7 +84,8 @@ BOOST_AUTO_TEST_CASE(options_refuse_bad_input) {
     BOOST_TEST(error_of(parse({"h:1", "LIMIT", "x"})) == "ERR LIMIT must be 0 to 100000");
     BOOST_TEST(error_of(parse({"h:1", "COUNT", "0"})) == "ERR COUNT must be 1 to 100000");
     BOOST_TEST(error_of(parse({"h:1", "USER", "u"})) == "ERR USER needs PASSWORD");
-    BOOST_TEST(error_of(parse({"h:1", "CACERT", "x"})) == "ERR CACERT, CERT and KEY need TLS");
+    BOOST_TEST(error_of(parse({"h:1", "CACERT", "x"})) ==
+               "ERR CACERT, CERT, KEY and INSECURE need TLS");
     BOOST_TEST(error_of(parse({"h:1", "TLS", "CERT", "c"})) == "ERR CERT and KEY go together");
     BOOST_TEST(error_of(parse({"h:1", "ON-CONFLICT", "skip"})) == "ERR syntax error");
 }

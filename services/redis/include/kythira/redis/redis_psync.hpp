@@ -8,14 +8,16 @@
 /// replication (.kiro/specs/redis-migration-tooling/ task 5, design
 /// Component 3; Requirements 5.1-5.6).
 ///
-///     REPLICAOF host port [USER name] [PASSWORD secret]
-///               [TLS [CACERT file] [CERT file KEY file]]
+///     REPLICAOF host port [USER name]
+///               [PASSWORD secret | PASSWORD-FILE file | PASSWORD-ENV name]
+///               [TLS [INSECURE] [CACERT file] [CERT file KEY file]]
 ///     REPLICAOF NO ONE
 ///
 /// (`SLAVEOF` is the same command.) Redis takes the primary's credentials
 /// from `masteruser`/`masterauth` and TLS from `tls-replication`; Kythira
-/// takes them on the command until credentials by reference arrive
-/// (task 8), and never writes them into a job record.
+/// takes them on the command, by reference where it can
+/// (`redis_endpoint_credentials.hpp`), and never writes a secret into a
+/// job record.
 ///
 /// `redis_psync_client` speaks the protocol over a `redis_psync_link` (a
 /// connected byte stream; the front end adapts its TCP/TLS link, tests a
@@ -40,6 +42,7 @@
 /// the last stream byte it has processed; `+FULLRESYNC` sets it, and a
 /// resume asks for the byte after it (`PSYNC <replid> <offset + 1>`).
 
+#include <kythira/redis/redis_endpoint_credentials.hpp>
 #include <kythira/redis/redis_rdb_file.hpp>
 #include <kythira/redis/resp_protocol.hpp>
 
@@ -91,17 +94,6 @@ private:
     bool _retry;
 };
 
-struct redis_replicaof_options {
-    std::string _host;
-    std::uint16_t _port = 0;
-    std::optional<std::string> _user;
-    std::optional<std::string> _password;
-    bool _tls = false;
-    std::string _ca_file;
-    std::string _cert_file;
-    std::string _key_file;
-};
-
 /// `REPLICAOF NO ONE`, or the primary to replicate from.
 struct redis_replicaof_command {
     bool _no_one = false;
@@ -134,32 +126,12 @@ struct redis_replicaof_command {
     }
     o._port = static_cast<std::uint16_t>(port);
     for (std::size_t i = 3; i < argv.size(); ++i) {
-        const auto opt = resp_to_upper(argv[i]);
-        const bool has_next = i + 1 < argv.size();
-        if (opt == "USER" && has_next) {
-            o._user = argv[++i];
-        } else if (opt == "PASSWORD" && has_next) {
-            o._password = argv[++i];
-        } else if (opt == "TLS") {
-            o._tls = true;
-        } else if (opt == "CACERT" && has_next) {
-            o._ca_file = argv[++i];
-        } else if (opt == "CERT" && has_next) {
-            o._cert_file = argv[++i];
-        } else if (opt == "KEY" && has_next) {
-            o._key_file = argv[++i];
-        } else {
+        if (!redis_take_endpoint_option(resp_to_upper(argv[i]), argv, i, o)) {
             return std::string("ERR syntax error");
         }
     }
-    if (o._user && !o._password) {
-        return std::string("ERR USER needs PASSWORD");
-    }
-    if (o._cert_file.empty() != o._key_file.empty()) {
-        return std::string("ERR CERT and KEY go together");
-    }
-    if (!o._tls && (!o._ca_file.empty() || !o._cert_file.empty())) {
-        return std::string("ERR CACERT, CERT and KEY need TLS");
+    if (auto err = redis_check_endpoint_options(o)) {
+        return *err;
     }
     return out;
 }
