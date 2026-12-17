@@ -1013,14 +1013,17 @@ public:
     }
 
     /// ConfirmSubscription: the token a confirmation message carried, while
-    /// it is valid (three days). Every call here is signed, so
-    /// `AuthenticateOnUnsubscribe` changes nothing: Unsubscribe always
-    /// needs a signed, authorized caller.
+    /// it is valid (three days). `AuthenticateOnUnsubscribe=true` is
+    /// recorded on the subscription: its `UnsubscribeURL` then needs a
+    /// signed caller (`unsubscribe_unsigned`).
     auto confirm_subscription(call_context& ctx, const params& in) -> query_result<std::string> {
         auto token = in.required("Token");
         if (!token.has_value()) {
             return token.error();
         }
+        // Only `true` turns it on, as with SNS's other boolean flags here.
+        const bool authenticate =
+            in.get("AuthenticateOnUnsubscribe") == std::optional<std::string_view>("true");
         auto t = topic_of(ctx);
         if (!t.has_value()) {
             return t.error();
@@ -1030,6 +1033,7 @@ public:
         c._name = t->_name;
         c._token = std::string(*token);
         c._now_ms = _config._now_ms();
+        c._authenticate_on_unsubscribe = authenticate;
         const auto r = _store.submit(c);
         if (!r) {
             return internal_error();
@@ -1052,12 +1056,37 @@ public:
         return w.str();
     }
 
+    /// Unsubscribe from an `UnsubscribeURL` opened unsigned: as SNS does,
+    /// the link is the authorization unless the subscription was confirmed
+    /// with `AuthenticateOnUnsubscribe=true`. Nullopt then (and for a
+    /// subscription not found or still pending), so the caller sends the
+    /// request to SigV4 instead, which refuses it unsigned.
+    auto unsubscribe_unsigned(call_context& ctx, const params& in)
+        -> std::optional<query_result<std::string>> {
+        auto sub = subscription_of(ctx, in);
+        if (!sub.has_value()) {
+            if (sub.error()._code == "InvalidParameter") {
+                return query_result<std::string>(sub.error());
+            }
+            return std::nullopt;
+        }
+        // Only a confirmed subscription's notifications carry the link.
+        if (!sub->_confirmed || sub->_authenticate_on_unsubscribe) {
+            return std::nullopt;
+        }
+        return remove_subscription(sub->_id);
+    }
+
     auto unsubscribe(call_context& ctx, const params& in) -> query_result<std::string> {
         auto sub = subscription_of(ctx, in);
         if (!sub.has_value()) {
             return sub.error();
         }
-        const auto r = _store.submit(unsubscribe_command{sub->_id});
+        return remove_subscription(sub->_id);
+    }
+
+    auto remove_subscription(std::uint64_t id) -> query_result<std::string> {
+        const auto r = _store.submit(unsubscribe_command{id});
         if (!r) {
             return internal_error();
         }

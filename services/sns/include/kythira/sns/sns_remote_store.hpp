@@ -272,6 +272,22 @@ public:
         });
     }
 
+    [[nodiscard]] auto signing_keys() const -> signing_key_list override {
+        const data_read q{._kind = data_read::kind::signing_keys};
+        return ask(q, signing_key_list{}, [](codec::reader& r) {
+            signing_key_list out;
+            out._adds = r.u64();
+            out._keys = data_wire::get_list(r, 12, [](codec::reader& i) {
+                shared_signing_key k;
+                k._id = i.str();
+                k._added_ms = i.i64();
+                k._sealed = i.bytes();
+                return k;
+            });
+            return out;
+        });
+    }
+
     // ---- counters -----------------------------------------------------------
 
     [[nodiscard]] auto commits() const -> std::uint64_t { return _commits.load(); }

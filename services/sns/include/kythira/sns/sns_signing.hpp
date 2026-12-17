@@ -50,12 +50,15 @@
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -319,6 +322,9 @@ struct keyring_config {
     /// gateway's public URL (`delivery_config::endpoint()` by default).
     std::string _cert_base_url{};
     std::int64_t _overlap_ms = k_default_key_overlap_ms;
+    /// The clock `sign` compares a key's start against (Unix ms); the
+    /// system clock when unset.
+    std::function<std::int64_t()> _now_ms{};
 };
 
 class signing_keyring {
@@ -327,12 +333,30 @@ public:
 
     /// Makes `key` current. The key it replaces keeps being served until
     /// `now_ms + overlap`.
-    auto add(signing_key key, std::int64_t now_ms) -> void {
+    auto add(signing_key key, std::int64_t now_ms) -> void { add(std::move(key), now_ms, now_ms); }
+
+    /// Serves `key`'s certificate now and signs with it from `sign_from_ms`
+    /// on, so every node serves a shared key before any signs with it
+    /// (`sns_signing_share.hpp`). Until then the key before it signs; it
+    /// keeps being served until `sign_from_ms + overlap`. A key already
+    /// here (by id) is left as it is.
+    auto add(signing_key key, std::int64_t now_ms, std::int64_t sign_from_ms) -> void {
         const std::scoped_lock lock(_mutex);
-        if (!_keys.empty() && _keys.back()._retire_ms == 0) {
-            _keys.back()._retire_ms = now_ms + _config._overlap_ms;
+        for (const auto& e : _keys) {
+            if (e._key.id() == key.id()) {
+                return;
+            }
         }
-        _keys.push_back({std::move(key), 0});
+        if (!_keys.empty() && _keys.back()._retire_ms == 0) {
+            _keys.back()._retire_ms = std::max(now_ms, sign_from_ms) + _config._overlap_ms;
+        }
+        _keys.push_back({std::move(key), 0, sign_from_ms});
+    }
+
+    /// Whether a key with this id is here.
+    [[nodiscard]] auto contains(std::string_view id) const -> bool {
+        const std::scoped_lock lock(_mutex);
+        return std::ranges::any_of(_keys, [id](const entry& e) { return e._key.id() == id; });
     }
 
     /// Forgets keys whose overlap has passed.
@@ -381,7 +405,16 @@ public:
             if (_keys.empty()) {
                 return std::nullopt;
             }
-            key = _keys.back()._key;
+            // The newest key that may sign yet; the oldest when none may
+            // (a ring holding only keys not yet started still signs).
+            const auto now = now_ms();
+            key = _keys.front()._key;
+            for (const auto& candidate : std::views::reverse(_keys)) {
+                if (candidate._sign_from_ms <= now) {
+                    key = candidate._key;
+                    break;
+                }
+            }
         }
         return envelope_signature{std::string(version), key->sign(data, version),
                                   certificate_url(key->id())};
@@ -402,7 +435,18 @@ private:
         signing_key _key;
         /// 0 while current or not yet retired.
         std::int64_t _retire_ms = 0;
+        /// When it starts signing (Unix ms).
+        std::int64_t _sign_from_ms = 0;
     };
+
+    [[nodiscard]] auto now_ms() const -> std::int64_t {
+        if (_config._now_ms) {
+            return _config._now_ms();
+        }
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
 
     keyring_config _config;
     mutable std::mutex _mutex;

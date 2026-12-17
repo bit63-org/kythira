@@ -46,10 +46,11 @@ key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 | `SNS_PEER_CA` | `KYTHIRA_NODE_TLS_CA` | The CA a call to another node checks it against. Required for TLS peers. |
 | `SNS_PROPOSE_TIMEOUT_MS` | 5000 | How long a write waits to commit before the client gets a retryable error. |
 
-With more than one node, `SNS_SIGNING_KEY_FILE` and `SNS_SIGNING_CERT_FILE`
-are required too: a notification delivered by one node names a
-`SigningCertURL` that any node must be able to serve, so every node signs
-with the same key.
+Every node signs with the same key: a notification delivered by one node
+names a `SigningCertURL` that any node must be able to serve. With
+`SNS_FORWARD_SECRET` the nodes share one sealed in the topic state (see
+[Signing](#signing)); `SNS_SIGNING_KEY_FILE` and `SNS_SIGNING_CERT_FILE`
+give every node one by hand instead.
 
 Any node answers any request. A node that does not lead the group sends the
 command to the leader's listener at `POST /_kythira/sns/v1/propose`, which
@@ -80,7 +81,7 @@ KYTHIRA_NODE_TLS_CERT=node.crt KYTHIRA_NODE_TLS_KEY=node.key \
 KYTHIRA_NODE_TLS_CA=ca.crt \
 SNS_ENDPOINT=https://sns.example.internal:9911 \
 SNS_STATIC_KEYS_FILE=keys.txt SNS_FORWARD_SECRET="$(cat forward.secret)" \
-SNS_SIGNING_KEY_FILE=sign.key SNS_SIGNING_CERT_FILE=sign.crt ./sns_node
+SNS_SIGNING_KEY_ROTATE_DAYS=90 ./sns_node
 ```
 
 ## Layers
@@ -181,10 +182,9 @@ is required on every node of a cluster whose layers run apart.
 Every link a notification carries (`SigningCertURL`, `UnsubscribeURL`) and
 every `SubscribeURL` is built from `SNS_ENDPOINT`, and a data node apart
 serves no clients, so in a split cluster set `SNS_ENDPOINT` on every node
-to the address clients reach the gateways at, and give every node the
-same signing key: delivery nodes sign with it and front ends serve its
-certificate. A node whose front end or delivery runs apart from the
-others needs `SNS_SIGNING_KEY_FILE` even alone.
+to the address clients reach the gateways at. Delivery nodes sign with
+the key whose certificate front ends serve; with the forward secret they
+share it through the topic state, so no key file is needed.
 
 ```
 # a data node (three or more, as above), and an API node
@@ -269,7 +269,7 @@ containers the manager labelled.
 
 ## Unsigned requests
 
-Three kinds of request are answered without a signature, everything else
+Four kinds of request are answered without a signature, everything else
 goes to SigV4:
 
 - `GET /SimpleNotificationService-<id>.pem`: the signing certificates
@@ -277,19 +277,44 @@ goes to SigV4:
 - `GET /?Action=ConfirmSubscription&TopicArn=...&Token=...`: a
   `SubscribeURL`. The token is the authorization, as on SNS. A request that
   carries an `Authorization` header or `X-Amz-*` parameters is checked by
-  SigV4 instead (`sns_links.hpp`).
-
-The `UnsubscribeURL` still needs a signed caller: honouring it unsigned
-depends on the subscription's `AuthenticateOnUnsubscribe` choice, which is
-not recorded yet.
+  SigV4 instead (`sns_links.hpp`). An `AuthenticateOnUnsubscribe` on the
+  link is ignored: SNS honours it on signed calls only.
+- `GET /?Action=Unsubscribe&SubscriptionArn=...`: the `UnsubscribeURL`
+  every notification carries, for a confirmed subscription. As on SNS the
+  link is the authorization, unless the subscription was confirmed by a
+  signed `ConfirmSubscription` with `AuthenticateOnUnsubscribe=true`: then
+  (and for a subscription not found or still pending) the request goes to
+  SigV4, which refuses it unsigned.
 
 ## Signing
 
 `SNS_SIGNING_KEY_FILE` and `SNS_SIGNING_CERT_FILE` hold the RSA key and
-its certificate in PEM. Without them a key is generated at start, which
-suits one in-memory node: its subscribers fetch the certificate from it.
-Nodes of a cluster need the same key, which the durable module will seal
-and share.
+its certificate in PEM, the same on every front end and delivery node.
+
+Without them, a durable node with `SNS_FORWARD_SECRET` shares one key with
+the others through the topic group (`sns_signing_share.hpp`):
+
+- The first front end or delivery node that finds no key generates one
+  (RSA 2048, self-signed) and commits it. Nodes starting together commit
+  one between them: the command names how many keys were ever added, so a
+  second is refused and its node reads the first back.
+- The key is sealed with AES-256-GCM under a key derived from the forward
+  secret, so the Raft log, the snapshots and the data nodes' answers never
+  hold it in the clear. A node with another secret cannot open it, and
+  counts it in `signing_keys_unopened`.
+- A delivery node starts delivering once it has the key. The key survives
+  restarts with the topic state.
+- `SNS_SIGNING_KEY_ROTATE_DAYS` (0, never, by default; at least 7) makes
+  the next key once the newest is that old. Every node reads the keys
+  every 10 seconds; a new key is served at once and starts signing a
+  minute after it was added, so its certificate is on every front end
+  before a notification names it. The key it replaces is served for the
+  24-day overlap ([signatures.md](signatures.md)). The topic state keeps
+  the newest five keys.
+
+A node with neither (the in-memory mode, or a durable node alone without
+the secret) generates a key at each start: its subscribers fetch the
+certificate from it.
 
 ## Delivery targets
 

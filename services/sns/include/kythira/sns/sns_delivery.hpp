@@ -171,6 +171,9 @@ public:
     [[nodiscard]] virtual auto layer_members() const -> std::vector<layers::layer_member> {
         return {};
     }
+    /// The shared signing keys in the topic state (Requirement 7.3); none
+    /// from a state that does not keep them.
+    [[nodiscard]] virtual auto signing_keys() const -> signing_key_list { return {}; }
 };
 
 /// Up to `max_records` records of a log partition from `from_seq` on, from
@@ -282,6 +285,9 @@ public:
     }
     [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
         return sm().layer_members();
+    }
+    [[nodiscard]] auto signing_keys() const -> signing_key_list override {
+        return sm().signing_keys();
     }
 
 private:
