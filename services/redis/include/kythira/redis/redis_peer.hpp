@@ -26,7 +26,9 @@
 /// Kythira names itself in every connection it opens: `CLIENT SETINFO
 /// LIB-NAME kythira-migrate` and `LIB-VER <version>` (Redis before 7.2
 /// answers an error, which is ignored), so the other side's `CLIENT LIST`
-/// shows who is copying.
+/// shows who is copying. That includes the replication link `REPLICAOF`
+/// opens, which also asks `INFO server` before `PSYNC` and records the
+/// primary in the job's `peer`.
 
 #include <charconv>
 #include <cstdint>

@@ -3703,6 +3703,18 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_redis_server, *boost::unit_test::timeout(
     // Kythira's acknowledged offset is the primary's.
     const auto src_info = bulk_body(src->call({"INFO", "replication"}));
     BOOST_CHECK_EQUAL(info_field(src_info, "connected_slaves"), "1");
+    // The handshake asked what the primary is (Requirement 1.5).
+    {
+        auto job = kythira::parse_resp2_reply(
+            r.call({"KYTHIRA.MIGRATE", "STATUS", info_field(text, "kythira_replication_job")}));
+        BOOST_REQUIRE(job.has_value());
+        auto options = status_field(*job, "options");
+        BOOST_REQUIRE(options.has_value());
+        auto peer = status_field(*options, "peer");
+        BOOST_REQUIRE(peer.has_value());
+        BOOST_TEST_MESSAGE("peer " << peer->_text);
+        BOOST_CHECK(peer->_text.starts_with("redis ") || peer->_text.starts_with("valkey "));
+    }
 
     BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(r.call({"SET", "s", "mine"}), "+OK\r\n");
