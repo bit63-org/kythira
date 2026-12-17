@@ -41,6 +41,7 @@
 #include <cstring>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -668,6 +669,113 @@ BOOST_AUTO_TEST_CASE(hash_bank_keeps_its_total, *boost::unit_test::timeout(300))
     BOOST_REQUIRE_EQUAL(check.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
     BOOST_CHECK_EQUAL(
         sum_of(check.call({"HGETALL", keys[0]})) + sum_of(check.call({"HGETALL", keys[1]})), total);
+}
+
+/// Plain read-modify-write commands lose nothing beside snapshot
+/// transactions on the same keys. One connection applies a stream of
+/// `HSET key w i` and `RPUSH list wi` in order, as a replication link does
+/// (redis-migration-tooling), while another runs cross-shard `EXEC`s that
+/// rewrite the same hashes' `x` field (each commit installs the whole
+/// value it built at its start timestamp), a third reads them in snapshot
+/// transactions, and garbage collection runs throughout. Every hash must
+/// end with the stream's last `w` and every list with exactly the stream's
+/// pushes, in order: a transaction that built its value before a plain
+/// write and committed after it would drop that write.
+BOOST_AUTO_TEST_CASE(plain_writes_survive_snapshot_transactions_on_the_same_keys,
+                     *boost::unit_test::timeout(300)) {
+    cluster c(gc_tuning{._lifetime = std::chrono::milliseconds{500},
+                        ._interval = std::chrono::milliseconds{200},
+                        ._mutable_values = true});
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    constexpr int k_keys = 3;
+    constexpr int k_writes = 600;
+    const auto hash = [](char side, int k) {
+        return std::string(1, side) + "/h" + std::to_string(k);
+    };
+    const auto list = [](char side, int k) {
+        return std::string(1, side) + "/l" + std::to_string(k);
+    };
+    {
+        resp_client seed(c.port(1));
+        BOOST_REQUIRE_EQUAL(seed.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(seed.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int> execs{0};
+    std::atomic<int> reads{0};
+    std::thread txns([&] {
+        resp_client t(c.port(3));
+        if (t.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+            return;
+        }
+        for (int i = 0; !stop.load(); ++i) {
+            const auto k = i % k_keys;
+            (void)t.call({"MULTI"});
+            (void)t.call({"HSET", hash('a', k), "x", std::to_string(i)});
+            (void)t.call({"HSET", hash('z', k), "x", std::to_string(i)});
+            if (t.call({"EXEC"}).starts_with("*2\r\n")) {
+                ++execs;
+            }
+        }
+    });
+    std::thread reader([&] {
+        resp_client r(c.port(1));
+        if (r.call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
+            return;
+        }
+        for (int i = 0; !stop.load(); ++i) {
+            const auto k = i % k_keys;
+            (void)r.call({"MULTI"});
+            (void)r.call({"HGETALL", hash('a', k)});
+            (void)r.call({"LRANGE", list('z', k), "0", "-1"});
+            if (r.call({"EXEC"}).starts_with("*2\r\n")) {
+                ++reads;
+            }
+        }
+    });
+    // The stream, through a gateway that may lead neither shard nor the
+    // oracle. A command refused with a retry hint is sent again, as the
+    // replication job does; any other refusal fails the test.
+    std::map<std::string, std::vector<std::string>> lists;
+    std::map<std::string, std::string> last_w;
+    {
+        resp_client w(c.port(2));
+        BOOST_REQUIRE_EQUAL(w.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+        const auto send = [&](const std::vector<std::string>& argv) {
+            std::string reply;
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                reply = w.call(argv);
+                if (!reply.starts_with("-") || reply.find("retry") == std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            }
+            BOOST_REQUIRE_MESSAGE(reply.starts_with(":"),
+                                  argv[0] << " " << argv[1] << ": " << reply);
+        };
+        for (int i = 0; i < k_writes; ++i) {
+            const char side = i % 2 == 0 ? 'a' : 'z';
+            const auto k = (i / 2) % k_keys;
+            const auto v = std::to_string(i);
+            send({"HSET", hash(side, k), "w", v});
+            last_w[hash(side, k)] = v;
+            send({"RPUSH", list(side, k), "w" + v});
+            lists[list(side, k)].push_back("w" + v);
+        }
+    }
+    stop = true;
+    txns.join();
+    reader.join();
+    BOOST_TEST_MESSAGE("execs " << execs.load() << ", snapshot reads " << reads.load());
+    BOOST_CHECK_GT(execs.load(), 0);
+    resp_client check(c.port(1));
+    BOOST_REQUIRE_EQUAL(check.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    for (const auto& [key, v] : last_w) {
+        BOOST_CHECK_EQUAL(check.call({"HGET", key, "w"}), bulk(v));
+    }
+    for (const auto& [key, items] : lists) {
+        BOOST_CHECK(bulks_of(check.call({"LRANGE", key, "0", "-1"})) == items);
+    }
 }
 
 /// Cross-shard scripts never lose an update (task 27, Requirement 28.5):

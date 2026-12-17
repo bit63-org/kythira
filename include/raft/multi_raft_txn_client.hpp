@@ -205,7 +205,7 @@ public:
                     // shows as a version or as its intent. Through the host,
                     // which holds the group alive for the round: a merge can
                     // destroy it meanwhile.
-                    (void)r->_host->read_state(key, remaining(deadline)).get();
+                    (void)r->_host->read_barrier(key, remaining(deadline)).get();
                     auto out = r->_host->with_group_state_machine(
                         r->_group,
                         [&](state_machine_type& sm,

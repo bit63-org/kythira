@@ -496,7 +496,7 @@ public:
     /// Waits until every entry committed before the call is applied on
     /// `key`'s group here (a read index round through the host).
     auto read_barrier(const std::string& key, std::chrono::milliseconds timeout) {
-        return _host.read_state(key, timeout);
+        return _host.read_barrier(key, timeout);
     }
 
     // ── this node's own replicas (only a node with `data`) ─────────────────

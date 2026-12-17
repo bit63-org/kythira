@@ -17,7 +17,10 @@
 //     timeout too, since the promise it made before is not persisted.
 //  5. A leadership transfer forfeits the lease for the rest of the term,
 //     and its campaign is granted past every voter's promise.
-//  6. The configuration checks the lease against the heartbeat interval,
+//  6. A read barrier (`read_barrier`) confirms leadership the way
+//     `read_state` does, with or without a lease, but never copies the
+//     state machine; `read_state` does.
+//  7. The configuration checks the lease against the heartbeat interval,
 //     and `leadership_transfer` survives the JSON and CBOR serializers
 //     (absent on the wire when false).
 #define BOOST_TEST_MODULE raft_read_lease_test
@@ -310,6 +313,56 @@ BOOST_AUTO_TEST_CASE(a_transfer_forfeits_the_lease_and_its_campaign_is_granted,
     BOOST_CHECK_EQUAL(next->get_node_id(), target);
     BOOST_CHECK(next->holds_read_lease());
     BOOST_CHECK(read(c, *next));
+}
+
+BOOST_AUTO_TEST_CASE(a_read_barrier_confirms_leadership_without_copying_the_state,
+                     *boost::unit_test::timeout(60)) {
+    for (const bool lease_on : {false, true}) {
+        BOOST_TEST_MESSAGE("leases " << (lease_on ? "on" : "off"));
+        cluster c{cluster::default_config(), with_lease(lease_on)};
+        auto* l = c.elect();
+        BOOST_REQUIRE(l != nullptr);
+        c.run(200ms);
+        BOOST_REQUIRE(submit(c, *l, 1));
+        auto& copies = c.applied[l->get_node_id() - 1]->state_copies;
+
+        const auto before = copies.load();
+        auto barrier = l->read_barrier(read_timeout);
+        const auto end = std::chrono::steady_clock::now() + read_timeout + 500ms;
+        while (!barrier.isReady() && std::chrono::steady_clock::now() < end) {
+            c.tick();
+            std::this_thread::sleep_for(5ms);
+        }
+        BOOST_REQUIRE(barrier.isReady());
+        BOOST_CHECK(std::move(barrier).get().empty());
+        BOOST_CHECK_EQUAL(copies.load(), before);
+        // The applied prefix includes the write: the barrier waited for it.
+        BOOST_CHECK_GE(c.applied[l->get_node_id() - 1]->size(), 1U);
+
+        BOOST_REQUIRE(read(c, *l));
+        BOOST_CHECK_EQUAL(copies.load(), before + 1);
+
+        if (!lease_on) {
+            // A barrier with no quorum to confirm leadership fails, as a
+            // read does.
+            c.isolate(l->get_node_id());
+            BOOST_CHECK(
+                !settle(c, l->read_barrier(read_timeout), read_timeout + 500ms).value_or(false));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_read_barrier_on_a_follower_is_refused, *boost::unit_test::timeout(60)) {
+    cluster c{cluster::default_config(), with_lease(false)};
+    auto* l = c.elect();
+    BOOST_REQUIRE(l != nullptr);
+    c.run(200ms);
+    for (auto& n : c.nodes) {
+        if (n && n.get() != l) {
+            BOOST_CHECK(
+                !settle(c, n->read_barrier(read_timeout), read_timeout + 500ms).value_or(false));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(the_lease_must_outlast_a_heartbeat_interval, *boost::unit_test::timeout(10)) {

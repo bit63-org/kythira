@@ -153,7 +153,7 @@ private:
 ///
 /// @tparam Host A `multi_raft` whose state machine is a
 ///         `transactional_state_machine`. Only `group_node()` and the
-///         node's `is_leader`, `get_current_term`, `read_state`,
+///         node's `is_leader`, `get_current_term`, `read_barrier`,
 ///         `submit_command` and `with_state_machine` are used.
 ///
 /// Serves only on the host whose replica leads the oracle group; elsewhere
@@ -323,7 +323,7 @@ private:
         // 1. One heartbeat round. Its read index includes this term's first
         //    entry, so on success every entry an earlier leader committed,
         //    every reserve included, has been applied here.
-        (void)node->read_state(timeout).get();
+        (void)node->read_barrier(timeout).get();
         if (!node->is_leader() || node->get_current_term() != term) {
             throw not_leader();
         }

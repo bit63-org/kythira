@@ -3630,7 +3630,7 @@ template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::route_and_run(
     std::optional<Key> key, std::optional<GroupId> group, std::optional<shard_epoch> expected_epoch,
     const std::vector<std::byte>* command, bool is_read, std::chrono::milliseconds timeout,
-    const std::vector<Key>* txn_keys, bool plain_with_keys) -> future_type {
+    const std::vector<Key>* txn_keys, bool plain_with_keys, bool barrier_only) -> future_type {
     std::exception_ptr last_error;
 
     for (std::size_t attempt = 0; attempt <= _cfg.max_route_retries; ++attempt) {
@@ -3884,7 +3884,11 @@ auto multi_raft<Types, Key, GroupId>::route_and_run(
             const auto started = std::chrono::steady_clock::now();
             const auto& g = local;
             auto bucket_key = count_bucket ? key : std::nullopt;
-            return local->_node->read_state(timeout).thenTry(
+            // A barrier skips the state copy (node::read_barrier); it is
+            // still a read for the counters, of zero bytes.
+            auto read = barrier_only ? local->_node->read_barrier(timeout)
+                                     : local->_node->read_state(timeout);
+            return std::move(read).thenTry(
                 [g, started, timeout, bucket_key = std::move(bucket_key)](auto&& result) {
                     // A completed read AND a timed-out read are both samples;
                     // the timeout is clamped at its deadline. A percentile over
@@ -4721,6 +4725,14 @@ template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::read_state(const Key& key, std::chrono::milliseconds timeout)
     -> future_type {
     return route_and_run(key, std::nullopt, std::nullopt, nullptr, true, timeout);
+}
+
+template<raft_types Types, shard_key Key, raft_group_id GroupId>
+auto multi_raft<Types, Key, GroupId>::read_barrier(const Key& key,
+                                                   std::chrono::milliseconds timeout)
+    -> future_type {
+    return route_and_run(key, std::nullopt, std::nullopt, nullptr, true, timeout, nullptr, false,
+                         true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

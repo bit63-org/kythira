@@ -300,6 +300,22 @@ public:
     ///         once the read index is applied: a read-index barrier, after
     ///         which the caller reads through `with_state_machine`.
     auto read_state(std::chrono::milliseconds timeout) -> future_type;
+
+    /// @brief A linearisable read barrier: `read_state` without the state.
+    ///
+    /// Confirms leadership exactly as `read_state` does (a heartbeat round,
+    /// a read lease, or a single-node group) and resolves once this replica
+    /// has applied every entry committed before the call, but resolves with
+    /// an empty buffer instead of a copy of the state machine. The caller
+    /// then reads through `with_state_machine`. `read_state` on a volatile
+    /// state machine copies the whole state (`get_state`) under the node's
+    /// mutex for every read, which a caller that only wants the barrier
+    /// pays for nothing: on a group of a few megabytes it holds the mutex
+    /// long enough to delay heartbeats.
+    ///
+    /// @param timeout Maximum time to wait for the barrier.
+    /// @return Future that resolves with an empty buffer.
+    auto read_barrier(std::chrono::milliseconds timeout) -> future_type;
     /// @}
 
     /// @name Lifecycle
@@ -1788,15 +1804,20 @@ private:
     auto emit_checkpoint_metrics() -> void;
     auto advance_commit_index() -> void;
     auto apply_committed_entries() -> void;
-    // read_state()'s last step, called under _mutex once leadership is
+    // read_state() and read_barrier(): `with_state` false skips the copy of
+    // the state machine and resolves with an empty buffer.
+    auto linearizable_read(std::chrono::milliseconds timeout, bool with_state) -> future_type;
+    // linearizable_read()'s last step, called under _mutex once leadership is
     // confirmed: serves the state machine once it holds this term's committed
     // prefix, waiting on _commit_waiter (bounded by the read's timeout) if not.
     // `confirmed_by` names how leadership was confirmed, for metrics:
-    // "single_node", "multi_node" (a heartbeat round) or "lease".
+    // "single_node", "multi_node" (a heartbeat round) or "lease". With
+    // `with_state` false it serves an empty buffer (a barrier).
     auto serve_read_after_apply(node_id_type node_id,
                                 std::chrono::steady_clock::time_point start_time,
                                 std::size_t heartbeat_responses, std::chrono::milliseconds timeout,
-                                const char* confirmed_by = nullptr) -> future_type;
+                                const char* confirmed_by = nullptr, bool with_state = true)
+        -> future_type;
 
     // Snapshot operations (the no-argument create_snapshot() is public)
     auto create_snapshot(const std::vector<std::byte>& state_machine_state) -> void;
@@ -4558,23 +4579,27 @@ auto node<Types>::serve_read_after_apply(node_id_type node_id,
                                          std::chrono::steady_clock::time_point start_time,
                                          std::size_t heartbeat_responses,
                                          std::chrono::milliseconds timeout,
-                                         const char* confirmed_by) -> future_type {
+                                         const char* confirmed_by, bool with_state) -> future_type {
     const char* cluster_type = confirmed_by != nullptr    ? confirmed_by
                                : heartbeat_responses == 0 ? "single_node"
                                                           : "multi_node";
 
     // Runs under _mutex, either here or from the apply path that fulfils the
     // commit waiter below.
-    auto serve = [this, node_id, start_time, heartbeat_responses,
-                  cluster_type]() -> std::vector<std::byte> {
+    auto serve = [this, node_id, start_time, heartbeat_responses, cluster_type,
+                  with_state]() -> std::vector<std::byte> {
         try {
             // A persistent group's read confirms the read index and returns
             // nothing: its state can be far larger than memory, and callers
             // read through with_state_machine (persistent-state-machine
             // Requirement 5.1).
+            // A barrier (read_barrier) returns nothing either: its caller
+            // reads through with_state_machine too.
             std::vector<std::byte> state;
             if constexpr (!k_persistent_state) {
-                state = _state_machine.get_state();
+                if (with_state) {
+                    state = _state_machine.get_state();
+                }
             }
 
             // Nanoseconds, kept at full resolution for the metric. The
@@ -4731,6 +4756,17 @@ auto node<Types>::serve_read_after_apply(node_id_type node_id,
 
 template<raft_types Types>
 auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
+    return linearizable_read(timeout, true);
+}
+
+template<raft_types Types>
+auto node<Types>::read_barrier(std::chrono::milliseconds timeout) -> future_type {
+    return linearizable_read(timeout, false);
+}
+
+template<raft_types Types>
+auto node<Types>::linearizable_read(std::chrono::milliseconds timeout, bool with_state)
+    -> future_type {
     auto start_time = std::chrono::steady_clock::now();
 
     // Heartbeat parameters gathered under the lock; network I/O happens outside it.
@@ -4788,7 +4824,7 @@ auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
                            {"commit_index", std::to_string(_commit_index)},
                            {"last_applied", std::to_string(_last_applied)}});
 
-            return serve_read_after_apply(_node_id, start_time, 0, timeout);
+            return serve_read_after_apply(_node_id, start_time, 0, timeout, nullptr, with_state);
         }
 
         // A leader holding a read lease (khold Requirement 8) needs no
@@ -4800,7 +4836,7 @@ auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
             _metrics.add_dimension("node_id", node_id_to_string(_node_id));
             _metrics.add_one();
             _metrics.emit();
-            return serve_read_after_apply(_node_id, start_time, 0, timeout, "lease");
+            return serve_read_after_apply(_node_id, start_time, 0, timeout, "lease", with_state);
         }
 
         // Multi-node: build heartbeat request parameters under the lock so that
@@ -4918,7 +4954,7 @@ auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
                 // This line is unreachable but needed for compilation
                 return std::vector<append_entries_response_type>{};
             })
-            .thenValue([this, current_term, node_id, start_time, timeout](
+            .thenValue([this, current_term, node_id, start_time, timeout, with_state](
                            std::vector<append_entries_response_type> responses) -> future_type {
                 std::lock_guard<std::mutex> lock(_mutex);
 
@@ -4987,7 +5023,8 @@ auto node<Types>::read_state(std::chrono::milliseconds timeout) -> future_type {
                 // reading now would return state without that write. The
                 // committed prefix must also have reached the state machine,
                 // which applies in batches and can trail the commit index.
-                return serve_read_after_apply(node_id, start_time, responses.size(), timeout);
+                return serve_read_after_apply(node_id, start_time, responses.size(), timeout,
+                                              nullptr, with_state);
             });
 }
 
