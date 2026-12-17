@@ -4875,6 +4875,110 @@ BOOST_AUTO_TEST_CASE(verify_against_redis_server, *boost::unit_test::timeout(300
     BOOST_CHECK_EQUAL(split_lines[1], "missing only-there a string there");
 }
 
+// Credentials by reference (redis-migration-tooling task 8, Requirement
+// 10.2): PASSWORD-FILE from the migration directory and PASSWORD-ENV
+// (KYTHIRA_MIGRATE_* only) are read when a job starts and resumes, and
+// only the reference is kept: no job record holds the secret.
+BOOST_AUTO_TEST_CASE(migration_credentials_by_reference, *boost::unit_test::timeout(300)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() /
+                     ("kythira-migrate-creds-" + std::to_string(kythira::testing::free_port()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    struct cleanup {
+        fs::path _dir;
+        ~cleanup() {
+            std::error_code ec;
+            fs::remove_all(_dir, ec);
+            ::unsetenv("KYTHIRA_MIGRATE_TEST_OPS");
+        }
+    } guard{dir};
+    {
+        std::ofstream(dir / "ops.pw") << "ops-secret\n";
+    }
+    ::setenv("KYTHIRA_MIGRATE_TEST_OPS", "ops-secret", 1);
+    redis_gateway_config cfg;
+    cfg._migration_dir = dir.string();
+    auto c = typed_cluster(cfg);
+    resp_client r(c->port(c->leader_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    for (int i = 0; i < 20; ++i) {
+        BOOST_CHECK_EQUAL(r.call({"SET", "k:" + std::to_string(i), std::to_string(i)}), "+OK\r\n");
+    }
+    auto other = typed_cluster();
+    const auto there = "127.0.0.1:" + std::to_string(other->port(1));
+    const auto status = [&](const std::vector<std::string>& argv) {
+        auto tree = kythira::parse_resp2_reply(r.call(argv));
+        BOOST_REQUIRE(tree.has_value());
+        return *tree;
+    };
+
+    // Refused up front.
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD-ENV",
+                              "AWS_SECRET_ACCESS_KEY"}),
+                      "-ERR PASSWORD-ENV must name a variable KYTHIRA_MIGRATE_<NAME> (A-Z, 0-9, "
+                      "_)\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD-ENV",
+                              "KYTHIRA_MIGRATE_TEST_UNSET"}),
+                      "-ERR the environment variable KYTHIRA_MIGRATE_TEST_UNSET is not set\r\n");
+    BOOST_CHECK(
+        r.call({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD-FILE", "/etc/passwd"})
+            .starts_with("-ERR the path must be inside the migration directory"));
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", "redis://ops:ops-secret@" + there}),
+                      "-ERR put the password in PASSWORD-FILE or PASSWORD-ENV, not the URL\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", there, "INSECURE"}),
+                      "-ERR CACERT, CERT, KEY and INSECURE need TLS\r\n");
+
+    // A file, through a redis:// URL naming the user; paused and resumed,
+    // the job reads the file again.
+    const auto id = r.call(
+        {"KYTHIRA.MIGRATE", "TO", "redis://ops@" + there, "PASSWORD-FILE", "ops.pw", "RATE", "10"});
+    BOOST_REQUIRE(id.starts_with("$"));
+    const auto job = bulk_body(id);
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "PAUSE", job}).starts_with("+OK"));
+    for (int i = 0; i < 500; ++i) {
+        if (status_field(status({"KYTHIRA.MIGRATE", "STATUS", job}), "state")->_text == "paused") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "RESUME", job}).starts_with("+OK"));
+    std::string state;
+    for (int i = 0; i < 1500; ++i) {
+        // The maintenance pass claims a pending job (a timer, in a node).
+        (void)c->gateway(c->leader_of(k_sccache_group)).run_maintenance();
+        state = status_field(status({"KYTHIRA.MIGRATE", "STATUS", job}), "state")->_text;
+        if (state == "done" || state == "failed") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    auto copied = status({"KYTHIRA.MIGRATE", "STATUS", job});
+    BOOST_REQUIRE_EQUAL(state, "done");
+    BOOST_CHECK_EQUAL(status_count(copied, "keys-written"), 2 * 20);
+    BOOST_CHECK(r.call({"KYTHIRA.MIGRATE", "STATUS"}).find("ops-secret") == std::string::npos);
+
+    // The environment, for a verification.
+    auto verified = status({"KYTHIRA.MIGRATE", "VERIFY", there, "USER", "ops", "PASSWORD-ENV",
+                            "KYTHIRA_MIGRATE_TEST_OPS", "WAIT"});
+    BOOST_REQUIRE_EQUAL(status_field(verified, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_count(verified, "keys-checked"), 20);
+    BOOST_CHECK(findings_of(verified).empty());
+
+    // A rotated secret is read by the next job.
+    {
+        std::ofstream(dir / "ops.pw") << "rotated\n";
+    }
+    auto stale = status(
+        {"KYTHIRA.MIGRATE", "VERIFY", there, "USER", "ops", "PASSWORD-FILE", "ops.pw", "WAIT"});
+    BOOST_CHECK_EQUAL(status_field(stale, "state")->_text, "failed");
+    BOOST_CHECK(status_field(stale, "error")->_text.starts_with("the other side refused AUTH"));
+}
+
 BOOST_AUTO_TEST_CASE(list_commands, *boost::unit_test::timeout(120)) {
     if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
         return;

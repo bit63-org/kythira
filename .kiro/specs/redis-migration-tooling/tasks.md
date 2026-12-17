@@ -136,9 +136,13 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
   - In progress 2026-12-16: `KYTHIRA.MIGRATE VERIFY` built
     (`redis_verify.hpp`, job kind `verify`; Requirements 9.1-9.2),
     gateway tests against another Kythira cluster and (`KYTHIRA_REDIS_SERVER`)
-    a real server and a three-primary Redis Cluster. Left: the stand-alone
-    tool, the `migration` role, credentials by reference, IAM tokens, peer
-    detection, and a `VERIFY` option on every job (9.3).
+    a real server and a three-primary Redis Cluster. Credentials by
+    reference built (`redis_endpoint_credentials.hpp`): `PASSWORD-FILE`,
+    `PASSWORD-ENV` (`KYTHIRA_MIGRATE_*` only), `redis://`/`rediss://`
+    endpoints, `INSECURE` (Requirements 10.2-10.3; catalog secrets wait
+    for the catalog-backed job store). Left: the stand-alone tool, the
+    `migration` role, IAM tokens, peer detection, and a `VERIFY` option on
+    every job (9.3).
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,
