@@ -396,6 +396,29 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
             },
             opts);
     }
+    redis_migration_catalog_store::hooks jobs;
+    jobs._read = [this]() -> std::optional<redis_catalog::state> {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+        const auto last = _migration_no_catalog_ms.load();
+        if (last != std::numeric_limits<std::int64_t>::min() && now - last < 1000) {
+            return std::nullopt;
+        }
+        auto st = catalog().read(_config._catalog_max_age);
+        if (!st) {
+            _migration_no_catalog_ms.store(now);
+        }
+        return st;
+    };
+    jobs._refresh = [this](std::uint64_t version) {
+        (void)catalog().refresh(version, std::chrono::milliseconds{1000});
+    };
+    jobs._write = [this](const redis_catalog::batch& b) {
+        return catalog().write(b, /*wait_for_peers=*/false);
+    };
+    jobs._now_ms = [this] { return now_ms(); };
+    _migration_jobs = std::make_shared<redis_migration_catalog_store>(std::move(jobs));
 }
 
 namespace redis_gateway_detail {
@@ -12518,6 +12541,8 @@ auto redis_front_end<Host, Logger, Metrics>::handle_rdb(session& s, const resp_c
     job._operator = s._identity ? s._identity->_user : std::string{};
     job._options["db"] = opt._db ? std::to_string(*opt._db) : "all";
     job._options["on-conflict"] = std::string(redis_on_conflict_name(opt._on_conflict));
+    // The file is on this node: only this front end runs the job.
+    job._options["node"] = migration_owner();
     if (opt._prefix) {
         job._options["prefix-old"] = opt._prefix->first;
         job._options["prefix-new"] = opt._prefix->second;
@@ -12673,7 +12698,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                     continue;
                 }
             } else {
-                // A file job runs where its file is.
+                // A file job runs where its file is: the front end that
+                // started it (any front end shares the catalog's jobs).
+                if (auto node = j._options.find("node");
+                    node != j._options.end() && node->second != migration_owner()) {
+                    continue;
+                }
                 const auto& file =
                     j._kind == redis_migration_kind::rdb_export ? j._destination : j._source;
                 if (!std::holds_alternative<std::filesystem::path>(migration_path(file))) {
@@ -12895,6 +12925,8 @@ auto redis_front_end<Host, Logger, Metrics>::rdb_export_command(session& s, cons
         job._operator = s._identity ? s._identity->_user : std::string{};
         job._options["db"] = opt._db ? std::to_string(*opt._db) : "all";
         job._options["version"] = std::to_string(opt._format._version);
+        // The file is written on this node: only this front end runs it.
+        job._options["node"] = migration_owner();
         auto store = migration_store();
         try {
             if (!redis_migration_create(*store, job, now)) {

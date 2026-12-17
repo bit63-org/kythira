@@ -270,9 +270,14 @@ public:
         return cached_version();
     }
 
-    /// Applies `b` on the leader, then waits until every peer has it.
-    /// Returns the outcome, or an error line (no catalog, no leader).
-    auto write(const batch& b) -> std::variant<write_outcome, std::string> {
+    /// Applies `b` on the leader, then (with `wait_for_peers`) waits until
+    /// every peer has it. Returns the outcome, or an error line (no
+    /// catalog, no leader). A write that only this node needs to see at
+    /// once (a migration job's progress: every writer compares versions on
+    /// the leader anyway) skips the wait, so a peer that is down does not
+    /// hold it up for the whole timeout.
+    auto write(const batch& b, bool wait_for_peers = true)
+        -> std::variant<write_outcome, std::string> {
         const auto deadline = std::chrono::steady_clock::now() + _hooks._timeout;
         std::optional<apply_result> result;
         std::string last_error = "ERR the catalog has no leader yet, retry";
@@ -328,7 +333,7 @@ public:
                                 deadline - std::chrono::steady_clock::now()));
         };
         (void)refresh(result->_version, left());
-        if (_hooks._peers && _hooks._call) {
+        if (wait_for_peers && _hooks._peers && _hooks._call) {
             for (const auto& ep : _hooks._peers()) {
                 // Half the budget left, so the exchange's own timeout (the
                 // whole budget) does not cut the answer off.
