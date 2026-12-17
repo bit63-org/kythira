@@ -206,6 +206,13 @@ struct redis_gateway_config {
     /// (redis-migration-tooling tasks 3-4). Paths are taken relative to it
     /// and may not leave it. Empty: both are refused.
     std::string _migration_dir;
+    /// Seals `KYTHIRA.MIGRATE SECRET` values in the catalog
+    /// (redis-migration-tooling task 11e): the cluster's KMS provider and
+    /// the key that wraps each secret's data key. Empty: `SECRET` is
+    /// refused. `redis_gateway_node` reads `KYTHIRA_REDIS_MIGRATION_KMS*`,
+    /// else the Raft log's `KYTHIRA_RAFT_LOG_KMS*` settings.
+    kms_provider::key_provider _migration_kms;
+    std::string _migration_kms_key_id;
     /// Outbound replication (redis-migration-tooling task 6): each group's
     /// change feed keeps at most this many bytes of effects
     /// (`KYTHIRA_REDIS_REPL_BACKLOG_BYTES`); a replica further behind takes
@@ -1279,6 +1286,12 @@ protected:
     /// when the job has neither.
     [[nodiscard]] auto migration_endpoint(const redis_migration_job& job, std::string& error) const
         -> std::optional<redis_replicaof_options>;
+    /// `redis_resolve_password` that also opens a `SECRET` from the
+    /// catalog (task 11e); the error text when it cannot.
+    [[nodiscard]] auto resolve_migration_password(redis_replicaof_options& e) const
+        -> std::optional<std::string>;
+    /// `KYTHIRA.MIGRATE SECRET SET|DEL|LIST|ROTATE` (task 11e).
+    auto migration_secret_command(session& s, const resp_command& cmd) -> std::string;
     /// Log a connection that does not verify the server (`INSECURE`).
     auto note_insecure(const std::string& job, const redis_replicaof_options& e) const -> void;
     /// Run a claimed job on a thread of its own.

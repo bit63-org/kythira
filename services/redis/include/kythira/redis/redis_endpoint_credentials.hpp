@@ -11,10 +11,12 @@
 /// FROM|TO|VERIFY`) takes the same endpoint options:
 ///
 ///     [USER name] [PASSWORD secret | PASSWORD-FILE file | PASSWORD-ENV name
-///                  | IAM service region name]
+///                  | SECRET name | IAM service region name]
 ///     [TLS] [INSECURE] [CACERT file] [CERT file KEY file]
 ///
-/// (`IAM`: an ElastiCache or MemoryDB IAM token made from the gateway's AWS
+/// (`SECRET`: a password `KYTHIRA.MIGRATE SECRET SET` sealed in the
+/// cluster's catalog under its KMS provider, `redis_migration_secrets.hpp`;
+/// only a gateway opens it. `IAM`: an ElastiCache or MemoryDB IAM token made from the gateway's AWS
 /// credentials before every connection, `redis_iam_auth.hpp`.)
 ///
 /// and the copy and verify commands also take the endpoint as
@@ -33,6 +35,7 @@
 /// warning at every connection that uses it.
 
 #include <kythira/redis/redis_iam_auth.hpp>
+#include <kythira/redis/redis_migration_secrets.hpp>
 
 #include <cctype>
 #include <chrono>
@@ -56,6 +59,7 @@ struct redis_replicaof_options {
     std::optional<std::string> _password;  ///< inline, or read from a reference
     std::string _password_file;            ///< `PASSWORD-FILE` (absolute once checked)
     std::string _password_env;             ///< `PASSWORD-ENV`
+    std::string _password_secret;          ///< `SECRET`: a name in the catalog
     std::string _iam_service;              ///< `IAM`: elasticache[-serverless] or memorydb
     std::string _iam_region;
     std::string _iam_name;  ///< replication group, serverless cache or cluster
@@ -84,6 +88,8 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
         o._password_file = argv[++i];
     } else if (opt == "PASSWORD-ENV" && has_next) {
         o._password_env = argv[++i];
+    } else if (opt == "SECRET" && has_next) {
+        o._password_secret = argv[++i];
     } else if (opt == "IAM" && i + 3 < argv.size()) {
         o._iam_service = argv[i + 1];
         o._iam_region = argv[i + 2];
@@ -109,9 +115,13 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
 [[nodiscard]] inline auto redis_check_endpoint_options(const redis_replicaof_options& o)
     -> std::optional<std::string> {
     const int sources = (o._password ? 1 : 0) + (o._password_file.empty() ? 0 : 1) +
-                        (o._password_env.empty() ? 0 : 1) + (o._iam_service.empty() ? 0 : 1);
+                        (o._password_env.empty() ? 0 : 1) + (o._password_secret.empty() ? 0 : 1) +
+                        (o._iam_service.empty() ? 0 : 1);
     if (sources > 1) {
-        return "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives";
+        return "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV, SECRET and IAM are alternatives";
+    }
+    if (!o._password_secret.empty() && !redis_migration_secrets::valid_name(o._password_secret)) {
+        return "ERR SECRET names a secret: 1-64 of A-Z a-z 0-9 _ - .";
     }
     if (!o._iam_service.empty()) {
         if (!redis_iam_service_known(o._iam_service)) {
@@ -241,6 +251,9 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
     if (!o._password_env.empty()) {
         line("password-env", o._password_env);
     }
+    if (!o._password_secret.empty()) {
+        line("password-secret", o._password_secret);
+    }
     if (!o._iam_service.empty()) {
         line("iam-service", o._iam_service);
         line("iam-region", o._iam_region);
@@ -298,6 +311,8 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
             o._password_file = v;
         } else if (k == "password-env") {
             o._password_env = v;
+        } else if (k == "password-secret") {
+            o._password_secret = v;
         } else if (k == "iam-service") {
             o._iam_service = v;
         } else if (k == "iam-region") {
@@ -366,6 +381,12 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
             return "the environment variable " + o._password_env + " is not set";
         }
         o._password = std::move(*secret);
+    } else if (!o._password_secret.empty() && !o._password) {
+        // A gateway opens it first (resolve_migration_password); anything
+        // else has no catalog to open it from.
+        return "SECRET " + o._password_secret +
+               " is kept in a Kythira cluster's catalog; outside a gateway use PASSWORD-FILE "
+               "or PASSWORD-ENV";
     }
     return std::nullopt;
 }

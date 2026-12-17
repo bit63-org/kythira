@@ -181,6 +181,10 @@ public:
             cfg._worker_threads = 4;
             cfg._command_timeout = 3000ms;
             cfg._allow_plaintext_forwarding = true;
+            // Migration secrets (task 11e): every node shares the passphrase.
+            cfg._migration_kms = kythira::kms_provider::key_provider(
+                kythira::kms_provider::local_kms_provider("migration-test-passphrase"));
+            cfg._migration_kms_key_id = "migration-test";
             cfg._evacuate = [this, id](const std::vector<std::string>& args, bool internal) {
                 return _controllers.at(id - 1)->handle(args, internal);
             };
@@ -767,6 +771,107 @@ BOOST_AUTO_TEST_CASE(a_job_moves_between_a_front_end_and_a_migration_node,
     BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
     BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= static_cast<unsigned long>(k_keys),
                done);
+}
+
+// redis-migration-tooling task 11e: a password kept in the catalog, sealed
+// under the cluster's KMS provider, named by jobs as SECRET <name>; the
+// plain value is in no reply and no catalog record, and a job whose secret
+// was deleted fails saying so.
+BOOST_AUTO_TEST_CASE(migration_secrets_are_sealed_in_the_catalog, *boost::unit_test::timeout(300)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    data_cluster other;
+    BOOST_REQUIRE(other.await(
+        [&] { return !other.voters_of(1).empty() && !other.voters_of(2).empty(); }, 20s));
+    auto one = admin(c, 1);
+    auto four = admin(c, 4);
+    auto there = admin(other, 1);
+    for (int i = 0; i < 10; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(there->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+    }
+    // Bad shapes and names.
+    BOOST_TEST(one->call({"KYTHIRA.MIGRATE", "SECRET", "SET", "x"}).rfind("-ERR Try", 0) == 0);
+    BOOST_TEST(one->call({"KYTHIRA.MIGRATE", "SECRET", "SET", "a b", "v"}).rfind("-ERR", 0) == 0);
+    // Clients may not.
+    resp_client farm(c.port(1));
+    BOOST_REQUIRE_EQUAL(farm.call({"AUTH", "farm", "farm-secret"}), "+OK\r\n");
+    BOOST_TEST(farm.call({"KYTHIRA.MIGRATE", "SECRET", "LIST"}).rfind("-NOPERM", 0) == 0);
+
+    BOOST_REQUIRE_EQUAL(one->call({"KYTHIRA.MIGRATE", "SECRET", "SET", "other-ops", "ops-secret"}),
+                        "+OK\r\n");
+    // Every node lists it (name, key, when), node 4 with no catalog replica
+    // included; the value is nowhere.
+    const auto list = four->call({"KYTHIRA.MIGRATE", "SECRET", "LIST"});
+    BOOST_TEST(list.find(bulk("other-ops")) != std::string::npos, list);
+    BOOST_TEST(list.find(bulk("migration-test")) != std::string::npos, list);
+    BOOST_TEST(list.find("ops-secret") == std::string::npos, list);
+    const auto raw = one->call({"KYTHIRA.CATALOG", "LIST"});
+    BOOST_TEST(raw.find("ops-secret") == std::string::npos);
+
+    const auto verify = [&](resp_client& r) {
+        const auto reply =
+            r.call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + std::to_string(other.port(2)),
+                    "USER", "ops", "SECRET", "other-ops"});
+        BOOST_REQUIRE_MESSAGE(reply.starts_with("$"), reply);
+        return reply.substr(reply.find("\r\n") + 2, reply.size() - reply.find("\r\n") - 4);
+    };
+    const auto await_end = [&](const std::string& id) {
+        std::string r;
+        BOOST_REQUIRE(c.await(
+            [&] {
+                for (node_id_t n = 1; n < k_nodes; ++n) {
+                    (void)c.gateway(n).run_maintenance();
+                }
+                r = one->call({"KYTHIRA.MIGRATE", "STATUS", id});
+                const auto st = job_field(r, "state");
+                return st == "done" || st == "failed";
+            },
+            120s));
+        return r;
+    };
+    // A job started on node 2, which did not seal it, opens it (any worker
+    // may run it; node 4 holds no shard, so it runs none of these).
+    const auto done = await_end(verify(*admin(c, 2)));
+    BOOST_TEST(job_field(done, "state") == "done", done);
+    BOOST_TEST(done.find("ops-secret") == std::string::npos);
+
+    // ROTATE re-seals each secret; the job still opens it after.
+    BOOST_TEST(one->call({"KYTHIRA.MIGRATE", "SECRET", "ROTATE"}) == ":1\r\n");
+    BOOST_TEST(job_field(await_end(verify(*one)), "state") == "done");
+
+    // Deleted under a paused job: it fails on resume, saying why.
+    const auto slow =
+        one->call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + std::to_string(other.port(2)),
+                   "USER", "ops", "SECRET", "other-ops", "RATE", "1"});
+    BOOST_REQUIRE_MESSAGE(slow.starts_with("$"), slow);
+    const auto slow_id = slow.substr(slow.find("\r\n") + 2, slow.size() - slow.find("\r\n") - 4);
+    BOOST_REQUIRE(one->call({"KYTHIRA.MIGRATE", "PAUSE", slow_id}).starts_with("+OK"));
+    BOOST_REQUIRE(c.await(
+        [&] {
+            const auto r = one->call({"KYTHIRA.MIGRATE", "STATUS", slow_id});
+            const auto st = job_field(r, "state");
+            return st == "paused" || st == "done";
+        },
+        30s));
+    BOOST_TEST(one->call({"KYTHIRA.MIGRATE", "SECRET", "DEL", "other-ops"}) == ":1\r\n");
+    if (job_field(one->call({"KYTHIRA.MIGRATE", "STATUS", slow_id}), "state") == "paused") {
+        BOOST_REQUIRE(one->call({"KYTHIRA.MIGRATE", "RESUME", slow_id}).starts_with("+OK"));
+        const auto failed = await_end(slow_id);
+        BOOST_TEST(job_field(failed, "state") == "failed", failed);
+        BOOST_TEST(job_field(failed, "error").find("secret 'other-ops' is not in the catalog") !=
+                       std::string::npos,
+                   failed);
+    }
+
+    // Deleted: a new job is refused and says why.
+    BOOST_TEST(one->call({"KYTHIRA.MIGRATE", "SECRET", "DEL", "other-ops"}) == ":0\r\n");
+    const auto refused =
+        one->call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + std::to_string(other.port(2)),
+                   "USER", "ops", "SECRET", "other-ops"});
+    BOOST_TEST(refused.find("secret 'other-ops' is not in the catalog") != std::string::npos,
+               refused);
 }
 
 // redis-migration-tooling task 11c: one CLIENT PAUSE holds clients on every
