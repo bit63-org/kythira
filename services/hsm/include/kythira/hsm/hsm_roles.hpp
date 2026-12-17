@@ -63,6 +63,7 @@ inline constexpr std::string_view hsm_layer_service = "hsm";
         case role::data:
             return "store";
         case role::segments:
+        case role::migration:  // Redis only
             return "";
     }
     return "";

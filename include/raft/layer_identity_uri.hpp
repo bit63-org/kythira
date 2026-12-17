@@ -122,7 +122,7 @@ struct identity {
             return std::nullopt;
         }
         try {
-            out.roles = role_set::parse(query.substr(roles_key.size()));
+            out.roles = role_set::parse(query.substr(roles_key.size()), role_set::known());
         } catch (const std::invalid_argument&) {
             return std::nullopt;
         }

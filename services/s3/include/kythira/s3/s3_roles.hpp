@@ -83,6 +83,8 @@ inline constexpr std::string_view layer_service = "s3";
             return "metadata";
         case role::segments:
             return "blobs";
+        case role::migration:  // Redis only
+            return "";
     }
     return "";
 }

@@ -391,7 +391,7 @@ public:
     [[nodiscard]] static auto member_from_json(const boost::json::object& o) -> layer_member {
         layer_member m;
         m.id = std::string(o.at("id").as_string());
-        m.roles = role_set::parse(std::string_view(o.at("roles").as_string()));
+        m.roles = role_set::parse(std::string_view(o.at("roles").as_string()), role_set::known());
         m.address = std::string(o.at("address").as_string());
         m.placement_group = std::string(o.at("placement_group").as_string());
         // Absent in commands and snapshots written before it existed.
