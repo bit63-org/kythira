@@ -443,6 +443,74 @@ BOOST_AUTO_TEST_CASE(an_unknown_group_refreshes_the_route, *boost::unit_test::ti
     BOOST_CHECK(remote.group_of("k") == std::optional<group_t>{9});
 }
 
+/// One group over every key whose map row still names the voters it was
+/// founded with (1-3, which have since left the data layer) and whose
+/// leader, 4, is named only by the hint: what a data node answered before
+/// its routes carried the live members.
+auto moved_group() -> routes_t {
+    routes_t r;
+    r.routes.push_back(row(7, std::nullopt, std::nullopt, 1, {1, 2, 3}, 4));
+    r.addresses = {{1, "n1:1"}, {2, "n2:1"}, {3, "n3:1"}, {4, "n4:1"}};
+    return r;
+}
+
+// Redis layer-paths podman run 49713324493: one failed call to the leader
+// dropped the hint, and the row then named only nodes that hold no data.
+// The same-generation row was never replaced, so every later write walked
+// those until its deadline. A round nobody takes now fetches the row
+// afresh, and the answer's hint leads back to the leader.
+BOOST_AUTO_TEST_CASE(a_write_nobody_takes_fetches_the_route_again, *boost::unit_test::timeout(10)) {
+    int fetches = 0;
+    int leader_calls = 0;
+    fake_nodes f;
+    f.nodes["seed:1"] = [&](const auto&) -> std::optional<std::string> {
+        ++fetches;
+        return bulk(wire::encode_routes(moved_group()));
+    };
+    for (const auto* a : {"n1:1", "n2:1", "n3:1"}) {
+        f.nodes[a] = [](const auto&) -> std::optional<std::string> {
+            return std::string("-TRYAGAIN this node holds no data; ask a data node\r\n");
+        };
+    }
+    f.nodes["n4:1"] = [&](const auto&) -> std::optional<std::string> {
+        if (++leader_calls == 1) {
+            return std::nullopt;  // one call lost on the way (a DNS stall)
+        }
+        return bulk(wire::encode_propose_ok("ok"));
+    };
+    remote_t remote({"seed:1"}, f.call(), fast());
+    BOOST_CHECK_EQUAL(text_of(remote.propose("k", bytes_of("e"), std::chrono::seconds{1})), "ok");
+    BOOST_CHECK_EQUAL(leader_calls, 2);
+    BOOST_CHECK_GE(fetches, 2);
+}
+
+// The transaction path makes its own hops over `targets_of`; when none of
+// them takes the message it says so, and the next `targets_of` fetches
+// the row again rather than naming the same departed voters.
+BOOST_AUTO_TEST_CASE(an_unanswered_hop_fetches_the_route_again, *boost::unit_test::timeout(10)) {
+    int fetches = 0;
+    fake_nodes f;
+    f.nodes["seed:1"] = [&](const auto&) -> std::optional<std::string> {
+        ++fetches;
+        return bulk(wire::encode_routes(moved_group()));
+    };
+    remote_t remote({"seed:1"}, f.call(), fast());
+    BOOST_CHECK((remote.targets_of("k") == std::vector<node_t>{4, 1, 2, 3}));
+    remote.cache().on_connection_failure(4);
+    BOOST_CHECK((remote.targets_of("k") == std::vector<node_t>{1, 2, 3}));
+    BOOST_CHECK_EQUAL(fetches, 1);
+    remote.unanswered("k");
+    // 4 is back (behind the others for a while: its call failed).
+    BOOST_CHECK((remote.targets_of("k") == std::vector<node_t>{1, 2, 3, 4}));
+    BOOST_CHECK_EQUAL(fetches, 2);
+    // Within `refetch_interval` another unanswered round keeps the row: a
+    // caller retrying every few milliseconds does not turn each round into
+    // a ROUTES call.
+    remote.unanswered("k");
+    (void)remote.targets_of("k");
+    BOOST_CHECK_EQUAL(fetches, 2);
+}
+
 BOOST_AUTO_TEST_CASE(refusals_the_caller_handles_raise_the_hosts_exceptions,
                      *boost::unit_test::timeout(10)) {
     std::string answer;

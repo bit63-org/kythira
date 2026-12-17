@@ -38,6 +38,7 @@
 #include <raft/persistence.hpp>
 #include <raft/txn_state_machine.hpp>
 
+#include <kythira/redis/redis_data_wire.hpp>
 #include <kythira/redis/redis_evacuation.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
@@ -975,6 +976,42 @@ BOOST_AUTO_TEST_CASE(colocated_to_three_way_and_back_under_writes,
                        as_text(c.voters_of(g)));
         }
     });
+    // A data node's routes name the members its replicas run under, not
+    // the voters each group was founded with (1-3, now without data): a
+    // front end that lost the leader hint walks these, and the founding
+    // ones all answer that they hold no data (Redis layer-paths podman run
+    // 49713324493). A follower takes the last change a moment after its
+    // leader, so this waits for all three.
+    auto route_voters_off = [&]() -> std::string {
+        for (node_id_t id = 4; id <= 6; ++id) {
+            resp_client internal(c.port(id));
+            if (internal.call({"AUTH", "kythira-internal", "internal-secret"}) != "+OK\r\n") {
+                return "node " + std::to_string(id) + " refused AUTH";
+            }
+            const auto reply = internal.call(
+                {"KYTHIRA.DATA", "ROUTES",
+                 kythira::redis_data_wire::encode_range(kythira::shard_range<std::string>{})});
+            const auto head = reply.find("\r\n");
+            if (!reply.starts_with("$") || head == std::string::npos) {
+                return "node " + std::to_string(id) + ": " + reply;
+            }
+            const auto routes = kythira::redis_data_wire::decode_routes<group_id_type, node_id_t>(
+                std::string_view(reply).substr(head + 2, reply.size() - head - 4));
+            if (!routes || routes->routes.size() != 2) {
+                return "node " + std::to_string(id) + ": unexpected routes";
+            }
+            for (const auto& r : routes->routes) {
+                auto v = r._voters;
+                std::sort(v.begin(), v.end());
+                if (v != std::vector<node_id_t>{4, 5, 6}) {
+                    return "node " + std::to_string(id) + " group " + std::to_string(r._group_id) +
+                           " voters " + as_text(v);
+                }
+            }
+        }
+        return {};
+    };
+    BOOST_TEST(c.await([&] { return route_voters_off().empty(); }, 10s), route_voters_off());
     step("gateway split: three-way", [&] {
         c.restart(2, k_fe);
         c.restart(3, k_fe);
