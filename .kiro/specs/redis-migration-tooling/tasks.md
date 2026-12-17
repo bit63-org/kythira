@@ -143,9 +143,11 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     for the catalog-backed job store). Peer detection built
     (`redis_peer.hpp`: copies and verifications record `peer`, pick the
     payload version, introduce themselves with `CLIENT SETINFO`; the
-    inbound replication handshake does not yet). Left: the stand-alone
-    tool, the `migration` role, IAM tokens, and a `VERIFY` option on every
-    job (9.3).
+    inbound replication handshake does not yet). IAM tokens built
+    (`redis_iam_auth.hpp`, checked against Kythira's SigV4 verifier; a
+    real ElastiCache/MemoryDB login waits for task 10's cloud run). Left:
+    the stand-alone tool, the `migration` role, and a `VERIFY` option on
+    every job (9.3).
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,

@@ -1381,6 +1381,7 @@ other server with the same options. `<endpoint>` is `host:port`,
 |---|---|
 | `PASSWORD-FILE file` | The file's contents (a trailing line break dropped), a file in the migration directory (`KYTHIRA_REDIS_MIGRATION_DIR`) |
 | `PASSWORD-ENV name` | The gateway's environment variable `name`, which must start with `KYTHIRA_MIGRATE_` (so a command cannot send another of the process's secrets to a server of its choosing) |
+| `IAM service region name` | An IAM authentication token for an ElastiCache or MemoryDB IAM-enabled user: `service` is `elasticache` (`name` = the replication group), `elasticache-serverless` (the serverless cache) or `memorydb` (the cluster). The token is signed with the gateway's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` and made anew for every connection (it lasts 15 minutes). Needs `USER` (the user's id) and `TLS` |
 | `PASSWORD secret` | Inline. It shows in no log, audit record or `SLOWLOG`, but it is on the command line of whoever runs it, and the job can only run on the front end that took it |
 
 A password by reference is read when the job starts and each time it

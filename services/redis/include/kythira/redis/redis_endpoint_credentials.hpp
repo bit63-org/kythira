@@ -10,8 +10,12 @@
 /// Every command that reaches another server (`REPLICAOF`, `KYTHIRA.MIGRATE
 /// FROM|TO|VERIFY`) takes the same endpoint options:
 ///
-///     [USER name] [PASSWORD secret | PASSWORD-FILE file | PASSWORD-ENV name]
+///     [USER name] [PASSWORD secret | PASSWORD-FILE file | PASSWORD-ENV name
+///                  | IAM service region name]
 ///     [TLS] [INSECURE] [CACERT file] [CERT file KEY file]
+///
+/// (`IAM`: an ElastiCache or MemoryDB IAM token made from the gateway's AWS
+/// credentials before every connection, `redis_iam_auth.hpp`.)
 ///
 /// and the copy and verify commands also take the endpoint as
 /// `redis://[user@]host:port` or `rediss://[user@]host:port` (TLS).
@@ -28,7 +32,10 @@
 /// `INSECURE` skips verifying the server's certificate; the worker logs a
 /// warning at every connection that uses it.
 
+#include <kythira/redis/redis_iam_auth.hpp>
+
 #include <cctype>
+#include <chrono>
 #include <charconv>
 #include <cstdint>
 #include <fstream>
@@ -49,6 +56,9 @@ struct redis_replicaof_options {
     std::optional<std::string> _password;  ///< inline, or read from a reference
     std::string _password_file;            ///< `PASSWORD-FILE` (absolute once checked)
     std::string _password_env;             ///< `PASSWORD-ENV`
+    std::string _iam_service;              ///< `IAM`: elasticache[-serverless] or memorydb
+    std::string _iam_region;
+    std::string _iam_name;  ///< replication group, serverless cache or cluster
     bool _tls = false;
     bool _insecure = false;  ///< TLS without verifying the server's certificate
     std::string _ca_file;
@@ -74,6 +84,11 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
         o._password_file = argv[++i];
     } else if (opt == "PASSWORD-ENV" && has_next) {
         o._password_env = argv[++i];
+    } else if (opt == "IAM" && i + 3 < argv.size()) {
+        o._iam_service = argv[i + 1];
+        o._iam_region = argv[i + 2];
+        o._iam_name = argv[i + 3];
+        i += 3;
     } else if (opt == "TLS") {
         o._tls = true;
     } else if (opt == "INSECURE") {
@@ -94,9 +109,25 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
 [[nodiscard]] inline auto redis_check_endpoint_options(const redis_replicaof_options& o)
     -> std::optional<std::string> {
     const int sources = (o._password ? 1 : 0) + (o._password_file.empty() ? 0 : 1) +
-                        (o._password_env.empty() ? 0 : 1);
+                        (o._password_env.empty() ? 0 : 1) + (o._iam_service.empty() ? 0 : 1);
     if (sources > 1) {
-        return "ERR PASSWORD, PASSWORD-FILE and PASSWORD-ENV are alternatives";
+        return "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives";
+    }
+    if (!o._iam_service.empty()) {
+        if (!redis_iam_service_known(o._iam_service)) {
+            return "ERR IAM takes elasticache, elasticache-serverless or memorydb";
+        }
+        if (!o._user) {
+            return "ERR IAM needs USER (the IAM-enabled user's id)";
+        }
+        if (!o._tls) {
+            return "ERR IAM needs TLS";
+        }
+        for (const auto* v : {&o._iam_region, &o._iam_name}) {
+            if (v->empty() || v->find_first_of(" \r\n/?&") != std::string::npos) {
+                return "ERR IAM needs a region and a cache or cluster name";
+            }
+        }
     }
     if (o._user && sources == 0) {
         return "ERR USER needs PASSWORD";
@@ -210,6 +241,11 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
     if (!o._password_env.empty()) {
         line("password-env", o._password_env);
     }
+    if (!o._iam_service.empty()) {
+        line("iam-service", o._iam_service);
+        line("iam-region", o._iam_region);
+        line("iam-name", o._iam_name);
+    }
     if (o._tls) {
         line("tls", "1");
     }
@@ -262,6 +298,12 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
             o._password_file = v;
         } else if (k == "password-env") {
             o._password_env = v;
+        } else if (k == "iam-service") {
+            o._iam_service = v;
+        } else if (k == "iam-region") {
+            o._iam_region = v;
+        } else if (k == "iam-name") {
+            o._iam_name = v;
         } else if (k == "tls") {
             o._tls = v == "1";
         } else if (k == "insecure") {
@@ -282,14 +324,27 @@ inline constexpr std::string_view k_redis_password_env_prefix = "KYTHIRA_MIGRATE
     return o;
 }
 
-/// Read the password a reference names into `o._password`; the error
-/// text when it cannot be read. `getenv` is the process environment's
-/// lookup (a test passes its own). A file's trailing line break is not
-/// part of the password.
+/// Read the password a reference names into `o._password` (for `IAM`, a
+/// new token for `now`); the error text when it cannot be read. `getenv` is the process
+/// environment's lookup (a test passes its own). A file's trailing line break is not part of the
+/// password.
 [[nodiscard]] inline auto redis_resolve_password(
     redis_replicaof_options& o,
-    const std::function<std::optional<std::string>(const std::string&)>& getenv)
-    -> std::optional<std::string> {
+    const std::function<std::optional<std::string>(const std::string&)>& getenv,
+    std::chrono::sys_seconds now = std::chrono::floor<std::chrono::seconds>(
+        std::chrono::system_clock::now())) -> std::optional<std::string> {
+    if (!o._iam_service.empty()) {
+        // A fresh token each time: it is good for 15 minutes.
+        auto creds = redis_aws_credentials_from(getenv);
+        if (!creds) {
+            return std::string(
+                "IAM needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the "
+                "gateway's environment");
+        }
+        o._password = redis_iam_token(o._iam_service, o._iam_region, o._iam_name,
+                                      o._user.value_or(std::string()), *creds, now);
+        return std::nullopt;
+    }
     if (!o._password_file.empty()) {
         std::ifstream in(o._password_file, std::ios::binary);
         if (!in) {

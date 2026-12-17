@@ -63,7 +63,7 @@ BOOST_AUTO_TEST_CASE(options_take_passwords_by_reference) {
 
 BOOST_AUTO_TEST_CASE(options_refuse_what_does_not_hang_together) {
     BOOST_TEST(take_all({"PASSWORD", "x", "PASSWORD-ENV", "KYTHIRA_MIGRATE_A"}).second ==
-               "ERR PASSWORD, PASSWORD-FILE and PASSWORD-ENV are alternatives");
+               "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives");
     BOOST_TEST(take_all({"USER", "u"}).second == "ERR USER needs PASSWORD");
     BOOST_TEST(take_all({"INSECURE"}).second == "ERR CACERT, CERT, KEY and INSECURE need TLS");
     // Only variables meant for this: no other secret of the process.
@@ -175,4 +175,92 @@ BOOST_AUTO_TEST_CASE(passwords_are_read_from_their_reference) {
     BOOST_TEST(!redis_resolve_password(none, getenv));
     BOOST_TEST(!none._password);
     std::filesystem::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(iam_options_hang_together) {
+    auto [o, err] =
+        take_all({"USER", "app-user", "IAM", "elasticache", "us-east-1", "my-group", "TLS"});
+    BOOST_TEST(err == "");
+    BOOST_TEST(o._iam_service == "elasticache");
+    BOOST_TEST(o._iam_region == "us-east-1");
+    BOOST_TEST(o._iam_name == "my-group");
+    BOOST_TEST(redis_endpoint_portable(o));
+    o._host = "master.my-group.abc.use1.cache.amazonaws.com";
+    o._port = 6379;
+    auto back = redis_endpoint_ref_decode(redis_endpoint_ref_encode(o));
+    BOOST_REQUIRE(back);
+    BOOST_TEST(back->_iam_service == "elasticache");
+    BOOST_TEST(back->_iam_name == "my-group");
+
+    BOOST_TEST(take_all({"USER", "u", "IAM", "elasticache", "us-east-1", "g"}).second ==
+               "ERR IAM needs TLS");
+    BOOST_TEST(take_all({"IAM", "memorydb", "us-east-1", "c", "TLS"}).second ==
+               "ERR IAM needs USER (the IAM-enabled user's id)");
+    BOOST_TEST(take_all({"USER", "u", "IAM", "dynamodb", "us-east-1", "g", "TLS"}).second ==
+               "ERR IAM takes elasticache, elasticache-serverless or memorydb");
+    BOOST_TEST(take_all({"USER", "u", "IAM", "memorydb", "us-east-1", "a/b", "TLS"}).second ==
+               "ERR IAM needs a region and a cache or cluster name");
+    BOOST_TEST(
+        take_all({"USER", "u", "PASSWORD", "p", "IAM", "memorydb", "r", "c", "TLS"}).second ==
+        "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives");
+}
+
+// The token is a SigV4 presigned GET that Kythira's own SigV4 verifier (the
+// one the S3, IAM and STS front ends check AWS SDK requests with) accepts.
+BOOST_AUTO_TEST_CASE(iam_tokens_are_presigned_connect_requests) {
+    const redis_aws_credentials creds{"AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                                      "session/token+x"};
+    const auto now = std::chrono::sys_seconds{std::chrono::seconds{1'765'000'000}};
+    for (const auto* service : {"elasticache", "elasticache-serverless", "memorydb"}) {
+        const auto token =
+            redis_iam_token(service, "us-east-1", "My-Group", "app-user", creds, now);
+        BOOST_TEST_INFO(token);
+        BOOST_REQUIRE(token.starts_with("my-group/?"));
+        BOOST_TEST(token.find("Action=connect") != std::string::npos);
+        BOOST_TEST(token.find("User=app-user") != std::string::npos);
+        BOOST_TEST(token.find("X-Amz-Expires=900") != std::string::npos);
+        BOOST_TEST((token.find("ResourceType=ServerlessCache") != std::string::npos) ==
+                   (std::string_view(service) == "elasticache-serverless"));
+        const auto query = token.substr(token.find('?') + 1);
+        sigv4::request req;
+        req.method = "GET";
+        req.raw_path = "/";
+        req.raw_query = query;
+        req.headers = {{"Host", "my-group"}};
+        sigv4::service_rules rules;
+        rules.service = std::string_view(service) == "memorydb" ? "memorydb" : "elasticache";
+        auto claim = sigv4::parse(req, rules, now);
+        BOOST_REQUIRE_MESSAGE(claim.has_value(), claim.error().message);
+        BOOST_TEST(claim->presigned);
+        BOOST_TEST(claim->access_key_id == "AKIDEXAMPLE");
+        BOOST_TEST(*claim->security_token == "session/token+x");
+        const auto key = sigv4::derive_signing_key(creds._secret_access_key, claim->scope);
+        BOOST_TEST(sigv4::verify(*claim, key));
+        const auto wrong = sigv4::derive_signing_key("not-the-secret", claim->scope);
+        BOOST_TEST(!sigv4::verify(*claim, wrong));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(iam_tokens_come_from_the_aws_variables) {
+    std::map<std::string, std::string> env;
+    const auto getenv = [&](const std::string& n) -> std::optional<std::string> {
+        auto it = env.find(n);
+        return it == env.end() ? std::nullopt : std::optional<std::string>(it->second);
+    };
+    redis_replicaof_options o;
+    o._user = "app-user";
+    o._tls = true;
+    o._iam_service = "memorydb";
+    o._iam_region = "us-west-2";
+    o._iam_name = "cluster-1";
+    BOOST_TEST(*redis_resolve_password(o, getenv) ==
+               "IAM needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the gateway's "
+               "environment");
+    env["AWS_ACCESS_KEY_ID"] = "AKID";
+    env["AWS_SECRET_ACCESS_KEY"] = "secret";
+    BOOST_TEST(!redis_resolve_password(o, getenv));
+    BOOST_REQUIRE(o._password);
+    BOOST_TEST(o._password->starts_with("cluster-1/?Action=connect&User=app-user&"));
+    BOOST_TEST(o._password->find("X-Amz-Security-Token") == std::string::npos);
+    BOOST_TEST(o._password->find("%2Fus-west-2%2Fmemorydb%2Faws4_request") != std::string::npos);
 }
