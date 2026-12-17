@@ -29,6 +29,7 @@
 #include <kythira/sns/sns_compat_profile.hpp>
 #include <kythira/sns/sns_delivery.hpp>
 #include <kythira/sns/sns_front_end.hpp>
+#include <kythira/sns/sns_kms.hpp>
 #include <kythira/sns/sns_links.hpp>
 #include <kythira/sns/sns_listener.hpp>
 #include <kythira/sns/sns_local_node.hpp>
@@ -304,6 +305,12 @@ auto serve(char* program_name) -> int {
             return 2;
         }
         auto targets = targets_from(opt);
+        std::unique_ptr<s::sns_sse> sse;
+        if (opt._kms.enabled()) {
+            s::sse_config ssec;
+            ssec._provider = s::make_sns_kms_provider(opt._kms, read_file);
+            sse = std::make_unique<s::sns_sse>(std::move(ssec));
+        }
 
         const scratch_dir scratch;
         kythira::record_segment_store_options so;
@@ -360,12 +367,16 @@ auto serve(char* program_name) -> int {
         dc._partition = opt._partition;
         dc._public_endpoint = endpoint;
         s::use_keyring(dc, keyring);
+        if (sse) {
+            s::use_sse(dc, *sse);
+        }
         s::delivery_worker worker(state.delivery(), targets, dc);
         s::delivery_runner runner(worker, std::chrono::milliseconds(opt._delivery_idle_ms));
         state.set_on_commit([&runner] { runner.wake(); });
 
         s::service_config sc;
         sc._profile = *profile;
+        sc._sse = sse.get();
         sc._on_confirmation_needed = [&runner, &targets, &dc](const s::topic_record& t,
                                                               const s::subscription_record& sub) {
             runner.post([&targets, &dc, t, sub] {
