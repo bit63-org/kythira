@@ -15,6 +15,7 @@
 #define BOOST_TEST_MODULE redis_psync_unit_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/redis/redis_peer.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_rdb_file.hpp>
 
@@ -208,6 +209,39 @@ BOOST_AUTO_TEST_CASE(resume_continues_after_the_offset) {
     auto cmd = c.next(std::chrono::milliseconds{0});
     BOOST_REQUIRE(cmd);
     BOOST_TEST(c.offset() == 41 + static_cast<std::int64_t>(cmd->_bytes));
+}
+
+BOOST_AUTO_TEST_CASE(the_replica_names_itself_and_reads_the_primary_info) {
+    const std::string info = "# Server\r\nredis_version:7.0.15\r\nrun_id:x\r\n";
+    // Redis 7.0 refuses CLIENT SETINFO; the handshake goes on regardless.
+    scripted_link link(
+        "+PONG\r\n-ERR unknown subcommand 'SETINFO'\r\n"
+        "-ERR unknown subcommand 'SETINFO'\r\n$" +
+        std::to_string(info.size()) + "\r\n" + info + "\r\n+OK\r\n+OK\r\n+CONTINUE\r\n");
+    redis_psync_client c(link);
+    redis_psync_hello hello;
+    hello._introduction = redis_peer_introduction("1.2 3");
+    hello._ask_info = true;
+    const auto start = c.handshake({}, 6380, k_replid, 9, hello);
+    BOOST_TEST(start._info == info);
+    BOOST_TEST(redis_peer_describe(redis_detect_peer(start._info, "h", false)) == "redis 7.0.15");
+    BOOST_TEST(link.written() ==
+               resp({"PING"}) + resp({"CLIENT", "SETINFO", "LIB-NAME", "kythira-migrate"}) +
+                   resp({"CLIENT", "SETINFO", "LIB-VER", "1.2-3"}) + resp({"INFO", "server"}) +
+                   resp({"REPLCONF", "listening-port", "6380"}) +
+                   resp({"REPLCONF", "capa", "eof", "capa", "psync2"}) +
+                   resp({"PSYNC", k_replid, "10"}));
+}
+
+BOOST_AUTO_TEST_CASE(an_info_refusal_leaves_the_info_empty) {
+    scripted_link link("+PONG\r\n-NOPERM no INFO for you\r\n" + std::string("+OK\r\n+OK\r\n") +
+                       "+CONTINUE\r\n");
+    redis_psync_client c(link);
+    redis_psync_hello hello;
+    hello._ask_info = true;
+    const auto start = c.handshake({}, 1, k_replid, 9, hello);
+    BOOST_TEST(start._info.empty());
+    BOOST_TEST(start._replid == k_replid);
 }
 
 BOOST_AUTO_TEST_CASE(continue_without_a_new_replid_keeps_the_old_one) {
