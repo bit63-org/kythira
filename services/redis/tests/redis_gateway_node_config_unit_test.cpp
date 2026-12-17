@@ -974,6 +974,51 @@ BOOST_AUTO_TEST_CASE(a_front_end_without_data_needs_the_data_nodes) {
     }
 }
 
+// ── migration nodes (redis-migration-tooling Requirement 8.2) ─────────────
+
+BOOST_AUTO_TEST_CASE(a_migration_node_runs_alone_and_needs_the_data_nodes) {
+    {
+        const gateway_env env;
+        ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+        ::setenv("KYTHIRA_REDIS_ROLES", "migration", 1);
+        ::setenv("KYTHIRA_NODE_INSECURE_PLAINTEXT", "1", 1);
+        try {
+            (void)from_env();
+            BOOST_FAIL("a migration node started with no data nodes");
+        } catch (const std::invalid_argument& e) {
+            const std::string what = e.what();
+            BOOST_TEST(
+                what.find("a migration node needs KYTHIRA_REDIS_DATA_NODES") != std::string::npos,
+                what);
+        }
+    }
+    {
+        const gateway_env env;
+        ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+        ::setenv("KYTHIRA_REDIS_ROLES", "migration", 1);
+        ::setenv("KYTHIRA_NODE_INSECURE_PLAINTEXT", "1", 1);
+        ::setenv("KYTHIRA_REDIS_DATA_NODES", "data-1:6379", 1);
+        const auto o = from_env();
+        BOOST_TEST(o._gateway._layer_roles.to_string() == "migration");
+        BOOST_TEST(kythira::redis_runs_migration_workers(o._gateway._layer_roles));
+        BOOST_TEST(!kythira::redis_roles_colocated(o._gateway._layer_roles));
+    }
+    for (const char* bad :
+         {"migration,gateway", "front_end,migration", "migration,data", "migration,migration"}) {
+        const gateway_env env;
+        ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+        ::setenv("KYTHIRA_REDIS_ROLES", bad, 1);
+        ::setenv("KYTHIRA_NODE_INSECURE_PLAINTEXT", "1", 1);
+        ::setenv("KYTHIRA_REDIS_DATA_NODES", "data-1:6379", 1);
+        BOOST_TEST_INFO("KYTHIRA_REDIS_ROLES=" << bad);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+    }
+    // Front ends run workers by default (Requirement 8.1); data and
+    // gateway-only nodes do not.
+    BOOST_TEST(kythira::redis_runs_migration_workers(kythira::k_redis_all_roles));
+    BOOST_TEST(!kythira::redis_runs_migration_workers(kythira::parse_redis_roles("gateway,data")));
+}
+
 BOOST_AUTO_TEST_CASE(kythira_node_never_fills_in_the_role_set) {
     // Requirement 16.4: roles are per module. A node-wide setting, or
     // another module's, does not reach the Redis module; its own does.

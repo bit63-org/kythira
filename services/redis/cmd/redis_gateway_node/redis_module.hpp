@@ -227,8 +227,10 @@ public:
             {"format_level", static_cast<double>(_serving->format_level()), {}}};
         // kythira_redis_role{role="..."} (redis-general-data-types
         // Requirement 16.7): 1 for each layer this node runs, 0 for the
-        // other two, so a query finds every node of a layer.
-        for (const auto r : {layers::role::gateway, layers::role::front_end, layers::role::data}) {
+        // others, so a query finds every node of a layer; `migration` is
+        // redis-migration-tooling Requirement 8.2's.
+        for (const auto r : {layers::role::gateway, layers::role::front_end, layers::role::data,
+                             layers::role::migration}) {
             out.push_back({"role",
                            _opt._gateway._layer_roles.has(r) ? 1.0 : 0.0,
                            {{"role", std::string(layers::role_name(r))}}});

@@ -741,6 +741,13 @@ public:
     /// (pending, checkpoint kept) for the next worker. The gateway's
     /// `stop()` calls it.
     auto stop_migration_workers() -> void;
+    /// Hand this node's jobs to other workers (`false`: every worker gives
+    /// its job back and no new one is claimed) or take jobs again (`true`).
+    /// A drain through the layer membership group turns workers off and a
+    /// return to serving turns them on, which is how a job moves between a
+    /// front end and a migration node (redis-migration-tooling
+    /// Requirement 8.3).
+    auto set_migration_workers(bool on) -> void;
 
     redis_front_end(const redis_front_end&) = delete;
     auto operator=(const redis_front_end&) -> redis_front_end& = delete;

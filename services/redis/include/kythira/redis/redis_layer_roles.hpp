@@ -15,6 +15,11 @@
 /// and its state machines). Redis has no record segments, so `segments` is
 /// refused. All three is co-located, the default, and is exactly the node
 /// as it was before the layer work.
+///
+/// `migration` (.kiro/specs/redis-migration-tooling/ Requirement 8.2) is a
+/// role of its own, never combined with the others: the node holds no
+/// replica, serves no clients and runs only migration workers, reaching
+/// the data layer over `KYTHIRA.DATA` with a `migration` layer identity.
 
 #include <raft/layer_roles.hpp>
 
@@ -29,15 +34,36 @@ namespace kythira {
 inline constexpr layers::role_set k_redis_all_roles{layers::role::gateway, layers::role::front_end,
                                                     layers::role::data};
 
+/// The migration role alone: a node of migration workers.
+inline constexpr layers::role_set k_redis_migration_role{layers::role::migration};
+
+/// Whether `roles` is a migration node's.
+[[nodiscard]] constexpr auto redis_migration_node(layers::role_set roles) noexcept -> bool {
+    return roles.has(layers::role::migration);
+}
+
+/// Whether a node with `roles` runs migration workers: a front end (the
+/// default, Requirement 8.1) or a migration node.
+[[nodiscard]] constexpr auto redis_runs_migration_workers(layers::role_set roles) noexcept -> bool {
+    return roles.has(layers::role::front_end) || roles.has(layers::role::migration);
+}
+
 /// Parses a `KYTHIRA_REDIS_ROLES` value (commas, no spaces).
 /// @throws std::invalid_argument for an unknown or repeated role, an empty
-///         list, or `segments`, naming the fault.
+///         list, `segments`, or `migration` with anything else, naming the
+///         fault.
 [[nodiscard]] inline auto parse_redis_roles(std::string_view text) -> layers::role_set {
-    const auto roles = layers::role_set::parse(text);
+    const auto roles = layers::role_set::parse(text, layers::role_set::known());
     if (roles.empty()) {
         throw std::invalid_argument(
             "the Redis role set is empty (expected a comma-separated subset of gateway, "
-            "front_end, data)");
+            "front_end, data, or migration alone)");
+    }
+    if (roles.has(layers::role::migration) && roles != k_redis_migration_role) {
+        throw std::invalid_argument(
+            "the migration role runs alone: a migration node holds no data and serves no "
+            "clients (front ends run migration workers too, so a co-located node needs no "
+            "migration role)");
     }
     if (roles.has(layers::role::segments)) {
         throw std::invalid_argument(
@@ -56,6 +82,8 @@ inline constexpr layers::role_set k_redis_all_roles{layers::role::gateway, layer
 ///   with authenticated calls, `KYTHIRA.CALL` (task 17);
 /// - without `gateway`: nothing; the listener then serves only other
 ///   nodes' calls, never clients.
+/// - `migration`: `KYTHIRA_REDIS_DATA_NODES`, like a front end without
+///   data.
 ///
 /// A node is co-located when it runs all three. Only co-located nodes
 /// accept the internal secret from each other (Requirement 19.3); calls
