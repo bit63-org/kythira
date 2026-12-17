@@ -8,9 +8,9 @@
 // log it wrote before); in three nodes every node answers every request, a
 // follower forwards to the leader, a subscription made on one node is
 // confirmed by its link on another, and a notification published on any
-// node is delivered once; an API node with no replica serving clients from
-// three data nodes apart (KYTHIRA_SNS_ROLES); and the settings a cluster
-// refuses.
+// node is delivered once; every layer apart (KYTHIRA_SNS_ROLES): a
+// gateway, an API node with no replica and a delivery node over three data
+// nodes; and the settings a cluster refuses.
 
 #define BOOST_TEST_MODULE sns_module_test
 #include <boost/test/unit_test.hpp>
@@ -508,17 +508,21 @@ BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
 }
 
 BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
-    // Three data nodes hold the group and deliver; a fourth runs the front
-    // end with no replica, reaching them over SNS_DATA_ENDPOINTS; a fifth,
-    // the gateway, checks each client's signature and hands the request to
-    // the front end over SNS_FRONT_END_ENDPOINTS. Every link names the
+    // Three data nodes hold the group; a fourth runs the front end with no
+    // replica, reaching them over SNS_DATA_ENDPOINTS; a fifth, the gateway,
+    // checks each client's signature and hands the request to the front
+    // end over SNS_FRONT_END_ENDPOINTS; a sixth delivers, reading the log
+    // and committing leases and cursors through the data nodes, and alone
+    // sends anything to a subscriber: the front end hands it Subscribe's
+    // confirmation over SNS_DELIVERY_ENDPOINTS. Every link names the
     // gateway, which passes the unsigned GETs on whole.
     temp_dir dir;
     write_signing_key(dir);
-    const auto raft = kythira::testing::free_port_block(5);
-    const auto api = kythira::testing::free_port_block(5);
+    const auto raft = kythira::testing::free_port_block(6);
+    const auto api = kythira::testing::free_port_block(6);
     const auto front_url = "http://127.0.0.1:" + std::to_string(api + 3);
     const auto public_url = "http://127.0.0.1:" + std::to_string(api + 4);
+    const auto delivery_url = "http://127.0.0.1:" + std::to_string(api + 5);
     std::string peers;
     std::string endpoints;
     std::string data_urls;
@@ -554,7 +558,13 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
                                         static_cast<std::uint16_t>(api + 3)));
     api_env["KYTHIRA_SNS_ROLES"] = "front_end";
     api_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    api_env["SNS_DELIVERY_ENDPOINTS"] = delivery_url;
     node api_node(api_env);
+    auto delivery_env = with_common(base_env(dir, "6", static_cast<std::uint16_t>(raft + 5),
+                                             static_cast<std::uint16_t>(api + 5)));
+    delivery_env["KYTHIRA_SNS_ROLES"] = "delivery";
+    delivery_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    node deliverer(delivery_env);
     auto gateway_env = with_common(base_env(dir, "5", static_cast<std::uint16_t>(raft + 4),
                                             static_cast<std::uint16_t>(api + 4)));
     gateway_env["KYTHIRA_SNS_ROLES"] = "gateway";
@@ -564,6 +574,7 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     // Neither a data node nor a front end apart serves clients itself.
     BOOST_TEST(data[0]->call("ListTopics").result_int() == 404U);
     BOOST_TEST(api_node.call("ListTopics").result_int() == 404U);
+    BOOST_TEST(deliverer.call("ListTopics").result_int() == 404U);
     // A bad signature stops at the gateway.
     BOOST_TEST(
         front.call("ListTopics", {}, "not-the-secret-key-0000000000000000000").result_int() ==
@@ -590,7 +601,7 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     }
     const auto got = hook.wait(4);
     BOOST_TEST_REQUIRE(got.size() == 4U);
-    // Delivered by a data node, signed with the shared key, its
+    // Delivered by the delivery node, signed with the shared key, its
     // certificate served by the API node.
     const auto cert_url = std::string(got[1].at("SigningCertURL").as_string());
     BOOST_TEST(cert_url.starts_with(public_url));
@@ -605,8 +616,14 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
             delivered += n->metric("delivered");
         }
     }
-    BOOST_TEST(delivered == 3);
+    BOOST_TEST(delivered == 0);
     BOOST_TEST(api_node.metric("delivered") == 0);
+    BOOST_TEST(deliverer.metric("delivered") == 3);
+    BOOST_TEST(deliverer.metric("leases_acquired") == 1);
+    BOOST_TEST(api_node.metric("confirmations_handed") == 1);
+    BOOST_TEST(api_node.metric("confirmations_dropped") == 0);
+    // The delivery node's commits went to the data layer too.
+    BOOST_TEST(deliverer.metric("remote_commits") >= 2);
     // Create, subscribe, confirm and three publishes: every commit went to
     // the data layer, every request through the gateway.
     BOOST_TEST(api_node.metric("remote_commits") >= 6);
@@ -638,6 +655,10 @@ BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     env.erase("KYTHIRA_NODE_PEERS");
     env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
     env["SNS_DATA_ENDPOINTS"] = "http://127.0.0.1:9912";
+    env["SNS_DELIVERY_ENDPOINTS"] = "http://127.0.0.1:9913";
+    env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
+    env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
+    write_signing_key(dir);
     std::filesystem::create_directories(dir.path / "1" / "raft" / "1");
     e = m.configure(lookup);
     BOOST_TEST_REQUIRE(e.has_value());

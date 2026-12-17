@@ -285,7 +285,8 @@ auto serve(char* program_name) -> int {
         return 2;
     }
     const auto opt = std::get<s::sns_node_options>(parsed);
-    if (!opt.has(kythira::layers::role::data) || !opt.has(kythira::layers::role::front_end)) {
+    if (!opt.has(kythira::layers::role::data) || !opt.has(kythira::layers::role::front_end) ||
+        !opt.has(kythira::layers::role::delivery)) {
         std::cerr << "sns_node: KYTHIRA_SNS_ROLES other than every layer needs the durable "
                      "module (KYTHIRA_NODE_DATA_DIR)"
                   << std::endl;

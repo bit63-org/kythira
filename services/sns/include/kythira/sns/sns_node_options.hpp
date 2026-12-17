@@ -32,9 +32,10 @@
 /// | `SNS_MAX_BODY_BYTES` | 4194304 | the largest request body the listener reads |
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
-/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica and delivers (`doc/configuration.md`) |
-/// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end without the `data` role |
+/// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,delivery` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica, `delivery` runs delivery workers and holds the delivery credentials (`doc/configuration.md`) |
+/// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end or delivery node without the `data` role |
 /// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
+/// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -86,9 +87,11 @@ struct sns_node_options {
     std::uint64_t _max_body_bytes = std::uint64_t{4} * 1024 * 1024;
     std::uint64_t _delivery_idle_ms = 200;
     std::string _forward_secret;
-    layers::role_set _roles{layers::role::gateway, layers::role::front_end, layers::role::data};
+    layers::role_set _roles{layers::role::gateway, layers::role::front_end, layers::role::data,
+                            layers::role::delivery};
     std::vector<std::string> _data_endpoints;
     std::vector<std::string> _front_end_endpoints;
+    std::vector<std::string> _delivery_endpoints;
     std::string _identity_cluster = "default";
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
@@ -292,7 +295,10 @@ namespace node_options_detail {
     }
     if (const auto v = get("KYTHIRA_SNS_ROLES")) {
         try {
-            o._roles = layers::role_set::parse(*v);
+            o._roles = layers::role_set::parse(
+                *v,
+                layers::role_set{layers::role::gateway, layers::role::front_end, layers::role::data,
+                                 layers::role::segments, layers::role::delivery});
         } catch (const std::invalid_argument& e) {
             return std::string("KYTHIRA_SNS_ROLES: ") + e.what();
         }
@@ -303,12 +309,15 @@ namespace node_options_detail {
         if (o._roles.empty()) {
             return std::string(
                 "KYTHIRA_SNS_ROLES must name at least one of gateway, front_end, "
-                "data");
+                "data, delivery");
         }
     }
-    for (const auto* name : {"SNS_DATA_ENDPOINTS", "SNS_FRONT_END_ENDPOINTS"}) {
-        auto& into = std::string_view(name) == "SNS_DATA_ENDPOINTS" ? o._data_endpoints
-                                                                    : o._front_end_endpoints;
+    for (const auto* name :
+         {"SNS_DATA_ENDPOINTS", "SNS_FRONT_END_ENDPOINTS", "SNS_DELIVERY_ENDPOINTS"}) {
+        const std::string_view n(name);
+        auto& into = n == "SNS_DATA_ENDPOINTS"        ? o._data_endpoints
+                     : n == "SNS_FRONT_END_ENDPOINTS" ? o._front_end_endpoints
+                                                      : o._delivery_endpoints;
         for (const auto& url : split_list(get_or(name, ""))) {
             if (!is_base_url(url)) {
                 return std::string(name) +
@@ -317,8 +326,32 @@ namespace node_options_detail {
             into.push_back(url);
         }
     }
-    if (o.has(layers::role::front_end) && !o.has(layers::role::data) && o._data_endpoints.empty()) {
-        return std::string("SNS_DATA_ENDPOINTS is required by a front end without the data role");
+    if ((o.has(layers::role::front_end) || o.has(layers::role::delivery)) &&
+        !o.has(layers::role::data) && o._data_endpoints.empty()) {
+        return std::string(
+            "SNS_DATA_ENDPOINTS is required by a front end or delivery node without the data "
+            "role");
+    }
+    if (o.has(layers::role::front_end) && !o.has(layers::role::delivery) &&
+        o._delivery_endpoints.empty()) {
+        return std::string(
+            "SNS_DELIVERY_ENDPOINTS is required by a front end without the delivery role: it "
+            "hands Subscribe's confirmations to a delivery node");
+    }
+    if (!o.has(layers::role::delivery)) {
+        // Requirement 10.5: the credentials for real SQS, Kythira SQS and
+        // SMTP live on delivery nodes alone.
+        for (const auto* name :
+             {"SNS_SQS_ENDPOINT", "SNS_SQS_ACCESS_KEY_ID", "SNS_SQS_SECRET_KEY_FILE",
+              "SNS_AWS_SQS_ACCOUNTS", "SNS_AWS_ACCESS_KEY_ID", "SNS_AWS_SECRET_KEY_FILE",
+              "SNS_AWS_SESSION_TOKEN_FILE", "SNS_SMTP_RELAY", "SNS_SMTP_USERNAME",
+              "SNS_SMTP_PASSWORD_FILE"}) {
+            if (const auto v = get(name); v && !v->empty()) {
+                return std::string(name) +
+                       " is set on a node without the delivery role: delivery credentials "
+                       "belong on delivery nodes alone";
+            }
+        }
     }
     if (o.has(layers::role::gateway) && !o.has(layers::role::front_end) &&
         o._front_end_endpoints.empty()) {
@@ -335,6 +368,12 @@ namespace node_options_detail {
         return std::string(
             "SNS_FORWARD_SECRET is required when gateways and front ends run apart: a gateway's "
             "calls to a front end are signed with it");
+    }
+    if (o.has(layers::role::front_end) != o.has(layers::role::delivery) &&
+        o._forward_secret.empty()) {
+        return std::string(
+            "SNS_FORWARD_SECRET is required when front ends and delivery nodes run apart: "
+            "confirmations are handed over signed with it");
     }
     o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);
     if (o._identity_cluster.empty() || o._identity_cluster.size() > 128 ||

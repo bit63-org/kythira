@@ -260,6 +260,11 @@ public:
     /// The highest applied index a commit answered.
     [[nodiscard]] auto seen_index() const -> std::uint64_t { return _index.load(); }
 
+    /// Raises the index every later read asks for to at least `index`: a
+    /// commit made elsewhere (a front end's, handed to a delivery node)
+    /// that this store's reads must see.
+    void observe(std::uint64_t index) { raise_index(index); }
+
 private:
     std::vector<std::string> _endpoints;
     peer_call _call;

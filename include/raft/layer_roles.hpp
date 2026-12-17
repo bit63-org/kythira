@@ -15,6 +15,14 @@
 /// with every role is co-located, the default. The names here are the ones
 /// configuration (`KINESIS_ROLES`, `KYTHIRA_DYNAMODB_ROLES`, ...) and layer
 /// identities (`layer_identity.hpp`) use.
+///
+/// A service may run a fifth layer of its own: `delivery`, SNS's leased
+/// delivery workers (.kiro/specs/sns-compatible-notifications/ Requirement
+/// 10.1). It is outside `every_role` and `role_set::all()`, which stay the
+/// four layers every service has, so a service that has no delivery layer
+/// refuses the name in its configuration; a service that has one parses
+/// with `role_set::with_delivery()` as the allowed set. Layer identities
+/// and membership records carry it like any other role.
 
 #include <array>
 #include <cstddef>
@@ -33,10 +41,17 @@ enum class role : std::uint8_t {
     front_end = 1U << 1U,
     data = 1U << 2U,
     segments = 1U << 3U,
+    /// A service's own delivery layer (SNS); see the file comment.
+    delivery = 1U << 4U,
 };
 
+/// The four layers every service has.
 inline constexpr std::array<role, 4> every_role = {role::gateway, role::front_end, role::data,
                                                    role::segments};
+
+/// Every role a name exists for, `delivery` included, in printing order.
+inline constexpr std::array<role, 5> every_known_role = {role::gateway, role::front_end, role::data,
+                                                         role::segments, role::delivery};
 
 /// The name a role has in configuration and in the SAN URI.
 [[nodiscard]] constexpr auto role_name(role r) noexcept -> std::string_view {
@@ -49,6 +64,8 @@ inline constexpr std::array<role, 4> every_role = {role::gateway, role::front_en
             return "data";
         case role::segments:
             return "segments";
+        case role::delivery:
+            return "delivery";
     }
     return "";
 }
@@ -56,7 +73,7 @@ inline constexpr std::array<role, 4> every_role = {role::gateway, role::front_en
 /// The role named `name`; `nullopt` for anything else (names are exact and
 /// lower-case).
 [[nodiscard]] constexpr auto parse_role(std::string_view name) noexcept -> std::optional<role> {
-    for (const auto r : every_role) {
+    for (const auto r : every_known_role) {
         if (role_name(r) == name) {
             return r;
         }
@@ -79,10 +96,17 @@ public:
         return role_set{role::gateway, role::front_end, role::data, role::segments};
     }
 
+    /// The four layers and `delivery`: what a service with a delivery
+    /// layer allows, and what identities and membership records may name.
+    [[nodiscard]] static constexpr auto with_delivery() noexcept -> role_set {
+        return all() | role_set{role::delivery};
+    }
+
     /// Parses "gateway,front_end" (commas, no spaces). Throws
-    /// `std::invalid_argument` naming an unknown or repeated role, or an
-    /// empty element. The empty string is the empty set.
-    [[nodiscard]] static auto parse(std::string_view text) -> role_set {
+    /// `std::invalid_argument` naming an unknown or repeated role, a role
+    /// outside `allowed`, or an empty element. The empty string is the
+    /// empty set.
+    [[nodiscard]] static auto parse(std::string_view text, role_set allowed = all()) -> role_set {
         role_set out;
         if (text.empty()) {
             return out;
@@ -93,9 +117,9 @@ public:
             const auto name = text.substr(
                 start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
             const auto r = parse_role(name);
-            if (!r) {
+            if (!r || !allowed.has(*r)) {
                 throw std::invalid_argument("unknown layer role \"" + std::string(name) +
-                                            "\" (expected gateway, front_end, data or segments)");
+                                            "\" (expected " + allowed.listing() + ")");
             }
             if (out.has(*r)) {
                 throw std::invalid_argument("layer role \"" + std::string(name) +
@@ -127,16 +151,35 @@ public:
     [[nodiscard]] constexpr auto empty() const noexcept -> bool { return _bits == 0; }
     [[nodiscard]] constexpr auto bits() const noexcept -> std::uint8_t { return _bits; }
 
-    /// "gateway,front_end,data,segments" order; empty for the empty set.
+    /// "gateway,front_end,data,segments,delivery" order; empty for the
+    /// empty set.
     [[nodiscard]] auto to_string() const -> std::string {
         std::string out;
-        for (const auto r : every_role) {
+        for (const auto r : every_known_role) {
             if (has(r)) {
                 if (!out.empty()) {
                     out.push_back(',');
                 }
                 out.append(role_name(r));
             }
+        }
+        return out;
+    }
+
+    /// "gateway, front_end, data or segments": the roles, for messages.
+    [[nodiscard]] auto listing() const -> std::string {
+        std::string out;
+        std::size_t left = 0;
+        for (const auto r : every_known_role) {
+            left += has(r) ? 1U : 0U;
+        }
+        for (const auto r : every_known_role) {
+            if (!has(r)) {
+                continue;
+            }
+            out.append(role_name(r));
+            --left;
+            out.append(left > 1 ? ", " : left == 1 ? " or " : "");
         }
         return out;
     }
