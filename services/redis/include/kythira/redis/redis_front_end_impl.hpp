@@ -14250,6 +14250,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                     note_insecure(job._id, opt);
                     redis_gateway_detail::forward_psync_link stream(link);
                     redis_psync_client client(stream);
+                    if (!opt._iam_service.empty()) {
+                        if (auto err =
+                                redis_resolve_password(opt, redis_gateway_detail::process_env)) {
+                            throw std::runtime_error(*err);
+                        }
+                    }
                     const auto start = client.handshake(opt, listening_port, replid, applied);
                     if (start._full) {
                         status([&](redis_replica_status& r) { r._state = "sync"; });
@@ -14726,6 +14732,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
             note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
+            if (!endpoint._iam_service.empty()) {
+                // An IAM token lasts 15 minutes: a new one per connection.
+                if (auto err =
+                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                    throw job_failure{*err};
+                }
+            }
             if (endpoint._password) {
                 auto reply = endpoint._user
                                  ? r._client->call({"AUTH", *endpoint._user, *endpoint._password})
@@ -15434,6 +15447,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
             note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
+            if (!endpoint._iam_service.empty()) {
+                // An IAM token lasts 15 minutes: a new one per connection.
+                if (auto err =
+                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                    throw job_failure{*err};
+                }
+            }
             if (endpoint._password) {
                 auto reply = endpoint._user
                                  ? r._client->call({"AUTH", *endpoint._user, *endpoint._password})
@@ -16079,6 +16099,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
             note_insecure(job._id, endpoint);
             r._io = std::make_unique<redis_gateway_detail::forward_psync_link>(*r._link);
             r._client = std::make_unique<redis_remote_client>(*r._io);
+            if (!endpoint._iam_service.empty()) {
+                // An IAM token lasts 15 minutes: a new one per connection.
+                if (auto err =
+                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                    throw job_failure{*err};
+                }
+            }
             if (endpoint._password) {
                 auto reply = endpoint._user
                                  ? r._client->call({"AUTH", *endpoint._user, *endpoint._password})

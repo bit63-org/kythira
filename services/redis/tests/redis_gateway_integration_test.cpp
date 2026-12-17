@@ -4935,6 +4935,9 @@ BOOST_AUTO_TEST_CASE(migration_credentials_by_reference, *boost::unit_test::time
                       "-ERR put the password in PASSWORD-FILE or PASSWORD-ENV, not the URL\r\n");
     BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", there, "INSECURE"}),
                       "-ERR CACERT, CERT, KEY and INSECURE need TLS\r\n");
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "VERIFY", there, "USER", "app", "IAM",
+                              "elasticache", "us-east-1", "my-group"}),
+                      "-ERR IAM needs TLS\r\n");
 
     // A file, through a redis:// URL naming the user; paused and resumed,
     // the job reads the file again.
