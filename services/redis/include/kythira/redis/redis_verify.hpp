@@ -225,6 +225,10 @@ struct redis_verify_side {
     std::optional<rdb_value> _value;  ///< nullopt: a type this build does not read
     std::int64_t _pttl = -1;          ///< -1: no deadline
     bool _field_deadlines = false;    ///< `_value` came from `DUMP`, field TTLs included
+    /// When `_pttl` was answered (unix ms), 0 when unknown. With both
+    /// sides' times the deadlines are compared, not the remaining times,
+    /// so the gap between reading one side and the other is no skew.
+    std::uint64_t _read_ms = 0;
 };
 
 /// The side a decoded value stands for.
@@ -303,9 +307,18 @@ struct redis_verify_finding {
     const auto ttl_text = [](std::int64_t t) {
         return t < 0 ? std::string("none") : std::to_string(t) + " ms";
     };
+    // Remaining times read at different moments: shift ours to the moment
+    // the other side was read, when both moments are known.
+    const auto shift =
+        here._read_ms != 0 && there._read_ms != 0
+            ? static_cast<std::int64_t>(there._read_ms) - static_cast<std::int64_t>(here._read_ms)
+            : std::int64_t{0};
     const auto apart = [&](std::int64_t a, std::int64_t b) {
         if ((a < 0) != (b < 0)) {
             return true;
+        }
+        if (a >= 0) {
+            a -= shift;
         }
         const auto d = a > b ? a - b : b - a;
         return static_cast<std::uint64_t>(d) > tolerance_ms;
