@@ -63,7 +63,8 @@ and the job goes on unless it is `STRICT`:
 | Keys in a database other than 0 | Kythira has one database | Import one database (`DB n`) per Kythira cluster or key prefix (`PREFIX "" db3:`) |
 | Values over the cluster's limits | Kythira's size limits | Raise the limits or leave the keys |
 | Keys outside the operator's ACL scope, or refused by the immutable-value rule | The job writes as the operator | Run as an admin user with every key in scope; set the prefixes mutable |
-| Function libraries, with the gateway's import and copy jobs | The jobs count them and leave them | Use the tool, which carries them (`FUNCTION RESTORE`, or `FUNCTION LOAD` of each library's code), or load them by hand |
+| Function libraries in a build without scripts (`CONFIG_REDIS_GATEWAY_SCRIPTING`), or before format level 4 | Kythira cannot hold them there; each one is a refusal named `(function library) <name>` | Build with scripts and run `KYTHIRA.FORMAT UPGRADE 4` (5 for functions that write) before the migration |
+| Function libraries changed on Kythira after a Redis replica synced | Libraries live in the catalog, not in a group's change feed, so the stream does not carry them | Load the change on the replica's next full sync, or run the same `FUNCTION LOAD` there after cut-over |
 
 Out of Kythira, every type Kythira holds is accepted by Redis 7.0 and
 later and by every Valkey. Pick the RDB version the target reads (below).
@@ -204,7 +205,8 @@ no keyspace notifications, so its final pass is always a full walk.
    `KYTHIRA_REDIS_MIGRATION_DIR` on a front end.
 3. `KYTHIRA.RDB IMPORT <file> WAIT` (add `DB 0` for a file with several
    databases, or `PREFIX`). With the tool: `kythira-redis-migrate import
-   <file> TO <kythira>`; it also loads the file's function libraries.
+   <file> TO <kythira>`. Both load the file's function libraries
+   (`functions-loaded` in the job's counts).
 4. Verify against the source if it is still up and still stopped:
    `KYTHIRA.MIGRATE VERIFY ... FULL`. Otherwise compare the import's
    counts with the dry run's.

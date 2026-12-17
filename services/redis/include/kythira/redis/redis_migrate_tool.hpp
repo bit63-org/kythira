@@ -1074,7 +1074,7 @@ private:
             return;  // none, or a server without functions
         }
         const auto libraries = list._elements.size();
-        const auto codes = library_codes(list);
+        const auto codes = redis_library_codes(list);
         auto dump = c.client().call({"FUNCTION", "DUMP"});
         for (const auto& shard : _target->shards()) {
             auto& t = _target->conn(shard._host, shard._port).client();
@@ -1103,23 +1103,6 @@ private:
 
     void load_function(const std::string& code) {
         to_every_target_primary({"FUNCTION", "LOAD", "REPLACE", code}, 1);
-    }
-
-    /// Each library's code from `FUNCTION LIST WITHCODE` (RESP2: a flat
-    /// name/value array per library).
-    [[nodiscard]] static auto library_codes(const redis_reply& list) -> std::vector<std::string> {
-        std::vector<std::string> out;
-        if (list.is_error() || list._kind != redis_reply_kind::array) {
-            return out;
-        }
-        for (const auto& lib : list._elements) {
-            for (std::size_t i = 0; i + 1 < lib._elements.size(); i += 2) {
-                if (lib._elements[i]._text == "library_code") {
-                    out.push_back(lib._elements[i + 1]._text);
-                }
-            }
-        }
-        return out;
     }
 
     // ── export ──────────────────────────────────────────────────────────
@@ -1209,9 +1192,9 @@ private:
               _args._from._host + ":" + std::to_string(_args._from._port));
         {
             const auto& first = source.shards().front();
-            auto codes = library_codes(source.conn(first._host, first._port)
-                                           .client()
-                                           .call({"FUNCTION", "LIST", "WITHCODE"}));
+            auto codes = redis_library_codes(source.conn(first._host, first._port)
+                                                 .client()
+                                                 .call({"FUNCTION", "LIST", "WITHCODE"}));
             for (const auto& code : codes) {
                 try {
                     w.function(code);

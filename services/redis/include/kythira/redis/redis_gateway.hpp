@@ -1276,6 +1276,14 @@ protected:
     auto handle_migration_job(session& s, const resp_command& cmd) -> std::string;
     /// A job record as `KYTHIRA.MIGRATE STATUS` answers it.
     auto migration_job_reply(session& s, const redis_migration_job& j) -> std::string;
+    /// Loads one function library for a migration job, as the job's
+    /// operator would with `FUNCTION LOAD REPLACE` (redis-migration-tooling
+    /// task 11b): nullopt when it loaded, else why not (a build without
+    /// scripts, the cluster's format level, the operator's ACL, bad code).
+    auto job_load_library(session& op, const std::string& code) -> std::optional<std::string>;
+    /// The function libraries' code from the catalog, for an RDB file or a
+    /// replica's sync; empty without a catalog.
+    auto catalog_libraries() -> std::vector<std::string>;
     /// A job command's `WAIT`: the job's status once it ends or pauses.
     /// Polls the job store with a growing interval (20 ms up to 1 s): with
     /// the catalog-backed store each poll is a linearizable read of the

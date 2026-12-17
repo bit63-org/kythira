@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 11/20 tasks complete (phase A: 11/15, phase B: 0/5)
+## Status: 12/20 tasks complete (phase A: 12/15, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -252,7 +252,7 @@ Lettered so phase B keeps its numbers. Each is one PR.
     `redis_gateway_node_snapshot`. `ROLE`, `WAIT`, `DUMP`/`RESTORE`/
     `MIGRATE` are the server surface and answer either way.
 
-- [ ] 11b. Gateway jobs carry function libraries
+- [x] 11b. Gateway jobs carry function libraries
   - RDB import applies `FUNCTION2` records instead of counting them as
     skipped; RDB export writes them; copy in and copy out move them
     with `FUNCTION DUMP`/`RESTORE`, falling back to `FUNCTION LOAD
@@ -265,6 +265,21 @@ Lettered so phase B keeps its numbers. Each is one PR.
     refuses them reports `functions-refused`, never silently drops them
   - Integration tests per path; drop the gap from the guide
   - _Requirements: 1.2, 2.1, 13.2_
+  - Done 2026-12-17. The front end already had a session per job, so
+    libraries load through `FUNCTION LOAD REPLACE` as the job's operator
+    (`job_load_library`); no session-less path was needed. RDB import
+    and a replica's full sync load `FUNCTION2` records; RDB export and
+    a Redis replica's sync write the catalog's libraries first; copy in
+    reads `FUNCTION LIST WITHCODE` from the source (`FUNCTION DUMP`
+    payloads differ between servers) and copy out loads every target
+    primary. Counts `functions-loaded`, `functions-written`,
+    `functions-refused`; a refused library is a refusal line. Streamed
+    `FUNCTION` commands from a Redis primary apply like any command. Left
+    as a documented limit: a library changed on Kythira after a Redis
+    replica synced reaches it only at its next full sync (libraries are
+    catalog state, not in a group's change feed). Tests: import unit
+    test, `rdb_files_carry_function_libraries` (Lua builds); the
+    container paths get functions in 11d.
 
 - [ ] 11c. `CLIENT PAUSE` and `CLIENT UNPAUSE` in Kythira
   - `CLIENT PAUSE <ms> [WRITE|ALL]` across the whole Kythira cluster:
