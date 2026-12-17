@@ -17,17 +17,16 @@
 //
 // Today the module bootstraps one group over the whole key space with every
 // node of KYTHIRA_NODE_PEERS as a voter, as SQS's first step did; topics
-// spread over groups, the split layers (KYTHIRA_SNS_ROLES) and delivery
-// nodes apart are task 9's later parts. Any node answers any request: a node
+// spread over groups are a later part of task 9. Any node answers any request: a node
 // that does not lead sends the command to the leader's SNS listener
 // (sns_forward.hpp), signed with SNS_FORWARD_SECRET, and waits for its own
 // replica to apply it before answering. A replica restoring a snapshot
 // fetches the publish log segments it lacks from its peers the same way.
 //
-// Layers (KYTHIRA_SNS_ROLES, gateway,front_end,data by default): a node
-// with `data` holds the replica, delivers, and answers other layers'
-// commits and named reads (sns_data_access.hpp); a node with front_end but
-// no `data` serves the API through remote_topic_store over
+// Layers (KYTHIRA_SNS_ROLES, gateway,front_end,data,delivery by default): a
+// node with `data` holds the replica and answers other layers' commits and
+// named reads (sns_data_access.hpp); a node with front_end or delivery but
+// no `data` reaches the topic state through remote_topic_store over
 // SNS_DATA_ENDPOINTS (sns_remote_store.hpp); a node with gateway but no
 // front_end checks each client's signature and hands the request to a
 // front end over SNS_FRONT_END_ENDPOINTS (sns_gateway.hpp); a node without
@@ -35,11 +34,16 @@
 // Internal callers are held to their layer identities over TLS
 // (sns_layers.hpp).
 //
-// Every data node runs a delivery worker over its own replica, owner named by
-// its node id: the leases in the topic state give each delivery partition
-// one worker at a time, a worker's lease and cursor commits go to the
-// leader like any command, and a stopped node's partitions move to another
-// once its leases lapse (or at once, on a clean stop, which releases them).
+// Every delivery node runs a delivery worker, owner named by its node id,
+// over its own replica when it has the data role and over the data layer
+// otherwise: the leases in the topic state give each delivery partition one
+// worker at a time, a worker's lease and cursor commits go to the leader
+// like any command, and a stopped node's partitions move to another once
+// its leases lapse (or at once, on a clean stop, which releases them).
+// Only delivery nodes read the delivery credentials (real SQS, Kythira SQS,
+// SMTP; Requirement 10.5), so a front end without the delivery role hands
+// Subscribe's confirmations to one over SNS_DELIVERY_ENDPOINTS
+// (sns_confirm_handoff.hpp).
 //
 // Settings: the SNS_* settings of sns_node_options.hpp, with the listener's
 // certificate, key and plaintext switch taken from the node's
@@ -57,6 +61,7 @@
 
 #include <kythira/sns/sns_actions.hpp>
 #include <kythira/sns/sns_compat_profile.hpp>
+#include <kythira/sns/sns_confirm_handoff.hpp>
 #include <kythira/sns/sns_delivery.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
@@ -390,7 +395,14 @@ public:
                     "SNS_FORWARD_SECRET is required with more than one node: followers forward "
                     "commands to the leader and fetch segments signed with it");
             }
-            if (_cluster_opt._voters.size() > 1 && _opt._signing_key_file.empty()) {
+            // A front end serves the certificate that delivery signs with:
+            // apart, or on more than one node, they must share the key.
+            const bool signs_or_serves =
+                _opt.has(layers::role::front_end) || _opt.has(layers::role::delivery);
+            const bool all_here = _opt.has(layers::role::front_end) &&
+                                  _opt.has(layers::role::delivery) && _opt.has(layers::role::data);
+            if ((_cluster_opt._voters.size() > 1 || (signs_or_serves && !all_here)) &&
+                _opt._signing_key_file.empty()) {
                 return std::string(
                     "SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE are required with more than "
                     "one node: every node must sign with the key whose certificate any of them "
@@ -402,7 +414,10 @@ public:
                 return "SNS_COMPAT refused: " + bad;
             }
             _service_config._profile = *profile;
-            _targets = module_detail::targets_from(_opt);
+            if (_opt.has(layers::role::delivery)) {
+                // Requirement 10.5: no other layer reads the credentials.
+                _targets = module_detail::targets_from(_opt);
+            }
             if (!_opt._signing_key_file.empty()) {
                 _signing_key = sns::signing_key::from_pem(
                     module_detail::read_file(_opt._signing_key_file, "SNS_SIGNING_KEY_FILE"),
@@ -434,8 +449,16 @@ public:
                     return peer_post(url, path, body);
                 });
         }
+        if (_opt.has(layers::role::front_end) && !_opt.has(layers::role::delivery)) {
+            // No delivery here: confirmations go to a delivery node.
+            _handoff = std::make_unique<sns::confirmation_handoff>(
+                _opt._delivery_endpoints,
+                [this](const std::string& url, std::string_view path, const std::string& body) {
+                    return peer_post(url, path, body);
+                });
+        }
         if (!_opt.has(layers::role::data)) {
-            if (!_opt.has(layers::role::front_end)) {
+            if (!_opt.has(layers::role::front_end) && !_opt.has(layers::role::delivery)) {
                 return;  // A gateway alone keeps no topic state.
             }
             // No replica here: every commit and read goes to the data
@@ -496,6 +519,7 @@ public:
         if (_server) {
             _server->stop();
         }
+        _handoff.reset();
         if (_runner) {
             _runner->stop();
         }
@@ -516,6 +540,7 @@ public:
         _handler_owner.reset();
         _front_end.reset();
         _service.reset();
+        _handoff.reset();
         _runner.reset();
         _worker.reset();
         _keyring.reset();
@@ -566,6 +591,10 @@ public:
         if (_remote) {
             out.push_back({"remote_commits", static_cast<double>(_remote->commits()), {}});
             out.push_back({"remote_failures", static_cast<double>(_remote->failures()), {}});
+        }
+        if (_handoff) {
+            out.push_back({"confirmations_handed", static_cast<double>(_handoff->handed()), {}});
+            out.push_back({"confirmations_dropped", static_cast<double>(_handoff->dropped()), {}});
         }
         if (_gateway) {
             out.push_back({"gateway_calls", static_cast<double>(_gateway->calls()), {}});
@@ -650,7 +679,7 @@ private:
         fc._partition = _opt._partition;
         fc._max_body = _opt._max_body_bytes;
         _front_end = std::make_unique<front_end_type>(fc, *_authorizer);
-        if (_opt.has(layers::role::front_end) || _opt.has(layers::role::data)) {
+        if (_opt.has(layers::role::front_end) || _opt.has(layers::role::delivery)) {
             start_api(endpoint);
         }
         _handler_owner = std::make_unique<handler_type>(*_front_end);
@@ -658,8 +687,9 @@ private:
         announce(endpoint);
     }
 
-    /// The topic API and delivery: everything but a gateway alone runs
-    /// them.
+    /// The topic API on a front end, delivery on a delivery node; both
+    /// need the signing keyring (the certificate served, the notifications
+    /// signed).
     void start_api(const std::string& endpoint) {
         sns::keyring_config kc;
         kc._cert_base_url = endpoint;
@@ -670,39 +700,60 @@ private:
                                                                 now_ms / 1000),
                       now_ms);
 
-        _delivery_config._owner = kythira::host_node_id_text(_self);
-        _delivery_config._region = _opt._region;
-        _delivery_config._partition = _opt._partition;
-        _delivery_config._public_endpoint = endpoint;
-        sns::use_keyring(_delivery_config, *_keyring);
-        const bool delivers = _opt.has(layers::role::data);
-        if (!delivers) {
-            // Delivery runs on the data nodes. This node's runner only sends
-            // Subscribe's confirmations, so its worker takes no partition and
-            // its rare idle passes cost one read each.
-            _delivery_config._owns = [](const sns::delivery_partition&) { return false; };
+        if (_opt.has(layers::role::delivery)) {
+            _delivery_config._owner = kythira::host_node_id_text(_self);
+            _delivery_config._region = _opt._region;
+            _delivery_config._partition = _opt._partition;
+            _delivery_config._public_endpoint = endpoint;
+            sns::use_keyring(_delivery_config, *_keyring);
+            _worker =
+                std::make_unique<sns::delivery_worker>(delivery(), _targets, _delivery_config);
+            _runner = std::make_unique<sns::delivery_runner>(
+                *_worker, std::chrono::milliseconds(_opt._delivery_idle_ms));
         }
-        _worker = std::make_unique<sns::delivery_worker>(delivery(), _targets, _delivery_config);
-        _runner = std::make_unique<sns::delivery_runner>(
-            *_worker, delivers ? std::chrono::milliseconds(_opt._delivery_idle_ms)
-                               : std::chrono::milliseconds(60'000));
+        if (!_opt.has(layers::role::front_end)) {
+            return;
+        }
 
         auto sc = _service_config;
         sc._on_confirmation_needed = [this](const sns::topic_record& t,
                                             const sns::subscription_record& s) {
-            _runner->post([this, t, s] {
-                const auto r = sns::send_confirmation(_targets, _delivery_config, t, s);
-                if (r._outcome != sns::delivery_outcome::delivered) {
-                    std::cerr << "sns: the confirmation to " << s._endpoint
-                              << " was not delivered: " << r._error_code << std::endl;
-                }
-            });
+            if (_runner) {
+                _runner->post([this, t, s] { send_confirmation(t, s); });
+                return;
+            }
+            // The index the Subscribe commit reached here, which the
+            // delivery node's read of the subscription must reach too.
+            const auto index = _store ? _store->applied_index() : _remote->seen_index();
+            _handoff->post({._subscription_id = s._id, ._min_index = index});
         };
         _service = std::make_unique<sns::sns_service>(topics(), sc);
         _service->attach(*_front_end);
         _front_end->set_public_route(sns::chain_routes(
             {sns::certificate_route(*_keyring),
              sns::subscription_link_route(*_service, _opt._region, _opt._partition)}));
+    }
+
+    void send_confirmation(const sns::topic_record& t, const sns::subscription_record& s) {
+        const auto r = sns::send_confirmation(_targets, _delivery_config, t, s);
+        if (r._outcome != sns::delivery_outcome::delivered) {
+            std::cerr << "sns: the confirmation to " << s._endpoint
+                      << " was not delivered: " << r._error_code << std::endl;
+        }
+    }
+
+    /// A front end's hand-off, on the delivery thread: read the
+    /// subscription back at or after the front end's index, and confirm it
+    /// if it is still pending.
+    void confirm_handed(const sns::confirm_request& c) {
+        if (_store) {
+            (void)_store->wait_applied(c._min_index, k_read_wait);
+        } else {
+            _remote->observe(c._min_index);
+        }
+        if (const auto p = sns::pending_confirmation(topics(), c._subscription_id)) {
+            send_confirmation(p->first, p->second);
+        }
     }
 
     /// Binds the listener's routes to the layers this node runs.
@@ -739,6 +790,14 @@ private:
             _handler_owner->set_gateway([this](const sns::front_end_request& req) {
                 return _gateway->serve(*_front_end, req);
             });
+        }
+        if (_runner && !_opt._forward_secret.empty()) {
+            _handler_owner->set_confirmations(_opt._forward_secret,
+                                              [this](const sns::confirm_request& c) {
+                                                  ++_peer_requests;
+                                                  _runner->post([this, c] { confirm_handed(c); });
+                                                  return true;
+                                              });
         }
         // Over TLS with a peer CA, callers are held to their layer
         // identities (Requirement 10.5); otherwise the HMAC alone.
@@ -780,6 +839,9 @@ private:
     /// role.
     std::unique_ptr<sns::remote_topic_store> _remote;
     std::unique_ptr<sns::gateway_forwarder> _gateway;
+    /// Confirmations to the delivery nodes, on a front end without the
+    /// delivery role.
+    std::unique_ptr<sns::confirmation_handoff> _handoff;
     std::unique_ptr<sns::signing_keyring> _keyring;
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;

@@ -7,13 +7,15 @@
 // subscription confirmed by opening its SubscribeURL unsigned, as an
 // endpoint owner does; a publish delivered by the delivery thread, signed
 // with a certificate the listener serves; the link route's limits (only an
-// unsigned ConfirmSubscription GET skips SigV4); and the delivery runner's
-// jobs, wake-ups and stop.
+// unsigned ConfirmSubscription GET skips SigV4); confirmation hand-offs to
+// a delivery node apart (the route, the read-back, the front end's queue);
+// and the delivery runner's jobs, wake-ups and stop.
 
 #define BOOST_TEST_MODULE sns_node_test
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/sns/sns_actions.hpp>
+#include <kythira/sns/sns_confirm_handoff.hpp>
 #include <kythira/sns/sns_delivery.hpp>
 #include <kythira/sns/sns_front_end.hpp>
 #include <kythira/sns/sns_links.hpp>
@@ -433,6 +435,7 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     BOOST_TEST(o.has(L::role::gateway));
     BOOST_TEST(o.has(L::role::front_end));
     BOOST_TEST(o.has(L::role::data));
+    BOOST_TEST(o.has(L::role::delivery));
     BOOST_TEST(o._identity_cluster == "default");
 
     o = std::get<sns::sns_node_options>(
@@ -446,10 +449,24 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     o = std::get<sns::sns_node_options>(
         options(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
                       {"SNS_DATA_ENDPOINTS", "https://d1:9911,https://d2:9911"},
+                      {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"},
                       {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
     BOOST_TEST(!o.has(L::role::data));
+    BOOST_TEST(!o.has(L::role::delivery));
     BOOST_TEST(
         (o._data_endpoints == std::vector<std::string>{"https://d1:9911", "https://d2:9911"}));
+    BOOST_TEST((o._delivery_endpoints == std::vector<std::string>{"https://v1:9911"}));
+
+    // Delivery apart (Requirement 10.3, 10.5): a delivery node reaches the
+    // data layer and alone holds the delivery credentials.
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "delivery"},
+                      {"SNS_DATA_ENDPOINTS", "https://d1:9911"},
+                      {"SNS_SMTP_RELAY", "mail:25"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(o.has(L::role::delivery));
+    BOOST_TEST(!o.has(L::role::front_end));
+    BOOST_TEST(o._smtp_relay == "mail:25");
 
     // Gateways and front ends apart: a gateway names its front ends, and a
     // front end without a gateway serves only their calls.
@@ -462,7 +479,7 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     BOOST_TEST(
         (o._front_end_endpoints == std::vector<std::string>{"https://f1:9911", "https://f2:9911"}));
     o = std::get<sns::sns_node_options>(
-        options(with({{"KYTHIRA_SNS_ROLES", "front_end,data"},
+        options(with({{"KYTHIRA_SNS_ROLES", "front_end,data,delivery"},
                       {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
     BOOST_TEST(!o.has(L::role::gateway));
     BOOST_TEST(o.has(L::role::front_end));
@@ -484,12 +501,33 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
                              {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
                    .starts_with("SNS_DATA_ENDPOINTS is required"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
-                             {"SNS_DATA_ENDPOINTS", "https://d1:9911"}}))
+                             {"SNS_DATA_ENDPOINTS", "https://d1:9911"},
+                             {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"}}))
                    .starts_with("SNS_FORWARD_SECRET is required without the data role"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end"},
                              {"SNS_DATA_ENDPOINTS", "https://d1:9911/"},
                              {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
                    .starts_with("SNS_DATA_ENDPOINTS items"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"}}))
+                   .starts_with("SNS_DELIVERY_ENDPOINTS is required by a front end"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"},
+                             {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"}}))
+                   .starts_with("SNS_FORWARD_SECRET is required when front ends and delivery"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "delivery"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_DATA_ENDPOINTS is required by a front end or delivery"));
+    // Credentials on any node without delivery are refused, by name.
+    for (const auto& [name, value] :
+         std::vector<std::pair<std::string, std::string>>{{"SNS_SMTP_RELAY", "mail:25"},
+                                                          {"SNS_SQS_ACCESS_KEY_ID", "AKID"},
+                                                          {"SNS_AWS_ACCESS_KEY_ID", "AKID"}}) {
+        BOOST_TEST_INFO(name);
+        BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"},
+                                 {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"},
+                                 {"SNS_FORWARD_SECRET", "forwarding-secret-0123"},
+                                 {name, value}}))
+                       .starts_with(name + " is set on a node without the delivery role"));
+    }
     BOOST_TEST(
         refusal(with({{"SNS_IDENTITY_CLUSTER", "a/b"}})).starts_with("SNS_IDENTITY_CLUSTER"));
 }
@@ -646,6 +684,73 @@ BOOST_FIXTURE_TEST_CASE(a_front_end_runs_gateways_calls_as_their_principal, node
     BOOST_TEST(r.body() == "forwarded GET /somewhere");
 }
 
+BOOST_FIXTURE_TEST_CASE(a_delivery_node_takes_confirmation_handoffs, node) {
+    namespace bh = boost::beast::http;
+    const std::string secret = "forwarding-secret-0123";
+    const auto confirm_request = [](std::string body, bool sign_it, const std::string& key) {
+        kythira::https::request r{bh::verb::post, sns::k_confirm_path, 11};
+        if (sign_it) {
+            r.set(std::string(sns::forward::k_header),
+                  sns::forward::sign(key, body, std::chrono::system_clock::now()));
+        }
+        r.body() = std::move(body);
+        r.prepare_payload();
+        return r;
+    };
+    const kythira::https::request_context ctx{};
+    const sns::confirm_request c{._subscription_id = 7, ._min_index = 42};
+    const auto body = sns::encode_confirm(c);
+
+    // Not served until the delivery node opens the route.
+    BOOST_TEST((*handler)(confirm_request(body, true, secret), ctx).result_int() == 404U);
+    std::vector<sns::confirm_request> taken;
+    bool accept = true;
+    handler->set_confirmations(secret, [&](const sns::confirm_request& in) {
+        taken.push_back(in);
+        return accept;
+    });
+    BOOST_TEST((*handler)(confirm_request(body, false, secret), ctx).result_int() == 403U);
+    BOOST_TEST((*handler)(confirm_request(body, true, "another-secret-456789"), ctx).result_int() ==
+               403U);
+    BOOST_TEST((*handler)(confirm_request("garbage", true, secret), ctx).result_int() == 400U);
+    BOOST_TEST(taken.empty());
+    BOOST_TEST((*handler)(confirm_request(body, true, secret), ctx).result_int() == 202U);
+    BOOST_TEST_REQUIRE(taken.size() == 1U);
+    BOOST_TEST((taken[0] == c));
+    accept = false;
+    BOOST_TEST((*handler)(confirm_request(body, true, secret), ctx).result_int() == 503U);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_handed_off_confirmation_is_read_back_and_sent_while_pending, node) {
+    // The delivery node's half: what pending_confirmation finds in the
+    // topic state is what it sends, and nothing once confirmed.
+    const auto arn = element(call("CreateTopic", {{"Name", "handoff"}}).body(), "TopicArn");
+    auto r = call(
+        "Subscribe",
+        {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", "http://subscriber.example/hook"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U);
+    const auto first = endpoint.wait(0);
+    BOOST_REQUIRE(first.has_value());
+    const auto subs = state.topics().subscriptions_after(0, 10);
+    BOOST_TEST_REQUIRE(subs.size() == 1U);
+    const auto pending = sns::pending_confirmation(state.topics(), subs[0]._id);
+    BOOST_TEST_REQUIRE(pending.has_value());
+    BOOST_TEST(pending->first._name == "handoff");
+    BOOST_TEST(pending->second._token == subs[0]._token);
+    // The token in the confirmation sent from the read-back state is the
+    // one the first confirmation carried.
+    const auto sent = sns::send_confirmation(targets, dc, pending->first, pending->second);
+    BOOST_TEST((sent._outcome == sns::delivery_outcome::delivered));
+    const auto again = endpoint.wait(1);
+    BOOST_REQUIRE(again.has_value());
+    BOOST_TEST(json::parse(again->_body).at("Token") == json::parse(first->_body).at("Token"));
+
+    r = open(std::string(json::parse(first->_body).at("SubscribeURL").as_string()));
+    BOOST_TEST_REQUIRE(r.result_int() == 200U);
+    BOOST_TEST(!sns::pending_confirmation(state.topics(), subs[0]._id).has_value());
+    BOOST_TEST(!sns::pending_confirmation(state.topics(), 999'999).has_value());
+}
+
 BOOST_FIXTURE_TEST_CASE(a_subscription_confirmed_by_its_link_gets_signed_notifications, node) {
     const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
     BOOST_TEST(arn == "arn:aws:sns:us-east-1:111122223333:orders");
@@ -800,6 +905,88 @@ BOOST_FIXTURE_TEST_CASE(publishes_are_delivered_without_waiting_out_the_idle_tim
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     BOOST_TEST(runner->totals()._delivered >= 3U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(confirmation_handoff)
+
+BOOST_AUTO_TEST_CASE(a_request_round_trips_and_nothing_else_decodes) {
+    const sns::confirm_request c{._subscription_id = 12, ._min_index = 99};
+    BOOST_TEST((sns::decode_confirm(sns::encode_confirm(c)) == c));
+    auto bad = sns::encode_confirm(c);
+    BOOST_CHECK_THROW((void)sns::decode_confirm(bad + "x"), sns::sns_codec_error);
+    BOOST_CHECK_THROW((void)sns::decode_confirm(bad.substr(0, 9)), sns::sns_codec_error);
+    bad[0] = 2;
+    BOOST_CHECK_THROW((void)sns::decode_confirm(bad), sns::sns_codec_error);
+    BOOST_CHECK_THROW((void)sns::decode_confirm(sns::encode_confirm({})), sns::sns_codec_error);
+}
+
+BOOST_AUTO_TEST_CASE(each_handoff_goes_to_a_delivery_node_that_takes_it_in_turn) {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> calls;
+    std::vector<std::uint64_t> taken_by_b;
+    const auto call = [&](const std::string& url, std::string_view path,
+                          const std::string& body) -> std::optional<sns::peer_answer> {
+        const std::scoped_lock lock(mu);
+        BOOST_TEST(path == sns::k_confirm_path);
+        calls.push_back(url);
+        cv.notify_all();
+        if (url == "http://down:1") {
+            return std::nullopt;
+        }
+        if (url == "http://busy:1") {
+            return sns::peer_answer{._status = 503, ._body = {}};
+        }
+        taken_by_b.push_back(sns::decode_confirm(body)._subscription_id);
+        return sns::peer_answer{._status = 202, ._body = {}};
+    };
+    {
+        sns::confirmation_handoff h({"http://down:1", "http://busy:1", "http://b:1"}, call,
+                                    {._rounds = 2, ._backoff = std::chrono::milliseconds(5)});
+        h.post({._subscription_id = 1, ._min_index = 5});
+        h.post({._subscription_id = 2, ._min_index = 6});
+        std::unique_lock lock(mu);
+        BOOST_TEST(
+            cv.wait_for(lock, std::chrono::seconds(5), [&] { return taken_by_b.size() == 2; }));
+        lock.unlock();
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (h.handed() < 2 && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        BOOST_TEST(h.handed() == 2U);
+        BOOST_TEST(h.dropped() == 0U);
+    }
+    // The first tried every node up to the one that took it; the second
+    // started after that one, so it went straight back round to it.
+    BOOST_TEST((taken_by_b == std::vector<std::uint64_t>{1, 2}));
+    BOOST_TEST((calls == std::vector<std::string>{"http://down:1", "http://busy:1", "http://b:1",
+                                                  "http://down:1", "http://busy:1", "http://b:1"}));
+}
+
+BOOST_AUTO_TEST_CASE(a_handoff_no_delivery_node_takes_is_dropped_after_its_rounds) {
+    std::atomic<int> tries{0};
+    sns::confirmation_handoff h({"http://down:1"},
+                                [&](const std::string&, std::string_view,
+                                    const std::string&) -> std::optional<sns::peer_answer> {
+                                    ++tries;
+                                    return std::nullopt;
+                                },
+                                {._rounds = 3, ._backoff = std::chrono::milliseconds(1)});
+    h.post({._subscription_id = 1, ._min_index = 0});
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (h.dropped() < 1 && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    BOOST_TEST(h.dropped() == 1U);
+    BOOST_TEST(h.handed() == 0U);
+    BOOST_TEST(tries.load() == 3);
+    BOOST_CHECK_THROW(sns::confirmation_handoff(
+                          {},
+                          [](const std::string&, std::string_view,
+                             const std::string&) -> std::optional<sns::peer_answer> { return {}; }),
+                      std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

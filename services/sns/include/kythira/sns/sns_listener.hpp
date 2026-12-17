@@ -31,7 +31,13 @@
 /// `/_kythira/sns/v1/call`, checked like the other internal routes; a
 /// gateway that `set_gateway` gives a forwarder hands every client request
 /// to it instead of the front end here.
+///
+/// Delivery apart (`sns_confirm_handoff.hpp`): a delivery node that
+/// `set_confirmations` opens takes front ends' confirmation hand-offs at
+/// `/_kythira/sns/v1/confirm`, checked like the other internal routes, and
+/// answers 202 once the job is queued.
 
+#include <kythira/sns/sns_confirm_handoff.hpp>
 #include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
@@ -101,6 +107,9 @@ using query_answerer = std::function<std::optional<std::string>(std::string_view
 /// A gateway's answer to a client request (`gateway_forwarder::serve`).
 using gateway_fn = std::function<front_end_response(const front_end_request&)>;
 
+/// Queues one confirmation hand-off; false when it cannot be taken now.
+using confirm_fn = std::function<bool(const confirm_request&)>;
+
 /// Why the caller of an internal path is refused; empty when it may call.
 using peer_check_fn =
     std::function<std::string(const https::request&, const https::request_context&)>;
@@ -141,6 +150,13 @@ public:
     /// Hands every client request to `gateway` (set before serving).
     void set_gateway(gateway_fn gateway) { _gateway = std::move(gateway); }
 
+    /// Takes front ends' confirmation hand-offs, signed with `secret`, into
+    /// `confirm` (set before serving).
+    void set_confirmations(std::string secret, confirm_fn confirm) {
+        _secret = std::move(secret);
+        _confirm = std::move(confirm);
+    }
+
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const std::string_view target = req.target();
@@ -155,6 +171,9 @@ public:
         }
         if (target == k_call_path) {
             return internal(req, ctx, route::call);
+        }
+        if (target == k_confirm_path) {
+            return internal(req, ctx, route::confirm);
         }
         if (!_client_api) {
             return plain(404, "", req.version());
@@ -173,6 +192,7 @@ private:
     query_answerer _query;
     peer_check_fn _peer_check;
     gateway_fn _gateway;
+    confirm_fn _confirm;
     bool _client_api = true;
     bool _calls = false;
 
@@ -180,7 +200,8 @@ private:
         propose,
         segment,
         query,
-        call
+        call,
+        confirm
     };
 
     [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
@@ -197,6 +218,7 @@ private:
         const bool served = which == route::propose   ? static_cast<bool>(_propose)
                             : which == route::segment ? static_cast<bool>(_segments)
                             : which == route::query   ? static_cast<bool>(_query)
+                            : which == route::confirm ? static_cast<bool>(_confirm)
                                                       : _calls;
         if (_secret.empty() || !served) {
             return plain(404, "", req.version());
@@ -219,6 +241,14 @@ private:
             try {
                 const auto call = decode_call(req.body());
                 return plain(200, encode_call_answer(serve_call(_front_end, call)), req.version());
+            } catch (const sns_codec_error&) {
+                return plain(400, "", req.version());
+            }
+        }
+        if (which == route::confirm) {
+            try {
+                return _confirm(decode_confirm(req.body())) ? plain(202, "", req.version())
+                                                            : plain(503, "", req.version());
             } catch (const sns_codec_error&) {
                 return plain(400, "", req.version());
             }

@@ -14,10 +14,11 @@
 ///
 /// | route | called by | open to |
 /// |---|---|---|
-/// | `/_kythira/sns/v1/propose` | front ends and followers, on the leader | front_end, data |
-/// | `/_kythira/sns/v1/query` | front ends, on a data node | front_end, data |
-/// | `/_kythira/sns/v1/segment` | replicas restoring a snapshot | data |
-/// | `/_kythira/sns/v1/call` | gateways, on a front end | gateway |
+/// | `/_kythira/sns/v1/propose` | front ends, delivery nodes and followers, on the leader |
+/// front_end, data, delivery | | `/_kythira/sns/v1/query` | front ends and delivery nodes, on a
+/// data node | front_end, data, delivery | | `/_kythira/sns/v1/segment` | replicas restoring a
+/// snapshot | data | | `/_kythira/sns/v1/call` | gateways, on a front end | gateway | |
+/// `/_kythira/sns/v1/confirm` | front ends, on a delivery node | front_end |
 ///
 /// A caller whose verified certificate names an identity of this cluster
 /// is held to its roles. A caller with no identity (certificates that
@@ -26,6 +27,7 @@
 /// on plaintext, as in the SQS module: such a cluster has no other way to
 /// tell its layers apart.
 
+#include <kythira/sns/sns_confirm_handoff.hpp>
 #include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_gateway.hpp>
@@ -48,13 +50,16 @@ inline constexpr std::string_view k_identity_service = "sns";
 /// The internal routes and the roles each is open to.
 [[nodiscard]] inline auto internal_routes() -> std::vector<layers::route_rule> {
     using layers::role;
-    const layers::role_set callers{role::front_end, role::data};
+    // Delivery nodes commit leases, cursors and retries and read the log
+    // like any other client of the data layer.
+    const layers::role_set callers{role::front_end, role::data, role::delivery};
     return {
         {.path_prefix = std::string(forward::k_propose_path), .allowed = callers},
         {.path_prefix = std::string(data_wire::k_query_path), .allowed = callers},
         {.path_prefix = std::string(forward::k_segment_path),
          .allowed = layers::role_set{role::data}},
         {.path_prefix = std::string(k_call_path), .allowed = layers::role_set{role::gateway}},
+        {.path_prefix = std::string(k_confirm_path), .allowed = layers::role_set{role::front_end}},
     };
 }
 

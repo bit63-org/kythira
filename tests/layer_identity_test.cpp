@@ -255,6 +255,32 @@ BOOST_AUTO_TEST_CASE(unknown_repeated_or_empty_roles_are_refused) {
     BOOST_CHECK_THROW((void)role_set::parse("data, gateway"), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(delivery_is_a_role_only_where_a_service_allows_it) {
+    // SNS's fifth layer: outside the four every service has, so a service
+    // without it refuses the name, and printed after them.
+    BOOST_TEST(!role_set::all().has(role::delivery));
+    BOOST_CHECK_THROW((void)role_set::parse("data,delivery"), std::invalid_argument);
+    try {
+        (void)role_set::parse("delivery");
+        BOOST_FAIL("delivery parsed without being allowed");
+    } catch (const std::invalid_argument& e) {
+        BOOST_TEST(std::string(e.what()).find("expected gateway, front_end, data or segments") !=
+                   std::string::npos);
+    }
+    const auto s = role_set::parse("delivery,front_end", role_set::with_delivery());
+    BOOST_TEST(s == (role_set{role::front_end, role::delivery}));
+    BOOST_TEST(s.to_string() == "front_end,delivery");
+    BOOST_TEST(role_set::with_delivery().to_string() == "gateway,front_end,data,segments,delivery");
+    BOOST_TEST(role_set::with_delivery().listing() ==
+               "gateway, front_end, data, segments or delivery");
+    // An identity carries it (SNS's delivery nodes are held to it).
+    const auto me = id("9", {role::delivery}, "c1");
+    BOOST_TEST(me.to_uri() == "kythira://kinesis/c1/9?roles=delivery");
+    const auto back = layers::identity::parse_uri(me.to_uri());
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == me));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(identity_uri)

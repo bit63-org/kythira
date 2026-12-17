@@ -303,13 +303,33 @@ first builds it to that design). Each task is one PR unless noted.
     the forwarder against an in-process front end), the call route in
     `sns_node_test`, and `sns_module_test` with every layer apart (a
     gateway, a front end and three data nodes).
+  - Part done (December 17, 2026): delivery nodes apart (Requirements
+    10.1, 10.3, 10.5, 10.6). `delivery` is a fifth role in core's
+    `layer_roles.hpp`, outside `every_role` and `role_set::all()` so the
+    services without a delivery layer still refuse the name; SNS parses
+    with it allowed, and identities and membership records carry it. The
+    default roles are `gateway,front_end,data,delivery`. A delivery node
+    runs the worker and runner over its own replica with `data` (in
+    process) and over `remote_topic_store` without it, so leases, cursors
+    and retries commit through the data layer and the propose and query
+    routes are open to the `delivery` identity. A data node without
+    `delivery` delivers nothing. Only delivery nodes read the SQS, AWS and
+    SMTP credentials, and any other node given one refuses to start. A
+    front end without `delivery` hands Subscribe's confirmation to a node
+    of `SNS_DELIVERY_ENDPOINTS` (`sns_confirm_handoff.hpp`: the
+    subscription's id and the index its commit reached, at
+    `/_kythira/sns/v1/confirm`, open to `front_end`, in turn with backoff);
+    the delivery node reads the subscription back at that index and sends
+    the confirmation if it is still pending. Tests: the role in
+    `layer_identity_test`, the settings, the route, the read-back and the
+    hand-off queue in `sns_node_test`, and `sns_module_test`'s every layer
+    apart (a gateway, a front end, a delivery node and three data nodes,
+    the data nodes delivering nothing).
     Still to do: topics spread over groups (and with them hybrid access),
-    delivery nodes apart
-    with `delivery_state` over the network and the AWS and SMTP credentials
-    only there, delivery capacity through the membership group, the
-    publish log on `segment_store` volumes, sealing and sharing the
-    signing key, SSE key providers in the daemon, and the unsigned
-    `UnsubscribeURL` (needs `AuthenticateOnUnsubscribe` recorded).
+    delivery capacity through the membership group, the publish log on
+    `segment_store` volumes, sealing and sharing the signing key, SSE key
+    providers in the daemon, and the unsigned `UnsubscribeURL` (needs
+    `AuthenticateOnUnsubscribe` recorded).
 
 - [ ] 10. Migration operations and path tests
   - Drain for gateway, front-end and delivery roles (leases released after

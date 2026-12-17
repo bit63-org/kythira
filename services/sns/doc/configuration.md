@@ -64,12 +64,13 @@ carry no SigV4: they are authenticated by `x-kythira-forward:
 `SNS_FORWARD_SECRET`, refused more than 60 seconds off, and answer 404 on a
 node without the secret. The scheme is the SQS and Kinesis modules'.
 
-Every node runs a delivery worker over its own replica, named by its node
-id. The leases in the topic state give each delivery partition one worker
-at a time, and a worker proposes to take a partition only when no other
-worker's lease on it is live, so an idle cluster commits nothing. A stopped
-node's partitions move to another worker once its leases lapse (30
-seconds), or at once on a clean stop, which releases them.
+With the default roles (below) every node runs a delivery worker over its
+own replica, named by its node id. The leases in the topic state give each
+delivery partition one worker at a time, and a worker proposes to take a
+partition only when no other worker's lease on it is live, so an idle
+cluster commits nothing. A stopped node's partitions move to another
+worker once its leases lapse (30 seconds), or at once on a clean stop,
+which releases them.
 
 ```
 # node 1 of 3 (nodes 2 and 3 differ only in their id and ports)
@@ -85,17 +86,33 @@ SNS_SIGNING_KEY_FILE=sign.key SNS_SIGNING_CERT_FILE=sign.crt ./sns_node
 ## Layers
 
 `KYTHIRA_SNS_ROLES` picks what a durable node runs, a comma-separated
-subset of `gateway`, `front_end` and `data`; all three by default.
+subset of `gateway`, `front_end`, `data` and `delivery`; all four by
+default.
 
 - With `data`, the node holds a replica of the topic group (it must be in
-  `KYTHIRA_NODE_PEERS`), runs a delivery worker, and answers the other
-  layers' internal calls: commits at `/_kythira/sns/v1/propose` and the
-  named reads of `sns_data_access.hpp` at `/_kythira/sns/v1/query`.
+  `KYTHIRA_NODE_PEERS`) and answers the other layers' internal calls:
+  commits at `/_kythira/sns/v1/propose` and the named reads of
+  `sns_data_access.hpp` at `/_kythira/sns/v1/query`.
+- With `delivery`, the node runs a delivery worker: it takes delivery
+  partitions under the leases in the topic state, reads the publish log,
+  delivers, and commits cursors and retry state. With `data` too it does
+  all of that on its own replica in-process (Requirement 10.6); without it
+  every read and commit goes to the data nodes of `SNS_DATA_ENDPOINTS`, so
+  any number of delivery nodes share the work and a stopped one's
+  partitions move to another once its leases lapse. Delivery nodes alone
+  read the delivery credentials (below), and a node without `delivery`
+  that is given any of them refuses to start.
 - With `front_end`, the node runs the SNS API. Without `data` it holds no
   replica and its `KYTHIRA_NODE_PEERS` is not read: every commit goes to
   the data nodes of `SNS_DATA_ENDPOINTS` (the leader commits it), and every
   read goes to one of them, at no lower an index than this node has seen
-  committed, so a client reads its own writes.
+  committed, so a client reads its own writes. Without `delivery` it sends
+  nothing to subscribers itself: Subscribe's confirmation is handed to a
+  delivery node of `SNS_DELIVERY_ENDPOINTS` at `/_kythira/sns/v1/confirm`
+  (the subscription's id and the index the commit reached), in turn, a few
+  rounds with backoff. The delivery node reads the subscription back at
+  that index and sends the confirmation with the token the topic state
+  holds, if it is still pending (`sns_confirm_handoff.hpp`).
 - With `gateway`, the node takes clients' requests. With `front_end` too it
   runs them itself. Without it, the gateway checks each request's SigV4
   signature and hands the request to a front end of
@@ -111,35 +128,38 @@ subset of `gateway`, `front_end` and `data`; all three by default.
   retries it. A gateway alone keeps no topic state, delivers nothing, and
   has no signing key of its own.
 - Without `gateway`, the listener answers the internal routes only: a data
-  node or a front end apart serves no clients. A front end serves
-  gateways' calls whenever `SNS_FORWARD_SECRET` is set.
+  node, a front end or a delivery node apart serves no clients. A front end
+  serves gateways' calls whenever `SNS_FORWARD_SECRET` is set.
 
-Delivery nodes apart (a `delivery` role) and the publish log on segment
-volumes (`segments`) are later parts of task 9. A node started without
+The publish log on segment volumes (`segments`) is a later part of task
+9. A node started without
 `data` refuses to run while a replica is left in its data directory, since
 that replica would still count toward the group's quorum.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `KYTHIRA_SNS_ROLES` | `gateway,front_end,data` | The layers above. |
-| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end without `data`. |
+| `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,delivery` | The layers above. |
+| `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end or delivery node without `data`. |
 | `SNS_FRONT_END_ENDPOINTS` | | `scheme://host:port` of each front end's SNS listener, comma-separated. Required by a gateway without `front_end`. |
+| `SNS_DELIVERY_ENDPOINTS` | | `scheme://host:port` of each delivery node's SNS listener, comma-separated. Required by a front end without `delivery`. |
 | `SNS_IDENTITY_CLUSTER` | `default` | The cluster part of the layer identities accepted over TLS. |
 
 Over TLS with a peer CA, internal callers are held to their layer
 identities (`raft/layer_identity.hpp`, `kythira://sns/<cluster>/<node>?roles=...`
-in the certificate): commits and reads are open to `front_end` and `data`,
-segment fetches to `data` alone, and authenticated calls to `gateway`. A
-caller whose certificate carries no identity proves `SNS_FORWARD_SECRET`
-instead, which opens every internal route, over TLS as on plaintext.
-`SNS_FORWARD_SECRET` is required on every node of a cluster whose
-gateways and front ends run apart.
+in the certificate): commits and reads are open to `front_end`, `data` and
+`delivery`, segment fetches to `data` alone, authenticated calls to
+`gateway`, and confirmation hand-offs to `front_end`. A caller whose
+certificate carries no identity proves `SNS_FORWARD_SECRET` instead, which
+opens every internal route, over TLS as on plaintext. `SNS_FORWARD_SECRET`
+is required on every node of a cluster whose layers run apart.
 
 Every link a notification carries (`SigningCertURL`, `UnsubscribeURL`) and
 every `SubscribeURL` is built from `SNS_ENDPOINT`, and a data node apart
 serves no clients, so in a split cluster set `SNS_ENDPOINT` on every node
 to the address clients reach the gateways at, and give every node the
-same signing key.
+same signing key: delivery nodes sign with it and front ends serve its
+certificate. A node whose front end or delivery runs apart from the
+others needs `SNS_SIGNING_KEY_FILE` even alone.
 
 ```
 # a data node (three or more, as above), and an API node
@@ -147,11 +167,17 @@ KYTHIRA_SNS_ROLES=data ...
 KYTHIRA_SNS_ROLES=gateway,front_end \
 SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
 
-# or every layer apart: data nodes as above, front ends, and gateways
+# or every layer apart: data nodes as above, front ends, gateways and
+# delivery nodes (the only ones given SNS_SQS_*, SNS_AWS_* and SNS_SMTP_*)
+KYTHIRA_SNS_ROLES=data ...
 KYTHIRA_SNS_ROLES=front_end \
-SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 ...
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
+SNS_DELIVERY_ENDPOINTS=https://dv1:9911,https://dv2:9911 ...
 KYTHIRA_SNS_ROLES=gateway \
 SNS_FRONT_END_ENDPOINTS=https://fe1:9911,https://fe2:9911 ...
+KYTHIRA_SNS_ROLES=delivery \
+SNS_DATA_ENDPOINTS=https://sns1:9911,https://sns2:9911,https://sns3:9911 \
+SNS_SMTP_RELAY=mail.internal:587 ...
 ```
 
 ## The listener
@@ -202,7 +228,11 @@ and share.
 | `sqs`, any other queue | Kythira SQS through its API | `SNS_SQS_ENDPOINT`, `SNS_SQS_ACCESS_KEY_ID`, `SNS_SQS_SECRET_KEY_FILE`, `SNS_SQS_CA` |
 | `email`, `email-json` | an SMTP relay | `SNS_SMTP_RELAY`, `SNS_SMTP_TLS`, `SNS_SMTP_USERNAME`, `SNS_SMTP_PASSWORD_FILE`, `SNS_SMTP_FROM` |
 
-A target that is not configured refuses its deliveries, which then go to
+These settings belong on delivery nodes alone (Requirement 10.5): a node
+without the `delivery` role refuses any of the credentials (`SNS_SQS_*`
+keys and endpoint, `SNS_AWS_*`, `SNS_SMTP_RELAY`, `SNS_SMTP_USERNAME`,
+`SNS_SMTP_PASSWORD_FILE`). A target that is not configured refuses its
+deliveries, which then go to
 the subscription's dead-letter queue when it has one (`sns_targets.hpp`).
 The Kythira SQS key needs `sqs:SendMessage` on the subscribed queues.
 Secrets are read from files, never from the environment.
