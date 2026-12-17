@@ -1200,8 +1200,9 @@ target_compile_features(kythira_build_version PUBLIC cxx_std_23)
 # HTTP/2 for the core HTTPS server (beast_https_server.hpp,
 # h2_server_session.hpp): Kinesis SubscribeToShard needs it, since AWS SDKs
 # subscribe over HTTP/2. nghttp2 comes from vcpkg (already pinned for curl)
-# or the system. A target that wants HTTP/2 links kythira_nghttp2, which
-# defines KYTHIRA_HAS_NGHTTP2; without nghttp2 the server stays HTTP/1.1.
+# or the system. kythira_https (below) links kythira_nghttp2, which defines
+# KYTHIRA_HAS_NGHTTP2, so every server in the build can speak HTTP/2 when
+# its configuration asks; without nghttp2 the server stays HTTP/1.1.
 find_path(KYTHIRA_NGHTTP2_INCLUDE_DIR nghttp2/nghttp2.h)
 find_library(KYTHIRA_NGHTTP2_LIBRARY NAMES nghttp2)
 if(KYTHIRA_NGHTTP2_INCLUDE_DIR AND KYTHIRA_NGHTTP2_LIBRARY)
@@ -1212,6 +1213,40 @@ if(KYTHIRA_NGHTTP2_INCLUDE_DIR AND KYTHIRA_NGHTTP2_LIBRARY)
     message(STATUS "nghttp2: ${KYTHIRA_NGHTTP2_LIBRARY} (HTTP/2 in the core HTTPS server)")
 else()
     message(STATUS "nghttp2: not found; the core HTTPS server speaks HTTP/1.1 only")
+endif()
+
+# The core HTTPS server and mTLS client, compiled once
+# (.kiro/specs/heavy-translation-unit-split/ task 8). Their headers stay
+# public, but the functions that reach the per-stream Beast templates
+# (https::server::start/serve, mtls::client::attempt_request/open) are
+# defined in these two files, so the Asio and Beast operations for both
+# stream types compile here instead of in each of the ~50 translation units
+# that run a server or send a request (about 75 s and 35 s of each at
+# clang -O3). With nghttp2 the server is built with HTTP/2, and the define
+# goes PUBLIC so every includer sees the same class; HTTP/2 itself stays a
+# per-server runtime choice (server_config::http2). network_simulator and
+# kythira_core_headers carry the library, so every target that could
+# include either header links it; a static archive adds nothing to a
+# program that calls neither.
+if(Boost_FOUND AND TARGET OpenSSL::SSL)
+    add_library(kythira_https STATIC
+        src/beast_https_server.cpp
+        src/mtls_https_client.cpp
+    )
+    target_include_directories(kythira_https PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/generated>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(kythira_https PUBLIC Boost::system OpenSSL::SSL OpenSSL::Crypto)
+    if(TARGET Boost::beast)
+        target_link_libraries(kythira_https PUBLIC Boost::beast)
+    endif()
+    if(TARGET kythira_nghttp2)
+        target_link_libraries(kythira_https PUBLIC kythira_nghttp2)
+    endif()
+    target_compile_features(kythira_https PUBLIC cxx_std_23)
+    target_link_libraries(kythira_core_headers INTERFACE kythira_https)
 endif()
 
 # The in-process test fabric's include path (multi_raft_test_fabric.hpp,
@@ -1233,6 +1268,11 @@ target_include_directories(network_simulator INTERFACE
     $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/generated>
     $<INSTALL_INTERFACE:include>
 )
+# The compiled half of the HTTPS server and client (kythira_https above).
+# BUILD_INTERFACE: the installed package exports network_simulator alone.
+if(TARGET kythira_https)
+    target_link_libraries(network_simulator INTERFACE $<BUILD_INTERFACE:kythira_https>)
+endif()
 if(folly_FOUND)
     target_link_libraries(network_simulator INTERFACE Folly::folly)
     # When linking Folly, we must also link Boost::context (required by Folly fibers)

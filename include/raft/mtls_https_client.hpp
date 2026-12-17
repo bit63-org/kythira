@@ -50,6 +50,15 @@
 /// write failed, or a 100-continue head got no answer), or when the
 /// method is safe to repeat (GET, HEAD, OPTIONS); otherwise the caller
 /// learns of a request that may have arrived, as on any connection.
+///
+/// **Where it compiles.** `attempt_request()` and `open()` are defined in
+/// `src/mtls_https_client.cpp`, in the `kythira_https` library, and every
+/// per-stream template below is reached only through them, so the Beast
+/// and Asio operations for both stream types compile once there instead of
+/// in every translation unit that sends a request (about 35 s each at
+/// clang -O3: `.kiro/specs/heavy-translation-unit-split/` task 8). A target
+/// that sends requests links `kythira_https`; `network_simulator` and
+/// `kythira_core_headers` carry it.
 
 #include <raft/beast_deadline.hpp>
 #include <raft/bounded_resolver.hpp>
@@ -477,30 +486,7 @@ public:
     [[nodiscard]] auto attempt_request(
         std::string_view method, std::string_view base_url, const std::string& target,
         std::string body, std::string_view content_type, std::string_view agent,
-        const std::vector<std::pair<std::string, std::string>>& headers = {}) const -> attempt {
-        attempt out;
-        const auto e = parse(base_url);
-        if (!e || e->tls == _config.plaintext) {
-            return out;  // a plaintext URL needs plaintext asked for, and the reverse
-        }
-        try {
-            namespace http = boost::beast::http;
-            http::request<http::string_body> req{http::string_to_verb(method), target, 11};
-            req.set(http::field::host, e->host_header());
-            req.set(http::field::user_agent, agent);
-            req.set(http::field::content_type, content_type);
-            for (const auto& [name, value] : headers) {
-                req.set(name, value);
-            }
-            req.body() = std::move(body);
-            req.prepare_payload();
-            out.answer = e->tls ? exchange<tls_stream>(*e, req, out.may_have_arrived)
-                                : exchange<plain_stream>(*e, req, out.may_have_arrived);
-        } catch (const std::exception&) {
-            out.answer.reset();
-        }
-        return out;
-    }
+        const std::vector<std::pair<std::string, std::string>>& headers = {}) const -> attempt;
 
     /// Starts a streamed request (see the file comment): dials, shakes
     /// hands, and sends the request line and headers of a chunked body.
@@ -514,32 +500,7 @@ public:
                             std::string_view agent,
                             const std::vector<std::pair<std::string, std::string>>& headers = {},
                             bool expect_continue = false) const
-        -> std::unique_ptr<streamed_request> {
-        const auto e = parse(base_url);
-        if (!e || e->tls == _config.plaintext) {
-            return nullptr;
-        }
-        try {
-            namespace http = boost::beast::http;
-            http::request<http::empty_body> req{http::string_to_verb(method), target, 11};
-            req.set(http::field::host, e->host_header());
-            req.set(http::field::user_agent, agent);
-            req.set(http::field::content_type, content_type);
-            for (const auto& [name, value] : headers) {
-                req.set(name, value);
-            }
-            req.chunked(true);
-            if (expect_continue) {
-                req.set(http::field::expect, "100-continue");
-            }
-            if (e->tls) {
-                return open_on<tls_stream>(*e, req, expect_continue);
-            }
-            return open_on<plain_stream>(*e, req, expect_continue);
-        } catch (const std::exception&) {
-            return nullptr;
-        }
-    }
+        -> std::unique_ptr<streamed_request>;
 
     /// Connections kept for later requests now (tests).
     [[nodiscard]] auto idle_connections() const -> std::size_t { return _pool->idle_count(); }

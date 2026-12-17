@@ -9,7 +9,8 @@
 # The object index includes the core persistence headers, which need a
 # future backend: network_simulator carries the selected one (Folly, stdexec
 # or Boost.Thread). The listeners are core's Beast host
-# (raft/beast_https_server.hpp), header-only over Boost.Asio and OpenSSL.
+# (raft/beast_https_server.hpp), compiled once in kythira_https, which
+# network_simulator carries.
 # Without either the daemon is not built, and the tests that run it are not
 # registered (../tests/CMakeLists.txt).
 #
