@@ -17,7 +17,8 @@
 /// | `SNS_REGION` | `us-east-1` | the region SigV4 scopes and ARNs name |
 /// | `SNS_PARTITION` | `aws` | the ARN partition |
 /// | `SNS_STATIC_KEYS_FILE` | required | static access keys (core's `static_keys_file.hpp`) |
-/// | `SNS_SIGNING_KEY_FILE`, `SNS_SIGNING_CERT_FILE` | | the message-signing key and its certificate, PEM (`doc/signatures.md`); both or neither, and without them a key is generated at start |
+/// | `SNS_SIGNING_KEY_FILE`, `SNS_SIGNING_CERT_FILE` | | the message-signing key and its certificate, PEM (`doc/signatures.md`); both or neither. Without them a node alone generates a key at start, and nodes with `SNS_FORWARD_SECRET` share one sealed in the topic state (`sns_signing_share.hpp`) |
+/// | `SNS_SIGNING_KEY_ROTATE_DAYS` | 0 | with a shared key: how many days a key signs before the next is made; 0 never rotates, else at least 7 |
 /// | `SNS_HTTP_CA` | system store | the roots HTTPS subscription endpoints must chain to |
 /// | `SNS_SQS_ENDPOINT` | | Kythira SQS's API, `scheme://host[:port]`, for every queue not in `SNS_AWS_SQS_ACCOUNTS` |
 /// | `SNS_SQS_ACCESS_KEY_ID`, `SNS_SQS_SECRET_KEY_FILE` | | the key SNS signs those sends with |
@@ -145,6 +146,8 @@ struct sns_node_options {
     std::string _static_keys_file;
     std::string _signing_key_file;
     std::string _signing_cert_file;
+    /// Days a shared signing key signs before the next; 0 never rotates.
+    std::uint64_t _signing_key_rotate_days = 0;
     std::string _http_ca;
     std::string _sqs_endpoint;
     std::string _sqs_access_key_id;
@@ -484,6 +487,20 @@ template<typename Get>
     o._signing_cert_file = get_or("SNS_SIGNING_CERT_FILE", "");
     if (o._signing_key_file.empty() != o._signing_cert_file.empty()) {
         return std::string("SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE go together");
+    }
+    if (const auto v = get("SNS_SIGNING_KEY_ROTATE_DAYS")) {
+        // The topic state keeps the newest keys only: a week apart, the
+        // ones it keeps cover the keyring's 24-day overlap.
+        const auto n = parse_u64(*v);
+        if (!n || (*n != 0 && (*n < 7 || *n > 3650))) {
+            return std::string("SNS_SIGNING_KEY_ROTATE_DAYS must be 0 or from 7 to 3650");
+        }
+        if (*n != 0 && !o._signing_key_file.empty()) {
+            return std::string(
+                "SNS_SIGNING_KEY_ROTATE_DAYS rotates the shared key; it does not go with "
+                "SNS_SIGNING_KEY_FILE");
+        }
+        o._signing_key_rotate_days = *n;
     }
     o._http_ca = get_or("SNS_HTTP_CA", "");
 

@@ -398,7 +398,8 @@ auto serve(char* program_name) -> int {
         service.attach(front_end);
         front_end.set_public_route(
             s::chain_routes({s::certificate_route(keyring),
-                             s::subscription_link_route(service, opt._region, opt._partition)}));
+                             s::subscription_link_route(service, opt._region, opt._partition),
+                             s::unsubscribe_link_route(service, opt._region, opt._partition)}));
         handler = std::make_unique<s::sns_http_handler<front_end_t>>(front_end);
 
         runner.start();

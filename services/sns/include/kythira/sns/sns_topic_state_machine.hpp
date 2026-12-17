@@ -162,9 +162,34 @@ struct subscription_record {
     std::string _token{};
     std::int64_t _token_expires_ms = 0;
     std::int64_t _created_ms = 0;
+    /// `ConfirmSubscription`'s `AuthenticateOnUnsubscribe`: with it, only
+    /// a signed, authorized caller unsubscribes; without it the
+    /// `UnsubscribeURL` a notification carries works unsigned, as on SNS.
+    bool _authenticate_on_unsubscribe = false;
 
     friend auto operator==(const subscription_record&, const subscription_record&)
         -> bool = default;
+};
+
+/// A message-signing key every front end and delivery node shares
+/// (Requirement 7.3, `sns_signing_share.hpp`): its id, when it was added,
+/// and the key and certificate PEM sealed under a key derived from the
+/// forward secret. The state never holds the private key in the clear.
+struct shared_signing_key {
+    std::string _id{};
+    std::int64_t _added_ms = 0;
+    std::vector<std::byte> _sealed{};
+
+    friend auto operator==(const shared_signing_key&, const shared_signing_key&) -> bool = default;
+};
+
+/// The shared signing keys, oldest first, and how many were ever added
+/// (what `add_signing_key_command` expects).
+struct signing_key_list {
+    std::uint64_t _adds = 0;
+    std::vector<shared_signing_key> _keys{};
+
+    friend auto operator==(const signing_key_list&, const signing_key_list&) -> bool = default;
 };
 
 struct partition_state {
@@ -339,6 +364,9 @@ struct confirm_subscription_command {
     std::string _name{};
     std::string _token{};
     std::int64_t _now_ms = 0;
+    /// Recorded on the subscription; encoded last, so an entry written
+    /// before it was added decodes as false.
+    bool _authenticate_on_unsubscribe = false;
 };
 
 /// `Unsubscribe`. Also drops the subscription's cursors and retry state.
@@ -466,13 +494,26 @@ struct layer_membership_command {
     std::vector<std::byte> _command{};
 };
 
+/// Adds a shared signing key, making it the one new signatures use. Refused
+/// (`stale`) unless `_expect_adds` is the number of keys ever added, so two
+/// nodes that each found no key commit one key between them, and a
+/// rotation races no other. Only the newest `k_max_signing_keys` are kept.
+struct add_signing_key_command {
+    std::uint64_t _expect_adds = 0;
+    shared_signing_key _key{};
+};
+
+/// The shared signing keys a topic state keeps: the current one and the
+/// ones still inside their overlap.
+inline constexpr std::size_t k_max_signing_keys = 5;
+
 using topic_command =
     std::variant<create_topic_command, delete_topic_command, set_topic_attribute_command,
                  tag_topic_command, subscribe_command, confirm_subscription_command,
                  unsubscribe_command, set_subscription_attribute_command, publish_command,
                  acquire_lease_command, renew_lease_command, release_lease_command,
                  commit_delivery_command, trim_log_command, start_replay_command,
-                 finish_replay_command, layer_membership_command>;
+                 finish_replay_command, layer_membership_command, add_signing_key_command>;
 
 namespace detail {
 
@@ -513,6 +554,7 @@ inline auto put(codec::writer& w, const subscribe_command& c) -> void {
 }
 inline auto put(codec::writer& w, const confirm_subscription_command& c) -> void {
     w.str(c._account).str(c._name).str(c._token).i64(c._now_ms);
+    w.boolean(c._authenticate_on_unsubscribe);
 }
 inline auto put(codec::writer& w, const unsubscribe_command& c) -> void {
     w.u64(c._subscription_id);
@@ -572,6 +614,9 @@ inline auto put(codec::writer& w, const finish_replay_command& c) -> void {
 }
 inline auto put(codec::writer& w, const layer_membership_command& c) -> void {
     w.bytes(c._command);
+}
+inline auto put(codec::writer& w, const add_signing_key_command& c) -> void {
+    w.u64(c._expect_adds).str(c._key._id).i64(c._key._added_ms).bytes(c._key._sealed);
 }
 
 }  // namespace detail
@@ -656,6 +701,9 @@ inline constexpr std::uint8_t k_command_version = 1;
             c._name = r.str();
             c._token = r.str();
             c._now_ms = r.i64();
+            if (r.remaining() > 0) {
+                c._authenticate_on_unsubscribe = r.boolean();
+            }
             out = std::move(c);
             break;
         }
@@ -785,6 +833,15 @@ inline constexpr std::uint8_t k_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 17: {
+            add_signing_key_command c;
+            c._expect_adds = r.u64();
+            c._key._id = r.str();
+            c._key._added_ms = r.i64();
+            c._key._sealed = r.bytes();
+            out = std::move(c);
+            break;
+        }
         default:
             throw sns_codec_error("sns codec: unknown command kind");
     }
@@ -811,9 +868,11 @@ enum class apply_status : std::uint8_t {
     lease_held,
     /// The token is not the partition's current lease token.
     lease_lost,
+    /// The state moved since the command was made (a signing key was
+    /// added meanwhile); read again and retry.
+    stale,
 };
-inline constexpr std::uint8_t k_max_apply_status =
-    static_cast<std::uint8_t>(apply_status::lease_lost);
+inline constexpr std::uint8_t k_max_apply_status = static_cast<std::uint8_t>(apply_status::stale);
 
 enum class publish_status : std::uint8_t {
     ok = 0,
@@ -961,6 +1020,7 @@ public:
         _retries = std::move(incoming._retries);
         _replays = std::move(incoming._replays);
         _members = std::move(incoming._members);
+        _signing_keys = std::move(incoming._signing_keys);
         _last_applied_index = index;
         // A publish log the snapshot does not know (a topic first published
         // to after it, written before a crash) goes; the log replays it.
@@ -1105,6 +1165,9 @@ public:
         return _members.members();
     }
 
+    /// The shared signing keys, oldest first.
+    [[nodiscard]] auto signing_keys() const -> const signing_key_list& { return _signing_keys; }
+
     [[nodiscard]] auto find_dedup(std::uint64_t topic_id, std::string_view dedup_id) const
         -> const dedup_record* {
         const auto it = _dedup.find(std::pair{topic_id, std::string(dedup_id)});
@@ -1120,9 +1183,10 @@ public:
 
     // ---- snapshot codec ---------------------------------------------------
 
-    /// 2 adds replays, 3 the delivery layer's member list; older
-    /// snapshots (without them) still restore.
-    static constexpr std::uint8_t snapshot_version = 3;
+    /// 2 adds replays, 3 the delivery layer's member list, 4 the shared
+    /// signing keys and `AuthenticateOnUnsubscribe`; older snapshots
+    /// (without them) still restore.
+    static constexpr std::uint8_t snapshot_version = 4;
 
     [[nodiscard]] auto serialize() const -> std::vector<std::byte> {
         codec::writer w;
@@ -1139,7 +1203,7 @@ public:
         for (const auto& [key, s] : _subscriptions) {
             w.u64(s._id).u64(s._topic_id).str(s._protocol).str(s._endpoint).str(s._owner);
             w.strings(s._attributes).boolean(s._confirmed).str(s._token).i64(s._token_expires_ms);
-            w.i64(s._created_ms);
+            w.i64(s._created_ms).boolean(s._authenticate_on_unsubscribe);
         }
         w.u32(static_cast<std::uint32_t>(_partitions.size()));
         for (const auto& [key, p] : _partitions) {
@@ -1180,6 +1244,10 @@ public:
         }
         const auto members = layers::layer_membership_core::to_bytes(_members.to_json());
         w.bytes(members);
+        w.u64(_signing_keys._adds).u32(static_cast<std::uint32_t>(_signing_keys._keys.size()));
+        for (const auto& k : _signing_keys._keys) {
+            w.str(k._id).i64(k._added_ms).bytes(k._sealed);
+        }
         return w.take();
     }
 
@@ -1225,6 +1293,9 @@ private:
             s._token = r.str();
             s._token_expires_ms = r.i64();
             s._created_ms = r.i64();
+            if (version >= 4) {
+                s._authenticate_on_unsubscribe = r.boolean();
+            }
             _subscription_index[s._id] = s._topic_id;
             _subscriptions.insert_or_assign(std::pair{s._topic_id, s._id}, std::move(s));
         }
@@ -1300,6 +1371,17 @@ private:
                     reinterpret_cast<const char*>(members.data()), members.size())));
             } catch (const std::exception& e) {
                 throw sns_codec_error(std::string("sns codec: bad member list: ") + e.what());
+            }
+        }
+        if (version >= 4) {
+            _signing_keys._adds = r.u64();
+            n = r.count(16);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                shared_signing_key k;
+                k._id = r.str();
+                k._added_ms = r.i64();
+                k._sealed = r.bytes();
+                _signing_keys._keys.push_back(std::move(k));
             }
         }
         r.expect_end("snapshot");
@@ -1475,6 +1557,7 @@ private:
             auto& s = it->second;
             if (!s._confirmed && s._token == c._token && c._now_ms < s._token_expires_ms) {
                 s._confirmed = true;
+                s._authenticate_on_unsubscribe = c._authenticate_on_unsubscribe;
                 s._token.clear();
                 s._token_expires_ms = 0;
                 return {._id = s._id};
@@ -1783,6 +1866,25 @@ private:
         return {};
     }
 
+    auto apply_one(const add_signing_key_command& c) -> apply_result {
+        if (c._expect_adds != _signing_keys._adds) {
+            return refuse(apply_status::stale);
+        }
+        if (c._key._id.empty() || c._key._sealed.empty()) {
+            return refuse(apply_status::invalid_parameter, "signing key");
+        }
+        for (const auto& k : _signing_keys._keys) {
+            if (k._id == c._key._id) {
+                return refuse(apply_status::invalid_parameter, "signing key id in use");
+            }
+        }
+        _signing_keys._keys.push_back(c._key);
+        if (_signing_keys._keys.size() > k_max_signing_keys) {
+            _signing_keys._keys.erase(_signing_keys._keys.begin());
+        }
+        return {._id = ++_signing_keys._adds};
+    }
+
     auto apply_one(const finish_replay_command& c) -> apply_result {
         if (!holds(c._partition, c._owner, c._token)) {
             return refuse(apply_status::lease_lost);
@@ -1846,6 +1948,7 @@ private:
     std::map<retry_key, retry_record> _retries;
     std::map<cursor_key, replay_record> _replays;
     layers::layer_membership_core _members;
+    signing_key_list _signing_keys;
 };
 
 }  // namespace kythira::sns

@@ -79,6 +79,7 @@
 #include <kythira/sns/sns_remote_store.hpp>
 #include <kythira/sns/sns_service.hpp>
 #include <kythira/sns/sns_signing.hpp>
+#include <kythira/sns/sns_signing_share.hpp>
 #include <kythira/sns/sns_targets.hpp>
 #include <kythira/sns/sns_topic_state_machine.hpp>
 #include <kythira/sns/sns_transports.hpp>
@@ -420,17 +421,23 @@ public:
                     "commands to the leader and fetch segments signed with it");
             }
             // A front end serves the certificate that delivery signs with:
-            // apart, or on more than one node, they must share the key.
+            // apart, or on more than one node, they must share the key, from
+            // a file or sealed in the topic state under the forward secret.
             const bool signs_or_serves =
                 _opt.has(layers::role::front_end) || _opt.has(layers::role::delivery);
             const bool all_here = _opt.has(layers::role::front_end) &&
                                   _opt.has(layers::role::delivery) && _opt.has(layers::role::data);
             if ((_cluster_opt._voters.size() > 1 || (signs_or_serves && !all_here)) &&
-                _opt._signing_key_file.empty()) {
+                _opt._signing_key_file.empty() && _opt._forward_secret.empty()) {
                 return std::string(
-                    "SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE are required with more than "
-                    "one node: every node must sign with the key whose certificate any of them "
-                    "serves");
+                    "SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE, or SNS_FORWARD_SECRET to "
+                    "share a key through the topic state, are required with more than one node: "
+                    "every node must sign with the key whose certificate any of them serves");
+            }
+            if (_opt._signing_key_rotate_days != 0 && _opt._forward_secret.empty()) {
+                return std::string(
+                    "SNS_SIGNING_KEY_ROTATE_DAYS rotates the key shared under "
+                    "SNS_FORWARD_SECRET, which is not set");
             }
             if (_opt._capacity._enabled) {
                 const layers::layer_capacity_policy<> policy{
@@ -576,6 +583,8 @@ public:
     /// The listener stops first, then delivery releases its leases while
     /// the group still runs, so another node takes the partitions at once.
     void drain() override {
+        // Nothing starts delivery again behind the drain.
+        stop_key_sync();
         if (_capacity) {
             // No machine is added or removed while this node goes.
             _capacity->stop();
@@ -615,6 +624,7 @@ public:
         _runner.reset();
         _membership.reset();
         _worker.reset();
+        _key_sync.reset();
         _keyring.reset();
         _store.reset();
         _remote.reset();
@@ -658,6 +668,12 @@ public:
         if (_membership) {
             out.push_back({"membership_reports", static_cast<double>(_membership->reports()), {}});
         }
+        if (_key_sync) {
+            out.push_back(
+                {"signing_keys_committed", static_cast<double>(_keys_committed.load()), {}});
+            out.push_back(
+                {"signing_keys_unopened", static_cast<double>(_keys_unopened.load()), {}});
+        }
         if (_capacity) {
             out.push_back({"capacity_rounds", static_cast<double>(_capacity->rounds()), {}});
         }
@@ -691,6 +707,14 @@ private:
     /// The largest segment the store writes, and so the largest body a peer
     /// fetch answers.
     static constexpr std::uint64_t k_max_segment_body = std::uint64_t{64} * 1024 * 1024;
+    static constexpr std::int64_t k_day_ms = std::int64_t{24} * 60 * 60 * 1000;
+    /// How often a node reads the shared signing keys once it has one; a
+    /// rotated key starts signing a minute after it is added
+    /// (`signing_share_config::_activation_ms`), well after every node read
+    /// it.
+    static constexpr std::chrono::milliseconds k_key_sync_interval{10'000};
+    /// How often a node without a key tries again.
+    static constexpr std::chrono::milliseconds k_key_retry_interval{200};
     /// How long a data node lets a remote read wait for its replica to
     /// reach the index the caller has seen.
     static constexpr std::chrono::milliseconds k_read_wait{2000};
@@ -815,10 +839,26 @@ private:
         kc._cert_base_url = endpoint;
         _keyring = std::make_unique<sns::signing_keyring>(kc);
         const auto now_ms = sns::service_detail::system_now_ms();
-        _keyring->add(_signing_key ? *_signing_key
-                                   : sns::signing_key::generate("sns." + _opt._region + ".kythira",
-                                                                now_ms / 1000),
-                      now_ms);
+        const auto common_name = "sns." + _opt._region + ".kythira";
+        if (_signing_key) {
+            _keyring->add(*_signing_key, now_ms);
+        } else if (_opt._forward_secret.empty()) {
+            // A node alone: its own key, new each start.
+            _keyring->add(sns::signing_key::generate(common_name, now_ms / 1000), now_ms);
+        } else {
+            // One key for every node, sealed in the topic state; delivery
+            // starts once it is here (`start_key_sync`).
+            _key_sync = std::make_unique<sns::signing_key_sync>(
+                *_keyring,
+                sns::signing_share_config{
+                    ._secret = _opt._forward_secret,
+                    ._common_name = common_name,
+                    ._rotate_ms =
+                        static_cast<std::int64_t>(_opt._signing_key_rotate_days) * k_day_ms},
+                [this] { return delivery().signing_keys(); },
+                [this](const sns::topic_command& c) { return delivery().submit(c); },
+                [] { return sns::service_detail::system_now_ms(); });
+        }
 
         if (_opt.has(layers::role::delivery)) {
             _delivery_config._owner = kythira::host_node_id_text(_self);
@@ -866,7 +906,8 @@ private:
         _service->attach(*_front_end);
         _front_end->set_public_route(sns::chain_routes(
             {sns::certificate_route(*_keyring),
-             sns::subscription_link_route(*_service, _opt._region, _opt._partition)}));
+             sns::subscription_link_route(*_service, _opt._region, _opt._partition),
+             sns::unsubscribe_link_route(*_service, _opt._region, _opt._partition)}));
     }
 
     void send_confirmation(const sns::topic_record& t, const sns::subscription_record& s) {
@@ -948,8 +989,49 @@ private:
                 sns::internal_route_guard(_opt._identity_cluster, _opt._forward_secret)));
         }
         _handler.store(_handler_owner.get(), std::memory_order_release);
-        if (_runner) {
+        if (_key_sync) {
+            start_key_sync();
+        } else if (_runner) {
             _runner->start();
+        }
+    }
+
+    /// Keeps the keyring in line with the shared keys: quickly until the
+    /// first is here (then delivery starts), then every
+    /// `k_key_sync_interval` for rotations.
+    void start_key_sync() {
+        _key_syncing.store(true, std::memory_order_release);
+        _key_thread = std::thread([this] {
+            bool started = false;
+            while (_key_syncing.load(std::memory_order_acquire)) {
+                bool have = false;
+                try {
+                    have = _key_sync->step();
+                    _keys_committed.store(_key_sync->committed());
+                    _keys_unopened.store(_key_sync->unopened());
+                } catch (const std::exception& e) {
+                    std::cerr << "sns: signing key sync failed: " << e.what() << std::endl;
+                }
+                if (have && !started) {
+                    started = true;
+                    if (_runner) {
+                        _runner->start();
+                    }
+                }
+                const auto wait = have ? k_key_sync_interval : k_key_retry_interval;
+                const auto until = std::chrono::steady_clock::now() + wait;
+                while (_key_syncing.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+        });
+    }
+
+    void stop_key_sync() {
+        _key_syncing.store(false, std::memory_order_release);
+        if (_key_thread.joinable()) {
+            _key_thread.join();
         }
     }
 
@@ -993,6 +1075,13 @@ private:
     /// delivery role.
     std::unique_ptr<sns::confirmation_handoff> _handoff;
     std::unique_ptr<sns::signing_keyring> _keyring;
+    /// The shared signing key's sync, without SNS_SIGNING_KEY_FILE and
+    /// with a forward secret, and its thread.
+    std::unique_ptr<sns::signing_key_sync> _key_sync;
+    std::atomic<bool> _key_syncing{false};
+    std::thread _key_thread;
+    std::atomic<std::uint64_t> _keys_committed{0};
+    std::atomic<std::uint64_t> _keys_unopened{0};
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;
     std::unique_ptr<sns::delivery_membership> _membership;

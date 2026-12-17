@@ -190,6 +190,8 @@ BOOST_AUTO_TEST_CASE(every_command_round_trips) {
         s::finish_replay_command{
             ._partition = {7, 1, 0}, ._owner = "w", ._token = 3, ._subscription_id = 5},
         s::layer_membership_command{._command = bytes_of(R"({"op":"leave","id":"7"})")},
+        s::add_signing_key_command{
+            ._expect_adds = 2, ._key = {._id = "k", ._added_ms = 4, ._sealed = bytes_of("sealed")}},
     };
     BOOST_TEST(all.size() == std::variant_size_v<s::topic_command>);
     for (const auto& c : all) {
@@ -197,8 +199,13 @@ BOOST_AUTO_TEST_CASE(every_command_round_trips) {
         const auto back = s::decode_command(bytes);
         BOOST_TEST(back.index() == c.index());
         BOOST_TEST(s::encode_command(back) == bytes);
-        // Every proper prefix is refused, never misread.
-        for (std::size_t n = 0; n < bytes.size(); ++n) {
+        // Every proper prefix is refused, never misread; except that a
+        // confirmation without its last byte is one written before
+        // AuthenticateOnUnsubscribe was recorded.
+        const auto readable = std::holds_alternative<s::confirm_subscription_command>(c)
+                                  ? bytes.size() - 1
+                                  : bytes.size();
+        for (std::size_t n = 0; n < readable; ++n) {
             BOOST_CHECK_THROW((void)s::decode_command(std::span(bytes.data(), n)),
                               s::sns_codec_error);
         }
@@ -1124,16 +1131,107 @@ BOOST_AUTO_TEST_CASE(the_delivery_layers_member_list_is_replicated_and_snapshott
     restored.restore_from_snapshot(r._sm->get_state(), r._index);
     BOOST_TEST_REQUIRE(restored.layer_members().size() == 1U);
     BOOST_TEST((restored.layer_members()[0] == r._sm->layer_members()[0]));
-    BOOST_TEST((r._sm->get_state()[0] == std::byte{3}));
+    BOOST_TEST((r._sm->get_state()[0] == std::byte{4}));
 
-    // A version 2 snapshot (no list) still restores: drop the list's
-    // bytes and the version byte says 2.
+    // A version 2 snapshot (no list, no signing keys) still restores: drop
+    // the list's bytes and the empty key list's 12, and the version byte
+    // says 2.
     auto v2 = sm_type{}.get_state();
     const auto empty_list =
         L::layer_membership_core::to_bytes(L::layer_membership_core{}.to_json());
-    v2.resize(v2.size() - empty_list.size() - 4);
+    v2.resize(v2.size() - empty_list.size() - 4 - 12);
     v2[0] = std::byte{2};
     sm_type old;
     old.restore_from_snapshot(v2, 1);
     BOOST_TEST(old.layer_members().empty());
+}
+
+BOOST_AUTO_TEST_CASE(shared_signing_keys_go_in_one_at_a_time_and_are_snapshotted) {
+    // Task 9, Requirement 7.3: the sealed keys every node signs with.
+    replica r;
+    const auto key = [](std::string id, std::int64_t at) {
+        return s::shared_signing_key{
+            ._id = std::move(id), ._added_ms = at, ._sealed = bytes_of("sealed")};
+    };
+    BOOST_TEST(r.run(s::add_signing_key_command{._expect_adds = 0, ._key = key("a", 10)})._id ==
+               1U);
+    // A second node that also found none is refused: it reads "a" back.
+    BOOST_TEST(r.run(s::add_signing_key_command{._expect_adds = 0, ._key = key("b", 11)})._status ==
+               s::apply_status::stale);
+    BOOST_TEST(r.run(s::add_signing_key_command{._expect_adds = 1, ._key = key("a", 12)})._status ==
+               s::apply_status::invalid_parameter);
+    BOOST_TEST(r.run(s::add_signing_key_command{._expect_adds = 1, ._key = {}})._status ==
+               s::apply_status::invalid_parameter);
+    for (std::uint64_t i = 1; i <= s::k_max_signing_keys; ++i) {
+        BOOST_TEST(r.run(s::add_signing_key_command{
+                             ._expect_adds = i,
+                             ._key = key("k" + std::to_string(i), static_cast<std::int64_t>(i))})
+                       ._status == s::apply_status::ok);
+    }
+    // The oldest went; the newest is last.
+    const auto& list = r._sm->signing_keys();
+    BOOST_TEST(list._adds == s::k_max_signing_keys + 1);
+    BOOST_TEST_REQUIRE(list._keys.size() == s::k_max_signing_keys);
+    BOOST_TEST(list._keys.front()._id == "k1");
+    BOOST_TEST(list._keys.back()._id == "k" + std::to_string(s::k_max_signing_keys));
+
+    const s::topic_command c = s::add_signing_key_command{._expect_adds = 3, ._key = key("z", 9)};
+    const auto back = s::decode_command(s::encode_command(c));
+    BOOST_TEST((std::get<s::add_signing_key_command>(back)._key ==
+                std::get<s::add_signing_key_command>(c)._key));
+    sm_type restored;
+    restored.restore_from_snapshot(r._sm->get_state(), r._index);
+    BOOST_TEST((restored.signing_keys() == list));
+}
+
+BOOST_AUTO_TEST_CASE(authenticate_on_unsubscribe_is_recorded_at_confirmation) {
+    // Task 9: an UnsubscribeURL works unsigned unless the subscription was
+    // confirmed with AuthenticateOnUnsubscribe.
+    replica r;
+    BOOST_TEST(r.run(create("orders"))._status == s::apply_status::ok);
+    std::vector<std::uint64_t> ids;
+    for (const auto* token : {"t1", "t2"}) {
+        s::subscribe_command sub;
+        sub._account = account;
+        sub._name = "orders";
+        sub._protocol = "http";
+        sub._endpoint = std::string("http://e/") + token;
+        sub._owner = account;
+        sub._needs_confirmation = true;
+        sub._token = token;
+        sub._now_ms = 1000;
+        ids.push_back(r.run(sub)._id);
+    }
+    s::confirm_subscription_command confirm;
+    confirm._account = account;
+    confirm._name = "orders";
+    confirm._token = "t1";
+    confirm._now_ms = 2000;
+    confirm._authenticate_on_unsubscribe = true;
+    BOOST_TEST(r.run(confirm)._id == ids[0]);
+    // An entry written before the flag existed (no trailing byte) decodes
+    // as false.
+    confirm._token = "t2";
+    confirm._authenticate_on_unsubscribe = true;
+    auto old = s::encode_command(confirm);
+    old.pop_back();
+    BOOST_TEST(!std::get<s::confirm_subscription_command>(s::decode_command(old))
+                    ._authenticate_on_unsubscribe);
+    BOOST_TEST(s::decode_result(r._sm->apply(old, ++r._index))._id == ids[1]);
+
+    const auto flag = [](const sm_type& sm, std::uint64_t id) {
+        for (const auto& sub : sm.subscriptions_of(sm.find_topic(account, "orders")->_id)) {
+            if (sub->_id == id) {
+                return sub->_authenticate_on_unsubscribe;
+            }
+        }
+        BOOST_FAIL("no subscription");
+        return false;
+    };
+    BOOST_TEST(flag(*r._sm, ids[0]));
+    BOOST_TEST(!flag(*r._sm, ids[1]));
+    sm_type restored;
+    restored.restore_from_snapshot(r._sm->get_state(), r._index);
+    BOOST_TEST(flag(restored, ids[0]));
+    BOOST_TEST(!flag(restored, ids[1]));
 }
