@@ -9311,7 +9311,19 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
             return;
         }
 
-        next_idx = _next_index[target];
+        // A follower a configuration change removed after
+        // replicate_to_followers() listed it (its C_new applied between that
+        // list and this send) is not sent to. `_next_index[target]` here
+        // used to put it back with next index 0, which nothing prunes again:
+        // prev_log_index wrapped, every later round took it for a follower
+        // behind the log and tried a snapshot, and a memory group with none
+        // logged "No snapshot available to send" on every 2 ms tick for the
+        // rest of the term (Redis layer-paths podman run 49713324493).
+        const auto tracked = _next_index.find(target);
+        if (tracked == _next_index.end()) {
+            return;
+        }
+        next_idx = tracked->second;
         auto last_log_idx = get_last_log_index();
 
         prev_log_index = next_idx - 1;
