@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1335,6 +1336,63 @@ BOOST_AUTO_TEST_CASE(a_job_moves_between_a_front_end_and_a_migration_node,
     BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
     BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= static_cast<unsigned long>(k_keys),
                done);
+}
+
+// redis-migration-tooling task 11c: one CLIENT PAUSE holds clients on every
+// gateway, the node without a catalog replica included; UNPAUSE anywhere
+// lifts it, and a pause also ends by itself at its deadline.
+BOOST_AUTO_TEST_CASE(client_pause_holds_clients_on_every_gateway, *boost::unit_test::timeout(240)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    auto two = admin(c, 2);
+    BOOST_REQUIRE_EQUAL(one->call({"SET", "p", "before"}), "+OK\r\n");
+    // Clients may not pause; bad arguments answer as Redis does.
+    resp_client farm3(c.port(3));
+    BOOST_REQUIRE_EQUAL(farm3.call({"AUTH", "farm", "farm-secret"}), "+OK\r\n");
+    BOOST_TEST(farm3.call({"CLIENT", "PAUSE", "1000"}).rfind("-NOPERM", 0) == 0);
+    BOOST_TEST(one->call({"CLIENT", "PAUSE", "x"}) ==
+               "-ERR timeout is not an integer or out of range\r\n");
+    BOOST_TEST(one->call({"CLIENT", "PAUSE", "-1"}) == "-ERR timeout is negative\r\n");
+    BOOST_TEST(one->call({"CLIENT", "PAUSE", "10", "SOME"}) == "-ERR syntax error\r\n");
+
+    // Node 4 joined later and holds no catalog replica: it learns of the
+    // pause through the writer's refresh, like the others.
+    for (node_id_t id = 1; id <= k_nodes; ++id) {
+        BOOST_REQUIRE_EQUAL(one->call({"CLIENT", "PAUSE", "60000", "WRITE"}), "+OK\r\n");
+        resp_client farm(c.port(id));
+        BOOST_REQUIRE_EQUAL(farm.call({"AUTH", "farm", "farm-secret"}), "+OK\r\n");
+        // Reads and PING go on under a WRITE pause (node 4 owns no shard,
+        // so a read there answers whatever it answers, at once).
+        if (id != k_nodes) {
+            BOOST_TEST(farm.call({"GET", "p"}) == bulk("before"), "node " << id);
+        }
+        BOOST_TEST(farm.call({"PING"}) == "+PONG\r\n");
+        // A write is held: no answer, not an error.
+        auto held = std::async(std::launch::async, [&farm, id] {
+            return farm.call({"SET", "p-" + std::to_string(id), "node-" + std::to_string(id)});
+        });
+        BOOST_TEST((held.wait_for(400ms) == std::future_status::timeout), "node " << id);
+        // UNPAUSE on another gateway frees it at once.
+        BOOST_REQUIRE_EQUAL(two->call({"CLIENT", "UNPAUSE"}), "+OK\r\n");
+        BOOST_REQUIRE((held.wait_for(5s) == std::future_status::ready));
+        const auto reply = held.get();
+        if (id != k_nodes) {
+            BOOST_TEST(reply == "+OK\r\n", "node " << id);
+        }
+    }
+    BOOST_TEST(one->call({"GET", "p-3"}) == bulk("node-3"));
+
+    // ALL holds reads too, and lapses by itself at the deadline.
+    BOOST_REQUIRE_EQUAL(one->call({"CLIENT", "PAUSE", "1500", "ALL"}), "+OK\r\n");
+    {
+        resp_client farm(c.port(3));
+        BOOST_REQUIRE_EQUAL(farm.call({"AUTH", "farm", "farm-secret"}), "+OK\r\n");
+        const auto start = std::chrono::steady_clock::now();
+        BOOST_TEST(farm.call({"GET", "p-3"}) == bulk("node-3"));
+        BOOST_TEST((std::chrono::steady_clock::now() - start >= 700ms));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
