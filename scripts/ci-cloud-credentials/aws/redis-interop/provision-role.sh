@@ -6,13 +6,19 @@
 # (.kiro/specs/redis-general-data-types/ Requirement 25.2): trusted only by
 # GitHub's OIDC provider for jobs that declare the `redis-aws-interop`
 # environment, with policy.json's permissions (ElastiCache Serverless,
-# MemoryDB, one runner instance, a bucket, all named kyt-ri-*). It is a role
+# MemoryDB, one runner instance, a bucket, all named kyt-ri-*). The
+# migration bundle (.github/workflows/redis-migration-interop.yml,
+# .kiro/specs/redis-migration-tooling/ Requirement 14.2) assumes it too:
+# its resources are named kyt-ri-mig-*, and its snapshot, bucket-policy
+# and MemoryDB IAM-auth permissions are in policy.json, so an existing
+# role needs this script run again before its first run. It is a role
 # of its own, not a bundle of the real-cloud-tests role, whose inline policy
 # is within a few characters of IAM's 10,240-character limit.
 #
 # Run locally, once, with IAM-admin credentials. Then:
 #   gh variable set AWS_REDIS_INTEROP_ROLE_ARN --body <the ARN printed>
 #   gh variable set REDIS_AWS_INTEROP_ENABLED --body true
+#   gh variable set REDIS_MIGRATION_INTEROP_ENABLED --body true   (migration bundle)
 # and create the `redis-aws-interop` environment with Clark as its required
 # reviewer, so that every run waits for his approval.
 #
