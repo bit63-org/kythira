@@ -9,9 +9,9 @@
 /// this file connects it to TCP/TLS, the environment, the checkpoint file
 /// and the terminal.
 ///
-/// Exit status: 0 done, 4 done with refused keys (listed), 3 stopped by a
-/// signal (run the same command again to resume), 2 a usage error, 1 a
-/// failure.
+/// Exit status: 0 done, 4 done with refused keys (listed) or, for a
+/// verification, with differences (listed), 3 stopped by a signal (run the
+/// same command again to resume), 2 a usage error, 1 a failure.
 
 #include <kythira/redis/redis_endpoint_tls.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
@@ -51,14 +51,23 @@ constexpr const char* k_usage = R"(usage:
   kythira-redis-migrate import <file.rdb> TO <endpoint> [endpoint options]
                              [DB n] [RATE keys/s] [ON-CONFLICT replace|skip]
                              [CHECKPOINT file]
+  kythira-redis-migrate export <file.rdb> FROM <endpoint> [endpoint options]
+                             [DB n|ALL] [MATCH pattern] [COUNT n] [RATE keys/s]
+                             [VERSION 10|11|12|80] [CHECKPOINT file]
+  kythira-redis-migrate verify FROM <endpoint> [endpoint options]
+                             TO <endpoint> [endpoint options]
+                             [DB n] [MATCH pattern] [COUNT n] [RATE keys/s]
+                             [SAMPLE n|FULL] [TOLERANCE ms] [LIMIT n]
 
 An endpoint is host:port, redis://[user@]host:port or rediss://[user@]host:port.
 Endpoint options: USER name, PASSWORD-FILE path, PASSWORD-ENV KYTHIRA_MIGRATE_<NAME>,
 IAM elasticache|elasticache-serverless|memorydb <region> <name>, TLS, INSECURE,
 CACERT file, CERT file, KEY file.
 
-Run the same command with the same CHECKPOINT file again to resume.
-Exit status: 0 done, 4 done with refused keys, 3 stopped, 2 usage, 1 failed.
+Run the same command with the same CHECKPOINT file again to resume (an
+export starts over). A verification compares TO with FROM, the reference.
+Exit status: 0 done, 4 done with refused keys or differences, 3 stopped,
+2 usage, 1 failed.
 )";
 
 auto getenv_of(const std::string& name) -> std::optional<std::string> {
@@ -225,6 +234,9 @@ auto main(int argc, char** argv) -> int {
     for (const auto& r : result._refusals) {
         std::cout << "refused " << r << "\n";
     }
+    for (const auto& d : result._differences) {
+        std::cout << "difference " << d << "\n";
+    }
     if (!result._error.empty()) {
         std::cerr << "ERR " << result._error << "\n";
         return 1;
@@ -235,5 +247,6 @@ auto main(int argc, char** argv) -> int {
                                   : "; run the same command again to resume"));
         return 3;
     }
-    return result._checkpoint._counts.contains("keys-refused") ? 4 : 0;
+    const auto& counts = result._checkpoint._counts;
+    return counts.contains("keys-refused") || counts.contains("differences") ? 4 : 0;
 }

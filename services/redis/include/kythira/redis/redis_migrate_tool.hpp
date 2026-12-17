@@ -16,6 +16,13 @@
 ///     kythira-redis-migrate import <file.rdb> TO <endpoint> [endpoint options]
 ///                                [DB n] [RATE keys/s] [ON-CONFLICT replace|skip]
 ///                                [CHECKPOINT file]
+///     kythira-redis-migrate export <file.rdb> FROM <endpoint> [endpoint options]
+///                                [DB n|ALL] [MATCH pattern] [COUNT n] [RATE keys/s]
+///                                [VERSION 10|11|12|80] [CHECKPOINT file]
+///     kythira-redis-migrate verify FROM <endpoint> [endpoint options]
+///                                TO <endpoint> [endpoint options]
+///                                [DB n] [MATCH pattern] [COUNT n] [RATE keys/s]
+///                                [SAMPLE n|FULL] [TOLERANCE ms] [LIMIT n]
 ///
 /// An endpoint is `host:port`, `redis://[user@]host:port` or
 /// `rediss://[user@]host:port`; its options are those of `KYTHIRA.MIGRATE`
@@ -36,6 +43,28 @@
 /// are refused by name. An import skips keys whose deadline has passed
 /// and gives the others an absolute deadline (`ABSTTL`).
 ///
+/// An export writes every database (`DB ALL`, the default; a cluster holds
+/// only database 0) of the source into an RDB file of `VERSION` (11 by
+/// default, which every pinned server loads), with the source's function
+/// libraries. A `DUMP` payload whose type the version holds is written as
+/// it came; others are decoded and re-encoded for the version, and a value
+/// the version cannot hold is refused by name. The file is written beside
+/// the destination as `<file>.partial` and renamed over it at the end, so
+/// a stopped export leaves no file and starts over when run again.
+///
+/// A verification compares the source (`FROM`, the reference) with the
+/// target (`TO`) as `KYTHIRA.MIGRATE VERIFY` does (redis_verify.hpp): it
+/// walks the target and reads each key on both sides, then walks the
+/// source and looks for its keys on the target. A key only the source
+/// holds is *missing*, one only the target holds is *extra*. It keeps no
+/// checkpoint: run it again.
+///
+/// Copies and imports also carry the function libraries: a copy moves
+/// them with `FUNCTION DUMP` and `FUNCTION RESTORE ... REPLACE` to every
+/// target primary, an import loads the file's with `FUNCTION LOAD
+/// REPLACE`; a side without functions (Redis before 7.0) counts them as
+/// `functions-refused`.
+///
 /// The checkpoint file (written with a rename, at most once a second and
 /// at the end) holds the job, every source primary's `SCAN` cursor, the
 /// keys an import has handled, and the counts. Run the same command with
@@ -47,8 +76,10 @@
 #include <kythira/redis/redis_endpoint_credentials.hpp>
 #include <kythira/redis/redis_psync.hpp>
 #include <kythira/redis/redis_rdb.hpp>
+#include <kythira/redis/redis_rdb_export.hpp>
 #include <kythira/redis/redis_rdb_file.hpp>
 #include <kythira/redis/redis_reply.hpp>
+#include <kythira/redis/redis_verify.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -60,6 +91,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -78,21 +110,31 @@ namespace kythira {
 enum class redis_migrate_kind : std::uint8_t {
     copy,
     import,
+    export_,
+    verify,
 };
 
 struct redis_migrate_args {
     redis_migrate_kind _kind = redis_migrate_kind::copy;
-    redis_replicaof_options _from;  ///< copy
-    std::string _file;              ///< import
-    redis_replicaof_options _to;
-    /// Copy: the source database (standalone source). Import: only the
-    /// file's database `n`.
+    redis_replicaof_options _from;  ///< copy, export, verify
+    std::string _file;              ///< import, export
+    redis_replicaof_options _to;    ///< copy, import, verify
+    /// Copy and verify: the source database (standalone source; 0 when
+    /// unset). Import: only the file's database `n`. Export: one database,
+    /// every one when unset.
     std::optional<std::int64_t> _db;
     std::string _match;
     std::uint64_t _count = 1000;
     std::uint64_t _rate = 0;
     bool _replace = true;
     std::string _checkpoint;
+    /// Export: the RDB version to write.
+    rdb_format _format{rdb_magic::redis, 11};
+    /// Verify: keys to check on each side (0: every key), the deadline
+    /// tolerance, and how many differences to name.
+    std::uint64_t _sample = 0;
+    std::uint64_t _tolerance_ms = 1000;
+    std::size_t _limit = 100;
 };
 
 namespace redis_migrate_detail {
@@ -115,8 +157,8 @@ namespace redis_migrate_detail {
     return v;
 }
 
-[[nodiscard]] inline auto endpoint_of(const std::string& text,
-                                      redis_replicaof_options& o) -> std::optional<std::string> {
+[[nodiscard]] inline auto endpoint_of(const std::string& text, redis_replicaof_options& o)
+    -> std::optional<std::string> {
     std::string error;
     if (redis_parse_endpoint_url(text, o, error)) {
         if (!error.empty()) {
@@ -143,35 +185,42 @@ namespace redis_migrate_detail {
     using namespace redis_migrate_detail;
     redis_migrate_args a;
     if (argv.empty()) {
-        return std::string("ERR name a command: copy or import");
+        return std::string("ERR name a command: copy, import, export or verify");
     }
     const auto cmd = upper(argv[0]);
     std::size_t i = 1;
     if (cmd == "COPY") {
         a._kind = redis_migrate_kind::copy;
-    } else if (cmd == "IMPORT") {
-        a._kind = redis_migrate_kind::import;
+    } else if (cmd == "VERIFY") {
+        a._kind = redis_migrate_kind::verify;
+    } else if (cmd == "IMPORT" || cmd == "EXPORT") {
+        a._kind = cmd == "IMPORT" ? redis_migrate_kind::import : redis_migrate_kind::export_;
         if (argv.size() < 2) {
-            return std::string("ERR import needs an RDB file");
+            return "ERR " + std::string(cmd == "IMPORT" ? "import" : "export") +
+                   " needs an RDB file";
         }
         a._file = argv[1];
         i = 2;
     } else {
-        return "ERR unknown command '" + argv[0] + "': copy or import";
+        return "ERR unknown command '" + argv[0] + "': copy, import, export or verify";
     }
+    const bool reads = a._kind != redis_migrate_kind::import;    // FROM
+    const bool writes = a._kind != redis_migrate_kind::export_;  // TO
+    const bool scans = reads;                                    // MATCH, COUNT
+    const bool lands = a._kind == redis_migrate_kind::copy || a._kind == redis_migrate_kind::import;
     redis_replicaof_options* side = nullptr;
     bool have_from = false;
     bool have_to = false;
     for (; i < argv.size(); ++i) {
         const auto opt = upper(argv[i]);
         const bool has_next = i + 1 < argv.size();
-        if (opt == "FROM" && has_next && a._kind == redis_migrate_kind::copy && !have_from) {
+        if (opt == "FROM" && has_next && reads && !have_from) {
             if (auto err = endpoint_of(argv[++i], a._from)) {
                 return *err;
             }
             side = &a._from;
             have_from = true;
-        } else if (opt == "TO" && has_next && !have_to) {
+        } else if (opt == "TO" && has_next && writes && !have_to) {
             if (auto err = endpoint_of(argv[++i], a._to)) {
                 return *err;
             }
@@ -183,15 +232,19 @@ namespace redis_migrate_detail {
                 "PASSWORD-FILE or PASSWORD-ENV");
         } else if (side != nullptr && redis_take_endpoint_option(opt, argv, i, *side)) {
             continue;  // an option of the endpoint before it
+        } else if (opt == "DB" && has_next && a._kind == redis_migrate_kind::export_ &&
+                   upper(argv[i + 1]) == "ALL") {
+            ++i;
+            a._db.reset();
         } else if (opt == "DB" && has_next) {
             auto n = number(argv[++i]);
             if (!n || *n > 15) {
                 return std::string("ERR DB must be 0 to 15");
             }
             a._db = static_cast<std::int64_t>(*n);
-        } else if (opt == "MATCH" && has_next && a._kind == redis_migrate_kind::copy) {
+        } else if (opt == "MATCH" && has_next && scans) {
             a._match = argv[++i];
-        } else if (opt == "COUNT" && has_next && a._kind == redis_migrate_kind::copy) {
+        } else if (opt == "COUNT" && has_next && scans) {
             auto n = number(argv[++i]);
             if (!n || *n == 0 || *n > 100000) {
                 return std::string("ERR COUNT must be 1 to 100000");
@@ -203,26 +256,52 @@ namespace redis_migrate_detail {
                 return std::string("ERR RATE must be keys per second");
             }
             a._rate = *n;
-        } else if (opt == "ON-CONFLICT" && has_next) {
+        } else if (opt == "ON-CONFLICT" && has_next && lands) {
             const auto v = upper(argv[++i]);
             if (v != "REPLACE" && v != "SKIP") {
                 return std::string("ERR ON-CONFLICT must be replace or skip");
             }
             a._replace = v == "REPLACE";
-        } else if (opt == "CHECKPOINT" && has_next) {
+        } else if (opt == "CHECKPOINT" && has_next && a._kind != redis_migrate_kind::verify) {
             a._checkpoint = argv[++i];
+        } else if (opt == "VERSION" && has_next && a._kind == redis_migrate_kind::export_) {
+            auto f = redis_rdb_export_format(argv[++i]);
+            if (!f) {
+                return std::string("ERR VERSION must be 10, 11, 12 or 80");
+            }
+            a._format = *f;
+        } else if (opt == "SAMPLE" && has_next && a._kind == redis_migrate_kind::verify) {
+            auto n = number(argv[++i]);
+            if (!n || *n == 0) {
+                return std::string("ERR SAMPLE must be a positive number of keys");
+            }
+            a._sample = *n;
+        } else if (opt == "FULL" && a._kind == redis_migrate_kind::verify) {
+            a._sample = 0;
+        } else if (opt == "TOLERANCE" && has_next && a._kind == redis_migrate_kind::verify) {
+            auto n = number(argv[++i]);
+            if (!n) {
+                return std::string("ERR TOLERANCE must be milliseconds");
+            }
+            a._tolerance_ms = *n;
+        } else if (opt == "LIMIT" && has_next && a._kind == redis_migrate_kind::verify) {
+            auto n = number(argv[++i]);
+            if (!n || *n > 100000) {
+                return std::string("ERR LIMIT must be 0 to 100000");
+            }
+            a._limit = static_cast<std::size_t>(*n);
         } else {
             return "ERR unknown or incomplete option '" + argv[i] + "'";
         }
     }
-    if (a._kind == redis_migrate_kind::copy && !have_from) {
-        return std::string("ERR copy needs FROM <endpoint>");
+    if (reads && !have_from) {
+        return std::string("ERR name the source with FROM <endpoint>");
     }
-    if (!have_to) {
+    if (writes && !have_to) {
         return std::string("ERR name the target with TO <endpoint>");
     }
     for (const auto* o : {&a._from, &a._to}) {
-        if (o == &a._from && a._kind != redis_migrate_kind::copy) {
+        if ((o == &a._from && !reads) || (o == &a._to && !writes)) {
             continue;
         }
         if (auto err = redis_check_endpoint_options(*o)) {
@@ -238,9 +317,22 @@ namespace redis_migrate_detail {
     const auto ep = [](const redis_replicaof_options& o) {
         return o._host + ":" + std::to_string(o._port);
     };
-    std::string out =
-        a._kind == redis_migrate_kind::copy ? "copy " + ep(a._from) : "import " + a._file;
-    out += " to " + ep(a._to);
+    std::string out;
+    switch (a._kind) {
+        case redis_migrate_kind::copy:
+            out = "copy " + ep(a._from) + " to " + ep(a._to);
+            break;
+        case redis_migrate_kind::import:
+            out = "import " + a._file + " to " + ep(a._to);
+            break;
+        case redis_migrate_kind::export_:
+            out = "export " + ep(a._from) + " to " + a._file + " version " +
+                  std::to_string(a._format._version);
+            break;
+        case redis_migrate_kind::verify:
+            out = "verify " + ep(a._from) + " against " + ep(a._to);
+            break;
+    }
     if (a._db) {
         out += " db " + std::to_string(*a._db);
     }
@@ -265,8 +357,8 @@ struct redis_migrate_checkpoint {
     bool _finished = false;
     std::map<std::string, std::uint64_t> _counts;
 
-    friend auto operator==(const redis_migrate_checkpoint&,
-                           const redis_migrate_checkpoint&) -> bool = default;
+    friend auto operator==(const redis_migrate_checkpoint&, const redis_migrate_checkpoint&)
+        -> bool = default;
 };
 
 /// Text, a `name value` per line (the job's name runs to the line end).
@@ -407,6 +499,9 @@ struct redis_migrate_result {
     std::string _error;
     /// The operator stopped it; run again to resume.
     bool _stopped = false;
+    /// Verify: the first differences, `key kind detail` (kind: missing,
+    /// extra, type, value, ttl); every one is counted as `diff.<kind>`.
+    std::vector<std::string> _differences;
 };
 
 /// One key to write.
@@ -425,6 +520,27 @@ struct redis_migrate_item {
 namespace redis_migrate_detail {
 
 struct stop_now {};
+
+/// Removes a file when it goes out of scope, unless kept.
+class remove_unless_kept {
+public:
+    explicit remove_unless_kept(std::string path) : _path(std::move(path)) {}
+    remove_unless_kept(const remove_unless_kept&) = delete;
+    auto operator=(const remove_unless_kept&) -> remove_unless_kept& = delete;
+    remove_unless_kept(remove_unless_kept&&) = delete;
+    auto operator=(remove_unless_kept&&) -> remove_unless_kept& = delete;
+    ~remove_unless_kept() {
+        if (!_keep) {
+            std::error_code ec;
+            std::filesystem::remove(_path, ec);
+        }
+    }
+    void keep() noexcept { _keep = true; }
+
+private:
+    std::string _path;
+    bool _keep = false;
+};
 
 struct node_conn {
     std::unique_ptr<redis_migrate_conn> _conn;
@@ -468,8 +584,8 @@ public:
 
     /// The connection for `key`'s slot (the one server, standalone), in
     /// database `db`; nullopt text on success, the error otherwise.
-    auto conn_for(const std::string& key, std::int64_t db,
-                  redis_migrate_conn*& out) -> std::optional<std::string> {
+    auto conn_for(const std::string& key, std::int64_t db, redis_migrate_conn*& out)
+        -> std::optional<std::string> {
         const redis_cluster_shard* s = &_shards.front();
         if (_cluster) {
             auto i = redis_shard_of(_shards, redis_key_slot(key));
@@ -522,13 +638,24 @@ public:
             if (_cp._finished) {
                 log("the checkpoint says this job already finished; nothing to do");
             } else {
-                _target = std::make_unique<redis_migrate_detail::side>(_args._to, _hooks);
-                _target->discover();
                 _pacer_start = now();
-                if (_args._kind == redis_migrate_kind::copy) {
-                    copy();
-                } else {
-                    import();
+                if (_args._kind != redis_migrate_kind::export_) {
+                    _target = std::make_unique<redis_migrate_detail::side>(_args._to, _hooks);
+                    _target->discover();
+                }
+                switch (_args._kind) {
+                    case redis_migrate_kind::copy:
+                        copy();
+                        break;
+                    case redis_migrate_kind::import:
+                        import();
+                        break;
+                    case redis_migrate_kind::export_:
+                        export_file();
+                        break;
+                    case redis_migrate_kind::verify:
+                        verify();
+                        break;
                 }
                 _cp._finished = true;
             }
@@ -540,6 +667,7 @@ public:
         save(true);
         out._checkpoint = _cp;
         out._refusals = _refusals;
+        out._differences = _differences;
         return out;
     }
 
@@ -748,6 +876,9 @@ private:
             std::to_string(source.shards().size()) + " primar" +
             (source.shards().size() == 1 ? "y" : "ies") +
             "; target: " + (_target->cluster() ? "cluster" : "standalone"));
+        if (_cp._cursors.empty() && _cp._done.empty()) {
+            copy_functions(source);  // once, before the first key
+        }
         for (const auto& shard : source.shards()) {
             const auto node = shard._host + ":" + std::to_string(shard._port);
             if (_cp._done.contains(node)) {
@@ -796,8 +927,8 @@ private:
 
     /// `PTTL` and `DUMP` for each key; a source that refuses `DUMP` is read
     /// type by type.
-    auto read_keys(redis_migrate_conn& c, const std::vector<std::string>& keys,
-                   std::int64_t db) -> std::vector<redis_migrate_item> {
+    auto read_keys(redis_migrate_conn& c, const std::vector<std::string>& keys, std::int64_t db)
+        -> std::vector<redis_migrate_item> {
         std::vector<std::vector<std::string>> cmds;
         for (const auto& k : keys) {
             cmds.push_back({"PTTL", k});
@@ -840,7 +971,8 @@ private:
                     continue;
                 }
                 item._value = std::move(*value);
-                count("keys-written-by-type");
+                count(_args._kind == redis_migrate_kind::copy ? "keys-written-by-type"
+                                                              : "keys-read-by-type");
             }
             out.push_back(std::move(item));
         }
@@ -865,8 +997,10 @@ private:
             save(false);
         };
         while (auto rec = reader.next()) {
-            if (std::holds_alternative<rdb_function>(*rec)) {
-                count("functions-left");
+            if (const auto* fn = std::get_if<rdb_function>(&*rec)) {
+                if (_cp._position == 0) {  // a resumed import loaded them already
+                    load_function(fn->_code);
+                }
                 continue;
             }
             if (std::holds_alternative<rdb_module_aux>(*rec)) {
@@ -905,6 +1039,439 @@ private:
             }
         }
         flush();
+    }
+
+    // ── functions ───────────────────────────────────────────────────────
+
+    /// Every target primary gets the call; any refusal counts the
+    /// libraries as refused (a server before 7.0 has no functions).
+    void to_every_target_primary(const std::vector<std::string>& cmd, std::uint64_t libraries) {
+        for (const auto& shard : _target->shards()) {
+            auto r = _target->conn(shard._host, shard._port).client().call(cmd);
+            if (r.is_error()) {
+                count("functions-refused", libraries);
+                if (_refusals.size() < 100) {
+                    _refusals.push_back("(functions) refused " + r._text);
+                }
+                return;
+            }
+        }
+        count("functions-copied", libraries);
+    }
+
+    /// The source's libraries onto every target primary: `FUNCTION
+    /// RESTORE ... REPLACE` of the source's `FUNCTION DUMP`, or, where a
+    /// primary refuses that payload, `FUNCTION LOAD REPLACE` of each
+    /// library's code. The payload is each server's own format (Kythira's
+    /// is not Redis's RDB encoding), so between Kythira and Redis or
+    /// Valkey only the code travels.
+    void copy_functions(redis_migrate_detail::side& source) {
+        const auto& first = source.shards().front();
+        auto& c = source.conn(first._host, first._port);
+        auto list = c.client().call({"FUNCTION", "LIST", "WITHCODE"});
+        if (list.is_error() || list._kind != redis_reply_kind::array || list._elements.empty()) {
+            return;  // none, or a server without functions
+        }
+        const auto libraries = list._elements.size();
+        const auto codes = library_codes(list);
+        auto dump = c.client().call({"FUNCTION", "DUMP"});
+        for (const auto& shard : _target->shards()) {
+            auto& t = _target->conn(shard._host, shard._port).client();
+            if (dump._kind == redis_reply_kind::bulk &&
+                !t.call({"FUNCTION", "RESTORE", dump._text, "REPLACE"}).is_error()) {
+                continue;
+            }
+            std::string refused = codes.empty() ? "no library code to load" : "";
+            for (const auto& code : codes) {
+                auto r = t.call({"FUNCTION", "LOAD", "REPLACE", code});
+                if (r.is_error()) {
+                    refused = r._text;
+                    break;
+                }
+            }
+            if (!refused.empty()) {
+                count("functions-refused", libraries);
+                if (_refusals.size() < 100) {
+                    _refusals.push_back("(functions) refused " + refused);
+                }
+                return;
+            }
+        }
+        count("functions-copied", libraries);
+    }
+
+    void load_function(const std::string& code) {
+        to_every_target_primary({"FUNCTION", "LOAD", "REPLACE", code}, 1);
+    }
+
+    /// Each library's code from `FUNCTION LIST WITHCODE` (RESP2: a flat
+    /// name/value array per library).
+    [[nodiscard]] static auto library_codes(const redis_reply& list) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        if (list.is_error() || list._kind != redis_reply_kind::array) {
+            return out;
+        }
+        for (const auto& lib : list._elements) {
+            for (std::size_t i = 0; i + 1 < lib._elements.size(); i += 2) {
+                if (lib._elements[i]._text == "library_code") {
+                    out.push_back(lib._elements[i + 1]._text);
+                }
+            }
+        }
+        return out;
+    }
+
+    // ── export ──────────────────────────────────────────────────────────
+
+    /// The databases to export: `DB n`, database 0 of a cluster, or each
+    /// `dbN` line of the source's `INFO keyspace`.
+    auto export_databases(redis_migrate_detail::side& source) -> std::vector<std::int64_t> {
+        if (_args._db) {
+            if (source.cluster() && *_args._db != 0) {
+                throw std::runtime_error("the source is a cluster: it holds only database 0");
+            }
+            return {*_args._db};
+        }
+        if (source.cluster()) {
+            return {0};
+        }
+        auto& c = source.conn(source.shards().front()._host, source.shards().front()._port);
+        auto info = c.client().call({"INFO", "keyspace"});
+        std::vector<std::int64_t> dbs;
+        std::string_view text = info._text;
+        while (!text.empty()) {
+            const auto eol = text.find('\n');
+            auto line = text.substr(0, eol);
+            text.remove_prefix(eol == std::string_view::npos ? text.size() : eol + 1);
+            if (!line.starts_with("db")) {
+                continue;
+            }
+            const auto colon = line.find(':');
+            if (auto n = redis_migrate_detail::number(line.substr(2, colon - 2))) {
+                dbs.push_back(static_cast<std::int64_t>(*n));
+            }
+        }
+        std::ranges::sort(dbs);
+        return dbs;
+    }
+
+    /// One key into the file: the payload as it came when the version
+    /// holds its type, re-encoded otherwise.
+    void export_key(rdb_writer& w, redis_migrate_item& item) {
+        rdb_key k;
+        k._key = item._key;
+        if (item._deadline_ms > 0) {
+            k._expire_ms = item._deadline_ms;
+        }
+        try {
+            if (!item._value) {
+                const auto parts = rdb_dump_unwrap(item._dump);
+                k._type = parts._type;
+                k._payload = std::string(parts._payload);
+                if (w.key(k, parts._format)) {
+                    count("keys-written");
+                    return;
+                }
+                item._value = rdb_decode_value(parts._format, parts._type, parts._payload);
+            }
+            auto enc = rdb_encode_value(*item._value, w.format());
+            k._type = enc._type;
+            k._payload = std::move(enc._payload);
+        } catch (const rdb_error& e) {
+            refuse(item._key, "unsupported", e.what());
+            return;
+        }
+        if (!w.key(k)) {
+            refuse(item._key, "unsupported",
+                   "type " + std::to_string(k._type) + " in RDB version " +
+                       std::to_string(w.format()._version));
+            return;
+        }
+        count("keys-written");
+        count("keys-reencoded");
+    }
+
+    void export_file() {
+        redis_migrate_detail::side source(_args._from, _hooks);
+        source.discover();
+        const auto dbs = export_databases(source);
+        log(std::string("export: source ") + (source.cluster() ? "cluster, " : "standalone, ") +
+            std::to_string(dbs.size()) + " database" + (dbs.size() == 1 ? "" : "s") + " to " +
+            _args._file + ", RDB version " + std::to_string(_args._format._version));
+        const auto partial = _args._file + ".partial";
+        // A stopped or failed export leaves no file behind.
+        redis_migrate_detail::remove_unless_kept guard(partial);
+        rdb_file_sink sink(partial);
+        rdb_writer w(sink, _args._format);
+        w.aux("ctime", std::to_string(now() / 1000));
+        w.aux("kythira-migrate-source",
+              _args._from._host + ":" + std::to_string(_args._from._port));
+        {
+            const auto& first = source.shards().front();
+            auto codes = library_codes(source.conn(first._host, first._port)
+                                           .client()
+                                           .call({"FUNCTION", "LIST", "WITHCODE"}));
+            for (const auto& code : codes) {
+                try {
+                    w.function(code);
+                    count("functions-written");
+                } catch (const rdb_error&) {
+                    count("functions-refused");
+                }
+            }
+        }
+        for (const auto db : dbs) {
+            w.select_db(static_cast<std::uint64_t>(db));
+            for (const auto& shard : source.shards()) {
+                const auto node = shard._host + ":" + std::to_string(shard._port);
+                auto& c = source.conn(shard._host, shard._port);
+                if (!source.cluster()) {
+                    auto r = c.client().call({"SELECT", std::to_string(db)});
+                    if (r.is_error()) {
+                        throw std::runtime_error("the source refused SELECT " + std::to_string(db) +
+                                                 ": " + r._text);
+                    }
+                }
+                std::uint64_t cursor = 0;
+                do {
+                    check_stop();
+                    auto keys = scan(c, node, cursor);
+                    auto items = read_keys(c, keys, db);
+                    for (auto& item : items) {
+                        export_key(w, item);
+                    }
+                    pace(keys.size());
+                    save(false);
+                } while (cursor != 0);
+            }
+        }
+        w.finish();
+        count("bytes-written", w.bytes_written());
+        std::error_code ec;
+        std::filesystem::rename(partial, _args._file, ec);
+        if (ec) {
+            throw std::runtime_error("cannot rename " + partial + " to " + _args._file + ": " +
+                                     ec.message());
+        }
+        guard.keep();
+    }
+
+    /// One `SCAN` page on `c`; advances `cursor`.
+    auto scan(redis_migrate_conn& c, const std::string& node, std::uint64_t& cursor)
+        -> std::vector<std::string> {
+        std::vector<std::string> cmd{"SCAN", std::to_string(cursor)};
+        if (!_args._match.empty()) {
+            cmd.insert(cmd.end(), {"MATCH", _args._match});
+        }
+        cmd.insert(cmd.end(), {"COUNT", std::to_string(_args._count)});
+        auto r = c.client().call(cmd);
+        if (r.is_error() || r._kind != redis_reply_kind::array || r._elements.size() != 2) {
+            throw std::runtime_error("SCAN on " + node + " failed: " + r._text);
+        }
+        const auto next = redis_migrate_detail::number(r._elements[0]._text);
+        if (!next) {
+            throw std::runtime_error("SCAN on " + node + " answered a bad cursor");
+        }
+        cursor = *next;
+        std::vector<std::string> keys;
+        keys.reserve(r._elements[1]._elements.size());
+        for (const auto& k : r._elements[1]._elements) {
+            keys.push_back(k._text);
+        }
+        return keys;
+    }
+
+    // ── verify ──────────────────────────────────────────────────────────
+
+    /// What `s` holds under each of `keys` in database `db`.
+    auto read_sides(redis_migrate_detail::side& s, const std::vector<std::string>& keys,
+                    std::int64_t db) -> std::vector<redis_verify_side> {
+        std::vector<redis_verify_side> out(keys.size());
+        std::vector<std::size_t> todo(keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            todo[i] = i;
+        }
+        for (int attempt = 0; attempt < 5 && !todo.empty(); ++attempt) {
+            std::map<redis_migrate_conn*, std::vector<std::size_t>> by_conn;
+            for (auto i : todo) {
+                redis_migrate_conn* c = nullptr;
+                if (auto err = s.conn_for(keys[i], db, c)) {
+                    throw std::runtime_error(*err);
+                }
+                by_conn[c].push_back(i);
+            }
+            std::vector<std::size_t> again;
+            std::optional<redis_redirect> moved;
+            for (auto& [c, idx] : by_conn) {
+                std::vector<std::vector<std::string>> cmds;
+                for (auto i : idx) {
+                    cmds.push_back({"PTTL", keys[i]});
+                    cmds.push_back({"TYPE", keys[i]});
+                    cmds.push_back({"DUMP", keys[i]});
+                }
+                auto r = c->client().pipeline(cmds);
+                for (std::size_t j = 0; j < idx.size(); ++j) {
+                    const auto& pttl = r[3 * j];
+                    const auto& type = r[3 * j + 1];
+                    if (auto redirect = redis_parse_redirect(type)) {
+                        moved = redirect;
+                        again.push_back(idx[j]);
+                        continue;
+                    }
+                    if (type.is_error()) {
+                        throw std::runtime_error("TYPE " + keys[idx[j]] +
+                                                 " refused: " + type._text);
+                    }
+                    std::optional<std::vector<std::string>> fallback;
+                    auto side =
+                        redis_verify_remote_side(pttl, type, r[3 * j + 2], keys[idx[j]], fallback);
+                    if (fallback) {
+                        auto v = redis_copy_fallback_value(side._type, c->client().call(*fallback));
+                        if (v) {
+                            side._value = std::move(*v);
+                        } else {
+                            side = redis_verify_side{};  // gone between the reads
+                        }
+                    }
+                    out[idx[j]] = std::move(side);
+                }
+            }
+            if (moved) {
+                s.discover_from(moved->_host, moved->_port);
+            }
+            todo = std::move(again);
+        }
+        if (!todo.empty()) {
+            throw std::runtime_error("the slots kept moving under the verification");
+        }
+        return out;
+    }
+
+    void compare(const std::vector<std::string>& keys, std::int64_t db) {
+        if (keys.empty()) {
+            return;
+        }
+        const auto here = read_sides(*_target, keys, db);
+        const auto there = read_sides(*_source, keys, db);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            count("keys-checked");
+            auto f = redis_verify_compare(here[i], there[i], _args._tolerance_ms);
+            if (!f) {
+                continue;
+            }
+            const auto kind = std::string(redis_verify_diff_name(f->_diff));
+            count("differences");
+            count("diff." + kind);
+            if (_differences.size() < _args._limit) {
+                _differences.push_back(keys[i] + " " + kind + " " + f->_detail);
+            }
+        }
+    }
+
+    /// The share of keys a `SAMPLE` checks on side `s` (1: all).
+    auto sample_share(redis_migrate_detail::side& s, std::int64_t db) -> double {
+        if (_args._sample == 0) {
+            return 1.0;
+        }
+        std::uint64_t total = 0;
+        for (const auto& shard : s.shards()) {
+            auto& conn = s.conn(shard._host, shard._port);
+            if (db != 0) {
+                (void)conn.client().call({"SELECT", std::to_string(db)});
+            }
+            auto r = conn.client().call({"DBSIZE"});
+            if (r._kind == redis_reply_kind::integer && r._integer > 0) {
+                total += static_cast<std::uint64_t>(r._integer);
+            }
+        }
+        if (total <= _args._sample) {
+            return 1.0;
+        }
+        return static_cast<double>(_args._sample) / static_cast<double>(total);
+    }
+
+    /// Walk `walked` page by page; `pick` turns a page into the keys to
+    /// compare.
+    template<typename Pick>
+    void walk(redis_migrate_detail::side& walked, std::int64_t db, double share, Pick pick) {
+        std::uniform_real_distribution<double> coin(0.0, 1.0);
+        for (const auto& shard : walked.shards()) {
+            const auto node = shard._host + ":" + std::to_string(shard._port);
+            // The same connection conn_for() uses: both select `db`.
+            auto& c = walked.conn(shard._host, shard._port);
+            if (db != 0) {
+                auto r = c.client().call({"SELECT", std::to_string(db)});
+                if (r.is_error()) {
+                    throw std::runtime_error(node + " refused SELECT " + std::to_string(db) + ": " +
+                                             r._text);
+                }
+            }
+            std::uint64_t cursor = 0;
+            do {
+                check_stop();
+                auto keys = scan(c, node, cursor);
+                if (share < 1.0) {
+                    std::erase_if(keys, [&](const std::string&) { return coin(_rng) >= share; });
+                }
+                compare(pick(keys), db);
+                pace(keys.size());
+                save(false);
+            } while (cursor != 0);
+        }
+    }
+
+    void verify() {
+        _source = std::make_unique<redis_migrate_detail::side>(_args._from, _hooks);
+        _source->discover();
+        const std::int64_t db = _args._db.value_or(0);
+        if (db != 0 && (_source->cluster() || _target->cluster())) {
+            throw std::runtime_error("a cluster holds only database 0");
+        }
+        _rng.seed(now());
+        log(std::string("verify: source ") + (_source->cluster() ? "cluster" : "standalone") +
+            ", target " + (_target->cluster() ? "cluster" : "standalone") +
+            (_args._sample == 0 ? ", every key"
+                                : ", about " + std::to_string(_args._sample) + " keys a side"));
+        // First the target's keys, read on both sides.
+        walk(*_target, db, sample_share(*_target, db),
+             [](std::vector<std::string>& keys) -> std::vector<std::string>& { return keys; });
+        // Then the source's keys the target lacks (those both hold were
+        // compared above, unless they arrived since).
+        walk(*_source, db, sample_share(*_source, db), [&](std::vector<std::string>& keys) {
+            std::vector<std::string> absent;
+            const auto sides = presence(keys, db);
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                if (!sides[i]) {
+                    absent.push_back(keys[i]);
+                }
+            }
+            return absent;
+        });
+    }
+
+    /// Whether the target holds each key.
+    auto presence(const std::vector<std::string>& keys, std::int64_t db) -> std::vector<bool> {
+        std::vector<bool> out(keys.size(), false);
+        std::map<redis_migrate_conn*, std::vector<std::size_t>> by_conn;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            redis_migrate_conn* c = nullptr;
+            if (auto err = _target->conn_for(keys[i], db, c)) {
+                throw std::runtime_error(*err);
+            }
+            by_conn[c].push_back(i);
+        }
+        for (auto& [c, idx] : by_conn) {
+            std::vector<std::vector<std::string>> cmds;
+            for (auto i : idx) {
+                cmds.push_back({"EXISTS", keys[i]});
+            }
+            auto r = c->client().pipeline(cmds);
+            for (std::size_t j = 0; j < idx.size(); ++j) {
+                // A redirect or an error: compare it, which reads it properly.
+                out[idx[j]] = r[j]._kind == redis_reply_kind::integer && r[j]._integer == 1;
+            }
+        }
+        return out;
     }
 
     // ── pacing, stopping, saving ────────────────────────────────────────
@@ -967,7 +1534,10 @@ private:
     redis_migrate_hooks _hooks;
     redis_migrate_checkpoint _cp;
     std::unique_ptr<redis_migrate_detail::side> _target;
+    std::unique_ptr<redis_migrate_detail::side> _source;  ///< verify
     std::vector<std::string> _refusals;
+    std::vector<std::string> _differences;
+    std::mt19937_64 _rng;
     std::uint64_t _pacer_start = 0;
     std::uint64_t _paced = 0;
     std::uint64_t _last_save = 0;
