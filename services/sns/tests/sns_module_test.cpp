@@ -432,6 +432,64 @@ BOOST_AUTO_TEST_CASE(one_node_keeps_its_topics_and_publishes_across_restarts) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(a_data_node_keeps_its_publish_log_on_a_segment_node) {
+    // Requirement 10.2: a data node without `segments` keeps its publish
+    // log in a volume on the segment node SNS_SEGMENT_NODES places it on;
+    // across a restart it replays its Raft log over that volume and goes on
+    // delivering from it.
+    temp_dir dir;
+    const auto raft = kythira::testing::free_port_block(2);
+    const auto api = kythira::testing::free_port_block(2);
+    const auto segment_nodes = "9=127.0.0.1:" + std::to_string(api + 1);
+    auto seg_env = base_env(dir, "9", static_cast<std::uint16_t>(raft + 1),
+                            static_cast<std::uint16_t>(api + 1));
+    seg_env["KYTHIRA_SNS_ROLES"] = "segments";
+    seg_env["SNS_SEGMENT_NODES"] = segment_nodes;
+    node segment_node(seg_env);
+    // A segment node serves no clients.
+    BOOST_TEST(segment_node.call("ListTopics").result_int() == 404U);
+
+    auto env =
+        base_env(dir, "1", static_cast<std::uint16_t>(raft), static_cast<std::uint16_t>(api));
+    env["KYTHIRA_SNS_ROLES"] = "gateway,front_end,data,delivery";
+    env["SNS_SEGMENT_NODES"] = segment_nodes;
+    env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api);
+    subscriber hook;
+    std::string arn;
+    {
+        node n(env);
+        BOOST_TEST(n.metric("publish_log_on_volume") == 1);
+        auto r = n.call_until_ok("CreateTopic", {{"Name", "orders"}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        arn = element(r.body(), "TopicArn");
+        r = n.call_until_ok("Subscribe",
+                            {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto confirmation = hook.wait(1);
+        BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+        r = n.open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        for (int i = 0; i < 3; ++i) {
+            r = n.call_until_ok("Publish",
+                                {{"TopicArn", arn}, {"Message", "before " + std::to_string(i)}});
+            BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        }
+        BOOST_TEST_REQUIRE(hook.wait(4).size() == 4U);
+    }
+    BOOST_TEST(segment_node.metric("segment_volumes") == 1);
+    // Nothing of the log is on the data node's own disk.
+    BOOST_TEST(!std::filesystem::exists(dir.path / "1" / "segments"));
+    {
+        node again(env);
+        auto r = again.call_until_ok("Publish", {{"TopicArn", arn}, {"Message", "after"}},
+                                     std::chrono::seconds(10));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto got = hook.wait(5);
+        BOOST_TEST_REQUIRE(got.size() == 5U);
+        BOOST_TEST(got.back().at("Message").as_string() == "after");
+    }
+}
+
 BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
     temp_dir dir;
     write_signing_key(dir);
@@ -545,7 +603,7 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
         auto env =
             with_common(base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
                                  static_cast<std::uint16_t>(api + i)));
-        env["KYTHIRA_SNS_ROLES"] = "data";
+        env["KYTHIRA_SNS_ROLES"] = "data,segments";
         env["KYTHIRA_NODE_PEERS"] = peers;
         env["SNS_PEER_ENDPOINTS"] = endpoints;
         // The delivery layer's capacity loop, deciding only: the leader
