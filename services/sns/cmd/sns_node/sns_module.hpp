@@ -63,6 +63,7 @@
 #include <kythira/sns/sns_compat_profile.hpp>
 #include <kythira/sns/sns_confirm_handoff.hpp>
 #include <kythira/sns/sns_delivery.hpp>
+#include <kythira/sns/sns_delivery_membership.hpp>
 #include <kythira/sns/sns_forward.hpp>
 #include <kythira/sns/sns_front_end.hpp>
 #include <kythira/sns/sns_links.hpp>
@@ -523,6 +524,12 @@ public:
         if (_runner) {
             _runner->stop();
         }
+        if (_membership && _membership->announced()) {
+            // The leases are back; take this node out of the member list so
+            // the capacity loop stops counting it. It announces again on
+            // start.
+            static_cast<void>(_membership->leave());
+        }
     }
 
     void stop() override {
@@ -542,6 +549,7 @@ public:
         _service.reset();
         _handoff.reset();
         _runner.reset();
+        _membership.reset();
         _worker.reset();
         _keyring.reset();
         _store.reset();
@@ -580,7 +588,11 @@ public:
             {"dropped", static_cast<double>(t._dropped), {}},
             {"leases_acquired", static_cast<double>(t._leases_acquired), {}},
             {"leases_lost", static_cast<double>(t._leases_lost), {}},
+            {"delivery_latency_samples", static_cast<double>(t._latency_samples), {}},
         };
+        if (_membership) {
+            out.push_back({"membership_reports", static_cast<double>(_membership->reports()), {}});
+        }
         if (_store) {
             out.push_back(
                 {"proposals_forwarded", static_cast<double>(_store->forwarded_count()), {}});
@@ -710,6 +722,18 @@ private:
                 std::make_unique<sns::delivery_worker>(delivery(), _targets, _delivery_config);
             _runner = std::make_unique<sns::delivery_runner>(
                 *_worker, std::chrono::milliseconds(_opt._delivery_idle_ms));
+            // The delivery layer's member list (Requirement 10.4): this
+            // node's backlog and latency for the capacity loop, and the
+            // drain state it follows.
+            _membership = std::make_unique<sns::delivery_membership>(
+                delivery(), *_worker,
+                sns::delivery_member_config{
+                    ._id = kythira::host_node_id_text(_self),
+                    ._address = listener_url(),
+                    ._placement_group = _opt._placement_group,
+                    ._interval = std::chrono::milliseconds(_opt._membership_interval_ms)});
+            _runner->set_after_pass(
+                [this](const sns::delivery_stats& t) { _membership->after_pass(t); });
         }
         if (!_opt.has(layers::role::front_end)) {
             return;
@@ -845,6 +869,7 @@ private:
     std::unique_ptr<sns::signing_keyring> _keyring;
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;
+    std::unique_ptr<sns::delivery_membership> _membership;
     std::unique_ptr<sns::sns_service> _service;
     std::unique_ptr<front_end_type> _front_end;
     std::unique_ptr<handler_type> _handler_owner;
@@ -953,6 +978,16 @@ private:
         cfg.config._rpc_timeout = _cluster_opt._rpc_timeout;
         cfg.config._snapshot_staging_directory = _cluster_opt._data_dir / "snapshots";
         return cfg;
+    }
+
+    /// Where other nodes reach this node's listener: its entry in
+    /// SNS_PEER_ENDPOINTS, or the listener's own address.
+    [[nodiscard]] auto listener_url() const -> std::string {
+        if (auto u = peer_url(_self)) {
+            return std::move(*u);
+        }
+        return std::string(_opt._allow_plaintext ? "http" : "https") + "://" + _opt._listen_host +
+               ":" + std::to_string(_server ? _server->port() : _opt._listen_port);
     }
 
     [[nodiscard]] auto peer_url(const kythira::host_node_id& id) const

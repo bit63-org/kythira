@@ -172,6 +172,10 @@ private:
             const std::scoped_lock lock(_s._mutex);
             return _s._delivery.lease_of(p);
         }
+        [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
+            const std::scoped_lock lock(_s._mutex);
+            return _s._delivery.layer_members();
+        }
 
     private:
         local_node_state& _s;
@@ -257,6 +261,13 @@ public:
         _cv.notify_all();
     }
 
+    /// Runs `hook` on the delivery thread after every pass, with the totals
+    /// so far (set before `start`): the delivery member's report and drain
+    /// (`sns_delivery_membership.hpp`).
+    void set_after_pass(std::function<void(const delivery_stats&)> hook) {
+        _after_pass = std::move(hook);
+    }
+
     /// What every pass so far did, summed.
     [[nodiscard]] auto totals() const -> delivery_stats {
         const std::scoped_lock lock(_mutex);
@@ -293,8 +304,20 @@ private:
             const bool busy = s._delivered + s._retried + s._parked + s._filtered +
                                   s._dead_lettered + s._dropped + s._commits >
                               0;
+            delivery_stats totals;
+            {
+                const std::scoped_lock lock(_mutex);
+                _totals += s;
+                totals = _totals;
+            }
+            if (_after_pass) {
+                try {
+                    _after_pass(totals);
+                } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
+                    // A report that could not be made is made next pass.
+                }
+            }
             std::unique_lock lock(_mutex);
-            _totals += s;
             if (!busy) {
                 _cv.wait_for(lock, _idle, [this] { return _stopping || _woken; });
             }
@@ -303,6 +326,7 @@ private:
 
     delivery_worker& _worker;
     std::chrono::milliseconds _idle;
+    std::function<void(const delivery_stats&)> _after_pass;
     mutable std::mutex _mutex;
     std::condition_variable _cv;
     std::thread _thread;

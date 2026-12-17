@@ -36,6 +36,8 @@
 /// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end or delivery node without the `data` role |
 /// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
 /// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
+/// | `SNS_MEMBERSHIP_INTERVAL_MS` | 5000 | how often a delivery node reports its backlog and latency to the delivery layer's member list and reads its drain state (`sns_delivery_membership.hpp`) |
+/// | `SNS_PLACEMENT_GROUP` | | the placement group (zone, rack) a delivery node reports, which the capacity controller spreads members over |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -92,6 +94,8 @@ struct sns_node_options {
     std::vector<std::string> _data_endpoints;
     std::vector<std::string> _front_end_endpoints;
     std::vector<std::string> _delivery_endpoints;
+    std::uint64_t _membership_interval_ms = 5000;
+    std::string _placement_group;
     std::string _identity_cluster = "default";
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
@@ -289,6 +293,14 @@ namespace node_options_detail {
         }
         o._delivery_idle_ms = *n;
     }
+    if (const auto v = get("SNS_MEMBERSHIP_INTERVAL_MS")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n < 100 || *n > 600'000) {
+            return std::string("SNS_MEMBERSHIP_INTERVAL_MS must be from 100 to 600000");
+        }
+        o._membership_interval_ms = *n;
+    }
+    o._placement_group = get_or("SNS_PLACEMENT_GROUP", "");
     o._forward_secret = get_or("SNS_FORWARD_SECRET", "");
     if (!o._forward_secret.empty() && o._forward_secret.size() < 16) {
         return std::string("SNS_FORWARD_SECRET must be at least 16 bytes");

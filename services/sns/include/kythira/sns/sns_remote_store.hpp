@@ -253,6 +253,25 @@ public:
         });
     }
 
+    [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
+        const data_read q{._kind = data_read::kind::layer_members};
+        return ask(q, std::vector<layers::layer_member>{}, [](codec::reader& r) {
+            std::vector<layers::layer_member> out;
+            try {
+                // Held by name: a range-for over `parse(...).as_array()`
+                // would loop over a destroyed temporary before C++23's
+                // lifetime extension (not in GCC 13).
+                const auto parsed = boost::json::parse(r.str());
+                for (const auto& m : parsed.as_array()) {
+                    out.push_back(layers::layer_membership_core::member_from_json(m.as_object()));
+                }
+            } catch (const std::exception& e) {
+                throw sns_codec_error(std::string("sns data read: bad member list: ") + e.what());
+            }
+            return out;
+        });
+    }
+
     // ---- counters -----------------------------------------------------------
 
     [[nodiscard]] auto commits() const -> std::uint64_t { return _commits.load(); }

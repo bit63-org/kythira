@@ -325,8 +325,23 @@ first builds it to that design). Each task is one PR unless noted.
     hand-off queue in `sns_node_test`, and `sns_module_test`'s every layer
     apart (a gateway, a front end, a delivery node and three data nodes,
     the data nodes delivering nothing).
+  - Part done (December 17, 2026): the delivery layer's member list
+    (Requirement 10.4). Core's `layer_load` and `node_report` carry a
+    backlog and a latency, and `layer_capacity_policy` has watermarks for
+    both (backlog per member, mean latency; off by default; latency does
+    not hold a scale-in back by projection). The member list is a
+    `layer_membership_core` inside the topic state machine (command 16,
+    snapshot version 3), since a multi_raft host runs one state machine
+    type; data nodes answer it as read kind 17. Each delivery node
+    announces itself, reports its backlog, mean latency and CPU share
+    every `SNS_MEMBERSHIP_INTERVAL_MS`, follows its drain state (no new
+    partitions, leases given back, `drained` committed) and leaves on
+    stop. Tests: `layer_membership_test`, `layer_capacity_test`,
+    `sns_topic_state_machine_test` (replicated and snapshotted),
+    `sns_delivery_test` (announce, report, drain) and `sns_module_test`
+    (reports from a delivery node apart).
     Still to do: topics spread over groups (and with them hybrid access),
-    delivery capacity through the membership group, the publish log on
+    the delivery capacity loop on the data leader, the publish log on
     `segment_store` volumes, sealing and sharing the signing key, SSE key
     providers in the daemon, and the unsigned `UnsubscribeURL` (needs
     `AuthenticateOnUnsubscribe` recorded).

@@ -166,6 +166,11 @@ public:
         static_cast<void>(p);
         return std::nullopt;
     }
+    /// The delivery layer's member list in the topic state (Requirement
+    /// 10.4); empty from a state that does not keep one.
+    [[nodiscard]] virtual auto layer_members() const -> std::vector<layers::layer_member> {
+        return {};
+    }
 };
 
 /// Up to `max_records` records of a log partition from `from_seq` on, from
@@ -274,6 +279,9 @@ public:
         -> std::optional<lease_record> override {
         const auto* l = sm().lease(p);
         return l == nullptr ? std::nullopt : std::optional<lease_record>(*l);
+    }
+    [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
+        return sm().layer_members();
     }
 
 private:
@@ -492,6 +500,10 @@ struct delivery_stats {
     std::uint64_t _trims = 0;
     std::uint64_t _replays_started = 0;
     std::uint64_t _replays_finished = 0;
+    /// Publish-to-delivery time of the messages delivered, summed, and how
+    /// many: the delivery layer's latency signal (Requirement 10.4).
+    std::uint64_t _latency_ms_sum = 0;
+    std::uint64_t _latency_samples = 0;
 
     auto operator+=(const delivery_stats& o) -> delivery_stats& {
         _delivered += o._delivered;
@@ -508,6 +520,8 @@ struct delivery_stats {
         _commits += o._commits;
         _leases_acquired += o._leases_acquired;
         _leases_lost += o._leases_lost;
+        _latency_ms_sum += o._latency_ms_sum;
+        _latency_samples += o._latency_samples;
         return *this;
     }
 };
@@ -544,6 +558,7 @@ public:
         }
         // Topics that went away take their leases with them.
         std::erase_if(_held, [&](const auto& e) { return !live.contains(e.first); });
+        std::erase_if(_backlog, [&](const auto& e) { return !_held.contains(e.first); });
         std::erase_if(_trim_at, [&](const auto& e) {
             return !live.contains(delivery_partition{e.first.first, e.first.second, 0});
         });
@@ -559,6 +574,23 @@ public:
                 release_lease_command{._partition = dp, ._owner = _config._owner, ._token = l}));
         }
         _held.clear();
+        _backlog.clear();
+    }
+
+    /// While draining, the worker takes no partition it does not hold
+    /// (task 10, Requirement 11.1); `release_all` then gives the rest back.
+    auto set_draining(bool on) -> void { _draining = on; }
+    [[nodiscard]] auto draining() const -> bool { return _draining; }
+
+    /// Messages waiting on the partitions this worker holds, as its last
+    /// pass over each saw them: per partition, the furthest any confirmed
+    /// subscription is behind the log's end (Requirement 10.4).
+    [[nodiscard]] auto backlog() const -> std::uint64_t {
+        std::uint64_t out = 0;
+        for (const auto& [dp, n] : _backlog) {
+            out += n;
+        }
+        return out;
     }
 
     [[nodiscard]] auto held() const -> std::vector<delivery_partition> {
@@ -614,6 +646,9 @@ private:
             // Not committed: keep delivering under the token we have; the
             // commit is the fence.
             return true;
+        }
+        if (_draining) {
+            return false;
         }
         if (const auto l = _state.lease_of(dp);
             l && l->_owner != _config._owner && l->_expires_ms > now) {
@@ -676,6 +711,11 @@ private:
             subs.push_back(std::move(v));
         }
 
+        std::uint64_t behind = 0;
+        for (const auto& v : subs) {
+            behind = std::max(behind, last > v._cursor ? last - v._cursor : 0);
+        }
+        _backlog[dp] = behind;
         for (auto& v : subs) {
             retry_pass(t, dp, v, now, c, stats);
         }
@@ -921,6 +961,11 @@ private:
                 }
                 const auto req = build_delivery(_config, t, v._sub, sm, *m, rec._seq, v._policy);
                 const auto res = send(v._sub, req);
+                if (res._outcome == delivery_outcome::delivered && rec._timestamp_ms > 0) {
+                    stats._latency_ms_sum += static_cast<std::uint64_t>(
+                        std::max<std::int64_t>(0, _config._now_ms() - rec._timestamp_ms));
+                    ++stats._latency_samples;
+                }
                 if (const auto next = settle(v, req, res, 1, now, stats)) {
                     c._retries.push_back({v._sub._id, rec._seq, next->first, next->second});
                     if (t._fifo) {
@@ -1052,6 +1097,9 @@ private:
     /// Partition -> lease token.
     std::map<delivery_partition, std::uint64_t> _held;
     std::map<delivery_partition, std::int64_t> _renew_at;
+    /// Per held partition, how far behind its last pass found it.
+    std::map<delivery_partition, std::uint64_t> _backlog;
+    bool _draining = false;
     std::map<std::uint64_t, bucket> _buckets;
     /// When each (topic, log partition) is next trimmed.
     std::map<std::pair<std::uint64_t, std::uint32_t>, std::int64_t> _trim_at;
