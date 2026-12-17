@@ -1513,8 +1513,10 @@ endif()
 if(TARGET Boost::unit_test_framework AND TARGET OpenSSL::SSL)
     find_package(Threads REQUIRED)
     add_executable(node_core_test node_core_test.cpp)
+    # kythira_https: the core HTTPS server and client the node's API uses
+    # are compiled there.
     target_link_libraries(node_core_test PRIVATE
-        Boost::unit_test_framework OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+        Boost::unit_test_framework OpenSSL::SSL OpenSSL::Crypto Threads::Threads kythira_https)
     target_include_directories(node_core_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_features(node_core_test PRIVATE cxx_std_23)
     add_test(NAME node_core_test COMMAND node_core_test)

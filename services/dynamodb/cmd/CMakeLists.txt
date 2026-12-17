@@ -8,7 +8,8 @@
 # The state machines include the core persistence headers, which need a
 # future backend: network_simulator carries the selected one (Folly, stdexec
 # or Boost.Thread). The HTTPS listener is core's Beast host
-# (raft/beast_https_server.hpp), header-only over Boost.Asio and OpenSSL.
+# (raft/beast_https_server.hpp), compiled once in kythira_https, which
+# network_simulator carries.
 
 if(NOT KYTHIRA_FUTURE_BACKEND_AVAILABLE OR NOT Boost_FOUND)
     message(STATUS "dynamodb_gateway_node: skipped (needs a future backend and Boost)")
