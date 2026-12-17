@@ -55,6 +55,7 @@
 #include <kythira/redis/redis_layer_membership.hpp>
 #include <kythira/redis/redis_key_writer.hpp>
 #include <kythira/redis/redis_layer_roles.hpp>
+#include <kythira/redis/redis_migration_catalog_store.hpp>
 #include <kythira/redis/redis_migration_job.hpp>
 #include <kythira/redis/redis_bulk_copy.hpp>
 #include <kythira/redis/redis_psync.hpp>
@@ -88,6 +89,7 @@
 #include <exception>
 #include <functional>
 #include <shared_mutex>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -721,10 +723,11 @@ public:
     redis_front_end(Host& host, redis_acl& acl, Logger& logger, Metrics& metrics,
                     redis_gateway_config config, endpoint_resolver resolver);
 
-    /// Where migration jobs live (redis-migration-tooling task 2). Memory
-    /// by default, so jobs are this front end's own; the catalog group's
-    /// migration section replaces it once the catalog ships, making
-    /// `KYTHIRA.MIGRATE` answer the same on every front end.
+    /// Where migration jobs live (redis-migration-tooling task 2): the
+    /// catalog group's migration section (redis_migration_catalog_store.hpp),
+    /// so `KYTHIRA.MIGRATE` answers the same on every front end and any
+    /// front end can take over a job; memory on this front end until the
+    /// cluster has a catalog. Tests may put another store in.
     auto set_migration_store(std::shared_ptr<redis_migration_store> store) -> void {
         std::lock_guard lock(_migration_mutex);
         _migration_jobs = std::move(store);
@@ -1951,8 +1954,11 @@ protected:
     std::mutex _lru_mutex;
     std::map<group_id_type, lru_state> _lru;
     std::mutex _migration_mutex;
-    std::shared_ptr<redis_migration_store> _migration_jobs =
-        std::make_shared<redis_migration_memory_store>();
+    /// Set by the constructor (the catalog store's hooks need `this`).
+    std::shared_ptr<redis_migration_store> _migration_jobs;
+    /// When the job store last found no catalog (steady clock, ms), so a
+    /// cluster without one is asked at most once a second.
+    std::atomic<std::int64_t> _migration_no_catalog_ms{std::numeric_limits<std::int64_t>::min()};
     struct migration_worker {
         std::thread _thread;
         std::shared_ptr<std::atomic<bool>> _done;

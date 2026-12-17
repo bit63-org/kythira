@@ -1254,9 +1254,32 @@ from the checkpoint.
 | `KYTHIRA.MIGRATE CANCEL job` | As `PAUSE`, but the job ends as `cancelled` |
 
 `KYTHIRA.MIGRATE` is admin only. Every change is logged and audited with
-the job, its endpoints and the operator. Job records live in memory on the
-front end that runs them until the catalog group ships, after which every
-front end answers for every job.
+the job, its endpoints and the operator.
+
+Job records live in the catalog group's migration section once the
+cluster has a catalog (`KYTHIRA.FORMAT UPGRADE 4`), so every front end
+answers `STATUS`, `PAUSE`, `RESUME` and `CANCEL` for every job, and a
+job whose worker stopped (its front end drained or died) is claimed by
+the next front end whose maintenance pass finds it, from the checkpoint:
+
+- Copies and verifications with credentials by reference (no password,
+  `PASSWORD-FILE`, `PASSWORD-ENV`, `IAM`) move to any front end. One
+  with an inline `PASSWORD` stays where it started: the password is only
+  in that front end's memory.
+- RDB imports and exports run on the front end that started them (their
+  `node` option names it): the file is on that node. If that node is
+  gone for good, cancel the job and start it again where the file is.
+- Inbound replication runs on the front end that ran `REPLICAOF`.
+
+Each record carries the catalog version it was written at, and a write
+compares that, not the catalog's own version, so jobs, settings and
+users changing at the same time do not hold each other up. Progress
+writes do not wait for every front end to confirm them (a node that is
+down would hold each one up for the command timeout); other front ends
+see them within the catalog's read allowance. Finished jobs are kept for
+7 days, and at most the newest 100 of them: older ones are pruned when
+a job is created. Before the cluster has a catalog, and for jobs created
+before it did, records live in memory on the front end that runs them.
 
 Keys reach the cluster through the **key writer**: it batches keys per
 Raft group (or, with transactions on, across groups as one multi-Raft

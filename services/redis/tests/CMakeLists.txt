@@ -143,6 +143,9 @@ set_tests_properties(redis_endpoint_credentials_unit_test PROPERTIES LABELS "uni
 # Task 8: telling the other side of a migration apart.
 kythira_redis_test(redis_peer_unit_test redis_peer_unit_test.cpp)
 set_tests_properties(redis_peer_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Task 2 follow-up: job records in the catalog's migration section.
+kythira_redis_test(redis_migration_catalog_store_unit_test redis_migration_catalog_store_unit_test.cpp)
+set_tests_properties(redis_migration_catalog_store_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 target_link_libraries(redis_acl_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_acl_admin_unit_test PRIVATE OpenSSL::Crypto)
 target_link_libraries(redis_cluster_unit_test PRIVATE OpenSSL::Crypto)
