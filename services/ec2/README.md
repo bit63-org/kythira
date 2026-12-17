@@ -36,6 +36,7 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_catalog.hpp` | the catalog group's state machine: ID counters handed out in blocks (`id_block`), VNI and MAC counters, the ClientToken index with request fingerprints and retention | 4 |
 | `include/kythira/ec2/ec2_tags.hpp`, `ec2_filters.hpp` | EC2's tag rules, CreateTags/DeleteTags and TagSpecifications; the filter engine (wildcards, `tag:`, `tag-key`, `tag-value`) and sealed paging every describe shares | 4 |
 | `include/kythira/ec2/ec2_region.hpp` | the region, its zones and the instance-type catalog (Kythira types, AWS aliases), and DescribeRegions, DescribeAvailabilityZones and DescribeInstanceTypes | 4 |
+| `include/kythira/ec2/ec2_node_options.hpp`, `include/kythira/ec2/ec2_listener.hpp` | `ec2_node`'s environment settings; the Beast handler and the region stack it serves (static keys, front end, region describes) | 4 |
 | `include/kythira/ec2/ec2_codec.hpp` | the byte codec of the module's Raft commands and snapshots | 4 |
 | `tests/ec2_catalog_test.cpp`, `tests/ec2_describe_test.cpp` | the catalog with its property tests (no ID reuse across leader changes and splits; a retried token returns its first result); tags, filters, paging and the three describes | 4 |
 | `include/kythira/ec2/ec2_ids.hpp` | EC2 IDs rendered from and parsed back to the catalog's 64-bit IDs through antikythera's `proto::ec2_id`, and each kind's `InvalidXxxID.Malformed` code | 4 |
@@ -56,7 +57,7 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_volume_group.hpp` | the volume master's committed state: one record per server, volume, snapshot, lineage and op, committed as batches against a version | 9 |
 | `include/kythira/ec2/ec2_volume_master.hpp` | antikythera's volume master (linked from the overlay port) on the volume group's leader: decisions committed before release, rebuilt from the log on a leader change, grants only under the leader lease, planned reconnects | 9 |
 | `tests/ec2_volume_master_test.cpp` | the group's batches; commit-before-release, lost and stale commits, the lease after a takeover; property tests on simulated holds (epochs only grow, one lease holder, no failover from a planned fleet drain) | 9 |
-| `cmd/ec2_node/` | the daemon; a placeholder whose `--self-test` checks the operation table, until the gateway serves requests | 1 |
+| `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
 
 ## Upgrading the authorization reference
 

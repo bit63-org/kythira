@@ -94,6 +94,11 @@ kythira_ec2_test(ec2_gateway_inputs_test ec2_gateway_inputs_test.cpp)
 # zone and instance-type describes.
 kythira_ec2_test(ec2_catalog_test ec2_catalog_test.cpp)
 kythira_ec2_test(ec2_describe_test ec2_describe_test.cpp)
+# What ec2_node serves before the data layer is hosted: its settings, and
+# the region describes over core's Beast server with SigV4 end to end.
+find_package(Threads REQUIRED)
+kythira_ec2_test(ec2_node_serve_test ec2_node_serve_test.cpp)
+target_link_libraries(ec2_node_serve_test PRIVATE OpenSSL::SSL Threads::Threads)
 
 # Tasks 1 and 4, Requirements 1.4 and 4.1: EC2 IDs render and parse through
 # antikythera's proto::ec2_id (every toolchain: that header needs nothing
