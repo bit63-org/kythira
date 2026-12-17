@@ -1736,6 +1736,13 @@ sides. It is built next to `redis_gateway_node` and needs no Raft stack.
     kythira-redis-migrate import <file.rdb> TO <endpoint> [endpoint options]
                                [DB n] [RATE keys/s] [ON-CONFLICT replace|skip]
                                [CHECKPOINT file]
+    kythira-redis-migrate export <file.rdb> FROM <endpoint> [endpoint options]
+                               [DB n|ALL] [MATCH pattern] [COUNT n] [RATE keys/s]
+                               [VERSION 10|11|12|80] [CHECKPOINT file]
+    kythira-redis-migrate verify FROM <endpoint> [endpoint options]
+                               TO <endpoint> [endpoint options]
+                               [DB n] [MATCH pattern] [COUNT n] [RATE keys/s]
+                               [SAMPLE n|FULL] [TOLERANCE ms] [LIMIT n]
 
 - Endpoints and their options are those of `KYTHIRA.MIGRATE`
   (`USER`, `PASSWORD-FILE`, `PASSWORD-ENV KYTHIRA_MIGRATE_<NAME>`, `IAM`,
@@ -1756,16 +1763,43 @@ sides. It is built next to `redis_gateway_node` and needs no Raft stack.
   refuses `DUMP`, get strings, lists, sets and hashes type by type. The
   value is built under a temporary name in the key's slot and renamed
   into place. Other types are refused by name.
+- Function libraries travel too. A copy reads them with `FUNCTION DUMP`
+  and writes them to every target primary with `FUNCTION RESTORE ...
+  REPLACE`; a primary that refuses the payload (Kythira's `FUNCTION
+  DUMP` format is its own, so between Kythira and Redis or Valkey it is
+  always refused) gets each library's code from `FUNCTION LIST WITHCODE`
+  with `FUNCTION LOAD REPLACE` instead. An import loads the file's with
+  `FUNCTION LOAD REPLACE`. A side without functions (Redis before 7.0)
+  counts them as `functions-refused` and the keys still move.
+- `export` writes every database of the source (`DB ALL`, the default; a
+  cluster holds only database 0) and its function libraries into an RDB
+  file of `VERSION` (11 by default; 10 for Redis 7.0 and ElastiCache's and
+  MemoryDB's Redis OSS 7.1, 12 for Redis 7.4 and later, 80 for Valkey 9).
+  A `DUMP` payload whose type the version holds is written as it came;
+  others are decoded and re-encoded, and a value the version cannot hold
+  is refused by name. The file is written as `<file>.partial` and renamed
+  at the end, so a stopped export leaves nothing and starts over.
+- `verify` compares the target (`TO`) with the source (`FROM`, the
+  reference) as `KYTHIRA.MIGRATE VERIFY` does: type, a digest of the value
+  in canonical order, and the deadline within `TOLERANCE` milliseconds
+  (default 1000). It walks the target and reads each key on both sides,
+  then walks the source for keys the target lacks. Differences are
+  `missing` (only the source holds the key), `extra`, `type`, `value` and
+  `ttl`; `LIMIT` (default 100) caps the names listed, not the counts.
+  `SAMPLE n` checks about `n` keys a side. It keeps no checkpoint. Run it
+  with writes stopped on both sides for an exact answer.
 - `CHECKPOINT file` keeps each source primary's `SCAN` cursor (copy), or
   the keys of the file handled (import), and the counts. It is written
   through a rename at most once a second and at the end. Stop the tool
   (`SIGINT` or `SIGTERM`) and run the same command with the same file to
   resume. A file written for another job is refused.
 - The counts go to standard output as `name value` lines, followed by the
-  first 100 refused keys (`refused key reason detail`). Progress lines go
-  to standard error. The exit status is 0 when the job is done, 4 when it
-  is done but keys were refused, 3 when it was stopped, 2 for a usage
-  error, and 1 for a failure.
+  first 100 refused keys (`refused key reason detail`) and a
+  verification's differences (`difference key kind detail`). Progress
+  lines go to standard error. The exit status is 0 when the job is done,
+  4 when it is done but keys were refused or a verification found
+  differences, 3 when it was stopped, 2 for a usage error, and 1 for a
+  failure.
 
 ## Iterating the keyspace
 
