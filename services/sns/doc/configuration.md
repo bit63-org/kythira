@@ -142,6 +142,47 @@ default.
   node, a front end or a delivery node apart serves no clients. A front end
   serves gateways' calls whenever `SNS_FORWARD_SECRET` is set.
 
+### Delivery capacity
+
+A data node with `KYTHIRA_SNS_CAPACITY=delivery` runs the delivery layer's
+capacity loop while its replica leads the topic group, so only one data
+node acts at a time (the lease is the group's leadership, fenced by its
+term). Every `KYTHIRA_SNS_CAPACITY_INTERVAL_MS` it reads the member list,
+counts each delivery node that reported within three membership intervals
+(plus two seconds), and steps core's elastic capacity controller over
+three signals: backlog per delivery node, mean publish-to-delivery latency
+and the CPU overload mark. A signal held above its high mark for
+`_SUSTAINED_MS` adds one delivery node through the Docker quorum manager;
+every signal below its low mark for `_SCALE_IN_SUSTAINED_MS` marks the
+least loaded node draining, the node gives its partitions back and marks
+itself drained, and only then is its machine removed. The loop starts in a
+dry run, which decides and logs but adds and removes nothing; set
+`KYTHIRA_SNS_CAPACITY_DRY_RUN=off` once its decisions look right. A new
+machine gets `KYTHIRA_NODE_ID` from the manager and everything else from
+`KYTHIRA_SNS_CAPACITY_JOIN_ENV` (at least `KYTHIRA_SNS_ROLES=delivery`,
+`SNS_DATA_ENDPOINTS`, `SNS_FORWARD_SECRET` and the delivery credentials'
+files). The ledger is in memory: a new leader reconciles from the
+containers the manager labelled.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `KYTHIRA_SNS_CAPACITY` | | `delivery` runs the loop; data nodes only. |
+| `KYTHIRA_SNS_CAPACITY_DRY_RUN` | `on` | Decide and log, call no provider. |
+| `KYTHIRA_SNS_CAPACITY_SCALE_IN` | `on` | Allow removing delivery nodes. |
+| `KYTHIRA_SNS_CAPACITY_MIN_MEMBERS`, `_MAX_MEMBERS` | `1`, `0` | Size bounds; a max of 0 is three times the first size seen. |
+| `KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH`, `_LOW` | `1000`, `100` | Waiting messages per delivery node; a high of 0 turns it off. |
+| `KYTHIRA_SNS_CAPACITY_LATENCY_HIGH_MS`, `_LOW_MS` | `0`, `0` | Mean publish-to-delivery latency; off by default. |
+| `KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU` | `0.85` | CPU share that counts a node overloaded; 0 turns it off. |
+| `KYTHIRA_SNS_CAPACITY_SUSTAINED_MS` | `120000` | How long a high signal must hold. |
+| `KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS` | `900000` | How long every signal must stay low. |
+| `KYTHIRA_SNS_CAPACITY_COOLDOWN_MS` | `300000` | Between two decisions. |
+| `KYTHIRA_SNS_CAPACITY_DRAIN_DEADLINE_MS` | `600000` | How long a drain may take. |
+| `KYTHIRA_SNS_CAPACITY_INTERVAL_MS` | `5000` | Between rounds. |
+| `KYTHIRA_SNS_CAPACITY_DOCKER_URL` | `unix:///var/run/docker.sock` | The Docker daemon. |
+| `KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE`, `_NETWORK`, `_CLUSTER` | | Required: the image, network and cluster label of new delivery nodes. |
+| `KYTHIRA_SNS_CAPACITY_NODE_PORT` | this node's | New nodes' Raft port. |
+| `KYTHIRA_SNS_CAPACITY_JOIN_ENV` | | `;`-separated `KEY=VALUE` for new nodes. |
+
 The publish log on segment volumes (`segments`) is a later part of task
 9. A node started without
 `data` refuses to run while a replica is left in its data directory, since

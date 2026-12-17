@@ -38,6 +38,14 @@
 /// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
 /// | `SNS_MEMBERSHIP_INTERVAL_MS` | 5000 | how often a delivery node reports its backlog and latency to the delivery layer's member list and reads its drain state (`sns_delivery_membership.hpp`) |
 /// | `SNS_PLACEMENT_GROUP` | | the placement group (zone, rack) a delivery node reports, which the capacity controller spreads members over |
+/// | `KYTHIRA_SNS_CAPACITY` | | `delivery` runs the delivery layer's capacity loop on this data node while it leads the topic group (`sns_delivery_capacity.hpp`, `doc/configuration.md`) |
+/// | `KYTHIRA_SNS_CAPACITY_DRY_RUN`, `_SCALE_IN` | on, on | decide and log but call no provider; allow removing members |
+/// | `KYTHIRA_SNS_CAPACITY_MIN_MEMBERS`, `_MAX_MEMBERS` | 1, 0 | the layer's size bounds (0: three times the first size seen) |
+/// | `KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH`, `_LOW` | 1000, 100 | waiting messages per delivery node; a high of 0 turns it off |
+/// | `KYTHIRA_SNS_CAPACITY_LATENCY_HIGH_MS`, `_LOW_MS` | 0, 0 | mean publish-to-delivery latency; a high of 0 turns it off |
+/// | `KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU` | 0.85 | CPU share at which a member counts as overloaded; 0 turns it off |
+/// | `KYTHIRA_SNS_CAPACITY_SUSTAINED_MS`, `_SCALE_IN_SUSTAINED_MS`, `_COOLDOWN_MS`, `_DRAIN_DEADLINE_MS`, `_INTERVAL_MS` | 120000, 900000, 300000, 600000, 5000 | the controller's timing |
+/// | `KYTHIRA_SNS_CAPACITY_DOCKER_URL`, `_IMAGE`, `_NETWORK`, `_CLUSTER`, `_NODE_PORT`, `_JOIN_ENV` | docker.sock | the Docker quorum manager: new delivery nodes' image, network, cluster label, Raft port (0: this node's) and `;`-separated `KEY=VALUE` environment |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -46,6 +54,9 @@
 
 #include <raft/layer_roles.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -56,6 +67,43 @@
 #include <vector>
 
 namespace kythira::sns {
+
+/// The loop's settings (`KYTHIRA_SNS_CAPACITY_*`, `sns_node_options.hpp`).
+struct delivery_capacity_options {
+    /// `KYTHIRA_SNS_CAPACITY=delivery`; off runs no loop.
+    bool _enabled = false;
+    /// Decide, log and count, but call no provider. On unless
+    /// `KYTHIRA_SNS_CAPACITY_DRY_RUN=false`.
+    bool _dry_run = true;
+    bool _scale_in = true;
+    std::size_t _min_members = 1;
+    /// 0: three times the first size the loop sees.
+    std::size_t _max_members = 0;
+    /// Waiting messages per serving member; a high of 0 turns it off.
+    double _backlog_high = 1000.0;
+    double _backlog_low = 100.0;
+    /// Mean publish-to-delivery latency in ms; a high of 0 (the default)
+    /// turns it off, since the right figure depends on the endpoints.
+    double _latency_high_ms = 0.0;
+    double _latency_low_ms = 0.0;
+    /// CPU share at which a member counts as overloaded; 0 turns it off.
+    double _overload_cpu = 0.85;
+    std::chrono::milliseconds _sustained{std::chrono::minutes{2}};
+    std::chrono::milliseconds _scale_in_sustained{std::chrono::minutes{15}};
+    std::chrono::milliseconds _cooldown{std::chrono::minutes{5}};
+    std::chrono::milliseconds _drain_deadline{std::chrono::minutes{10}};
+    std::chrono::milliseconds _interval{std::chrono::seconds{5}};
+    // ── docker ───────────────────────────────────────────────────────────────
+    std::string _docker_url = "unix:///var/run/docker.sock";
+    std::string _docker_image;
+    std::string _docker_network;
+    std::string _docker_cluster;
+    /// The new machines' Raft port; 0 means this node's own.
+    std::uint16_t _node_port = 0;
+    /// `KEY=VALUE` entries every new machine gets, after KYTHIRA_NODE_ID
+    /// (the delivery role, `SNS_DATA_ENDPOINTS`, the credentials' files).
+    std::vector<std::string> _join_env;
+};
 
 struct sns_node_options {
     std::string _listen_host = "0.0.0.0";
@@ -97,6 +145,7 @@ struct sns_node_options {
     std::uint64_t _membership_interval_ms = 5000;
     std::string _placement_group;
     std::string _identity_cluster = "default";
+    delivery_capacity_options _capacity;
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
 };
@@ -118,6 +167,16 @@ namespace node_options_detail {
         v = v * 10 + static_cast<std::uint64_t>(c - '0');
     }
     return v;
+}
+
+/// A finite, non-negative decimal; nullopt when malformed.
+[[nodiscard]] inline auto parse_ratio(std::string_view s) -> std::optional<double> {
+    if (s.empty() || s.size() > 32 ||
+        s.find_first_not_of("0123456789.") != std::string_view::npos ||
+        s.find('.') != s.rfind('.') || s.front() == '.' || s.back() == '.') {
+        return std::nullopt;
+    }
+    return std::stod(std::string(s));
 }
 
 [[nodiscard]] inline auto parse_flag(std::string_view s) -> std::optional<bool> {
@@ -167,6 +226,139 @@ namespace node_options_detail {
 
 [[nodiscard]] inline auto is_account(std::string_view v) -> bool {
     return v.size() == 12 && v.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+/// `KYTHIRA_SNS_CAPACITY_*` into `o._capacity`; the refusal, if any.
+template<typename Get>
+[[nodiscard]] auto parse_capacity(const Get& get, sns_node_options& o)
+    -> std::optional<std::string> {
+    auto& c = o._capacity;
+    const auto layer = get("KYTHIRA_SNS_CAPACITY").value_or("");
+    if (!layer.empty() && layer != "delivery") {
+        return std::string("KYTHIRA_SNS_CAPACITY must be delivery or unset");
+    }
+    c._enabled = layer == "delivery";
+    for (const auto& [name, into] : {std::pair{"KYTHIRA_SNS_CAPACITY_DRY_RUN", &c._dry_run},
+                                     std::pair{"KYTHIRA_SNS_CAPACITY_SCALE_IN", &c._scale_in}}) {
+        if (const auto v = get(name)) {
+            const auto f = parse_flag(*v);
+            if (!f) {
+                return std::string(name) + " must be on or off";
+            }
+            *into = *f;
+        }
+    }
+    for (const auto& [name, into] :
+         {std::pair{"KYTHIRA_SNS_CAPACITY_MIN_MEMBERS", &c._min_members},
+          std::pair{"KYTHIRA_SNS_CAPACITY_MAX_MEMBERS", &c._max_members}}) {
+        if (const auto v = get(name)) {
+            const auto n = parse_u64(*v);
+            if (!n || *n > 10'000) {
+                return std::string(name) + " must be a number up to 10000";
+            }
+            *into = static_cast<std::size_t>(*n);
+        }
+    }
+    if (c._min_members < 1) {
+        return std::string("KYTHIRA_SNS_CAPACITY_MIN_MEMBERS must be at least 1");
+    }
+    if (c._max_members != 0 && c._max_members < c._min_members) {
+        return std::string(
+            "KYTHIRA_SNS_CAPACITY_MAX_MEMBERS must be 0 or at least "
+            "KYTHIRA_SNS_CAPACITY_MIN_MEMBERS");
+    }
+    for (const auto& [name, into] :
+         {std::pair{"KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH", &c._backlog_high},
+          std::pair{"KYTHIRA_SNS_CAPACITY_BACKLOG_LOW", &c._backlog_low},
+          std::pair{"KYTHIRA_SNS_CAPACITY_LATENCY_HIGH_MS", &c._latency_high_ms},
+          std::pair{"KYTHIRA_SNS_CAPACITY_LATENCY_LOW_MS", &c._latency_low_ms},
+          std::pair{"KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU", &c._overload_cpu}}) {
+        if (const auto v = get(name)) {
+            const auto d = parse_ratio(*v);
+            if (!d) {
+                return std::string(name) + " must be a non-negative number";
+            }
+            *into = *d;
+        }
+    }
+    if (c._overload_cpu > 1.0) {
+        return std::string("KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU must be from 0 to 1");
+    }
+    for (const auto& [name, into] :
+         {std::pair{"KYTHIRA_SNS_CAPACITY_SUSTAINED_MS", &c._sustained},
+          std::pair{"KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS", &c._scale_in_sustained},
+          std::pair{"KYTHIRA_SNS_CAPACITY_COOLDOWN_MS", &c._cooldown},
+          std::pair{"KYTHIRA_SNS_CAPACITY_DRAIN_DEADLINE_MS", &c._drain_deadline},
+          std::pair{"KYTHIRA_SNS_CAPACITY_INTERVAL_MS", &c._interval}}) {
+        if (const auto v = get(name)) {
+            const auto n = parse_u64(*v);
+            if (!n || *n < 100 || *n > 86'400'000) {
+                return std::string(name) + " must be from 100 to 86400000";
+            }
+            *into = std::chrono::milliseconds(*n);
+        }
+    }
+    c._docker_url = get("KYTHIRA_SNS_CAPACITY_DOCKER_URL").value_or(c._docker_url);
+    c._docker_image = get("KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE").value_or("");
+    c._docker_network = get("KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK").value_or("");
+    c._docker_cluster = get("KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER").value_or("");
+    if (const auto v = get("KYTHIRA_SNS_CAPACITY_NODE_PORT")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n > 65535) {
+            return std::string("KYTHIRA_SNS_CAPACITY_NODE_PORT must be a port");
+        }
+        c._node_port = static_cast<std::uint16_t>(*n);
+    }
+    // `;`-separated, since a value (an endpoint list) holds commas.
+    const auto env = get("KYTHIRA_SNS_CAPACITY_JOIN_ENV").value_or("");
+    for (std::size_t start = 0; start < env.size();) {
+        const auto semi = std::min(env.find(';', start), env.size());
+        const auto item = env.substr(start, semi - start);
+        if (!item.empty()) {
+            if (item.find('=') == std::string::npos || item.starts_with("KYTHIRA_NODE_ID=")) {
+                return std::string(
+                    "KYTHIRA_SNS_CAPACITY_JOIN_ENV entries are KEY=VALUE, and KYTHIRA_NODE_ID is "
+                    "the provider's to set");
+            }
+            c._join_env.push_back(item);
+        }
+        start = semi + 1;
+    }
+    if (!c._enabled) {
+        return std::nullopt;
+    }
+    if (!o.has(layers::role::data)) {
+        return std::string(
+            "KYTHIRA_SNS_CAPACITY needs the data role: the topic group's leader runs the loop, "
+            "on the member list it holds");
+    }
+    // The Docker quorum manager needs all three even in a dry run, where
+    // it still lists the machines it would manage.
+    for (const auto& [name, value] :
+         {std::pair{"KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE", &c._docker_image},
+          std::pair{"KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK", &c._docker_network},
+          std::pair{"KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER", &c._docker_cluster}}) {
+        if (value->empty()) {
+            return std::string(name) +
+                   " is required with KYTHIRA_SNS_CAPACITY: the image new delivery nodes run, "
+                   "the network they join and the cluster label they carry";
+        }
+    }
+    if (c._backlog_high <= 0.0 && c._latency_high_ms <= 0.0 && c._overload_cpu <= 0.0) {
+        return std::string(
+            "KYTHIRA_SNS_CAPACITY: set at least one of KYTHIRA_SNS_CAPACITY_BACKLOG_HIGH, "
+            "_LATENCY_HIGH_MS and _OVERLOAD_CPU above 0");
+    }
+    if ((c._backlog_high > 0.0 && c._backlog_low >= c._backlog_high) ||
+        (c._latency_high_ms > 0.0 && c._latency_low_ms >= c._latency_high_ms)) {
+        return std::string("KYTHIRA_SNS_CAPACITY: each low mark must be below its high mark");
+    }
+    if (c._scale_in_sustained < c._sustained) {
+        return std::string(
+            "KYTHIRA_SNS_CAPACITY_SCALE_IN_SUSTAINED_MS must be at least "
+            "KYTHIRA_SNS_CAPACITY_SUSTAINED_MS");
+    }
+    return std::nullopt;
 }
 
 }  // namespace node_options_detail
@@ -386,6 +578,9 @@ namespace node_options_detail {
         return std::string(
             "SNS_FORWARD_SECRET is required when front ends and delivery nodes run apart: "
             "confirmations are handed over signed with it");
+    }
+    if (auto refused = parse_capacity(get, o)) {
+        return std::move(*refused);
     }
     o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);
     if (o._identity_cluster.empty() || o._identity_cluster.size() > 128 ||
