@@ -548,6 +548,17 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
         env["KYTHIRA_SNS_ROLES"] = "data";
         env["KYTHIRA_NODE_PEERS"] = peers;
         env["SNS_PEER_ENDPOINTS"] = endpoints;
+        // The delivery layer's capacity loop, deciding only: the leader
+        // runs it on the member list the delivery node reports to.
+        env["KYTHIRA_SNS_CAPACITY"] = "delivery";
+        env["KYTHIRA_SNS_CAPACITY_INTERVAL_MS"] = "100";
+        // No Docker here: the manager's listings fail and are retried,
+        // and a dry run calls no provider.
+        env["KYTHIRA_SNS_CAPACITY_DOCKER_URL"] = "http://127.0.0.1:1";
+        env["KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE"] = "kythira/sns_node:test";
+        env["KYTHIRA_SNS_CAPACITY_DOCKER_NETWORK"] = "sns-test";
+        env["KYTHIRA_SNS_CAPACITY_DOCKER_CLUSTER"] = "sns-test";
+        env["SNS_MEMBERSHIP_INTERVAL_MS"] = "100";
         starting.emplace_back(
             [&data, i, env] { data[static_cast<std::size_t>(i)] = std::make_unique<node>(env); });
     }
@@ -633,6 +644,13 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     BOOST_TEST(deliverer.metric("membership_reports") >= 1);
+    // Only the topic group's leader runs capacity rounds.
+    double rounds = 0;
+    for (const auto& n : data) {
+        rounds += n->metric("capacity_rounds");
+    }
+    BOOST_TEST(rounds >= 1);
+    BOOST_TEST(deliverer.metric("capacity_rounds") == 0);
     // Create, subscribe, confirm and three publishes: every commit went to
     // the data layer, every request through the gateway.
     BOOST_TEST(api_node.metric("remote_commits") >= 6);

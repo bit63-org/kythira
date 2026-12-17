@@ -59,6 +59,8 @@
 // SNS_FORWARD_SECRET, and SNS_SIGNING_KEY_FILE so that every node signs
 // with the key whose certificate any of them serves.
 
+#include "sns_delivery_capacity_factory.hpp"
+
 #include <kythira/sns/sns_actions.hpp>
 #include <kythira/sns/sns_compat_profile.hpp>
 #include <kythira/sns/sns_confirm_handoff.hpp>
@@ -409,6 +411,13 @@ public:
                     "one node: every node must sign with the key whose certificate any of them "
                     "serves");
             }
+            if (_opt._capacity._enabled) {
+                const layers::layer_capacity_policy<> policy{
+                    sns::capacity_detail::policy_config(_opt._capacity)};
+                if (const auto errors = policy.get_validation_errors(); !errors.empty()) {
+                    return "KYTHIRA_SNS_CAPACITY: " + errors.front();
+                }
+            }
             std::string bad;
             const auto profile = sns::cluster_profile(_opt._compat, &bad);
             if (!profile) {
@@ -512,11 +521,16 @@ public:
             start_raft();
         }
         start_listener();
+        start_capacity();
     }
 
     /// The listener stops first, then delivery releases its leases while
     /// the group still runs, so another node takes the partitions at once.
     void drain() override {
+        if (_capacity) {
+            // No machine is added or removed while this node goes.
+            _capacity->stop();
+        }
         if (_server) {
             _server->stop();
         }
@@ -548,6 +562,7 @@ public:
         _front_end.reset();
         _service.reset();
         _handoff.reset();
+        _capacity.reset();
         _runner.reset();
         _membership.reset();
         _worker.reset();
@@ -592,6 +607,9 @@ public:
         };
         if (_membership) {
             out.push_back({"membership_reports", static_cast<double>(_membership->reports()), {}});
+        }
+        if (_capacity) {
+            out.push_back({"capacity_rounds", static_cast<double>(_capacity->rounds()), {}});
         }
         if (_store) {
             out.push_back(
@@ -639,6 +657,39 @@ private:
                 std::this_thread::sleep_for(_cluster_opt._tick_interval);
             }
         });
+    }
+
+    /// The delivery layer's capacity loop (KYTHIRA_SNS_CAPACITY=delivery,
+    /// data nodes only): it acts while this replica leads the topic group,
+    /// on the member list the replica holds.
+    void start_capacity() {
+        if (!_opt._capacity._enabled || !_store) {
+            return;
+        }
+        auto& store = *_store;
+        sns::delivery_member_list list{
+            ._propose =
+                [&store](std::vector<std::byte> c) -> std::optional<std::vector<std::byte>> {
+                const auto r =
+                    store.submit(sns::layer_membership_command{._command = std::move(c)});
+                if (!r) {
+                    return std::nullopt;
+                }
+                return std::vector<std::byte>{std::byte{
+                    r->_status == sns::apply_status::ok ? std::uint8_t{1} : std::uint8_t{0}}};
+            },
+            ._read = [&store] { return store.layer_members(); },
+            ._leading = [&store] { return store.leads(); },
+            ._term = [&store] { return store.term(); }};
+        // Delivery nodes report every SNS_MEMBERSHIP_INTERVAL_MS (the same
+        // setting across the cluster); three missed reports and a margin
+        // make a member stale, as Redis's gateways do.
+        const auto stale_after = std::chrono::milliseconds(3 * _opt._membership_interval_ms + 2000);
+        _capacity = make_delivery_capacity_loop(_opt._capacity, _opt._placement_group, stale_after,
+                                                std::move(list), _cluster_opt._log_level);
+        if (_capacity) {
+            _capacity->start();
+        }
     }
 
     /// The topic state the handlers and delivery use: the replica here, or
@@ -870,6 +921,8 @@ private:
     std::unique_ptr<sns::delivery_worker> _worker;
     std::unique_ptr<sns::delivery_runner> _runner;
     std::unique_ptr<sns::delivery_membership> _membership;
+    /// The delivery layer's capacity loop, on data nodes that run one.
+    std::unique_ptr<sns::delivery_capacity_loop_base> _capacity;
     std::unique_ptr<sns::sns_service> _service;
     std::unique_ptr<front_end_type> _front_end;
     std::unique_ptr<handler_type> _handler_owner;
@@ -900,6 +953,10 @@ private:
         _cluster_opt = cluster_options{};
         auto& c = _cluster_opt;
         c._data_dir = nc.data_dir / data_subdir();
+        if (_opt._capacity._node_port == 0) {
+            // New delivery nodes listen for Raft where this one does.
+            _opt._capacity._node_port = nc.raft_port;
+        }
         const bool data = _opt.has(layers::role::data);
         if (data) {
             // KYTHIRA_NODE_PEERS names the group's voters; a node without

@@ -49,7 +49,11 @@ if(TARGET network_simulator AND TARGET kythira_host_node_id
     # .kiro/specs/heavy-translation-unit-split/ task 3). An OBJECT library,
     # so its object goes straight into sns_node and into
     # kythira_sns_module's archive. Pooled: it is the whole SNS stack.
-    add_library(kythira_sns_module_stack OBJECT sns_node/sns_module_kythira_node.cpp)
+    # The delivery layer's capacity loop with the Docker quorum manager is a
+    # unit of its own (sns_node/sns_delivery_capacity_factory.hpp), so the
+    # controller is compiled once beside the module rather than inside it.
+    add_library(kythira_sns_module_stack OBJECT sns_node/sns_module_kythira_node.cpp
+                                                sns_node/sns_delivery_capacity_docker.cpp)
     target_link_libraries(kythira_sns_module_stack PRIVATE kythira_sns_node_common)
     target_compile_features(kythira_sns_module_stack PRIVATE cxx_std_23)
     set_target_properties(kythira_sns_module_stack PROPERTIES JOB_POOL_COMPILE heavy_tu)
