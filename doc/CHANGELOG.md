@@ -134,6 +134,14 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **`doc/redis-migration.md`, the migration guide.** Which of the six
+  paths to use, a cut-over runbook for each with its rollback and how
+  long to keep the old side, how to stop writes on each kind of server,
+  the ElastiCache and MemoryDB specifics (blocked commands, the
+  notification parameter, S3 bucket policies, RDB versions, IAM auth)
+  and deviations M1-M3 and M5 (`.kiro/specs/redis-migration-tooling/`
+  task 11).
+
 - **Managed-service backups in CI, and a real-cloud migration bundle.**
   An integration case imports the checked-in ElastiCache and MemoryDB
   backups and checks every key against the seed they were taken from.
