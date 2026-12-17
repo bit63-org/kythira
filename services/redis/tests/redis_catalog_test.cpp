@@ -36,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -263,6 +264,7 @@ public:
 
     [[nodiscard]] auto host(node_id_t id) -> host_type& { return *_hosts.at(id - 1); }
     [[nodiscard]] auto port(node_id_t id) -> std::uint16_t { return _gateways.at(id - 1)->port(); }
+    [[nodiscard]] auto gateway(node_id_t id) -> gateway_type& { return *_gateways.at(id - 1); }
     [[nodiscard]] auto released(node_id_t id) const -> bool { return _released[id - 1]; }
     [[nodiscard]] auto catalog(node_id_t id) -> cat::catalog_group& {
         return *_catalogs.at(id - 1);
@@ -563,6 +565,88 @@ BOOST_AUTO_TEST_CASE(evacuation_moves_the_catalog_to_a_joined_node_and_back,
     BOOST_TEST((c.catalog_voters() == std::vector<std::string>{"1", "2", "3"}));
     BOOST_TEST(ops1->call({"KYTHIRA.CATALOG", "GET", "moved"}) == bulk("1"));
     BOOST_TEST(ops->call({"KYTHIRA.EVACUATE", "CANCEL"}) == "+OK\r\n");
+}
+
+namespace {
+/// A field of a RESP2 `KYTHIRA.MIGRATE STATUS <id>` map, as text.
+auto job_field(const std::string& reply, const std::string& name) -> std::string {
+    const auto key = bulk(name);
+    const auto at = reply.find(key);
+    if (at == std::string::npos) {
+        return {};
+    }
+    auto pos = at + key.size();
+    if (reply[pos] == ':') {
+        return reply.substr(pos + 1, reply.find("\r\n", pos) - pos - 1);
+    }
+    const auto eol = reply.find("\r\n", pos);
+    const auto len = std::stoul(reply.substr(pos + 1, eol - pos - 1));
+    return reply.substr(eol + 2, len);
+}
+}  // namespace
+
+// redis-migration-tooling Requirement 11.3: job state lives in the catalog,
+// so every front end answers for every job and any of them can take a job
+// over. A verification (against a second cluster) started on node 1 is
+// paused from node 4 (no replica), resumed there, and claimed and finished
+// by node 3.
+BOOST_AUTO_TEST_CASE(migration_jobs_live_in_the_catalog, *boost::unit_test::timeout(300)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    ::setenv("KYTHIRA_MIGRATE_CATALOG_OPS", "ops-secret", 1);
+    struct unset {
+        ~unset() { ::unsetenv("KYTHIRA_MIGRATE_CATALOG_OPS"); }
+    } guard;
+    // The other side: a second cluster holding the same keys.
+    data_cluster other;
+    BOOST_REQUIRE(other.await(
+        [&] { return !other.voters_of(1).empty() && !other.voters_of(2).empty(); }, 20s));
+    auto one = admin(c, 1);
+    auto four = admin(c, 4);
+    auto there = admin(other, 1);
+    for (int i = 0; i < 20; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(there->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+    }
+    const auto id_reply =
+        one->call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + std::to_string(other.port(2)),
+                   "USER", "ops", "PASSWORD-ENV", "KYTHIRA_MIGRATE_CATALOG_OPS", "RATE", "4"});
+    BOOST_REQUIRE_MESSAGE(id_reply.starts_with("$"), id_reply);
+    const auto id =
+        id_reply.substr(id_reply.find("\r\n") + 2, id_reply.size() - id_reply.find("\r\n") - 4);
+    const auto status = [&](resp_client& r) { return r.call({"KYTHIRA.MIGRATE", "STATUS", id}); };
+
+    // Node 4 sees node 1's job and asks it to pause; node 1's worker hears.
+    BOOST_TEST(job_field(status(*four), "lease-owner") == "gateway-1");
+    BOOST_REQUIRE(four->call({"KYTHIRA.MIGRATE", "PAUSE", id}).starts_with("+OK"));
+    BOOST_REQUIRE(c.await([&] { return job_field(status(*four), "state") == "paused"; }, 30s));
+    BOOST_TEST(four->call({"KYTHIRA.MIGRATE", "STATUS"}).find(id) != std::string::npos);
+
+    // Resumed from node 4; only node 3 runs its maintenance pass here, so
+    // node 3 claims it, from the checkpoint, under the next epoch.
+    BOOST_REQUIRE(four->call({"KYTHIRA.MIGRATE", "RESUME", id}).starts_with("+OK"));
+    std::string owner;
+    std::string state;
+    BOOST_REQUIRE(c.await(
+        [&] {
+            (void)c.gateway(3).run_maintenance();
+            const auto r = status(*four);
+            state = job_field(r, "state");
+            if (state == "running") {
+                owner = job_field(r, "lease-owner");
+            }
+            return state == "done" || state == "failed";
+        },
+        120s));
+    const auto done = status(*admin(c, 2));
+    BOOST_TEST(state == "done", done);
+    BOOST_TEST(owner == "gateway-3");
+    BOOST_TEST(job_field(done, "lease-epoch") == "2");
+    // The same keys on both sides: nothing differs.
+    BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
+    BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= 20U, done);
+    BOOST_TEST(done.find("ops-secret") == std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

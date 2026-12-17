@@ -344,8 +344,9 @@ public:
         -> bool = 0;
 };
 
-/// A store in memory, one version per record (the stand-alone tool and
-/// tests; a front end until the catalog backing is wired).
+/// A store in memory, one version per record (the stand-alone tool, tests,
+/// and a front end before its cluster has a catalog; see
+/// redis_migration_catalog_store.hpp).
 class redis_migration_memory_store final : public redis_migration_store {
 public:
     [[nodiscard]] auto get(const std::string& id) -> std::optional<redis_migration_read> override {

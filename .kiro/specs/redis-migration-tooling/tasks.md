@@ -32,7 +32,12 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     (records, store interface, fenced leases, controls), `KYTHIRA.MIGRATE`
     (id 204); unit and gateway tests. Jobs use an in-memory store per
     front end until the catalog group (`redis-general-data-types` task 23)
-    lands; the catalog backing (its migration section) is a follow-up.
+    lands. Catalog backing built: `redis_migration_catalog_store.hpp`
+    (records in the catalog's migration section with a per-job version,
+    pruning of finished jobs, memory before the catalog exists); copies
+    and verifications with credentials by reference move between front
+    ends, file jobs stay on their node (`node` option), replication stays
+    with the front end that ran `REPLICAOF`.
 
 - [x] 3. RDB import
   - `KYTHIRA.RDB IMPORT` with `DB`, `PREFIX`, `ON-CONFLICT`, `DRYRUN`;
@@ -147,8 +152,9 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     (`redis_iam_auth.hpp`, checked against Kythira's SigV4 verifier; a
     real ElastiCache/MemoryDB login waits for task 10's cloud run). Bulk
     copies take `VERIFY` (9.3; file jobs and replication are verified
-    with a separate `VERIFY` against the endpoint). Left: the stand-alone
-    tool and the `migration` role.
+    with a separate `VERIFY` against the endpoint). Job hand-over
+    between front ends works now that job records are in the catalog
+    (task 2). Left: the stand-alone tool and the `migration` role.
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,
