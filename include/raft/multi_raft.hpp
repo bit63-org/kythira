@@ -1367,6 +1367,13 @@ public:
     /// @brief Linearisable read against the shard owning `key`.
     auto read_state(const Key& key, std::chrono::milliseconds timeout) -> future_type;
 
+    /// @brief Linearisable read barrier on the shard owning `key`: routed and
+    ///        counted as `read_state`, but it resolves with an empty buffer
+    ///        once the replica here has applied everything committed before
+    ///        the call (`node::read_barrier`), without copying the group's
+    ///        state. The caller reads through `with_group_state_machine`.
+    auto read_barrier(const Key& key, std::chrono::milliseconds timeout) -> future_type;
+
     /// @brief Resolve `key` to a descriptor without submitting anything.
     [[nodiscard]] auto resolve(const Key& key) const -> std::optional<descriptor_type>;
     /// @brief Resolve a shard-map position (a range bound, a split key) to
@@ -2262,8 +2269,8 @@ private:
                        std::optional<shard_epoch> expected_epoch,
                        const std::vector<std::byte>* command, bool is_read,
                        std::chrono::milliseconds timeout,
-                       const std::vector<Key>* txn_keys = nullptr, bool plain_with_keys = false)
-        -> future_type;
+                       const std::vector<Key>* txn_keys = nullptr, bool plain_with_keys = false,
+                       bool barrier_only = false) -> future_type;
 
     /// @brief A plain command on a wrapped host: envelope it, submit it, and
     ///        turn the result back into what an unwrapped host returns

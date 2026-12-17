@@ -190,6 +190,9 @@ using sinking_engine = kythira::append_sink_persistence<shared_engine, payload_s
 struct applied_log {
     std::mutex mu;
     std::vector<std::vector<std::byte>> commands;
+    // Calls to get_state(): a read_state() copies the state, a
+    // read_barrier() must not.
+    std::atomic<std::size_t> state_copies{0};
     [[nodiscard]] auto size() -> std::size_t {
         const std::lock_guard lock(mu);
         return commands.size();
@@ -206,7 +209,10 @@ public:
         _log->commands.push_back(command);
         return {};
     }
-    [[nodiscard]] auto get_state() const -> std::vector<std::byte> { return {}; }
+    [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
+        _log->state_copies.fetch_add(1);
+        return {};
+    }
     auto restore_from_snapshot(const std::vector<std::byte>&, std::uint64_t) -> void {}
 
 private:
