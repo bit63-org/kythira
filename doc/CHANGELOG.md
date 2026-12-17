@@ -163,6 +163,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **Managed-service backups in CI, and a real-cloud migration bundle.**
+  An integration case imports the checked-in ElastiCache and MemoryDB
+  backups and checks every key against the seed they were taken from.
+  `redis-migration-interop.yml` (dispatch-only; each run needs Clark's
+  go) takes an ElastiCache Redis OSS 7.1 cache and a MemoryDB Valkey
+  cluster through every path: their backups into Kythira, bulk copies
+  both ways under writes as IAM users, and Kythira's exports seeding new
+  caches, each step verified, with a cost report and teardown on failure
+  (`.kiro/specs/redis-migration-tooling/` task 10, Requirement 14).
+
 - **`kythira-redis-migrate export` and `verify`.** The stand-alone tool
   now writes any RESP server's databases and function libraries to an
   RDB file of a chosen version, and compares two servers key by key

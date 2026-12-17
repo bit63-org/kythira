@@ -25,7 +25,11 @@
         "elasticache:DeleteCacheParameterGroup",
         "elasticache:DescribeCacheParameterGroups",
         "elasticache:AddTagsToResource",
-        "elasticache:Connect"
+        "elasticache:Connect",
+        "elasticache:CreateSnapshot",
+        "elasticache:CopySnapshot",
+        "elasticache:DeleteSnapshot",
+        "elasticache:DescribeSnapshots"
       ],
       "Resource": [
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:serverlesscache:kyt-ri-*",
@@ -34,7 +38,8 @@
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:replicationgroup:kyt-ri-*",
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:cluster:kyt-ri-*",
         "arn:aws:elasticache:*:{{ACCOUNT_ID}}:subnetgroup:kyt-ri-*",
-        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:parametergroup:kyt-ri-*"
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:parametergroup:kyt-ri-*",
+        "arn:aws:elasticache:*:{{ACCOUNT_ID}}:snapshot:kyt-ri-*"
       ]
     },
     {
@@ -47,7 +52,11 @@
         "elasticache:DescribeReplicationGroups",
         "elasticache:DescribeCacheSubnetGroups",
         "elasticache:DescribeCacheParameterGroups",
-        "elasticache:DescribeEvents"
+        "elasticache:DescribeEvents",
+        "elasticache:DescribeSnapshots",
+        "memorydb:DescribeSnapshots",
+        "memorydb:DescribeEvents",
+        "s3:ListAllMyBuckets"
       ],
       "Resource": "*"
     },
@@ -67,14 +76,20 @@
         "memorydb:CreateSubnetGroup",
         "memorydb:DeleteSubnetGroup",
         "memorydb:DescribeSubnetGroups",
-        "memorydb:TagResource"
+        "memorydb:TagResource",
+        "memorydb:CreateSnapshot",
+        "memorydb:CopySnapshot",
+        "memorydb:DeleteSnapshot",
+        "memorydb:DescribeSnapshots",
+        "memorydb:Connect"
       ],
       "Resource": [
         "arn:aws:memorydb:*:{{ACCOUNT_ID}}:cluster/kyt-ri-*",
         "arn:aws:memorydb:*:{{ACCOUNT_ID}}:user/kyt-ri-*",
         "arn:aws:memorydb:*:{{ACCOUNT_ID}}:acl/kyt-ri-*",
         "arn:aws:memorydb:*:{{ACCOUNT_ID}}:subnetgroup/kyt-ri-*",
-        "arn:aws:memorydb:*:{{ACCOUNT_ID}}:parametergroup/*"
+        "arn:aws:memorydb:*:{{ACCOUNT_ID}}:parametergroup/*",
+        "arn:aws:memorydb:*:{{ACCOUNT_ID}}:snapshot/kyt-ri-*"
       ]
     },
     {
@@ -166,7 +181,11 @@
         "s3:ListBucket",
         "s3:PutObject",
         "s3:GetObject",
-        "s3:DeleteObject"
+        "s3:DeleteObject",
+        "s3:PutBucketPolicy",
+        "s3:GetBucketPolicy",
+        "s3:DeleteBucketPolicy",
+        "s3:GetBucketLocation"
       ],
       "Resource": [
         "arn:aws:s3:::kyt-ri-*",

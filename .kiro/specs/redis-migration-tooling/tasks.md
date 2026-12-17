@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 7/16 tasks complete (phase A: 7/11, phase B: 0/5)
+## Status: 9/16 tasks complete (phase A: 9/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -182,7 +182,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     inbound and an outbound replication; Docker and rootless Podman
   - _Requirements: 13.1-13.5_
 
-- [ ] 10. Interoperability with real ElastiCache and MemoryDB
+- [x] 10. Interoperability with real ElastiCache and MemoryDB
   - CI: checked-in backup files imported and verified
   - Real-cloud bundle (dispatch-only, Clark's go each run): backups via S3
     into Kythira; Kythira exports restored into new caches; bulk copy
@@ -192,6 +192,13 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     provisioned, so not scheduled until every other task in this spec
     is done and the run happens once. Each run still needs Clark's go
   - _Requirements: 14.1, 14.2_
+  - Done 2026-12-17: `managed_service_backups_import_and_verify` imports
+    the four checked-in backups and checks every key of their seeds;
+    `services/redis/migration-interop/` + `redis-migration-interop.yml`
+    are the bundle (ElastiCache Redis OSS 7.1 and MemoryDB Valkey;
+    IAM-user tokens made per copy by the workflow side, since the runner
+    holds no credentials). Its first run waits for Clark's go and for
+    the role's policy to be applied again (`provision-role.sh`).
 
 - [ ] 11. Phase A documentation
   - `doc/redis-migration.md`: paths, runbooks with rollback, ElastiCache
