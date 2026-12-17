@@ -1159,11 +1159,15 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     const auto upper = resp_to_upper(cmd._argv[0]);
     const auto started = std::chrono::steady_clock::now();
     if (_config._log_commands) {
-        // AUTH/HELLO arguments are secrets: never in a trace (Requirement 11.4).
-        bool redact = upper == "AUTH" || upper == "HELLO";
+        // AUTH/HELLO arguments are secrets: never in a trace (Requirement 11.4);
+        // nor is anything past KYTHIRA.MIGRATE's first two arguments, where
+        // SECRET SET's value and a PASSWORD go (migration Requirement 10.2).
+        const std::size_t redact_from = (upper == "AUTH" || upper == "HELLO") ? 1
+                                        : upper == "KYTHIRA.MIGRATE"          ? 3
+                                                                              : 4;
         std::string args;
         for (std::size_t i = 1; i < cmd._argv.size() && i < 4; ++i) {
-            args += redact ? " <redacted>" : " " + cmd._argv[i].substr(0, 64);
+            args += i >= redact_from ? " <redacted>" : " " + cmd._argv[i].substr(0, 64);
         }
         _logger.log(log_level::debug, "redis command",
                     {{"source", s._source}, {"command", upper}, {"args", args}});

@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 13/20 tasks complete (phase A: 13/15, phase B: 0/5)
+## Status: 14/20 tasks complete (phase A: 14/15, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -314,7 +314,7 @@ Lettered so phase B keeps its numbers. Each is one PR.
   - Run once under rootless Podman as well as Docker
   - _Requirements: 13.3-13.5_
 
-- [ ] 11e. Credentials kept in the catalog under KMS
+- [x] 11e. Credentials kept in the catalog under KMS
   - `KYTHIRA.MIGRATE SECRET SET|DEL|LIST <name>`: the secret is sealed
     with the cluster's KMS provider and stored in the catalog's
     migration section; jobs and the `migration` role refer to it as
@@ -324,6 +324,28 @@ Lettered so phase B keeps its numbers. Each is one PR.
   - Key rotation re-seals; a job whose secret is deleted fails with a
     clear reason; tests with the in-process KMS provider
   - _Requirements: 10.2 (third form)_
+  - Done 2026-12-17. `redis_migration_secrets.hpp`: AES-256-GCM under a
+    fresh data key per seal, the data key wrapped by the KMS provider
+    with context `kythira:purpose=redis-migration-secret`,
+    `kythira:secret=<name>` (the name is also the cipher's additional
+    data, so a record copied to another name does not open); stored as
+    text under `secret:<name>` in the migration section (the job store
+    skips entries it cannot decode, and job ids never take that form).
+    `KYTHIRA.MIGRATE SECRET SET|DEL|LIST|ROTATE`; endpoint option
+    `SECRET <name>`, kept in the job's credentials reference and opened
+    by `resolve_migration_password` on whichever worker runs the job.
+    Provider: `KYTHIRA_REDIS_MIGRATION_KMS*` (the Raft log's settings,
+    renamed), else the Raft log's own. There is no `MONITOR` in Kythira;
+    the command trace now redacts `KYTHIRA.MIGRATE` past its first two
+    arguments, `SLOWLOG` already shows no non-key argument, and the audit
+    line names the secret, never the value. Tests:
+    `redis_migration_secrets_unit_test` (local provider: seal, open,
+    another name or passphrase or a changed byte refused, re-seal),
+    `redis_endpoint_credentials_unit_test`, and `redis_catalog_test`
+    `migration_secrets_are_sealed_in_the_catalog` (sealed on node 1,
+    listed on the node without a catalog replica, a verify job started
+    on node 2 opens it, `ROTATE`, a paused job fails on resume after
+    `DEL`, a new job is refused).
 
 ## Phase B — joining a Redis Cluster as a member
 

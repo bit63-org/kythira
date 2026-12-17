@@ -134,6 +134,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **Migration passwords sealed in the catalog.** `KYTHIRA.MIGRATE
+  SECRET SET <name> <password>` seals a password for the other side of
+  a migration under the cluster's KMS provider and keeps it in the
+  catalog; `REPLICAOF`, `KYTHIRA.MIGRATE FROM|TO|VERIFY` and the
+  `migration` role name it as `SECRET <name>`, and any worker opens it
+  when it runs or resumes the job. `SECRET LIST`, `DEL` and `ROTATE`
+  (re-seal under the current key). The plain value is never stored,
+  logged or audited (`.kiro/specs/redis-migration-tooling/` task 11e).
+
 - **`CLIENT PAUSE` and `CLIENT UNPAUSE` across the cluster.** A pause
   is a catalog record every gateway applies before `CLIENT PAUSE`
   answers, so clients are held on whichever gateway they use: `WRITE`
