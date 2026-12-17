@@ -490,6 +490,48 @@ BOOST_AUTO_TEST_CASE(a_data_node_keeps_its_publish_log_on_a_segment_node) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(an_sse_topic_is_sealed_in_the_log_and_delivered_in_the_clear) {
+    // SNS_KMS=local: the front end seals a KmsMasterKeyId topic's messages,
+    // the log holds ciphertext, and delivery opens them (Requirement 9.1).
+    temp_dir dir;
+    const auto raft_port = kythira::testing::free_port();
+    const auto api_port = kythira::testing::free_port();
+    auto env = base_env(dir, "1", raft_port, api_port);
+    env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api_port);
+    std::ofstream(dir.path / "kms-passphrase") << "a passphrase for the test\n";
+    env["SNS_KMS"] = "local";
+    env["SNS_KMS_PASSPHRASE_FILE"] = (dir.path / "kms-passphrase").string();
+    subscriber hook;
+    node n(env);
+    auto r = n.call_until_ok("CreateTopic", {{"Name", "secret"},
+                                             {"Attributes.entry.1.key", "KmsMasterKeyId"},
+                                             {"Attributes.entry.1.value", "alias/sns-test"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto arn = element(r.body(), "TopicArn");
+    r = n.call_until_ok("Subscribe",
+                        {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto confirmation = hook.wait(1);
+    BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+    r = n.open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    r = n.call_until_ok("Publish", {{"TopicArn", arn}, {"Message", "plain words in the clear"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto got = hook.wait(2);
+    BOOST_TEST_REQUIRE(got.size() == 2U);
+    BOOST_TEST(got[1].at("Message").as_string() == "plain words in the clear");
+    // Nothing in the publish log on disk reads as the message.
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir.path / "1")) {
+        if (e.is_regular_file()) {
+            std::ifstream in(e.path(), std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+            BOOST_TEST(bytes.find("plain words in the clear") == std::string::npos,
+                       e.path().string());
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(every_node_of_three_answers_and_delivers_once) {
     temp_dir dir;
     write_signing_key(dir);
