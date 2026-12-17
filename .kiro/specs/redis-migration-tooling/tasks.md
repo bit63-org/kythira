@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 9/16 tasks complete (phase A: 9/11, phase B: 0/5)
+## Status: 10/16 tasks complete (phase A: 10/11, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -197,10 +197,15 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     holds no credentials). Its first run waits for Clark's go and for
     the role's policy to be applied again (`provision-role.sh`).
 
-- [ ] 11. Phase A documentation
+- [x] 11. Phase A documentation
   - `doc/redis-migration.md`: paths, runbooks with rollback, ElastiCache
     and MemoryDB specifics, deviations M1-M3 and M5
   - _Requirements: 11.1, 11.2, 16.2_
+  - Done 2026-12-17. Gaps it states: no `CONFIG_REDIS_MIGRATION` switch
+    yet (Requirement 16.1), the gateway's import and copy jobs leave
+    function libraries (the tool carries them), and Kythira has no
+    `CLIENT PAUSE`, so the runbooks stop writes on Kythira through the
+    ACL. Cluster membership is described as not built (phase B).
 
 ## Phase B — joining a Redis Cluster as a member
 

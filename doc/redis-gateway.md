@@ -1236,7 +1236,10 @@ limits as the typed commands.
 ### Migration jobs
 
 The migration tooling (`.kiro/specs/redis-migration-tooling/`) runs RDB
-imports and exports, replication and bulk copies as **jobs**. A job record
+imports and exports, replication and bulk copies as **jobs**. Which path
+to use, the cut-over runbooks with their rollbacks, and the ElastiCache
+and MemoryDB specifics are in [redis-migration.md](redis-migration.md);
+this section and the ones after it are the reference. A job record
 holds its kind, endpoints (never credentials, only a reference to them),
 options, state, checkpoint, counts, the first refusals by name, and a
 lease. A worker claims a job with a fenced lease: claiming bumps the
