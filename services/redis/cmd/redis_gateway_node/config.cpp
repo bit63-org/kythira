@@ -429,6 +429,13 @@ auto from_env() -> node_options {
             throw std::invalid_argument(std::string("redis_gateway_node: KYTHIRA_REDIS_ROLES: ") +
                                         e.what());
         }
+#if !defined(KYTHIRA_REDIS_GATEWAY_MIGRATION)
+        if (o._gateway._layer_roles.has(layers::role::migration)) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_ROLES=migration needs a build with "
+                "CONFIG_REDIS_MIGRATION=y");
+        }
+#endif
     }
     // Numeric or canonical composite text by `KYTHIRA_NODE_ID_KIND`; a text
     // build also takes `metadata:<provider>` and asks the instance metadata
@@ -733,6 +740,12 @@ auto from_env() -> node_options {
                                   get_opt("KYTHIRA_REDIS_IMMUTABLE_VALUES", "true"));
     g._forwarding =
         to_bool("KYTHIRA_REDIS_FORWARDING", get_opt("KYTHIRA_REDIS_FORWARDING", "true"));
+    // The migration tooling (redis-migration-tooling Requirement 16.1): the
+    // build's choice, like pub/sub. Without it the role is refused at the
+    // top of from_env().
+#if !defined(KYTHIRA_REDIS_GATEWAY_MIGRATION)
+    g._migration = false;
+#endif
     g._migration_dir = get_opt("KYTHIRA_REDIS_MIGRATION_DIR", "");
     g._repl_backlog_bytes =
         static_cast<std::size_t>(to_u64("KYTHIRA_REDIS_REPL_BACKLOG_BYTES",

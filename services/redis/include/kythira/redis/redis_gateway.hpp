@@ -195,6 +195,12 @@ struct redis_gateway_config {
     std::size_t _sweep_batch = 1024;
     bool _immutable_values = true;
     bool _forwarding = true;
+    /// The migration tooling (redis-migration-tooling, `CONFIG_REDIS_MIGRATION`):
+    /// `KYTHIRA.RDB`, `KYTHIRA.MIGRATE`, `REPLICAOF`/`SLAVEOF`, `SYNC`,
+    /// `PSYNC` and `REPLCONF`. Off, they answer as unknown commands and no
+    /// job worker starts. On here so library users and tests have it;
+    /// `redis_gateway_node` turns it off unless the build has the option.
+    bool _migration = true;
     /// The directory `KYTHIRA.RDB IMPORT` reads from and `EXPORT` writes to
     /// (redis-migration-tooling tasks 3-4). Paths are taken relative to it
     /// and may not leave it. Empty: both are refused.

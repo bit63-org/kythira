@@ -288,7 +288,9 @@ jobs:
           full = load('configs/ci_full_defconfig')
           off = load('configs/ci_no_redis_defconfig')
           diff = {n for n in full.keys() | off.keys() if full.get(n) != off.get(n)}
-          extra = sorted(n for n in diff if not n.startswith('REDIS_GATEWAY'))
+          # Every REDIS_* symbol is the module's (REDIS_CLUSTER_MEMBER and
+          # REDIS_MIGRATION depend on the gateway too), so they may differ.
+          extra = sorted(n for n in diff if not n.startswith('REDIS_'))
           if extra or off.get('REDIS_GATEWAY') != 'n':
               print(f"::error::ci_no_redis_defconfig differs from ci_full_defconfig "
                     f"beyond the module: {extra}")

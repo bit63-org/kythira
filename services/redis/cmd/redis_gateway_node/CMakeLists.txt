@@ -133,6 +133,10 @@ function(_kythira_redis_gateway_kconfig target scope)
     if(KCONFIG_REDIS_GATEWAY_PUBSUB)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_PUBSUB)
     endif()
+    # CONFIG_REDIS_MIGRATION (redis-migration-tooling Requirement 16.1).
+    if(KCONFIG_REDIS_MIGRATION)
+        target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_MIGRATION)
+    endif()
     if(KCONFIG_REDIS_GATEWAY_REPLICATED_ACL)
         target_compile_definitions(${target} ${scope} KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL)
     endif()
@@ -197,7 +201,8 @@ add_executable(redis_gateway_node_snapshot EXCLUDE_FROM_ALL ${_REDIS_GATEWAY_SOU
 _kythira_redis_gateway_settings(redis_gateway_node_snapshot PRIVATE)
 set_target_properties(redis_gateway_node_snapshot PROPERTIES JOB_POOL_COMPILE heavy_tu)
 # It carries the options Kconfig turns on by default as well (blocking
-# lists, scripts, replicated ACL, cluster mode and pub/sub), so the images
+# lists, scripts, replicated ACL, cluster mode and pub/sub) and the
+# migration tooling the migration path scenario needs, so the images
 # built from it serve the same commands a default build does: the client
 # suites' phase 2 case needs cluster mode, scripts and pub/sub. Each only
 # changes what is accepted (cluster mode and the catalog ACL stay off until
@@ -210,6 +215,7 @@ target_compile_definitions(redis_gateway_node_snapshot PRIVATE
     KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL
     KYTHIRA_REDIS_GATEWAY_CLUSTER
     KYTHIRA_REDIS_GATEWAY_PUBSUB
+    KYTHIRA_REDIS_GATEWAY_MIGRATION
 )
 set_target_properties(redis_gateway_node_snapshot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
