@@ -25,6 +25,7 @@
 
 #include <kythira/redis/redis_acl.hpp>
 #include <kythira/redis/redis_acl_admin.hpp>
+#include <kythira/redis/redis_client_pause.hpp>
 #include <kythira/redis/redis_notify.hpp>
 #include <kythira/redis/redis_pubsub.hpp>
 #include <kythira/redis/redis_admin_answer.hpp>
@@ -1763,6 +1764,15 @@ protected:
     /// the catalog, and the events of a write this node's leader committed.
     auto handle_config(session& s, const resp_command& cmd) -> std::string;
     auto refresh_notify_flags(bool force) -> void;
+    /// `CLIENT PAUSE` across the cluster (redis-migration-tooling task
+    /// 11c): the pause from the catalog, read again when the catalog moved
+    /// on (or `force`), and how long `cmd` must wait before it runs on `s`
+    /// (zero: run it now). The connection holds the command meanwhile.
+    auto refresh_client_pause(bool force) -> void;
+    [[nodiscard]] auto client_pause_wait(const session& s, const resp_command& cmd)
+        -> std::chrono::milliseconds;
+    /// `CLIENT PAUSE <ms> [WRITE|ALL]` and `CLIENT UNPAUSE`.
+    auto client_pause(session& s, const resp_command& cmd, bool pause) -> std::string;
     /// `entry` committed on this node's leader replica and `apply()`
     /// answered `result`. One flag check when notifications are off.
     auto notify_committed(const std::vector<std::byte>& entry, const std::vector<std::byte>& result)
@@ -1803,6 +1813,13 @@ protected:
     std::atomic<std::uint32_t> _notify_text_flags{0};
     std::uint64_t _notify_catalog_seen = 0;
     std::mutex _notify_mu;
+    /// The pause in force: its deadline (unix ms, 0 for none) and whether
+    /// it holds every command (else writes only). One atomic read on the
+    /// command path when there is no pause.
+    std::atomic<std::int64_t> _pause_until_ms{0};
+    std::atomic<bool> _pause_all{false};
+    std::uint64_t _pause_catalog_seen = 0;
+    std::mutex _pause_mu;
     struct shard_registration {
         node_id_type _leader{};
         redis_pubsub::shard_table::clock::time_point _renewed{};
