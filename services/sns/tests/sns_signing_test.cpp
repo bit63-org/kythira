@@ -14,6 +14,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/sns/sns_signing.hpp>
+#include <kythira/sns/sns_signing_share.hpp>
 
 #include <boost/json.hpp>
 
@@ -194,4 +195,150 @@ BOOST_AUTO_TEST_CASE(confirmations_sign_their_own_members) {
                "arn:aws:sns:us-east-1:111122223333:t\nType\nSubscriptionConfirmation\n");
     BOOST_TEST(
         sns::verify_signature(k.certificate_pem(), sns::string_to_sign(f), s->_signature, "1"));
+}
+
+// ---- the shared key (task 9, Requirement 7.3) ------------------------------
+
+namespace {
+
+constexpr std::string_view k_secret = "forwarding-secret-0123";
+
+/// The topic group, as far as the shared keys go: one state machine every
+/// node's sync reads and commits to.
+struct shared_state {
+    sns::topic_state_machine<std::uint64_t> _sm;
+    std::uint64_t _index = 0;
+    int _submits = 0;
+
+    auto read() -> sns::signing_key_list { return _sm.signing_keys(); }
+    auto submit(const sns::topic_command& c) -> std::optional<sns::apply_result> {
+        ++_submits;
+        return sns::decode_result(_sm.apply(sns::encode_command(c), ++_index));
+    }
+};
+
+auto sync_for(shared_state& state, sns::signing_keyring& ring, std::int64_t& now,
+              std::int64_t rotate_ms = 0) -> sns::signing_key_sync {
+    return sns::signing_key_sync(
+        ring,
+        {._secret = std::string(k_secret),
+         ._common_name = "sns.kythira.test",
+         ._rotate_ms = rotate_ms,
+         ._activation_ms = 1000},
+        [&state] { return state.read(); },
+        [&state](const sns::topic_command& c) { return state.submit(c); }, [&now] { return now; });
+}
+
+auto signer_id(const sns::signing_keyring& ring) -> std::string {
+    const auto sig = ring.sign("x", "1");
+    BOOST_REQUIRE(sig.has_value());
+    const auto& url = sig->_signing_cert_url;
+    const auto from = url.rfind('-') + 1;
+    return url.substr(from, url.size() - from - 4);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_sealed_key_opens_only_under_its_secret_and_id) {
+    const auto k = sns::signing_key::generate("a", k_now_s);
+    const auto sealed = sns::seal_signing_key(k, 5, k_secret);
+    BOOST_TEST(sealed._id == k.id());
+    BOOST_TEST(sealed._added_ms == 5);
+    // No PEM in the clear.
+    const std::string raw(reinterpret_cast<const char*>(sealed._sealed.data()),
+                          sealed._sealed.size());
+    BOOST_TEST(raw.find("PRIVATE KEY") == std::string::npos);
+    const auto back = sns::open_signing_key(sealed, k_secret);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST(back->id() == k.id());
+    BOOST_TEST(sns::verify_signature(k.certificate_pem(), "d", back->sign("d", "2"), "2"));
+
+    BOOST_TEST(!sns::open_signing_key(sealed, "another-secret-0123456").has_value());
+    auto renamed = sealed;
+    renamed._id = sns::signing_key::generate("b", k_now_s).id();
+    BOOST_TEST(!sns::open_signing_key(renamed, k_secret).has_value());
+    auto flipped = sealed;
+    flipped._sealed.back() ^= std::byte{1};
+    BOOST_TEST(!sns::open_signing_key(flipped, k_secret).has_value());
+    auto cut = sealed;
+    cut._sealed.resize(10);
+    BOOST_TEST(!sns::open_signing_key(cut, k_secret).has_value());
+    BOOST_CHECK_THROW(static_cast<void>(sns::seal_signing_key(k, 5, "")), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(nodes_starting_together_share_one_key) {
+    shared_state state;
+    std::int64_t now = 1'000'000;
+    sns::signing_keyring front(
+        {._cert_base_url = "https://fe/", ._now_ms = [&now] { return now; }});
+    sns::signing_keyring delivery(
+        {._cert_base_url = "https://fe/", ._now_ms = [&now] { return now; }});
+    auto a = sync_for(state, front, now);
+    auto b = sync_for(state, delivery, now);
+    BOOST_TEST(front.empty());
+    BOOST_TEST(a.step());
+    BOOST_TEST(b.step());
+    // One key went in; both sign with it and serve its certificate.
+    BOOST_TEST(state.read()._keys.size() == 1U);
+    BOOST_TEST(a.committed() + b.committed() == 1U);
+    BOOST_TEST(signer_id(front) == signer_id(delivery));
+    BOOST_TEST(
+        front.certificate_for_path("/SimpleNotificationService-" + signer_id(delivery) + ".pem")
+            .has_value());
+    // Later rounds change nothing and commit nothing.
+    const auto submits = state._submits;
+    now += 60'000;
+    BOOST_TEST(a.step());
+    BOOST_TEST(b.step());
+    BOOST_TEST(state._submits == submits);
+
+    // A node with another secret cannot open it, and commits none of its
+    // own over it.
+    sns::signing_keyring stranger({});
+    sns::signing_key_sync odd(
+        stranger, {._secret = "another-secret-0123456", ._common_name = "x"},
+        [&state] { return state.read(); },
+        [&state](const sns::topic_command& c) { return state.submit(c); }, [&now] { return now; });
+    BOOST_TEST(!odd.step());
+    BOOST_TEST(odd.unopened() == 1U);
+    BOOST_TEST(state.read()._keys.size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_rotated_key_is_served_before_it_signs) {
+    shared_state state;
+    std::int64_t now = 1'000'000;
+    const auto clock = [&now] { return now; };
+    sns::signing_keyring front({._cert_base_url = "https://fe/", ._now_ms = clock});
+    sns::signing_keyring delivery({._cert_base_url = "https://fe/", ._now_ms = clock});
+    auto a = sync_for(state, front, now, 50'000);
+    auto b = sync_for(state, delivery, now, 50'000);
+    BOOST_TEST(b.step());
+    BOOST_TEST(a.step());
+    const auto first = signer_id(delivery);
+
+    // Due: the delivery node commits the next key. It is served at once
+    // and signs only after the activation time.
+    now += 50'000;
+    BOOST_TEST(b.step());
+    BOOST_TEST(state.read()._keys.size() == 2U);
+    const auto second = state.read()._keys.back()._id;
+    BOOST_TEST(second != first);
+    BOOST_TEST(signer_id(delivery) == first);
+    BOOST_TEST(a.step());
+    BOOST_TEST(state.read()._keys.size() == 2U);
+    BOOST_TEST(
+        front.certificate_for_path("/SimpleNotificationService-" + second + ".pem").has_value());
+    now += 1000;
+    BOOST_TEST(signer_id(delivery) == second);
+    BOOST_TEST(signer_id(front) == second);
+    // The old certificate stays served through the overlap.
+    BOOST_TEST(
+        front.certificate_for_path("/SimpleNotificationService-" + first + ".pem").has_value());
+
+    // A node starting now reads both and signs with the newer.
+    sns::signing_keyring late({._now_ms = clock});
+    auto c = sync_for(state, late, now, 50'000);
+    BOOST_TEST(c.step());
+    BOOST_TEST(signer_id(late) == second);
+    BOOST_TEST(c.committed() == 0U);
 }

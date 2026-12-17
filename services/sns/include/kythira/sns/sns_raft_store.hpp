@@ -337,6 +337,10 @@ public:
                           std::vector<layers::layer_member>{});
     }
 
+    [[nodiscard]] auto signing_keys() const -> signing_key_list override {
+        return on_replica([](const auto& sm) { return sm.signing_keys(); }, signing_key_list{});
+    }
+
 private:
     Host& _host;
     forwarder _forward;

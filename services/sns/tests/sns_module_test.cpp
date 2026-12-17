@@ -615,9 +615,10 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     // and committing leases and cursors through the data nodes, and alone
     // sends anything to a subscriber: the front end hands it Subscribe's
     // confirmation over SNS_DELIVERY_ENDPOINTS. Every link names the
-    // gateway, which passes the unsigned GETs on whole.
+    // gateway, which passes the unsigned GETs on whole. No node has a key
+    // file: the front end and the delivery node share a signing key sealed
+    // in the topic state.
     temp_dir dir;
-    write_signing_key(dir);
     const auto raft = kythira::testing::free_port_block(6);
     const auto api = kythira::testing::free_port_block(6);
     const auto front_url = "http://127.0.0.1:" + std::to_string(api + 3);
@@ -635,8 +636,6 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     }
     const auto with_common = [&](env_map env) {
         env["SNS_ENDPOINT"] = public_url;
-        env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
-        env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
         return env;
     };
     std::vector<std::unique_ptr<node>> data(3);
@@ -714,10 +713,25 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     const auto got = hook.wait(4);
     BOOST_TEST_REQUIRE(got.size() == 4U);
     // Delivered by the delivery node, signed with the shared key, its
-    // certificate served by the API node.
+    // certificate served by the API node: the signature verifies.
     const auto cert_url = std::string(got[1].at("SigningCertURL").as_string());
     BOOST_TEST(cert_url.starts_with(public_url));
-    BOOST_TEST(front.open(cert_url).result_int() == 200U);
+    const auto cert = front.open(cert_url);
+    BOOST_TEST_REQUIRE(cert.result_int() == 200U);
+    const auto& note = got[1];
+    const std::string signed_text =
+        "Message\n" + std::string(note.at("Message").as_string()) + "\nMessageId\n" +
+        std::string(note.at("MessageId").as_string()) + "\nTimestamp\n" +
+        std::string(note.at("Timestamp").as_string()) + "\nTopicArn\n" + arn +
+        "\nType\nNotification\n";
+    BOOST_TEST(kythira::sns::verify_signature(cert.body(), signed_text,
+                                              std::string(note.at("Signature").as_string()), "1"));
+    // One of the two committed the key; the confirmation was signed with
+    // it too.
+    BOOST_TEST(api_node.metric("signing_keys_committed") +
+                   deliverer.metric("signing_keys_committed") ==
+               1);
+    BOOST_TEST(confirmation[0].at("SigningCertURL").as_string() == cert_url);
     // The runner adds a pass to its totals after the pass ends.
     double delivered = 0;
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -772,11 +786,16 @@ BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     BOOST_TEST_REQUIRE(e.has_value());
     BOOST_TEST(e->find("SNS_FORWARD_SECRET is required with more than one node") !=
                std::string::npos);
-    env["SNS_FORWARD_SECRET"] = "forwarding-secret-0123456789";
+    // With the secret the nodes share a signing key sealed in the topic
+    // state; rotating it needs the secret.
+    env.erase("KYTHIRA_NODE_PEERS");
+    env["SNS_SIGNING_KEY_ROTATE_DAYS"] = "7";
     e = m.configure(lookup);
     BOOST_TEST_REQUIRE(e.has_value());
-    BOOST_TEST(e->find("SNS_SIGNING_KEY_FILE and SNS_SIGNING_CERT_FILE are required") !=
+    BOOST_TEST(e->find("SNS_SIGNING_KEY_ROTATE_DAYS rotates the key shared under") !=
                std::string::npos);
+    env.erase("SNS_SIGNING_KEY_ROTATE_DAYS");
+    env["SNS_FORWARD_SECRET"] = "forwarding-secret-0123456789";
 
     // A node leaving the data role must not leave a replica behind.
     env.erase("KYTHIRA_NODE_PEERS");
