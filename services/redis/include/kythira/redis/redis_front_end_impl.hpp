@@ -14188,6 +14188,10 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
             std::string _what;
         };
         std::uint64_t last_record = 0;
+        std::string peer_text;
+        if (auto it = job._options.find("peer"); it != job._options.end()) {
+            peer_text = it->second;
+        }
         const auto record = [&](bool force) {
             const auto now = now_ms();
             if (!force && now < last_record + 1000) {
@@ -14197,6 +14201,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
             const auto signal = redis_migration_record(
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = applied < 0 ? 0 : static_cast<std::uint64_t>(applied);
+                    if (!peer_text.empty()) {
+                        j._options["peer"] = peer_text;
+                    }
                     if (replid.empty()) {
                         j._options.erase("master-replid");
                     } else {
@@ -14357,7 +14364,22 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                             throw std::runtime_error(*err);
                         }
                     }
-                    const auto start = client.handshake(opt, listening_port, replid, applied);
+                    // Name ourselves to the primary and learn what it is
+                    // (Requirement 1.5), as copies and verifications do.
+                    redis_psync_hello hello;
+                    hello._introduction = redis_peer_introduction(_config._kythira_version);
+                    hello._ask_info = true;
+                    const auto start =
+                        client.handshake(opt, listening_port, replid, applied, hello);
+                    if (!start._info.empty()) {
+                        auto text =
+                            redis_peer_describe(redis_detect_peer(start._info, opt._host, false));
+                        if (text != peer_text) {
+                            peer_text = std::move(text);
+                            _logger.log(log_level::info, "redis migration: the primary",
+                                        {{"job", job._id}, {"peer", peer_text}});
+                        }
+                    }
                     if (start._full) {
                         status([&](redis_replica_status& r) { r._state = "sync"; });
                         // A crash while the snapshot loads must sync again.
