@@ -1239,6 +1239,13 @@ protected:
     auto handle_migration_job(session& s, const resp_command& cmd) -> std::string;
     /// A job record as `KYTHIRA.MIGRATE STATUS` answers it.
     auto migration_job_reply(session& s, const redis_migration_job& j) -> std::string;
+    /// A job command's `WAIT`: the job's status once it ends or pauses.
+    /// Polls the job store with a growing interval (20 ms up to 1 s): with
+    /// the catalog-backed store each poll is a linearizable read of the
+    /// catalog group, and a fixed 20 ms poll from a few waiters starved
+    /// the group's leader of the time its lease renewals needed.
+    auto wait_for_migration_job(session& s, redis_migration_store& store, const std::string& id)
+        -> std::string;
     /// `KYTHIRA.RDB IMPORT` (redis-migration-tooling task 3).
     auto handle_rdb(session& s, const resp_command& cmd) -> std::string;
     /// This front end as a job lease owner.

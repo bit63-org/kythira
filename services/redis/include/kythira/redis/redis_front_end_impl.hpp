@@ -12243,6 +12243,29 @@ auto redis_front_end<Host, Logger, Metrics>::handle_acl(session& s, const resp_c
 // ── migration jobs (redis-migration-tooling task 2) ─────────────────────────
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::wait_for_migration_job(session& s,
+                                                                    redis_migration_store& store,
+                                                                    const std::string& id)
+    -> std::string {
+    constexpr std::chrono::milliseconds k_first_poll{20};
+    constexpr std::chrono::milliseconds k_longest_poll{1000};
+    auto poll = k_first_poll;
+    for (;;) {
+        auto read = store.get(id);
+        if (!read) {
+            return s._writer.error("ERR migration job '" + id + "' disappeared");
+        }
+        const auto state = read->_job._state;
+        if (redis_migration_finished(state) || state == redis_migration_state::paused ||
+            !_running.load()) {
+            return migration_job_reply(s, read->_job);
+        }
+        std::this_thread::sleep_for(poll);
+        poll = std::min(poll * 2, k_longest_poll);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::migration_job_reply(session& s,
                                                                  const redis_migration_job& j)
     -> std::string {
@@ -12565,18 +12588,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_rdb(session& s, const resp_c
     if (!opt._wait) {
         return s._writer.bulk(job._id);
     }
-    for (;;) {
-        auto read = store->get(job._id);
-        if (!read) {
-            return s._writer.error("ERR migration job '" + job._id + "' disappeared");
-        }
-        const auto state = read->_job._state;
-        if (redis_migration_finished(state) || state == redis_migration_state::paused ||
-            !_running.load()) {
-            return migration_job_reply(s, read->_job);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
-    }
+    return wait_for_migration_job(s, *store, job._id);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -12954,18 +12966,7 @@ auto redis_front_end<Host, Logger, Metrics>::rdb_export_command(session& s, cons
         if (!opt._wait) {
             return s._writer.bulk(job._id);
         }
-        for (;;) {
-            auto read = store->get(job._id);
-            if (!read) {
-                return s._writer.error("ERR migration job '" + job._id + "' disappeared");
-            }
-            const auto state = read->_job._state;
-            if (redis_migration_finished(state) || state == redis_migration_state::paused ||
-                !_running.load()) {
-                return migration_job_reply(s, read->_job);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        }
+        return wait_for_migration_job(s, *store, job._id);
     }
 }
 
@@ -14665,18 +14666,7 @@ auto redis_front_end<Host, Logger, Metrics>::copy_from_command(session& s, const
         if (!o._wait) {
             return s._writer.bulk(job._id);
         }
-        for (;;) {
-            auto read = store->get(job._id);
-            if (!read) {
-                return s._writer.error("ERR migration job '" + job._id + "' disappeared");
-            }
-            const auto state = read->_job._state;
-            if (redis_migration_finished(state) || state == redis_migration_state::paused ||
-                !_running.load()) {
-                return migration_job_reply(s, read->_job);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        }
+        return wait_for_migration_job(s, *store, job._id);
     }
 }
 
@@ -15991,18 +15981,7 @@ auto redis_front_end<Host, Logger, Metrics>::verify_command(session& s, const re
         if (!o._wait) {
             return s._writer.bulk(job._id);
         }
-        for (;;) {
-            auto read = store->get(job._id);
-            if (!read) {
-                return s._writer.error("ERR migration job '" + job._id + "' disappeared");
-            }
-            const auto state = read->_job._state;
-            if (redis_migration_finished(state) || state == redis_migration_state::paused ||
-                !_running.load()) {
-                return migration_job_reply(s, read->_job);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        }
+        return wait_for_migration_job(s, *store, job._id);
     }
 }
 
@@ -16367,6 +16346,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
         // This cluster's side of a key.
         const auto read_here = [&](const std::string& key) -> redis_verify_side {
             auto pttl = local({"PTTL", key});
+            const auto read_ms = now_ms();
             auto dump = local({"DUMP", key});
             if (pttl.is_error() || dump.is_error()) {
                 throw job_failure{"reading '" + key +
@@ -16376,7 +16356,10 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
                 return {};
             }
             try {
-                return redis_verify_present(rdb_restore_value(dump._text), pttl._integer, true);
+                auto side =
+                    redis_verify_present(rdb_restore_value(dump._text), pttl._integer, true);
+                side._read_ms = read_ms;
+                return side;
             } catch (const rdb_error& e) {
                 throw job_failure{"decoding the DUMP of '" + key + "' here: " + e.what()};
             }
@@ -16385,8 +16368,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
         // redirects followed one key at a time.
         std::function<redis_verify_side(redis_remote_client&, const std::string&, int)> read_one;
         const auto settle_there = [&](redis_remote_client& c, const std::string& key,
-                                      const std::array<redis_reply, 3>& r,
-                                      int depth) -> redis_verify_side {
+                                      const std::array<redis_reply, 3>& r, int depth,
+                                      std::uint64_t read_ms) -> redis_verify_side {
             for (const auto& reply : r) {
                 if (auto to = redis_parse_redirect(reply); to && depth < 3) {
                     auto& there = conn(to->_host, to->_port);
@@ -16408,6 +16391,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
             }
             std::optional<std::vector<std::string>> fallback;
             auto side = redis_verify_remote_side(r[0], r[1], r[2], key, fallback);
+            side._read_ms = read_ms;
             if (fallback) {
                 auto reply = c.call(*fallback);
                 if (reply.is_error()) {
@@ -16425,7 +16409,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
         read_one = [&](redis_remote_client& c, const std::string& key,
                        int depth) -> redis_verify_side {
             auto r = c.pipeline({{"PTTL", key}, {"TYPE", key}, {"DUMP", key}});
-            return settle_there(c, key, {std::move(r[0]), std::move(r[1]), std::move(r[2])}, depth);
+            return settle_there(c, key, {std::move(r[0]), std::move(r[1]), std::move(r[2])}, depth,
+                                now_ms());
         };
         const auto read_there = [&](const std::vector<std::string>& keys) {
             std::map<std::size_t, std::vector<std::size_t>> by_shard;
@@ -16444,12 +16429,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
                     cmds.push_back({"DUMP", keys[i]});
                 }
                 auto replies = c.pipeline(cmds);
+                const auto read_ms = now_ms();
                 for (std::size_t n = 0; n < idx.size(); ++n) {
                     out[idx[n]] =
                         settle_there(c, keys[idx[n]],
                                      {std::move(replies[n * 3]), std::move(replies[n * 3 + 1]),
                                       std::move(replies[n * 3 + 2])},
-                                     0);
+                                     0, read_ms);
                 }
             }
             return out;

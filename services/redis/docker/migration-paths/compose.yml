@@ -1,0 +1,135 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The migration path scenario (.kiro/specs/redis-migration-tooling/
+# task 9, Requirement 13; services/redis/tests/docker/
+# migration_paths_test.cpp): a three-node co-located Kythira cluster, a
+# Redis 7.2 and a Valkey 8 server, a three-node Redis 7.2 cluster, and,
+# under the `load` profile, a Redis and a Valkey that start from the RDB
+# file Kythira exported.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** Everything names everything else by service
+#     name; the test forms the Redis cluster with the addresses it reads
+#     from inside the containers at run time.
+#   * **No fixed host ports.** Only kv1 and kv2 publish RESP, on the
+#     loopback ports the test picked with tests/test_ports.hpp
+#     (KYTHIRA_MIG_PORT_KV1, _KV2). The test drives the other servers with
+#     `exec ... redis-cli`.
+#   * **No runtime named anywhere.** The test drives this file through
+#     `container_runtime()` / `compose_prefix()`.
+#   * **No capabilities, no privileged or host networking.** Faults are
+#     `kill` and `CLIENT KILL`.
+#
+# Kythira reads the servers' dump.rdb and writes its exports through
+# the servers' data volumes, mounted under KYTHIRA_REDIS_MIGRATION_DIR
+# (/migration/redis, /migration/valkey); the test opens their mode so
+# the gateway's user (10001) may write there. The reference servers have
+# no password on `default`, and a `nodump` user without DUMP and
+# RESTORE for the type-by-type paths (its password reaches the gateways
+# as KYTHIRA_MIGRATE_NODUMP, kythira.env). Images are pinned by digest as in
+# ../differential/compose.yml; KYTHIRA_MIG_REGISTRY swaps the registry
+# (mirror.gcr.io/ where Docker Hub rate-limits).
+
+name: kythira-redis-migration-paths
+
+x-gateway: &gateway
+  image: kythira-txn-chaos:dev
+  env_file: kythira.env
+  networks:
+    - migration_net
+
+x-gateway-env: &gateway-env
+  KYTHIRA_PEERS: "1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000"
+  KYTHIRA_REDIS_PEER_GATEWAYS: "1=kv1:6379,2=kv2:6379,3=kv3:6379"
+
+x-gateway-volumes: &gateway-volumes
+  - ./acl.txt:/etc/kythira/acl.txt:ro
+  - redis-data:/migration/redis
+  - valkey-data:/migration/valkey
+
+x-reference-args: &reference-args
+  ["--save", "", "--appendonly", "no",
+   "--user", "nodump", "on", ">nodump-secret", "~*", "&*", "+@all", "-dump", "-restore"]
+
+x-redis: &redis
+  image: ${KYTHIRA_MIG_REGISTRY:-docker.io/}library/redis:7.2@sha256:5b816bb37d9707a70f10ef5002ecf8ee431750d397010fc4314c93dca887962f
+  networks:
+    - migration_net
+
+x-valkey: &valkey
+  image: ${KYTHIRA_MIG_REGISTRY:-docker.io/}valkey/valkey:8.0@sha256:04b9002ae24bbe66687fb025052ed9bcebb54f8da3937338eb718d98d362887f
+  networks:
+    - migration_net
+
+services:
+  kv1:
+    <<: *gateway
+    hostname: kv1
+    volumes: *gateway-volumes
+    environment:
+      <<: *gateway-env
+      KYTHIRA_NODE_ID: "1"
+    ports:
+      - "127.0.0.1:${KYTHIRA_MIG_PORT_KV1:?set by the test}:6379"
+
+  kv2:
+    <<: *gateway
+    hostname: kv2
+    volumes: *gateway-volumes
+    environment:
+      <<: *gateway-env
+      KYTHIRA_NODE_ID: "2"
+    ports:
+      - "127.0.0.1:${KYTHIRA_MIG_PORT_KV2:?set by the test}:6379"
+
+  kv3:
+    <<: *gateway
+    hostname: kv3
+    volumes: *gateway-volumes
+    environment:
+      <<: *gateway-env
+      KYTHIRA_NODE_ID: "3"
+
+  redis:
+    <<: *redis
+    command: *reference-args
+    volumes:
+      - redis-data:/data
+
+  valkey:
+    <<: *valkey
+    command: *reference-args
+    volumes:
+      - valkey-data:/data
+
+  # The Redis cluster for the cluster-mode bulk copies, formed by the test.
+  rc1: &cluster-node
+    <<: *redis
+    command: ["--save", "", "--appendonly", "no", "--cluster-enabled", "yes",
+              "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "3000"]
+  rc2: *cluster-node
+  rc3: *cluster-node
+
+  # Servers that start from Kythira's export (kythira.rdb in their volume).
+  redis-load:
+    <<: *redis
+    profiles: ["load"]
+    command: ["--save", "", "--appendonly", "no", "--dbfilename", "kythira.rdb"]
+    volumes:
+      - redis-data:/data
+
+  valkey-load:
+    <<: *valkey
+    profiles: ["load"]
+    command: ["--save", "", "--appendonly", "no", "--dbfilename", "kythira.rdb"]
+    volumes:
+      - valkey-data:/data
+
+volumes:
+  redis-data: {}
+  valkey-data: {}
+
+networks:
+  migration_net: {}
