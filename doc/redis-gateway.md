@@ -191,6 +191,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change) |
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
+| `KYTHIRA_REDIS_MIGRATION_KMS` | (the Raft log's `KYTHIRA_RAFT_LOG_KMS`) | The KMS provider that seals `KYTHIRA.MIGRATE SECRET` values: `off`, `local`, `aws` or `kythira`, with `KYTHIRA_REDIS_MIGRATION_KMS_KEY_ID`, `_PASSPHRASE`, `_KMS_ENDPOINT`, `_KMS_REGION` and `_KMS_CA` as for the Raft log. Every gateway needs the same one |
 | `KYTHIRA_REDIS_MIGRATION_DIR` | (empty) | The directory `KYTHIRA.RDB IMPORT` reads RDB files from and `KYTHIRA.RDB EXPORT` writes them to; paths are relative to it and may not leave it. Empty refuses both |
 | `KYTHIRA_REDIS_REPL_BACKLOG_BYTES` | `67108864` | Each group's change feed for outbound replication keeps at most this many bytes of effects; a replica further behind takes a full sync |
 | `KYTHIRA_REDIS_REPL_RDB_VERSION` | `11` | The RDB version of an outbound replica's full sync and `RESTORE` payloads: 10, 11, 12 or 80 (Valkey). 11 suits Redis 7.2+ and Valkey; 10 Redis 7.0 |
@@ -1442,6 +1443,7 @@ other server with the same options. `<endpoint>` is `host:port`,
 |---|---|
 | `PASSWORD-FILE file` | The file's contents (a trailing line break dropped), a file in the migration directory (`KYTHIRA_REDIS_MIGRATION_DIR`) |
 | `PASSWORD-ENV name` | The gateway's environment variable `name`, which must start with `KYTHIRA_MIGRATE_` (so a command cannot send another of the process's secrets to a server of its choosing) |
+| `SECRET name` | A password `KYTHIRA.MIGRATE SECRET SET name password` sealed in the catalog under the cluster's KMS provider (`KYTHIRA_REDIS_MIGRATION_KMS*`, else `KYTHIRA_RAFT_LOG_KMS*`); see `doc/redis-migration.md`, *Before any migration*. `SECRET LIST`, `DEL name` and `ROTATE` manage them |
 | `IAM service region name` | An IAM authentication token for an ElastiCache or MemoryDB IAM-enabled user: `service` is `elasticache` (`name` = the replication group), `elasticache-serverless` (the serverless cache) or `memorydb` (the cluster). The token is signed with the gateway's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` and made anew for every connection (it lasts 15 minutes). Needs `USER` (the user's id) and `TLS` |
 | `PASSWORD secret` | Inline. It shows in no log, audit record or `SLOWLOG`, but it is on the command line of whoever runs it, and the job can only run on the front end that took it |
 

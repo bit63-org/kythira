@@ -9,6 +9,7 @@
 #include <kythira/redis/redis_server_identity.hpp>
 #include <raft/layer_identity_uri.hpp>
 #include <raft/net_bind.hpp>
+#include <raft/raft_log_kms.hpp>
 #include <raft/route_cache.hpp>
 
 #include <arpa/inet.h>
@@ -747,6 +748,38 @@ auto from_env() -> node_options {
     g._migration = false;
 #endif
     g._migration_dir = get_opt("KYTHIRA_REDIS_MIGRATION_DIR", "");
+    // Sealed migration secrets (redis-migration-tooling task 11e): the
+    // KYTHIRA_REDIS_MIGRATION_KMS* settings, named like the Raft log's
+    // (KYTHIRA_RAFT_LOG_KMS -> KYTHIRA_REDIS_MIGRATION_KMS, _KMS_KEY_ID,
+    // _PASSPHRASE, _KMS_ENDPOINT, _KMS_REGION, _KMS_CA); unset, the
+    // cluster's Raft log KMS settings. Off: SECRET is refused.
+#if defined(KYTHIRA_REDIS_GATEWAY_MIGRATION)
+    {
+        const bool own = !get_opt("KYTHIRA_REDIS_MIGRATION_KMS", "").empty();
+        const auto get = [&](const char* var) -> std::string {
+            std::string name(var);
+            constexpr std::string_view raft = "KYTHIRA_RAFT_LOG_";
+            if (own && name.starts_with(raft)) {
+                name = "KYTHIRA_REDIS_MIGRATION_" + name.substr(raft.size());
+            }
+            return get_opt(name.c_str(), "");
+        };
+        kythira::raft_log_encryption_settings kms;
+        try {
+            kms = kythira::raft_log_encryption_settings::from(get);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(
+                std::string("redis_gateway_node: migration secrets KMS (") +
+                (own ? "KYTHIRA_REDIS_MIGRATION_KMS*, named as KYTHIRA_RAFT_LOG_* below"
+                     : "KYTHIRA_RAFT_LOG_KMS*") +
+                "): " + e.what());
+        }
+        if (kms.enabled()) {
+            g._migration_kms = kythira::detail::raft_log_kms::make_provider(kms);
+            g._migration_kms_key_id = kms.key_id;
+        }
+    }
+#endif
     g._repl_backlog_bytes =
         static_cast<std::size_t>(to_u64("KYTHIRA_REDIS_REPL_BACKLOG_BYTES",
                                         get_opt("KYTHIRA_REDIS_REPL_BACKLOG_BYTES", "67108864")));
