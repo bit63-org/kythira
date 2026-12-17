@@ -102,6 +102,17 @@ default.
   partitions move to another once its leases lapse. Delivery nodes alone
   read the delivery credentials (below), and a node without `delivery`
   that is given any of them refuses to start.
+- A delivery node keeps a record in the delivery layer's member list,
+  which is replicated in the topic group itself (`layer_membership_core`
+  commands, kept in its snapshots). Every `SNS_MEMBERSHIP_INTERVAL_MS` it
+  announces itself until its record is committed, then reports its
+  backlog (the records its partitions have yet to deliver), its mean
+  delivery latency since the last report (publish to delivered) and its
+  CPU share. A record marked draining makes the node take no new
+  partitions, give back the leases it holds, and commit `drained`, after
+  which its partitions move to the other delivery nodes. A record set back
+  to serving lets it take partitions again. A node that stops leaves the
+  list (`sns_delivery_membership.hpp`).
 - With `front_end`, the node runs the SNS API. Without `data` it holds no
   replica and its `KYTHIRA_NODE_PEERS` is not read: every commit goes to
   the data nodes of `SNS_DATA_ENDPOINTS` (the leader commits it), and every
@@ -142,6 +153,8 @@ that replica would still count toward the group's quorum.
 | `SNS_DATA_ENDPOINTS` | | `scheme://host:port` of each data node's SNS listener, comma-separated. Required by a front end or delivery node without `data`. |
 | `SNS_FRONT_END_ENDPOINTS` | | `scheme://host:port` of each front end's SNS listener, comma-separated. Required by a gateway without `front_end`. |
 | `SNS_DELIVERY_ENDPOINTS` | | `scheme://host:port` of each delivery node's SNS listener, comma-separated. Required by a front end without `delivery`. |
+| `SNS_MEMBERSHIP_INTERVAL_MS` | `5000` | How often a delivery node reports to the member list (100 to 600000). |
+| `SNS_PLACEMENT_GROUP` | | The placement group a delivery node's member record carries. |
 | `SNS_IDENTITY_CLUSTER` | `default` | The cluster part of the layer identities accepted over TLS. |
 
 Over TLS with a peer CA, internal callers are held to their layer

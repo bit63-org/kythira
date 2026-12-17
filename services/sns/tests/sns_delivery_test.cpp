@@ -10,12 +10,14 @@
 // dead-letter queue for exhausted and refused deliveries, FIFO order per
 // group with a slow group not holding back the rest, pending
 // subscriptions, throttling, lease fencing between two workers and a
-// drain, email with no relay, and confirmation messages.
+// drain, email with no relay, confirmation messages, and a delivery node in
+// the delivery layer's member list (announce, backlog, latency, drain).
 
 #define BOOST_TEST_MODULE sns_delivery_test
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/sns/sns_delivery.hpp>
+#include <kythira/sns/sns_delivery_membership.hpp>
 #include <kythira/sns/sns_signing.hpp>
 
 #include <raft/record_segment_store.hpp>
@@ -962,6 +964,100 @@ BOOST_AUTO_TEST_CASE(timestamps_and_policies_parse) {
     BOOST_TEST(sns::replay_status("p", 1, {r}) == "In progress");
     r._done = true;
     BOOST_TEST(sns::replay_status("p", 1, {r}) == "Completed");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(delivery_membership)
+
+BOOST_FIXTURE_TEST_CASE(a_delivery_node_announces_reports_its_backlog_and_drains, fixture) {
+    namespace L = kythira::layers;
+    const auto arn = create("orders", {});
+    subscribe(arn, "sqs", k_queue);
+    sns::delivery_worker w{state, targets, config("node-a")};
+    std::int64_t cpu = 0;
+    sns::delivery_membership m{state, w,
+                               sns::delivery_member_config{._id = "node-a",
+                                                           ._address = "http://a:9911",
+                                                           ._placement_group = "zone-1",
+                                                           ._interval = std::chrono::seconds(5)},
+                               [this] { return now; }, [&cpu] { return cpu; }};
+
+    // A pass that delivered what was published, then the first report.
+    publish(arn, "m1");
+    now += 250;
+    auto totals = w.run_once();
+    BOOST_TEST(totals._delivered == 1U);
+    BOOST_TEST(totals._latency_samples == 1U);
+    m.after_pass(totals);
+    BOOST_TEST(m.announced());
+    auto members = state.layer_members();
+    BOOST_TEST_REQUIRE(members.size() == 1U);
+    BOOST_TEST(members[0].roles.has(L::role::delivery));
+    BOOST_TEST(members[0].placement_group == "zone-1");
+    BOOST_TEST(members[0].load.latency_ms == 250.0);
+    // What the pass found waiting when it began.
+    BOOST_TEST(members[0].load.backlog == 1U);
+
+    // Before the interval, nothing is written.
+    m.after_pass(totals);
+    BOOST_TEST(m.reports() == 1U);
+
+    // The backlog is what a pass found waiting when it began: two
+    // messages published since the cursor.
+    publish(arn, "m2");
+    publish(arn, "m3");
+    now += 5'000;
+    cpu += 1'000;
+    totals += w.run_once();
+    BOOST_TEST(w.backlog() == 2U);
+    m.after_pass(totals);
+    members = state.layer_members();
+    BOOST_TEST(members[0].load.backlog == 2U);
+    BOOST_TEST(members[0].load.cpu > 0.0);
+    BOOST_TEST(m.reports() == 2U);
+
+    // An operator (or the capacity controller) drains it: the next report
+    // gives the lease back, takes nothing new, and marks it drained.
+    BOOST_TEST((state
+                    .submit(sns::layer_membership_command{
+                        ._command = L::layer_membership_core::encode_drain(
+                            "node-a", L::drain_state::draining)})
+                    ->_status == sns::apply_status::ok));
+    now += 5'000;
+    m.after_pass(totals);
+    BOOST_TEST(w.draining());
+    BOOST_TEST(w.held().empty());
+    BOOST_TEST((state.layer_members()[0].drain == L::drain_state::drained));
+    BOOST_TEST(w.run_once()._leases_acquired == 0U);
+    // Another worker takes the partition at once.
+    sns::delivery_worker b{state, targets, config("node-b")};
+    BOOST_TEST(b.run_once()._leases_acquired == 1U);
+
+    // Back to serving: it takes partitions again (once b lets go).
+    BOOST_TEST((state
+                    .submit(sns::layer_membership_command{
+                        ._command = L::layer_membership_core::encode_drain(
+                            "node-a", L::drain_state::serving)})
+                    ->_status == sns::apply_status::ok));
+    now += 5'000;
+    m.after_pass(totals);
+    BOOST_TEST(!w.draining());
+    b.release_all();
+    BOOST_TEST(w.run_once()._leases_acquired == 1U);
+
+    // A clean stop leaves the list.
+    w.release_all();
+    BOOST_TEST(m.leave());
+    BOOST_TEST(state.layer_members().empty());
+    // Gone from the list: the next report announces again.
+    now += 5'000;
+    m.after_pass(totals);
+    BOOST_TEST(!m.announced());
+    now += 5'000;
+    m.after_pass(totals);
+    BOOST_TEST(m.announced());
+    BOOST_TEST(state.layer_members().size() == 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

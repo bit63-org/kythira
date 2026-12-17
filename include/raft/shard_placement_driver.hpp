@@ -209,6 +209,11 @@ struct node_report {
     std::vector<PlacementGroupId> _labels{};
     std::chrono::milliseconds _uptime{};
 
+    /// @brief A delivery layer member's waiting messages and recent
+    ///        publish-to-delivery latency (`layer_load`); 0 elsewhere.
+    std::uint64_t _backlog{0};
+    double _latency_ms{0.0};
+
     [[nodiscard]] auto node_id() const -> const NodeId& { return _node_id; }
     [[nodiscard]] auto overloaded() const -> bool { return _overloaded; }
 };

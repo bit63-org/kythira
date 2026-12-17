@@ -189,6 +189,7 @@ BOOST_AUTO_TEST_CASE(every_command_round_trips) {
                                 ._end_seq = 8},
         s::finish_replay_command{
             ._partition = {7, 1, 0}, ._owner = "w", ._token = 3, ._subscription_id = 5},
+        s::layer_membership_command{._command = bytes_of(R"({"op":"leave","id":"7"})")},
     };
     BOOST_TEST(all.size() == std::variant_size_v<s::topic_command>);
     for (const auto& c : all) {
@@ -1084,4 +1085,55 @@ BOOST_AUTO_TEST_CASE(replays_rewind_and_resume_where_they_were) {
     BOOST_TEST(f.r.run(s::unsubscribe_command{._subscription_id = f.sub})._status ==
                s::apply_status::ok);
     BOOST_TEST(f.r._sm->replay(f.sub, 0) == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(the_delivery_layers_member_list_is_replicated_and_snapshotted) {
+    // Task 9, Requirement 10.4: core's membership records ride in the
+    // topic group while topics live in one group.
+    namespace L = kythira::layers;
+    using core = L::layer_membership_core;
+    replica r;
+    L::layer_member m;
+    m.id = "7";
+    m.roles = L::role_set{L::role::delivery};
+    m.address = "http://dv7:9911";
+    BOOST_TEST(r.run(s::layer_membership_command{._command = core::encode_announce(m)})._status ==
+               s::apply_status::ok);
+    L::layer_load load;
+    load.backlog = 1200;
+    load.latency_ms = 40.0;
+    BOOST_TEST(
+        r.run(s::layer_membership_command{._command = core::encode_load("7", load, 5)})._status ==
+        s::apply_status::ok);
+    // A command the core refuses (a stranger's load) changes nothing.
+    BOOST_TEST(
+        r.run(s::layer_membership_command{._command = core::encode_load("8", load, 6)})._status ==
+        s::apply_status::invalid_parameter);
+    BOOST_TEST(r.run(s::layer_membership_command{._command = bytes_of("{nonsense")})._status ==
+               s::apply_status::invalid_parameter);
+    BOOST_TEST_REQUIRE(r._sm->layer_members().size() == 1U);
+    BOOST_TEST(r._sm->layer_members()[0].load.backlog == 1200U);
+
+    // The command round-trips through the codec, and a snapshot carries
+    // the list.
+    const s::topic_command c = s::layer_membership_command{._command = core::encode_leave("7")};
+    const auto back = s::decode_command(s::encode_command(c));
+    BOOST_TEST(std::get<s::layer_membership_command>(back)._command ==
+               std::get<s::layer_membership_command>(c)._command);
+    sm_type restored;
+    restored.restore_from_snapshot(r._sm->get_state(), r._index);
+    BOOST_TEST_REQUIRE(restored.layer_members().size() == 1U);
+    BOOST_TEST((restored.layer_members()[0] == r._sm->layer_members()[0]));
+    BOOST_TEST((r._sm->get_state()[0] == std::byte{3}));
+
+    // A version 2 snapshot (no list) still restores: drop the list's
+    // bytes and the version byte says 2.
+    auto v2 = sm_type{}.get_state();
+    const auto empty_list =
+        L::layer_membership_core::to_bytes(L::layer_membership_core{}.to_json());
+    v2.resize(v2.size() - empty_list.size() - 4);
+    v2[0] = std::byte{2};
+    sm_type old;
+    old.restore_from_snapshot(v2, 1);
+    BOOST_TEST(old.layer_members().empty());
 }

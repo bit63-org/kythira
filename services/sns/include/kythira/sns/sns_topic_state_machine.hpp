@@ -27,7 +27,12 @@
 ///   fencing token;
 /// - **cursors** (a subscription's last delivered sequence in a log
 ///   partition) and **retry state** (a message waiting for its next attempt
-///   to one subscription), both committed only under the current token.
+///   to one subscription), both committed only under the current token;
+/// - **the delivery layer's member list** (task 9, Requirement 10.4): core's
+///   `layer_membership_core`, the records of the layer membership group,
+///   kept here while topics live in one group, so delivery nodes announce,
+///   report backlog and latency, and drain through the data layer they
+///   already reach, and the capacity loop reads it on the leader.
 ///
 /// ### Publishing
 ///
@@ -81,6 +86,7 @@
 /// but writes nothing.
 
 #include <kythira/sns/sns_codec.hpp>
+#include <raft/layer_membership.hpp>
 #include <raft/record_segment_store.hpp>
 #include <raft/types.hpp>
 
@@ -453,13 +459,20 @@ struct finish_replay_command {
     std::uint64_t _subscription_id = 0;
 };
 
+/// One command of the layer membership group (`layer_membership_core`'s
+/// encoders: announce, leave, drain, load), applied to the member list
+/// here. Refused (`invalid_parameter`) when the core refuses it.
+struct layer_membership_command {
+    std::vector<std::byte> _command{};
+};
+
 using topic_command =
     std::variant<create_topic_command, delete_topic_command, set_topic_attribute_command,
                  tag_topic_command, subscribe_command, confirm_subscription_command,
                  unsubscribe_command, set_subscription_attribute_command, publish_command,
                  acquire_lease_command, renew_lease_command, release_lease_command,
                  commit_delivery_command, trim_log_command, start_replay_command,
-                 finish_replay_command>;
+                 finish_replay_command, layer_membership_command>;
 
 namespace detail {
 
@@ -556,6 +569,9 @@ inline auto put(codec::writer& w, const start_replay_command& c) -> void {
 inline auto put(codec::writer& w, const finish_replay_command& c) -> void {
     put(w, c._partition);
     w.str(c._owner).u64(c._token).u64(c._subscription_id);
+}
+inline auto put(codec::writer& w, const layer_membership_command& c) -> void {
+    w.bytes(c._command);
 }
 
 }  // namespace detail
@@ -763,6 +779,12 @@ inline constexpr std::uint8_t k_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 16: {
+            layer_membership_command c;
+            c._command = r.bytes();
+            out = std::move(c);
+            break;
+        }
         default:
             throw sns_codec_error("sns codec: unknown command kind");
     }
@@ -938,6 +960,7 @@ public:
         _cursors = std::move(incoming._cursors);
         _retries = std::move(incoming._retries);
         _replays = std::move(incoming._replays);
+        _members = std::move(incoming._members);
         _last_applied_index = index;
         // A publish log the snapshot does not know (a topic first published
         // to after it, written before a crash) goes; the log replays it.
@@ -1077,6 +1100,11 @@ public:
         return it == _replays.end() ? nullptr : &it->second;
     }
 
+    /// The delivery layer's members, by id.
+    [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> {
+        return _members.members();
+    }
+
     [[nodiscard]] auto find_dedup(std::uint64_t topic_id, std::string_view dedup_id) const
         -> const dedup_record* {
         const auto it = _dedup.find(std::pair{topic_id, std::string(dedup_id)});
@@ -1092,8 +1120,9 @@ public:
 
     // ---- snapshot codec ---------------------------------------------------
 
-    /// 2 adds replays; a version 1 snapshot (none) still restores.
-    static constexpr std::uint8_t snapshot_version = 2;
+    /// 2 adds replays, 3 the delivery layer's member list; older
+    /// snapshots (without them) still restore.
+    static constexpr std::uint8_t snapshot_version = 3;
 
     [[nodiscard]] auto serialize() const -> std::vector<std::byte> {
         codec::writer w;
@@ -1149,6 +1178,8 @@ public:
             w.u64(key.first).u32(key.second).u64(r._policy_id).u64(r._end_seq);
             w.u64(r._resume_seq).boolean(r._done);
         }
+        const auto members = layers::layer_membership_core::to_bytes(_members.to_json());
+        w.bytes(members);
         return w.take();
     }
 
@@ -1157,7 +1188,7 @@ private:
                      std::vector<record_segment_descriptor>& active) -> void {
         codec::reader r(blob);
         const auto version = r.u8();
-        if (version != 1 && version != snapshot_version) {
+        if (version == 0 || version > snapshot_version) {
             throw sns_codec_error("sns codec: unknown snapshot version");
         }
         _next_topic_id = r.u64();
@@ -1260,6 +1291,15 @@ private:
                 rp._resume_seq = r.u64();
                 rp._done = r.boolean();
                 _replays.insert_or_assign(cursor_key{sub, part}, rp);
+            }
+        }
+        if (version >= 3) {
+            const auto members = r.bytes();
+            try {
+                _members.from_json(boost::json::parse(std::string_view(
+                    reinterpret_cast<const char*>(members.data()), members.size())));
+            } catch (const std::exception& e) {
+                throw sns_codec_error(std::string("sns codec: bad member list: ") + e.what());
             }
         }
         r.expect_end("snapshot");
@@ -1736,6 +1776,13 @@ private:
         return {._id = c._token};
     }
 
+    auto apply_one(const layer_membership_command& c) -> apply_result {
+        if (!_members.apply_command(c._command)) {
+            return refuse(apply_status::invalid_parameter, "membership command refused");
+        }
+        return {};
+    }
+
     auto apply_one(const finish_replay_command& c) -> apply_result {
         if (!holds(c._partition, c._owner, c._token)) {
             return refuse(apply_status::lease_lost);
@@ -1798,6 +1845,7 @@ private:
     std::map<cursor_key, std::uint64_t> _cursors;
     std::map<retry_key, retry_record> _retries;
     std::map<cursor_key, replay_record> _replays;
+    layers::layer_membership_core _members;
 };
 
 }  // namespace kythira::sns
