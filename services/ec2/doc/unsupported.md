@@ -8,9 +8,9 @@ here with its planned task, its reason and the exact error it returns.
 operation is in neither list, so a model upgrade that adds one fails until it
 is placed.
 
-The pinned model has 811 operations. Nothing is implemented yet: the gateway
-and front end arrive with tasks 2 and 3. Once they do, every operation listed
-here is answered with EC2's `UnsupportedOperation` error (HTTP 400, in EC2's
+The pinned model has 811 operations. `ec2_node` implements the region
+describes (DescribeRegions, DescribeAvailabilityZones, DescribeInstanceTypes);
+every operation listed here is answered with EC2's `UnsupportedOperation` error (HTTP 400, in EC2's
 `<Response><Errors><Error>` document), never with an empty success, so a
 caller cannot mistake a refusal for an accepted change (Requirement 14.1).
 The request is authenticated first, so an unsigned caller gets SigV4's error
@@ -329,7 +329,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeApplicationStatus` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeApplicationStatusCheckAssociations` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeApplicationStatusChecks` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeAvailabilityZones` | task 4 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeAwsNetworkPerformanceMetricSubscriptions` | none (out of scope) | AWS network performance metrics have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeBundleTasks` | none (out of scope) | Instance bundling is a Windows instance-store feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeByoipCidrs` | none (out of scope) | Bring-your-own IP ranges have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -393,7 +392,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeInstanceStatus` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstanceTopology` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstanceTypeOfferings` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeInstanceTypes` | task 4 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInstances` | task 13 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeInternetGateways` | task 13 (empty list) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1); the describe answers an empty list so tools that list before they act keep working (Requirement 14.2). | none once task 13 lands (empty list); `UnsupportedOperation`, HTTP 400 until then |
 | `DescribeIpamByoasn` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -437,7 +435,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribePrefixLists` | none (out of scope) | Managed prefix lists have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `DescribePrincipalIdFormat` | none (out of scope) | EC2's long-ID opt-in is over; Kythira IDs always have the long form. | `UnsupportedOperation`, HTTP 400 |
 | `DescribePublicIpv4Pools` | none (out of scope) | Public IPv4 pools have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeRegions` | task 4 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeReplaceRootVolumeTasks` | none (out of scope) | Root volume replacement is not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeReservedInstances` | none (out of scope) | Reserved Instances are a billing feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeReservedInstancesListings` | none (out of scope) | Reserved Instances are a billing feature with no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |

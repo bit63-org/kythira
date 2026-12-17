@@ -128,10 +128,14 @@ is one PR unless noted.
     registered on the front end).
   - Part done (December 16, 2026): `ec2_ids.hpp` renders and parses IDs
     through antikythera's `proto::ec2_id` (with each kind's
-    `InvalidXxxID.Malformed` code). Still open: serving the describes from
-    `ec2_node` (and then moving them to `implemented-operations.txt`); and
-    CreateTags, DeleteTags and DescribeTags, which need the resource groups
-    of tasks 10-13.
+    `InvalidXxxID.Malformed` code). `ec2_node` now serves DescribeRegions,
+    DescribeAvailabilityZones and DescribeInstanceTypes over core's Beast
+    server behind the full front end (`ec2_node_options.hpp`,
+    `ec2_listener.hpp`, `ec2_node_serve_test`, and a signed DescribeRegions
+    against the daemon in a container under Docker and rootless Podman),
+    and they are in `implemented-operations.txt`. Still open: CreateTags,
+    DeleteTags and DescribeTags, which need the resource groups of tasks
+    10-13.
 
 - [x] 5. Fleet layer, server records and the simulated backend
   - Link server over core TLS (TLS 1.3, client certificates from Kythira's
