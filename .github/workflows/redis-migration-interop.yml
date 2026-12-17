@@ -1,0 +1,225 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+name: Redis Migration Interop
+
+# The migration paths against AWS's managed Redis
+# (.kiro/specs/redis-migration-tooling/ task 10, Requirement 14.2): an
+# ElastiCache Redis OSS 7.1 cache and a MemoryDB Valkey cluster are
+# seeded, their own backups go through S3 into Kythira, bulk copies run
+# both ways under writes as the caches' IAM users, Kythira's RDB exports
+# seed new caches, and every step is verified with kythira-redis-migrate
+# verify. Then the cost is estimated and everything is deleted, including
+# on failure. services/redis/migration-interop/README.md has the details.
+#
+# Dispatch only, never scheduled, and it spends money: each run needs
+# Clark's go in his own words. Three switches: the
+# REDIS_MIGRATION_INTEROP_ENABLED repository variable, the
+# redis-aws-interop environment (Clark is its required reviewer) and the
+# role it assumes, AWS_REDIS_INTEROP_ROLE_ARN
+# (scripts/ci-cloud-credentials/aws/redis-interop/provision-role.sh, run
+# again after this bundle's permissions were added to policy.json).
+# Estimated cost per run: about $0.30 (the job writes cost.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_by:
+        description: "Whose go this run has, and where it was given"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redis-migration-interop
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the gateway and the tool
+    if: vars.REDIS_MIGRATION_INTEROP_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          # autoconf & co. are for vcpkg's gperf port, needed only on a cold
+          # vcpkg cache; see ci.yml's build-and-test job.
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 600 sudo apt-get install -y --no-install-recommends \
+                 clang-18 cmake ninja-build libfiu-dev \
+                 autoconf autoconf-archive automake libtool mold; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Install kconfiglib
+        run: pip3 install --user -r scripts/kconfig/requirements.txt
+
+      # Only reached on a cold vcpkg cache: the edhoc feature builds the
+      # lakers overlay port from Rust source.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+
+      - name: Resolve vcpkg triplet
+        id: triplet
+        run: echo "value=x64-linux" >> "$GITHUB_OUTPUT"
+
+      - name: OCI build cache
+        id: buildcache
+        uses: ./.github/actions/oci-build-cache
+        with:
+          triplet: ${{ steps.triplet.outputs.value }}
+          rw-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RW_ACCESS_KEY_ID }}
+          rw-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RW_SECRET_ACCESS_KEY }}
+          pr-access-key-id: ${{ secrets.OCI_BUILD_CACHE_PR_ACCESS_KEY_ID }}
+          pr-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_PR_SECRET_ACCESS_KEY }}
+          ro-access-key-id: ${{ secrets.OCI_BUILD_CACHE_RO_ACCESS_KEY_ID }}
+          ro-secret-access-key: ${{ secrets.OCI_BUILD_CACHE_RO_SECRET_ACCESS_KEY }}
+          bucket: ${{ vars.OCI_BUILD_CACHE_BUCKET }}
+          namespace: ${{ vars.OCI_BUILD_CACHE_NAMESPACE }}
+          region: ${{ vars.OCI_CI_REGION }}
+
+      # Byte-identical to ci.yml's x64 clang++-18 rocksdb key (and to
+      # dynamodb-module.yml's), so this job reuses their tree.
+      - name: Cache vcpkg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-edhoc-rocksdb-clang++-18-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Bootstrap vcpkg and install dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "vcpkg binary cache: ${VCPKG_BINARY_SOURCES:-<none>}"
+          # clang-built ports, for mold: see ci.yml's build-and-test vcpkg step.
+          export CC=clang-18 CXX=clang++-18
+          export LDFLAGS="-Wl,--push-state,--no-as-needed -latomic -Wl,--pop-state"
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git /tmp/vcpkg
+          git -C /tmp/vcpkg checkout 9a7f7340a6c5f11f24c3d59f85e07143feb84e06
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /tmp/vcpkg/vcpkg install --triplet ${{ steps.triplet.outputs.value }} --no-print-usage --x-feature=edhoc --x-feature=rocksdb
+        env:
+          VCPKG_DEFAULT_TRIPLET: ${{ steps.triplet.outputs.value }}
+
+      - name: Start sccache
+        id: sccache
+        if: steps.buildcache.outputs.enabled == 'true'
+        run: scripts/oci-build-cache/start-sccache.sh
+
+      # ci_full_defconfig plus the RocksDB engine (configs/
+      # ci_dynamodb_defconfig), as in s3-aws-interop.yml: the gateway with
+      # transactions, scripting and every data type on.
+      - name: Configure (module on, ci_dynamodb_defconfig, strict)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DKYTHIRA_KCONFIG=configs/ci_dynamodb_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
+
+      - name: Build redis_gateway_node and kythira-redis-migrate
+        run: cmake --build build -j"$(nproc)" --target redis_gateway_node kythira-redis-migrate
+
+      # Kept a week: the interop job waits for the environment's reviewer
+      # (see s3-aws-interop.yml, run 49386436708).
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: redis-migration-interop-binaries
+          path: |
+            build/redis_gateway_node
+            build/kythira-redis-migrate
+          retention-days: 7
+          if-no-files-found: error
+
+  interop:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: redis-aws-interop
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OUT: ${{ github.workspace }}/redis-migration-interop-out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record the approval
+        env:
+          APPROVED_BY: ${{ inputs.approved_by }}
+        run: |
+          mkdir -p "$OUT"
+          printf 'Approved by: %s\nDispatched by: %s\n' "$APPROVED_BY" "$GITHUB_ACTOR" \
+            | tee "$OUT/approval.txt"
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: redis-migration-interop-binaries
+          path: services/redis/migration-interop/dist
+
+      - name: Build the bundle image
+        run: |
+          chmod +x services/redis/migration-interop/dist/*
+          docker build -t kythira-redis-migration:interop services/redis/migration-interop
+          docker save kythira-redis-migration:interop | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
+          ls -lh "$RUNNER_TEMP/image.tar.gz"
+
+      - name: Install botocore and boto3
+        run: python3 -m pip install --user --quiet boto3==1.35.0 botocore==1.35.0
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_REDIS_INTEROP_ROLE_ARN }}
+          role-duration-seconds: 10800
+          aws-region: ${{ vars.REDIS_AWS_INTEROP_REGION || 'us-east-1' }}
+
+      - name: Run the migration bundle
+        env:
+          RUN_TAG: ${{ github.run_id }}
+          IMAGE_TAR: ${{ runner.temp }}/image.tar.gz
+        run: services/redis/migration-interop/run.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          for f in report.md cost.md leftovers.txt; do
+            [ -s "$OUT/$f" ] && cat "$OUT/$f" >> "$GITHUB_STEP_SUMMARY"
+          done
+          true
+
+      # Step outputs and logs only: the backups, the exports and the
+      # passwords and tokens never leave the run.
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: redis-migration-interop-${{ github.run_id }}
+          path: |
+            ${{ env.OUT }}/*.md
+            ${{ env.OUT }}/*.txt
+            ${{ env.OUT }}/*.log
+          if-no-files-found: ignore
