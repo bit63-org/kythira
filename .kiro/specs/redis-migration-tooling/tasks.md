@@ -130,7 +130,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     hold them. Follow-ups: credentials by reference (task 8) so a copy
     resumes on any front end.
 
-- [ ] 8. Stand-alone tool, migration role, verification, credentials
+- [x] 8. Stand-alone tool, migration role, verification, credentials
   - `kythira-redis-migrate import|export|copy|verify` with local
     checkpoints; `migration` role and identity; job hand-over between
     workers; `KYTHIRA.MIGRATE VERIFY`; credentials by reference, TLS and
@@ -162,8 +162,17 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     `KYTHIRA.DATA`, `roles=migration` identities accepted for the
     data-layer API and refused for `KYTHIRA.CALL`; a drain in the layer
     membership group hands a node's jobs back (Requirements 8.2-8.3).
-    Left: the tool's `export` and `verify` commands, and Kythira's
-    self-identification in the inbound replication handshake.
+    Done 2026-12-17: the tool's `export` (every database and the
+    function libraries into an RDB file of a chosen version, payloads
+    re-encoded where the version needs it) and `verify` (the
+    `redis_verify.hpp` comparison between any two RESP endpoints, exit
+    status 4 on differences); copies and imports carry function
+    libraries; `REPLICAOF` sends `CLIENT SETINFO` and records the
+    primary's `INFO server` as the job's `peer`. Checked by hand against
+    Redis 7.0 (export, load into `redis-server`, import, verify with
+    planted differences). Follow-up: secrets kept in the catalog under
+    the KMS provider (Requirement 10.2's third form; file and
+    environment references meet it today).
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,

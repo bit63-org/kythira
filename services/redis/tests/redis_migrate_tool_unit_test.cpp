@@ -8,7 +8,9 @@
 ///        in-memory RESP servers: standalone and cluster sides, deadlines,
 ///        databases, `ON-CONFLICT skip`, a stop and a resume from the
 ///        checkpoint, a target too old for the payload's RDB version, a
-///        source that refuses `DUMP`, and a target whose slots moved.
+///        source that refuses `DUMP`, and a target whose slots moved;
+///        exports to an RDB file and imports of it, verifications that
+///        name each kind of difference, and function libraries.
 
 #define BOOST_TEST_MODULE redis_migrate_tool_unit_test
 #include <boost/test/unit_test.hpp>
@@ -79,6 +81,10 @@ struct fake_server {
     /// The newest DUMP version RESTORE takes.
     std::uint16_t _max_version = 12;
     bool _refuse_dump = false;
+    /// Function libraries by name (code); a server before 7.0 has none.
+    std::map<std::string, std::string> _functions;
+    bool _no_functions = false;
+    bool _foreign_function_dumps = false;  ///< refuses other servers' FUNCTION DUMP payloads
     std::uint64_t* _now = nullptr;
     std::vector<std::vector<std::string>> _log;
 
@@ -112,6 +118,69 @@ struct fake_server {
         };
         if (cmd == "AUTH" || cmd == "CLIENT" || cmd == "ASKING") {
             return redis_reply::simple("OK");
+        }
+        if (cmd == "FUNCTION" && !_no_functions) {
+            auto sub = a[1];
+            for (auto& c : sub) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            const auto name_of = [](const std::string& code) {
+                const auto at = code.find("name=");
+                return code.substr(at + 5, code.find('\n') - at - 5);
+            };
+            if (sub == "LIST") {
+                std::vector<redis_reply> libs;
+                for (const auto& [name, code] : _functions) {
+                    std::vector<redis_reply> lib{
+                        redis_reply::bulk("library_name"), redis_reply::bulk(name),
+                        redis_reply::bulk("engine"),       redis_reply::bulk("LUA"),
+                        redis_reply::bulk("functions"),    redis_reply::array({})};
+                    if (a.size() > 2) {
+                        lib.push_back(redis_reply::bulk("library_code"));
+                        lib.push_back(redis_reply::bulk(code));
+                    }
+                    libs.push_back(redis_reply::array(std::move(lib)));
+                }
+                return redis_reply::array(std::move(libs));
+            }
+            if (sub == "DUMP") {
+                std::string out;
+                for (const auto& [name, code] : _functions) {
+                    out += code + '\x01';
+                }
+                return redis_reply::bulk(out);
+            }
+            if (sub == "RESTORE" && _foreign_function_dumps) {
+                return redis_reply::error("ERR payload version or checksum are wrong");
+            }
+            if (sub == "RESTORE") {
+                std::string_view rest = a[2];
+                while (!rest.empty()) {
+                    const auto end = rest.find('\x01');
+                    const std::string code(rest.substr(0, end));
+                    _functions[name_of(code)] = code;
+                    rest.remove_prefix(end + 1);
+                }
+                return redis_reply::simple("OK");
+            }
+            if (sub == "LOAD") {
+                const auto& code = a.back();
+                _functions[name_of(code)] = code;
+                return redis_reply::bulk(name_of(code));
+            }
+        }
+        if (cmd == "INFO") {
+            std::string out = "# Keyspace\r\n";
+            for (const auto& [n, k] : _dbs) {
+                if (!k.empty()) {
+                    out += "db" + std::to_string(n) + ":keys=" + std::to_string(k.size()) +
+                           ",expires=0,avg_ttl=0\r\n";
+                }
+            }
+            return redis_reply::bulk(out);
+        }
+        if (cmd == "DBSIZE") {
+            return redis_reply::integer(static_cast<std::int64_t>(keys.size()));
         }
         if (cmd == "CLUSTER") {
             if (!_cluster_slots) {
@@ -156,6 +225,9 @@ struct fake_server {
         }
         if (auto moved = served(a.size() > 1 ? a[1] : std::string())) {
             return *moved;
+        }
+        if (cmd == "EXISTS") {
+            return redis_reply::integer(live(a[1]) == nullptr ? 0 : 1);
         }
         if (cmd == "PTTL") {
             auto* e = live(a[1]);
@@ -434,7 +506,7 @@ BOOST_AUTO_TEST_CASE(syntax) {
     };
     BOOST_CHECK(refused({}).starts_with("ERR name a command"));
     BOOST_CHECK(refused({"move"}).starts_with("ERR unknown command"));
-    BOOST_CHECK_EQUAL(refused({"copy", "TO", "a:1"}), "ERR copy needs FROM <endpoint>");
+    BOOST_CHECK_EQUAL(refused({"copy", "TO", "a:1"}), "ERR name the source with FROM <endpoint>");
     BOOST_CHECK_EQUAL(refused({"import", "f.rdb"}), "ERR name the target with TO <endpoint>");
     BOOST_CHECK(
         refused({"copy", "FROM", "a:1", "PASSWORD", "x", "TO", "b:2"}).find("process list") !=
@@ -449,6 +521,38 @@ BOOST_AUTO_TEST_CASE(syntax) {
     BOOST_CHECK(refused({"import", "f.rdb", "TO", "b:2", "MATCH", "x"}).starts_with("ERR unknown"));
     BOOST_CHECK_EQUAL(refused({"copy", "FROM", "a:1", "TO", "b:2", "CACERT", "x"}),
                       "ERR CACERT, CERT, KEY and INSECURE need TLS");
+
+    auto e = args({"export", "out.rdb", "FROM", "rediss://src:6380", "INSECURE", "DB", "ALL",
+                   "VERSION", "80", "MATCH", "a*", "CHECKPOINT", "cp"});
+    BOOST_CHECK((e._kind == redis_migrate_kind::export_));
+    BOOST_CHECK_EQUAL(e._file, "out.rdb");
+    BOOST_CHECK(e._from._insecure);
+    BOOST_CHECK(!e._db);
+    BOOST_CHECK((e._format == rdb_format{rdb_magic::valkey, 80}));
+    BOOST_CHECK_EQUAL(redis_migrate_job_name(e), "export src:6380 to out.rdb version 80 match a*");
+    BOOST_CHECK_EQUAL(args({"export", "o.rdb", "FROM", "a:1", "DB", "4"})._db.value_or(-1), 4);
+    BOOST_CHECK_EQUAL(refused({"export", "o.rdb", "FROM", "a:1", "TO", "b:2"}),
+                      "ERR unknown or incomplete option 'TO'");
+    BOOST_CHECK_EQUAL(refused({"export", "o.rdb", "FROM", "a:1", "VERSION", "9"}),
+                      "ERR VERSION must be 10, 11, 12 or 80");
+    BOOST_CHECK_EQUAL(refused({"export", "o.rdb"}), "ERR name the source with FROM <endpoint>");
+    BOOST_CHECK_EQUAL(refused({"export"}), "ERR export needs an RDB file");
+    BOOST_CHECK(refused({"export", "o.rdb", "FROM", "a:1", "ON-CONFLICT", "skip"})
+                    .starts_with("ERR unknown"));
+
+    auto v = args({"verify", "FROM", "a:1", "TO", "b:2", "SAMPLE", "500", "TOLERANCE", "50",
+                   "LIMIT", "3", "DB", "1"});
+    BOOST_CHECK((v._kind == redis_migrate_kind::verify));
+    BOOST_CHECK_EQUAL(v._sample, 500U);
+    BOOST_CHECK_EQUAL(v._tolerance_ms, 50U);
+    BOOST_CHECK_EQUAL(v._limit, 3U);
+    BOOST_CHECK_EQUAL(args({"verify", "FROM", "a:1", "TO", "b:2", "SAMPLE", "5", "FULL"})._sample,
+                      0U);
+    BOOST_CHECK(refused({"verify", "FROM", "a:1", "TO", "b:2", "CHECKPOINT", "cp"})
+                    .starts_with("ERR unknown"));
+    BOOST_CHECK_EQUAL(refused({"verify", "FROM", "a:1"}), "ERR name the target with TO <endpoint>");
+    BOOST_CHECK_EQUAL(refused({"verify", "FROM", "a:1", "TO", "b:2", "SAMPLE", "0"}),
+                      "ERR SAMPLE must be a positive number of keys");
 }
 
 BOOST_AUTO_TEST_CASE(checkpoint_file) {
@@ -697,3 +801,191 @@ BOOST_AUTO_TEST_CASE(import_an_rdb_file) {
     }
 }
 #endif
+
+namespace {
+
+auto temp_file(const std::string& name) -> std::string {
+    return (std::filesystem::temp_directory_path() /
+            ("krm-" + name + "-" + std::to_string(::getpid())))
+        .string();
+}
+
+const std::string k_lib = "#!lua name=mylib\nredis.register_function('f', function() return 1 end)";
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(export_to_a_file_and_import_it_back) {
+    world w;
+    auto& src = w.server(1);
+    for (int i = 0; i < 25; ++i) {
+        src._dbs[0]["k" + std::to_string(i)] = entry{str("v" + std::to_string(i), 12), 0};
+    }
+    src._dbs[0]["ttl"] = entry{str("t"), 9'000'000};
+    src._dbs[3]["list"] =
+        entry{rdb_dump_value(rdb_value::make_list({"a", "b"}), {rdb_magic::redis, 12}), 0};
+    src._functions["mylib"] = k_lib;
+    const auto file = temp_file("export.rdb");
+    std::filesystem::remove(file);
+
+    // A stop leaves no file behind, not even the partial one.
+    w._stop_after = 1;
+    redis_migrate_runner stopped(
+        args({"export", file, "FROM", "127.0.0.1:1", "VERSION", "10", "COUNT", "5"}), w.hooks());
+    auto r = stopped.run();
+    BOOST_CHECK(r._stopped);
+    BOOST_CHECK(!std::filesystem::exists(file));
+    BOOST_CHECK(!std::filesystem::exists(file + ".partial"));
+
+    w._stop_after = -1;
+    redis_migrate_runner run(
+        args({"export", file, "FROM", "127.0.0.1:1", "VERSION", "10", "COUNT", "5"}), w.hooks());
+    r = run.run();
+    BOOST_REQUIRE_MESSAGE(r._error.empty(), r._error);
+    BOOST_CHECK(r._checkpoint._finished);
+    BOOST_CHECK_EQUAL(count(r, "keys-written"), 27U);
+    BOOST_CHECK_EQUAL(count(r, "functions-written"), 1U);
+    BOOST_CHECK_GT(count(r, "bytes-written"), 0U);
+    BOOST_CHECK(!std::filesystem::exists(file + ".partial"));
+
+    // The file is RDB 10, holds both databases, the deadline and the library.
+    std::map<std::uint64_t, std::size_t> per_db;
+    std::size_t functions = 0;
+    {
+        rdb_file_source in(file);
+        rdb_reader reader(in);
+        BOOST_CHECK_EQUAL(reader.format()._version, 10);
+        while (auto rec = reader.next()) {
+            if (const auto* k = std::get_if<rdb_key>(&*rec)) {
+                ++per_db[k->_db];
+                if (k->_key == "ttl") {
+                    BOOST_CHECK_LE(std::abs(k->_expire_ms.value_or(0) - 9'000'000), 1000);
+                }
+            } else if (const auto* f = std::get_if<rdb_function>(&*rec)) {
+                ++functions;
+                BOOST_CHECK_EQUAL(f->_code, k_lib);
+            }
+        }
+    }
+    BOOST_CHECK_EQUAL(per_db[0], 26U);
+    BOOST_CHECK_EQUAL(per_db[3], 1U);
+    BOOST_CHECK_EQUAL(functions, 1U);
+
+    // And an import of it gives the same keys, values and library.
+    auto& dst = w.server(2);
+    redis_migrate_runner back(args({"import", file, "TO", "127.0.0.1:2"}), w.hooks());
+    r = back.run();
+    BOOST_REQUIRE_MESSAGE(r._error.empty(), r._error);
+    BOOST_CHECK_EQUAL(count(r, "keys-written"), 27U);
+    BOOST_CHECK_EQUAL(count(r, "functions-copied"), 1U);
+    BOOST_CHECK_EQUAL(dst.value("k7")->_string, "v7");
+    BOOST_CHECK((dst.value("list", 3)->_elements == std::vector<std::string>{"a", "b"}));
+    BOOST_CHECK_EQUAL(dst._functions.at("mylib"), k_lib);
+
+    // One database only.
+    redis_migrate_runner one(args({"export", file, "FROM", "127.0.0.1:1", "DB", "3"}), w.hooks());
+    r = one.run();
+    BOOST_REQUIRE(r._error.empty());
+    BOOST_CHECK_EQUAL(count(r, "keys-written"), 1U);
+    std::filesystem::remove(file);
+}
+
+BOOST_AUTO_TEST_CASE(verify_names_every_kind_of_difference) {
+    world w;
+    auto& src = w.server(1);
+    auto& dst = w.server(2);
+    for (int i = 0; i < 20; ++i) {
+        const auto k = "same" + std::to_string(i);
+        src._dbs[0][k] = entry{str("v"), 0};
+        dst._dbs[0][k] = entry{rdb_dump_value(rdb_value::make_string("v"), {rdb_magic::redis, 10}),
+                               0};  // another payload version, the same value
+    }
+    src._dbs[0]["missing"] = entry{str("m"), 0};
+    dst._dbs[0]["extra"] = entry{str("x"), 0};
+    src._dbs[0]["value"] = entry{str("one"), 0};
+    dst._dbs[0]["value"] = entry{str("two"), 0};
+    src._dbs[0]["type"] = entry{str("s"), 0};
+    dst._dbs[0]["type"] = entry{rdb_dump_value(rdb_value::make_list({"s"})), 0};
+    src._dbs[0]["ttl"] = entry{str("t"), 9'000'000};
+    dst._dbs[0]["ttl"] = entry{str("t"), 0};
+    src._dbs[0]["near"] = entry{str("n"), 9'000'000};
+    dst._dbs[0]["near"] = entry{str("n"), 9'000'300};  // within the tolerance
+
+    redis_migrate_runner run(
+        args({"verify", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:2", "COUNT", "4"}), w.hooks());
+    auto r = run.run();
+    BOOST_REQUIRE_MESSAGE(r._error.empty(), r._error);
+    BOOST_CHECK_EQUAL(count(r, "differences"), 5U);
+    for (const auto* kind : {"missing", "extra", "value", "type", "ttl"}) {
+        BOOST_CHECK_MESSAGE(count(r, std::string("diff.") + kind) == 1U, kind);
+    }
+    std::set<std::string> named;
+    for (const auto& d : r._differences) {
+        named.insert(d.substr(0, d.find(' ')));
+    }
+    BOOST_CHECK((named == std::set<std::string>{"missing", "extra", "value", "type", "ttl"}));
+    // 25 keys on the target, then the one the source alone holds.
+    BOOST_CHECK_EQUAL(count(r, "keys-checked"), 26U);
+
+    // LIMIT caps the names, not the counts.
+    redis_migrate_runner limited(
+        args({"verify", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:2", "LIMIT", "2"}), w.hooks());
+    r = limited.run();
+    BOOST_CHECK_EQUAL(r._differences.size(), 2U);
+    BOOST_CHECK_EQUAL(count(r, "differences"), 5U);
+
+    // A source that refuses DUMP is compared by type-specific reads.
+    src._refuse_dump = true;
+    redis_migrate_runner by_type(args({"verify", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:2"}),
+                                 w.hooks());
+    r = by_type.run();
+    BOOST_REQUIRE_MESSAGE(r._error.empty(), r._error);
+    BOOST_CHECK_EQUAL(count(r, "differences"), 5U);
+    src._refuse_dump = false;
+
+    // SAMPLE checks about that many keys a side.
+    for (int i = 0; i < 400; ++i) {
+        const auto k = "bulk" + std::to_string(i);
+        src._dbs[0][k] = entry{str("b"), 0};
+        dst._dbs[0][k] = entry{str("b"), 0};
+    }
+    redis_migrate_runner sample(
+        args({"verify", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:2", "SAMPLE", "40"}), w.hooks());
+    r = sample.run();
+    BOOST_REQUIRE(r._error.empty());
+    BOOST_CHECK_GT(count(r, "keys-checked"), 5U);
+    BOOST_CHECK_LT(count(r, "keys-checked"), 200U);
+}
+
+BOOST_AUTO_TEST_CASE(a_copy_carries_the_function_libraries) {
+    world w;
+    auto& src = w.server(1);
+    auto& dst = w.server(2);
+    src._functions["mylib"] = k_lib;
+    src._dbs[0]["k"] = entry{str("v"), 0};
+    redis_migrate_runner run(args({"copy", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:2"}), w.hooks());
+    auto r = run.run();
+    BOOST_REQUIRE(r._error.empty());
+    BOOST_CHECK_EQUAL(count(r, "functions-copied"), 1U);
+    BOOST_CHECK_EQUAL(dst._functions.at("mylib"), k_lib);
+
+    // A target without functions counts them as refused and goes on.
+    auto& old = w.server(3);
+    old._no_functions = true;
+    redis_migrate_runner to_old(args({"copy", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:3"}),
+                                w.hooks());
+    r = to_old.run();
+    BOOST_REQUIRE(r._error.empty());
+    BOOST_CHECK_EQUAL(count(r, "functions-refused"), 1U);
+    BOOST_CHECK_EQUAL(count(r, "keys-written"), 1U);
+
+    // A target that refuses the source's payload (Kythira and Redis each
+    // dump libraries in their own format) gets each library's code.
+    auto& other = w.server(4);
+    other._foreign_function_dumps = true;
+    redis_migrate_runner to_other(args({"copy", "FROM", "127.0.0.1:1", "TO", "127.0.0.1:4"}),
+                                  w.hooks());
+    r = to_other.run();
+    BOOST_REQUIRE(r._error.empty());
+    BOOST_CHECK_EQUAL(count(r, "functions-copied"), 1U);
+    BOOST_CHECK_EQUAL(other._functions.at("mylib"), k_lib);
+}

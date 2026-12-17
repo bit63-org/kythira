@@ -150,6 +150,17 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **`kythira-redis-migrate export` and `verify`.** The stand-alone tool
+  now writes any RESP server's databases and function libraries to an
+  RDB file of a chosen version, and compares two servers key by key
+  (type, value digest, deadline) with the verifier `KYTHIRA.MIGRATE
+  VERIFY` uses. Copies and imports carry function libraries too
+  (`.kiro/specs/redis-migration-tooling/` task 8, Requirements 8.4, 9.1).
+- **Kythira names itself when it replicates in.** `REPLICAOF` now sends
+  `CLIENT SETINFO LIB-NAME kythira-migrate` and asks the primary's
+  `INFO server`, recording what it is in the job's `peer`, as copies
+  already did (Requirement 1.5).
+
 - **Redis migration nodes.** `KYTHIRA_REDIS_ROLES=migration` runs a node
   that holds no data, serves no clients and runs only migration workers
   over the data-layer API, with a `migration` layer identity that data
