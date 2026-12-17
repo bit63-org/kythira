@@ -23,7 +23,9 @@
 /// connected byte stream; the front end adapts its TCP/TLS link, tests a
 /// scripted primary):
 ///
-/// 1. `handshake()`: `PING`, `AUTH`, `REPLCONF listening-port`,
+/// 1. `handshake()`: `PING`, `AUTH`, the caller's introduction
+///    (`CLIENT SETINFO`, replies ignored) and `INFO server` when asked
+///    (`redis_psync_hello`), `REPLCONF listening-port`,
 ///    `REPLCONF capa eof capa psync2`, then `PSYNC <replid> <offset>` (or
 ///    `PSYNC ? -1` the first time). The answer is `+FULLRESYNC <replid>
 ///    <offset>` or `+CONTINUE [<replid>]`.
@@ -143,6 +145,19 @@ struct redis_psync_start {
     /// The replica's offset from here: the primary's offset at the
     /// snapshot (`+FULLRESYNC`), or the one asked to continue after.
     std::int64_t _offset = 0;
+    /// The primary's `INFO server` text when `redis_psync_hello::_ask_info`
+    /// was set and it answered (empty otherwise), for peer detection.
+    std::string _info;
+};
+
+/// What the replica says about itself before `PSYNC`.
+struct redis_psync_hello {
+    /// Commands that name the replica (`CLIENT SETINFO ...`); their
+    /// replies are read and ignored, since a server before Redis 7.2
+    /// refuses `CLIENT SETINFO`.
+    std::vector<std::vector<std::string>> _introduction;
+    /// Ask `INFO server` (an error answer leaves `_info` empty).
+    bool _ask_info = false;
 };
 
 /// One command of the stream and the stream bytes it took.
@@ -161,7 +176,8 @@ public:
     /// Authenticate and ask for the stream after `offset` of `replid`
     /// (`replid` empty: a full sync). Throws `redis_psync_error`.
     auto handshake(const redis_replicaof_options& o, std::uint16_t listening_port,
-                   std::string_view replid, std::int64_t offset) -> redis_psync_start {
+                   std::string_view replid, std::int64_t offset,
+                   const redis_psync_hello& hello = {}) -> redis_psync_start {
         // PING first, as a Redis replica does: a primary that wants AUTH
         // answers -NOAUTH, which is fine here.
         send({"PING"});
@@ -179,6 +195,16 @@ public:
             if (auto r = line(); r.starts_with('-')) {
                 throw redis_psync_error("the primary refused AUTH: " + r.substr(1));
             }
+        }
+        // Name ourselves (Requirement 1.5) and learn who the primary is.
+        for (const auto& cmd : hello._introduction) {
+            send(cmd);
+            (void)line();
+        }
+        std::string info;
+        if (hello._ask_info) {
+            send({"INFO", "server"});
+            info = bulk_line();
         }
         // Both REPLCONFs are advisory: an old primary's error is ignored.
         if (listening_port != 0) {
@@ -218,6 +244,7 @@ public:
             throw redis_psync_error("unexpected reply to PSYNC: " + r);
         }
         _offset = out._offset;
+        out._info = std::move(info);
         return out;
     }
 
@@ -443,6 +470,29 @@ private:
             compact();
             fill();
         }
+    }
+
+    /// A bulk reply's text, or "" for any other reply (an error, a nil).
+    auto bulk_line() -> std::string {
+        constexpr std::int64_t k_max_info = 1024 * 1024;
+        const auto head = line();
+        if (!head.starts_with('$')) {
+            return {};
+        }
+        const auto n = parse_i64(head.substr(1));
+        if (!n || *n < 0) {
+            return {};
+        }
+        if (*n > k_max_info) {
+            throw redis_psync_error("the primary sent an overlong INFO reply");
+        }
+        const auto want = static_cast<std::size_t>(*n) + 2;
+        while (_buf.size() - _pos < want) {
+            fill();
+        }
+        std::string out = _buf.substr(_pos, static_cast<std::size_t>(*n));
+        _pos += want;
+        return out;
     }
 
     void fill() {
