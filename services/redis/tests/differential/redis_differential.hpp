@@ -514,7 +514,9 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
     static const std::map<std::string, std::string, std::less<>> table{
         {"AUTH", "identity: HELLO authenticates each session; replies differ by design (Req 1.5)"},
         {"HELLO", "identity: server name and version differ by design (Req 1.5)"},
-        {"CLIENT", "connection-local state, ids differ per server"},
+        {"CLIENT",
+         "connection-local state, ids differ per server; PAUSE would hold the stream "
+         "(redis_catalog_test client_pause_holds_clients_on_every_gateway covers it)"},
         {"QUIT", "closes the session"},
         {"RESET", "connection-local state"},
         {"COMMAND", "describes the whole server; checked by the registry golden"},

@@ -44,7 +44,10 @@ public:
 
     connection(redis_gateway& gw, tcp::socket socket,
                std::shared_ptr<boost::asio::ssl::context> ssl_ctx)
-        : _gw(gw), _strand(boost::asio::make_strand(gw._io)), _idle_timer(_strand) {
+        : _gw(gw),
+          _strand(boost::asio::make_strand(gw._io)),
+          _idle_timer(_strand),
+          _pause_timer(_strand) {
         boost::system::error_code ec;
         (void)socket.set_option(tcp::no_delay(true), ec);
         _session._client_id = ++gw._next_client_id;
@@ -489,6 +492,15 @@ private:
             if (stop) {
                 return;
             }
+            if (q._prebuilt.empty()) {
+                // CLIENT PAUSE (redis-migration-tooling task 11c): the
+                // command waits, unanswered, until the pause ends or is
+                // lifted; nothing after it runs meanwhile.
+                if (const auto wait = _gw.client_pause_wait(_session, q._cmd); wait.count() > 0) {
+                    hold(std::move(q), wait);
+                    return;
+                }
+            }
             if (q._bytes != 0) {
                 _gw._inflight_bytes.fetch_sub(q._bytes);
             }
@@ -537,6 +549,38 @@ private:
                 return;
             }
         }
+    }
+
+    /// Puts a command a pause holds back at the head of the queue and
+    /// looks again after `wait` or 50 ms, whichever is sooner, so an
+    /// `UNPAUSE` on any gateway frees it promptly. `_busy` stays set: no
+    /// other worker takes the queue, and the worker thread is free.
+    auto hold(queued_command q, std::chrono::milliseconds wait) -> void {
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _queue.push_front(std::move(q));
+            if (_closed) {
+                _busy = false;
+                return;
+            }
+        }
+        _is_parked.store(true);
+        auto self = this->shared_from_this();
+        boost::asio::post(_strand, [self, wait] {
+            if (self->_closed) {
+                return;
+            }
+            self->_pause_timer.expires_after(std::min(wait, std::chrono::milliseconds{50}));
+            self->_pause_timer.async_wait([self](const boost::system::error_code& ec) {
+                self->_is_parked.store(false);
+                if (ec || self->_closed) {
+                    std::lock_guard<std::mutex> lock(self->_mutex);
+                    self->_busy = false;
+                    return;
+                }
+                boost::asio::post(*self->_gw._workers, [self] { self->process(); });
+            });
+        });
     }
 
     /// Hands the session's blocked client to the front end. Its reply
@@ -636,6 +680,7 @@ private:
         _closed = true;
         boost::system::error_code ec;
         _idle_timer.cancel();
+        _pause_timer.cancel();
         if (_ssl) {
             (void)_ssl->next_layer().shutdown(tcp::socket::shutdown_both, ec);
             (void)_ssl->next_layer().close(ec);
@@ -671,6 +716,8 @@ private:
     std::optional<ssl_stream> _ssl;
     std::shared_ptr<boost::asio::ssl::context> _ssl_ctx;
     boost::asio::steady_timer _idle_timer;
+    /// Wakes a command `CLIENT PAUSE` holds (task 11c).
+    boost::asio::steady_timer _pause_timer;
     std::array<char, 64 * 1024> _read_buffer{};
     session _session;
 
@@ -1555,6 +1602,14 @@ auto redis_gateway<Host, Logger, Metrics>::handle_client(session& s, const resp_
     }
     if (sub == "ID") {
         return s._writer.integer(static_cast<std::int64_t>(s._client_id));
+    }
+    if (sub == "PAUSE" || sub == "UNPAUSE") {
+        // Cluster-wide (redis-migration-tooling task 11c): a catalog
+        // record every gateway honours, so it holds clients everywhere.
+        if (sub == "UNPAUSE" && cmd._argv.size() != 2) {
+            return s._writer.error("ERR wrong number of arguments for 'client|unpause' command");
+        }
+        return this->client_pause(s, cmd, sub == "PAUSE");
     }
     return s._writer.error("ERR unknown subcommand '" + cmd._argv[1] + "'. Try CLIENT HELP.");
 }

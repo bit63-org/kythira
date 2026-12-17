@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 12/20 tasks complete (phase A: 12/15, phase B: 0/5)
+## Status: 13/20 tasks complete (phase A: 13/15, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -278,7 +278,7 @@ Lettered so phase B keeps its numbers. Each is one PR.
     test, `rdb_files_carry_function_libraries` (Lua builds); the
     container paths get functions in 11d.
 
-- [ ] 11c. `CLIENT PAUSE` and `CLIENT UNPAUSE` in Kythira
+- [x] 11c. `CLIENT PAUSE` and `CLIENT UNPAUSE` in Kythira
   - `CLIENT PAUSE <ms> [WRITE|ALL]` across the whole Kythira cluster:
     the pause is a replicated record (deadline, mode) every front end
     honours, so a client on any gateway is held; `WRITE` mode holds
@@ -289,6 +289,21 @@ Lettered so phase B keeps its numbers. Each is one PR.
   - Runbooks in `doc/redis-migration.md` use it in place of the ACL
     step; differential harness shape added
   - _Requirements: 11.1_
+  - Done 2026-12-17. The pause is the catalog setting `client-pause`
+    (`<until unix ms> WRITE|ALL`, `redis_client_pause.hpp`); the writer
+    waits for every gateway to refresh, so `OK` means every gateway holds.
+    A held command goes back to the head of its connection's queue and a
+    strand timer looks again every 50 ms (or at the deadline): no worker
+    thread waits. A second pause keeps the later deadline and the
+    stricter mode, as Redis does. Internal sessions (migration jobs,
+    gateway peers) and `CLIENT`/`AUTH`/`HELLO`/`QUIT`/`RESET`/`SYNC`/
+    `PSYNC`/`REPLCONF` are never held; in `MULTI` only `EXEC` waits.
+    Deviation: no differential shape. A new shape changes every seeded
+    stream, and `recs/aws/` can only be re-recorded by the real-cloud
+    bundle; `CLIENT` stays excluded there, and
+    `redis_client_pause_unit_test` plus the catalog test's
+    `client_pause_holds_clients_on_every_gateway` (four gateways, one
+    without a catalog replica) cover it instead.
 
 - [ ] 11d. Remaining migration path test cases
   - Add to `migration_paths_test` (container): a job moving between a
