@@ -140,9 +140,12 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     reference built (`redis_endpoint_credentials.hpp`): `PASSWORD-FILE`,
     `PASSWORD-ENV` (`KYTHIRA_MIGRATE_*` only), `redis://`/`rediss://`
     endpoints, `INSECURE` (Requirements 10.2-10.3; catalog secrets wait
-    for the catalog-backed job store). Left: the stand-alone tool, the
-    `migration` role, IAM tokens, peer detection, and a `VERIFY` option on
-    every job (9.3).
+    for the catalog-backed job store). Peer detection built
+    (`redis_peer.hpp`: copies and verifications record `peer`, pick the
+    payload version, introduce themselves with `CLIENT SETINFO`; the
+    inbound replication handshake does not yet). Left: the stand-alone
+    tool, the `migration` role, IAM tokens, and a `VERIFY` option on every
+    job (9.3).
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,

@@ -14709,6 +14709,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
         };
         bool cluster = false;
         bool discovered = false;  // SELECT waits until the source is known standalone
+        redis_peer peer;
+        std::string peer_text;
+        std::function<void()> on_peer = [] {};
         const auto select_db = [&](redis_remote_client& c) {
             if (auto reply = c.call({"SELECT", std::to_string(db)}); reply.is_error()) {
                 throw job_failure{"the source refused SELECT " + std::to_string(db) + ": " +
@@ -14731,6 +14734,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                     throw job_failure{"the source refused AUTH: " + reply._text};
                 }
             }
+            // Name ourselves to the other side (Requirement 1.5); a server
+            // before Redis 7.2 refuses CLIENT SETINFO, which is fine.
+            (void)r._client->pipeline(redis_peer_introduction(_config._kythira_version));
             if (db != 0 && discovered && !cluster) {
                 select_db(*r._client);
             }
@@ -14797,6 +14803,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = cursor;
                     j._options["phase"] = phase;
+                    if (!peer_text.empty()) {
+                        j._options["peer"] = peer_text;
+                    }
                     j._options["shard"] = std::to_string(shard_at);
                     if (!final_pass.empty()) {
                         j._options["final-pass"] = final_pass;
@@ -15111,6 +15120,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
                         }
                         cluster = !shards.empty();
                         discovered = true;
+                        if (peer_text.empty()) {
+                            auto info = seed.call({"INFO", "server"});
+                            auto cfg = seed.call({"CONFIG", "GET", "databases"});
+                            const bool refused =
+                                cfg.is_error() &&
+                                cfg._text.find("unknown command") != std::string::npos;
+                            peer = redis_detect_peer(info.is_error() ? std::string() : info._text,
+                                                     endpoint._host, refused);
+                            peer_text = redis_peer_describe(peer);
+                            _logger.log(log_level::info, "redis migration: the other side",
+                                        {{"job", job._id}, {"peer", peer_text}});
+                            on_peer();
+                        }
                         if (!cluster) {
                             shards.push_back({endpoint._host, endpoint._port, {}});
                             if (db != 0) {
@@ -15401,6 +15423,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
         };
         bool cluster = false;
         bool discovered = false;
+        redis_peer peer;
+        std::string peer_text;
+        std::function<void()> on_peer = [] {};
         const auto connect = [&](const std::string& host, std::uint16_t port) {
             remote r;
             r._link = std::make_unique<redis_forward_link>(tls);
@@ -15417,6 +15442,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                     throw job_failure{"the target refused AUTH: " + reply._text};
                 }
             }
+            // Name ourselves to the other side (Requirement 1.5); a server
+            // before Redis 7.2 refuses CLIENT SETINFO, which is fine.
+            (void)r._client->pipeline(redis_peer_introduction(_config._kythira_version));
             if (db != 0 && discovered && !cluster) {
                 if (auto reply = r._client->call({"SELECT", std::to_string(db)});
                     reply.is_error()) {
@@ -15444,6 +15472,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
             version = 11;
         }
         bool by_type = option("writes", "") == "by-type";
+        // A first run takes the payload version the target reads; a resumed
+        // one keeps the version it had stepped down to.
+        on_peer = [&] {
+            if (!job._options.contains("payload-version")) {
+                version = redis_peer_payload_version(peer);
+            }
+        };
         const std::string final_pass =
             "second full pass: this cluster publishes no keyspace notifications; writes during "
             "it, and keys deleted here since the first, need a cut-over with writes stopped";
@@ -15472,6 +15507,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = cursor;
                     j._options["phase"] = phase;
+                    if (!peer_text.empty()) {
+                        j._options["peer"] = peer_text;
+                    }
                     j._options["final-pass"] = final_pass;
                     j._options["payload-version"] = std::to_string(version);
                     if (by_type) {
@@ -15736,6 +15774,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
                         }
                         cluster = !shards.empty();
                         discovered = true;
+                        if (peer_text.empty()) {
+                            auto info = seed.call({"INFO", "server"});
+                            auto cfg = seed.call({"CONFIG", "GET", "databases"});
+                            const bool refused =
+                                cfg.is_error() &&
+                                cfg._text.find("unknown command") != std::string::npos;
+                            peer = redis_detect_peer(info.is_error() ? std::string() : info._text,
+                                                     endpoint._host, refused);
+                            peer_text = redis_peer_describe(peer);
+                            _logger.log(log_level::info, "redis migration: the other side",
+                                        {{"job", job._id}, {"peer", peer_text}});
+                            on_peer();
+                        }
                         if (!cluster) {
                             shards.push_back({endpoint._host, endpoint._port, {}});
                             if (db != 0) {
@@ -16017,6 +16068,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
         };
         bool cluster = false;
         bool discovered = false;
+        redis_peer peer;
+        std::string peer_text;
+        std::function<void()> on_peer = [] {};
         const auto connect = [&](const std::string& host, std::uint16_t port) {
             remote r;
             r._link = std::make_unique<redis_forward_link>(tls);
@@ -16033,6 +16087,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
                     throw job_failure{"the other side refused AUTH: " + reply._text};
                 }
             }
+            // Name ourselves to the other side (Requirement 1.5); a server
+            // before Redis 7.2 refuses CLIENT SETINFO, which is fine.
+            (void)r._client->pipeline(redis_peer_introduction(_config._kythira_version));
             if (db != 0 && discovered && !cluster) {
                 if (auto reply = r._client->call({"SELECT", std::to_string(db)});
                     reply.is_error()) {
@@ -16087,6 +16144,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
                 *store, job._id, epoch, now, k_migration_lease_ms, [&](redis_migration_job& j) {
                     j._position = cursor;
                     j._options["phase"] = phase;
+                    if (!peer_text.empty()) {
+                        j._options["peer"] = peer_text;
+                    }
                     j._options["primary"] = std::to_string(primary);
                     j._counts = counts;
                     j._refusals = findings;
@@ -16351,6 +16411,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
                         }
                         cluster = !shards.empty();
                         discovered = true;
+                        if (peer_text.empty()) {
+                            auto info = seed.call({"INFO", "server"});
+                            auto cfg = seed.call({"CONFIG", "GET", "databases"});
+                            const bool refused =
+                                cfg.is_error() &&
+                                cfg._text.find("unknown command") != std::string::npos;
+                            peer = redis_detect_peer(info.is_error() ? std::string() : info._text,
+                                                     endpoint._host, refused);
+                            peer_text = redis_peer_describe(peer);
+                            _logger.log(log_level::info, "redis migration: the other side",
+                                        {{"job", job._id}, {"peer", peer_text}});
+                            on_peer();
+                        }
                         if (!cluster) {
                             shards.push_back({endpoint._host, endpoint._port, {}});
                             if (db != 0) {
