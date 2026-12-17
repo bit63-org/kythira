@@ -1346,7 +1346,15 @@ and Valkey's 80), with every encoding of strings, lists, sets and hashes.
 Keys whose deadline has passed are skipped and counted, as Redis does when
 loading. Sorted sets, streams, module types and hashes with field
 expirations are refused by name (`refused.unsupported`) until Kythira holds
-them; function libraries and module `AUX` data are counted and left. Keys go
+them. Function libraries (`FUNCTION2`) are loaded as the operator would
+with `FUNCTION LOAD REPLACE` (`functions-loaded`); one the cluster refuses
+(no scripts in the build, the format level, bad code) is a refusal named
+`(function library) <name>`, and a dry run only counts them
+(`functions-skipped`). Exports and a Redis replica's sync write the
+catalog's libraries before the keys (`functions-written`), and copies
+carry them through `FUNCTION LIST WITHCODE` and `FUNCTION LOAD REPLACE`,
+on every primary of a cluster target. Module `AUX` data is counted and
+left. Keys go
 through the key writer (above), so the cluster's size limits, immutable-value
 rule and the operator's ACL scopes apply.
 
