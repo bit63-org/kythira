@@ -37,6 +37,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -47,6 +48,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
 namespace {
@@ -157,7 +160,8 @@ auto arr(std::initializer_list<std::string> elems) -> std::string {
 class cluster {
 public:
     /// `transactions` lets a script or function span both groups.
-    explicit cluster(bool transactions = false) {
+    /// `migration_dir` is where `KYTHIRA.RDB` reads and writes.
+    explicit cluster(bool transactions = false, std::string migration_dir = {}) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -193,6 +197,7 @@ public:
             cfg._scripting = true;
             cfg._immutable_values = false;
             cfg._transactions = transactions;
+            cfg._migration_dir = migration_dir;
             cfg._catalog = _catalogs[id - 1];
             cfg._catalog_peers = [this, id] {
                 std::vector<std::string> out;
@@ -663,6 +668,33 @@ BOOST_AUTO_TEST_CASE(dump_and_restore_carry_every_library, *boost::unit_test::ti
     BOOST_CHECK_EQUAL(two->call({"FUNCTION", "RESTORE", corrupt}),
                       "-ERR payload version or checksum are wrong\r\n");
     BOOST_CHECK_EQUAL(retry(*two, {"FCALL_RO", "peek", "1", "dk"}), bulk("3"));
+}
+
+// redis-migration-tooling task 11b: an RDB export carries the catalog's
+// libraries as FUNCTION2 records and an import loads them again, counting
+// both; a library the cluster refuses is a refusal, not a silent loss.
+BOOST_AUTO_TEST_CASE(rdb_files_carry_function_libraries, *boost::unit_test::timeout(180)) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("kythira-script-rdb-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    {
+        cluster c(false, dir.string());
+        c.ready();
+        auto one = c.client(1);
+        auto ops = c.client(2, "ops");
+        BOOST_REQUIRE_EQUAL(one->call({"FUNCTION", "LOAD", k_library}), bulk("mylib"));
+        BOOST_CHECK_EQUAL(retry(*one, {"FCALL", "bump", "1", "rk", "4"}), ":4\r\n");
+        const auto exported = ops->call({"KYTHIRA.RDB", "EXPORT", "lib.rdb", "WAIT"});
+        BOOST_CHECK_MESSAGE(exported.find("functions-written") != std::string::npos, exported);
+        BOOST_CHECK_EQUAL(one->call({"FUNCTION", "FLUSH"}), "+OK\r\n");
+        BOOST_CHECK_EQUAL(one->call({"FCALL", "bump", "1", "rk", "1"}),
+                          "-ERR Function not found\r\n");
+        const auto imported = ops->call({"KYTHIRA.RDB", "IMPORT", "lib.rdb", "WAIT"});
+        BOOST_CHECK_MESSAGE(imported.find("functions-loaded") != std::string::npos, imported);
+        BOOST_CHECK(imported.find("(function library)") == std::string::npos);
+        BOOST_CHECK_EQUAL(retry(*one, {"FCALL", "bump", "1", "rk", "1"}), ":5\r\n");
+    }
+    std::filesystem::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_CASE(a_function_across_groups_commits_as_one_transaction,

@@ -34,8 +34,11 @@
 ///
 /// A key whose deadline has passed is skipped and counted (Requirement
 /// 3.4). Sorted sets, streams and module types are refused by name until
-/// Kythira holds them; function libraries (`FUNCTION2`) and module `AUX`
-/// data are counted and left, since Kythira has no functions yet.
+/// Kythira holds them. Function libraries (`FUNCTION2`) go to the caller's
+/// `_load_library` (redis-migration-tooling task 11b), which loads each one
+/// with `FUNCTION LOAD REPLACE`; one it refuses is a refusal like a key's,
+/// named `(function library) <name>`. Without a loader, and in a dry run,
+/// they are counted and left. Module `AUX` data is counted and left.
 ///
 /// Restart (Requirement 1.4): the job records the writer's checkpoint
 /// after each acknowledged batch. A resumed import reads the file from the
@@ -52,6 +55,7 @@
 #include <charconv>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -70,7 +74,21 @@ struct redis_rdb_import_options {
     bool _dry_run = false;
     bool _strict = false;
     bool _wait = false;
+    /// Loads one `FUNCTION2` library's code; nullopt when it loaded, else
+    /// the reason it did not. Not parsed from the command: the job sets it.
+    std::function<std::optional<std::string>(const std::string& code)> _load_library;
 };
+
+/// The library name in a library's `#!<engine> name=<lib>` line, or the
+/// line itself when it names none (for a refusal's text).
+[[nodiscard]] inline auto redis_library_name(std::string_view code) -> std::string {
+    const auto line = code.substr(0, code.find('\n'));
+    if (const auto at = line.find("name="); at != std::string_view::npos) {
+        const auto rest = line.substr(at + 5);
+        return std::string(rest.substr(0, rest.find_first_of(" \t\r")));
+    }
+    return std::string(line);
+}
 
 /// Parse `KYTHIRA.RDB IMPORT ...` (`argv[1]` is `IMPORT`). The error text
 /// is the whole Redis error.
@@ -135,9 +153,10 @@ struct redis_rdb_import_result {
     redis_key_writer_counts _counts;
     std::vector<redis_key_refusal> _refusals;
     redis_key_writer_checkpoint _checkpoint;
-    std::uint64_t _other_db = 0;    ///< keys of databases `DB n` left out
-    std::uint64_t _functions = 0;   ///< `FUNCTION2` libraries left
-    std::uint64_t _module_aux = 0;  ///< module `AUX` records left
+    std::uint64_t _other_db = 0;          ///< keys of databases `DB n` left out
+    std::uint64_t _functions = 0;         ///< `FUNCTION2` libraries left
+    std::uint64_t _functions_loaded = 0;  ///< `FUNCTION2` libraries loaded
+    std::uint64_t _module_aux = 0;        ///< module `AUX` records left
     std::uint64_t _bytes_read = 0;
     std::string _error;
 };
@@ -145,7 +164,8 @@ struct redis_rdb_import_result {
 /// The counts as a job record keeps them (redis_migration_job.hpp).
 [[nodiscard]] inline auto redis_rdb_import_counts(const redis_key_writer_counts& c,
                                                   std::uint64_t other_db, std::uint64_t functions,
-                                                  std::uint64_t module_aux)
+                                                  std::uint64_t module_aux,
+                                                  std::uint64_t functions_loaded = 0)
     -> std::map<std::string, std::uint64_t> {
     std::map<std::string, std::uint64_t> m{
         {"keys-seen", c._seen},
@@ -159,6 +179,9 @@ struct redis_rdb_import_result {
         {"functions-skipped", functions},
         {"module-aux-skipped", module_aux},
     };
+    if (functions_loaded != 0) {
+        m["functions-loaded"] = functions_loaded;
+    }
     for (const auto& [reason, n] : c._refused_by_reason) {
         m["refused." + reason] = n;
     }
@@ -224,11 +247,20 @@ auto redis_rdb_import(rdb_byte_source& src, Sink& sink, const redis_rdb_import_o
                 }
                 continue;
             }
-            if (std::holds_alternative<rdb_function>(*record)) {
-                if (!replaying) {
-                    ++out._functions;
-                    writer.advance(db, end);
+            if (const auto* fn = std::get_if<rdb_function>(&*record)) {
+                if (replaying) {
+                    continue;
                 }
+                if (!opt._load_library || opt._dry_run) {
+                    ++out._functions;
+                } else if (auto why = opt._load_library(fn->_code)) {
+                    writer.reject(db, "(function library) " + redis_library_name(fn->_code),
+                                  redis_refusal::error, std::move(*why), end);
+                    continue;
+                } else {
+                    ++out._functions_loaded;
+                }
+                writer.advance(db, end);
                 continue;
             }
             if (std::holds_alternative<rdb_module_aux>(*record)) {
