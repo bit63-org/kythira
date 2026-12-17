@@ -63,7 +63,7 @@ BOOST_AUTO_TEST_CASE(options_take_passwords_by_reference) {
 
 BOOST_AUTO_TEST_CASE(options_refuse_what_does_not_hang_together) {
     BOOST_TEST(take_all({"PASSWORD", "x", "PASSWORD-ENV", "KYTHIRA_MIGRATE_A"}).second ==
-               "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives");
+               "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV, SECRET and IAM are alternatives");
     BOOST_TEST(take_all({"USER", "u"}).second == "ERR USER needs PASSWORD");
     BOOST_TEST(take_all({"INSECURE"}).second == "ERR CACERT, CERT, KEY and INSECURE need TLS");
     // Only variables meant for this: no other secret of the process.
@@ -75,6 +75,32 @@ BOOST_AUTO_TEST_CASE(options_refuse_what_does_not_hang_together) {
     BOOST_TEST(take_all({"PASSWORD-FILE", "a\nb"}).second ==
                "ERR endpoint options may not hold line breaks");
     BOOST_TEST(take_all({"BOGUS"}).second == "not an option: BOGUS");
+}
+
+// Task 11e: a password sealed in the catalog, named by reference.
+BOOST_AUTO_TEST_CASE(secrets_are_named_by_reference) {
+    auto [o, err] = take_all({"USER", "app", "SECRET", "app-prod.1"});
+    BOOST_TEST(err == "");
+    BOOST_TEST(o._password_secret == "app-prod.1");
+    BOOST_TEST(redis_endpoint_portable(o));
+    o._host = "h";
+    o._port = 6379;
+    const auto back = redis_endpoint_ref_decode(redis_endpoint_ref_encode(o));
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST(back->_password_secret == "app-prod.1");
+    BOOST_TEST(take_all({"SECRET", "a", "PASSWORD-ENV", "KYTHIRA_MIGRATE_A"}).second ==
+               "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV, SECRET and IAM are alternatives");
+    for (const auto* bad : {"a b", "a/b", "x\ny"}) {
+        BOOST_TEST(take_all({"SECRET", bad}).second.starts_with("ERR SECRET names a secret"), bad);
+    }
+    // Outside a gateway (the stand-alone tool) nothing can open it.
+    redis_replicaof_options t;
+    t._password_secret = "app";
+    const auto none = [](const std::string&) -> std::optional<std::string> { return std::nullopt; };
+    BOOST_TEST(redis_resolve_password(t, none)->starts_with("SECRET app is kept in a Kythira"));
+    // Opened already (by the gateway): taken as it is.
+    t._password = "opened";
+    BOOST_TEST(!redis_resolve_password(t, none));
 }
 
 BOOST_AUTO_TEST_CASE(urls_name_the_endpoint) {
@@ -202,7 +228,7 @@ BOOST_AUTO_TEST_CASE(iam_options_hang_together) {
                "ERR IAM needs a region and a cache or cluster name");
     BOOST_TEST(
         take_all({"USER", "u", "PASSWORD", "p", "IAM", "memorydb", "r", "c", "TLS"}).second ==
-        "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV and IAM are alternatives");
+        "ERR PASSWORD, PASSWORD-FILE, PASSWORD-ENV, SECRET and IAM are alternatives");
 }
 
 // The token is a SigV4 presigned GET that Kythira's own SigV4 verifier (the
