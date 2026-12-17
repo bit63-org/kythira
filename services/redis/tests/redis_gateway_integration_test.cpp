@@ -4696,10 +4696,26 @@ BOOST_AUTO_TEST_CASE(verify_against_another_cluster, *boost::unit_test::timeout(
     BOOST_CHECK_EQUAL(status_count(empty, "keys-checked"), k_keys);
     BOOST_CHECK_EQUAL(findings_of(empty).size(), static_cast<std::size_t>(k_keys));
 
-    // Copied: the sides agree.
-    auto copy =
-        status({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD", "ops-secret", "WAIT"});
+    // Copied with VERIFY: the copy starts a verification when it is done.
+    BOOST_CHECK_EQUAL(r.call({"KYTHIRA.MIGRATE", "TO", there, "PREFIX", "a", "b", "VERIFY"}),
+                      "-ERR VERIFY compares keys by name; it cannot follow PREFIX\r\n");
+    auto copy = status({"KYTHIRA.MIGRATE", "TO", there, "USER", "ops", "PASSWORD", "ops-secret",
+                        "VERIFY", "WAIT"});
     BOOST_REQUIRE_EQUAL(status_field(copy, "state")->_text, "done");
+    const auto after = status_field(*status_field(copy, "options"), "verify-job");
+    BOOST_REQUIRE(after.has_value());
+    kythira::redis_reply followed;
+    for (int i = 0; i < 1500; ++i) {
+        followed = status({"KYTHIRA.MIGRATE", "STATUS", after->_text});
+        if (status_field(followed, "state")->_text == "done") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_REQUIRE_EQUAL(status_field(followed, "state")->_text, "done");
+    BOOST_CHECK_EQUAL(status_field(followed, "kind")->_text, "verify");
+    BOOST_CHECK_EQUAL(status_count(followed, "keys-checked"), k_keys);
+    BOOST_CHECK(findings_of(followed).empty());
     auto same = verify({});
     BOOST_REQUIRE_EQUAL(status_field(same, "state")->_text, "done");
     BOOST_CHECK_EQUAL(status_count(same, "keys-checked"), k_keys);

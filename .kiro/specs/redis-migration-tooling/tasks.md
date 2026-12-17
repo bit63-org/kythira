@@ -145,9 +145,10 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     payload version, introduce themselves with `CLIENT SETINFO`; the
     inbound replication handshake does not yet). IAM tokens built
     (`redis_iam_auth.hpp`, checked against Kythira's SigV4 verifier; a
-    real ElastiCache/MemoryDB login waits for task 10's cloud run). Left:
-    the stand-alone tool, the `migration` role, and a `VERIFY` option on
-    every job (9.3).
+    real ElastiCache/MemoryDB login waits for task 10's cloud run). Bulk
+    copies take `VERIFY` (9.3; file jobs and replication are verified
+    with a separate `VERIFY` against the endpoint). Left: the stand-alone
+    tool and the `migration` role.
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,
