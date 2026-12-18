@@ -48,6 +48,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace kythira::layers {
@@ -457,6 +458,15 @@ private:
                                        evidence_of(signals, "every signal below its low mark"));
     }
 
+    /// How loaded a member is, for choosing one to remove: requests per
+    /// second, then backlog (a delivery layer reports no requests), then
+    /// open streams.
+    [[nodiscard]] static auto load_key(const typename snapshot_type::node_view_type& v)
+        -> std::tuple<double, std::uint64_t, std::uint64_t> {
+        return {v._report._read_qps, static_cast<std::uint64_t>(v._report._backlog),
+                static_cast<std::uint64_t>(v._report._open_streams)};
+    }
+
     /// The least loaded serving member of the placement group with the most
     /// serving members. Ties go to the greatest id, so the choice is stable.
     [[nodiscard]] static auto choose_member_to_remove(const snapshot_type& s) -> const
@@ -479,8 +489,8 @@ private:
             if (v._stale || v._draining || v._placement_group.value_or(std::string{}) != largest) {
                 continue;
             }
-            if (best == nullptr || v._report._read_qps < best->_report._read_qps ||
-                (v._report._read_qps == best->_report._read_qps && v.node_id() > best->node_id())) {
+            if (best == nullptr || load_key(v) < load_key(*best) ||
+                (load_key(v) == load_key(*best) && v.node_id() > best->node_id())) {
                 best = &v;
             }
         }

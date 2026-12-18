@@ -340,8 +340,20 @@ first builds it to that design). Each task is one PR unless noted.
     `sns_topic_state_machine_test` (replicated and snapshotted),
     `sns_delivery_test` (announce, report, drain) and `sns_module_test`
     (reports from a delivery node apart).
+  - Part done (December 17, 2026): the delivery capacity loop
+    (Requirement 10.4). `sns_delivery_capacity.hpp` runs core's elastic
+    capacity controller on the topic group's leader (lease = leadership
+    fenced by the term) over the member list, with
+    `layer_capacity_policy` on backlog, latency and CPU overload and the
+    Docker quorum manager (`KYTHIRA_SNS_CAPACITY=delivery`, dry run by
+    default). Scale-in drains through the member list (`layer_drain_hooks`)
+    before the machine goes; core now picks the member to remove by
+    requests, then backlog, then open streams, since delivery nodes report
+    no requests. Tests: `sns_delivery_capacity_test` (scripted manager),
+    the settings in `sns_node_test`, `layer_capacity_test`, and
+    `sns_module_test` (the leader's rounds in the all-layers-apart case).
     Still to do: topics spread over groups (and with them hybrid access),
-    the delivery capacity loop on the data leader, the publish log on
+    the publish log on
     `segment_store` volumes, sealing and sharing the signing key, SSE key
     providers in the daemon, and the unsigned `UnsubscribeURL` (needs
     `AuthenticateOnUnsubscribe` recorded).
