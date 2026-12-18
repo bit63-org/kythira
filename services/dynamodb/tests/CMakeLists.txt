@@ -8,12 +8,21 @@ include(kythira_test_helpers)
 # does every directory below this one (cmake/kythira_test_optimization.cmake).
 kythira_apply_test_optimization()
 
-# add_raft_completion_test plus the module's headers. Binaries and working
-# directories go to build/tests/, which the coverage job collects test
-# binaries from, as the other modules' do.
+# dynamodb_test_fixture.hpp's constructors, which register every API's
+# handlers over local_backend: compiled once here instead of in each of the
+# ~20 tests that use the fixture (.kiro/specs/heavy-translation-unit-split/
+# task 8 follow-up). STATIC, so a test that does not use the fixture pulls
+# nothing from it.
+add_library(kythira_dynamodb_test_fixture STATIC dynamodb_test_fixture.cpp)
+target_link_libraries(kythira_dynamodb_test_fixture PUBLIC kythira_test_pch kythira_dynamodb)
+target_precompile_headers(kythira_dynamodb_test_fixture REUSE_FROM kythira_test_pch)
+
+# add_raft_completion_test plus the module's headers and the fixture.
+# Binaries and working directories go to build/tests/, which the coverage
+# job collects test binaries from, as the other modules' do.
 function(kythira_dynamodb_test test_name source_file)
     add_raft_completion_test(${test_name} ${source_file})
-    target_link_libraries(${test_name} PRIVATE kythira_dynamodb)
+    target_link_libraries(${test_name} PRIVATE kythira_dynamodb kythira_dynamodb_test_fixture)
     target_compile_definitions(${test_name} PRIVATE
         KYTHIRA_DYNAMODB_SOURCE_DIR="${KYTHIRA_DYNAMODB_SOURCE_DIR}")
     set_target_properties(${test_name} PROPERTIES

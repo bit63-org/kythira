@@ -7,7 +7,7 @@
 // and 8): every handler registered with the front end over local_backend on
 // memory_kv_engine, a fixed clock, an injectable disk guard, and requests
 // signed with SigV4 as an SDK signs them. Include it once per test binary,
-// after <boost/test/unit_test.hpp>.
+// after <boost/test/unit_test.hpp>, and link kythira_dynamodb_test_fixture.
 
 #include <kythira/dynamodb/backend.hpp>
 #include <kythira/dynamodb/compat_profile.hpp>
@@ -155,22 +155,13 @@ struct fixture {
     /// Not run on its own: tests call `sweeper.pass()`.
     ddb::ttl_sweeper<ddb::local_backend<>> sweeper{backend};
 
-    fixture() : fixture(ddb::prefix_range("t/")) {}
-
-    explicit fixture(kythira::key_range items_of) : items_range(std::move(items_of)) {
-        auth.register_service(ddb::dynamodb_static_roles());
-        ddb::front_end_config cfg;
-        cfg.advertised_endpoint = "localhost:8000";
-        fe = std::make_unique<ddb::front_end<az::static_key_authorizer>>(cfg, auth);
-        tables.register_with(*fe);
-        items.register_with(*fe);
-        queries.register_with(*fe);
-        batches.register_with(*fe);
-        transactions.register_with(*fe);
-        ttl.register_with(*fe);
-        partiql.register_with(*fe);
-        streams.register_with(*fe);
-    }
+    /// Defined in dynamodb_test_fixture.cpp (kythira_dynamodb_test_fixture):
+    /// registering every handler instantiates every API's handlers over
+    /// local_backend, which each test compiled again before
+    /// (.kiro/specs/heavy-translation-unit-split/ task 8 follow-up). A test
+    /// now compiles only the API calls it makes itself.
+    fixture();
+    explicit fixture(kythira::key_range items_of);
 
     /// Turns capacity enforcement off for the whole fixture (Requirement
     /// 3.5's cluster switch), for tests about something else that move more
