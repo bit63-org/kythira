@@ -84,6 +84,11 @@ struct layer_load {
     /// 0..1 of the node's CPUs.
     double cpu = 0.0;
     std::uint64_t bytes_served_per_second = 0;
+    /// Work waiting for a delivery layer (SNS): messages published and not
+    /// yet delivered on the partitions the member holds. 0 elsewhere.
+    std::uint64_t backlog = 0;
+    /// A delivery layer's recent mean time from publish to delivery, ms.
+    double latency_ms = 0.0;
 
     friend auto operator==(const layer_load&, const layer_load&) -> bool = default;
 };
@@ -364,10 +369,18 @@ public:
     // ---- one member's JSON, for a member list sent elsewhere ----------------
 
     [[nodiscard]] static auto load_to_json(const layer_load& l) -> boost::json::object {
-        return {{"rps", l.requests_per_second},
-                {"streams", l.open_streams},
-                {"cpu", l.cpu},
-                {"bps", l.bytes_served_per_second}};
+        boost::json::object o{{"rps", l.requests_per_second},
+                              {"streams", l.open_streams},
+                              {"cpu", l.cpu},
+                              {"bps", l.bytes_served_per_second}};
+        // Written only when set, so a load without them encodes as before.
+        if (l.backlog != 0) {
+            o["backlog"] = l.backlog;
+        }
+        if (l.latency_ms != 0.0) {
+            o["latency_ms"] = l.latency_ms;
+        }
+        return o;
     }
     [[nodiscard]] static auto load_from_json(const boost::json::object& o) -> layer_load {
         layer_load l;
@@ -375,6 +388,13 @@ public:
         l.open_streams = o.at("streams").to_number<std::uint64_t>();
         l.cpu = o.at("cpu").to_number<double>();
         l.bytes_served_per_second = o.at("bps").to_number<std::uint64_t>();
+        // Absent in reports and snapshots from before delivery layers.
+        if (const auto* v = o.if_contains("backlog")) {
+            l.backlog = v->to_number<std::uint64_t>();
+        }
+        if (const auto* v = o.if_contains("latency_ms")) {
+            l.latency_ms = v->to_number<double>();
+        }
         return l;
     }
     [[nodiscard]] static auto member_to_json(const layer_member& m) -> boost::json::object {

@@ -335,6 +335,55 @@ BOOST_AUTO_TEST_CASE(open_connections_alone_can_add_a_member) {
     BOOST_TEST(d.is_scale_out());
 }
 
+BOOST_AUTO_TEST_CASE(a_delivery_layer_scales_out_on_backlog_and_on_latency) {
+    // SNS's delivery layer: neither signal is about requests.
+    auto cfg = enabled_config();
+    cfg.requests_per_member._enabled = false;
+    cfg.overloaded._enabled = false;
+    cfg.backlog_per_member = {._high = 10'000.0, ._low = 1'000.0};
+    layer_capacity_policy<> p(cfg);
+    BOOST_TEST(p.validate());
+    auto a = front_end("dv-1", 0.0);
+    auto b = front_end("dv-2", 0.0);
+    a.load.backlog = 30'000;
+    b.load.backlog = 5'000;
+    std::int64_t now = 0;
+    BOOST_TEST(run(p, {a, b}, now, 5, cfg).is_scale_out());
+
+    cfg.backlog_per_member._enabled = false;
+    cfg.latency_ms = {._high = 2'000.0, ._low = 500.0};
+    layer_capacity_policy<> q(cfg);
+    BOOST_TEST(q.validate());
+    a.load.backlog = 0;
+    b.load.backlog = 0;
+    a.load.latency_ms = 4'000.0;
+    b.load.latency_ms = 3'000.0;
+    now = 0;
+    BOOST_TEST(run(q, {a, b}, now, 5, cfg).is_scale_out());
+}
+
+BOOST_AUTO_TEST_CASE(latency_alone_does_not_hold_a_scale_in_back_by_projection) {
+    // Three quiet members under the low marks: backlog would be projected
+    // onto the two left, latency is not (a mean time does not add up).
+    auto cfg = enabled_config();
+    cfg.requests_per_member._enabled = false;
+    cfg.overloaded._enabled = false;
+    cfg.backlog_per_member = {._high = 1'000.0, ._low = 300.0};
+    cfg.latency_ms = {._high = 1'000.0, ._low = 400.0};
+    layer_capacity_policy<> p(cfg);
+    std::vector<layer_member> members{front_end("a", 0.0), front_end("b", 0.0),
+                                      front_end("c", 0.0)};
+    for (auto& m : members) {
+        m.load.backlog = 100;
+        m.load.latency_ms = 390.0;
+    }
+    std::int64_t now = 0;
+    BOOST_TEST(run(p, members, now, 12, cfg).is_scale_in());
+    // Bad marks are reported by name.
+    cfg.latency_ms = {._high = 100.0, ._low = 200.0};
+    BOOST_TEST(!layer_capacity_policy<>(cfg).validate());
+}
+
 BOOST_AUTO_TEST_CASE(a_numeric_cluster_leaves_out_members_it_cannot_name) {
     const auto cfg = enabled_config();
     std::vector<layer_member> members{front_end("7", 10.0), front_end("fe-x", 10.0)};

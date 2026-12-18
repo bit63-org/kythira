@@ -30,7 +30,10 @@
 #include <kythira/sns/sns_service.hpp>
 #include <kythira/sns/sns_topic_state_machine.hpp>
 
+#include <raft/layer_membership.hpp>
 #include <raft/segment_store.hpp>
+
+#include <boost/json.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -74,8 +77,10 @@ struct data_read {
         replay = 14,
         first_seq_at = 15,
         lease_of = 16,
+        /// The delivery layer's member list (Requirement 10.4).
+        layer_members = 17,
     };
-    static constexpr std::uint8_t k_max_kind = 16;
+    static constexpr std::uint8_t k_max_kind = 17;
 
     kind _kind = kind::find_topic;
     /// The lowest applied index the answer may be read at.
@@ -283,6 +288,16 @@ template<typename Get>
                 o.str(l._owner).u64(l._token).i64(l._expires_ms);
             });
             break;
+        case k::layer_members: {
+            // The members' JSON, as the layer membership group snapshots
+            // it: the list is small and changes shape with core.
+            boost::json::array a;
+            for (const auto& m : delivery.layer_members()) {
+                a.push_back(layers::layer_membership_core::member_to_json(m));
+            }
+            w.str(boost::json::serialize(a));
+            break;
+        }
     }
     return w.take();
 }

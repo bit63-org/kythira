@@ -321,6 +321,11 @@ public:
             std::optional<lease_record>{});
     }
 
+    [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
+        return on_replica([](const auto& sm) { return sm.layer_members(); },
+                          std::vector<layers::layer_member>{});
+    }
+
 private:
     Host& _host;
     forwarder _forward;

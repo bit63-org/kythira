@@ -564,6 +564,7 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
                                              static_cast<std::uint16_t>(api + 5)));
     delivery_env["KYTHIRA_SNS_ROLES"] = "delivery";
     delivery_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    delivery_env["SNS_MEMBERSHIP_INTERVAL_MS"] = "100";
     node deliverer(delivery_env);
     auto gateway_env = with_common(base_env(dir, "5", static_cast<std::uint16_t>(raft + 4),
                                             static_cast<std::uint16_t>(api + 4)));
@@ -622,8 +623,16 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     BOOST_TEST(deliverer.metric("leases_acquired") == 1);
     BOOST_TEST(api_node.metric("confirmations_handed") == 1);
     BOOST_TEST(api_node.metric("confirmations_dropped") == 0);
-    // The delivery node's commits went to the data layer too.
+    // The delivery node's commits went to the data layer too, and it
+    // reports its load to the member list there (Requirement 10.4).
     BOOST_TEST(deliverer.metric("remote_commits") >= 2);
+    BOOST_TEST(deliverer.metric("delivery_latency_samples") == 3);
+    const auto reported = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (deliverer.metric("membership_reports") < 1 &&
+           std::chrono::steady_clock::now() < reported) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    BOOST_TEST(deliverer.metric("membership_reports") >= 1);
     // Create, subscribe, confirm and three publishes: every commit went to
     // the data layer, every request through the gateway.
     BOOST_TEST(api_node.metric("remote_commits") >= 6);

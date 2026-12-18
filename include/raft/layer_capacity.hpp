@@ -18,8 +18,9 @@
 ///   `layer_node_report` turns one member into the `node_report` a
 ///   controller observes. Requests per second become `_read_qps`, bytes
 ///   served become `_read_bytes_per_sec`, open streams or connections become
-///   `_open_streams`, and a member above the CPU overload mark is
-///   `_overloaded`.
+///   `_open_streams`, a delivery layer's backlog and publish-to-delivery
+///   latency become `_backlog` and `_latency_ms`, and a member above the
+///   CPU overload mark is `_overloaded`.
 ///
 /// Member ids are text in the group. The controller's node id type is the
 /// quorum manager's, so every piece takes a `NodeId` (default
@@ -68,6 +69,14 @@ struct layer_capacity_config {
     /// default for the same reason as bytes: the right figure depends on
     /// how much each connection costs.
     capacity_watermark connections_per_member{._high = 0.0, ._low = 0.0, ._enabled = false};
+    /// A delivery layer's waiting messages per serving member (SNS
+    /// Requirement 10.4). Off by default: other layers report none.
+    capacity_watermark backlog_per_member{._high = 0.0, ._low = 0.0, ._enabled = false};
+    /// A delivery layer's mean publish-to-delivery latency in ms over
+    /// serving members. Off by default. Unlike the per-member signals it
+    /// does not divide by the member count, so it never holds a scale-in
+    /// back on its own projection; its low mark alone does.
+    capacity_watermark latency_ms{._high = 0.0, ._low = 0.0, ._enabled = false};
     /// Fraction of serving members above `overload_cpu`. Scale out when over
     /// a third are; scale in only when none is.
     capacity_watermark overloaded{._high = 0.34, ._low = 0.0};
@@ -110,6 +119,8 @@ template<typename NodeId = std::string>
     r._read_qps = m.load.requests_per_second;
     r._read_bytes_per_sec = static_cast<double>(m.load.bytes_served_per_second);
     r._open_streams = m.load.open_streams;
+    r._backlog = m.load.backlog;
+    r._latency_ms = m.load.latency_ms;
     r._overloaded = m.load.cpu >= cfg.overload_cpu;
     if (!m.placement_group.empty()) {
         r._labels.push_back(m.placement_group);
@@ -264,6 +275,8 @@ public:
         check("requests_per_member", _cfg.requests_per_member);
         check("bytes_per_member", _cfg.bytes_per_member);
         check("connections_per_member", _cfg.connections_per_member);
+        check("backlog_per_member", _cfg.backlog_per_member);
+        check("latency_ms", _cfg.latency_ms);
         check("overloaded", _cfg.overloaded);
         if (_cfg.overloaded._enabled && _cfg.overloaded._high > 1.0) {
             errors.push_back("overloaded.high must be at most 1: it is a fraction of members");
@@ -272,7 +285,8 @@ public:
             errors.push_back("overload_cpu must be in (0, 1]: it is a share of the CPUs");
         }
         if (!_cfg.requests_per_member._enabled && !_cfg.bytes_per_member._enabled &&
-            !_cfg.connections_per_member._enabled && !_cfg.overloaded._enabled) {
+            !_cfg.connections_per_member._enabled && !_cfg.backlog_per_member._enabled &&
+            !_cfg.latency_ms._enabled && !_cfg.overloaded._enabled) {
             errors.push_back("no signal is enabled, so the policy could never scale");
         }
         if (_cfg.sustained_for <= std::chrono::milliseconds::zero()) {
@@ -296,6 +310,8 @@ private:
         requests,
         bytes,
         connections,
+        backlog,
+        latency,
         overloaded
     };
 
@@ -329,6 +345,17 @@ private:
                 {signal_kind::connections, "connections_per_member", capacity_reason::load,
                  s.fresh_mean([](const auto& r) { return static_cast<double>(r._open_streams); }),
                  &_cfg.connections_per_member});
+        }
+        if (_cfg.backlog_per_member._enabled) {
+            out.push_back(
+                {signal_kind::backlog, "backlog_per_member", capacity_reason::load,
+                 s.fresh_mean([](const auto& r) { return static_cast<double>(r._backlog); }),
+                 &_cfg.backlog_per_member});
+        }
+        if (_cfg.latency_ms._enabled) {
+            out.push_back({signal_kind::latency, "latency_ms", capacity_reason::load,
+                           s.fresh_mean([](const auto& r) { return r._latency_ms; }),
+                           &_cfg.latency_ms});
         }
         if (_cfg.overloaded._enabled) {
             out.push_back({signal_kind::overloaded, "overloaded", capacity_reason::overload,
@@ -415,8 +442,8 @@ private:
         if (fresh > 1) {
             const double scale = static_cast<double>(fresh) / static_cast<double>(fresh - 1);
             for (const auto& m : signals) {
-                if (m.kind != signal_kind::overloaded && m.value &&
-                    *m.value * scale > m.mark->_high) {
+                if (m.kind != signal_kind::overloaded && m.kind != signal_kind::latency &&
+                    m.value && *m.value * scale > m.mark->_high) {
                     return decision_type::hold();
                 }
             }

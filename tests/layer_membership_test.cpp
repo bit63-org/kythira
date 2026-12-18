@@ -31,6 +31,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -237,6 +238,29 @@ BOOST_AUTO_TEST_CASE(members_announce_report_drain_and_leave) {
     BOOST_TEST(core.apply_command(core_t::encode_leave("gw-1")));
     BOOST_TEST(!core.apply_command(core_t::encode_leave("gw-1")));
     BOOST_TEST(core.members().size() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_delivery_members_backlog_and_latency_round_trip_and_default_to_zero) {
+    layers::layer_membership_core core;
+    using core_t = layers::layer_membership_core;
+    BOOST_TEST(core.apply_command(core_t::encode_announce(member("dv-1", {role::delivery}))));
+    layers::layer_load load{.cpu = 0.3, .backlog = 4200, .latency_ms = 85.5};
+    BOOST_TEST(core.apply_command(core_t::encode_load("dv-1", load, 1000)));
+    BOOST_TEST((core.find("dv-1")->load == load));
+    BOOST_TEST(core.find("dv-1")->roles.has(role::delivery));
+    // A snapshot carries them; a report written before them reads as 0.
+    layers::layer_membership_core back;
+    back.from_json(core.to_json());
+    BOOST_TEST((back.find("dv-1")->load == load));
+    const std::string_view old = R"({"op":"load","id":"dv-1","at_ms":2000,)"
+                                 R"("load":{"rps":1.0,"streams":0,"cpu":0.1,"bps":0}})";
+    std::vector<std::byte> bytes;
+    for (const char c : old) {
+        bytes.push_back(static_cast<std::byte>(c));
+    }
+    BOOST_TEST(core.apply_command(bytes));
+    BOOST_TEST(core.find("dv-1")->load.backlog == 0U);
+    BOOST_TEST(core.find("dv-1")->load.latency_ms == 0.0);
 }
 
 BOOST_AUTO_TEST_CASE(the_settings_version_only_moves_forward) {

@@ -313,7 +313,7 @@ BOOST_AUTO_TEST_CASE(reads_encode_exactly_and_refuse_garbage) {
     auto bad = bytes;
     bad[0] = std::byte{0};
     BOOST_CHECK_THROW((void)sns::decode_read(bad), sns::sns_codec_error);
-    bad[0] = std::byte{17};
+    bad[0] = std::byte{sns::data_read::k_max_kind + 1};
     BOOST_CHECK_THROW((void)sns::decode_read(bad), sns::sns_codec_error);
     auto longer = bytes;
     longer.push_back(std::byte{0});
