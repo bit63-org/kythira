@@ -47,6 +47,10 @@
 /// | `KYTHIRA_SNS_CAPACITY_OVERLOAD_CPU` | 0.85 | CPU share at which a member counts as overloaded; 0 turns it off |
 /// | `KYTHIRA_SNS_CAPACITY_SUSTAINED_MS`, `_SCALE_IN_SUSTAINED_MS`, `_COOLDOWN_MS`, `_DRAIN_DEADLINE_MS`, `_INTERVAL_MS` | 120000, 900000, 300000, 600000, 5000 | the controller's timing |
 /// | `KYTHIRA_SNS_CAPACITY_DOCKER_URL`, `_IMAGE`, `_NETWORK`, `_CLUSTER`, `_NODE_PORT`, `_JOIN_ENV` | docker.sock | the Docker quorum manager: new delivery nodes' image, network, cluster label, Raft port (0: this node's) and `;`-separated `KEY=VALUE` environment |
+/// | `SNS_KMS` | `off` | the key provider for SSE topics (`KmsMasterKeyId`): `off`, `local` (a shared passphrase), `aws` (AWS KMS) or `kythira` (a Kythira KMS); front ends seal, delivery nodes open (`sns_kms.hpp`) |
+/// | `SNS_KMS_PASSPHRASE_FILE` | | `local`: the passphrase, shared by every front end and delivery node |
+/// | `SNS_KMS_ENDPOINT`, `SNS_KMS_REGION`, `SNS_KMS_CA` | AWS's, `SNS_REGION`, system store | `aws` and `kythira`: where the KMS answers (`host:port`, required for `kythira`), its region and CA |
+/// | `SNS_KMS_ACCESS_KEY_ID`, `SNS_KMS_SECRET_KEY_FILE`, `SNS_KMS_SESSION_TOKEN_FILE` | | `aws` and `kythira`: this node's credentials for the KMS |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -107,6 +111,27 @@ struct delivery_capacity_options {
     std::vector<std::string> _join_env;
 };
 
+/// The key provider for SSE (`KmsMasterKeyId` topics, `sns_sse.hpp`):
+/// `SNS_KMS` and its settings (`sns_kms.hpp` builds it).
+struct sns_kms_options {
+    /// `off`, `local`, `aws` or `kythira`.
+    std::string _provider = "off";
+    /// `local`: the passphrase every front end and delivery node shares.
+    std::string _passphrase_file;
+    /// `aws`: `host:port` (default `kms.<region>.amazonaws.com:443`);
+    /// `kythira`: `host:port` of a Kythira KMS, required.
+    std::string _endpoint;
+    /// Empty: `SNS_REGION`.
+    std::string _region;
+    std::string _ca;
+    /// `aws` and `kythira`: this node's credentials for the KMS.
+    std::string _access_key_id;
+    std::string _secret_key_file;
+    std::string _session_token_file;
+
+    [[nodiscard]] auto enabled() const -> bool { return _provider != "off"; }
+};
+
 struct sns_node_options {
     std::string _listen_host = "0.0.0.0";
     std::uint16_t _listen_port = 9911;
@@ -151,6 +176,7 @@ struct sns_node_options {
     std::string _placement_group;
     std::string _identity_cluster = "default";
     delivery_capacity_options _capacity;
+    sns_kms_options _kms;
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
 };
@@ -231,6 +257,49 @@ namespace node_options_detail {
 
 [[nodiscard]] inline auto is_account(std::string_view v) -> bool {
     return v.size() == 12 && v.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+/// `SNS_KMS*` into `o._kms`; the refusal, if any.
+template<typename Get>
+[[nodiscard]] auto parse_kms(const Get& get, sns_node_options& o) -> std::optional<std::string> {
+    auto& k = o._kms;
+    k._provider = get("SNS_KMS").value_or("off");
+    k._passphrase_file = get("SNS_KMS_PASSPHRASE_FILE").value_or("");
+    k._endpoint = get("SNS_KMS_ENDPOINT").value_or("");
+    k._region = get("SNS_KMS_REGION").value_or(o._region);
+    k._ca = get("SNS_KMS_CA").value_or("");
+    k._access_key_id = get("SNS_KMS_ACCESS_KEY_ID").value_or("");
+    k._secret_key_file = get("SNS_KMS_SECRET_KEY_FILE").value_or("");
+    k._session_token_file = get("SNS_KMS_SESSION_TOKEN_FILE").value_or("");
+    if (k._provider == "off") {
+        return std::nullopt;
+    }
+    if (k._provider == "local") {
+        if (k._passphrase_file.empty()) {
+            return std::string(
+                "SNS_KMS=local needs SNS_KMS_PASSPHRASE_FILE: every front end and delivery node "
+                "derives the same keys from it");
+        }
+    } else if (k._provider == "aws" || k._provider == "kythira") {
+        if (k._access_key_id.empty() || k._secret_key_file.empty()) {
+            return "SNS_KMS=" + k._provider +
+                   " needs SNS_KMS_ACCESS_KEY_ID and SNS_KMS_SECRET_KEY_FILE";
+        }
+        if (k._provider == "kythira" && k._endpoint.empty()) {
+            return std::string("SNS_KMS=kythira needs SNS_KMS_ENDPOINT (host:port)");
+        }
+        if (!k._endpoint.empty() && !parse_host_port(k._endpoint)) {
+            return std::string("SNS_KMS_ENDPOINT must be host:port");
+        }
+    } else {
+        return "SNS_KMS must be off, local, aws or kythira, not '" + k._provider + "'";
+    }
+    if (!o.has(layers::role::front_end) && !o.has(layers::role::delivery)) {
+        return std::string(
+            "SNS_KMS is set on a node without front_end or delivery: only they seal and open "
+            "messages");
+    }
+    return std::nullopt;
 }
 
 /// `KYTHIRA_SNS_CAPACITY_*` into `o._capacity`; the refusal, if any.
@@ -602,6 +671,9 @@ template<typename Get>
             "confirmations are handed over signed with it");
     }
     if (auto refused = parse_capacity(get, o)) {
+        return std::move(*refused);
+    }
+    if (auto refused = parse_kms(get, o)) {
         return std::move(*refused);
     }
     o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);

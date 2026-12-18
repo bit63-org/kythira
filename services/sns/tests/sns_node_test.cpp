@@ -21,6 +21,7 @@
 #include <kythira/sns/sns_links.hpp>
 #include <kythira/sns/sns_listener.hpp>
 #include <kythira/sns/sns_local_node.hpp>
+#include <kythira/sns/sns_kms.hpp>
 #include <kythira/sns/sns_node_options.hpp>
 #include <kythira/sns/sns_service.hpp>
 #include <kythira/sns/sns_signing.hpp>
@@ -36,6 +37,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <filesystem>
 #include <future>
@@ -518,6 +520,70 @@ BOOST_AUTO_TEST_CASE(the_delivery_capacity_loop_is_off_by_default_and_read_whole
             BOOST_TEST(refusal(with({{name, value}})).starts_with(name));
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(the_sse_key_provider_is_read_and_refused_by_name) {
+    auto o = std::get<sns::sns_node_options>(options(base()));
+    BOOST_TEST(!o._kms.enabled());
+    o = std::get<sns::sns_node_options>(options(with({{"SNS_KMS", "aws"},
+                                                      {"SNS_KMS_ACCESS_KEY_ID", "AKIAKMS"},
+                                                      {"SNS_KMS_SECRET_KEY_FILE", "/k"},
+                                                      {"SNS_REGION", "eu-west-1"}})));
+    BOOST_TEST(o._kms._provider == "aws");
+    BOOST_TEST(o._kms._region == "eu-west-1");
+    o = std::get<sns::sns_node_options>(options(with({{"SNS_KMS", "kythira"},
+                                                      {"SNS_KMS_ENDPOINT", "kms:8443"},
+                                                      {"SNS_KMS_REGION", "us-west-2"},
+                                                      {"SNS_KMS_ACCESS_KEY_ID", "AKIAKMS"},
+                                                      {"SNS_KMS_SECRET_KEY_FILE", "/k"}})));
+    BOOST_TEST(o._kms._endpoint == "kms:8443");
+    BOOST_TEST(o._kms._region == "us-west-2");
+
+    BOOST_TEST(refusal(with({{"SNS_KMS", "vault"}})).starts_with("SNS_KMS must be"));
+    BOOST_TEST(refusal(with({{"SNS_KMS", "local"}})).starts_with("SNS_KMS=local needs"));
+    BOOST_TEST(refusal(with({{"SNS_KMS", "aws"}})).starts_with("SNS_KMS=aws needs"));
+    BOOST_TEST(refusal(with({{"SNS_KMS", "kythira"},
+                             {"SNS_KMS_ACCESS_KEY_ID", "AKIAKMS"},
+                             {"SNS_KMS_SECRET_KEY_FILE", "/k"}}))
+                   .starts_with("SNS_KMS=kythira needs SNS_KMS_ENDPOINT"));
+    BOOST_TEST(refusal(with({{"SNS_KMS", "aws"},
+                             {"SNS_KMS_ENDPOINT", "kms"},
+                             {"SNS_KMS_ACCESS_KEY_ID", "AKIAKMS"},
+                             {"SNS_KMS_SECRET_KEY_FILE", "/k"}}))
+                   .starts_with("SNS_KMS_ENDPOINT must be"));
+    BOOST_TEST(refusal(with({{"SNS_KMS", "local"},
+                             {"SNS_KMS_PASSPHRASE_FILE", "/p"},
+                             {"KYTHIRA_SNS_ROLES", "data,segments"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_KMS is set on a node without front_end or delivery"));
+}
+
+BOOST_AUTO_TEST_CASE(a_local_provider_seals_on_one_node_and_opens_on_another) {
+    // Two nodes reading the same passphrase: what a front end seals, a
+    // delivery node opens (Requirement 9.1).
+    sns::sns_kms_options k;
+    k._provider = "local";
+    k._passphrase_file = "/run/secrets/sns-kms";
+    const auto read = [](const std::string& path, std::string_view) {
+        BOOST_TEST(path == "/run/secrets/sns-kms");
+        return std::string("a shared passphrase\n");
+    };
+    sns::sse_config a;
+    a._provider = sns::make_sns_kms_provider(k, read);
+    sns::sse_config b;
+    b._provider = sns::make_sns_kms_provider(k, read);
+    sns::sns_sse front(std::move(a));
+    sns::sns_sse delivery(std::move(b));
+    const std::string arn = "arn:aws:sns:us-east-1:111122223333:orders";
+    const std::string text = "hello";
+    std::vector<std::byte> plain(text.size());
+    std::memcpy(plain.data(), text.data(), text.size());
+    const auto sealed = front.seal(arn, "alias/orders", "msg-1", plain);
+    BOOST_TEST((sealed != plain));
+    BOOST_TEST((delivery.open(arn, "msg-1", sealed) == plain));
+    // Off is no provider at all.
+    k._provider = "off";
+    BOOST_TEST(!static_cast<bool>(sns::make_sns_kms_provider(k, read)));
 }
 
 BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {

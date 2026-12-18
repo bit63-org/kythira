@@ -67,6 +67,7 @@
 #include <kythira/sns/sns_delivery.hpp>
 #include <kythira/sns/sns_delivery_membership.hpp>
 #include <kythira/sns/sns_forward.hpp>
+#include <kythira/sns/sns_kms.hpp>
 #include <kythira/sns/sns_front_end.hpp>
 #include <kythira/sns/sns_links.hpp>
 #include <kythira/sns/sns_listener.hpp>
@@ -448,6 +449,17 @@ public:
                 // Requirement 10.5: no other layer reads the credentials.
                 _targets = module_detail::targets_from(_opt);
             }
+            if (_opt._kms.enabled()) {
+                // SSE topics: front ends seal, delivery nodes open, under
+                // the one provider SNS_KMS names.
+                sns::sse_config sc;
+                sc._provider = sns::make_sns_kms_provider(
+                    _opt._kms, [](const std::string& path, std::string_view what) {
+                        return module_detail::read_file(path, what);
+                    });
+                _sse = std::make_unique<sns::sns_sse>(std::move(sc));
+                _service_config._sse = _sse.get();
+            }
             if (!_opt._signing_key_file.empty()) {
                 _signing_key = sns::signing_key::from_pem(
                     module_detail::read_file(_opt._signing_key_file, "SNS_SIGNING_KEY_FILE"),
@@ -814,6 +826,9 @@ private:
             _delivery_config._partition = _opt._partition;
             _delivery_config._public_endpoint = endpoint;
             sns::use_keyring(_delivery_config, *_keyring);
+            if (_sse) {
+                sns::use_sse(_delivery_config, *_sse);
+            }
             _worker =
                 std::make_unique<sns::delivery_worker>(delivery(), _targets, _delivery_config);
             _runner = std::make_unique<sns::delivery_runner>(
@@ -954,6 +969,8 @@ private:
     sns::delivery_targets _targets;
     sns::delivery_config _delivery_config;
     std::optional<sns::signing_key> _signing_key;
+    /// SSE's key provider and key cache (SNS_KMS), when set.
+    std::unique_ptr<sns::sns_sse> _sse;
     kythira::host_node_id _self{};
 
     std::unique_ptr<authorizer_type> _authorizer;
