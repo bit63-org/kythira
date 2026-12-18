@@ -245,6 +245,10 @@ public:
         for (auto& t : _drivers) {
             t.join();
         }
+        if (_migration) {
+            _migration->stop();
+            _migration_host->stop();
+        }
         for (auto& c : _controllers) {
             c->stop();
         }
@@ -268,6 +272,46 @@ public:
     [[nodiscard]] auto released(node_id_t id) const -> bool { return _released[id - 1]; }
     [[nodiscard]] auto catalog(node_id_t id) -> cat::catalog_group& {
         return *_catalogs.at(id - 1);
+    }
+
+    /// A migration node (redis-migration-tooling Requirement 8.2): its own
+    /// host, in no group and outside the catalog, whose gateway runs only
+    /// migration workers and reaches nodes 1-3 over `KYTHIRA.DATA`. Its
+    /// host ticks on a driver of its own. One per cluster.
+    auto add_migration_node() -> gateway_type& {
+        const node_id_t id = k_nodes + 1;
+        auto hc = make_config(id);
+        hc.lookup_descriptor = {};
+        _migration_host = std::make_unique<host_type>(std::move(hc));
+        _migration_host->start();
+        kythira::redis_gateway_config cfg;
+        cfg._listen = "127.0.0.1:0";
+        cfg._internal_secret = "internal-secret";
+        cfg._insecure_plaintext = true;
+        cfg._allow_plaintext_forwarding = true;
+        cfg._io_threads = 1;
+        cfg._worker_threads = 4;
+        cfg._command_timeout = 3000ms;
+        cfg._layer_roles = kythira::k_redis_migration_role;
+        for (node_id_t n = 1; n <= 3; ++n) {
+            cfg._data_nodes.push_back(endpoint(n));
+        }
+        _migration = std::make_unique<gateway_type>(
+            *_migration_host, _acl, _logger, _metrics, cfg,
+            [this](const node_id_t& to) -> std::optional<std::string> {
+                if (to < 1 || to > k_nodes) {
+                    return std::nullopt;
+                }
+                return endpoint(to);
+            });
+        _migration->start();
+        _drivers.emplace_back([this, h = _migration_host.get()] {
+            while (_running.load()) {
+                h->tick();
+                std::this_thread::sleep_for(5ms);
+            }
+        });
+        return *_migration;
     }
 
     /// The catalog's leader and its sorted voters, or 0 and none.
@@ -397,6 +441,8 @@ private:
     std::vector<std::unique_ptr<host_type>> _hosts;
     std::vector<std::unique_ptr<gateway_type>> _gateways;
     std::vector<std::unique_ptr<controller_type>> _controllers;
+    std::unique_ptr<host_type> _migration_host;
+    std::unique_ptr<gateway_type> _migration;
     std::array<bool, k_nodes> _released{};
     std::vector<std::thread> _drivers;
     std::atomic<bool> _running{false};
@@ -647,6 +693,79 @@ BOOST_AUTO_TEST_CASE(migration_jobs_live_in_the_catalog, *boost::unit_test::time
     BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
     BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= 20U, done);
     BOOST_TEST(done.find("ops-secret") == std::string::npos);
+}
+
+// redis-migration-tooling Requirement 8.3: a job moves between a
+// co-located front end and a migration node, both ways, by draining the
+// worker running it (what a drain in the layer membership group does to
+// the workers) and letting the other claim it under the next lease.
+BOOST_AUTO_TEST_CASE(a_job_moves_between_a_front_end_and_a_migration_node,
+                     *boost::unit_test::timeout(300)) {
+    data_cluster c;
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    ::setenv("KYTHIRA_MIGRATE_CATALOG_OPS", "ops-secret", 1);
+    struct unset {
+        ~unset() { ::unsetenv("KYTHIRA_MIGRATE_CATALOG_OPS"); }
+    } guard;
+    data_cluster other;
+    BOOST_REQUIRE(other.await(
+        [&] { return !other.voters_of(1).empty() && !other.voters_of(2).empty(); }, 20s));
+    auto one = admin(c, 1);
+    auto there = admin(other, 1);
+    constexpr int k_keys = 60;
+    for (int i = 0; i < k_keys; ++i) {
+        BOOST_REQUIRE_EQUAL(one->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+        BOOST_REQUIRE_EQUAL(there->call({"SET", "k" + std::to_string(i), "v"}), "+OK\r\n");
+    }
+    auto& m = c.add_migration_node();
+
+    // It serves no clients.
+    resp_client direct(m.port());
+    BOOST_REQUIRE_EQUAL(direct.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_TEST(
+        direct.call({"KYTHIRA.MIGRATE", "STATUS"}).starts_with("-ERR this node runs no gateway"));
+
+    const auto id_reply =
+        one->call({"KYTHIRA.MIGRATE", "VERIFY", "127.0.0.1:" + std::to_string(other.port(2)),
+                   "USER", "ops", "PASSWORD-ENV", "KYTHIRA_MIGRATE_CATALOG_OPS", "RATE", "4"});
+    BOOST_REQUIRE_MESSAGE(id_reply.starts_with("$"), id_reply);
+    const auto id =
+        id_reply.substr(id_reply.find("\r\n") + 2, id_reply.size() - id_reply.find("\r\n") - 4);
+    const auto status = [&] { return one->call({"KYTHIRA.MIGRATE", "STATUS", id}); };
+    BOOST_TEST(job_field(status(), "lease-owner") == "gateway-1");
+
+    // Node 1 drains: its worker hands the job back, and the migration node
+    // (the only one running maintenance here) claims it under epoch 2.
+    c.gateway(1).set_migration_workers(false);
+    const auto moved_to = [&](const std::string& owner, gateway_type& worker,
+                              const std::string& epoch) {
+        return c.await(
+            [&] {
+                (void)worker.run_maintenance();
+                const auto r = status();
+                return job_field(r, "state") == "running" && job_field(r, "lease-owner") == owner &&
+                       job_field(r, "lease-epoch") == epoch;
+            },
+            60s);
+    };
+    BOOST_REQUIRE_MESSAGE(moved_to("migration-5", m, "2"), status());
+
+    // The migration node drains in turn; node 3 takes the job back.
+    m.set_migration_workers(false);
+    BOOST_REQUIRE_MESSAGE(moved_to("gateway-3", c.gateway(3), "3"), status());
+    std::string done;
+    BOOST_REQUIRE(c.await(
+        [&] {
+            done = status();
+            const auto state = job_field(done, "state");
+            return state == "done" || state == "failed";
+        },
+        120s));
+    BOOST_TEST(job_field(done, "state") == "done", done);
+    BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
+    BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= static_cast<unsigned long>(k_keys),
+               done);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1034,12 +1034,15 @@ auto from_env() -> node_options {
             "KYTHIRA_REDIS_FRONT_ENDS_DNS or the layer membership group "
             "(KYTHIRA_REDIS_MEMBERSHIP) to find the front ends");
     }
-    if (g._layer_roles.has(layers::role::front_end) && !g._layer_roles.has(layers::role::data)) {
+    if (kythira::redis_runs_migration_workers(g._layer_roles) &&
+        !g._layer_roles.has(layers::role::data)) {
         if (g._data_nodes.empty()) {
             throw std::invalid_argument(
-                "redis_gateway_node: KYTHIRA_REDIS_ROLES=" + g._layer_roles.to_string() +
-                ": a front end without the data layer needs KYTHIRA_REDIS_DATA_NODES, the data "
-                "nodes' gateway addresses");
+                "redis_gateway_node: KYTHIRA_REDIS_ROLES=" + g._layer_roles.to_string() + ": " +
+                (kythira::redis_migration_node(g._layer_roles) ? "a migration node"
+                                                               : "a front end without the data "
+                                                                 "layer") +
+                " needs KYTHIRA_REDIS_DATA_NODES, the data nodes' gateway addresses");
         }
         if (o._cache._persistence == cache_persistence::file) {
             // The disk-backed store's entries name chunks held on the data
