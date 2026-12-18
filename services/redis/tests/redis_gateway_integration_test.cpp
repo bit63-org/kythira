@@ -6954,6 +6954,17 @@ BOOST_AUTO_TEST_CASE(internal_commands_check_the_callers_layer_roles,
             .rfind("-NOPERM a caller with the layer roles data may not send KYTHIRA.CALL", 0) == 0);
     BOOST_CHECK(data.call({"KYTHIRA.DATA", "ROUTE", "sccache/x"}).front() == '$');
 
+    // So may a migration node's (redis-migration-tooling Requirement 8.2):
+    // its workers use the data-layer API, and it runs no front end.
+    pki.layer_leaf("as-migration", "m1", "migration");
+    resp_client migration(c.tls_port(n), client_tls(pki, "as-migration"));
+    BOOST_CHECK(migration.call({"KYTHIRA.CALL", farm, "PING"})
+                    .rfind("-NOPERM a caller with the layer roles migration may not send "
+                           "KYTHIRA.CALL",
+                           0) == 0);
+    const auto route = migration.call({"KYTHIRA.DATA", "ROUTE", "sccache/x"});
+    BOOST_TEST(route.front() == '$', route);
+
     // A gateway's may call, as the connection's user, and nothing else.
     resp_client gw(c.tls_port(n), client_tls(pki, "as-gateway"));
     auto answer = call_answer_of(gw.call({"KYTHIRA.CALL", farm, "SET", "sccache/roles", "v"}));

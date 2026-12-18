@@ -157,7 +157,13 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     (task 2). Stand-alone `kythira-redis-migrate` built
     (`redis_migrate_tool.hpp`, `services/redis/cmd/redis_migrate/`):
     copy and RDB import over RESP, cluster sides, checkpoint file,
-    type-by-type fallback. Left: the `migration` role.
+    type-by-type fallback. `migration` role built (2026-12-17):
+    `KYTHIRA_REDIS_ROLES=migration` alone, workers only, data over
+    `KYTHIRA.DATA`, `roles=migration` identities accepted for the
+    data-layer API and refused for `KYTHIRA.CALL`; a drain in the layer
+    membership group hands a node's jobs back (Requirements 8.2-8.3).
+    Left: the tool's `export` and `verify` commands, and Kythira's
+    self-identification in the inbound replication handshake.
 
 - [ ] 9. Migration path tests
   - The six container tests with every type, several databases,

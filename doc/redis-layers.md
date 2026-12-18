@@ -356,9 +356,9 @@ needs no `AUTH`. Each internal command checks the caller's roles:
 | Command | Caller needs |
 |---|---|
 | `KYTHIRA.CALL` | `gateway` |
-| `KYTHIRA.DATA`, `KYTHIRA.TXN` | `front_end` or `data` |
+| `KYTHIRA.DATA`, `KYTHIRA.TXN` | `front_end`, `data` or `migration` |
 | `KYTHIRA.MEMBERS` | any role |
-| a whole command a co-located peer forwards | `front_end` or `data` |
+| a whole command a co-located peer forwards | `front_end`, `data` or `migration` |
 
 The internal user and secret (`KYTHIRA_REDIS_INTERNAL_USER`) stay valid
 between co-located nodes and imply the `data` role only, so they can never

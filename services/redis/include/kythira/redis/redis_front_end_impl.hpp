@@ -426,11 +426,17 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::layer_refusal() const -> std::optional<std::string> {
     const auto& roles = _config._layer_roles;
     const auto named = "redis gateway: KYTHIRA_REDIS_ROLES=" + roles.to_string() + ": ";
-    if (roles.has(layers::role::front_end) && !roles.has(layers::role::data)) {
+    if (redis_migration_node(roles) && roles != k_redis_migration_role) {
+        return named + "the migration role runs alone";
+    }
+    if (redis_runs_migration_workers(roles) && !roles.has(layers::role::data)) {
         if (_config._data_nodes.empty()) {
             return named +
-                   "a front end without the data layer needs the data nodes to reach "
-                   "(KYTHIRA_REDIS_DATA_NODES)";
+                   (redis_migration_node(roles)
+                        ? "a migration node needs the data nodes to reach "
+                          "(KYTHIRA_REDIS_DATA_NODES)"
+                        : "a front end without the data layer needs the data nodes to reach "
+                          "(KYTHIRA_REDIS_DATA_NODES)");
         }
         if constexpr (!decltype(_data)::k_remote_reads) {
             return named +
@@ -4278,15 +4284,19 @@ auto redis_front_end<Host, Logger, Metrics>::peer_role_refusal(session& s, std::
     }
     // Requirement 19.2: authenticated calls need `gateway`; the data-layer
     // API, transaction messages and whole commands a co-located peer
-    // forwards need `front_end` or `data`. A session the internal secret
-    // authenticated has the roles the secret implies.
+    // forwards need `front_end` or `data`, or `migration`: a migration
+    // node's workers use the data-layer API, and their job records are
+    // catalog writes through it (redis-migration-tooling Requirement 8.2).
+    // A session the internal secret authenticated has the roles the secret
+    // implies.
     const auto roles = s._peer_roles.value_or(layers::role_set{layers::role::data});
     if (upper == "KYTHIRA.MEMBERS") {
         return std::nullopt;  // every member announces itself (task 18)
     }
     const auto needed = upper == "KYTHIRA.CALL"
                             ? layers::role_set{layers::role::gateway}
-                            : layers::role_set{layers::role::front_end, layers::role::data};
+                            : layers::role_set{layers::role::front_end, layers::role::data,
+                                               layers::role::migration};
     if (roles.intersects(needed)) {
         return std::nullopt;
     }
@@ -5216,6 +5226,10 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
         return 0;
     }
     run_migration_jobs();
+    // A migration node runs workers and nothing else (Requirement 8.2).
+    if (redis_migration_node(_config._layer_roles)) {
+        return 0;
+    }
     std::size_t proposals = run_copier();
     const auto now = now_ms();
     for (const auto& group : data().local_groups()) {
@@ -12400,7 +12414,7 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::migration_owner() const -> std::string {
     std::ostringstream o;
-    o << "gateway-" << _data.self();
+    o << (redis_migration_node(_config._layer_roles) ? "migration-" : "gateway-") << _data.self();
     return o.str();
 }
 
@@ -12652,6 +12666,21 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
         slot._thread.join();
     }
     slot = migration_worker{std::move(t), std::move(done)};
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::set_migration_workers(bool on) -> void {
+    if (on) {
+        if (_running.load() && _migration_stopping.exchange(false)) {
+            _logger.log(log_level::info, "redis migration: workers claim jobs again");
+        }
+        return;
+    }
+    if (!_migration_stopping.load()) {
+        _logger.log(log_level::info,
+                    "redis migration: handing this node's jobs back for another worker");
+    }
+    stop_migration_workers();
 }
 
 template<typename Host, typename Logger, typename Metrics>
