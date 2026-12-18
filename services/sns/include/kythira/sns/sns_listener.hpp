@@ -110,6 +110,9 @@ using gateway_fn = std::function<front_end_response(const front_end_request&)>;
 /// Queues one confirmation hand-off; false when it cannot be taken now.
 using confirm_fn = std::function<bool(const confirm_request&)>;
 
+/// Handles one volume API request (`segment_volume_service::handle`).
+using volume_fn = std::function<std::vector<std::byte>(const std::vector<std::byte>&)>;
+
 /// Why the caller of an internal path is refused; empty when it may call.
 using peer_check_fn =
     std::function<std::string(const https::request&, const https::request_context&)>;
@@ -157,9 +160,19 @@ public:
         _confirm = std::move(confirm);
     }
 
+    /// Serves data nodes' publish log volumes, signed with `secret` (set
+    /// before serving; a segment node).
+    void set_volumes(std::string secret, volume_fn volumes) {
+        _secret = std::move(secret);
+        _volumes = std::move(volumes);
+    }
+
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const std::string_view target = req.target();
+        if (target == forward::k_volume_path) {
+            return internal(req, ctx, route::volume);
+        }
         if (target == forward::k_propose_path) {
             return internal(req, ctx, route::propose);
         }
@@ -193,6 +206,7 @@ private:
     peer_check_fn _peer_check;
     gateway_fn _gateway;
     confirm_fn _confirm;
+    volume_fn _volumes;
     bool _client_api = true;
     bool _calls = false;
 
@@ -201,7 +215,8 @@ private:
         segment,
         query,
         call,
-        confirm
+        confirm,
+        volume
     };
 
     [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
@@ -219,6 +234,7 @@ private:
                             : which == route::segment ? static_cast<bool>(_segments)
                             : which == route::query   ? static_cast<bool>(_query)
                             : which == route::confirm ? static_cast<bool>(_confirm)
+                            : which == route::volume  ? static_cast<bool>(_volumes)
                                                       : _calls;
         if (_secret.empty() || !served) {
             return plain(404, "", req.version());
@@ -233,9 +249,20 @@ private:
         } else {
             const auto header = req[forward::k_header];
             if (!forward::verify(_secret, std::string_view(header.data(), header.size()),
-                                 req.body(), _clock())) {
+                                 forward::signed_text(req.target(), req.body()), _clock())) {
                 return plain(403, "", req.version());
             }
+        }
+        if (which == route::volume) {
+            // The service answers every request, a refusal included, in its
+            // own encoding.
+            const auto answer = _volumes(forward::detail::to_bytes(req.body()));
+            std::string body;
+            body.reserve(answer.size());
+            for (const auto b : answer) {
+                body.push_back(static_cast<char>(b));
+            }
+            return plain(200, std::move(body), req.version());
         }
         if (which == route::call) {
             try {

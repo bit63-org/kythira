@@ -527,10 +527,11 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     BOOST_TEST(o.has(L::role::front_end));
     BOOST_TEST(o.has(L::role::data));
     BOOST_TEST(o.has(L::role::delivery));
+    BOOST_TEST(o.has(L::role::segments));
     BOOST_TEST(o._identity_cluster == "default");
 
     o = std::get<sns::sns_node_options>(
-        options(with({{"KYTHIRA_SNS_ROLES", "data"},
+        options(with({{"KYTHIRA_SNS_ROLES", "data,segments"},
                       {"SNS_FORWARD_SECRET", "forwarding-secret-0123"},
                       {"SNS_IDENTITY_CLUSTER", "east-1"}})));
     BOOST_TEST(o.has(L::role::data));
@@ -570,18 +571,40 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
     BOOST_TEST(
         (o._front_end_endpoints == std::vector<std::string>{"https://f1:9911", "https://f2:9911"}));
     o = std::get<sns::sns_node_options>(
-        options(with({{"KYTHIRA_SNS_ROLES", "front_end,data,delivery"},
+        options(with({{"KYTHIRA_SNS_ROLES", "front_end,data,segments,delivery"},
                       {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
     BOOST_TEST(!o.has(L::role::gateway));
     BOOST_TEST(o.has(L::role::front_end));
 
     BOOST_TEST(
         refusal(with({{"KYTHIRA_SNS_ROLES", "data,cache"}})).starts_with("KYTHIRA_SNS_ROLES"));
-    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "data,segments"}}))
-                   .starts_with("KYTHIRA_SNS_ROLES: segments"));
-    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data"}}))
+    // The publish log on segment nodes (Requirement 10.2): a data node
+    // without `segments` keeps it in a volume on one of SNS_SEGMENT_NODES.
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "data"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_SEGMENT_NODES is required by a data node"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "segments"}}))
+                   .starts_with("SNS_SEGMENT_NODES is required by a segment node"));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "data"}, {"SNS_SEGMENT_NODES", "s1=seg:9911"}}))
+                   .starts_with("SNS_FORWARD_SECRET is required with SNS_SEGMENT_NODES"));
+    BOOST_TEST(refusal(with({{"SNS_SEGMENT_NODES", "s1"}})).starts_with("SNS_SEGMENT_NODES: "));
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "data"},
+                      {"SNS_SEGMENT_NODES", "s1=seg-a:9911@zone-a,s2=seg-b:9911"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(!o.has(L::role::segments));
+    BOOST_REQUIRE_EQUAL(o._segment_nodes.size(), 2U);
+    BOOST_TEST(o._segment_nodes[0]._endpoint == "seg-a:9911");
+    BOOST_TEST(o._segment_nodes[0]._placement_group == "zone-a");
+    o = std::get<sns::sns_node_options>(
+        options(with({{"KYTHIRA_SNS_ROLES", "segments"},
+                      {"SNS_SEGMENT_NODES", "s1=seg-a:9911"},
+                      {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}})));
+    BOOST_TEST(o.has(L::role::segments));
+    BOOST_TEST(!o.has(L::role::data));
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data,segments"}}))
                    .starts_with("SNS_FRONT_END_ENDPOINTS is required"));
-    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data"},
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,data,segments"},
                              {"SNS_FRONT_END_ENDPOINTS", "https://f1:9911"}}))
                    .starts_with("SNS_FORWARD_SECRET is required when gateways and front ends"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway"},
@@ -599,9 +622,9 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
                              {"SNS_DATA_ENDPOINTS", "https://d1:9911/"},
                              {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
                    .starts_with("SNS_DATA_ENDPOINTS items"));
-    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"}}))
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data,segments"}}))
                    .starts_with("SNS_DELIVERY_ENDPOINTS is required by a front end"));
-    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"},
+    BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data,segments"},
                              {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"}}))
                    .starts_with("SNS_FORWARD_SECRET is required when front ends and delivery"));
     BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "delivery"},
@@ -613,7 +636,7 @@ BOOST_AUTO_TEST_CASE(roles_pick_the_layers_and_their_needs) {
                                                           {"SNS_SQS_ACCESS_KEY_ID", "AKID"},
                                                           {"SNS_AWS_ACCESS_KEY_ID", "AKID"}}) {
         BOOST_TEST_INFO(name);
-        BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data"},
+        BOOST_TEST(refusal(with({{"KYTHIRA_SNS_ROLES", "gateway,front_end,data,segments"},
                                  {"SNS_DELIVERY_ENDPOINTS", "https://v1:9911"},
                                  {"SNS_FORWARD_SECRET", "forwarding-secret-0123"},
                                  {name, value}}))

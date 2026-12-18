@@ -123,7 +123,7 @@ public:
 template<typename LogIndex = std::uint64_t> class local_topic_store final : public topic_store {
 public:
     local_topic_store() = default;
-    explicit local_topic_store(record_segment_store* store) : _sm(store) {}
+    explicit local_topic_store(segment_store* store) : _sm(store) {}
 
     auto submit(const topic_command& c) -> std::optional<apply_result> override {
         return decode_result(_sm.apply(encode_command(c), ++_index));

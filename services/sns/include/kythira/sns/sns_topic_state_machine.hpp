@@ -891,7 +891,7 @@ requires log_index<LogIndex>
 class topic_state_machine {
 public:
     topic_state_machine() = default;
-    explicit topic_state_machine(record_segment_store* store, segment_fetcher fetch = {})
+    explicit topic_state_machine(segment_store* store, segment_fetcher fetch = {})
         : _store(store), _fetch(std::move(fetch)) {}
 
     // ---- kythira::state_machine -------------------------------------------
@@ -1116,7 +1116,7 @@ public:
         return _subscriptions.size();
     }
     [[nodiscard]] auto next_topic_id() const noexcept -> std::uint64_t { return _next_topic_id; }
-    [[nodiscard]] auto store() const noexcept -> record_segment_store* { return _store; }
+    [[nodiscard]] auto store() const noexcept -> segment_store* { return _store; }
 
     // ---- snapshot codec ---------------------------------------------------
 
@@ -1798,7 +1798,7 @@ private:
         return {._id = c._token};
     }
 
-    record_segment_store* _store = nullptr;
+    segment_store* _store = nullptr;
     segment_fetcher _fetch;
     /// Whether the store has been brought in line with this state: by a
     /// restore, or by the first apply (which drops what no state names).
