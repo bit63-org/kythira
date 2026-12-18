@@ -281,6 +281,27 @@ BOOST_AUTO_TEST_CASE(delivery_is_a_role_only_where_a_service_allows_it) {
     BOOST_TEST((*back == me));
 }
 
+// Redis's migration role (redis-migration-tooling Requirement 8.2): like
+// delivery, a name no other service allows, carried by identities and
+// membership records.
+BOOST_AUTO_TEST_CASE(the_migration_role_is_known_but_allowed_only_on_request) {
+    BOOST_TEST(!role_set::all().has(role::migration));
+    BOOST_TEST(!role_set::with_delivery().has(role::migration));
+    BOOST_TEST(role_set::known().has(role::migration));
+    BOOST_TEST(role_name(role::migration) == "migration");
+    BOOST_CHECK_THROW((void)role_set::parse("migration"), std::invalid_argument);
+    BOOST_CHECK_THROW((void)role_set::parse("migration", role_set::with_delivery()),
+                      std::invalid_argument);
+    BOOST_TEST(role_set::parse("migration", role_set::known()) == role_set{role::migration});
+    BOOST_TEST(role_set::known().to_string() ==
+               "gateway,front_end,data,segments,delivery,migration");
+    const auto me = id("m1", {role::migration});
+    BOOST_TEST(me.to_uri() == "kythira://kinesis/c1/m1?roles=migration");
+    const auto back = layers::identity::parse_uri(me.to_uri());
+    BOOST_REQUIRE(back.has_value());
+    BOOST_TEST((*back == me));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(identity_uri)
