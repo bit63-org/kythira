@@ -157,6 +157,39 @@ public:
     }
 
 protected:
+    /// Whether group range `g` holds the key a read of `r` starts from:
+    /// `r`'s start going forward, its end going back. A missing start is
+    /// the lowest key and a missing end the highest.
+    [[nodiscard]] static auto holds_edge(const kythira::shard_range<std::string>& g,
+                                         const kythira::key_range& r, bool forward) -> bool {
+        if (forward) {
+            return !g._start || *g._start <= r.start;
+        }
+        if (!g._end) {
+            return true;
+        }
+        return r.end && *g._end >= *r.end;
+    }
+
+    /// Whether `rows` (in key order) cover `range` without a gap.
+    [[nodiscard]] static auto covers(const std::vector<Descriptor>& rows,
+                                     const kythira::key_range& range) -> bool {
+        if (rows.empty()) {
+            return range.empty();
+        }
+        std::optional<std::string> reached = range.start;
+        for (const auto& d : rows) {
+            if (d._range._start && reached && *d._range._start > *reached) {
+                return false;
+            }
+            if (!d._range._end) {
+                return true;
+            }
+            reached = d._range._end;
+        }
+        return range.end && reached && *reached >= *range.end;
+    }
+
     void read_pages(const kythira::key_range& range, kythira::scan_direction direction,
                     bool consistent, bool stamped, const stamped_visitor& visit) {
         using raft_backend_detail::op_tag;
@@ -165,7 +198,15 @@ protected:
         const auto deadline = std::chrono::steady_clock::now() + self().options().deadline;
         while (!remaining.empty()) {
             const auto desc = self().edge_group(remaining, forward);
-            if (!desc) {
+            // The group must hold the edge itself. The map can have a gap
+            // for a while, where a split narrowed a parent's row before the
+            // children's rows arrived (`shard_map::upsert`), and the first
+            // group past the gap is then the first one the range overlaps:
+            // reading it and going on from its end skipped every item in
+            // the gap, and a Scan answered without them (the DynamoDB chaos
+            // scenario's "acknowledged items lost", all from one hash range,
+            // whose GSI entries and stream records were all there).
+            if (!desc || !holds_edge(desc->_range, remaining, forward)) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     throw std::runtime_error("raft_backend: no group owns part of the range");
                 }
@@ -197,6 +238,16 @@ protected:
             const auto p = raft_backend_detail::decode_page(answer);
             if (!p) {
                 throw std::runtime_error("raft_backend: unreadable page");
+            }
+            // The same check at the replica that served the page: what it
+            // covered starts at the edge, or the part before it was never
+            // read. Resolve again rather than step over it.
+            if (forward ? p->covered.start != remaining.start : p->covered.end != remaining.end) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("raft_backend: the range kept moving");
+                }
+                std::this_thread::sleep_for(self().options().retry_backoff);
+                continue;
             }
             for (std::size_t i = 0; i < p->items.size(); ++i) {
                 const auto& [key, it] = p->items[i];
@@ -271,8 +322,20 @@ public:
     /// DynamoDB Streams shards (task 16), each once: the closed streams a
     /// split left are named by every child.
     auto change_shards(const kythira::key_range& range) -> std::vector<change_shard> {
+        // Every group of the range, or a stream only a group in a gap of
+        // the map names (see read_pages) is left out of the listing, and
+        // its records with it.
+        auto groups = self().groups_in(range);
+        const auto deadline = std::chrono::steady_clock::now() + self().options().deadline;
+        while (!covers(groups, range)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("raft_backend: no group owns part of the range");
+            }
+            std::this_thread::sleep_for(self().options().retry_backoff);
+            groups = self().groups_in(range);
+        }
         std::map<std::string, change_shard> by_key;
-        for (const auto& desc : self().groups_in(range)) {
+        for (const auto& desc : groups) {
             std::string op(1, static_cast<char>(raft_backend_detail::op_tag::shards));
             detail::put_varint(op, static_cast<std::uint64_t>(desc._group_id));
             auto got = decode_change_shards(self().run(op, desc, op_route{}));

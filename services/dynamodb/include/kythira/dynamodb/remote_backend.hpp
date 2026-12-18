@@ -256,7 +256,7 @@ private:
     /// first when the cache does not cover it without a gap.
     [[nodiscard]] auto groups_in(const kythira::key_range& range) -> std::vector<descriptor_type> {
         auto rows = overlapping(range);
-        if (!covers(rows, range)) {
+        if (!client::covers(rows, range)) {
             (void)_routes.refresh(to_shard_range(range));
             rows = overlapping(range);
         }
@@ -303,25 +303,6 @@ private:
             }
         }
         return out;
-    }
-
-    /// Whether `rows` (in key order) cover `range` without a gap.
-    [[nodiscard]] static auto covers(const std::vector<descriptor_type>& rows,
-                                     const kythira::key_range& range) -> bool {
-        if (rows.empty()) {
-            return range.empty();
-        }
-        std::optional<std::string> reached = range.start;
-        for (const auto& d : rows) {
-            if (d._range._start && reached && *d._range._start > *reached) {
-                return false;
-            }
-            if (!d._range._end) {
-                return true;
-            }
-            reached = d._range._end;
-        }
-        return range.end && reached && *reached >= *range.end;
     }
 
     /// The nodes to try for `key` in group row `d`: the leader first for

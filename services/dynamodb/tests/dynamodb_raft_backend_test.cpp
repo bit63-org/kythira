@@ -821,6 +821,67 @@ auto key_json(const std::string& pk, int sk) -> std::string {
 
 }  // namespace
 
+// A node's routing map can have a gap for a while: a split's narrowed
+// parent row can arrive before its children's rows, and the upsert drops
+// the parent's old row over the whole range. A range read (and a Streams
+// listing) waits for the gap to close. Before it did, the first group past
+// the gap was read and the read went on from that group's end, so a Scan
+// answered without every item in the gap: the chaos scenario's "1158
+// acknowledged items lost", all from one hash range, with their GSI
+// entries and stream records all there.
+BOOST_AUTO_TEST_CASE(range_reads_and_stream_listings_wait_out_a_gap_in_the_map) {
+    cluster c;
+    c.node(1).ok("CreateTable", k_create.substr(0, k_create.size() - 1) +
+                                    R"(,"StreamSpecification":{"StreamEnabled":true,)"
+                                    R"("StreamViewType":"NEW_IMAGE"}})");
+    BOOST_TEST_REQUIRE(cluster::await([&] { return status_of(c.node(1), "Music") == "ACTIVE"; }));
+    constexpr int k_partitions = 12;
+    for (int p = 0; p < k_partitions; ++p) {
+        put(c.node(1), "p" + std::to_string(p), 1);
+    }
+    split_apart(c, {"p0", "p3", "p8"});
+    const auto d = c.backend(1).describe("Music");
+    BOOST_TEST_REQUIRE(d.has_value());
+    const auto range = ddb::table_range(d->table_id);
+    const auto shard_count = c.backend(1).change_shards(range).size();
+    BOOST_TEST_REQUIRE(shard_count == 4U);  // the closed parent and one per group
+
+    // Node 1 forgets the middle group's row: its map has a gap there.
+    kythira::shard_range<std::string> sr;
+    sr._start = range.start;
+    sr._end = range.end;
+    const auto groups = c.host(1).shard_map_snapshot().range_scan(sr);
+    BOOST_TEST_REQUIRE(groups.size() == 3U);
+    const auto middle = groups[1]._group_id;
+    const auto with_a_gap = [&](auto&& read) {
+        BOOST_TEST_REQUIRE(c.host(1).forget_routing_row(middle));
+        BOOST_TEST_REQUIRE(c.host(1).shard_map_snapshot().range_scan(sr).size() == 2U);
+        std::thread close([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds{500});
+            (void)c.host(1).publish_descriptor(middle);
+        });
+        read();
+        close.join();
+    };
+
+    for (const bool forward : {true, false}) {
+        std::size_t items = 0;
+        with_a_gap([&] {
+            c.backend(1).read_range(
+                range,
+                forward ? kythira::scan_direction::forward : kythira::scan_direction::reverse, true,
+                [&](std::string_view, const ddb::item&) {
+                    ++items;
+                    return true;
+                });
+        });
+        BOOST_TEST(items == static_cast<std::size_t>(k_partitions), "forward " << forward);
+    }
+    std::size_t shards = 0;
+    with_a_gap([&] { shards = c.backend(1).change_shards(range).size(); });
+    BOOST_TEST(shards == shard_count);
+}
+
 BOOST_AUTO_TEST_CASE(transactions_span_groups_all_or_nothing) {
     cluster c;
     c.node(1).ok("CreateTable", k_create);
