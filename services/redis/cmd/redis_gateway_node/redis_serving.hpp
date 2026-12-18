@@ -692,11 +692,12 @@ private:
 #if defined(KYTHIRA_REDIS_GATEWAY_CLUSTER) && defined(KYTHIRA_REDIS_GATEWAY_TRANSACTIONS) && \
     !defined(KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION)
         if constexpr (!Storage::on_disk && !Storage::engine) {
-            // A data node, or a front end without data that reaches the
-            // data nodes (task 16): it routes and moves keys in both.
+            // A data node, or a front end without data (or a migration
+            // node) that reaches the data nodes (task 16): it routes and
+            // moves keys in both.
             const auto& roles = _gateway_cfg->_layer_roles;
             return _gateway_cfg->_transactions && (roles.has(kythira::layers::role::data) ||
-                                                   (roles.has(kythira::layers::role::front_end) &&
+                                                   (kythira::redis_runs_migration_workers(roles) &&
                                                     !_gateway_cfg->_data_nodes.empty()));
         }
 #endif

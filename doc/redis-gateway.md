@@ -130,7 +130,7 @@ The Redis front end:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KYTHIRA_REDIS_ROLES` | `gateway,front_end,data` | The layers this node runs (`.kiro/specs/redis-general-data-types/` Requirement 16), reported as `INFO`'s `kythira_roles:` and kythira_node's `kythira_redis_role{role=...}`. Any non-empty subset serves: without `data` a `front_end` needs `KYTHIRA_REDIS_DATA_NODES`, a `gateway` without `front_end` needs `KYTHIRA_REDIS_FRONT_ENDS`, and a node without `gateway` serves only other nodes. A set that is not all three needs layer identities over TLS, or `KYTHIRA_NODE_INSECURE_PLAINTEXT=1`. See [redis-layers.md](redis-layers.md). In kythira_node it is the Redis module's own, never another module's |
+| `KYTHIRA_REDIS_ROLES` | `gateway,front_end,data` | The layers this node runs (`.kiro/specs/redis-general-data-types/` Requirement 16), reported as `INFO`'s `kythira_roles:` and kythira_node's `kythira_redis_role{role=...}`. Any non-empty subset serves, and `migration` alone runs only migration workers ([Migration nodes](#migration-nodes)): without `data` a `front_end` or `migration` node needs `KYTHIRA_REDIS_DATA_NODES`, a `gateway` without `front_end` needs `KYTHIRA_REDIS_FRONT_ENDS`, and a node without `gateway` serves only other nodes. A set that is not all three needs layer identities over TLS, or `KYTHIRA_NODE_INSECURE_PLAINTEXT=1`. See [redis-layers.md](redis-layers.md). In kythira_node it is the Redis module's own, never another module's |
 | `KYTHIRA_REDIS_DATA_NODES` | none | For a node without `data`: the data nodes' gateway addresses, comma-separated `host:port` (names or literals, resolved when used). Required on such a node, ignored on any other |
 | `KYTHIRA_REDIS_FRONT_ENDS` | none | For a `gateway` without `front_end`: the front ends' listener addresses (their TLS listeners under layer TLS), comma-separated `host:port` or `id=host:port`, resolved when used. Such a node needs this, `KYTHIRA_REDIS_FRONT_ENDS_DNS` or `KYTHIRA_REDIS_MEMBERSHIP`; ignored on any other |
 | `KYTHIRA_REDIS_FRONT_ENDS_DNS` | none | One `name:port`: every address the name resolves to is a front end, re-resolved every `KYTHIRA_REDIS_DISCOVERY_INTERVAL_MS` (`5000`). See [redis-layers.md](redis-layers.md#layer-membership) |
@@ -1270,6 +1270,32 @@ the next front end whose maintenance pass finds it, from the checkpoint:
   `node` option names it): the file is on that node. If that node is
   gone for good, cancel the job and start it again where the file is.
 - Inbound replication runs on the front end that ran `REPLICAOF`.
+
+#### Migration nodes
+
+Workers run on front ends by default. A node with
+`KYTHIRA_REDIS_ROLES=migration` runs **only** workers: it holds no
+replica, serves no clients (its listener answers other nodes and `PING`),
+runs no sweeps or keyspace copier, and reaches the data layer over
+`KYTHIRA.DATA` at `KYTHIRA_REDIS_DATA_NODES`, as a front end without data
+does. The role runs alone; `migration` with any other role is refused at
+start. Apart from co-located nodes it presents a layer identity naming
+`roles=migration` (`kythira://redis/<cluster>/<node>?roles=migration`),
+which data nodes accept for the data-layer API and refuse for
+`KYTHIRA.CALL`; on an isolated network `KYTHIRA_NODE_INSECURE_PLAINTEXT=1`
+and the internal secret stand in. Its jobs show `lease-owner
+migration-<node id>`, and kythira_node reports it as
+`kythira_redis_role{role="migration"} 1`. No migration path needs such a
+node.
+
+A job moves between a front end and a migration node, either way, by
+draining the worker that runs it: when the layer membership group marks a
+node draining (`KYTHIRA.LAYERS DRAIN <id>`), its workers hand their jobs
+back (pending, checkpoint kept) and it claims no new ones, and the next
+worker whose maintenance pass finds a job claims it under the next lease
+epoch. `KYTHIRA.LAYERS SERVE <id>` lets it claim again. A migration
+node is a member of the membership group so that it can be drained;
+gateways never pick it as a front end.
 
 Each record carries the catalog version it was written at, and a write
 compares that, not the catalog's own version, so jobs, settings and

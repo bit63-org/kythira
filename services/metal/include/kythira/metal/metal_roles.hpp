@@ -73,8 +73,9 @@ inline constexpr std::array<role, 4> every_metal_role = {gateway_role, front_end
             return "data";
         case role::segments:
             return "boot";
-        case role::delivery:
-            return "";  // SNS's alone; this service has no delivery layer
+        case role::delivery:   // SNS's alone; this service has no delivery layer
+        case role::migration:  // Redis's alone
+            return "";
     }
     return "";
 }

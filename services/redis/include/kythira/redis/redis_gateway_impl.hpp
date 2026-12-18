@@ -2004,7 +2004,8 @@ auto redis_gateway<Host, Logger, Metrics>::membership_tick() -> void {
     // Data-only nodes are not members of the stateless layers: they leave
     // through evacuation (task 19), not a drain.
     const auto roles = _config._layer_roles;
-    if (!roles.has(layers::role::gateway) && !roles.has(layers::role::front_end)) {
+    if (!roles.has(layers::role::gateway) && !roles.has(layers::role::front_end) &&
+        !redis_migration_node(roles)) {
         return;
     }
     const auto self = self_member();
@@ -2134,6 +2135,12 @@ template<typename Host, typename Logger, typename Metrics>
 auto redis_gateway<Host, Logger, Metrics>::follow_drain(layers::drain_state state) -> void {
     const auto now = std::chrono::steady_clock::now();
     const auto previous = this->_member_drain.exchange(state);
+    // Workers follow the drain: a draining node hands its jobs to the
+    // others, a node back to serving claims again (redis-migration-tooling
+    // Requirement 8.3).
+    if (redis_runs_migration_workers(_config._layer_roles)) {
+        this->set_migration_workers(state == layers::drain_state::serving);
+    }
     if (state == layers::drain_state::serving) {
         _idle_since.reset();
         if (previous != layers::drain_state::serving && _listeners_closed) {

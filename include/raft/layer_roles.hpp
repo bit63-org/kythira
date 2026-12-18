@@ -23,6 +23,11 @@
 /// refuses the name in its configuration; a service that has one parses
 /// with `role_set::with_delivery()` as the allowed set. Layer identities
 /// and membership records carry it like any other role.
+///
+/// A sixth, `migration`, is Redis's: a node that runs only migration
+/// workers (.kiro/specs/redis-migration-tooling/ Requirement 8.2). It is
+/// outside `every_role` and `all()` the same way; Redis parses with
+/// `role_set::known()`, and identities and membership records accept it.
 
 #include <array>
 #include <cstddef>
@@ -43,15 +48,18 @@ enum class role : std::uint8_t {
     segments = 1U << 3U,
     /// A service's own delivery layer (SNS); see the file comment.
     delivery = 1U << 4U,
+    /// Redis's migration workers only; see the file comment.
+    migration = 1U << 5U,
 };
 
 /// The four layers every service has.
 inline constexpr std::array<role, 4> every_role = {role::gateway, role::front_end, role::data,
                                                    role::segments};
 
-/// Every role a name exists for, `delivery` included, in printing order.
-inline constexpr std::array<role, 5> every_known_role = {role::gateway, role::front_end, role::data,
-                                                         role::segments, role::delivery};
+/// Every role a name exists for, `delivery` and `migration` included, in
+/// printing order.
+inline constexpr std::array<role, 6> every_known_role = {
+    role::gateway, role::front_end, role::data, role::segments, role::delivery, role::migration};
 
 /// The name a role has in configuration and in the SAN URI.
 [[nodiscard]] constexpr auto role_name(role r) noexcept -> std::string_view {
@@ -66,6 +74,8 @@ inline constexpr std::array<role, 5> every_known_role = {role::gateway, role::fr
             return "segments";
         case role::delivery:
             return "delivery";
+        case role::migration:
+            return "migration";
     }
     return "";
 }
@@ -97,9 +107,16 @@ public:
     }
 
     /// The four layers and `delivery`: what a service with a delivery
-    /// layer allows, and what identities and membership records may name.
+    /// layer allows.
     [[nodiscard]] static constexpr auto with_delivery() noexcept -> role_set {
         return all() | role_set{role::delivery};
+    }
+
+    /// Every role a name exists for: what identities and membership
+    /// records may name, and what Redis allows (it refuses `segments` and
+    /// `delivery` itself).
+    [[nodiscard]] static constexpr auto known() noexcept -> role_set {
+        return with_delivery() | role_set{role::migration};
     }
 
     /// Parses "gateway,front_end" (commas, no spaces). Throws
