@@ -35,6 +35,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -195,6 +196,13 @@ struct endpoint_log {
         const std::scoped_lock lock(_mutex);
         return _seen.size();
     }
+
+    /// Every delivery from the `n`th on.
+    auto since(std::size_t n) -> std::vector<sns::http_delivery> {
+        const std::scoped_lock lock(_mutex);
+        return {_seen.begin() + static_cast<std::ptrdiff_t>(std::min(n, _seen.size())),
+                _seen.end()};
+    }
 };
 
 using front_end_t = sns::front_end<az::static_key_authorizer>;
@@ -263,7 +271,8 @@ struct node {
         service->attach(*fe);
         fe->set_public_route(
             sns::chain_routes({sns::certificate_route(*keyring),
-                               sns::subscription_link_route(*service, "us-east-1", "aws")}));
+                               sns::subscription_link_route(*service, "us-east-1", "aws"),
+                               sns::unsubscribe_link_route(*service, "us-east-1", "aws")}));
         handler = std::make_unique<sns::sns_http_handler<front_end_t>>(*fe);
         runner->start();
     }
@@ -429,6 +438,15 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
     BOOST_TEST(refusal(with({{"SNS_MAX_BODY_BYTES", "12"}})).starts_with("SNS_MAX_BODY_BYTES"));
     BOOST_TEST(refusal(with({{"SNS_DELIVERY_IDLE_MS", "0"}})).starts_with("SNS_DELIVERY_IDLE_MS"));
     BOOST_TEST(refusal(with({{"SNS_FORWARD_SECRET", "short"}})).starts_with("SNS_FORWARD_SECRET"));
+    BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "3"}}))
+                   .starts_with("SNS_SIGNING_KEY_ROTATE_DAYS must"));
+    BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "30"},
+                             {"SNS_SIGNING_KEY_FILE", "/k"},
+                             {"SNS_SIGNING_CERT_FILE", "/c"}}))
+                   .starts_with("SNS_SIGNING_KEY_ROTATE_DAYS rotates"));
+    const auto rotating = options(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "30"}}));
+    BOOST_REQUIRE(std::holds_alternative<sns::sns_node_options>(rotating));
+    BOOST_TEST(std::get<sns::sns_node_options>(rotating)._signing_key_rotate_days == 30U);
 }
 
 BOOST_AUTO_TEST_CASE(the_delivery_capacity_loop_is_off_by_default_and_read_whole) {
@@ -1025,8 +1043,8 @@ BOOST_FIXTURE_TEST_CASE(only_an_unsigned_confirm_get_skips_sigv4, node) {
     };
     BOOST_REQUIRE(pending());
 
-    // Every other action unsigned is refused by SigV4, the unsubscribe
-    // link included.
+    // Every other action unsigned is refused by SigV4, and so is an
+    // unsubscribe link naming no subscription.
     for (const auto& target :
          {std::string("/?Action=ListTopics"), "/?Action=Publish&Message=x&TopicArn=" + arn,
           "/?Action=Unsubscribe&SubscriptionArn=" + arn +
@@ -1066,6 +1084,84 @@ BOOST_FIXTURE_TEST_CASE(only_an_unsigned_confirm_get_skips_sigv4, node) {
     r = send(http::verb::get, confirm, {{"Host", "localhost"}}, "");
     BOOST_TEST(r.result_int() == 200U);
     BOOST_TEST(!pending());
+}
+
+BOOST_FIXTURE_TEST_CASE(an_unsubscribe_link_works_unsigned_unless_confirmed_with_authentication,
+                        node) {
+    const auto arn = element(call("CreateTopic", {{"Name", "orders"}}).body(), "TopicArn");
+    const auto subscriptions = [&] {
+        const auto r = call("ListSubscriptionsByTopic", {{"TopicArn", arn}});
+        std::vector<std::string> out;
+        for (std::size_t at = 0; (at = r.body().find("<SubscriptionArn>", at)) != std::string::npos;
+             ++at) {
+            const auto from = at + std::string_view("<SubscriptionArn>").size();
+            out.push_back(r.body().substr(from, r.body().find('<', from) - from));
+        }
+        return out;
+    };
+    // One subscription confirmed by its link, one by a signed call asking
+    // for AuthenticateOnUnsubscribe.
+    std::vector<std::string> links;
+    std::vector<std::string> subs;
+    for (int i = 0; i < 2; ++i) {
+        const auto before = endpoint.count();
+        BOOST_REQUIRE_EQUAL(
+            call("Subscribe", {{"TopicArn", arn},
+                               {"Protocol", "http"},
+                               {"Endpoint", "http://subscriber.example/hook" + std::to_string(i)}})
+                .result_int(),
+            200U);
+        const auto confirmation = endpoint.wait(before);
+        BOOST_REQUIRE(confirmation.has_value());
+        const auto doc = json::parse(confirmation->_body).as_object();
+        auto r = i == 0 ? open(std::string(doc.at("SubscribeURL").as_string()) +
+                               "&AuthenticateOnUnsubscribe=true")
+                        : call("ConfirmSubscription",
+                               {{"TopicArn", arn},
+                                {"Token", std::string(doc.at("Token").as_string())},
+                                {"AuthenticateOnUnsubscribe", "true"}});
+        BOOST_REQUIRE_EQUAL(r.result_int(), 200U);
+        subs.push_back(element(r.body(), "SubscriptionArn"));
+    }
+    // Each notification's UnsubscribeURL is its subscription's.
+    const auto before = endpoint.count();
+    BOOST_REQUIRE_EQUAL(call("Publish", {{"TopicArn", arn}, {"Message", "m"}}).result_int(), 200U);
+    BOOST_REQUIRE(endpoint.wait(before + 1).has_value());
+    for (const auto& d : endpoint.since(before)) {
+        const auto note = json::parse(d._body).as_object();
+        links.emplace_back(note.at("UnsubscribeURL").as_string());
+    }
+    std::ranges::sort(links);
+    BOOST_REQUIRE_EQUAL(links.size(), 2U);
+    BOOST_TEST(subscriptions().size() == 2U);
+
+    // The link of the one confirmed by its link (which cannot ask for
+    // authentication) unsubscribes unsigned.
+    const auto link_of = [&](const std::string& sub) {
+        const auto it = std::ranges::find_if(
+            links, [&](const std::string& l) { return l.ends_with("SubscriptionArn=" + sub); });
+        BOOST_REQUIRE(it != links.end());
+        return *it;
+    };
+    auto r = open(link_of(subs[0]));
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(r.body().find("<UnsubscribeResponse") != std::string::npos);
+    BOOST_TEST((subscriptions() == std::vector<std::string>{subs[1]}));
+    // Opened again: no such subscription, so SigV4 decides and refuses.
+    r = open(link_of(subs[0]));
+    BOOST_TEST(element(r.body(), "Code") == "IncompleteSignature");
+
+    // The other's link goes to SigV4 and is refused; a signed call works.
+    r = open(link_of(subs[1]));
+    BOOST_TEST(element(r.body(), "Code") == "IncompleteSignature");
+    BOOST_TEST(subscriptions().size() == 1U);
+    r = call("Unsubscribe", {{"SubscriptionArn", subs[1]}});
+    BOOST_TEST(r.result_int() == 200U);
+    BOOST_TEST(subscriptions().empty());
+
+    // A link whose ARN is not one answers InvalidParameter.
+    r = open(base_url + "?Action=Unsubscribe&SubscriptionArn=nonsense");
+    BOOST_TEST(element(r.body(), "Code") == "InvalidParameter");
 }
 
 BOOST_FIXTURE_TEST_CASE(publishes_are_delivered_without_waiting_out_the_idle_time, node) {

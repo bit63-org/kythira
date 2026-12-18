@@ -37,6 +37,11 @@ certificate is still served for an overlap of 24 days by default. That is
 longer than the longest retry schedule (about 23 days for SQS), so every
 message the old key signed can still be checked until its last retry.
 
+A cluster shares its keys through the topic state, sealed under the
+forward secret, and rotates them with `SNS_SIGNING_KEY_ROTATE_DAYS`. A
+rotated key is served by every front end before any delivery node signs
+with it ([configuration.md](configuration.md#signing)).
+
 ## Pointing a validator at Kythira
 
 AWS's validators accept a certificate only from `sns.<region>.amazonaws.com`

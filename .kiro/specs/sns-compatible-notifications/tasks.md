@@ -183,9 +183,9 @@ first builds it to that design). Each task is one PR unless noted.
     front end's new public route for unsigned GETs, and `use_keyring`
     makes delivery workers sign. `doc/signatures.md` documents the rule and
     how to point validators at a Kythira host. Sealing the key at
-    bootstrap and sharing it between nodes come with the daemon's roles
-    (task 9). So does the unsigned `ConfirmSubscription` GET a
-    `SubscribeURL` makes, which the front end still sends to SigV4.
+    bootstrap and sharing it between nodes came with the daemon's roles
+    (task 9), as did the unsigned `ConfirmSubscription` GET a
+    `SubscribeURL` makes.
 
 - [ ] 8. Archive, replay and encryption
   - FIFO archive retention and tiering, replay policies; SSE sealing in
@@ -373,9 +373,23 @@ first builds it to that design). Each task is one PR unless noted.
     node and opening on another in `sns_node_test`, and an SSE topic in
     `sns_module_test` (delivered in the clear, no plaintext anywhere in
     the node's files).
-    Still to do: topics spread over groups (and with them hybrid access),
-    sealing and sharing the signing key, and the unsigned `UnsubscribeURL` (needs
-    `AuthenticateOnUnsubscribe` recorded).
+  - Part done (December 17, 2026): the shared signing key and the
+    unsigned `UnsubscribeURL`. Without a key file, front ends and delivery
+    nodes share one key through the topic group (`sns_signing_share.hpp`):
+    the first to find none commits it (`add_signing_key_command`, refused
+    when another went in first), sealed with AES-256-GCM under a key
+    derived from the forward secret; every node adds the keys to its
+    keyring, and a rotated key (`SNS_SIGNING_KEY_ROTATE_DAYS`) is served at
+    once and signs a minute later. Delivery starts once the key is there.
+    `ConfirmSubscription` records `AuthenticateOnUnsubscribe` (signed calls
+    only); `unsubscribe_link_route` honours an unsigned `UnsubscribeURL`
+    for a confirmed subscription without it. Snapshot version 4. Tests:
+    the command, its refusal and snapshot in the state machine test,
+    sealing and two-node sync with rotation in `sns_signing_test`, the
+    link in `sns_node_test`, and `sns_module_test`'s split layout signing
+    with the shared key (no key files) and the signature verified against
+    the certificate the gateway serves.
+    Still to do: topics spread over groups (and with them hybrid access).
 
 - [ ] 10. Migration operations and path tests
   - Drain for gateway, front-end and delivery roles (leases released after

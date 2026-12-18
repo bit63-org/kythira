@@ -79,8 +79,10 @@ struct data_read {
         lease_of = 16,
         /// The delivery layer's member list (Requirement 10.4).
         layer_members = 17,
+        /// The shared signing keys, sealed (Requirement 7.3).
+        signing_keys = 18,
     };
-    static constexpr std::uint8_t k_max_kind = 17;
+    static constexpr std::uint8_t k_max_kind = 18;
 
     kind _kind = kind::find_topic;
     /// The lowest applied index the answer may be read at.
@@ -123,7 +125,7 @@ inline void put_topic(codec::writer& w, const topic_record& t) {
 inline void put_subscription(codec::writer& w, const subscription_record& s) {
     w.u64(s._id).u64(s._topic_id).str(s._protocol).str(s._endpoint).str(s._owner);
     w.strings(s._attributes).boolean(s._confirmed).str(s._token).i64(s._token_expires_ms);
-    w.i64(s._created_ms);
+    w.i64(s._created_ms).boolean(s._authenticate_on_unsubscribe);
 }
 
 [[nodiscard]] inline auto get_subscription(codec::reader& r) -> subscription_record {
@@ -138,6 +140,7 @@ inline void put_subscription(codec::writer& w, const subscription_record& s) {
     s._token = r.str();
     s._token_expires_ms = r.i64();
     s._created_ms = r.i64();
+    s._authenticate_on_unsubscribe = r.boolean();
     return s;
 }
 
@@ -296,6 +299,14 @@ template<typename Get>
                 a.push_back(layers::layer_membership_core::member_to_json(m));
             }
             w.str(boost::json::serialize(a));
+            break;
+        }
+        case k::signing_keys: {
+            const auto keys = delivery.signing_keys();
+            w.u64(keys._adds);
+            dw::put_list(w, keys._keys, [](codec::writer& o, const shared_signing_key& key) {
+                o.str(key._id).i64(key._added_ms).bytes(key._sealed);
+            });
             break;
         }
     }

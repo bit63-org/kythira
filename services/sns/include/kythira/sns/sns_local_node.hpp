@@ -176,6 +176,10 @@ private:
             const std::scoped_lock lock(_s._mutex);
             return _s._delivery.layer_members();
         }
+        [[nodiscard]] auto signing_keys() const -> signing_key_list override {
+            const std::scoped_lock lock(_s._mutex);
+            return _s._delivery.signing_keys();
+        }
 
     private:
         local_node_state& _s;
