@@ -317,9 +317,69 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     moves"). `redis_catalog_test` `cluster_member_moves_every_slot_in_steps`
     moved all 16384 slots with 400 keys in and back with `STEP 512` on
     Redis 7.2 and 8.4 (import 3-5 s) and Valkey 8.1 and 9.0 (49-67 s:
-    Valkey waits for replicas on each `SETSLOT`) on 2026-12-19. Left (15b
-    onward): the container scenario with cluster clients, kills, failover
-    and layer changes on every pinned version.
+    Valkey waits for replicas on each `SETSLOT`) on 2026-12-19.
+  - 15b (2026-12-19): container scenario
+    `services/redis/tests/docker/cluster_member_chaos_test.cpp` (target
+    `docker-cluster-member-tests`, compose
+    `services/redis/docker/cluster-member-compose.yml`): per pinned
+    version (Redis 7.2, 7.4, 8.0, 8.2, 8.4; Valkey 7.2, 8.0, 8.1, 9.0, by
+    digest) six Redis nodes, three Kythira data nodes and three
+    gateway/front-end nodes that hold the member. go-redis and redis-py
+    cluster clients count 1000 keys each throughout. The member joins,
+    imports one primary's range a slot at a time with the holding gateway
+    killed mid-import, votes in a Redis failover (the record's
+    `last-vote-epoch` moves), survives a holder kill during gossip,
+    imports the rest with `STEP 256`, exports thirds back (one with a
+    holder kill) and leaves; no write is lost or doubled and clients see
+    no error outside the kill windows. Gateway nodes run in the
+    `redis_gateway_node_snapshot` image, which now carries
+    `CONFIG_REDIS_CLUSTER_MEMBER`. Bugs it found, fixed here: `JOIN` with
+    `PASSWORD-ENV` kept the password only in the first gateway's memory
+    (a takeover had no credentials); a takeover claimed slots its fresh
+    view gave nobody (taking them from their owner without their keys);
+    a takeover's record could trail slots the dead holder had claimed
+    (the cluster gives them to the member, the new holder now takes them
+    back); a replica still followed the member when it had not yet seen
+    the member's earlier slots (the emptying step now waits for every
+    replica of the source); an export by an operator on a node without an
+    ACL found no identity; a retried step's error stayed in the record;
+    a key in an export batch was answered `-TRYAGAIN` for as long as the
+    batch took, which redis-py gives up on after 16 quick retries ("TTL
+    exhausted"), so such a command now waits for its batch (up to 2 s),
+    as a Redis client waits out `MIGRATE`, and is then sent on with
+    `-ASK`; a gateway that did not hold the member (a killed holder back
+    up, still reached by clients connected before the kill) served
+    cluster clients as a plain node, so their writes landed in Kythira
+    for slots Redis owned (967 of redis-py's 1000 counters short in one
+    run): such a gateway now answers every keyed command `-MOVED` to the
+    holder's address from the catalog (`-TRYAGAIN` while no holder can
+    be named), and the scenario checks Kythira holds no key once
+    everything is exported; a member renewed its lease once a second
+    against a 2 s lease (node timeout 6 s) with the fence at 1.33 s, so
+    one slow catalog write stopped a healthy member mid-import: it now
+    renews four times a lease; a write let through just before its key's
+    batch was marked could apply after the batch's `DEL` (even under
+    `WATCH`, since it came after `EXEC`), leaving a key in Kythira for a
+    slot Redis owned: commands on an exporting slot now hold their keys
+    until they have run, and a batch waits for them; commands let through
+    before a step marked its slots are counted per slot and the step
+    waits for them before its first walk; and the routing read the
+    member's view before checking for an export, so a command that
+    arrived just as a step finished found no export but the older view,
+    and was served for a slot Redis now owned (one key per run): the view
+    is now read after the export check; and a member whose gateway
+    announced no IP recorded its address as `?`, so every gateway not
+    holding it could only answer `-TRYAGAIN`: the member now records
+    the IP its host reaches the cluster from. The workloads count
+    resends below the client (both clients resend a write whose
+    connection broke), so a counter may reach its sends but not exceed
+    them. redis-py 8.0.1 cannot follow `-ASK` to a primary owning no
+    slots (it is missing from `CLUSTER SLOTS`, so the client fails with
+    `AttributeError`); the export targets here are such primaries, as in
+    any resharding into an empty Redis node, and the workload counts
+    that error apart. Passed locally on Redis 7.2 and Valkey 9.0.
+    Left (15c onward): layer split/merge while members own slots, rootless
+    Podman leg.
 
 - [ ] 16. Phase B documentation and defaults
   - Membership guide with the version table and its upgrade rule;

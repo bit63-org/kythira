@@ -42,8 +42,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   Kythira routing `-ASK`/`-TRYAGAIN` during the move. `STEP n` moves `n`
   slots together, so a whole cluster moves in seconds (about a minute on
   Valkey), and an import keeps emptied Redis primaries from turning into
-  replicas of the member (`.kiro/specs/redis-migration-tooling/` tasks
-  12-15).
+  replicas of the member. A container scenario runs the whole membership
+  (join, import, failover, export, leave) against every pinned Redis and
+  Valkey version under go-redis and redis-py cluster clients while the
+  gateway holding the member is killed (`.kiro/specs/redis-migration-tooling/`
+  tasks 12-15).
 
 ### What Changed (December 17, 2026)
 
