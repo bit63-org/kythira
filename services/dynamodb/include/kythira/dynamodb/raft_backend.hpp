@@ -44,7 +44,7 @@
 /// same way. A plain write to an item a transaction holds is refused by the
 /// wrapper and answered as `TransactionConflictException`.
 ///
-/// A consistent read takes a read barrier on the leader (`read_state`), then
+/// A consistent read takes a read barrier on the leader (`read_barrier`), then
 /// reads the leader's committed state. A range read walks the groups its
 /// range overlaps, in its direction, one page at a time: each page is copied
 /// out under the group's lock and visited outside it, so a slow visitor never
@@ -965,7 +965,7 @@ private:
     /// owning `key`, and has applied everything committed before the call.
     auto barrier(const std::string& key, bool consistent) -> void {
         if (consistent) {
-            (void)await(_host.read_state(key, _options.attempt_timeout));
+            (void)await(_host.read_barrier(key, _options.attempt_timeout));
         }
     }
 

@@ -175,7 +175,7 @@ public:
             }
             if (node->is_leader()) {
                 try {
-                    std::ignore = node->read_state(remaining(deadline)).get();
+                    std::ignore = node->read_barrier(remaining(deadline)).get();
                     return true;
                 } catch (const std::exception&) {
                     if (node->is_leader()) {
@@ -254,7 +254,7 @@ public:
         }
         count(&kms_host_stats::read_indexes_served);
         try {
-            std::ignore = node->read_state(_opts.propose_timeout).get();
+            std::ignore = node->read_barrier(_opts.propose_timeout).get();
             out.index = static_cast<std::uint64_t>(node->last_applied_index());
             out.result = reply_type::status::ok;
         } catch (const std::exception&) {
