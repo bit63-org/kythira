@@ -76,10 +76,18 @@ add_docker_chaos_scenario_test(docker_redis_client_suites_test
 target_include_directories(docker_redis_client_suites_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../differential")
 target_link_libraries(docker_redis_client_suites_test PRIVATE kythira_test_support)
+# Every migration path both ways (redis-migration-tooling task 9): RESP
+# and the reply tree for the job maps, test_ports.hpp for kv1's port.
+add_docker_chaos_scenario_test(docker_redis_migration_paths_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/migration_paths_test.cpp")
+target_include_directories(docker_redis_migration_paths_test PRIVATE
+    "${KYTHIRA_REDIS_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../differential")
+target_link_libraries(docker_redis_migration_paths_test PRIVATE kythira_test_support)
 # Where they were built before the move.
 set_target_properties(docker_sccache_e2e_test docker_cache_cluster_test docker_txn_bank_chaos_test
     docker_engine_chaos_test docker_redis_differential_test docker_redis_rolling_upgrade_test
     docker_redis_client_suites_test docker_layer_paths_chaos_test
+    docker_redis_migration_paths_test
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/docker_chaos")
 
 if(_RUNTIME_EXE)
@@ -98,6 +106,7 @@ if(_RUNTIME_EXE)
     set(_REDIS_UPGRADE_COMPOSE_FILE      "${KYTHIRA_REDIS_DOCKER_DIR}/rolling-upgrade-compose.yml")
     set(_REDIS_CLIENTS_DOCKERFILE        "${KYTHIRA_REDIS_DOCKER_DIR}/clients/Dockerfile")
     set(_REDIS_CLIENTS_COMPOSE_FILE      "${KYTHIRA_REDIS_DOCKER_DIR}/clients/compose.yml")
+    set(_REDIS_MIGRATION_COMPOSE_FILE    "${KYTHIRA_REDIS_DOCKER_DIR}/migration-paths/compose.yml")
     set(_LAYER_PATHS_COMPOSE_FILE        "${KYTHIRA_REDIS_DOCKER_DIR}/layer-paths-compose.yml")
 
     # The redis-compatible-kv acceptance tests (tasks 12 and 13). Two images:
@@ -339,6 +348,22 @@ if(_RUNTIME_EXE)
         WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
     )
 
+    # Every migration path between Redis or Valkey and Kythira, both ways
+    # (redis-migration-tooling task 9): the transaction chaos image (it
+    # carries the catalog, so jobs outlive their worker), Redis 7.2, Valkey
+    # 8 and a Redis cluster, pulled by digest.
+    add_custom_target(docker-redis-migration-paths-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+                ${_RT_ENV}
+                KYTHIRA_DOCKER_INTEGRATION_TESTS=1
+                KYTHIRA_MIG_COMPOSE_FILE=${_REDIS_MIGRATION_COMPOSE_FILE}
+                $<TARGET_FILE:docker_redis_migration_paths_test>
+                --log_level=message
+        DEPENDS docker-txn-chaos-image docker_redis_migration_paths_test
+        COMMENT "Running every Redis migration path both ways (runtime: ${CONTAINER_RUNTIME})"
+        WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
+    )
+
     # Engine storage under faults (persistent-state-machine task 8,
     # file-install-snapshot task 8): redis_gateway_node itself, which only a
     # CONFIG_REDIS_GATEWAY_ENGINE=y configure (RocksDB from the vcpkg feature
@@ -430,7 +455,7 @@ if(_RUNTIME_EXE)
         "docker-engine-chaos-image, docker-engine-chaos-tests, "
         "docker-engine-chaos-old-image, docker-redis-rolling-upgrade-tests, "
         "docker-redis-clients-image, docker-redis-client-suites-tests, "
-        "docker-redis-differential-tests targets available")
+        "docker-redis-differential-tests, docker-redis-migration-paths-tests targets available")
 else()
     foreach(_t
         docker-redis-gateway-image docker-sccache-runner-image docker-sccache-e2e-tests
@@ -440,7 +465,7 @@ else()
         docker-engine-chaos-image docker-engine-chaos-tests
         docker-engine-chaos-old-image docker-redis-rolling-upgrade-tests
         docker-redis-clients-image docker-redis-client-suites-tests
-        docker-redis-differential-tests)
+        docker-redis-differential-tests docker-redis-migration-paths-tests)
         add_custom_target(${_t}
             COMMAND ${CMAKE_COMMAND} -E echo
                     "'${_t}' requires docker or podman on PATH"

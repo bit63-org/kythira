@@ -166,6 +166,30 @@ BOOST_AUTO_TEST_CASE(compare_holds_deadlines_to_the_tolerance) {
     BOOST_TEST(!redis_verify_compare(side(h1), redis_verify_present(h3, -1, false), 1000));
 }
 
+// The two sides are read at different moments (a page of this cluster's
+// keys, then the other side's pipeline): with both moments known, the
+// deadlines are compared, so the gap is no skew however long it was.
+BOOST_AUTO_TEST_CASE(compare_takes_the_moments_each_side_was_read) {
+    const auto v = rdb_value::make_string("v");
+    auto here = side(v, 10000);
+    auto there = side(v, 8500);
+    here._read_ms = 1'000'000;
+    there._read_ms = 1'001'500;  // read 1.5 s later: the same deadline
+    BOOST_TEST(!redis_verify_compare(here, there, 1000));
+    there._pttl = 6000;  // 2.5 s apart once shifted
+    BOOST_TEST(redis_verify_compare(here, there, 1000).has_value());
+    // A moment unknown on either side: the remaining times as they are.
+    there._pttl = 8500;
+    there._read_ms = 0;
+    BOOST_TEST(redis_verify_compare(here, there, 1000).has_value());
+    // No deadline is unaffected.
+    auto a = side(v, -1);
+    auto b = side(v, -1);
+    a._read_ms = 1;
+    b._read_ms = 5000;
+    BOOST_TEST(!redis_verify_compare(a, b, 1000));
+}
+
 BOOST_AUTO_TEST_CASE(remote_side_reads_dump_or_asks_for_a_fallback) {
     std::optional<std::vector<std::string>> fallback;
     // Absent.
