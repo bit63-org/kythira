@@ -4041,8 +4041,7 @@ auto multi_raft<Types, Key, GroupId>::submit_plain_enveloped(group_node_type& no
                                 std::chrono::milliseconds{1});
             };
             const Key key = _cfg.partitioner(command);
-            thread_local std::mt19937_64 rng{std::random_device{}()};
-            const txn_id id{rng(), rng()};
+            const txn_id id = make_txn_id();
             const auto encode = [](const txn_envelope<Key>& env) {
                 return encode_txn_envelope<Key, codec_type>(env);
             };

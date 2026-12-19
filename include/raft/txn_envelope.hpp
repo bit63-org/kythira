@@ -41,10 +41,12 @@
 #include <raft/exceptions.hpp>
 #include <raft/shard_types.hpp>
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <variant>
@@ -56,12 +58,13 @@ namespace kythira {
 // Identifiers and levels
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// @brief A transaction's identity: 128 bits drawn from `RAND_bytes` at
-/// `begin()`.
+/// @brief A transaction's identity: 128 random bits drawn by
+/// `make_txn_id()` at `begin()`.
 ///
 /// Random at the coordinator is safe because the value is frozen into the
 /// entry before any replica applies it. 128 bits make a collision between two
-/// live transactions not worth designing for.
+/// live transactions not worth designing for, but only if all 128 are really
+/// random: see `make_txn_id()`.
 struct txn_id {
     std::uint64_t _hi{0};
     std::uint64_t _lo{0};
@@ -79,6 +82,38 @@ struct txn_id {
         return out;
     }
 };
+
+/// @brief Draws a fresh transaction id with (close to) 128 bits of entropy.
+///
+/// Every caller that mints a `txn_id` goes through here. Ids used to come
+/// from a `std::mt19937_64` seeded with a single `std::random_device{}()`
+/// call, and that call returns 32 bits. The Redis gateway builds a new
+/// coordinator, and so a new engine, for every `EXEC`, so each id was a
+/// function of a 32-bit seed: about N^2 / 2^33 odds of two of N
+/// transactions sharing an id. At the ~37k transactions of one Redis chaos
+/// run that is roughly 16%, and a shared id is not harmless: the second
+/// transaction's prepare finds the first one's `committed` settle marker
+/// on a key they both touch, skips its intent as a replay, and its write
+/// there is silently lost (a bank transfer applied on one side only).
+///
+/// The engine here is per thread, so the hot path takes no lock and makes
+/// no system call, and it is seeded with 256 bits from `std::random_device`
+/// through a `std::seed_seq`, so neither two threads nor two processes
+/// start from a seed the other could plausibly share.
+[[nodiscard]] inline auto make_txn_id() -> txn_id {
+    thread_local std::mt19937_64 engine = [] {
+        std::random_device device;
+        std::array<std::uint32_t, 8> words{};
+        for (auto& word : words) {
+            word = device();
+        }
+        std::seed_seq seed(words.begin(), words.end());
+        return std::mt19937_64(seed);
+    }();
+    const std::uint64_t hi = engine();
+    const std::uint64_t lo = engine();
+    return txn_id{hi, lo};
+}
 
 /// @brief The isolation a transaction asks for (Requirements 5, 8, 9, 10).
 ///

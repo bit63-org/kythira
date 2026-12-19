@@ -38,6 +38,7 @@
 #include <folly/init/Init.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -898,21 +899,22 @@ BOOST_AUTO_TEST_CASE(get_many_waits_for_held_keys_alone, *boost::unit_test::time
     BOOST_TEST(!c.intent_on("zebra"));
 }
 
+/// A client for tests that never reach a shard: any send is a test failure.
+struct never_called {
+    using group_id_type = std::uint64_t;
+    auto resolve(const key_type&) -> std::optional<group_id_type> { return std::nullopt; }
+    auto send(const std::vector<key_type>&, const std::vector<std::byte>&,
+              std::chrono::milliseconds) -> client_type::send_future {
+        throw std::logic_error("never_called: send");
+    }
+    auto refresh(std::exception_ptr) -> bool { return false; }
+    auto read(const key_type&, std::chrono::milliseconds) -> kythira::txn_read_result<key_type> {
+        return {};
+    }
+    [[nodiscard]] auto now_ms() const -> std::uint64_t { return 0; }
+};
+
 BOOST_AUTO_TEST_CASE(an_isolation_the_build_lacks_is_refused_at_begin) {
-    struct never_called {
-        using group_id_type = std::uint64_t;
-        auto resolve(const key_type&) -> std::optional<group_id_type> { return std::nullopt; }
-        auto send(const std::vector<key_type>&, const std::vector<std::byte>&,
-                  std::chrono::milliseconds) -> client_type::send_future {
-            throw std::logic_error("never_called: send");
-        }
-        auto refresh(std::exception_ptr) -> bool { return false; }
-        auto read(const key_type&, std::chrono::milliseconds)
-            -> kythira::txn_read_result<key_type> {
-            return {};
-        }
-        [[nodiscard]] auto now_ms() const -> std::uint64_t { return 0; }
-    };
     never_called client;
     kythira::transaction_coordinator<never_called, key_type> txn(client);
     kythira::txn_options o;
@@ -924,6 +926,58 @@ BOOST_AUTO_TEST_CASE(an_isolation_the_build_lacks_is_refused_at_begin) {
     BOOST_CHECK_NO_THROW(txn.begin(o));
     BOOST_CHECK_THROW(txn.begin(o), std::logic_error);
     txn.rollback();
+}
+
+// Regression: the Redis gateway builds a fresh coordinator for every EXEC,
+// and each coordinator used to seed its own engine with one 32-bit
+// random_device draw, so ids carried 32 bits of entropy. Two transactions
+// sharing an id lose a write (the second one's prepare is taken for a
+// replay of the first). 2^18 fresh coordinators drew ~8 duplicate ids on
+// average that way (no duplicate in ~0.03% of runs); with 128 random bits
+// the odds of one are ~2^-91.
+BOOST_AUTO_TEST_CASE(fresh_coordinators_never_share_a_transaction_id,
+                     *boost::unit_test::timeout(120)) {
+    constexpr std::size_t count = std::size_t{1} << 18;
+    never_called client;
+    std::vector<kythira::txn_id> ids;
+    ids.reserve(count);
+    kythira::txn_options o;
+    o.isolation = txn_isolation::read_committed;
+    for (std::size_t i = 0; i < count; ++i) {
+        kythira::transaction_coordinator<never_called, key_type> txn(client);
+        ids.push_back(txn.begin(o));
+        txn.rollback();
+    }
+    std::sort(ids.begin(), ids.end());
+    const auto duplicate = std::adjacent_find(ids.begin(), ids.end());
+    BOOST_TEST_INFO("duplicate id " << (duplicate == ids.end() ? "" : duplicate->to_string()));
+    BOOST_TEST((duplicate == ids.end()));
+}
+
+// Each thread's generator starts from its own 256-bit seed, so threads
+// (and processes) do not replay one another's ids.
+BOOST_AUTO_TEST_CASE(threads_draw_distinct_transaction_ids) {
+    constexpr std::size_t threads = 8;
+    constexpr std::size_t per_thread = 4096;
+    std::vector<std::vector<kythira::txn_id>> drawn(threads);
+    std::vector<std::thread> workers;
+    for (std::size_t t = 0; t < threads; ++t) {
+        workers.emplace_back([&drawn, t] {
+            for (std::size_t i = 0; i < per_thread; ++i) {
+                drawn[t].push_back(kythira::make_txn_id());
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    std::vector<kythira::txn_id> all;
+    for (const auto& d : drawn) {
+        all.insert(all.end(), d.begin(), d.end());
+    }
+    std::sort(all.begin(), all.end());
+    BOOST_TEST((std::adjacent_find(all.begin(), all.end()) == all.end()));
+    BOOST_TEST(all.size() == threads * per_thread);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
