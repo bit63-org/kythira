@@ -444,7 +444,7 @@ private:
             }
         }
         try {
-            std::ignore = node.read_state(opts_.propose_timeout).get();
+            std::ignore = node.read_barrier(opts_.propose_timeout).get();
         } catch (const std::exception&) {
             throw ledger_not_leader(std::nullopt);
         }
