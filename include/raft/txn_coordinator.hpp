@@ -51,7 +51,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -208,10 +207,7 @@ public:
 
     explicit transaction_coordinator(Client& client, txn_options defaults = {},
                                      KeyCodec codec = KeyCodec{})
-        : _client(client),
-          _defaults(defaults),
-          _codec(std::move(codec)),
-          _rng(std::random_device{}()) {}
+        : _client(client), _defaults(defaults), _codec(std::move(codec)) {}
 
     transaction_coordinator(const transaction_coordinator&) = delete;
     auto operator=(const transaction_coordinator&) -> transaction_coordinator& = delete;
@@ -523,7 +519,7 @@ private:
         }
     }
 
-    auto fresh_id() -> txn_id { return txn_id{_rng(), _rng()}; }
+    auto fresh_id() -> txn_id { return make_txn_id(); }
 
     auto hook(txn_step step) -> void {
         if (_crash_hook) {
@@ -1013,7 +1009,6 @@ private:
     Client& _client;
     txn_options _defaults;
     KeyCodec _codec;
-    std::mt19937_64 _rng;
 
     bool _open{false};
     txn_options _options{};
