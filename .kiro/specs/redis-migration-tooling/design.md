@@ -130,6 +130,14 @@ flags, state) and the messages `PING`, `PONG`, `MEET`, `FAIL`, `PUBLISH`,
 `MFSTART`, `MODULE` (ignored), and the ping extensions (hostname,
 human nodename, forgotten node, shard id) of the pinned versions.
 
+The header is 2256 bytes, big-endian, laid out in the codec's file
+comment. Read from captured traffic (2026-12-19, task 12): each ping
+extension starts with its total length (`u32`, a multiple of 8), then its
+type (`u16`) and two zero bytes; strings are NUL-terminated and
+NUL-padded; nodes set the "extensions follow" message flag on every ping,
+with or without extensions. Valkey's light header is the first 16 bytes
+of the full one (type with bit `0x8000`) followed by the data.
+
 #### How stable the bus is (checked 2026-11-17)
 
 Read from `src/cluster.h` / `src/cluster_legacy.h` at each release tag of
