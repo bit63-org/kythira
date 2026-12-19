@@ -510,6 +510,13 @@ struct redis_gateway_config {
     /// gateway, so a cluster client learns to skip the forwarding hop.
     /// Off, every gateway serves every key, as outside cluster mode.
     bool _cluster_redirects = false;
+    /// Redis Cluster members (redis-migration-tooling task 13,
+    /// `CONFIG_REDIS_CLUSTER_MEMBER`): the first cluster bus port this
+    /// gateway runs members on (`KYTHIRA_REDIS_CLUSTER_BUS_PORT`; 0, the
+    /// default, runs none and refuses `KYTHIRA.CLUSTER JOIN`) and how many
+    /// ports from it (`KYTHIRA_REDIS_CLUSTER_BUS_PORTS`), one per member.
+    std::uint16_t _cluster_bus_port = 0;
+    std::uint16_t _cluster_bus_ports = 4;
     /// A key space's own group number as this node's host names it (task
     /// 33: `KYTHIRA.KEYSPACE MIGRATE` founds the target's groups). The
     /// daemon maps it into the Redis module's group space; unset, the
@@ -1321,6 +1328,20 @@ protected:
     /// One verification: this cluster's keys read on both sides and
     /// compared, then the other side's keys looked for here.
     auto run_verify_job(redis_migration_job job) -> void;
+    /// `KYTHIRA.CLUSTER JOIN|LEAVE|MEMBERS` (task 13,
+    /// redis_front_end_cluster_member_impl.hpp).
+    auto handle_kythira_cluster(session& s, const resp_command& cmd) -> std::string;
+    auto cluster_join(session& s, const resp_command& cmd) -> std::string;
+    auto cluster_leave(session& s) -> std::string;
+    /// One Redis Cluster member, until `LEAVE`, a lost lease or a stop.
+    auto run_cluster_member_job(redis_migration_job job) -> void;
+    /// A member's lease: a third of its node timeout, within 1-10 s.
+    [[nodiscard]] auto member_lease_ms(const redis_migration_job& j) const -> std::uint64_t;
+    /// Bus ports for members here: reserve one (0: none free), give it
+    /// back, and whether one is free.
+    auto take_member_bus_port() -> std::uint16_t;
+    auto give_member_bus_port(std::uint16_t port) -> void;
+    [[nodiscard]] auto member_bus_port_free() -> bool;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -1968,6 +1989,9 @@ protected:
     std::atomic<std::uint64_t> _migration_scan_ms{0};
     /// A worker renews its lease well inside this.
     static constexpr std::uint64_t k_migration_lease_ms = 30000;
+    /// The bus ports this gateway's members hold.
+    std::mutex _member_ports_mutex;
+    std::set<std::uint16_t> _member_bus_ports;
     /// Inbound replication (task 5). While a job is active the front end
     /// refuses client writes (`-READONLY`) and does not sweep expired keys:
     /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and

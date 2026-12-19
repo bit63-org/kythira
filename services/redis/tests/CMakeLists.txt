@@ -154,6 +154,10 @@ foreach(_bus_test IN ITEMS redis_cluster_bus_unit_test redis_cluster_bus_golden_
         KYTHIRA_REDIS_BUS_GOLDEN_DIR="${KYTHIRA_REDIS_BUS_GOLDEN_DIR}")
     set_tests_properties(${_bus_test} PROPERTIES LABELS "unit;redis" TIMEOUT 120)
 endforeach()
+# Task 13b: the member's job record (state, slots, peers, votes) and the
+# CLUSTER NODES reader JOIN and LEAVE use.
+kythira_redis_test(redis_cluster_member_record_unit_test redis_cluster_member_record_unit_test.cpp)
+set_tests_properties(redis_cluster_member_record_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 # Task 13 (phase B): a member's bus rules frame by frame, and (with
 # KYTHIRA_REDIS_SERVER naming a redis-server or valkey-server) a member
 # service joining, voting in and leaving a real six-node cluster.

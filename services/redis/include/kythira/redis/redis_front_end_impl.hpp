@@ -1661,6 +1661,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
     if (upper == "KYTHIRA.RDB") {
         return handle_rdb(s, cmd);
     }
+    if (upper == "KYTHIRA.CLUSTER") {
+        return handle_kythira_cluster(s, cmd);
+    }
     if (upper == "REPLICAOF" || upper == "SLAVEOF") {
         return handle_replicaof(s, cmd);
     }
@@ -12599,6 +12602,8 @@ auto redis_front_end<Host, Logger, Metrics>::start_migration_worker(redis_migrat
                 run_copy_out_job(std::move(job));
             } else if (job._kind == redis_migration_kind::verify) {
                 run_verify_job(std::move(job));
+            } else if (job._kind == redis_migration_kind::cluster_member) {
+                run_cluster_member_job(std::move(job));
             }
         } catch (const std::exception& e) {
             _logger.log(log_level::error, "redis migration: worker failed",
@@ -12657,7 +12662,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                                          j._kind != redis_migration_kind::replicate_in &&
                                          j._kind != redis_migration_kind::copy_in &&
                                          j._kind != redis_migration_kind::copy_out &&
-                                         j._kind != redis_migration_kind::verify)) {
+                                         j._kind != redis_migration_kind::verify &&
+                                         j._kind != redis_migration_kind::cluster_member)) {
                 continue;
             }
             const bool orphaned = j._state == redis_migration_state::running &&
@@ -12665,7 +12671,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
             if (j._state != redis_migration_state::pending && !orphaned) {
                 continue;
             }
-            if (j._kind == redis_migration_kind::replicate_in) {
+            if (j._kind == redis_migration_kind::cluster_member) {
+                // A member runs on any gateway with a bus port free.
+                if (!member_bus_port_free()) {
+                    continue;
+                }
+            } else if (j._kind == redis_migration_kind::replicate_in) {
                 // Replication runs where it was started.
                 std::lock_guard lock(_replica_mutex);
                 if (!_migration_credentials.contains(j._id) || _replica_stops.contains(j._id)) {
@@ -12693,8 +12704,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
                     continue;
                 }
             }
-            if (auto claimed = redis_migration_claim(*store, j._id, migration_owner(), now,
-                                                     k_migration_lease_ms)) {
+            const auto ttl = j._kind == redis_migration_kind::cluster_member ? member_lease_ms(j)
+                                                                             : k_migration_lease_ms;
+            if (auto claimed = redis_migration_claim(*store, j._id, migration_owner(), now, ttl)) {
                 _logger.log(log_level::info, "redis migration: job claimed",
                             {{"job", j._id},
                              {"epoch", std::to_string(claimed->_lease._epoch)},
@@ -16635,3 +16647,5 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
 }
 
 }  // namespace kythira
+
+#include <kythira/redis/redis_front_end_cluster_member_impl.hpp>
