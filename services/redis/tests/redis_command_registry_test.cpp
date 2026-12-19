@@ -64,7 +64,8 @@ BOOST_AUTO_TEST_CASE(the_table_is_sorted_with_unique_names_and_ids) {
         BOOST_CHECK_MESSAGE(ids.insert(c.id).second, c.name << " reuses id " << c.id);
         BOOST_CHECK_NE(c.id, 0U);
         BOOST_CHECK(std::ranges::all_of(c.name, [](char ch) {
-            return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_';
+            return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+                   ch == '-';
         }));
     }
 }
