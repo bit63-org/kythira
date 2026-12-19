@@ -87,6 +87,30 @@ struct redis_member_config {
     redis_bus_dialect _dialect;
 };
 
+/// A node the member knew, as a new lease holder needs it to rejoin.
+struct redis_member_peer {
+    redis_bus_node_id _id{};
+    std::string _ip;
+    std::uint16_t _port = 0;
+    std::uint16_t _bus_port = 0;
+
+    auto operator==(const redis_member_peer&) const -> bool = default;
+};
+
+/// What a lease holder records so another gateway can take the member
+/// over (task 13b): its epochs, its slots and the nodes it knew. The
+/// node table is rebuilt from the peers' own pings; only this member's
+/// state has no other source.
+struct redis_member_snapshot {
+    std::uint64_t _current_epoch = 0;
+    std::uint64_t _config_epoch = 0;
+    std::uint64_t _last_vote_epoch = 0;
+    redis_bus_slot_bitmap _slots{};
+    std::vector<redis_member_peer> _peers;
+
+    auto operator==(const redis_member_snapshot&) const -> bool = default;
+};
+
 /// One node as this member sees it.
 struct redis_member_node {
     redis_bus_node_id _id{};
@@ -185,6 +209,52 @@ public:
         _current_epoch = std::max(_current_epoch, current_epoch);
         _config_epoch = std::max(_config_epoch, config_epoch);
         _last_vote_epoch = std::max(_last_vote_epoch, last_vote_epoch);
+    }
+
+    /// This member's own state, for the member record.
+    [[nodiscard]] auto snapshot() const -> redis_member_snapshot {
+        redis_member_snapshot out;
+        out._current_epoch = _current_epoch;
+        out._config_epoch = _config_epoch;
+        out._last_vote_epoch = _last_vote_epoch;
+        out._slots = _slots;
+        for (const auto& [id, n] : _nodes) {
+            if (!n.is(redis_bus_node_flag::handshake) && !n.is(redis_bus_node_flag::noaddr) &&
+                !n._ip.empty() && n._bus_port != 0) {
+                out._peers.push_back({id, n._ip, n._port, n._bus_port});
+            }
+        }
+        return out;
+    }
+
+    /// Take the member over from a previous lease holder: its epochs and
+    /// slots, and its peers as known nodes. The first frame to each peer
+    /// is a `PING` (not `MEET`: the node knows this id), and a node that
+    /// gets a `PING` from a known node at a new address takes the new
+    /// address (Redis and Valkey both do, on a `PING` only), so the member
+    /// moves between gateways without leaving the cluster. The peers
+    /// count as just answered, so none is `PFAIL` before it can answer.
+    void restore(const redis_member_snapshot& s, std::uint64_t now) {
+        restore(s._current_epoch, s._config_epoch, s._last_vote_epoch);
+        for (std::uint16_t slot = 0; slot < redis_bus_slots; ++slot) {
+            if (redis_bus_slot_owned(s._slots, slot)) {
+                set_owner(slot, _config._id);
+            }
+        }
+        for (const auto& p : s._peers) {
+            if (p._id == _config._id || _nodes.contains(p._id)) {
+                continue;
+            }
+            redis_member_node n;
+            n._id = p._id;
+            n._ip = p._ip;
+            n._port = p._port;
+            n._bus_port = p._bus_port;
+            n._flags = redis_bus_node_flag::primary;
+            n._added_ms = now;
+            n._pong_received_ms = now;
+            _nodes[p._id] = std::move(n);
+        }
     }
 
     /// Take `slots` under a new config epoch (the end of a slot import,

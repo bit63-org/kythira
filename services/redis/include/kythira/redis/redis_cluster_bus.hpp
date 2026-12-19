@@ -517,7 +517,7 @@ template<std::size_t N> inline void put_array(std::string& o, const std::array<c
     return std::string(field.substr(0, nul));
 }
 
-[[nodiscard]] inline auto node_id(std::string_view b, std::size_t at) -> redis_bus_node_id {
+[[nodiscard]] inline auto read_node_id(std::string_view b, std::size_t at) -> redis_bus_node_id {
     redis_bus_node_id id{};
     std::copy_n(b.data() + at, id.size(), id.begin());
     return id;
@@ -609,7 +609,7 @@ namespace redis_bus_detail {
             if (body.size() < 48) {
                 return fail(kind::malformed, "forgotten node extension too short");
             }
-            redis_bus_ext_forgotten_node f{node_id(body, 0), u64(body, 40)};
+            redis_bus_ext_forgotten_node f{read_node_id(body, 0), u64(body, 40)};
             if (!redis_bus_id_valid(f._node)) {
                 return fail(kind::malformed, "forgotten node id is not hex");
             }
@@ -619,7 +619,7 @@ namespace redis_bus_detail {
             if (body.size() < 40) {
                 return fail(kind::malformed, "shard id extension too short");
             }
-            return redis_bus_ext_shard_id{node_id(body, 0)};
+            return redis_bus_ext_shard_id{read_node_id(body, 0)};
         }
         default:
             break;
@@ -707,10 +707,10 @@ namespace redis_bus_detail {
         h._current_epoch = u64(frame, 16);
         h._config_epoch = u64(frame, 24);
         h._offset = u64(frame, 32);
-        h._sender = node_id(frame, 40);
+        h._sender = read_node_id(frame, 40);
         std::copy_n(frame.data() + 80, redis_bus_slot_bytes,
                     reinterpret_cast<char*>(h._slots.data()));
-        h._replica_of = node_id(frame, 2128);
+        h._replica_of = read_node_id(frame, 2128);
         auto ip = text(frame.substr(2168, redis_bus_ip_size));
         if (!ip) {
             return fail(kind::malformed, "sender IP has no NUL");
@@ -744,7 +744,7 @@ namespace redis_bus_detail {
             for (std::size_t i = 0; i < count; ++i) {
                 const auto g = data.substr(i * redis_bus_gossip_size, redis_bus_gossip_size);
                 redis_bus_gossip e;
-                e._node = node_id(g, 0);
+                e._node = read_node_id(g, 0);
                 if (!redis_bus_id_valid(e._node)) {
                     return fail(kind::malformed, "gossip node id is not hex");
                 }
@@ -797,7 +797,7 @@ namespace redis_bus_detail {
             if (auto bad = exact(redis_bus_node_id_size)) {
                 return *bad;
             }
-            redis_bus_fail f{node_id(data, 0)};
+            redis_bus_fail f{read_node_id(data, 0)};
             if (!redis_bus_id_valid(f._node)) {
                 return fail(kind::malformed, "failed node id is not hex");
             }
@@ -824,7 +824,7 @@ namespace redis_bus_detail {
             }
             redis_bus_update u;
             u._config_epoch = u64(data, 0);
-            u._node = node_id(data, 8);
+            u._node = read_node_id(data, 8);
             if (!redis_bus_id_valid(u._node)) {
                 return fail(kind::malformed, "updated node id is not hex");
             }

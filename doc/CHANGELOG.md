@@ -3,6 +3,22 @@
 Chronological log of notable changes to Kythira, newest first. For the
 current list of outstanding work, see [TODO.md](TODO.md).
 
+### What Changed (December 19, 2026)
+
+- **Kythira can join a self-managed Redis Cluster as members.**
+  `KYTHIRA.CLUSTER JOIN <seed> [MEMBERS n]` checks every node's version
+  against the pinned table (Redis 7.2-8.4, Valkey 7.2-9.0) and starts `n`
+  members, named `kythira-<n>`, that speak the cluster bus as primaries:
+  they gossip, mark and clear failures and vote in failovers by Redis's
+  rules. A member is a catalog job with a short lease, so when its gateway
+  fails another gateway with a free bus port (`KYTHIRA_REDIS_CLUSTER_BUS_PORT`)
+  takes it over at its own address before the Redis nodes would mark it
+  `FAIL`; a gateway that cannot renew the lease stops speaking for the
+  member first. `KYTHIRA.CLUSTER LEAVE` makes every node forget the
+  members; `MEMBERS` lists them. Built with `CONFIG_REDIS_CLUSTER_MEMBER`
+  (off by default until the membership tests run); members do not own or
+  serve slots yet (`.kiro/specs/redis-migration-tooling/` tasks 12-13).
+
 ### What Changed (December 17, 2026)
 
 - **The core HTTPS server and mTLS client compile once.**
