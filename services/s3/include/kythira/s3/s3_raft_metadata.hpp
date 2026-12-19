@@ -421,7 +421,7 @@ public:
         }
         ++_barriers_served;
         try {
-            std::ignore = node->read_state(_opts.timeout).get();
+            std::ignore = node->read_barrier(_opts.timeout).get();
             out.index = static_cast<std::uint64_t>(node->last_applied_index());
             out.result = reply_type::status::ok;
         } catch (const std::exception&) {
@@ -525,7 +525,7 @@ private:
             }
             if (node->is_leader()) {
                 try {
-                    std::ignore = node->read_state(remaining(deadline)).get();
+                    std::ignore = node->read_barrier(remaining(deadline)).get();
                     return;
                 } catch (const std::exception&) {
                     if (node->is_leader()) {

@@ -127,6 +127,27 @@ private:
 using sink_t = kh::StripeGroupSink<log_entry_t>;
 using engine_t = kythira::append_sink_persistence<shared_engine, sink_t>;
 
+// kh::StripeGroupStateMachine that counts get_state() calls, the copy a
+// Raft snapshot or a read_state() makes under the node's mutex. Reads go
+// through RaftLocalGroup's read barrier and must not add to it.
+class counting_state_machine : public kh::StripeGroupStateMachine {
+public:
+    counting_state_machine() = default;
+    counting_state_machine(std::shared_ptr<kh::StripeGroup> group,
+                           std::shared_ptr<std::atomic<std::size_t>> copies)
+        : kh::StripeGroupStateMachine{std::move(group)}, _copies{std::move(copies)} {}
+
+    [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
+        if (_copies) {
+            _copies->fetch_add(1);
+        }
+        return kh::StripeGroupStateMachine::get_state();
+    }
+
+private:
+    std::shared_ptr<std::atomic<std::size_t>> _copies;
+};
+
 template<typename NodeId, typename Address> class preset_peer_discovery {
 public:
     using node_id_type = NodeId;
@@ -165,7 +186,7 @@ struct group_types {
     using logger_type = kythira::console_logger;
     using metrics_type = kythira::noop_metrics;
     using membership_manager_type = kythira::default_membership_manager<node_id_type>;
-    using state_machine_type = kh::StripeGroupStateMachine;
+    using state_machine_type = counting_state_machine;
     using configuration_type = kythira::raft_configuration;
 
     using log_entry_type = kythira::log_entry<term_id_type, log_index_type>;
@@ -233,6 +254,9 @@ struct member {
     kh::MemFileLayer files;  // the drive, kept across restarts
     std::shared_ptr<shared_store> log = std::make_shared<shared_store>();
     std::shared_ptr<kh::StripeGroup> group;
+    // get_state() calls on this member's node, across restarts.
+    std::shared_ptr<std::atomic<std::size_t>> state_copies =
+        std::make_shared<std::atomic<std::size_t>>(0);
 };
 
 struct cluster {
@@ -310,7 +334,7 @@ struct cluster {
             .logger = kythira::console_logger{kythira::log_level::error},
             .metrics = group_types::metrics_type{},
             .membership = group_types::membership_manager_type{},
-            .state_machine = kh::StripeGroupStateMachine{m.group},
+            .state_machine = counting_state_machine{m.group, m.state_copies},
             .config = configured(),
             .self_address = name(id),
             .peer_discovery = preset_peer_discovery<std::uint64_t, std::string>{},
