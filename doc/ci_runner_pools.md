@@ -124,4 +124,5 @@ Fork pull requests are never placed on bit63.
    `runs-on: ${{ fromJSON(needs.<job>.outputs.runners || '{}')['<name>'] || <usual expression> }}`.
 3. Pin to bit63, with the action's `pin-self-hosted` input, any job that needs
    the LAN or more memory or disk than a hosted runner has. ci.yml pins
-   Coverage this way: its instrumented Debug build fills a hosted disk.
+   Coverage (its instrumented Debug build fills a hosted disk) and the
+   stdexec full suite (its build loses hosted runners) this way.
