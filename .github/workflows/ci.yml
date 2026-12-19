@@ -116,6 +116,12 @@ jobs:
             bt-clang++-18 bt-g++-14
             ${{ github.base_ref == 'main' && 'future-stdexec future-boost coverage tsan no-folly gcp-sdk ion config-variants alt-coap dns-discovery packer tidy-0 tidy-1 tidy-2 tidy-3 tidy-4 tidy-5 tidy-dns tidy-gcp tidy-ion tidy-rocksdb tidy-no-cloud' || '' }}
             kconfig workflow-input-limits aws-ci-policies docs
+          # Coverage's Debug + instrumented build no longer fits a hosted
+          # runner's disk: it died with "No space left on device" ~10-14
+          # min into Build on 4 hosted runs on 2026-12-19, including one
+          # after #1258 moved the build dir to the roomier disk. bit63 has
+          # room (850 GB free) and passes it on main.
+          pin-self-hosted: coverage
           default-runner: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
           vars: ${{ toJSON(vars) }}
   # ── Build and test ──────────────────────────────────────────────────────────
