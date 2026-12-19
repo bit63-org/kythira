@@ -1644,6 +1644,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         }
     };
     const auto refuse = [&](std::uint16_t slot, const std::string& why) {
+        {
+            // A takeover may have marked it to send missing keys on;
+            // the member keeps the slot, so it serves them again.
+            std::lock_guard exports(_member_exports_mutex);
+            _member_exports.erase(slot);
+        }
         std::lock_guard lock(st._mutex);
         redis_bus_set_slot(st._export_refused, slot, true);
         st._export_error = "slot " + std::to_string(slot) + ": " + why;
@@ -2209,6 +2215,36 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
         std::lock_guard lock(_member_views_mutex);
         _member_views[self_id] = std::move(view);
     };
+    // Taking over mid-export: the previous holder may already have moved
+    // some keys of the step it was on to the Redis node (which still has
+    // the slots IMPORTING), so until this holder's export carries on, a
+    // key missing here is sent there with -ASK, never created here. The
+    // step is the one the export routine resumes with (the first slots
+    // left that the member owns).
+    if (auto slots_it = job._options.find(std::string(redis_member_option::export_slots)),
+        to_it = job._options.find(std::string(redis_member_option::export_to));
+        slots_it != job._options.end() && to_it != job._options.end()) {
+        auto step_it = job._options.find(std::string(redis_member_option::export_step));
+        const auto step = std::max<std::uint64_t>(
+            redis_member_step(step_it == job._options.end() ? "1" : step_it->second), 1);
+        const auto pending = redis_member_slots_parse(slots_it->second);
+        const auto view =
+            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); });
+        const auto owned = svc.with_member([](redis_cluster_member& m) { return m.slots(); });
+        for (const auto& n : view._nodes) {
+            if (!pending || n._id != to_it->second || n._ip.empty()) {
+                continue;
+            }
+            std::lock_guard lock(_member_exports_mutex);
+            std::uint64_t marked = 0;
+            for (std::uint16_t slot = 0; slot < redis_bus_slots && marked < step; ++slot) {
+                if (redis_bus_slot_owned(*pending, slot) && redis_bus_slot_owned(owned, slot)) {
+                    _member_exports[slot]._ask = n._ip + ":" + std::to_string(n._port);
+                    ++marked;
+                }
+            }
+        }
+    }
     publish_view();
     bool hand_back = false;
     std::thread importer;

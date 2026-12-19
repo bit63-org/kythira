@@ -241,6 +241,12 @@ four times a lease). Slots the member's view gives nobody are never claimed
 outright: a Redis node (a primary when there is one) is asked, the node it
 names answers for itself, and a slot the cluster already gives the member
 is taken back under a new epoch (its keys came over before the claim).
+A takeover in the middle of an export also routes the step the export
+resumes with (the first slots left that the member owns) as exporting
+before it serves anything: the dead holder may already have moved some
+of its keys to the Redis node, which still has the slots `IMPORTING`, so
+a key missing here is sent there with `-ASK` rather than created afresh
+in Kythira.
 
 During an export a command on a key whose batch is moving waits for the
 batch (up to 2 s, then `-TRYAGAIN`), as a Redis node's clients wait out
