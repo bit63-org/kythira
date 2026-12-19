@@ -1466,7 +1466,9 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         }
         return handle_dump(s, cmd);
     }
-    if (upper == "RESTORE") {
+    // RESTORE-ASKING is what a Redis node's MIGRATE sends to a slot's
+    // importing node (task 14): the same restore.
+    if (upper == "RESTORE" || upper == "RESTORE-ASKING") {
         if (auto e = arity(4, std::numeric_limits<std::size_t>::max())) {
             return *e;
         }

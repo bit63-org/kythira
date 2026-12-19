@@ -174,3 +174,24 @@ BOOST_AUTO_TEST_CASE(flags_follow_redis_order) {
     BOOST_TEST(redis_member_view_flags(redis_bus_node_flag::replica |
                                        redis_bus_node_flag::nofailover) == "slave,nofailover");
 }
+
+BOOST_AUTO_TEST_CASE(an_importing_slot_is_served_only_after_asking) {
+    auto m = cluster();
+    m.set_importing(100, id('a'));
+    const auto v = redis_member_view_of(m);
+    BOOST_TEST(v.redirect(100).value_or("") == "MOVED 100 10.0.0.1:7001");
+    BOOST_TEST(!v.redirect(100, true).has_value());
+    BOOST_TEST(v.redirect(101, true).value_or("") == "MOVED 101 10.0.0.1:7001");
+    const auto text = redis_member_view_nodes_text(v);
+    BOOST_TEST(text.find(" [100-<-" + std::string(40, 'a') + "]\n") != std::string::npos);
+    BOOST_TEST(redis_parse_cluster_nodes(text).has_value());
+
+    // The end of the import: the slot is the member's under a new epoch.
+    const auto before = m.config_epoch();
+    const auto epoch = m.finish_import(100);
+    BOOST_TEST(epoch > before);
+    BOOST_TEST(m.importing().empty());
+    const auto after = redis_member_view_of(m);
+    BOOST_TEST(!after.redirect(100).has_value());
+    BOOST_TEST(after._importing.empty());
+}

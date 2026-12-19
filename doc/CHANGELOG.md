@@ -21,8 +21,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `SHARDS`, `INFO`, `MYID` and `MYSHARDID` show the Redis Cluster as the
   member sees it, and a key in a slot a Redis node owns gets `-MOVED` to
   that node (`-CLUSTERDOWN` when nobody owns it, `-CROSSSLOT` across
-  slots). Members do not own slots yet: moving them is the next task
-  (`.kiro/specs/redis-migration-tooling/` tasks 12-13).
+  slots). `KYTHIRA.CLUSTER IMPORT <slots>` moves slots from the Redis
+  nodes into a member one at a time with `MIGRATE`, so clients follow
+  `-ASK` during the move and `-MOVED` after it; the gateway accepts the
+  `RESTORE-ASKING` that `MIGRATE` sends. Moving slots back out is next
+  (`.kiro/specs/redis-migration-tooling/` tasks 12-14).
 
 ### What Changed (December 17, 2026)
 

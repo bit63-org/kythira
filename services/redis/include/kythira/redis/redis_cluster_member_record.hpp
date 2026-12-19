@@ -59,6 +59,18 @@ inline constexpr std::string_view last_vote_epoch = "last-vote-epoch";
 inline constexpr std::string_view slots = "slots";
 inline constexpr std::string_view peers = "peers";
 inline constexpr std::string_view address = "address";  ///< the holder's `ip:port@bus`
+/// Slot imports (task 14): the slots still to import, keys per `MIGRATE`,
+/// keys per second (0: no limit), the Kythira user the Redis node's
+/// `MIGRATE` authenticates as and where its password is (an environment
+/// variable or a file in the migration directory: never the password), and
+/// the last error.
+inline constexpr std::string_view import_slots = "import";
+inline constexpr std::string_view import_batch = "import-batch";
+inline constexpr std::string_view import_rate = "import-rate";
+inline constexpr std::string_view import_user = "import-user";
+inline constexpr std::string_view import_password_env = "import-password-env";
+inline constexpr std::string_view import_password_file = "import-password-file";
+inline constexpr std::string_view import_error = "import-error";
 }  // namespace redis_member_option
 
 /// The member's lease: a third of the node timeout, within 1-10 s, so a

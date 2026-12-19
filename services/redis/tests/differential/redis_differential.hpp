@@ -538,6 +538,8 @@ inline auto excluded_commands() -> const std::map<std::string, std::string, std:
         {"KYTHIRA.MIGRATE", "Kythira only; migration job controls"},
         {"KYTHIRA.RDB", "Kythira only; RDB file import and export jobs"},
         {"KYTHIRA.CLUSTER", "Kythira only; joins a Redis Cluster as a member"},
+        {"RESTORE-ASKING",
+         "cluster-internal: a Redis node's MIGRATE sends it to an importing node"},
         // Phase 2 commands (tasks 24, 26, 28 and 29) shipped after this phase 1
         // generator; their own suites compare them with Redis.
         {"BLPOP", "phase 2 blocking pop; timing-dependent, checked by the blocking tests"},

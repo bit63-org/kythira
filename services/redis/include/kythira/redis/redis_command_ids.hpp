@@ -185,9 +185,10 @@ enum class redis_command_id : std::uint16_t {
     replconf = 211,
     wait = 212,
     kythira_cluster = 213,
+    restore_asking = 214,
 };
 
-inline constexpr std::array<redis_command_info, 162> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 163> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -305,6 +306,7 @@ inline constexpr std::array<redis_command_info, 162> k_redis_commands{{
     {"REPLICAOF", 206, -3, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "5.0.0", 0, ""},
     {"RESET", 16, 1, redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale | redis_command_flag::fast | redis_command_flag::no_auth | redis_command_flag::allow_busy, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "connection", "6.2.0", 0, ""},
     {"RESTORE", 201, -4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow | redis_acl_category::dangerous, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "generic", "2.6.0", 43, ""},
+    {"RESTORE-ASKING", 214, -4, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::slow | redis_acl_category::dangerous, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "server", "3.0.0", 0, ""},
     {"ROLE", 208, 1, redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale | redis_command_flag::fast, redis_acl_category::admin | redis_acl_category::fast | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "server", "2.8.12", 0, ""},
     {"RPOP", 95, -2, redis_command_flag::write | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::list | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "list", "1.0.0", 9, ""},
     {"RPOPLPUSH", 105, 3, redis_command_flag::write | redis_command_flag::denyoom, redis_acl_category::write | redis_acl_category::list | redis_acl_category::slow, 1, 2, 1, redis_command_path::multi_key, redis_command_status::shipped, "list", "1.2.0", 9, ""},

@@ -1525,6 +1525,18 @@ commands:
     status: shipped
     task: 0
 
+  - name: RESTORE-ASKING
+    id: 214
+    group: server
+    since: 3.0.0
+    arity: -4
+    flags: [write, denyoom]
+    acl: [keyspace, write, slow, dangerous]
+    keys: [1, 1, 1]
+    path: W
+    status: shipped
+    task: 0
+
 # Commands removed after their id was issued: `- name: X` and `id: N` only.
   - name: KYTHIRA.CATALOG
     id: 119

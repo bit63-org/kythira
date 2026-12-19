@@ -151,6 +151,8 @@ enum class redis_read_consistency : std::uint8_t {
 
 /// The cluster as a Kythira member sees it (redis_cluster_member_view.hpp).
 struct redis_member_view;
+/// A member's slot imports in progress (redis_front_end_cluster_member_impl.hpp).
+struct redis_member_import_state;
 
 /// Everything the daemon's `from_env()` fills in (design Component 9).
 struct redis_gateway_config {
@@ -1349,6 +1351,13 @@ protected:
     /// of the member with the smallest node id, or none when no member
     /// runs here. `CLUSTER` answers and `-MOVED` come from it.
     [[nodiscard]] auto cluster_member_view() const -> std::shared_ptr<const redis_member_view>;
+    /// Whether a member running here is importing `slot` (task 14).
+    [[nodiscard]] auto cluster_member_importing(std::uint16_t slot) const -> bool;
+    /// `KYTHIRA.CLUSTER IMPORT` (task 14): ask a member to import slots.
+    auto cluster_import(session& s, const resp_command& cmd) -> std::string;
+    /// One member's slot imports, on a thread of the member's worker.
+    auto run_member_import(const redis_migration_job& job, redis_member_import_state& state)
+        -> void;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -2244,7 +2253,7 @@ private:
     /// The same for a gateway running a Kythira member (task 13c), from
     /// the member's view.
     auto member_redirect(session& s, std::string_view upper, const resp_command& cmd,
-                         const redis_member_view& view) -> std::optional<std::string>;
+                         const redis_member_view& view, bool asking) -> std::optional<std::string>;
     /// A `CLUSTER` subcommand answered from a member's view; none for one
     /// the view does not answer.
     auto member_cluster(session& s, std::string_view sub, const redis_member_view& v)
