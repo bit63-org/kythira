@@ -631,4 +631,22 @@ private:
     std::uint64_t _start;
 };
 
+/// Each library's code from `FUNCTION LIST WITHCODE` (RESP2: a flat
+/// name/value array per library). Copies carry libraries this way, not by
+/// `FUNCTION DUMP`, whose payload differs between Redis and Kythira.
+[[nodiscard]] inline auto redis_library_codes(const redis_reply& list) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if (list.is_error() || list._kind != redis_reply_kind::array) {
+        return out;
+    }
+    for (const auto& lib : list._elements) {
+        for (std::size_t i = 0; i + 1 < lib._elements.size(); i += 2) {
+            if (lib._elements[i]._text == "library_code") {
+                out.push_back(lib._elements[i + 1]._text);
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace kythira
