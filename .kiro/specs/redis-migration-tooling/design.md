@@ -236,6 +236,7 @@ not code, is the reference.
 | M3 | Exports without the snapshot build are consistent per group, not across groups |
 | M4 | A Kythira member is a primary with no replicas; Kythira keeps it available internally instead |
 | M5 | Bulk copy without keyspace notifications needs writes stopped for an exact final state |
+| M6 | A slot export without the snapshot build deletes a moved batch without `WATCH`; a write that passed the in-flight check but takes longer than the 100 ms grace to apply can be lost |
 
 ## Testing strategy
 
