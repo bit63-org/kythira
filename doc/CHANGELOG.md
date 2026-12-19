@@ -39,8 +39,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `-ASK` during the move and `-MOVED` after it; the gateway accepts the
   `RESTORE-ASKING` that `MIGRATE` sends. `KYTHIRA.CLUSTER EXPORT <slots>
   TO <node id>` moves them back to a Redis primary the same way, with
-  Kythira routing `-ASK`/`-TRYAGAIN` during the move
-  (`.kiro/specs/redis-migration-tooling/` tasks 12-14).
+  Kythira routing `-ASK`/`-TRYAGAIN` during the move. `STEP n` moves `n`
+  slots together, so a whole cluster moves in seconds (about a minute on
+  Valkey), and an import keeps emptied Redis primaries from turning into
+  replicas of the member (`.kiro/specs/redis-migration-tooling/` tasks
+  12-15).
 
 ### What Changed (December 17, 2026)
 
