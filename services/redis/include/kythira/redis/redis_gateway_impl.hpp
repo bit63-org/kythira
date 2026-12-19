@@ -2500,6 +2500,9 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
                                                             const resp_command& cmd)
     -> std::optional<std::string> {
     const bool asking = std::exchange(s._cluster_asking, false);
+    if (auto view = this->cluster_member_view(); view && !s._internal) {
+        return member_redirect(s, upper, cmd, *view);
+    }
     if (!_config._cluster_compat_mode || !_config._cluster_redirects || s._internal ||
         s._in_multi || asking || this->data().keyspace() == redis_keyspace::ordered) {
         return std::nullopt;
@@ -2537,10 +2540,122 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
     return s._writer.error("MOVED " + std::to_string(**slot) + " " + *address);
 }
 
+/// Task 13c: while a Kythira member runs here, this gateway is that
+/// member to its clients (Requirement 15.1). A key whose slot a Kythira
+/// member owns is served (every gateway serves every member's slots); a
+/// slot a Redis node owns is `-MOVED` there and an unowned one is
+/// `-CLUSTERDOWN`, as a Redis node answers. Keys in more than one slot are
+/// `-CROSSSLOT`. Inside MULTI the error marks the transaction failed, so
+/// `EXEC` answers `EXECABORT` as Redis's does. `ASKING` changes nothing
+/// until slot moves (task 14) put a slot in `IMPORTING` here.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::string_view upper,
+                                                           const resp_command& cmd,
+                                                           const redis_member_view& view)
+    -> std::optional<std::string> {
+    const auto* info = find_redis_command(upper);
+    if (info == nullptr || info->status != redis_command_status::shipped) {
+        return std::nullopt;
+    }
+    const auto keys = redis_cluster::command_keys(*info, cmd._argv);
+    if (keys.empty()) {
+        return std::nullopt;
+    }
+    const auto slot = redis_cluster::common_slot(keys);
+    std::optional<std::string> error;
+    if (!slot || !*slot) {
+        error = "CROSSSLOT Keys in request don't hash to the same slot";
+    } else {
+        error = view.redirect(static_cast<std::uint16_t>(**slot));
+    }
+    if (!error) {
+        return std::nullopt;
+    }
+    if (s._in_multi) {
+        s._multi_failed = true;
+    }
+    return s._writer.error(*error);
+}
+
+/// `CLUSTER` from a member's view (task 13c): the topology subcommands
+/// answer what the member sees; the slot-content ones are Kythira's own;
+/// the ones that change Redis's topology are refused, since `KYTHIRA.CLUSTER`
+/// drives the member.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::member_cluster(session& s, std::string_view sub,
+                                                          const redis_member_view& v)
+    -> std::optional<std::string> {
+    const auto& w = s._writer;
+    if (sub == "MYID") {
+        return w.bulk(v._self);
+    }
+    if (sub == "MYSHARDID") {
+        return w.bulk(v._shard_id);
+    }
+    if (sub == "INFO") {
+        return w.bulk(redis_member_view_info_text(v));
+    }
+    if (sub == "NODES") {
+        return w.bulk(redis_member_view_nodes_text(v));
+    }
+    const auto node_entry = [&](const redis_member_view_node& n) {
+        std::vector<std::string> meta;
+        if (!n._hostname.empty()) {
+            meta = {w.bulk("hostname"), w.bulk(n._hostname)};
+        }
+        return w.array({w.bulk(n._ip), w.integer(static_cast<std::int64_t>(n._port)), w.bulk(n._id),
+                        w.array(meta)});
+    };
+    if (sub == "SLOTS") {
+        std::vector<std::string> out;
+        for (const auto& row : redis_member_view_slots(v)) {
+            std::vector<std::string> r{w.integer(row._first), w.integer(row._last)};
+            for (auto i : row._nodes) {
+                r.push_back(node_entry(v._nodes[i]));
+            }
+            out.push_back(w.array(r));
+        }
+        return w.array(out);
+    }
+    if (sub == "SHARDS") {
+        std::vector<std::string> out;
+        for (const auto& shard : redis_member_view_shards(v)) {
+            std::vector<std::string> slots;
+            for (const auto& [first, last] : v._nodes[shard.front()]._ranges) {
+                slots.push_back(w.integer(first));
+                slots.push_back(w.integer(last));
+            }
+            std::vector<std::string> nodes;
+            for (auto i : shard) {
+                const auto& n = v._nodes[i];
+                std::vector<std::pair<std::string, std::string>> f{
+                    {"id", w.bulk(n._id)},
+                    {"port", w.integer(static_cast<std::int64_t>(n._port))},
+                    {"ip", w.bulk(n._ip)},
+                    {"endpoint", w.bulk(n._ip)}};
+                if (!n._hostname.empty()) {
+                    f.emplace_back("hostname", w.bulk(n._hostname));
+                }
+                f.emplace_back("role", w.bulk(n.is_primary() ? "master" : "replica"));
+                f.emplace_back("replication-offset",
+                               w.integer(static_cast<std::int64_t>(n._offset)));
+                f.emplace_back("health", w.bulk(redis_member_view_health(n)));
+                nodes.push_back(w.map(f));
+            }
+            const std::vector<std::pair<std::string, std::string>> f{{"slots", w.array(slots)},
+                                                                     {"nodes", w.array(nodes)}};
+            out.push_back(w.map(f));
+        }
+        return w.array(out);
+    }
+    return std::nullopt;
+}
+
 template<typename Host, typename Logger, typename Metrics>
 auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::string_view upper,
                                                           const resp_command& cmd) -> std::string {
-    if (!_config._cluster_compat_mode) {
+    const auto view = this->cluster_member_view();
+    if (!_config._cluster_compat_mode && !view) {
         return s._writer.error(std::string(redis_cluster::k_disabled_error));
     }
     if (auto e = this->authorize(s, upper, {})) {
@@ -2568,6 +2683,11 @@ auto redis_gateway<Host, Logger, Metrics>::handle_cluster(session& s, std::strin
         return wrong();
     }
     const auto sub = resp_to_upper(a[1]);
+    if (view && a.size() == 2) {
+        if (auto answer = member_cluster(s, sub, *view)) {
+            return *answer;
+        }
+    }
     if (sub == "HELP" && a.size() == 2) {
         std::vector<std::string> lines;
         for (const char* line :
