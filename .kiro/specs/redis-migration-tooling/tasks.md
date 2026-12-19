@@ -304,6 +304,22 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     during moves and gossip; Redis failover while members vote; Kythira
     layer split/merge while members own slots; Docker and rootless Podman
   - _Requirements: 15.10_
+  - 15a (2026-12-19): moving every slot one at a time took over an
+    hour, so `IMPORT` and `EXPORT` take `STEP n` (1-1024 slots of one
+    Redis node per step, every `SETSLOT` round pipelined, one config
+    epoch), node connections keep a deadline per exchange, and an export
+    walks the ordered keyspace once per step (not once per slot) and
+    batches keys across the step's slots. Found on the way: a Redis
+    primary emptied by an import made itself a replica of the member
+    (NOAUTH loops, and EXPORT then had no primary to go to); an import now
+    sets `cluster-allow-replica-migration no` on every node and never
+    empties a primary into a member that owns nothing (design "Slot
+    moves"). `redis_catalog_test` `cluster_member_moves_every_slot_in_steps`
+    moved all 16384 slots with 400 keys in and back with `STEP 512` on
+    Redis 7.2 and 8.4 (import 3-5 s) and Valkey 8.1 and 9.0 (49-67 s:
+    Valkey waits for replicas on each `SETSLOT`) on 2026-12-19. Left (15b
+    onward): the container scenario with cluster clients, kills, failover
+    and layer changes on every pinned version.
 
 - [ ] 16. Phase B documentation and defaults
   - Membership guide with the version table and its upgrade rule;
