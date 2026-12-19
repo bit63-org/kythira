@@ -71,6 +71,13 @@ inline constexpr std::string_view import_user = "import-user";
 inline constexpr std::string_view import_password_env = "import-password-env";
 inline constexpr std::string_view import_password_file = "import-password-file";
 inline constexpr std::string_view import_error = "import-error";
+/// Slot exports (task 14b): the slots still to give to `export-to` (a
+/// Redis primary's node id), keys per batch, keys per second, last error.
+inline constexpr std::string_view export_slots = "export";
+inline constexpr std::string_view export_to = "export-to";
+inline constexpr std::string_view export_batch = "export-batch";
+inline constexpr std::string_view export_rate = "export-rate";
+inline constexpr std::string_view export_error = "export-error";
 }  // namespace redis_member_option
 
 /// The member's lease: a third of the node timeout, within 1-10 s, so a
