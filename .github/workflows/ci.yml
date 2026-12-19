@@ -121,7 +121,13 @@ jobs:
           # min into Build on 4 hosted runs on 2026-12-19, including one
           # after #1258 moved the build dir to the roomier disk. bit63 has
           # room (850 GB free) and passes it on main.
-          pin-self-hosted: coverage
+          # The stdexec full suite likewise loses hosted runners: on
+          # 2026-12-19 (#1250, jobs 155858234699 and 155896323553) the
+          # runner "lost communication" 1-2 h into Build both times, with
+          # no tests run, while the same leg passed on bit63. It had
+          # already exceeded its 300-minute limit on hosted when cold
+          # (2026-12-05).
+          pin-self-hosted: coverage future-stdexec
           default-runner: ${{ (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
           vars: ${{ toJSON(vars) }}
   # ── Build and test ──────────────────────────────────────────────────────────
