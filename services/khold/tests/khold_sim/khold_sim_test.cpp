@@ -80,6 +80,13 @@ BOOST_AUTO_TEST_CASE(a_quiet_run_is_linearizable, *boost::unit_test::timeout(120
     BOOST_TEST_MESSAGE("quiet: " << out.ops << " ops, " << out.acked_writes << " writes acked");
     BOOST_CHECK_GT(out.acked_writes, 20U);
     BOOST_CHECK_GT(out.ok_reads, 10U);
+    // Every read took a read barrier, which copies no group state under
+    // the node's mutex; a quiet run takes no snapshot either.
+    std::size_t copies = 0;
+    for (const auto& m : w.cluster().members) {
+        copies += m.state_copies->load();
+    }
+    BOOST_CHECK_EQUAL(copies, 0U);
 }
 
 // Design "Failure cases", the rows this stage of khold can run.
