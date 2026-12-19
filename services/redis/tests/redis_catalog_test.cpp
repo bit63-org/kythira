@@ -730,6 +730,54 @@ BOOST_AUTO_TEST_CASE(cluster_members_join_move_between_gateways_and_leave,
     };
     BOOST_REQUIRE_MESSAGE(c.await([&] { return on_gateways({1}); }, 30s),
                           nodes[0]->call({"CLUSTER", "NODES"}));
+    // Task 13c: gateway 1 is its members to its clients. CLUSTER answers
+    // what they see (the six nodes and both members), and a key in a slot
+    // a Redis node owns is MOVED where that node would send it.
+    BOOST_TEST(one->call({"INFO", "cluster"}).find("cluster_enabled:1") != std::string::npos);
+    const auto myid = one->call({"CLUSTER", "MYID"});
+    BOOST_TEST((myid == "$40\r\n" + members[0] + "\r\n" || myid == "$40\r\n" + members[1] + "\r\n"),
+               myid);
+    BOOST_REQUIRE_MESSAGE(c.await(
+                              [&] {
+                                  const auto text = one->call({"CLUSTER", "NODES"});
+                                  for (const auto& id : ids) {
+                                      if (text.find(id + " 127.0.0.1:") == std::string::npos) {
+                                          return false;
+                                      }
+                                  }
+                                  for (const auto& m : members) {
+                                      if (text.find(m + " ") == std::string::npos) {
+                                          return false;
+                                      }
+                                  }
+                                  return text.find("myself,master") != std::string::npos &&
+                                         text.find("handshake") == std::string::npos;
+                              },
+                              10s),
+                          one->call({"CLUSTER", "NODES"}));
+    BOOST_TEST(one->call({"CLUSTER", "INFO"}).find("cluster_state:ok") != std::string::npos);
+    BOOST_TEST(one->call({"CLUSTER", "SLOTS"}).starts_with("*3\r\n"));   // three primaries
+    BOOST_TEST(one->call({"CLUSTER", "SHARDS"}).starts_with("*5\r\n"));  // and two members
+    for (const std::string key : {"alpha", "beta", "gamma{x}"}) {
+        // Where a Redis node sends the key: MOVED from a node that does not
+        // own it, else that node's own address.
+        std::string expected;
+        for (std::size_t i = 0; i < nodes.size() && expected.empty(); ++i) {
+            const auto r = nodes[i]->call({"GET", key});
+            if (r.starts_with("-MOVED ")) {
+                expected = r;
+            }
+        }
+        BOOST_REQUIRE(!expected.empty());
+        while (expected.ends_with('\n') || expected.ends_with('\r')) {
+            expected.pop_back();
+        }
+        BOOST_TEST(one->call({"GET", key}) == expected + "\r\n");
+        BOOST_TEST(one->call({"SET", key, "v"}) == expected + "\r\n");
+    }
+    BOOST_TEST(one->call({"MSET", "alpha", "1", "beta", "2"}).starts_with("-CROSSSLOT"));
+    BOOST_TEST(one->call({"PING"}) == "+PONG\r\n");
+
     auto three = admin(c, 3);
     const auto listed = three->call({"KYTHIRA.CLUSTER", "MEMBERS"});
     BOOST_TEST(listed.starts_with("*2\r\n"), listed);

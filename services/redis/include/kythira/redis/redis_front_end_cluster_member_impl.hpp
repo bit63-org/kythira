@@ -27,6 +27,7 @@
 
 #include <kythira/redis/redis_cluster_member_record.hpp>
 #include <kythira/redis/redis_cluster_member_service.hpp>
+#include <kythira/redis/redis_cluster_member_view.hpp>
 
 #include <netdb.h>
 
@@ -475,6 +476,13 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_leave(session& s) -> std::s
     return s._writer.integer(forgotten);
 }
 
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::cluster_member_view() const
+    -> std::shared_ptr<const redis_member_view> {
+    std::lock_guard lock(_member_views_mutex);
+    return _member_views.empty() ? nullptr : _member_views.begin()->second;
+}
+
 /// One member on this gateway: the bus from the member's record, its state
 /// written back every second (renewing the lease), until `LEAVE` cancels
 /// the job, the lease is lost to another gateway, or the front end stops
@@ -667,9 +675,20 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
                  {"node", job._options[std::string(redis_member_option::node_id)]},
                  {"address", address},
                  {"lease-epoch", std::to_string(epoch)}});
+    // Clients read the cluster from the member's latest view (task 13c),
+    // published every tick and withdrawn before the bus stops.
+    const auto self_id = job._options[std::string(redis_member_option::node_id)];
+    const auto publish_view = [&] {
+        auto view = std::make_shared<const redis_member_view>(
+            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
+        std::lock_guard lock(_member_views_mutex);
+        _member_views[self_id] = std::move(view);
+    };
+    publish_view();
     bool hand_back = false;
     for (int tick = 0;; ++tick) {
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        publish_view();
         if (_migration_stopping.load() || !_running.load()) {
             hand_back = true;
             break;
@@ -695,7 +714,11 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
         }
     }
     // The bus first: whatever the catalog does next, this gateway no
-    // longer speaks for the member.
+    // longer speaks for the member, nor answers clients for it.
+    {
+        std::lock_guard lock(_member_views_mutex);
+        _member_views.erase(self_id);
+    }
     svc.stop();
     {
         std::lock_guard lock(r->_mutex);

@@ -158,6 +158,10 @@ endforeach()
 # CLUSTER NODES reader JOIN and LEAVE use.
 kythira_redis_test(redis_cluster_member_record_unit_test redis_cluster_member_record_unit_test.cpp)
 set_tests_properties(redis_cluster_member_record_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Task 13c: the cluster a member shows its gateway's clients (CLUSTER
+# NODES/SLOTS/SHARDS/INFO and -MOVED).
+kythira_redis_test(redis_cluster_member_view_unit_test redis_cluster_member_view_unit_test.cpp)
+set_tests_properties(redis_cluster_member_view_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 # Task 13 (phase B): a member's bus rules frame by frame, and (with
 # KYTHIRA_REDIS_SERVER naming a redis-server or valkey-server) a member
 # service joining, voting in and leaving a real six-node cluster.
