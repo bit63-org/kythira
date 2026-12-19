@@ -105,12 +105,21 @@ writes, so that the final pass and the verify see a still dataset.
 - **ElastiCache and MemoryDB:** `CLIENT PAUSE` is available; it applies to
   the node it is sent to, so send it to every primary of a cluster-mode
   cache.
-- **Kythira:** there is no `CLIENT PAUSE` yet. Stop writes by taking the
-  write commands from the application's users (`ACL SETUSER app -@write`,
-  which every gateway applies at once with the replicated ACL, and
-  `+@write` to undo it), or by stopping the application's writers. A
-  cluster that is a replica (`REPLICAOF` active) already refuses client
-  writes.
+- **Kythira:** `CLIENT PAUSE <ms> [WRITE|ALL]` and `CLIENT UNPAUSE` act
+  on the whole cluster, not one gateway: the pause is a catalog record
+  (deadline and mode) that every gateway applies before the command
+  answers `OK`, so clients are held whichever gateway they use. Held
+  commands wait unanswered, as in Redis, and run when the pause ends;
+  `WRITE` holds writes, `EVAL`/`EVALSHA`/`FCALL`, `PUBLISH`, `PFCOUNT`,
+  `WAIT` and an `EXEC` whose queue writes, and lets reads, `PING` and
+  replication (`SYNC`/`PSYNC`/`REPLCONF`) through. `UNPAUSE` on any
+  gateway lifts it within about 50 ms. The deadline is wall-clock time
+  in the record, so the pause ends on time even if the gateway that set
+  it dies (keep the gateways' clocks in sync: a gateway whose clock is
+  ahead releases early). Migration jobs and gateway-to-gateway traffic
+  are never held. A pause needs the catalog (format level 4); `CLIENT
+  PAUSE` needs `@admin` (`ops`-style users). A cluster that is a replica
+  (`REPLICAOF` active) already refuses client writes.
 
 ## Runbooks
 
@@ -230,7 +239,8 @@ lost, so stop writes for the export, as for the import.
    acknowledged.
 4. Verify while it runs: `kythira-redis-migrate verify FROM <kythira> TO
    <target> SAMPLE 10000` (Kythira is the reference).
-5. Cut-over: stop writes on Kythira (*Stopping writes*); `WAIT 1 <ms>`
+5. Cut-over: `CLIENT PAUSE <ms> WRITE` on any Kythira front end (*Stopping
+   writes*); `WAIT 1 <ms>`
    until it returns 1; `kythira-redis-migrate verify ... FULL`; `REPLICAOF
    NO ONE` on the target; repoint the clients.
 
@@ -248,7 +258,8 @@ front end (*Into Kythira by replication*), after `FLUSHALL` on Kythira.
 2. `KYTHIRA.MIGRATE TO <endpoint> ... RATE 20000` from a front end, or the
    tool's `copy FROM <kythira> TO <target>`.
 3. Verify under writes with `SAMPLE`.
-4. Cut-over: stop writes on Kythira; run the copy again with
+4. Cut-over: `CLIENT PAUSE <ms> WRITE` on any Kythira front end; run the
+   copy again with
    `ON-CONFLICT replace` (a full second walk); `VERIFY ... FULL`; delete
    on the target the keys the verify names `extra` (deleted on Kythira
    since the first walk); repoint the clients.
