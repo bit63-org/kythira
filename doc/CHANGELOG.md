@@ -24,7 +24,9 @@ current list of outstanding work, see [TODO.md](TODO.md).
   slots). `KYTHIRA.CLUSTER IMPORT <slots>` moves slots from the Redis
   nodes into a member one at a time with `MIGRATE`, so clients follow
   `-ASK` during the move and `-MOVED` after it; the gateway accepts the
-  `RESTORE-ASKING` that `MIGRATE` sends. Moving slots back out is next
+  `RESTORE-ASKING` that `MIGRATE` sends. `KYTHIRA.CLUSTER EXPORT <slots>
+  TO <node id>` moves them back to a Redis primary the same way, with
+  Kythira routing `-ASK`/`-TRYAGAIN` during the move
   (`.kiro/specs/redis-migration-tooling/` tasks 12-14).
 
 ### What Changed (December 17, 2026)
