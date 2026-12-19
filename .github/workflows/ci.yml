@@ -2943,6 +2943,36 @@ jobs:
           sudo apt-get clean || true
           df -h /
 
+      # GitHub-hosted ubuntu-24.04 runners come in two disk layouts. Some
+      # have one 145 GB root (118 GB free after the prune above; Coverage
+      # passed there on 2026-12-18 in 40 min of Build). Others have a much
+      # smaller root plus a separate scratch disk on /mnt, and there the
+      # Debug + instrumented build filled / about 10 minutes into Build
+      # (PR #1250, jobs 155654883376 and 155747775157, "No space left on
+      # device" from the runner agent itself, so no log survived). Put
+      # build-coverage on whichever of the two has more room. A bind mount
+      # rather than a symlink, because `find build-coverage ...` and other
+      # later steps would not descend through a symlinked start point.
+      # bit63 pods size their own volume and are left alone.
+      - name: Put the coverage build on the roomiest disk (GitHub-hosted only)
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h / /mnt 2>/dev/null || true
+          root_free=$(df --output=avail -B1 "$GITHUB_WORKSPACE" | tail -1)
+          mnt_free=0
+          if mountpoint -q /mnt; then
+            mnt_free=$(df --output=avail -B1 /mnt | tail -1)
+          fi
+          if [ "$mnt_free" -gt "$root_free" ]; then
+            sudo mkdir -p /mnt/build-coverage
+            sudo chown "$(id -u):$(id -g)" /mnt/build-coverage
+            mkdir -p build-coverage
+            sudo mount --bind /mnt/build-coverage build-coverage
+            echo "build-coverage is on /mnt (${mnt_free} B free vs ${root_free} B on /)"
+          else
+            echo "build-coverage stays on / (${root_free} B free vs ${mnt_free} B on /mnt)"
+          fi
+
       - name: Install system dependencies
         run: |
           # Drop runner-image apt sources this project never installs from; a
@@ -3124,6 +3154,11 @@ jobs:
 
       - name: Build (Coverage)
         run: cmake --build build-coverage -j$(nproc)
+
+      # So the next disk-space failure shows how close the build came.
+      - name: Disk after the coverage build
+        if: ${{ !cancelled() }}
+        run: df -h / /mnt build-coverage 2>/dev/null || true
 
       # Same check as build-and-test's; see scripts/check-linker.sh.
       - name: Assert binaries were linked by mold
