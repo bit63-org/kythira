@@ -5,6 +5,10 @@
 # stand-alone tool (.kiro/specs/redis-migration-tooling/ task 8,
 # Requirement 11.4). It speaks only RESP, so it needs no Raft stack and
 # no future backend.
+if(NOT KCONFIG_REDIS_MIGRATION)
+    message(STATUS "kythira-redis-migrate: skipped (CONFIG_REDIS_MIGRATION is off)")
+    return()
+endif()
 if(NOT Boost_FOUND OR NOT OpenSSL_FOUND)
     message(STATUS "kythira-redis-migrate: skipped (needs Boost and OpenSSL)")
     return()

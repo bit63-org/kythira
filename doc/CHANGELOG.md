@@ -5,6 +5,14 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 17, 2026)
 
+- **`CONFIG_REDIS_MIGRATION`.** The migration tooling is now a build
+  option, off by default until its path tests pass: without it
+  `redis_gateway_node` answers `KYTHIRA.RDB`, `KYTHIRA.MIGRATE`,
+  `REPLICAOF`/`SLAVEOF`, `SYNC`, `PSYNC` and `REPLCONF` as unknown
+  commands, claims no migration job, refuses `KYTHIRA_REDIS_ROLES=
+  migration`, and `kythira-redis-migrate` is not built. The CI
+  configurations that test the tooling and the container image turn it
+  on (`.kiro/specs/redis-migration-tooling/` task 11a).
 - **Migration path container scenario.** `docker-redis-migration-paths-tests`
   (`services/redis/docker/migration-paths/`, run in the Redis module's
   container job) drives all six paths against Redis 7.2 and Valkey 8 in
