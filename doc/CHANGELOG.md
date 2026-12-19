@@ -16,8 +16,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
   `FAIL`; a gateway that cannot renew the lease stops speaking for the
   member first. `KYTHIRA.CLUSTER LEAVE` makes every node forget the
   members; `MEMBERS` lists them. Built with `CONFIG_REDIS_CLUSTER_MEMBER`
-  (off by default until the membership tests run); members do not own or
-  serve slots yet (`.kiro/specs/redis-migration-tooling/` tasks 12-13).
+  (off by default until the membership tests run). A gateway running a
+  member answers its clients as that member: `CLUSTER NODES`, `SLOTS`,
+  `SHARDS`, `INFO`, `MYID` and `MYSHARDID` show the Redis Cluster as the
+  member sees it, and a key in a slot a Redis node owns gets `-MOVED` to
+  that node (`-CLUSTERDOWN` when nobody owns it, `-CROSSSLOT` across
+  slots). Members do not own slots yet: moving them is the next task
+  (`.kiro/specs/redis-migration-tooling/` tasks 12-13).
 
 ### What Changed (December 17, 2026)
 

@@ -149,6 +149,9 @@ enum class redis_read_consistency : std::uint8_t {
     return std::nullopt;
 }
 
+/// The cluster as a Kythira member sees it (redis_cluster_member_view.hpp).
+struct redis_member_view;
+
 /// Everything the daemon's `from_env()` fills in (design Component 9).
 struct redis_gateway_config {
     /// Plaintext listener, `host:port`. Empty disables it.
@@ -1342,6 +1345,10 @@ protected:
     auto take_member_bus_port() -> std::uint16_t;
     auto give_member_bus_port(std::uint16_t port) -> void;
     [[nodiscard]] auto member_bus_port_free() -> bool;
+    /// The cluster as a member running here sees it (task 13c): the view
+    /// of the member with the smallest node id, or none when no member
+    /// runs here. `CLUSTER` answers and `-MOVED` come from it.
+    [[nodiscard]] auto cluster_member_view() const -> std::shared_ptr<const redis_member_view>;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -1992,6 +1999,10 @@ protected:
     /// The bus ports this gateway's members hold.
     std::mutex _member_ports_mutex;
     std::set<std::uint16_t> _member_bus_ports;
+    /// Each running member's latest view, by node id, refreshed every
+    /// tick of its worker.
+    mutable std::mutex _member_views_mutex;
+    std::map<std::string, std::shared_ptr<const redis_member_view>> _member_views;
     /// Inbound replication (task 5). While a job is active the front end
     /// refuses client writes (`-READONLY`) and does not sweep expired keys:
     /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and
@@ -2229,6 +2240,14 @@ private:
     /// node leads (`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, slot keyspace,
     /// Requirement 34.4); nothing when this gateway should serve it.
     auto cluster_redirect(session& s, std::string_view upper, const resp_command& cmd)
+        -> std::optional<std::string>;
+    /// The same for a gateway running a Kythira member (task 13c), from
+    /// the member's view.
+    auto member_redirect(session& s, std::string_view upper, const resp_command& cmd,
+                         const redis_member_view& view) -> std::optional<std::string>;
+    /// A `CLUSTER` subcommand answered from a member's view; none for one
+    /// the view does not answer.
+    auto member_cluster(session& s, std::string_view sub, const redis_member_view& v)
         -> std::optional<std::string>;
     /// The client address of `node`'s gateway (member id `member`): the
     /// membership directory's, else its forwarding endpoint (its gateway

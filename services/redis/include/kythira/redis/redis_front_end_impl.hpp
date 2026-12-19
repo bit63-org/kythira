@@ -2264,7 +2264,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_info(session& s, const resp_
     if (wanted("cluster", true)) {
         // Cluster clients read this before CLUSTER SLOTS (task 32).
         section("Cluster");
-        out << "cluster_enabled:" << (_config._cluster_compat_mode ? 1 : 0) << "\r\n";
+        // A member running here makes this gateway a cluster node (task 13c).
+        out << "cluster_enabled:"
+            << (_config._cluster_compat_mode || cluster_member_view() != nullptr ? 1 : 0) << "\r\n";
     }
     if (wanted("keyspace", true)) {
         // The whole keyspace, each group read once in key order, as DBSIZE
