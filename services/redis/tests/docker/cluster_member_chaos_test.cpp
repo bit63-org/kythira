@@ -428,6 +428,60 @@ void kill_holder_until(const std::string& why, const std::function<bool()>& done
     }
 }
 
+/// Recreates gateway `g` (kg-1..kg-3) as `roles`, with `front_ends` for a
+/// gateway alone.
+void recreate_gateway(int g, const std::string& roles, const std::string& front_ends) {
+    const auto prefix = "KG" + std::to_string(g) + "_";
+    ::setenv((prefix + "ROLES").c_str(), roles.c_str(), 1);
+    ::setenv((prefix + "FRONT_ENDS").c_str(), front_ends.c_str(), 1);
+    os::checked_exec(os::real_exec,
+                     compose_cmd({"up", "-d", "--force-recreate", "--no-deps", kg(g)}));
+    BOOST_REQUIRE_MESSAGE(await([&] { return kythira_call(g, {"PING"}) == "+PONG\r\n"; }, 120s),
+                          kg(g) << " (" << roles << ") does not answer\n"
+                                << node_logs());
+}
+
+/// Splits the holding gateway into a gateway alone, over the other two
+/// gateways' front ends, until another front end holds the member and the
+/// cluster lists its address; then merges it back.
+void split_and_merge_holder() {
+    const auto h = holder(members_from_any());
+    BOOST_REQUIRE_MESSAGE(h >= 1 && h <= k_kythira, "split: no holder in " << members_from_any());
+    std::string front_ends;
+    for (int g = 1; g <= k_kythira; ++g) {
+        if (g != h) {
+            front_ends += (front_ends.empty() ? "" : ",") + kg(g) + ":6379";
+        }
+    }
+    BOOST_TEST_MESSAGE("split: " << kg(h) << " becomes a gateway over " << front_ends);
+    const fault_window fault;
+    recreate_gateway(h, "gateway", front_ends);
+    BOOST_REQUIRE_MESSAGE(await(
+                              [&] {
+                                  const auto other = holder(members_from_any({h}));
+                                  return other != 0 && other != h &&
+                                         all_see(job_field(members_from_any(), "node-id"), 0,
+                                                 k_slots - 1, true);
+                              },
+                              120s),
+                          "split: no other front end took the member\n"
+                              << members_from_any() << "\n"
+                              << node_logs());
+    BOOST_REQUIRE(await([] { return cluster_ok(); }, 60s));
+    BOOST_REQUIRE_MESSAGE(await(member_address_settled, 60s),
+                          "split: the cluster still lists another address\n"
+                              << members_from_any());
+    // The split gateway sends cluster clients on to the holder.
+    const auto moved = kythira_call(h, {"SET", "{split}", "1"});
+    BOOST_TEST((moved.starts_with("-MOVED ") || moved.starts_with("-TRYAGAIN")), moved);
+    std::this_thread::sleep_for(3s);
+    BOOST_TEST_MESSAGE("merge: " << kg(h) << " takes its front end back");
+    recreate_gateway(h, "gateway,front_end", "");
+    BOOST_REQUIRE(await([] { return cluster_ok(); }, 60s));
+    BOOST_REQUIRE(await(member_address_settled, 60s));
+    std::this_thread::sleep_for(3s);
+}
+
 void run_version(const server& srv) {
     const auto registry = env_or("KYTHIRA_CM_REGISTRY", "docker.io/");
     ::setenv("KYTHIRA_CM_SERVER_IMAGE", (registry + srv._image).c_str(), 1);
@@ -611,6 +665,12 @@ void run_version(const server& srv) {
         }
     }
     BOOST_REQUIRE_GE(primaries.size(), 3U);
+
+    // A layer split and merge while the member owns every slot: the
+    // gateway holding it drops its front end (the member moves to another
+    // gateway's front end, and the split gateway sends cluster clients
+    // there), then takes it back.
+    split_and_merge_holder();
 
     // EXPORT everything back, a third to each primary; the member's
     // gateway dies during the first third.

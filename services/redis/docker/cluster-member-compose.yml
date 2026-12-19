@@ -17,7 +17,8 @@
 #     txn_bank_chaos_test.cpp).
 #   * kg-1..kg-3: Kythira gateways and front ends over kd-1..kd-3, each with
 #     two cluster bus ports, so any of them can hold the member. These are
-#     the nodes the test kills and starts again.
+#     the nodes the test kills and starts again, and splits into a gateway
+#     alone (KGn_ROLES, KGn_FRONT_ENDS) and merges back.
 #   * workload: redis-py RedisCluster and go-redis ClusterClient writers
 #     seeded with the Redis nodes. They follow -MOVED/-ASK into Kythira on
 #     their own.
@@ -149,6 +150,9 @@ services:
     environment:
       <<: [*kythira-env, *gateway-env]
       KYTHIRA_NODE_ID: "4"
+      # The test splits a gateway from its front end and merges it back.
+      KYTHIRA_REDIS_ROLES: "${KG1_ROLES:-gateway,front_end}"
+      KYTHIRA_REDIS_FRONT_ENDS: "${KG1_FRONT_ENDS:-}"
     ports:
       - "127.0.0.1:${KYTHIRA_CM_PORT_1:?set by the test}:6379"
   kg-2:
@@ -157,6 +161,9 @@ services:
     environment:
       <<: [*kythira-env, *gateway-env]
       KYTHIRA_NODE_ID: "5"
+      # The test splits a gateway from its front end and merges it back.
+      KYTHIRA_REDIS_ROLES: "${KG2_ROLES:-gateway,front_end}"
+      KYTHIRA_REDIS_FRONT_ENDS: "${KG2_FRONT_ENDS:-}"
     ports:
       - "127.0.0.1:${KYTHIRA_CM_PORT_2:?set by the test}:6379"
   kg-3:
@@ -165,6 +172,9 @@ services:
     environment:
       <<: [*kythira-env, *gateway-env]
       KYTHIRA_NODE_ID: "6"
+      # The test splits a gateway from its front end and merges it back.
+      KYTHIRA_REDIS_ROLES: "${KG3_ROLES:-gateway,front_end}"
+      KYTHIRA_REDIS_FRONT_ENDS: "${KG3_FRONT_ENDS:-}"
     ports:
       - "127.0.0.1:${KYTHIRA_CM_PORT_3:?set by the test}:6379"
 

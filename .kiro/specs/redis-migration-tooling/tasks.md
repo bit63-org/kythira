@@ -298,7 +298,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     every key, the gateway sends `-MOVED`, the cluster is ok and the
     member can `LEAVE`.
 
-- [ ] 15. Cluster membership tests
+- [x] 15. Cluster membership tests
   - Against each pinned Redis and Valkey version: join, import every slot
     under cluster-client workloads, export back, leave; gateway kills
     during moves and gossip; Redis failover while members vote; Kythira
@@ -378,8 +378,20 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     `AttributeError`); the export targets here are such primaries, as in
     any resharding into an empty Redis node, and the workload counts
     that error apart. Passed locally on Redis 7.2 and Valkey 9.0.
-    Left (15c onward): layer split/merge while members own slots, rootless
-    Podman leg.
+  - 15c (2026-12-19): the scenario splits the gateway holding the member
+    into a gateway alone over the other two front ends while the member
+    owns every slot (the member moves to another front end, the split
+    gateway sends cluster clients there with `-MOVED`), then merges it
+    back. Member slots are ordinary Kythira keyspace (Requirement 15.2),
+    so data-layer moves are the layer-paths scenario's (redis-general-
+    data-types task 20). It found that a gateway taking over mid-export
+    served the export step's keys the previous holder had already moved
+    to the Redis node, creating fresh copies in Kythira (one redis-py
+    counter short, the key stranded): a takeover now sends a missing
+    key of the step the export resumes with on with `-ASK` until that
+    step runs. The Redis Module container job runs the scenario under
+    Docker and rootless Podman. Passed locally (Docker) on Redis 7.2 and
+    Valkey 9.0.
 
 - [ ] 16. Phase B documentation and defaults
   - Membership guide with the version table and its upgrade rule;
