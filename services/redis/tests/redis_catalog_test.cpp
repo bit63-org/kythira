@@ -836,7 +836,8 @@ BOOST_AUTO_TEST_CASE(cluster_members_join_move_between_gateways_and_leave,
             return two->call({"KYTHIRA.CLUSTER", "MEMBERS"}) == "*0\r\n";
         },
         30s));
-    BOOST_TEST(two->call({"KYTHIRA.CLUSTER", "LEAVE"}).find("not a member") != std::string::npos);
+    const auto again = two->call({"KYTHIRA.CLUSTER", "LEAVE"});
+    BOOST_TEST(again.find("not a member") != std::string::npos, again);
     c.rejoin(1);
 }
 

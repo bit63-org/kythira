@@ -76,6 +76,13 @@ add_docker_chaos_scenario_test(docker_redis_client_suites_test
 target_include_directories(docker_redis_client_suites_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../differential")
 target_link_libraries(docker_redis_client_suites_test PRIVATE kythira_test_support)
+# Kythira as a member of a Redis Cluster on every pinned version
+# (.kiro/specs/redis-migration-tooling/ task 15): RESP for the Kythira
+# nodes and test_ports.hpp for their published ports.
+add_docker_chaos_scenario_test(docker_cluster_member_chaos_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/cluster_member_chaos_test.cpp")
+target_include_directories(docker_cluster_member_chaos_test PRIVATE "${KYTHIRA_REDIS_INCLUDE_DIR}")
+target_link_libraries(docker_cluster_member_chaos_test PRIVATE kythira_test_support)
 # Where they were built before the move.
 set_target_properties(docker_sccache_e2e_test docker_cache_cluster_test docker_txn_bank_chaos_test
     docker_engine_chaos_test docker_redis_differential_test docker_redis_rolling_upgrade_test
@@ -99,6 +106,8 @@ if(_RUNTIME_EXE)
     set(_REDIS_CLIENTS_DOCKERFILE        "${KYTHIRA_REDIS_DOCKER_DIR}/clients/Dockerfile")
     set(_REDIS_CLIENTS_COMPOSE_FILE      "${KYTHIRA_REDIS_DOCKER_DIR}/clients/compose.yml")
     set(_LAYER_PATHS_COMPOSE_FILE        "${KYTHIRA_REDIS_DOCKER_DIR}/layer-paths-compose.yml")
+    set(_CLUSTER_MEMBER_COMPOSE_FILE     "${KYTHIRA_REDIS_DOCKER_DIR}/cluster-member-compose.yml")
+    set(_CLUSTER_MEMBER_DOCKERFILE       "${KYTHIRA_REDIS_DOCKER_DIR}/cluster-member/workload/Dockerfile")
 
     # The redis-compatible-kv acceptance tests (tasks 12 and 13). Two images:
     # the gateway daemon, staged from the host build exactly like
@@ -295,6 +304,30 @@ if(_RUNTIME_EXE)
         WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
     )
 
+    # Kythira joining a Redis Cluster on every pinned version
+    # (redis-migration-tooling task 15): the transaction chaos image, which
+    # carries CONFIG_REDIS_CLUSTER_MEMBER, the pinned Redis and Valkey
+    # images by digest, and a redis-py + go-redis cluster-client workload.
+    add_custom_target(docker-cluster-member-workload-image
+        COMMAND ${_RUNTIME_EXE} build ${_IMAGE_FORMAT_ARGS}
+                --file "${_CLUSTER_MEMBER_DOCKERFILE}"
+                --tag kythira-cluster-member-workload:dev
+                "${KYTHIRA_IMAGE_CONTEXT}"
+        COMMENT "Building kythira-cluster-member-workload:dev (redis-py RedisCluster, go-redis ClusterClient)"
+        WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
+    )
+    add_custom_target(docker-cluster-member-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+                ${_RT_ENV}
+                KYTHIRA_CM_COMPOSE_FILE=${_CLUSTER_MEMBER_COMPOSE_FILE}
+                $<TARGET_FILE:docker_cluster_member_chaos_test>
+                --log_level=message
+        DEPENDS docker-txn-chaos-image docker-cluster-member-workload-image
+                docker_cluster_member_chaos_test
+        COMMENT "Running Kythira as a Redis Cluster member on every pinned version (runtime: ${CONTAINER_RUNTIME})"
+        WORKING_DIRECTORY "${KYTHIRA_IMAGE_CONTEXT}"
+    )
+
     # The differential suite (redis-general-data-types task 14's scaffold).
     # The Kythira side is the transaction chaos image, because the stream
     # runs MULTI/EXEC and multi-key commands, which need the transactional
@@ -426,7 +459,8 @@ if(_RUNTIME_EXE)
         "docker-sccache-e2e-tests, docker-cache-cluster-image, docker-cache-client-image, "
         "docker-cache-cluster-tests, docker-cache-cluster-old-image, "
         "docker-cache-rolling-upgrade-tests, docker-txn-chaos-image, docker-txn-chaos-tests, "
-        "docker-layer-paths-tests, "
+        "docker-layer-paths-tests, docker-cluster-member-workload-image, "
+        "docker-cluster-member-tests, "
         "docker-engine-chaos-image, docker-engine-chaos-tests, "
         "docker-engine-chaos-old-image, docker-redis-rolling-upgrade-tests, "
         "docker-redis-clients-image, docker-redis-client-suites-tests, "
@@ -437,6 +471,7 @@ else()
         docker-cache-cluster-image docker-cache-client-image docker-cache-cluster-tests
         docker-cache-cluster-old-image docker-cache-rolling-upgrade-tests
         docker-txn-chaos-image docker-txn-chaos-tests docker-layer-paths-tests
+        docker-cluster-member-workload-image docker-cluster-member-tests
         docker-engine-chaos-image docker-engine-chaos-tests
         docker-engine-chaos-old-image docker-redis-rolling-upgrade-tests
         docker-redis-clients-image docker-redis-client-suites-tests

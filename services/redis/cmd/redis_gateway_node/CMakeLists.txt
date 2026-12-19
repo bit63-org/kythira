@@ -205,6 +205,9 @@ set_target_properties(redis_gateway_node_snapshot PROPERTIES JOB_POOL_COMPILE he
 # suites' phase 2 case needs cluster mode, scripts and pub/sub. Each only
 # changes what is accepted (cluster mode and the catalog ACL stay off until
 # a node asks), so the chaos and differential suites see no difference.
+# Redis Cluster membership too (off by default until its container
+# scenario, which runs on this image, has passed on every pinned version):
+# it only lets KYTHIRA_REDIS_CLUSTER_BUS_PORT be set.
 target_compile_definitions(redis_gateway_node_snapshot PRIVATE
     KYTHIRA_REDIS_GATEWAY_TRANSACTIONS
     KYTHIRA_REDIS_GATEWAY_SNAPSHOT_ISOLATION
@@ -213,6 +216,7 @@ target_compile_definitions(redis_gateway_node_snapshot PRIVATE
     KYTHIRA_REDIS_GATEWAY_REPLICATED_ACL
     KYTHIRA_REDIS_GATEWAY_CLUSTER
     KYTHIRA_REDIS_GATEWAY_PUBSUB
+    KYTHIRA_REDIS_CLUSTER_MEMBER
 )
 set_target_properties(redis_gateway_node_snapshot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
