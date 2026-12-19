@@ -209,6 +209,20 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     timers, address takeover by another gateway, `FAIL` handling, vote
     state in the catalog (M4)
   - _Requirements: 15.1-15.3, 15.6, 15.8_
+  - In progress 2026-12-19: the member's protocol engine
+    (`redis_cluster_member.hpp`: node table, handshakes by `MEET` and
+    gossip, pings with gossip and the `kythira-<n>` names, `PFAIL`/`FAIL`
+    by failure reports and its clearing rules, slots by config epoch and
+    `UPDATE`, epoch collisions, votes with a guard for the catalog record,
+    `FORGET`) and its bus service (`redis_cluster_member_service.hpp`: the
+    listener, one outbound link per node, the 100 ms tick). Unit tests,
+    and a live test (`KYTHIRA_REDIS_SERVER`) where a member joins a
+    six-node cluster, takes a slot by its pings alone and votes in a manual
+    and an automatic failover; on 2026-12-19 it passed against Redis 7.0,
+    7.2 and 8.4 and Valkey 8.1 and 9.0. Left: `KYTHIRA.CLUSTER JOIN|LEAVE`,
+    member records, leases and vote records in the catalog, address
+    takeover by another gateway, `CLUSTER` commands from the member's view,
+    `CONFIG_REDIS_CLUSTER_MEMBER`.
 
 - [ ] 14. Slot import and export
   - `KYTHIRA.CLUSTER IMPORT|EXPORT` with `MIGRATING`/`IMPORTING`,
