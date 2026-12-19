@@ -257,7 +257,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     refused (`KYTHIRA.CLUSTER` drives the member). The catalog test checks
     the view against the Redis nodes' own `-MOVED` answers.
 
-- [ ] 14. Slot import and export
+- [x] 14. Slot import and export
   - `KYTHIRA.CLUSTER IMPORT|EXPORT` with `MIGRATING`/`IMPORTING`,
     `MIGRATE` driven from Kythira, `RESTORE-ASKING`, `SETSLOT NODE`,
     epochs, per-slot checkpoints and rate limits
@@ -276,10 +276,27 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     left (`import`), so a new holder resumes; a slot nobody owns is
     claimed outright; the password is named by reference (inline is
     refused: another gateway must be able to read it). `redis_catalog_test`
-    `cluster_member_imports_slots` moved a 120-key slot and a freed one
+    `cluster_member_imports_slots` (now `cluster_member_imports_and_exports_slots`) moved a 120-key slot and a freed one
     from Redis 7.2 and 8.4 and Valkey 8.1 and 9.0 on 2026-12-19: every
     node then sends the slot to the member, the keys read back through
-    Kythira and the cluster is ok. Left (14b): `EXPORT`.
+    Kythira and the cluster is ok.
+  - 14b (2026-12-19): `KYTHIRA.CLUSTER EXPORT <slots> TO <node id>
+    [BATCH n] [RATE keys/s]` gives a member's slots to a Redis primary
+    (a Kythira member as target is refused), one slot at a time on the
+    same worker thread: `SETSLOT IMPORTING <member>` on the target, then
+    the gateway routes the slot as Redis does during a move (a command
+    whose keys all still exist here is served, none `-ASK` to the target,
+    mixed or in-flight keys `-TRYAGAIN`); batches of keys are marked in
+    flight, `DUMP` + `PTTL` read them, `RESTORE-ASKING ... REPLACE` writes
+    them to the target and a `DEL` under `WATCH`/`MULTI` (snapshot build;
+    plain `DEL` otherwise, deviation M6) removes them; `SETSLOT NODE`
+    on the target, the member releases the slot, then `SETSLOT NODE`
+    to the other nodes. The record keeps what is left (`export`).
+    `redis_catalog_test` `cluster_member_imports_and_exports_slots` moved
+    the 121-key slot and the empty one back to their Redis owner on Redis
+    7.2 and 8.4 and Valkey 8.1 and 9.0 on 2026-12-19: the owner holds
+    every key, the gateway sends `-MOVED`, the cluster is ok and the
+    member can `LEAVE`.
 
 - [ ] 15. Cluster membership tests
   - Against each pinned Redis and Valkey version: join, import every slot

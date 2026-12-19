@@ -2570,6 +2570,8 @@ auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::stri
         error = "CROSSSLOT Keys in request don't hash to the same slot";
     } else if (asking && this->cluster_member_importing(static_cast<std::uint16_t>(**slot))) {
         return std::nullopt;
+    } else if (auto e = this->member_export_redirect(s, static_cast<std::uint16_t>(**slot), keys)) {
+        error = std::move(e);
     } else {
         error = view.redirect(static_cast<std::uint16_t>(**slot));
     }

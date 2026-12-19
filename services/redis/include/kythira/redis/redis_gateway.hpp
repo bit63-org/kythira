@@ -153,6 +153,13 @@ enum class redis_read_consistency : std::uint8_t {
 struct redis_member_view;
 /// A member's slot imports in progress (redis_front_end_cluster_member_impl.hpp).
 struct redis_member_import_state;
+/// A slot a member here is exporting (task 14b): clients asking for a key
+/// no longer here are sent to `_ask` (`-ASK`), and keys being moved
+/// answer `-TRYAGAIN` until the move ends.
+struct redis_member_export_slot {
+    std::string _ask;  ///< the target's ip:port
+    std::set<std::string> _in_flight;
+};
 
 /// Everything the daemon's `from_env()` fills in (design Component 9).
 struct redis_gateway_config {
@@ -1358,6 +1365,22 @@ protected:
     /// One member's slot imports, on a thread of the member's worker.
     auto run_member_import(const redis_migration_job& job, redis_member_import_state& state)
         -> void;
+    /// `KYTHIRA.CLUSTER EXPORT` (task 14b): ask a member to give slots to
+    /// a Redis node.
+    auto cluster_export(session& s, const resp_command& cmd) -> std::string;
+    /// One member's slot exports, after its imports, on the same thread.
+    auto run_member_export(const redis_migration_job& job, redis_member_import_state& state)
+        -> void;
+    /// For a command on `slot` while a member here exports it: `-TRYAGAIN`
+    /// for keys being moved or a mix of moved and present keys, `-ASK` when
+    /// none is here any more; none when the command runs here.
+    auto member_export_redirect(session& s, std::uint16_t slot,
+                                const std::vector<std::string_view>& keys)
+        -> std::optional<std::string>;
+    /// Up to `limit` keys of `slot` (all with 0), in key order; none, with
+    /// `error` set, when a group did not answer.
+    auto keys_in_slot(session& s, std::uint16_t slot, std::size_t limit, std::string& error)
+        -> std::optional<std::vector<std::string>>;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
     auto run_migration_jobs() -> void;
@@ -2012,6 +2035,9 @@ protected:
     /// tick of its worker.
     mutable std::mutex _member_views_mutex;
     std::map<std::string, std::shared_ptr<const redis_member_view>> _member_views;
+    /// Slots members here are exporting, with their routing (task 14b).
+    std::mutex _member_exports_mutex;
+    std::map<std::uint16_t, redis_member_export_slot> _member_exports;
     /// Inbound replication (task 5). While a job is active the front end
     /// refuses client writes (`-READONLY`) and does not sweep expired keys:
     /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and
