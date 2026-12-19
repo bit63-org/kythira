@@ -1256,9 +1256,27 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         upper == "SSUBSCRIBE" || upper == "SUNSUBSCRIBE" || upper == "SPUBLISH") {
         return finish(this->handle_pubsub(s, upper, cmd));
     }
-    if (auto moved = cluster_redirect(s, upper, cmd)) {
+    std::optional<redis_member_export_hold> hold;
+    if (auto moved = cluster_redirect(s, upper, cmd, hold)) {
         return finish(std::move(*moved));
     }
+    // A command on keys of a slot being exported holds them until it has
+    // run, so the export moves none of them under it.
+    struct release_hold {
+        redis_gateway* _g;
+        std::optional<redis_member_export_hold>& _hold;
+        release_hold(redis_gateway* g, std::optional<redis_member_export_hold>& h)
+            : _g(g), _hold(h) {}
+        release_hold(const release_hold&) = delete;
+        release_hold& operator=(const release_hold&) = delete;
+        release_hold(release_hold&&) = delete;
+        release_hold& operator=(release_hold&&) = delete;
+        ~release_hold() {
+            if (_hold) {
+                _g->member_export_release(*_hold);
+            }
+        }
+    } const released{this, hold};
     if (this->remote_front_ends()) {
         // A blocking command parks here, at the connection's gateway, and
         // tries at the front end until it is served (task 24b); inside
@@ -2496,12 +2514,44 @@ auto redis_gateway<Host, Logger, Metrics>::gateway_address_of(const node_id_type
 /// gateway, a command without keys or across slots (`-CROSSSLOT` is the
 /// front end's), and a slot whose leader or gateway this one cannot name.
 template<typename Host, typename Logger, typename Metrics>
-auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::string_view upper,
-                                                            const resp_command& cmd)
-    -> std::optional<std::string> {
+auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(
+    session& s, std::string_view upper, const resp_command& cmd,
+    std::optional<redis_member_export_hold>& hold) -> std::optional<std::string> {
     const bool asking = std::exchange(s._cluster_asking, false);
     if (auto view = this->cluster_member_view(); view && !s._internal) {
-        return member_redirect(s, upper, cmd, *view, asking || upper == "RESTORE-ASKING");
+        return member_redirect(s, upper, cmd, *view, asking || upper == "RESTORE-ASKING", hold);
+    }
+    // `ASKING` (and the `RESTORE-ASKING` a Redis node's `MIGRATE` sends)
+    // comes from a Redis node moving a slot to the member, which may still
+    // know an earlier holder's address: the keys are Kythira's, so any
+    // gateway serves them.
+    if (!s._internal && !asking && upper != "RESTORE-ASKING") {
+        if (auto holder = this->cluster_member_elsewhere()) {
+            // A cluster client still connected here after the member moved
+            // to another gateway (this one was killed and came back, or
+            // handed it over): what it writes here could land in a slot a
+            // Redis node owns now, so every keyed command goes to the
+            // holder, which serves it or sends it on.
+            const auto* info = find_redis_command(upper);
+            if (info == nullptr || info->status != redis_command_status::shipped) {
+                return std::nullopt;
+            }
+            const auto keys = redis_cluster::command_keys(*info, cmd._argv);
+            if (keys.empty()) {
+                return std::nullopt;
+            }
+            const auto slot = redis_cluster::common_slot(keys);
+            if (s._in_multi) {
+                s._multi_failed = true;
+            }
+            if (!slot || !*slot) {
+                return s._writer.error("CROSSSLOT Keys in request don't hash to the same slot");
+            }
+            if (holder->empty()) {
+                return s._writer.error("TRYAGAIN the cluster member is moving between gateways");
+            }
+            return s._writer.error("MOVED " + std::to_string(**slot) + " " + *holder);
+        }
     }
     if (!_config._cluster_compat_mode || !_config._cluster_redirects || s._internal ||
         s._in_multi || asking || this->data().keyspace() == redis_keyspace::ordered) {
@@ -2551,11 +2601,9 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
 /// here is importing is served (task 14), as a Redis node serves its
 /// `IMPORTING` slots.
 template<typename Host, typename Logger, typename Metrics>
-auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::string_view upper,
-                                                           const resp_command& cmd,
-                                                           const redis_member_view& view,
-                                                           bool asking)
-    -> std::optional<std::string> {
+auto redis_gateway<Host, Logger, Metrics>::member_redirect(
+    session& s, std::string_view upper, const resp_command& cmd, const redis_member_view& view,
+    bool asking, std::optional<redis_member_export_hold>& hold) -> std::optional<std::string> {
     const auto* info = find_redis_command(upper);
     if (info == nullptr || info->status != redis_command_status::shipped) {
         return std::nullopt;
@@ -2570,13 +2618,24 @@ auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::stri
         error = "CROSSSLOT Keys in request don't hash to the same slot";
     } else if (asking && this->cluster_member_importing(static_cast<std::uint16_t>(**slot))) {
         return std::nullopt;
-    } else if (auto e = this->member_export_redirect(s, static_cast<std::uint16_t>(**slot), keys)) {
+    } else if (auto e = this->member_export_redirect(s, static_cast<std::uint16_t>(**slot), keys,
+                                                     hold)) {
         error = std::move(e);
     } else {
-        error = view.redirect(static_cast<std::uint16_t>(**slot));
+        // The view as it is now, not as it was when the command arrived:
+        // an export publishes the view that gives the slot away before it
+        // stops routing the slot itself, so a command that found no export
+        // above but read the older view would be served here, for a slot
+        // Redis owns now, and leave its key behind in Kythira.
+        const auto now = this->cluster_member_view();
+        error = (now ? *now : view).redirect(static_cast<std::uint16_t>(**slot));
     }
     if (!error) {
         return std::nullopt;
+    }
+    if (hold) {
+        this->member_export_release(*hold);
+        hold.reset();
     }
     if (s._in_multi) {
         s._multi_failed = true;

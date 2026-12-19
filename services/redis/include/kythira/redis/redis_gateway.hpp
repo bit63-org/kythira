@@ -154,11 +154,23 @@ struct redis_member_view;
 /// A member's slot imports in progress (redis_front_end_cluster_member_impl.hpp).
 struct redis_member_import_state;
 /// A slot a member here is exporting (task 14b): clients asking for a key
-/// no longer here are sent to `_ask` (`-ASK`), and keys being moved
-/// answer `-TRYAGAIN` until the move ends.
+/// no longer here are sent to `_ask` (`-ASK`), and commands on keys being
+/// moved wait for the move. `_serving` holds the keys of commands let
+/// through and still running: a batch is moved only once none of its keys
+/// is among them, so no command applies after its key has gone.
 struct redis_member_export_slot {
     std::string _ask;  ///< the target's ip:port
     std::set<std::string> _in_flight;
+    std::multiset<std::string> _serving;
+};
+
+/// What a command served for a member holds while it runs here: its keys
+/// in a slot being exported, or (`_counted`) its slot, so an export that
+/// starts meanwhile waits for it.
+struct redis_member_export_hold {
+    std::uint16_t _slot = 0;
+    std::vector<std::string> _keys;
+    bool _counted = false;
 };
 
 /// Everything the daemon's `from_env()` fills in (design Component 9).
@@ -1358,6 +1370,14 @@ protected:
     /// of the member with the smallest node id, or none when no member
     /// runs here. `CLUSTER` answers and `-MOVED` come from it.
     [[nodiscard]] auto cluster_member_view() const -> std::shared_ptr<const redis_member_view>;
+    /// The client address ("ip:port") of the gateway holding a member
+    /// when this gateway runs none (task 15b): a cluster client still
+    /// connected here after the member moved on is sent there, never
+    /// served as if this were a plain node. Read from the catalog at most
+    /// once a second. None: no member (or no bus here); empty: a member
+    /// whose holder cannot be named yet (taking over, or this gateway's
+    /// lease from before a restart), so clients wait.
+    [[nodiscard]] auto cluster_member_elsewhere() -> std::optional<std::string>;
     /// Whether a member running here is importing `slot` (task 14).
     [[nodiscard]] auto cluster_member_importing(std::uint16_t slot) const -> bool;
     /// `KYTHIRA.CLUSTER IMPORT` (task 14): ask a member to import slots.
@@ -1375,8 +1395,11 @@ protected:
     /// for keys being moved or a mix of moved and present keys, `-ASK` when
     /// none is here any more; none when the command runs here.
     auto member_export_redirect(session& s, std::uint16_t slot,
-                                const std::vector<std::string_view>& keys)
+                                const std::vector<std::string_view>& keys,
+                                std::optional<redis_member_export_hold>& hold)
         -> std::optional<std::string>;
+    /// The command `hold` let through has finished.
+    auto member_export_release(const redis_member_export_hold& hold) -> void;
     /// Every key of `slots`: a range per slot in the slot keyspace, one
     /// walk of the keyspace in the ordered one. None, with `error` set,
     /// when a group did not answer.
@@ -2047,9 +2070,16 @@ protected:
     /// tick of its worker.
     mutable std::mutex _member_views_mutex;
     std::map<std::string, std::shared_ptr<const redis_member_view>> _member_views;
+    /// `cluster_member_elsewhere()`'s last catalog read.
+    std::mutex _remote_member_mutex;
+    std::uint64_t _remote_member_read_ms = 0;
+    std::optional<std::string> _remote_member_address;
     /// Slots members here are exporting, with their routing (task 14b).
     std::mutex _member_exports_mutex;
     std::map<std::uint16_t, redis_member_export_slot> _member_exports;
+    /// Commands running here for a member, by slot, let through while
+    /// their slot was not being exported (under `_member_exports_mutex`).
+    std::vector<std::uint32_t> _member_slot_active = std::vector<std::uint32_t>(16384, 0);
     /// Inbound replication (task 5). While a job is active the front end
     /// refuses client writes (`-READONLY`) and does not sweep expired keys:
     /// the primary's `DEL`s remove them. `_replica` is what `ROLE` and
@@ -2286,12 +2316,17 @@ private:
     /// `-MOVED slot host:port` for a command whose slot another gateway's
     /// node leads (`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, slot keyspace,
     /// Requirement 34.4); nothing when this gateway should serve it.
-    auto cluster_redirect(session& s, std::string_view upper, const resp_command& cmd)
+    /// `hold` is set when the command runs here on keys of a slot a member
+    /// here is exporting: release it once the command has finished.
+    auto cluster_redirect(session& s, std::string_view upper, const resp_command& cmd,
+                          std::optional<redis_member_export_hold>& hold)
         -> std::optional<std::string>;
     /// The same for a gateway running a Kythira member (task 13c), from
     /// the member's view.
     auto member_redirect(session& s, std::string_view upper, const resp_command& cmd,
-                         const redis_member_view& view, bool asking) -> std::optional<std::string>;
+                         const redis_member_view& view, bool asking,
+                         std::optional<redis_member_export_hold>& hold)
+        -> std::optional<std::string>;
     /// A `CLUSTER` subcommand answered from a member's view; none for one
     /// the view does not answer.
     auto member_cluster(session& s, std::string_view sub, const redis_member_view& v)
