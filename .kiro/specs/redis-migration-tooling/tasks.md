@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 9/16 tasks complete (phase A: 9/11, phase B: 0/5)
+## Status: 10/20 tasks complete (phase A: 10/15, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -181,6 +181,8 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     `migration` node both ways; Kythira layer split and merge during an
     inbound and an outbound replication; Docker and rootless Podman
   - _Requirements: 13.1-13.5_
+  - Functions on every path need task 11b first; the layer move and
+    split/merge cases need task 11d.
 
 - [x] 10. Interoperability with real ElastiCache and MemoryDB
   - CI: checked-in backup files imported and verified
@@ -197,10 +199,77 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     holds no credentials). Its first run waits for Clark's go and for
     the role's policy to be applied again (`provision-role.sh`).
 
-- [ ] 11. Phase A documentation
+- [x] 11. Phase A documentation
   - `doc/redis-migration.md`: paths, runbooks with rollback, ElastiCache
     and MemoryDB specifics, deviations M1-M3 and M5
   - _Requirements: 11.1, 11.2, 16.2_
+  - Done 2026-12-17. Gaps it states: no `CONFIG_REDIS_MIGRATION` switch
+    yet (Requirement 16.1), the gateway's import and copy jobs leave
+    function libraries (the tool carries them), and Kythira has no
+    `CLIENT PAUSE`, so the runbooks stop writes on Kythira through the
+    ACL. Cluster membership is described as not built (phase B).
+
+## Phase A gaps — found while finishing tasks 8-11
+
+Lettered so phase B keeps its numbers. Each is one PR.
+
+- [ ] 11a. `CONFIG_REDIS_MIGRATION` build switch
+  - Kconfig entry under the Redis module, default `n`; the gateway
+    leaves the migration commands (`KYTHIRA.RDB`, `KYTHIRA.LOAD`,
+    `KYTHIRA.MIGRATE`, `REPLICAOF`/`SLAVEOF`, `SYNC`/`PSYNC`, the
+    `migration` role) out of the registry and the binary when it is
+    off; `kythira-redis-migrate` builds only when it is on
+  - Every CI configuration that runs migration tests turns it on; a
+    build with it off answers those commands as unknown (unit test)
+  - Default flips to `y` in the PR that ticks task 9 (Requirement
+    16.1's "until its acceptance tasks merge")
+  - _Requirements: 16.1_
+
+- [ ] 11b. Gateway jobs carry function libraries
+  - RDB import applies `FUNCTION2` records instead of counting them as
+    skipped; RDB export writes them; copy in and copy out move them
+    with `FUNCTION DUMP`/`RESTORE`, falling back to `FUNCTION LOAD
+    REPLACE` of `FUNCTION LIST WITHCODE` (as the tool does);
+    replication in applies the RDB's libraries and streamed `FUNCTION`
+    commands; replication out sends them in the RDB and the stream
+  - Needs a session-less library write in the front end (today
+    `FUNCTION LOAD` only runs from a client session), audited like the
+    client path; a job whose source has libraries and whose target
+    refuses them reports `functions-refused`, never silently drops them
+  - Integration tests per path; drop the gap from the guide
+  - _Requirements: 1.2, 2.1, 13.2_
+
+- [ ] 11c. `CLIENT PAUSE` and `CLIENT UNPAUSE` in Kythira
+  - `CLIENT PAUSE <ms> [WRITE|ALL]` across the whole Kythira cluster:
+    the pause is a replicated record (deadline, mode) every front end
+    honours, so a client on any gateway is held; `WRITE` mode holds
+    writes and `EVAL`/`FCALL` that may write, and lets reads, `PING`
+    and replication through, as Redis 7 does; `UNPAUSE` lifts it early
+  - Paused clients are held, not refused; the pause ends at its
+    deadline even if the gateway that set it dies
+  - Runbooks in `doc/redis-migration.md` use it in place of the ACL
+    step; differential harness shape added
+  - _Requirements: 11.1_
+
+- [ ] 11d. Remaining migration path test cases
+  - Add to `migration_paths_test` (container): a job moving between a
+    front end and a `migration` node both ways mid-copy; a Kythira
+    layer split and a merge during an inbound and during an outbound
+    replication; function libraries on all six paths (after 11b);
+    `CLIENT PAUSE` cut-over in the bulk-copy cases (after 11c)
+  - Run once under rootless Podman as well as Docker
+  - _Requirements: 13.3-13.5_
+
+- [ ] 11e. Credentials kept in the catalog under KMS
+  - `KYTHIRA.MIGRATE SECRET SET|DEL|LIST <name>`: the secret is sealed
+    with the cluster's KMS provider and stored in the catalog's
+    migration section; jobs and the `migration` role refer to it as
+    `SECRET <name>`; the plain value never reaches `MONITOR`,
+    `SLOWLOG`, logs or the audit stream (the `SET` argument is redacted
+    the way `AUTH` is)
+  - Key rotation re-seals; a job whose secret is deleted fails with a
+    clear reason; tests with the in-process KMS provider
+  - _Requirements: 10.2 (third form)_
 
 ## Phase B — joining a Redis Cluster as a member
 
