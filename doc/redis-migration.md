@@ -78,12 +78,30 @@ later and by every Valkey. Pick the RDB version the target reads (below).
    before the copy, not after the cut-over.
 3. **Credentials.** Create a user on the other side for the migration,
    and pass its password by reference (`PASSWORD-FILE` in
-   `KYTHIRA_REDIS_MIGRATION_DIR`, `PASSWORD-ENV KYTHIRA_MIGRATE_*`) or use
-   IAM (`IAM elasticache|elasticache-serverless|memorydb <region> <name>`)
-   so that any worker can resume the job. Use `rediss://` or `TLS` to
+   `KYTHIRA_REDIS_MIGRATION_DIR`, `PASSWORD-ENV KYTHIRA_MIGRATE_*`, or
+   `SECRET <name>`, below) or use IAM (`IAM
+   elasticache|elasticache-serverless|memorydb <region> <name>`) so that
+   any worker can resume the job. Use `rediss://` or `TLS` to
    anything outside a trusted network. The source user needs `SCAN`,
    `DUMP`, `PTTL`, `TYPE` (and `FUNCTION`); a target user needs `RESTORE`
    (`@dangerous`) or, without it, `SET`/`HSET`/`SADD`/`RPUSH`/`RENAME`.
+   `SECRET` keeps the password in the cluster's catalog, sealed under
+   its KMS provider, so no file or variable has to be on every gateway:
+   `KYTHIRA.MIGRATE SECRET SET <name> <password>` seals it (the value is
+   never stored plain, logged, audited or shown in `SLOWLOG`), and jobs
+   name it as `USER <user> SECRET <name>`; every worker that runs or
+   resumes the job opens it again. `SECRET LIST` shows each name, the
+   KMS key that wraps it and when it was sealed; `SECRET DEL <name>`
+   removes it (a job that needs it then fails saying so); `SECRET
+   ROTATE` re-seals every secret under the configured key, after a new
+   key id or a KMS key rotation. The gateways read the provider from
+   `KYTHIRA_REDIS_MIGRATION_KMS` (`local`, `aws` or `kythira`, with
+   `_KMS_KEY_ID`, `_PASSPHRASE`, `_KMS_ENDPOINT`, `_KMS_REGION`,
+   `_KMS_CA`, named as the Raft log's `KYTHIRA_RAFT_LOG_KMS*` settings),
+   or, unset, the Raft log's own settings; with neither, `SECRET` is
+   refused. Every gateway needs the same provider (for `local`, the same
+   passphrase). The stand-alone tool cannot open secrets: give it
+   `PASSWORD-FILE` or `PASSWORD-ENV`.
 4. **ACL on Kythira.** Recreate the application's users on Kythira
    (`ACL SETUSER` with `KYTHIRA_REDIS_ACL_MODE=catalog`, or the ACL file)
    before the cut-over; Kythira's ACL differs from Redis's (see *The

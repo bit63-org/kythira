@@ -12478,6 +12478,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
     if (sub == "VERIFY") {
         return verify_command(s, cmd);
     }
+    if (sub == "SECRET") {
+        return migration_secret_command(s, cmd);
+    }
     auto store = migration_store();
     try {
         if (sub == "STATUS" && a.size() <= 3) {
@@ -12503,9 +12506,9 @@ auto redis_front_end<Host, Logger, Metrics>::handle_migration_job(session& s,
             op = redis_migration_control::cancel;
         }
         if (!op || a.size() != 3) {
-            return s._writer.error("ERR unknown subcommand or wrong number of arguments for '" +
-                                   a[1] +
-                                   "'. Try KYTHIRA.MIGRATE FROM|TO|STATUS|PAUSE|RESUME|CANCEL.");
+            return s._writer.error(
+                "ERR unknown subcommand or wrong number of arguments for '" + a[1] +
+                "'. Try KYTHIRA.MIGRATE FROM|TO|VERIFY|STATUS|PAUSE|RESUME|CANCEL|SECRET.");
         }
         auto result = redis_migration_apply_control(*store, a[2], *op, now_ms());
         if (!result._error.empty()) {
@@ -12604,7 +12607,7 @@ auto redis_front_end<Host, Logger, Metrics>::prepare_migration_endpoint(
         }
     }
     auto probe = e;
-    if (auto err = redis_resolve_password(probe, redis_gateway_detail::process_env)) {
+    if (auto err = resolve_migration_password(probe)) {
         return "ERR " + *err;
     }
     return std::nullopt;
@@ -12631,11 +12634,153 @@ auto redis_front_end<Host, Logger, Metrics>::migration_endpoint(const redis_migr
     if (!e) {
         return std::nullopt;
     }
-    if (auto err = redis_resolve_password(*e, redis_gateway_detail::process_env)) {
+    if (auto err = resolve_migration_password(*e)) {
         error = *err;
         return std::nullopt;
     }
     return e;
+}
+
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::resolve_migration_password(
+    redis_replicaof_options& e) const -> std::optional<std::string> {
+    if (!e._password_secret.empty() && !e._password) {
+        const auto& name = e._password_secret;
+        if (!_config._migration_kms) {
+            return "this gateway has no KMS provider to open secret '" + name +
+                   "' (KYTHIRA_REDIS_MIGRATION_KMS)";
+        }
+        // The catalog is shared state; reading it changes nothing here.
+        auto& cat = const_cast<redis_front_end*>(this)->catalog();
+        const auto st = cat.read(_config._catalog_max_age);
+        std::optional<std::string> text;
+        if (st) {
+            text = st->get(redis_catalog::section::migration,
+                           redis_migration_secrets::catalog_name(name));
+        }
+        if (!text) {
+            return "secret '" + name + "' is not in the catalog (deleted, or never set)";
+        }
+        const auto sealed = redis_migration_secrets::decode(*text);
+        if (!sealed) {
+            return "secret '" + name + "' is not a record this build reads";
+        }
+        auto opened = redis_migration_secrets::open(_config._migration_kms, name, *sealed);
+        if (opened.index() == 1) {
+            return std::get<1>(opened);
+        }
+        e._password = std::move(std::get<0>(opened));
+    }
+    return redis_resolve_password(e, redis_gateway_detail::process_env);
+}
+
+/// `KYTHIRA.MIGRATE SECRET SET <name> <value>`, `DEL <name>`, `LIST`,
+/// `ROTATE` (redis-migration-tooling task 11e, Requirement 10.2). The
+/// value is sealed before it leaves this function and is never logged or
+/// audited; `ROTATE` re-seals every secret under the configured key, for
+/// a new key id or after the KMS key rotated.
+template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::migration_secret_command(session& s,
+                                                                      const resp_command& cmd)
+    -> std::string {
+    const auto& a = cmd._argv;
+    const auto op = a.size() >= 3 ? resp_to_upper(a[2]) : std::string();
+    const auto usage = [&] {
+        return s._writer.error(
+            "ERR Try KYTHIRA.MIGRATE SECRET SET <name> <value> | DEL <name> | LIST | ROTATE");
+    };
+    const bool shape_ok = (op == "SET" && a.size() == 5) || (op == "DEL" && a.size() == 4) ||
+                          ((op == "LIST" || op == "ROTATE") && a.size() == 3);
+    if (!shape_ok) {
+        return usage();
+    }
+    if ((op == "SET" || op == "DEL") && !redis_migration_secrets::valid_name(a[3])) {
+        return s._writer.error("ERR a secret's name is 1-64 of A-Z a-z 0-9 _ - .");
+    }
+    if ((op == "SET" || op == "ROTATE") && !_config._migration_kms) {
+        return s._writer.error(
+            "ERR this gateway has no KMS provider to seal secrets with "
+            "(KYTHIRA_REDIS_MIGRATION_KMS or KYTHIRA_RAFT_LOG_KMS)");
+    }
+    auto& cat = catalog();
+    const auto st = cat.read(_config._catalog_max_age);
+    if (!st) {
+        return s._writer.error("ERR no catalog yet: run KYTHIRA.FORMAT UPGRADE 4 first");
+    }
+    std::vector<std::pair<std::string, redis_migration_secrets::sealed>> secrets;
+    for (const auto& [id, value] : st->list(redis_catalog::section::migration)) {
+        if (!id.starts_with(redis_migration_secrets::k_prefix)) {
+            continue;
+        }
+        if (auto sealed = redis_migration_secrets::decode(value)) {
+            secrets.emplace_back(id.substr(redis_migration_secrets::k_prefix.size()),
+                                 std::move(*sealed));
+        }
+    }
+    if (op == "LIST") {
+        std::vector<std::string> rows;
+        for (const auto& [name, sealed] : secrets) {
+            rows.push_back(s._writer.array(std::vector<std::string>{
+                s._writer.bulk(name), s._writer.bulk(sealed._key_id),
+                s._writer.integer(static_cast<std::int64_t>(sealed._sealed_ms))}));
+        }
+        return s._writer.array(rows);
+    }
+    redis_catalog::batch b;
+    b._expect = st->_version;
+    std::int64_t count = 0;
+    try {
+        if (op == "SET") {
+            auto sealed = redis_migration_secrets::seal(
+                _config._migration_kms, _config._migration_kms_key_id, a[3], a[4], now_ms());
+            b._ops.emplace_back(redis_catalog::put_op{redis_catalog::section::migration,
+                                                      redis_migration_secrets::catalog_name(a[3]),
+                                                      redis_migration_secrets::encode(sealed)});
+            audit(s, "KYTHIRA.MIGRATE",
+                  "SECRET SET " + a[3] + " (sealed under " + sealed._key_id + ")");
+        } else if (op == "DEL") {
+            const bool held = std::ranges::any_of(
+                secrets, [&](const auto& entry) { return entry.first == a[3]; });
+            if (!held) {
+                return s._writer.integer(0);
+            }
+            b._ops.emplace_back(redis_catalog::delete_op{
+                redis_catalog::section::migration, redis_migration_secrets::catalog_name(a[3])});
+            audit(s, "KYTHIRA.MIGRATE", "SECRET DEL " + a[3]);
+            count = 1;
+        } else {
+            for (const auto& [name, sealed] : secrets) {
+                auto opened = redis_migration_secrets::open(_config._migration_kms, name, sealed);
+                if (opened.index() == 1) {
+                    return s._writer.error("ERR " + std::get<1>(opened) + "; nothing re-sealed");
+                }
+                auto& plain = std::get<0>(opened);
+                auto again = redis_migration_secrets::seal(
+                    _config._migration_kms, _config._migration_kms_key_id, name, plain, now_ms());
+                OPENSSL_cleanse(plain.data(), plain.size());
+                b._ops.emplace_back(redis_catalog::put_op{
+                    redis_catalog::section::migration, redis_migration_secrets::catalog_name(name),
+                    redis_migration_secrets::encode(again)});
+                ++count;
+            }
+            audit(s, "KYTHIRA.MIGRATE",
+                  "SECRET ROTATE " + std::to_string(count) + " under " +
+                      _config._migration_kms_key_id);
+            if (count == 0) {
+                return s._writer.integer(0);
+            }
+        }
+    } catch (const kms_provider::kms_error& e) {
+        return s._writer.error(std::string("ERR KMS: ") + e.what());
+    }
+    auto w = cat.write(b);
+    if (w.index() == 1) {
+        return s._writer.error(std::get<1>(w));
+    }
+    if (std::get<0>(w)._result._status == redis_catalog::apply_status::conflict) {
+        return s._writer.error("TRYAGAIN the catalog changed meanwhile, retry");
+    }
+    return op == "SET" ? s._writer.simple_string("OK") : s._writer.integer(count);
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -14464,8 +14609,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                     redis_gateway_detail::forward_psync_link stream(link);
                     redis_psync_client client(stream);
                     if (!opt._iam_service.empty()) {
-                        if (auto err =
-                                redis_resolve_password(opt, redis_gateway_detail::process_env)) {
+                        if (auto err = resolve_migration_password(opt)) {
                             throw std::runtime_error(*err);
                         }
                     }
@@ -14960,8 +15104,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_in_job(redis_migration_job
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (!endpoint._iam_service.empty()) {
                 // An IAM token lasts 15 minutes: a new one per connection.
-                if (auto err =
-                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                if (auto err = resolve_migration_password(endpoint)) {
                     throw job_failure{*err};
                 }
             }
@@ -15702,8 +15845,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_copy_out_job(redis_migration_jo
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (!endpoint._iam_service.empty()) {
                 // An IAM token lasts 15 minutes: a new one per connection.
-                if (auto err =
-                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                if (auto err = resolve_migration_password(endpoint)) {
                     throw job_failure{*err};
                 }
             }
@@ -16436,8 +16578,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_verify_job(redis_migration_job 
             r._client = std::make_unique<redis_remote_client>(*r._io);
             if (!endpoint._iam_service.empty()) {
                 // An IAM token lasts 15 minutes: a new one per connection.
-                if (auto err =
-                        redis_resolve_password(endpoint, redis_gateway_detail::process_env)) {
+                if (auto err = resolve_migration_password(endpoint)) {
                     throw job_failure{*err};
                 }
             }

@@ -98,7 +98,13 @@ kythira_redis_test(redis_acl_unit_test redis_acl_unit_test.cpp)
 kythira_redis_test(redis_pubsub_unit_test redis_pubsub_unit_test.cpp)
 # Task 30: notify-keyspace-events flags and the events each record raises.
 kythira_redis_test(redis_notify_unit_test redis_notify_unit_test.cpp)
+# Migration tooling task 11c: the cluster-wide CLIENT PAUSE record.
 kythira_redis_test(redis_client_pause_unit_test redis_client_pause_unit_test.cpp)
+set_tests_properties(redis_client_pause_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Migration tooling task 11e: secrets sealed under a KMS provider.
+kythira_redis_test(redis_migration_secrets_unit_test redis_migration_secrets_unit_test.cpp)
+target_link_libraries(redis_migration_secrets_unit_test PRIVATE OpenSSL::Crypto)
+set_tests_properties(redis_migration_secrets_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 120)
 # Task 31: ACL SETUSER rules, the user line and the ACL LOG ring.
 kythira_redis_test(redis_acl_admin_unit_test redis_acl_admin_unit_test.cpp)
 # Task 32: hash slots, node ids, command keys and the topology text.
@@ -140,6 +146,7 @@ target_link_libraries(redis_verify_unit_test PRIVATE OpenSSL::Crypto)
 set_tests_properties(redis_verify_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 120)
 # Task 8: endpoint options, passwords by reference, credentials references.
 kythira_redis_test(redis_endpoint_credentials_unit_test redis_endpoint_credentials_unit_test.cpp)
+target_link_libraries(redis_endpoint_credentials_unit_test PRIVATE OpenSSL::Crypto)
 set_tests_properties(redis_endpoint_credentials_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
 # Task 8: telling the other side of a migration apart.
 kythira_redis_test(redis_peer_unit_test redis_peer_unit_test.cpp)
