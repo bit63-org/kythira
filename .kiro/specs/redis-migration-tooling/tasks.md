@@ -204,7 +204,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     fuzz tests. `MODULE` is not captured (it needs a module); `UPDATE`
     appeared for Redis 8.x and Valkey 8.0.
 
-- [ ] 13. Members: join, gossip, failure detection, votes, leave
+- [x] 13. Members: join, gossip, failure detection, votes, leave
   - `KYTHIRA.CLUSTER JOIN|LEAVE`, member records and leases, gossip
     timers, address takeover by another gateway, `FAIL` handling, vote
     state in the catalog (M4)
@@ -242,8 +242,20 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     gateway, that gateway is cut off from the catalog, and the members are
     running on two other gateways about 4.2 s later (node timeout 6 s, no
     node marks them `FAIL`); passed against Redis 7.2 and 8.4 and Valkey
-    8.1 and 9.0 on 2026-12-19. Left (13c): `CLUSTER` commands from the
-    member's view and `-MOVED` for slots no member owns.
+    8.1 and 9.0 on 2026-12-19.
+  - 13c (2026-12-19): a gateway running a member is that member to its
+    clients (`redis_cluster_member_view.hpp`): each member's worker
+    publishes an immutable view of the engine every tick, and `CLUSTER
+    NODES|SLOTS|SHARDS|INFO|MYID|MYSHARDID` answer from the view of the
+    member with the smallest node id (Redis 7.0+ shapes: hostname
+    metadata in `SLOTS`, `health` in `SHARDS`); `INFO cluster` says
+    `cluster_enabled:1`. A key whose slot a Kythira member owns is served
+    (any gateway serves any member's slots), a slot a Redis node owns is
+    `-MOVED` to it, an unowned one `-CLUSTERDOWN Hash slot not served`, and
+    keys across slots `-CROSSSLOT`; inside `MULTI` the error fails the
+    transaction (`EXECABORT`). The topology-changing subcommands stay
+    refused (`KYTHIRA.CLUSTER` drives the member). The catalog test checks
+    the view against the Redis nodes' own `-MOVED` answers.
 
 - [ ] 14. Slot import and export
   - `KYTHIRA.CLUSTER IMPORT|EXPORT` with `MIGRATING`/`IMPORTING`,
