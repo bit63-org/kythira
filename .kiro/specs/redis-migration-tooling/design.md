@@ -230,6 +230,34 @@ no data, so an import first sets `cluster-allow-replica-migration no` on
 every node; Redis follows anyway when the one update that empties it is
 all the member owns, so a step never takes a primary's last slots while
 the member owns none (a primary holding a single slot is the exception).
+A replica decides from its own view (it follows when that update moves
+every slot the member claims in it, as far as the replica knows), so the
+step that empties a primary first waits until each of its replicas knows
+what the member already owns.
+
+A gateway that takes a member over restores the slots its record holds,
+which can trail what the dead holder had claimed (the record is written
+four times a lease). Slots the member's view gives nobody are never claimed
+outright: a Redis node (a primary when there is one) is asked, the node it
+names answers for itself, and a slot the cluster already gives the member
+is taken back under a new epoch (its keys came over before the claim).
+
+During an export a command on a key whose batch is moving waits for the
+batch (up to 2 s, then `-TRYAGAIN`), as a Redis node's clients wait out
+the `MIGRATE` that blocks it; it then finds the key gone and is sent on
+with `-ASK`. Answering `-TRYAGAIN` at once made redis-py give up: it
+retries 16 times in well under the time a batch takes.
+
+Only the gateway holding a member serves cluster clients for it. Any
+other gateway with a cluster bus answers every keyed command `-MOVED` to
+the holder's client address, read from the member's record (at most once
+a second), or `-TRYAGAIN` while no holder can be named (a takeover in
+progress, or the gateway's own lease from before a restart): a client
+still connected to a gateway that lost the member would otherwise write
+into Kythira for slots a Redis node owns. A command after `ASKING`, and
+`RESTORE-ASKING`, is served by any gateway: a Redis node sends those for a
+slot it is moving to the member, possibly to an earlier holder's address
+it has not yet replaced, and the keys are Kythira's.
 
 ### Licence position
 
@@ -248,7 +276,7 @@ not code, is the reference.
 | M3 | Exports without the snapshot build are consistent per group, not across groups |
 | M4 | A Kythira member is a primary with no replicas; Kythira keeps it available internally instead |
 | M5 | Bulk copy without keyspace notifications needs writes stopped for an exact final state |
-| M6 | A slot export without the snapshot build deletes a moved batch without `WATCH`; a write that passed the in-flight check but takes longer than the 100 ms grace to apply can be lost |
+| M6 | A slot export without the snapshot build deletes a moved batch without `WATCH`. Commands through the member's gateway hold their keys until they have run and a batch waits for them (task 15b); a write that reaches the data layer another way and takes longer than the 100 ms grace to apply can still be lost |
 
 ## Testing strategy
 
