@@ -16,7 +16,7 @@
 //   - writes, zeroes and hydrate writes become log commands; the answer
 //     is `ok` at commit, `io_suspended` when the proposal's outcome is
 //     unknown (it may still commit, so the initiator resends);
-//   - a read confirms leadership (`read_state`: the lease when the group
+//   - a read confirms leadership (`read_barrier`: the lease when the group
 //     holds one, else a ReadIndex round), waits out overlapping
 //     uncommitted writes, reads, and answers only if this node still
 //     leads in the same term, since another leader's entries could
@@ -277,7 +277,7 @@ private:
                     PartDone done) -> void {
         Read r{h, col, term, clock::now() + _options.attempt_timeout, std::move(done)};
         auto shared = std::make_shared<Read>(std::move(r));
-        _node.read_state(_options.attempt_timeout)
+        _node.read_barrier(_options.attempt_timeout)
             .thenValue([post = _post, self = this->weak_from_this(), shared](auto&&) {
                 post([self, shared] {
                     if (auto s = self.lock()) {
