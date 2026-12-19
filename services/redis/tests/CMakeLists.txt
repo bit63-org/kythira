@@ -143,6 +143,17 @@ set_tests_properties(redis_endpoint_credentials_unit_test PROPERTIES LABELS "uni
 # Task 8: telling the other side of a migration apart.
 kythira_redis_test(redis_peer_unit_test redis_peer_unit_test.cpp)
 set_tests_properties(redis_peer_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+# Task 12 (phase B): the cluster bus codec. The golden test reads frames
+# captured between nodes of every pinned Redis and Valkey version
+# (golden/cluster_bus/capture_cluster_bus.py); the fuzz test mutates them.
+set(KYTHIRA_REDIS_BUS_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/golden/cluster_bus")
+foreach(_bus_test IN ITEMS redis_cluster_bus_unit_test redis_cluster_bus_golden_test
+        redis_cluster_bus_fuzz_test)
+    kythira_redis_test(${_bus_test} ${_bus_test}.cpp)
+    target_compile_definitions(${_bus_test} PRIVATE
+        KYTHIRA_REDIS_BUS_GOLDEN_DIR="${KYTHIRA_REDIS_BUS_GOLDEN_DIR}")
+    set_tests_properties(${_bus_test} PROPERTIES LABELS "unit;redis" TIMEOUT 120)
+endforeach()
 # Task 2 follow-up: job records in the catalog's migration section.
 kythira_redis_test(redis_migration_catalog_store_unit_test redis_migration_catalog_store_unit_test.cpp)
 set_tests_properties(redis_migration_catalog_store_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
