@@ -271,6 +271,31 @@ public:
         return _config_epoch;
     }
 
+    /// Mark `slot` as being imported from `from` (`CLUSTER SETSLOT ...
+    /// IMPORTING` on the member; task 14): clients that were sent here by
+    /// `-ASK` are served for it. `from` zero clears the mark.
+    void set_importing(std::uint16_t slot, const redis_bus_node_id& from) {
+        if (slot >= redis_bus_slots) {
+            return;
+        }
+        if (from == redis_bus_node_id{}) {
+            _importing.erase(slot);
+        } else {
+            _importing[slot] = from;
+        }
+    }
+    /// Slots being imported, and the node each comes from.
+    [[nodiscard]] auto importing() const -> const std::map<std::uint16_t, redis_bus_node_id>& {
+        return _importing;
+    }
+
+    /// Take `slot` at the end of its import: the mark goes and the slot is
+    /// claimed under a new config epoch. Returns the epoch.
+    auto finish_import(std::uint16_t slot) -> std::uint64_t {
+        _importing.erase(slot);
+        return claim_slots({slot});
+    }
+
     /// Give `slot` up to `to` (the end of a slot export).
     void release_slot(std::uint16_t slot, const redis_bus_node_id& to) {
         if (slot < redis_bus_slots && _owner[slot] == _config._id) {
@@ -922,6 +947,7 @@ private:
     redis_member_vote_guard _vote_guard;
     std::map<redis_bus_node_id, redis_member_node> _nodes;
     std::map<redis_bus_node_id, std::uint64_t> _forgotten;
+    std::map<std::uint16_t, redis_bus_node_id> _importing;
     std::array<redis_bus_node_id, redis_bus_slots> _owner{};
     redis_bus_slot_bitmap _slots{};
     std::uint64_t _current_epoch = 0;

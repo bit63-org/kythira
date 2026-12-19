@@ -24,7 +24,8 @@
 ///   <flags> <primary|-> <ping-sent> <pong-received> <config-epoch>
 ///   <connected|disconnected> <slots...>`, flags in Redis's order
 ///   (`myself,master,slave,fail?,fail,handshake,noaddr,nofailover`,
-///   `noflags` when none). A node in handshake is listed as Redis lists it.
+///   `noflags` when none), and on this member's own line its imports as
+///   `[<slot>-<-<source id>]`, as Redis shows its own.
 /// - `CLUSTER SLOTS` gives each contiguous range of one owner, the owner
 ///   first and then its replicas that are not `FAIL`; a node entry is ip,
 ///   port, id and the hostname metadata (Redis 7.0+ shape).
@@ -95,6 +96,8 @@ struct redis_member_view {
     bool _ok = false;
     /// Every node, this member first.
     std::vector<redis_member_view_node> _nodes;
+    /// Slots this member is importing (task 14), and the source's id.
+    std::map<std::uint16_t, std::string> _importing;
     /// Slot -> index in `_nodes`, or `k_unowned`.
     std::vector<std::uint16_t> _owner = std::vector<std::uint16_t>(redis_bus_slots, k_unowned);
 
@@ -105,8 +108,13 @@ struct redis_member_view {
         return &_nodes[_owner[slot]];
     }
 
-    /// Where a command on `slot` goes.
-    [[nodiscard]] auto route(std::uint16_t slot) const -> redis_member_route {
+    /// Where a command on `slot` goes. `asking`: the client sent `ASKING`
+    /// (or the command is `RESTORE-ASKING`), so a slot being imported here
+    /// is served, as a Redis node serves its `IMPORTING` slots.
+    [[nodiscard]] auto route(std::uint16_t slot, bool asking = false) const -> redis_member_route {
+        if (asking && _importing.contains(slot)) {
+            return {redis_member_route::kind::here, {}};
+        }
         const auto* n = owner_of(slot);
         if (n == nullptr) {
             return {redis_member_route::kind::unowned, {}};
@@ -118,8 +126,9 @@ struct redis_member_view {
     }
 
     /// The error a client gets for `slot`, or none when it is served here.
-    [[nodiscard]] auto redirect(std::uint16_t slot) const -> std::optional<std::string> {
-        const auto r = route(slot);
+    [[nodiscard]] auto redirect(std::uint16_t slot, bool asking = false) const
+        -> std::optional<std::string> {
+        const auto r = route(slot, asking);
         switch (r._kind) {
             case redis_member_route::kind::here:
                 return std::nullopt;
@@ -180,6 +189,9 @@ namespace redis_member_view_detail {
     v._current_epoch = m.current_epoch();
     v._config_epoch = m.config_epoch();
     v._ok = m.cluster_ok();
+    for (const auto& [slot, from] : m.importing()) {
+        v._importing[slot] = redis_bus_id_text(from);
+    }
 
     redis_member_view_node self;
     self._id = v._self;
@@ -275,6 +287,11 @@ namespace redis_member_view_detail {
             out += ' ';
             out += first == last ? std::to_string(first)
                                  : std::to_string(first) + "-" + std::to_string(last);
+        }
+        if (n.is(redis_bus_node_flag::myself)) {
+            for (const auto& [slot, from] : v._importing) {
+                out += " [" + std::to_string(slot) + "-<-" + from + "]";
+            }
         }
         out += '\n';
     }
