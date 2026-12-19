@@ -219,6 +219,18 @@ then `CLUSTER SETSLOT s NODE M` on `M`, `R` and the others, bumping `M`'s
 epoch. Export reverses roles, with Kythira's gateway acting as `MIGRATE`
 sender. Per-slot progress is a checkpoint in the job.
 
+`STEP n` moves `n` slots of one Redis node together (default 1): each
+`SETSLOT` round is pipelined for the lot and the member claims them under
+one epoch, so the whole keyspace moves in seconds on Redis (Valkey 8+
+waits for its replicas on every `SETSLOT`, about a minute for 16384
+slots) instead of the hour one slot at a time takes. A Redis primary left
+with no slot makes itself a replica of the node that took them, which a
+member cannot feed (M4) and which could later fail the member over with
+no data, so an import first sets `cluster-allow-replica-migration no` on
+every node; Redis follows anyway when the one update that empties it is
+all the member owns, so a step never takes a primary's last slots while
+the member owns none (a primary holding a single slot is the exception).
+
 ### Licence position
 
 The bus is implemented from the Redis Cluster specification (published

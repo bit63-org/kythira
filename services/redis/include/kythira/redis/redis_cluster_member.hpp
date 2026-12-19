@@ -296,6 +296,15 @@ public:
         return claim_slots({slot});
     }
 
+    /// Take several slots at the end of one import step, under one new
+    /// config epoch. Returns the epoch.
+    auto finish_imports(const std::vector<std::uint16_t>& slots) -> std::uint64_t {
+        for (auto s : slots) {
+            _importing.erase(s);
+        }
+        return claim_slots(slots);
+    }
+
     /// Give `slot` up to `to` (the end of a slot export).
     void release_slot(std::uint16_t slot, const redis_bus_node_id& to) {
         if (slot < redis_bus_slots && _owner[slot] == _config._id) {
