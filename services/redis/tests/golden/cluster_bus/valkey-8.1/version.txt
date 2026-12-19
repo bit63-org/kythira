@@ -1,0 +1,3 @@
+redis_version:7.2.4
+server_name:valkey
+valkey_version:8.1.13

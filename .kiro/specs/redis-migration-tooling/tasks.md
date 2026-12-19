@@ -182,11 +182,27 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
 
 ## Phase B — joining a Redis Cluster as a member
 
-- [ ] 12. Cluster bus codec
+- [x] 12. Cluster bus codec
   - Header and every message type, ping extensions of the pinned
     versions, captured-traffic golden tests per pinned version, version
     refusal
   - _Requirements: 15.1, 15.7, 15.9_
+  - Done: `redis_cluster_bus.hpp` (header, every message type, Valkey's
+    light header, extensions 0-3 everywhere and 4-7 by dialect, unknown
+    types and extensions kept, every length checked before the frame is
+    trusted, a stream reader with a frame limit) and the version table
+    (`redis_bus_dialect_for`: pinned minors only, managed services sent to
+    phase A). `golden/cluster_bus/capture_cluster_bus.py` records the bus
+    of a six-node cluster of each pinned version through a sidecar proxy
+    (creation, pub/sub, manual failover, a primary shut down, `FORGET`, a
+    stale primary's return); on 2026-12-19 every frame of Redis 7.2-8.4
+    and Valkey 7.2-9.0 decoded and re-encoded to the same bytes. Observed,
+    not documented: an extension's header is length first, then type;
+    nodes set the extensions flag on every ping, with or without
+    extensions; Valkey 8.0+ pub/sub goes light between Valkey nodes; Valkey
+    9 sends ids 4-7 only when the client addresses are configured. Unit and
+    fuzz tests. `MODULE` is not captured (it needs a module); `UPDATE`
+    appeared for Redis 8.x and Valkey 8.0.
 
 - [ ] 13. Members: join, gossip, failure detection, votes, leave
   - `KYTHIRA.CLUSTER JOIN|LEAVE`, member records and leases, gossip
