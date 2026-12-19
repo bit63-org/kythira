@@ -1127,6 +1127,34 @@ BOOST_AUTO_TEST_CASE(dropping_the_data_role_can_discard_replicas_on_request) {
     BOOST_TEST(!settle_held_replicas(options_for("gateway", {})));
 }
 
+// redis-migration-tooling task 13: Redis Cluster member bus ports.
+BOOST_AUTO_TEST_CASE(cluster_member_bus_ports_parse) {
+    const gateway_env env;
+    ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+    ::unsetenv("KYTHIRA_REDIS_CLUSTER_BUS_PORT");
+    ::unsetenv("KYTHIRA_REDIS_CLUSTER_BUS_PORTS");
+    BOOST_TEST(from_env()._gateway._cluster_bus_port == 0);
+    BOOST_TEST(from_env()._gateway._cluster_bus_ports == 4);
+    ::setenv("KYTHIRA_REDIS_CLUSTER_BUS_PORT", "16379", 1);
+#if defined(KYTHIRA_REDIS_CLUSTER_MEMBER)
+    ::setenv("KYTHIRA_REDIS_CLUSTER_BUS_PORTS", "8", 1);
+    BOOST_TEST(from_env()._gateway._cluster_bus_port == 16379);
+    BOOST_TEST(from_env()._gateway._cluster_bus_ports == 8);
+    for (const char* bad : {"0", "65", "x"}) {
+        ::setenv("KYTHIRA_REDIS_CLUSTER_BUS_PORTS", bad, 1);
+        BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+    }
+    ::setenv("KYTHIRA_REDIS_CLUSTER_BUS_PORTS", "4", 1);
+    ::setenv("KYTHIRA_REDIS_CLUSTER_BUS_PORT", "65534", 1);
+    BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);  // runs past 65535
+#else
+    // A build without members refuses bus ports.
+    BOOST_CHECK_THROW((void)from_env(), std::invalid_argument);
+#endif
+    ::unsetenv("KYTHIRA_REDIS_CLUSTER_BUS_PORT");
+    ::unsetenv("KYTHIRA_REDIS_CLUSTER_BUS_PORTS");
+}
+
 // Task 32: the Cluster protocol compatibility mode's settings.
 BOOST_AUTO_TEST_CASE(cluster_mode_settings_parse) {
     const auto clear = [] {

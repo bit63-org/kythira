@@ -1135,6 +1135,27 @@ auto from_env() -> node_options {
             "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_REDIRECTS=on needs "
             "KYTHIRA_REDIS_KEYSPACE=slot");
     }
+    // Redis Cluster members (redis-migration-tooling task 13).
+    {
+        const auto bus = to_u64("KYTHIRA_REDIS_CLUSTER_BUS_PORT",
+                                get_opt("KYTHIRA_REDIS_CLUSTER_BUS_PORT", "0"));
+        const auto ports = to_u64("KYTHIRA_REDIS_CLUSTER_BUS_PORTS",
+                                  get_opt("KYTHIRA_REDIS_CLUSTER_BUS_PORTS", "4"));
+        if (bus > 65535 || ports == 0 || ports > 64 || bus + ports - 1 > 65535) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_BUS_PORT is a port and "
+                "KYTHIRA_REDIS_CLUSTER_BUS_PORTS 1-64 ports from it");
+        }
+#if !defined(KYTHIRA_REDIS_CLUSTER_MEMBER)
+        if (bus != 0) {
+            throw std::invalid_argument(
+                "redis_gateway_node: KYTHIRA_REDIS_CLUSTER_BUS_PORT needs a build with "
+                "CONFIG_REDIS_CLUSTER_MEMBER=y");
+        }
+#endif
+        g._cluster_bus_port = static_cast<std::uint16_t>(bus);
+        g._cluster_bus_ports = static_cast<std::uint16_t>(ports);
+    }
     if (g._transactions && o._cache._persistence == cache_persistence::file) {
         // The disk-backed cache's state machine is not wrapped for
         // transactions (its chunk-referencing snapshots are untested under
@@ -1342,6 +1363,8 @@ auto usage() -> std::string {
            "  KYTHIRA_REDIS_CLUSTER_CROSS_SLOT deny | allow multi-key across slots   [deny]\n"
            "  KYTHIRA_REDIS_KEYSPACE    ordered | slot (route keys by hash slot)     [ordered]\n"
            "  KYTHIRA_REDIS_CLUSTER_REDIRECTS  on: -MOVED to the slot leader's gateway [off]\n"
+           "  KYTHIRA_REDIS_CLUSTER_BUS_PORT   first bus port for Redis Cluster members [0: none]\n"
+           "  KYTHIRA_REDIS_CLUSTER_BUS_PORTS  bus ports from it, one per member      [4]\n"
            "  KYTHIRA_REDIS_READ_CONSISTENCY   leader | any_replica | linearizable    [leader]\n"
            "  KYTHIRA_REDIS_TRANSACTIONS       MSET/MGET/multi-key DEL/MULTI as transactions "
            "[off]\n"

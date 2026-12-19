@@ -23,7 +23,9 @@
 #include <kythira/redis/redis_evacuation.hpp>
 #include <kythira/redis/redis_gateway_impl.hpp>
 #include <kythira/redis/redis_kv_state_machine.hpp>
+#include "support/redis_cluster_nodes.hpp"
 #include "support/redis_raft_bundles.hpp"
+#include "test_ports.hpp"
 
 #if !defined(KYTHIRA_FUTURE_BACKEND_STDEXEC) && !defined(KYTHIRA_FUTURE_BACKEND_BOOST)
 #include <folly/init/Init.h>
@@ -41,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -140,7 +143,9 @@ auto bulk(const std::string& s) -> std::string {
 /// holding no catalog group until the upgrade founds it.
 class data_cluster {
 public:
-    data_cluster() {
+    /// `bus_base`: each gateway gets two cluster bus ports from
+    /// `bus_base + 2 * (id - 1)` (redis-migration-tooling task 13); 0, none.
+    explicit data_cluster(std::uint16_t bus_base = 0) {
         _acl.reload(acl_text());
         for (node_id_t id = 1; id <= k_nodes; ++id) {
             _hosts.push_back(std::make_unique<host_type>(make_config(id)));
@@ -180,6 +185,10 @@ public:
             cfg._worker_threads = 4;
             cfg._command_timeout = 3000ms;
             cfg._allow_plaintext_forwarding = true;
+            if (bus_base != 0) {
+                cfg._cluster_bus_port = static_cast<std::uint16_t>(bus_base + 2 * (id - 1));
+                cfg._cluster_bus_ports = 2;
+            }
             cfg._evacuate = [this, id](const std::vector<std::string>& args, bool internal) {
                 return _controllers.at(id - 1)->handle(args, internal);
             };
@@ -647,6 +656,140 @@ BOOST_AUTO_TEST_CASE(migration_jobs_live_in_the_catalog, *boost::unit_test::time
     BOOST_TEST(done.find(bulk("refusals") + "*0\r\n") != std::string::npos, done);
     BOOST_TEST(std::stoul(job_field(done, "keys-checked")) >= 20U, done);
     BOOST_TEST(done.find("ops-secret") == std::string::npos);
+}
+
+// redis-migration-tooling task 13 (Requirements 15.1, 15.3, 15.6): with
+// KYTHIRA_REDIS_SERVER naming a server of a pinned version, two members
+// join a six-node Redis Cluster from node 1, which runs both; node 1 is
+// cut off from the catalog, its members stop for want of a lease, and
+// nodes 2 and 3 take them over from their records at their own bus ports
+// before any Redis node marks them FAIL; LEAVE from node 2 makes every
+// node forget them.
+BOOST_AUTO_TEST_CASE(cluster_members_join_move_between_gateways_and_leave,
+                     *boost::unit_test::timeout(400)) {
+    namespace rn = kythira::testing::redis_nodes;
+    const char* bin = std::getenv("KYTHIRA_REDIS_SERVER");
+    if (bin == nullptr || *bin == '\0') {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER unset: skipped");
+        return;
+    }
+    const auto base = kythira::testing::free_port_block(6);
+    std::vector<std::string> ids;
+    auto nodes = rn::start_cluster(bin, base, ids, 6000);
+    const auto bus_base = kythira::testing::free_port_block(2 * k_nodes);
+    data_cluster c(bus_base);
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    const auto joined =
+        one->call({"KYTHIRA.CLUSTER", "JOIN", "127.0.0.1:" + std::to_string(base), "MEMBERS", "2"});
+    if (joined.find("not a supported cluster bus version") != std::string::npos) {
+        BOOST_TEST_MESSAGE("not a pinned version: skipped (" + joined + ")");
+        return;
+    }
+    BOOST_REQUIRE_MESSAGE(joined.starts_with("*2\r\n"), joined);
+    std::vector<std::string> members;
+    for (std::size_t at = joined.find("$40\r\n"); at != std::string::npos;
+         at = joined.find("$40\r\n", at + 1)) {
+        members.push_back(joined.substr(at + 5, 40));
+    }
+    BOOST_REQUIRE_EQUAL(members.size(), 2U);
+    // The same JOIN again is refused: the cluster is a member already.
+    BOOST_TEST(one->call({"KYTHIRA.CLUSTER", "JOIN", "127.0.0.1:" + std::to_string(base)})
+                   .find("already a member") != std::string::npos);
+
+    // Every node lists both members, connected, at one of `gateway`'s bus
+    // ports; never FAIL (PFAIL, `fail?`, may come and go).
+    const auto on_gateways = [&](const std::vector<node_id_t>& gateways) {
+        for (auto& n : nodes) {
+            for (const auto& m : members) {
+                const auto line = rn::nodes_line(*n, m);
+                std::istringstream fields(line);
+                std::string id;
+                std::string address;
+                std::string flags;
+                fields >> id >> address >> flags;
+                if (line.empty() || !line.ends_with("connected") ||
+                    ("," + flags + ",").find(",fail,") != std::string::npos ||
+                    address.find(",kythira-") == std::string::npos) {
+                    return false;
+                }
+                bool at_one = false;
+                for (const auto g : gateways) {
+                    for (int p = 0; p < 2; ++p) {
+                        const auto bus = std::to_string(bus_base + 2 * (g - 1) + p);
+                        at_one = at_one || line.find("@" + bus + ",") != std::string::npos;
+                    }
+                }
+                if (!at_one) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    BOOST_REQUIRE_MESSAGE(c.await([&] { return on_gateways({1}); }, 30s),
+                          nodes[0]->call({"CLUSTER", "NODES"}));
+    auto three = admin(c, 3);
+    const auto listed = three->call({"KYTHIRA.CLUSTER", "MEMBERS"});
+    BOOST_TEST(listed.starts_with("*2\r\n"), listed);
+    BOOST_TEST(job_field(listed, "lease-owner") == "gateway-1");
+    BOOST_TEST(
+        job_field(listed, "dialect")
+            .starts_with(nodes[0]->call({"INFO", "server"}).find("valkey") != std::string::npos
+                             ? "valkey "
+                             : "redis "));
+
+    // Node 1 is cut off: its members cannot renew their leases, so they
+    // stop their bus before the leases run out, and nodes 2 and 3 claim
+    // them (whichever scans first may take both: each has two bus ports)
+    // and take over, all within the node timeout.
+    c.isolate(1);
+    const auto moved_at = std::chrono::steady_clock::now();
+    BOOST_REQUIRE_MESSAGE(c.await(
+                              [&] {
+                                  (void)c.gateway(2).run_maintenance();
+                                  (void)c.gateway(3).run_maintenance();
+                                  return on_gateways({2, 3});
+                              },
+                              30s),
+                          nodes[0]->call({"CLUSTER", "NODES"}));
+    BOOST_TEST_MESSAGE("members moved in " +
+                       std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - moved_at)
+                                          .count()) +
+                       " ms");
+    for (auto& n : nodes) {
+        BOOST_TEST(n->call({"CLUSTER", "INFO"}).find("cluster_state:ok") != std::string::npos);
+    }
+
+    // LEAVE from node 2: both members stop and every node forgets them.
+    auto two = admin(c, 2);
+    const auto left = two->call({"KYTHIRA.CLUSTER", "LEAVE"});
+    BOOST_TEST(left == ":12\r\n", left);
+    BOOST_TEST(c.await(
+        [&] {
+            for (auto& n : nodes) {
+                for (const auto& m : members) {
+                    if (!rn::nodes_line(*n, m).empty()) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        10s));
+    // Each member's worker ends its job as cancelled (or, if it stopped
+    // for want of a lease, the next claim does).
+    BOOST_TEST(c.await(
+        [&] {
+            (void)c.gateway(2).run_maintenance();
+            (void)c.gateway(3).run_maintenance();
+            return two->call({"KYTHIRA.CLUSTER", "MEMBERS"}) == "*0\r\n";
+        },
+        30s));
+    BOOST_TEST(two->call({"KYTHIRA.CLUSTER", "LEAVE"}).find("not a member") != std::string::npos);
+    c.rejoin(1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

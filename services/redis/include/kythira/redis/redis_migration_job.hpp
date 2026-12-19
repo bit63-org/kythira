@@ -61,6 +61,8 @@ enum class redis_migration_kind : std::uint8_t {
     copy_in = 5,
     copy_out = 6,
     verify = 7,
+    /// A Redis Cluster member (task 13): runs until `KYTHIRA.CLUSTER LEAVE`.
+    cluster_member = 8,
 };
 
 enum class redis_migration_state : std::uint8_t {
@@ -88,6 +90,8 @@ enum class redis_migration_state : std::uint8_t {
             return "copy-out";
         case redis_migration_kind::verify:
             return "verify";
+        case redis_migration_kind::cluster_member:
+            return "cluster-member";
     }
     return "unknown";
 }
@@ -276,7 +280,7 @@ private:
     redis_migration_job j;
     j._id = r.str();
     const auto kind = r.u8();
-    if (kind < 1 || kind > 7) {
+    if (kind < 1 || kind > 8) {
         throw redis_migration_decode_error("migration job record: unknown kind");
     }
     j._kind = static_cast<redis_migration_kind>(kind);

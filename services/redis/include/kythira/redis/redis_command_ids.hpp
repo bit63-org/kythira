@@ -184,9 +184,10 @@ enum class redis_command_id : std::uint16_t {
     psync = 210,
     replconf = 211,
     wait = 212,
+    kythira_cluster = 213,
 };
 
-inline constexpr std::array<redis_command_info, 161> k_redis_commands{{
+inline constexpr std::array<redis_command_info, 162> k_redis_commands{{
     {"ACL", 142, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "server", "6.0.0", 31, ""},
     {"APPEND", 41, 3, redis_command_flag::write | redis_command_flag::denyoom | redis_command_flag::fast, redis_acl_category::write | redis_acl_category::string | redis_acl_category::fast, 1, 1, 1, redis_command_path::write, redis_command_status::shipped, "string", "2.0.0", 3, ""},
     {"ASKING", 146, 1, redis_command_flag::fast, redis_acl_category::fast | redis_acl_category::connection, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "cluster", "3.0.0", 32, ""},
@@ -251,6 +252,7 @@ inline constexpr std::array<redis_command_info, 161> k_redis_commands{{
     {"KEYS", 110, 2, redis_command_flag::readonly, redis_acl_category::keyspace | redis_acl_category::read | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::fan_out, redis_command_status::shipped, "generic", "1.0.0", 12, "request_policy:all_shards nondeterministic_output_order"},
     {"KYTHIRA.ADVISE", 27, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::local, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
     {"KYTHIRA.CATALOG", 119, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 23, ""},
+    {"KYTHIRA.CLUSTER", 213, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 0, ""},
     {"KYTHIRA.DELPREFIX", 112, -2, redis_command_flag::write | redis_command_flag::admin, redis_acl_category::keyspace | redis_acl_category::write | redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 13, ""},
     {"KYTHIRA.FORMAT", 30, -2, redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::slow | redis_acl_category::dangerous, 0, 0, 0, redis_command_path::admin, redis_command_status::shipped, "kythira", "7.0.0", 2, ""},
     {"KYTHIRA.INSTALL", 118, -5, redis_command_flag::write | redis_command_flag::admin | redis_command_flag::noscript | redis_command_flag::loading | redis_command_flag::stale, redis_acl_category::admin | redis_acl_category::write | redis_acl_category::slow | redis_acl_category::dangerous, 1, 1, 1, redis_command_path::local, redis_command_status::shipped, "kythira", "7.0.0", 11, ""},
