@@ -154,6 +154,13 @@ foreach(_bus_test IN ITEMS redis_cluster_bus_unit_test redis_cluster_bus_golden_
         KYTHIRA_REDIS_BUS_GOLDEN_DIR="${KYTHIRA_REDIS_BUS_GOLDEN_DIR}")
     set_tests_properties(${_bus_test} PROPERTIES LABELS "unit;redis" TIMEOUT 120)
 endforeach()
+# Task 13 (phase B): a member's bus rules frame by frame, and (with
+# KYTHIRA_REDIS_SERVER naming a redis-server or valkey-server) a member
+# service joining, voting in and leaving a real six-node cluster.
+kythira_redis_test(redis_cluster_member_unit_test redis_cluster_member_unit_test.cpp)
+set_tests_properties(redis_cluster_member_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
+kythira_redis_test(redis_cluster_member_live_test redis_cluster_member_live_test.cpp)
+set_tests_properties(redis_cluster_member_live_test PROPERTIES LABELS "integration;redis" TIMEOUT 300)
 # Task 2 follow-up: job records in the catalog's migration section.
 kythira_redis_test(redis_migration_catalog_store_unit_test redis_migration_catalog_store_unit_test.cpp)
 set_tests_properties(redis_migration_catalog_store_unit_test PROPERTIES LABELS "unit;redis" TIMEOUT 60)
