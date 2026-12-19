@@ -67,6 +67,9 @@ inline constexpr std::string_view address = "address";  ///< the holder's `ip:po
 inline constexpr std::string_view import_slots = "import";
 inline constexpr std::string_view import_batch = "import-batch";
 inline constexpr std::string_view import_rate = "import-rate";
+/// Slots moved together in one step (task 15): one `MIGRATING` / `NODE`
+/// round for the lot, pipelined, under one config epoch. Default 1.
+inline constexpr std::string_view import_step = "import-step";
 inline constexpr std::string_view import_user = "import-user";
 inline constexpr std::string_view import_password_env = "import-password-env";
 inline constexpr std::string_view import_password_file = "import-password-file";
@@ -77,6 +80,7 @@ inline constexpr std::string_view export_slots = "export";
 inline constexpr std::string_view export_to = "export-to";
 inline constexpr std::string_view export_batch = "export-batch";
 inline constexpr std::string_view export_rate = "export-rate";
+inline constexpr std::string_view export_step = "export-step";
 inline constexpr std::string_view export_error = "export-error";
 }  // namespace redis_member_option
 
@@ -150,6 +154,18 @@ inline constexpr std::string_view export_error = "export-error";
         s = e + 1;
     }
     return out;
+}
+
+/// A list of slots in the same form, for logs and errors.
+[[nodiscard]] inline auto redis_member_slots_text(const std::vector<std::uint16_t>& slots)
+    -> std::string {
+    redis_bus_slot_bitmap bits{};
+    for (const auto s : slots) {
+        if (s < redis_bus_slots) {
+            redis_bus_set_slot(bits, s, true);
+        }
+    }
+    return redis_member_slots_text(bits);
 }
 
 namespace redis_member_detail {

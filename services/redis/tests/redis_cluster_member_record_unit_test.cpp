@@ -48,7 +48,7 @@ BOOST_AUTO_TEST_CASE(slot_ranges_round_trip_and_bad_ones_are_refused) {
     redis_bus_set_slot(s, 16383, true);
     BOOST_TEST(redis_member_slots_text(s) == "0-5460,7000,16383");
     BOOST_TEST((redis_member_slots_parse("0-5460,7000,16383") == s));
-    BOOST_TEST(redis_member_slots_text({}).empty());
+    BOOST_TEST(redis_member_slots_text(redis_bus_slot_bitmap{}).empty());
     BOOST_TEST((redis_member_slots_parse("") == redis_bus_slot_bitmap{}));
     for (const auto* bad : {"16384", "5-3", "x", "1,", "-1", "1-"}) {
         BOOST_TEST(!redis_member_slots_parse(bad).has_value(), bad);

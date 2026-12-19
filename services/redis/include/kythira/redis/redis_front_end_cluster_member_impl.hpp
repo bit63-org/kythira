@@ -70,9 +70,22 @@ public:
         (void)_client->pipeline(redis_peer_introduction(version));
     }
 
-    auto call(const std::vector<std::string>& argv) -> redis_reply { return _client->call(argv); }
+    /// Each exchange gets its own deadline, so a connection may serve a
+    /// whole slot move (`MIGRATE` waits up to 10 s itself).
+    auto call(const std::vector<std::string>& argv) -> redis_reply {
+        _link->set_deadline(std::chrono::steady_clock::now() + k_exchange_timeout);
+        return _client->call(argv);
+    }
+
+    /// The commands sent at once, then every reply in order.
+    auto pipeline(const std::vector<std::vector<std::string>>& cmds) -> std::vector<redis_reply> {
+        _link->set_deadline(std::chrono::steady_clock::now() + k_exchange_timeout);
+        return _client->pipeline(cmds);
+    }
 
 private:
+    static constexpr std::chrono::seconds k_exchange_timeout{15};
+
     std::unique_ptr<redis_forward_link> _link;
     std::unique_ptr<forward_psync_link> _io;
     std::unique_ptr<redis_remote_client> _client;
@@ -103,6 +116,20 @@ inline auto cluster_ip_of(const std::string& host) -> std::string {
 /// How long an export batch waits after marking its keys in flight, for
 /// commands already past the check to finish (task 14b; M6).
 inline constexpr std::uint64_t k_member_export_grace_ms = 100;
+
+/// The most slots one import or export step moves together (`STEP n`).
+inline constexpr std::uint64_t k_member_max_step = 1024;
+
+/// A `STEP` value as a number of slots, 0 when out of range.
+[[nodiscard]] inline auto redis_member_step(std::string_view text) -> std::uint64_t {
+    std::uint64_t v = 0;
+    if (std::from_chars(text.data(), text.data() + text.size(), v).ptr !=
+            text.data() + text.size() ||
+        v > k_member_max_step) {
+        return 0;
+    }
+    return v;
+}
 
 /// A member's slot imports (task 14), shared by its worker, the writer of
 /// its record and the import thread. The record holds what is left to
@@ -573,10 +600,10 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_member_importing(std::uint1
 }
 
 /// `KYTHIRA.CLUSTER IMPORT <slots> [TO <node id>] [BATCH n] [RATE keys/s]
-/// [AUTH-USER u] [AUTH-PASSWORD-ENV name | AUTH-PASSWORD-FILE file]`
+/// [STEP n] [AUTH-USER u] [AUTH-PASSWORD-ENV name | AUTH-PASSWORD-FILE file]`
 /// (Requirement 15.4): add the slots ("0-100,200") to what a member (the
 /// first, or the one named) still has to import. The member's lease holder
-/// imports them one at a time; the record says what is left, so another
+/// imports them `STEP` at a time (default one); the record says what is left, so another
 /// holder picks up where the last stopped. The `AUTH-*` options name the
 /// Kythira user the Redis node's `MIGRATE` logs in as; the password is
 /// named by reference so whichever gateway holds the member can read it.
@@ -617,6 +644,12 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_import(session& s, const re
         } else if (opt == "RATE" && has_next) {
             if (!number(redis_member_option::import_rate)) {
                 return s._writer.error("ERR RATE must be keys per second (0: no limit)");
+            }
+        } else if (opt == "STEP" && has_next) {
+            if (!number(redis_member_option::import_step) ||
+                redis_member_step(set[std::string(redis_member_option::import_step)]) == 0) {
+                return s._writer.error("ERR STEP must be 1 to " +
+                                       std::to_string(k_member_max_step) + " slots");
             }
         } else if (opt == "AUTH-USER" && has_next) {
             set[std::string(redis_member_option::import_user)] = a[++i];
@@ -721,7 +754,9 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_import(session& s, const re
 }
 
 /// The import thread of one member (Requirement 15.4, design "Slot
-/// moves"), one slot at a time, for slot `s` owned by Redis node `R`:
+/// moves"), `STEP` slots of one Redis node `R` at a time (default one;
+/// each round below is pipelined for the lot, under one config epoch);
+/// for each slot `s`:
 ///
 /// 1. the member marks `s` importing from `R` (clients `-ASK`ed here are
 ///    served) and `CLUSTER SETSLOT s MIGRATING <member>` goes to `R`;
@@ -761,24 +796,51 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
     };
-    const auto import_one = [&](std::uint16_t slot) {
+    // Publish the member's view now rather than at the worker's next tick:
+    // clients sent here by `-ASK` must find the slot marked importing.
+    const auto publish = [&] {
+        auto view = std::make_shared<const redis_member_view>(
+            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
+        const auto self = view->_self;
+        std::lock_guard lock(_member_views_mutex);
+        _member_views[self] = std::move(view);
+    };
+    const auto claim = [&](const std::vector<std::uint16_t>& slots, std::string_view why) {
+        if (slots.empty()) {
+            return;
+        }
+        const auto epoch =
+            svc.with_member([&](redis_cluster_member& m) { return m.finish_imports(slots); });
+        publish();
+        _logger.log(log_level::info, why,
+                    {{"job", job._id},
+                     {"slots", redis_member_slots_text(slots)},
+                     {"epoch", std::to_string(epoch)}});
+    };
+    // One step: the slots in `candidates` that the first one's owner holds
+    // (the rest wait for the next step), moved together.
+    const auto import_step = [&](const std::vector<std::uint16_t>& candidates) {
         const auto view =
             svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); });
-        const auto* owner = view.owner_of(slot);
-        if (owner != nullptr && owner->_id == view._self) {
-            return;
+        std::vector<std::uint16_t> unowned;
+        std::vector<std::uint16_t> group;
+        const redis_member_view_node* owner = nullptr;
+        for (const auto slot : candidates) {
+            const auto* o = view.owner_of(slot);
+            if (o != nullptr && o->_id == view._self) {
+                continue;
+            }
+            if (o == nullptr) {
+                unowned.push_back(slot);
+            } else if (o->_kythira) {
+                refuse(slot, "it belongs to Kythira member " + o->_id);
+            } else if (owner == nullptr || o->_id == owner->_id) {
+                owner = o;
+                group.push_back(slot);
+            }
         }
-        if (owner == nullptr) {
-            const auto epoch =
-                svc.with_member([&](redis_cluster_member& m) { return m.finish_import(slot); });
-            _logger.log(log_level::info, "redis cluster member: claimed an unowned slot",
-                        {{"job", job._id},
-                         {"slot", std::to_string(slot)},
-                         {"epoch", std::to_string(epoch)}});
-            return;
-        }
-        if (owner->_kythira) {
-            refuse(slot, "it belongs to Kythira member " + owner->_id);
+        claim(unowned, "redis cluster member: claimed unowned slots");
+        if (group.empty()) {
             return;
         }
         std::string error;
@@ -814,50 +876,104 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
         }
         // Where the source reaches this member (it may know an address
         // the member never announced: the link's), and who the source says
-        // owns the slot: a slot freed by `DELSLOTS` everywhere is still
+        // owns each slot: a slot freed by `DELSLOTS` everywhere is still
         // the old owner's in gossip until someone claims it.
         std::string ip;
         std::uint16_t port = 0;
-        std::optional<std::string> claimant;
         for (const auto& n : *nodes) {
-            const auto id = redis_bus_id_text(n._id);
-            if (id == view._self) {
+            if (redis_bus_id_text(n._id) == view._self) {
                 ip = n._ip;
                 port = n._port;
             }
-            if (redis_bus_slot_owned(n._slots, slot)) {
-                claimant = id;
+        }
+        std::vector<std::uint16_t> moving;
+        unowned.clear();
+        for (const auto slot : group) {
+            std::optional<std::string> claimant;
+            for (const auto& n : *nodes) {
+                if (redis_bus_slot_owned(n._slots, slot)) {
+                    claimant = redis_bus_id_text(n._id);
+                }
+            }
+            if (!claimant) {
+                unowned.push_back(slot);
+            } else if (*claimant == owner->_id) {
+                moving.push_back(slot);
+            } else if (*claimant != view._self) {
+                throw std::runtime_error("slot " + std::to_string(slot) + " moved to " + *claimant +
+                                         "; trying again");
             }
         }
-        if (!claimant) {
-            const auto epoch =
-                svc.with_member([&](redis_cluster_member& m) { return m.finish_import(slot); });
-            _logger.log(log_level::info, "redis cluster member: claimed an unowned slot",
-                        {{"job", job._id},
-                         {"slot", std::to_string(slot)},
-                         {"epoch", std::to_string(epoch)}});
+        claim(unowned, "redis cluster member: claimed unowned slots");
+        if (moving.empty()) {
             return;
-        }
-        if (*claimant == view._self) {
-            return;
-        }
-        if (*claimant != owner->_id) {
-            throw std::runtime_error("the slot moved to " + *claimant + "; trying again");
         }
         if (ip.empty() || port == 0) {
             throw std::runtime_error(owner->_id + " does not know this member's address yet");
         }
+        // A Redis primary left with no slot makes itself a replica of the
+        // node that took them (and its replicas follow) unless replica
+        // migration is off. The member cannot feed a replica (M4), and a
+        // replica of it could later fail it over with none of its data, so
+        // the source refuses to follow before any slot moves (on every
+        // node, as each decides for itself). Redis still follows when the
+        // one update that empties it is all the member owns, so a step
+        // never takes a primary's last slots while the member owns none.
+        const std::vector<std::string> no_follow{"CONFIG", "SET", "cluster-allow-replica-migration",
+                                                 "no"};
+        if (auto r = source.call(no_follow); r.is_error()) {
+            throw std::runtime_error("CONFIG SET cluster-allow-replica-migration no: " + r._text);
+        }
+        std::vector<std::unique_ptr<redis_gateway_detail::cluster_node_client>> others;
+        for (const auto& n : *nodes) {
+            const auto id = redis_bus_id_text(n._id);
+            if (id == view._self || id == owner->_id || n.has("fail") || n.has("noaddr") ||
+                n.has("handshake") || n._hostname.starts_with("kythira-")) {
+                continue;
+            }
+            try {
+                auto c = std::make_unique<redis_gateway_detail::cluster_node_client>(
+                    tls, *e, n._ip, n._port, _config._kythira_version);
+                (void)c->call(no_follow);
+                others.push_back(std::move(c));
+            } catch (const std::exception&) {
+                // Gossip carries the new owner to it.
+            }
+        }
+        if (moving.size() > 1) {
+            std::size_t left = 0;
+            std::size_t mine = 0;
+            for (std::uint32_t slot = 0; slot < redis_bus_slots; ++slot) {
+                const auto* o = view.owner_of(static_cast<std::uint16_t>(slot));
+                left += o != nullptr && o->_id == owner->_id ? 1 : 0;
+                mine += o != nullptr && o->_id == view._self ? 1 : 0;
+            }
+            if (mine == 0 && left == moving.size()) {
+                moving.pop_back();
+            }
+        }
         (void)svc.with_member([&](redis_cluster_member& m) {
-            m.set_importing(slot, redis_bus_id(owner->_id));
+            for (const auto slot : moving) {
+                m.set_importing(slot, redis_bus_id(owner->_id));
+            }
             return 0;
         });
-        // The view clients read is published each tick: let it show the
-        // mark before the source starts sending clients here.
-        pause(std::chrono::milliseconds{200});
-        const auto slot_text = std::to_string(slot);
-        auto r = source.call({"CLUSTER", "SETSLOT", slot_text, "MIGRATING", view._self});
-        if (r.is_error()) {
-            throw std::runtime_error("CLUSTER SETSLOT MIGRATING: " + r._text);
+        publish();
+        const auto each = [&](const std::vector<std::string>& head, const std::string& tail) {
+            std::vector<std::vector<std::string>> cmds;
+            cmds.reserve(moving.size());
+            for (const auto slot : moving) {
+                auto c = head;
+                c.push_back(std::to_string(slot));
+                c.insert(c.end(), {tail, view._self});
+                cmds.push_back(std::move(c));
+            }
+            return cmds;
+        };
+        for (const auto& r : source.pipeline(each({"CLUSTER", "SETSLOT"}, "MIGRATING"))) {
+            if (r.is_error()) {
+                throw std::runtime_error("CLUSTER SETSLOT MIGRATING: " + r._text);
+            }
         }
         std::uint64_t batch = 100;
         std::uint64_t rate = 0;
@@ -869,65 +985,64 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
         }
         batch = std::max<std::uint64_t>(batch, 1);
         std::uint64_t moved = 0;
-        for (;;) {
-            if (st._stop.load()) {
-                return;  // the next holder carries on
-            }
-            auto keys = source.call({"CLUSTER", "GETKEYSINSLOT", slot_text, std::to_string(batch)});
-            if (keys.is_error()) {
-                throw std::runtime_error("CLUSTER GETKEYSINSLOT: " + keys._text);
-            }
-            if (keys._elements.empty()) {
-                break;
-            }
-            std::vector<std::string> argv{"MIGRATE", ip,       std::to_string(port), "", "0",
-                                          "10000",   "REPLACE"};
-            if (kythira._password) {
-                if (kythira._user) {
-                    argv.insert(argv.end(), {"AUTH2", *kythira._user, *kythira._password});
-                } else {
-                    argv.insert(argv.end(), {"AUTH", *kythira._password});
+        for (const auto slot : moving) {
+            const auto slot_text = std::to_string(slot);
+            for (;;) {
+                if (st._stop.load()) {
+                    return;  // the next holder carries on
                 }
-            }
-            argv.emplace_back("KEYS");
-            for (auto& k : keys._elements) {
-                argv.push_back(std::move(k._text));
-            }
-            auto m = source.call(argv);
-            if (m.is_error()) {
-                throw std::runtime_error("MIGRATE: " + m._text);
-            }
-            moved += keys._elements.size();
-            if (rate > 0) {
-                pause(std::chrono::milliseconds{keys._elements.size() * 1000 / rate});
+                auto keys =
+                    source.call({"CLUSTER", "GETKEYSINSLOT", slot_text, std::to_string(batch)});
+                if (keys.is_error()) {
+                    throw std::runtime_error("CLUSTER GETKEYSINSLOT: " + keys._text);
+                }
+                if (keys._elements.empty()) {
+                    break;
+                }
+                std::vector<std::string> argv{"MIGRATE", ip,       std::to_string(port), "", "0",
+                                              "10000",   "REPLACE"};
+                if (kythira._password) {
+                    if (kythira._user) {
+                        argv.insert(argv.end(), {"AUTH2", *kythira._user, *kythira._password});
+                    } else {
+                        argv.insert(argv.end(), {"AUTH", *kythira._password});
+                    }
+                }
+                argv.emplace_back("KEYS");
+                for (auto& k : keys._elements) {
+                    argv.push_back(std::move(k._text));
+                }
+                auto m = source.call(argv);
+                if (m.is_error()) {
+                    throw std::runtime_error("MIGRATE: " + m._text);
+                }
+                moved += keys._elements.size();
+                if (rate > 0) {
+                    pause(std::chrono::milliseconds{keys._elements.size() * 1000 / rate});
+                }
             }
         }
         const auto epoch =
-            svc.with_member([&](redis_cluster_member& m) { return m.finish_import(slot); });
-        r = source.call({"CLUSTER", "SETSLOT", slot_text, "NODE", view._self});
-        if (r.is_error()) {
-            throw std::runtime_error("CLUSTER SETSLOT NODE on the source: " + r._text);
+            svc.with_member([&](redis_cluster_member& m) { return m.finish_imports(moving); });
+        publish();
+        const auto node_cmds = each({"CLUSTER", "SETSLOT"}, "NODE");
+        for (const auto& r : source.pipeline(node_cmds)) {
+            if (r.is_error()) {
+                throw std::runtime_error("CLUSTER SETSLOT NODE on the source: " + r._text);
+            }
         }
         // The other nodes learn it from the member's pings too; telling
         // them closes the window in which they would send clients to R.
-        for (const auto& n : *nodes) {
-            const auto id = redis_bus_id_text(n._id);
-            if (id == view._self || id == owner->_id || n.has("fail") || n.has("noaddr") ||
-                n.has("handshake") || n._hostname.starts_with("kythira-")) {
-                continue;
-            }
+        for (auto& c : others) {
             try {
-                redis_gateway_detail::cluster_node_client c(tls, *e,
-                                                            n.has("myself") ? owner->_ip : n._ip,
-                                                            n._port, _config._kythira_version);
-                (void)c.call({"CLUSTER", "SETSLOT", slot_text, "NODE", view._self});
+                (void)c->pipeline(node_cmds);
             } catch (const std::exception&) {
                 // Gossip carries the new owner to it.
             }
         }
-        _logger.log(log_level::info, "redis cluster member: slot imported",
+        _logger.log(log_level::info, "redis cluster member: slots imported",
                     {{"job", job._id},
-                     {"slot", slot_text},
+                     {"slots", redis_member_slots_text(moving)},
                      {"from", owner->_id},
                      {"keys", std::to_string(moved)},
                      {"epoch", std::to_string(epoch)}});
@@ -938,30 +1053,33 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
         if (!pending) {
             return;
         }
+        auto step = redis_member_step(option(redis_member_option::import_step, "1"));
+        step = std::max<std::uint64_t>(step, 1);
         const auto owned = svc.with_member([](redis_cluster_member& m) { return m.slots(); });
-        std::optional<std::uint16_t> next;
+        std::vector<std::uint16_t> next;
         {
             std::lock_guard lock(st._mutex);
-            for (std::uint16_t slot = 0; slot < redis_bus_slots && !next; ++slot) {
+            for (std::uint16_t slot = 0; slot < redis_bus_slots && next.size() < step; ++slot) {
                 if (redis_bus_slot_owned(*pending, slot) && !redis_bus_slot_owned(owned, slot) &&
                     !redis_bus_slot_owned(st._refused, slot)) {
-                    next = slot;
+                    next.push_back(slot);
                 }
             }
         }
-        if (!next) {
+        if (next.empty()) {
             return;
         }
         try {
-            import_one(*next);
+            import_step(next);
             backoff = std::chrono::milliseconds{500};
         } catch (const std::exception& ex) {
             {
                 std::lock_guard lock(st._mutex);
-                st._error = "slot " + std::to_string(*next) + ": " + ex.what();
+                st._error = "slots " + redis_member_slots_text(next) + ": " + ex.what();
             }
-            _logger.log(log_level::warning, "redis cluster member: slot import failed; retrying",
-                        {{"job", job._id}, {"slot", std::to_string(*next)}, {"error", ex.what()}});
+            _logger.log(
+                log_level::warning, "redis cluster member: slot import failed; retrying",
+                {{"job", job._id}, {"slots", redis_member_slots_text(next)}, {"error", ex.what()}});
             pause(backoff);
             backoff = std::min(backoff * 2, std::chrono::milliseconds{30000});
         }
@@ -1011,49 +1129,58 @@ auto redis_front_end<Host, Logger, Metrics>::member_export_redirect(
 }
 
 template<typename Host, typename Logger, typename Metrics>
-auto redis_front_end<Host, Logger, Metrics>::keys_in_slot(session& s, std::uint16_t slot,
-                                                          std::size_t limit, std::string& error)
+auto redis_front_end<Host, Logger, Metrics>::keys_in_slots(session& s,
+                                                           const std::vector<std::uint16_t>& slots,
+                                                           std::string& error)
     -> std::optional<std::vector<std::string>> {
     // The slot keyspace keeps a slot's keys in one range; the ordered one
-    // spreads them, so every key is looked at (an export from the ordered
-    // keyspace walks it once per batch).
+    // spreads them, so it is walked once for the lot and filtered.
     const bool by_slot = _data.keyspace() == redis_keyspace::slot;
-    std::string from = by_slot ? redis_slot_boundary(slot) : std::string{};
-    const std::optional<std::string> to =
-        by_slot && slot + 1 < redis_cluster::k_slots
-            ? std::optional(redis_slot_boundary(static_cast<std::uint16_t>(slot + 1)))
-            : std::nullopt;
+    redis_bus_slot_bitmap wanted{};
+    for (const auto slot : slots) {
+        redis_bus_set_slot(wanted, slot, true);
+    }
     const redis_scan_filter all;
     std::vector<std::string> keys;
-    for (;;) {
-        auto page = fetch_page(s, from, to, 1000, 0, all, error);
-        if (!page) {
+    const auto walk = [&](std::string from, const std::optional<std::string>& to) -> bool {
+        for (;;) {
+            auto page = fetch_page(s, from, to, 1000, 0, all, error);
+            if (!page) {
+                return false;
+            }
+            for (auto& k : page->_keys) {
+                if (by_slot || redis_bus_slot_owned(wanted, redis_cluster::key_slot(k))) {
+                    keys.push_back(std::move(k));
+                }
+            }
+            if (page->_last) {
+                from = *page->_last + '\0';
+            }
+            if (page->_exhausted) {
+                if (!page->_range_end || (to && *page->_range_end >= *to)) {
+                    return true;
+                }
+                from = std::max(from, *page->_range_end);
+            }
+        }
+    };
+    if (!by_slot) {
+        return walk({}, std::nullopt) ? std::optional(std::move(keys)) : std::nullopt;
+    }
+    for (const auto slot : slots) {
+        const std::optional<std::string> to =
+            slot + 1 < redis_cluster::k_slots
+                ? std::optional(redis_slot_boundary(static_cast<std::uint16_t>(slot + 1)))
+                : std::nullopt;
+        if (!walk(redis_slot_boundary(slot), to)) {
             return std::nullopt;
-        }
-        for (auto& k : page->_keys) {
-            if ((by_slot || redis_cluster::key_slot(k) == slot) &&
-                (limit == 0 || keys.size() < limit)) {
-                keys.push_back(std::move(k));
-            }
-        }
-        if (limit != 0 && keys.size() >= limit) {
-            break;
-        }
-        if (page->_last) {
-            from = *page->_last + '\0';
-        }
-        if (page->_exhausted) {
-            if (!page->_range_end || (to && *page->_range_end >= *to)) {
-                break;
-            }
-            from = std::max(from, *page->_range_end);
         }
     }
     return keys;
 }
 
 /// `KYTHIRA.CLUSTER EXPORT <slots> TO <node id> [FROM <member id>]
-/// [BATCH n] [RATE keys/s]` (Requirement 15.5): give a member's slots to a
+/// [BATCH n] [RATE keys/s] [STEP n]` (Requirement 15.5): give a member's slots to a
 /// Redis primary. As for IMPORT, the record holds what is left and the
 /// lease holder does the work.
 template<typename Host, typename Logger, typename Metrics>
@@ -1096,6 +1223,12 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_export(session& s, const re
         } else if (opt == "RATE" && has_next) {
             if (!number(redis_member_option::export_rate)) {
                 return s._writer.error("ERR RATE must be keys per second (0: no limit)");
+            }
+        } else if (opt == "STEP" && has_next) {
+            if (!number(redis_member_option::export_step) ||
+                redis_member_step(set[std::string(redis_member_option::export_step)]) == 0) {
+                return s._writer.error("ERR STEP must be 1 to " +
+                                       std::to_string(k_member_max_step) + " slots");
             }
         } else {
             return s._writer.error("ERR syntax error near '" + a[i] + "'");
@@ -1251,7 +1384,16 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         }
         return *reply;
     };
-    const auto export_one = [&](std::uint16_t slot, const std::string& target_id) {
+    const auto publish = [&] {
+        auto view = std::make_shared<const redis_member_view>(
+            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
+        const auto self = view->_self;
+        std::lock_guard lock(_member_views_mutex);
+        _member_views[self] = std::move(view);
+    };
+    // One step: `slots` moved to `target_id` together.
+    const auto export_step = [&](const std::vector<std::uint16_t>& slots,
+                                 const std::string& target_id) {
         const auto view =
             svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); });
         const redis_member_view_node* target = nullptr;
@@ -1261,11 +1403,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
             }
         }
         if (target == nullptr) {
-            refuse(slot, "no node " + target_id + " in the cluster");
+            for (const auto slot : slots) {
+                refuse(slot, "no node " + target_id + " in the cluster");
+            }
             return;
         }
         if (target->_kythira || !target->is_primary() || target->is(redis_bus_node_flag::fail)) {
-            refuse(slot, target_id + " is not a healthy Redis primary");
+            for (const auto slot : slots) {
+                refuse(slot, target_id + " is not a healthy Redis primary");
+            }
             return;
         }
         std::string error;
@@ -1281,14 +1427,25 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         }
         redis_gateway_detail::cluster_node_client dest(tls, *e, target->_ip, target->_port,
                                                        _config._kythira_version);
-        const auto slot_text = std::to_string(slot);
-        auto r = dest.call({"CLUSTER", "SETSLOT", slot_text, "IMPORTING", view._self});
-        if (r.is_error()) {
-            throw std::runtime_error("CLUSTER SETSLOT IMPORTING: " + r._text);
+        const auto each = [&](std::string_view how, const std::string& node) {
+            std::vector<std::vector<std::string>> cmds;
+            cmds.reserve(slots.size());
+            for (const auto slot : slots) {
+                cmds.push_back(
+                    {"CLUSTER", "SETSLOT", std::to_string(slot), std::string(how), node});
+            }
+            return cmds;
+        };
+        for (const auto& r : dest.pipeline(each("IMPORTING", view._self))) {
+            if (r.is_error()) {
+                throw std::runtime_error("CLUSTER SETSLOT IMPORTING: " + r._text);
+            }
         }
         {
             std::lock_guard lock(_member_exports_mutex);
-            _member_exports[slot]._ask = target->_ip + ":" + std::to_string(target->_port);
+            for (const auto slot : slots) {
+                _member_exports[slot]._ask = target->_ip + ":" + std::to_string(target->_port);
+            }
         }
         session xs;
         xs._identity = identity;
@@ -1303,119 +1460,138 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         }
         batch = std::max<std::uint64_t>(batch, 1);
         std::uint64_t moved = 0;
+        // Batches of `batch` keys across the step's slots, until a walk
+        // finds none: a key created after the first walk (by a command that
+        // passed the routing check before the slots were marked) is found
+        // by the next.
         for (;;) {
-            if (st._stop.load()) {
-                return;  // the slot stays IMPORTING on T; the next holder goes on
-            }
             std::string err;
-            auto keys = keys_in_slot(xs, slot, batch, err);
-            if (!keys) {
-                throw std::runtime_error("the slot's keys: " + err);
+            auto found = keys_in_slots(xs, slots, err);
+            if (!found) {
+                throw std::runtime_error("the slots' keys: " + err);
             }
-            if (keys->empty()) {
+            if (found->empty()) {
                 break;
             }
-            {
-                std::lock_guard lock(_member_exports_mutex);
-                auto& routing = _member_exports[slot];
-                routing._in_flight.insert(keys->begin(), keys->end());
-            }
-            const auto release_keys = [&] {
-                std::lock_guard lock(_member_exports_mutex);
-                auto& routing = _member_exports[slot];
-                for (const auto& k : *keys) {
-                    routing._in_flight.erase(k);
+            for (std::size_t at = 0; at < found->size(); at += batch) {
+                if (st._stop.load()) {
+                    return;  // the slots stay IMPORTING on T; the next holder goes on
                 }
-            };
-            // Commands that passed the in-flight check just before the keys
-            // were marked finish first (see M6).
-            pause(std::chrono::milliseconds{k_member_export_grace_ms});
-            bool done = false;
-            try {
-                for (int attempt = 0; attempt < 5 && !done; ++attempt) {
-                    if constexpr (k_snapshot) {
-                        std::vector<std::string> watch{"WATCH"};
-                        watch.insert(watch.end(), keys->begin(), keys->end());
-                        if (auto w = run(xs, watch); w.is_error()) {
-                            throw std::runtime_error("WATCH: " + w._text);
-                        }
+                const std::vector<std::string> chunk(
+                    found->begin() + static_cast<std::ptrdiff_t>(at),
+                    found->begin() + static_cast<std::ptrdiff_t>(
+                                         std::min<std::size_t>(at + batch, found->size())));
+                const auto* keys = &chunk;
+                {
+                    std::lock_guard lock(_member_exports_mutex);
+                    for (const auto& k : chunk) {
+                        _member_exports[redis_cluster::key_slot(k)]._in_flight.insert(k);
                     }
-                    std::vector<std::string> present;
-                    for (const auto& k : *keys) {
-                        auto body = run(xs, {"DUMP", k});
-                        if (body.is_error()) {
-                            throw std::runtime_error("DUMP: " + body._text);
-                        }
-                        if (body._kind != redis_reply_kind::bulk) {
-                            continue;  // gone meanwhile
-                        }
-                        auto ttl = run(xs, {"PTTL", k});
-                        const auto ms = ttl._kind == redis_reply_kind::integer ? ttl._integer : -1;
-                        if (ms == -2) {
-                            continue;
-                        }
-                        auto put = dest.call({"RESTORE-ASKING", k,
-                                              std::to_string(std::max<std::int64_t>(ms, 0)),
-                                              body._text, "REPLACE"});
-                        if (put.is_error()) {
-                            throw std::runtime_error("RESTORE-ASKING on " + target_id + ": " +
-                                                     put._text);
-                        }
-                        present.push_back(k);
+                }
+                const auto release_keys = [&] {
+                    std::lock_guard lock(_member_exports_mutex);
+                    for (const auto& k : chunk) {
+                        _member_exports[redis_cluster::key_slot(k)]._in_flight.erase(k);
                     }
-                    std::vector<std::string> del{"DEL"};
-                    del.insert(del.end(), present.begin(), present.end());
-                    if constexpr (k_snapshot) {
-                        if (present.empty()) {
-                            (void)run(xs, {"UNWATCH"});
-                            done = true;
-                            break;
+                };
+                // Commands that passed the in-flight check just before the keys
+                // were marked finish first (see M6).
+                pause(std::chrono::milliseconds{k_member_export_grace_ms});
+                bool done = false;
+                try {
+                    for (int attempt = 0; attempt < 5 && !done; ++attempt) {
+                        if constexpr (k_snapshot) {
+                            std::vector<std::string> watch{"WATCH"};
+                            watch.insert(watch.end(), keys->begin(), keys->end());
+                            if (auto w = run(xs, watch); w.is_error()) {
+                                throw std::runtime_error("WATCH: " + w._text);
+                            }
                         }
-                        // The delete only if nothing changed since WATCH: a
-                        // null EXEC sends the batch again.
-                        (void)run(xs, {"MULTI"});
-                        (void)run(xs, del);
-                        auto exec = run(xs, {"EXEC"});
-                        if (exec.is_error()) {
-                            throw std::runtime_error("EXEC: " + exec._text);
+                        std::vector<std::string> present;
+                        for (const auto& k : *keys) {
+                            auto body = run(xs, {"DUMP", k});
+                            if (body.is_error()) {
+                                throw std::runtime_error("DUMP: " + body._text);
+                            }
+                            if (body._kind != redis_reply_kind::bulk) {
+                                continue;  // gone meanwhile
+                            }
+                            auto ttl = run(xs, {"PTTL", k});
+                            const auto ms =
+                                ttl._kind == redis_reply_kind::integer ? ttl._integer : -1;
+                            if (ms == -2) {
+                                continue;
+                            }
+                            auto put = dest.call({"RESTORE-ASKING", k,
+                                                  std::to_string(std::max<std::int64_t>(ms, 0)),
+                                                  body._text, "REPLACE"});
+                            if (put.is_error()) {
+                                throw std::runtime_error("RESTORE-ASKING on " + target_id + ": " +
+                                                         put._text);
+                            }
+                            present.push_back(k);
                         }
-                        if (exec._kind == redis_reply_kind::array) {
+                        std::vector<std::string> del{"DEL"};
+                        del.insert(del.end(), present.begin(), present.end());
+                        if constexpr (k_snapshot) {
+                            if (present.empty()) {
+                                (void)run(xs, {"UNWATCH"});
+                                done = true;
+                                break;
+                            }
+                            // The delete only if nothing changed since WATCH: a
+                            // null EXEC sends the batch again.
+                            (void)run(xs, {"MULTI"});
+                            (void)run(xs, del);
+                            auto exec = run(xs, {"EXEC"});
+                            if (exec.is_error()) {
+                                throw std::runtime_error("EXEC: " + exec._text);
+                            }
+                            if (exec._kind == redis_reply_kind::array) {
+                                moved += present.size();
+                                done = true;
+                            }
+                        } else {
+                            if (!present.empty()) {
+                                if (auto d = run(xs, del); d.is_error()) {
+                                    throw std::runtime_error("DEL: " + d._text);
+                                }
+                            }
                             moved += present.size();
                             done = true;
                         }
-                    } else {
-                        if (!present.empty()) {
-                            if (auto d = run(xs, del); d.is_error()) {
-                                throw std::runtime_error("DEL: " + d._text);
-                            }
-                        }
-                        moved += present.size();
-                        done = true;
                     }
+                } catch (...) {
+                    release_keys();
+                    throw;
                 }
-            } catch (...) {
                 release_keys();
-                throw;
-            }
-            release_keys();
-            if (!done) {
-                throw std::runtime_error("keys kept changing while being moved; trying again");
-            }
-            if (rate > 0) {
-                pause(std::chrono::milliseconds{keys->size() * 1000 / rate});
+                if (!done) {
+                    throw std::runtime_error("keys kept changing while being moved; trying again");
+                }
+                if (rate > 0) {
+                    pause(std::chrono::milliseconds{keys->size() * 1000 / rate});
+                }
             }
         }
-        r = dest.call({"CLUSTER", "SETSLOT", slot_text, "NODE", target_id});
-        if (r.is_error()) {
-            throw std::runtime_error("CLUSTER SETSLOT NODE on " + target_id + ": " + r._text);
+        const auto node_cmds = each("NODE", target_id);
+        for (const auto& r : dest.pipeline(node_cmds)) {
+            if (r.is_error()) {
+                throw std::runtime_error("CLUSTER SETSLOT NODE on " + target_id + ": " + r._text);
+            }
         }
         (void)svc.with_member([&](redis_cluster_member& m) {
-            m.release_slot(slot, redis_bus_id(target_id));
+            for (const auto slot : slots) {
+                m.release_slot(slot, redis_bus_id(target_id));
+            }
             return 0;
         });
+        publish();
         {
             std::lock_guard lock(_member_exports_mutex);
-            _member_exports.erase(slot);
+            for (const auto slot : slots) {
+                _member_exports.erase(slot);
+            }
         }
         if (auto nodes = redis_parse_cluster_nodes(dest.call({"CLUSTER", "NODES"})._text)) {
             for (const auto& n : *nodes) {
@@ -1427,15 +1603,15 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
                 try {
                     redis_gateway_detail::cluster_node_client c(tls, *e, n._ip, n._port,
                                                                 _config._kythira_version);
-                    (void)c.call({"CLUSTER", "SETSLOT", slot_text, "NODE", target_id});
+                    (void)c.pipeline(node_cmds);
                 } catch (const std::exception&) {
                     // Gossip carries the new owner to it.
                 }
             }
         }
-        _logger.log(log_level::info, "redis cluster member: slot exported",
+        _logger.log(log_level::info, "redis cluster member: slots exported",
                     {{"job", job._id},
-                     {"slot", slot_text},
+                     {"slots", redis_member_slots_text(slots)},
                      {"to", target_id},
                      {"keys", std::to_string(moved)}});
     };
@@ -1446,30 +1622,33 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         if (!pending || target.empty()) {
             break;
         }
+        auto step = redis_member_step(option(redis_member_option::export_step, "1"));
+        step = std::max<std::uint64_t>(step, 1);
         const auto owned = svc.with_member([](redis_cluster_member& m) { return m.slots(); });
-        std::optional<std::uint16_t> next;
+        std::vector<std::uint16_t> next;
         {
             std::lock_guard lock(st._mutex);
-            for (std::uint16_t slot = 0; slot < redis_bus_slots && !next; ++slot) {
+            for (std::uint16_t slot = 0; slot < redis_bus_slots && next.size() < step; ++slot) {
                 if (redis_bus_slot_owned(*pending, slot) && redis_bus_slot_owned(owned, slot) &&
                     !redis_bus_slot_owned(st._export_refused, slot)) {
-                    next = slot;
+                    next.push_back(slot);
                 }
             }
         }
-        if (!next) {
+        if (next.empty()) {
             break;
         }
         try {
-            export_one(*next, target);
+            export_step(next, target);
             backoff = std::chrono::milliseconds{500};
         } catch (const std::exception& ex) {
             {
                 std::lock_guard lock(st._mutex);
-                st._export_error = "slot " + std::to_string(*next) + ": " + ex.what();
+                st._export_error = "slots " + redis_member_slots_text(next) + ": " + ex.what();
             }
-            _logger.log(log_level::warning, "redis cluster member: slot export failed; retrying",
-                        {{"job", job._id}, {"slot", std::to_string(*next)}, {"error", ex.what()}});
+            _logger.log(
+                log_level::warning, "redis cluster member: slot export failed; retrying",
+                {{"job", job._id}, {"slots", redis_member_slots_text(next)}, {"error", ex.what()}});
             pause(backoff);
             backoff = std::min(backoff * 2, std::chrono::milliseconds{30000});
         }

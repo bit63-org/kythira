@@ -1377,9 +1377,10 @@ protected:
     auto member_export_redirect(session& s, std::uint16_t slot,
                                 const std::vector<std::string_view>& keys)
         -> std::optional<std::string>;
-    /// Up to `limit` keys of `slot` (all with 0), in key order; none, with
-    /// `error` set, when a group did not answer.
-    auto keys_in_slot(session& s, std::uint16_t slot, std::size_t limit, std::string& error)
+    /// Every key of `slots`: a range per slot in the slot keyspace, one
+    /// walk of the keyspace in the ordered one. None, with `error` set,
+    /// when a group did not answer.
+    auto keys_in_slots(session& s, const std::vector<std::uint16_t>& slots, std::string& error)
         -> std::optional<std::vector<std::string>>;
     /// Claim jobs nobody runs (pending, or a lease left to expire) and
     /// reap finished workers; from `run_maintenance`, every few seconds.
