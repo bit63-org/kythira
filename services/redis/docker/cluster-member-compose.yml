@@ -1,0 +1,185 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# Kythira joining a self-managed Redis Cluster as a member, in containers
+# (.kiro/specs/redis-migration-tooling/ task 15, Requirement 15.10), for
+# services/redis/tests/docker/cluster_member_chaos_test.cpp.
+#
+#   * rc-1..rc-6: one Redis or Valkey cluster of the version under test
+#     (KYTHIRA_CM_SERVER_IMAGE, pinned by digest in the test): three
+#     primaries with a replica each. Every pinned image has redis-server
+#     and redis-cli (Valkey's are links to valkey-server and valkey-cli).
+#   * kd-1..kd-3: Kythira nodes with every layer, holding the Raft groups
+#     and the catalog (kd-1 publishes RESP for KYTHIRA.FORMAT, which founds
+#     the catalog). No bus ports, so they never hold the member, and they
+#     are never killed: this build keeps its state in memory only, and a
+#     voter restarted without its log is not safe (see
+#     txn_bank_chaos_test.cpp).
+#   * kg-1..kg-3: Kythira gateways and front ends over kd-1..kd-3, each with
+#     two cluster bus ports, so any of them can hold the member. These are
+#     the nodes the test kills and starts again.
+#   * workload: redis-py RedisCluster and go-redis ClusterClient writers
+#     seeded with the Redis nodes. They follow -MOVED/-ASK into Kythira on
+#     their own.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** Everything is addressed by service name. The
+#     member announces no IP, so each Redis node uses the address the
+#     member's link comes from, and a takeover by another node shows up
+#     as a new address in gossip. The test resolves names inside the
+#     network (getent) for redis-cli --cluster create, which needs IPs.
+#   * **No fixed host ports.** Only the Kythira gateways publish RESP, on
+#     loopback ports the test picks with tests/test_ports.hpp. The test
+#     reaches the Redis nodes through `exec ... redis-cli`.
+#   * **No runtime named anywhere.** The test drives this file through
+#     `container_runtime()` / `compose_prefix()`.
+#   * **No capabilities, no privileged or host networking.** Faults are
+#     `kill` and `start`.
+#
+# One user everywhere, "ops" with secret "ops-secret" (the Kythira nodes'
+# ACL is txn-chaos/acl.txt, the Redis nodes' an equivalent --user line with
+# the default user off), because a cluster client has one set of
+# credentials for every node it is sent to. The member logs in to the
+# Redis nodes, and their MIGRATE to Kythira, with that password named by
+# reference (KYTHIRA_MIGRATE_OPS), never inline.
+
+x-redis: &redis
+  image: ${KYTHIRA_CM_SERVER_IMAGE:?set by the test}
+  networks:
+    cluster_member_net: {}
+  entrypoint: ["redis-server"]
+  command:
+    - "--port"
+    - "6379"
+    - "--cluster-enabled"
+    - "yes"
+    - "--cluster-config-file"
+    - "/tmp/nodes.conf"
+    - "--cluster-node-timeout"
+    - "6000"
+    - "--save"
+    - ""
+    - "--appendonly"
+    - "no"
+    - "--protected-mode"
+    - "no"
+    # redis-server joins the words after an option up to the next "--".
+    - "--user"
+    - "default"
+    - "off"
+    - "--user"
+    - "ops"
+    - "on"
+    - ">ops-secret"
+    - "~*"
+    - "&*"
+    - "+@all"
+    - "--masteruser"
+    - "ops"
+    - "--masterauth"
+    - "ops-secret"
+
+x-kythira: &kythira
+  image: kythira-txn-chaos:dev
+  networks:
+    cluster_member_net: {}
+  volumes:
+    - ./txn-chaos/acl.txt:/etc/kythira/acl.txt:ro
+
+x-kythira-env: &kythira-env
+  KYTHIRA_RAFT_PORT: "7000"
+  KYTHIRA_ALLOW_PLAINTEXT_RAFT: "true"
+  KYTHIRA_PEERS: "1=http://kd-1:7000,2=http://kd-2:7000,3=http://kd-3:7000"
+  KYTHIRA_ELECTION_TIMEOUT_MIN_MS: "300"
+  KYTHIRA_ELECTION_TIMEOUT_MAX_MS: "600"
+  KYTHIRA_HEARTBEAT_INTERVAL_MS: "75"
+  KYTHIRA_REDIS_LISTEN: "0.0.0.0:6379"
+  KYTHIRA_REDIS_ACL_FILE: "/etc/kythira/acl.txt"
+  # The Redis nodes' password, for JOIN ... PASSWORD-ENV and IMPORT ...
+  # AUTH-PASSWORD-ENV (the same user on both sides).
+  KYTHIRA_MIGRATE_OPS: "ops-secret"
+  KYTHIRA_REDIS_INTERNAL_SECRET: "cluster-member-internal"
+  KYTHIRA_REDIS_ALLOW_PLAINTEXT_FORWARDING: "true"
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_REDIS_PEER_GATEWAYS: "1=kd-1:6379,2=kd-2:6379,3=kd-3:6379,4=kg-1:6379,5=kg-2:6379,6=kg-3:6379"
+  KYTHIRA_CACHE_PERSISTENCE: "memory"
+  # Two groups ("go:..." and "py:..." on either side). The ordered
+  # keyspace: the slot keyspace needs the data layer on every node, and
+  # kg-1..kg-3 have none.
+  KYTHIRA_SHARD_CUTS: "m"
+  KYTHIRA_REDIS_TRANSACTIONS: "on"
+  KYTHIRA_REDIS_TXN_ISOLATION: "snapshot"
+  KYTHIRA_REDIS_IMMUTABLE_VALUES: "false"
+  KYTHIRA_REDIS_COMMAND_TIMEOUT_MS: "5000"
+  KYTHIRA_REDIS_DRAIN_TIMEOUT_MS: "3000"
+
+x-gateway-env: &gateway-env
+  KYTHIRA_REDIS_ROLES: "gateway,front_end"
+  KYTHIRA_REDIS_DATA_NODES: "kd-1:6379,kd-2:6379,kd-3:6379"
+  KYTHIRA_REDIS_CLUSTER_BUS_PORT: "16400"
+  KYTHIRA_REDIS_CLUSTER_BUS_PORTS: "2"
+
+services:
+  rc-1: {<<: *redis, hostname: rc-1}
+  rc-2: {<<: *redis, hostname: rc-2}
+  rc-3: {<<: *redis, hostname: rc-3}
+  rc-4: {<<: *redis, hostname: rc-4}
+  rc-5: {<<: *redis, hostname: rc-5}
+  rc-6: {<<: *redis, hostname: rc-6}
+
+  kd-1:
+    <<: *kythira
+    hostname: kd-1
+    environment: {<<: *kythira-env, KYTHIRA_NODE_ID: "1"}
+    ports:
+      - "127.0.0.1:${KYTHIRA_CM_PORT_0:?set by the test}:6379"
+  kd-2:
+    <<: *kythira
+    hostname: kd-2
+    environment: {<<: *kythira-env, KYTHIRA_NODE_ID: "2"}
+  kd-3:
+    <<: *kythira
+    hostname: kd-3
+    environment: {<<: *kythira-env, KYTHIRA_NODE_ID: "3"}
+
+  kg-1:
+    <<: *kythira
+    hostname: kg-1
+    environment:
+      <<: [*kythira-env, *gateway-env]
+      KYTHIRA_NODE_ID: "4"
+    ports:
+      - "127.0.0.1:${KYTHIRA_CM_PORT_1:?set by the test}:6379"
+  kg-2:
+    <<: *kythira
+    hostname: kg-2
+    environment:
+      <<: [*kythira-env, *gateway-env]
+      KYTHIRA_NODE_ID: "5"
+    ports:
+      - "127.0.0.1:${KYTHIRA_CM_PORT_2:?set by the test}:6379"
+  kg-3:
+    <<: *kythira
+    hostname: kg-3
+    environment:
+      <<: [*kythira-env, *gateway-env]
+      KYTHIRA_NODE_ID: "6"
+    ports:
+      - "127.0.0.1:${KYTHIRA_CM_PORT_3:?set by the test}:6379"
+
+  # Started by the test once the cluster is up; it writes until
+  # /tmp/stop exists, then checks every counter and prints RESULT lines.
+  workload:
+    image: kythira-cluster-member-workload:dev
+    networks:
+      cluster_member_net: {}
+    environment:
+      KYTHIRA_CM_SEEDS: "rc-1:6379,rc-2:6379,rc-3:6379"
+      KYTHIRA_CM_USER: "ops"
+      KYTHIRA_CM_PASSWORD: "ops-secret"
+
+networks:
+  cluster_member_net:
+    name: kythira_cluster_member_net
+    driver: bridge

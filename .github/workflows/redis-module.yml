@@ -523,7 +523,9 @@ jobs:
     if: ${{ !cancelled() }}
     name: Container scenarios (${{ matrix.runtime }})
     runs-on: ${{ (matrix.runtime == 'podman' && 'ubuntu-24.04') || fromJSON(needs.pick-runner.outputs.runners || '{}')['containers'] || (github.event.pull_request.head.repo.fork && 'ubuntu-24.04') || vars.KYTHIRA_X64_RUNNER || 'bit63' }}
-    timeout-minutes: 180
+    # 180 until the cluster member scenario (nine pinned versions, about
+    # 5-8 min each) joined the suites.
+    timeout-minutes: 240
     environment: ${{ github.ref == 'refs/heads/main' && 'build-cache-write' || '' }}
     strategy:
       fail-fast: false
@@ -656,6 +658,14 @@ jobs:
       - name: docker-layer-paths-tests
         if: success() || failure()
         run: cmake --build build --target docker-layer-paths-tests -j"$(nproc)"
+
+      # Kythira as a Redis Cluster member (redis-migration-tooling task
+      # 15): the same image, a Redis or Valkey cluster of every pinned
+      # version in turn, cluster-client workloads, gateway and primary
+      # kills.
+      - name: docker-cluster-member-tests
+        if: success() || failure()
+        run: cmake --build build --target docker-cluster-member-tests -j"$(nproc)"
 
       # The differential suite (redis-general-data-types task 14's
       # scaffold): the same image as the step above, against Redis 7.2 and
