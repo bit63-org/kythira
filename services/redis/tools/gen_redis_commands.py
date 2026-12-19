@@ -49,7 +49,7 @@ COMMAND_KEYS = ["name", "id", "group", "since", "arity", "flags", "acl", "keys",
 # Optional: Redis's COMMAND INFO tips, copied from the reference server.
 OPTIONAL_KEYS = ["tips"]
 TIP_RE = re.compile(r"^[a-z_]+(:[a-z_]+)?$")
-NAME_RE = re.compile(r"^[A-Z][A-Z0-9._]*$")
+NAME_RE = re.compile(r"^[A-Z][A-Z0-9._-]*$")  # RESTORE-ASKING has a dash
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -186,7 +186,7 @@ def validate(sections):
 
 
 def enumerator(name):
-    return name.lower().replace(".", "_")
+    return name.lower().replace(".", "_").replace("-", "_")
 
 
 def mask(values, namespace):

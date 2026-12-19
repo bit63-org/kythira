@@ -840,4 +840,137 @@ BOOST_AUTO_TEST_CASE(cluster_members_join_move_between_gateways_and_leave,
     c.rejoin(1);
 }
 
+/// Task 14: KYTHIRA.CLUSTER IMPORT moves a slot with keys, and an unowned
+/// one, from a real Redis Cluster into a Kythira member: afterwards every
+/// Redis node sends the slot's clients to the member, the keys are read
+/// through Kythira, and the cluster is still ok.
+BOOST_AUTO_TEST_CASE(cluster_member_imports_slots, *boost::unit_test::timeout(400)) {
+    namespace rn = kythira::testing::redis_nodes;
+    const char* bin = std::getenv("KYTHIRA_REDIS_SERVER");
+    if (bin == nullptr || *bin == '\0') {
+        BOOST_TEST_MESSAGE("KYTHIRA_REDIS_SERVER unset: skipped");
+        return;
+    }
+    ::setenv("KYTHIRA_MIGRATE_IMPORT_OPS", "ops-secret", 1);
+    struct unset {
+        unset() = default;
+        unset(const unset&) = delete;
+        auto operator=(const unset&) -> unset& = delete;
+        unset(unset&&) = delete;
+        auto operator=(unset&&) -> unset& = delete;
+        ~unset() { ::unsetenv("KYTHIRA_MIGRATE_IMPORT_OPS"); }
+    } const unset_env;
+    const auto base = kythira::testing::free_port_block(6);
+    std::vector<std::string> ids;
+    auto nodes = rn::start_cluster(bin, base, ids, 6000);
+    const auto bus_base = kythira::testing::free_port_block(2 * k_nodes);
+    data_cluster c(bus_base);
+    BOOST_REQUIRE(c.await([&] { return !c.voters_of(1).empty() && !c.voters_of(2).empty(); }, 20s));
+    BOOST_REQUIRE_EQUAL(admin(c, 2)->call({"KYTHIRA.FORMAT", "UPGRADE", "4"}), "+OK\r\n");
+    auto one = admin(c, 1);
+    const auto joined = one->call({"KYTHIRA.CLUSTER", "JOIN", "127.0.0.1:" + std::to_string(base)});
+    if (joined.find("not a supported cluster bus version") != std::string::npos) {
+        BOOST_TEST_MESSAGE("not a pinned version: skipped (" + joined + ")");
+        return;
+    }
+    BOOST_REQUIRE_MESSAGE(joined.starts_with("*1\r\n$40\r\n"), joined);
+    const auto member = joined.substr(9, 40);
+    BOOST_REQUIRE(c.await(
+        [&] {
+            for (auto& n : nodes) {
+                if (!rn::nodes_line(*n, member).ends_with("connected")) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        30s));
+
+    // 120 keys of one slot, written to the node that owns it.
+    const std::uint16_t slot = kythira::redis_cluster::key_slot("{imp}");
+    std::size_t owner = 0;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const auto r = nodes[i]->call({"SET", "{imp}:probe", "x"});
+        if (r == "+OK") {
+            owner = i;
+            break;
+        }
+    }
+    for (int k = 0; k < 120; ++k) {
+        BOOST_REQUIRE_EQUAL(
+            nodes[owner]->call({"SET", "{imp}:" + std::to_string(k), "v" + std::to_string(k)}),
+            "+OK");
+    }
+    BOOST_REQUIRE_EQUAL(nodes[owner]->call({"DEL", "{imp}:probe"}), ":1");
+    // Free a second slot of the same node first, so it has no owner.
+    const std::uint16_t empty = slot == 0 ? 1 : static_cast<std::uint16_t>(slot - 1);
+    const std::string empty_text = std::to_string(empty);
+    for (auto& n : nodes) {
+        (void)n->call({"CLUSTER", "DELSLOTS", empty_text});
+    }
+
+    const auto imported =
+        one->call({"KYTHIRA.CLUSTER", "IMPORT", empty_text + "," + std::to_string(slot), "BATCH",
+                   "50", "AUTH-USER", "ops", "AUTH-PASSWORD-ENV", "KYTHIRA_MIGRATE_IMPORT_OPS"});
+    BOOST_REQUIRE_MESSAGE(imported.starts_with("$"), imported);
+    // A password given inline is refused: another gateway could not read it.
+    BOOST_TEST(one->call({"KYTHIRA.CLUSTER", "IMPORT", "5", "AUTH-PASSWORD", "x"})
+                   .find("AUTH-PASSWORD-ENV") != std::string::npos);
+
+    // Every node gives both slots to the member, and the source has no
+    // key left in the slot.
+    const auto slot_text = std::to_string(slot);
+    BOOST_REQUIRE_MESSAGE(
+        c.await(
+            [&] {
+                for (auto& n : nodes) {
+                    std::istringstream fields(rn::nodes_line(*n, member));
+                    std::string f;
+                    kythira::redis_bus_slot_bitmap owned{};
+                    for (int at = 1; fields >> f; ++at) {
+                        if (at > 8 && !f.starts_with('[')) {
+                            if (auto bits = kythira::redis_member_slots_parse(f)) {
+                                for (std::size_t b = 0; b < owned.size(); ++b) {
+                                    owned[b] = static_cast<std::uint8_t>(owned[b] | (*bits)[b]);
+                                }
+                            }
+                        }
+                    }
+                    if (!kythira::redis_bus_slot_owned(owned, slot) ||
+                        !kythira::redis_bus_slot_owned(owned, empty)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            60s),
+        nodes[0]->call({"CLUSTER", "NODES"}) + "\n" + one->call({"KYTHIRA.CLUSTER", "MEMBERS"}));
+    BOOST_TEST(nodes[owner]->call({"CLUSTER", "COUNTKEYSINSLOT", slot_text}) == ":0");
+    for (int k = 0; k < 120; k += 17) {
+        const auto key = "{imp}:" + std::to_string(k);
+        const auto v = "v" + std::to_string(k);
+        BOOST_TEST(one->call({"GET", key}) == "$" + std::to_string(v.size()) + "\r\n" + v + "\r\n");
+        const auto r = nodes[owner]->call({"GET", key});
+        BOOST_TEST(r.starts_with("-MOVED " + slot_text + " "), r);
+    }
+    // The other slots still go to their Redis owners.
+    BOOST_TEST(one->call({"GET", "alpha"}).starts_with("-MOVED "));
+    BOOST_TEST(c.await(
+        [&] {
+            for (auto& n : nodes) {
+                if (n->call({"CLUSTER", "INFO"}).find("cluster_state:ok") == std::string::npos) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        20s));
+    // Nothing is left to import, and a member with slots cannot leave.
+    BOOST_TEST(c.await(
+        [&] { return job_field(one->call({"KYTHIRA.CLUSTER", "MEMBERS"}), "import").empty(); },
+        10s));
+    BOOST_TEST(one->call({"KYTHIRA.CLUSTER", "LEAVE"}).find("EXPORT them first") !=
+               std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

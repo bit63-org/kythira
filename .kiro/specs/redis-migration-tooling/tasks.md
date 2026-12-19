@@ -262,6 +262,24 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     `MIGRATE` driven from Kythira, `RESTORE-ASKING`, `SETSLOT NODE`,
     epochs, per-slot checkpoints and rate limits
   - _Requirements: 15.4, 15.5_
+  - 14a (2026-12-19): `KYTHIRA.CLUSTER IMPORT <slots> [TO <node id>]
+    [BATCH n] [RATE keys/s] [AUTH-USER u] [AUTH-PASSWORD-ENV name |
+    AUTH-PASSWORD-FILE file]` adds slots to the member's record; the lease
+    holder imports them one at a time on a thread of the member's worker:
+    the member marks the slot importing (clients sent by `-ASK` are
+    served, `CLUSTER NODES` shows `[slot-<-id]`), `SETSLOT MIGRATING` on
+    the owner, `GETKEYSINSLOT` + `MIGRATE ... REPLACE` sent to the owner
+    toward the member's address as the owner knows it (the owner pushes
+    `RESTORE-ASKING`, registry id 214, stored like `RESTORE`), then the
+    member claims the slot under a new config epoch and `SETSLOT NODE`
+    goes to the owner and every other node. The record keeps what is
+    left (`import`), so a new holder resumes; a slot nobody owns is
+    claimed outright; the password is named by reference (inline is
+    refused: another gateway must be able to read it). `redis_catalog_test`
+    `cluster_member_imports_slots` moved a 120-key slot and a freed one
+    from Redis 7.2 and 8.4 and Valkey 8.1 and 9.0 on 2026-12-19: every
+    node then sends the slot to the member, the keys read back through
+    Kythira and the cluster is ok. Left (14b): `EXPORT`.
 
 - [ ] 15. Cluster membership tests
   - Against each pinned Redis and Valkey version: join, import every slot

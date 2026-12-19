@@ -2501,7 +2501,7 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
     -> std::optional<std::string> {
     const bool asking = std::exchange(s._cluster_asking, false);
     if (auto view = this->cluster_member_view(); view && !s._internal) {
-        return member_redirect(s, upper, cmd, *view);
+        return member_redirect(s, upper, cmd, *view, asking || upper == "RESTORE-ASKING");
     }
     if (!_config._cluster_compat_mode || !_config._cluster_redirects || s._internal ||
         s._in_multi || asking || this->data().keyspace() == redis_keyspace::ordered) {
@@ -2546,12 +2546,15 @@ auto redis_gateway<Host, Logger, Metrics>::cluster_redirect(session& s, std::str
 /// slot a Redis node owns is `-MOVED` there and an unowned one is
 /// `-CLUSTERDOWN`, as a Redis node answers. Keys in more than one slot are
 /// `-CROSSSLOT`. Inside MULTI the error marks the transaction failed, so
-/// `EXEC` answers `EXECABORT` as Redis's does. `ASKING` changes nothing
-/// until slot moves (task 14) put a slot in `IMPORTING` here.
+/// `EXEC` answers `EXECABORT` as Redis's does. After `ASKING` (and for
+/// `RESTORE-ASKING`, which a Redis node's `MIGRATE` sends) a slot a member
+/// here is importing is served (task 14), as a Redis node serves its
+/// `IMPORTING` slots.
 template<typename Host, typename Logger, typename Metrics>
 auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::string_view upper,
                                                            const resp_command& cmd,
-                                                           const redis_member_view& view)
+                                                           const redis_member_view& view,
+                                                           bool asking)
     -> std::optional<std::string> {
     const auto* info = find_redis_command(upper);
     if (info == nullptr || info->status != redis_command_status::shipped) {
@@ -2565,6 +2568,8 @@ auto redis_gateway<Host, Logger, Metrics>::member_redirect(session& s, std::stri
     std::optional<std::string> error;
     if (!slot || !*slot) {
         error = "CROSSSLOT Keys in request don't hash to the same slot";
+    } else if (asking && this->cluster_member_importing(static_cast<std::uint16_t>(**slot))) {
+        return std::nullopt;
     } else {
         error = view.redirect(static_cast<std::uint16_t>(**slot));
     }
