@@ -219,10 +219,31 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     and a live test (`KYTHIRA_REDIS_SERVER`) where a member joins a
     six-node cluster, takes a slot by its pings alone and votes in a manual
     and an automatic failover; on 2026-12-19 it passed against Redis 7.0,
-    7.2 and 8.4 and Valkey 8.1 and 9.0. Left: `KYTHIRA.CLUSTER JOIN|LEAVE`,
-    member records, leases and vote records in the catalog, address
-    takeover by another gateway, `CLUSTER` commands from the member's view,
-    `CONFIG_REDIS_CLUSTER_MEMBER`.
+    7.2 and 8.4 and Valkey 8.1 and 9.0.
+  - 13b (2026-12-19): `KYTHIRA.CLUSTER JOIN <seed> [MEMBERS n]` (every
+    node's `INFO server` checked against the pinned table, one dialect for
+    the cluster, `cluster-node-timeout` read from the seed), `LEAVE`
+    (refused while a member owns slots; `CLUSTER FORGET` on every node)
+    and `MEMBERS`. A member is a migration job of kind `cluster-member`
+    whose record holds its identity and state
+    (`redis_cluster_member_record.hpp`: epochs, last vote, slots, peers);
+    any gateway with `KYTHIRA_REDIS_CLUSTER_BUS_PORT` runs members
+    (`CONFIG_REDIS_CLUSTER_MEMBER`, off by default, on in `ci_full` and
+    `nightly`). The lease is a third of the node timeout; the record is
+    written off the bus thread, and a holder that has not renewed for two
+    thirds of the lease stops its bus first, so two gateways never speak
+    for one node id. A gateway that claims an expired lease restores the
+    member and pings its peers from its own ports; Redis and Valkey move a
+    known node to the address its `PING` comes from (checked live). Votes
+    are recorded in the job before the `ACK` (a vote not recorded within a
+    second is refused). `redis_catalog_test`
+    `cluster_members_join_move_between_gateways_and_leave` (with
+    `KYTHIRA_REDIS_SERVER`): two members join a six-node cluster from one
+    gateway, that gateway is cut off from the catalog, and the members are
+    running on two other gateways about 4.2 s later (node timeout 6 s, no
+    node marks them `FAIL`); passed against Redis 7.2 and 8.4 and Valkey
+    8.1 and 9.0 on 2026-12-19. Left (13c): `CLUSTER` commands from the
+    member's view and `-MOVED` for slots no member owns.
 
 - [ ] 14. Slot import and export
   - `KYTHIRA.CLUSTER IMPORT|EXPORT` with `MIGRATING`/`IMPORTING`,
