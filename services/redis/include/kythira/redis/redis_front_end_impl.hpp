@@ -1014,20 +1014,48 @@ auto redis_front_end<Host, Logger, Metrics>::forward_socket(
         pool = slot;
     }
     {
-        std::lock_guard<std::mutex> lock(pool->_mutex);
-        while (!pool->_idle.empty()) {
-            auto sock = std::move(pool->_idle.back());
-            pool->_idle.pop_back();
-            // A peer that restarted closed this socket while it sat idle;
-            // a request written to it would be lost, and an authenticated
-            // call could not tell that from one that ran.
-            if (sock->looks_closed()) {
-                continue;
+        std::unique_lock<std::mutex> lock(pool->_mutex);
+        for (;;) {
+            while (!pool->_idle.empty()) {
+                auto sock = std::move(pool->_idle.back());
+                pool->_idle.pop_back();
+                // A peer that restarted closed this socket while it sat
+                // idle; a request written to it would be lost, and an
+                // authenticated call could not tell that from one that ran.
+                if (sock->looks_closed()) {
+                    continue;
+                }
+                sock->set_deadline(deadline);
+                return sock;
             }
-            sock->set_deadline(deadline);
-            return sock;
+            if (pool->_dialing < k_forward_dials_per_peer) {
+                ++pool->_dialing;
+                break;
+            }
+            // Wait for a link another caller dials or returns, or for its
+            // dial slot: never dial past the cap (see forward_pool).
+            if (pool->_cv.wait_until(lock, deadline) == std::cv_status::timeout &&
+                pool->_idle.empty() && pool->_dialing >= k_forward_dials_per_peer) {
+                throw std::runtime_error("peer gateway " + endpoint +
+                                         " is still being dialled by other callers");
+            }
         }
     }
+    // The dial slot is released however the dial ends; a waiter then takes
+    // the slot, or the link once it is returned.
+    struct dial_slot {
+        forward_pool& _pool;
+        explicit dial_slot(forward_pool& pool) : _pool(pool) {}
+        dial_slot(const dial_slot&) = delete;
+        auto operator=(const dial_slot&) -> dial_slot& = delete;
+        ~dial_slot() {
+            {
+                std::lock_guard<std::mutex> lock(_pool._mutex);
+                --_pool._dialing;
+            }
+            _pool._cv.notify_one();
+        }
+    } dialing{*pool};
     auto [host, port] = redis_gateway_detail::parse_listen(endpoint);
     // TLS whenever it is configured; forward() never gets here without TLS
     // unless plaintext forwarding was explicitly allowed (Requirement 12.5).
@@ -1079,10 +1107,14 @@ auto redis_front_end<Host, Logger, Metrics>::return_forward_socket(
     if (it == _forward_pools.end()) {
         return;
     }
-    std::lock_guard<std::mutex> plock(it->second->_mutex);
-    if (it->second->_idle.size() < 16) {
+    {
+        std::lock_guard<std::mutex> plock(it->second->_mutex);
+        if (it->second->_idle.size() >= 16) {
+            return;
+        }
         it->second->_idle.push_back(std::move(sock));
     }
+    it->second->_cv.notify_one();
 }
 
 /// Relay `cmd` to the gateway on node `to` and return its reply, or nullopt

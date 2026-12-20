@@ -129,8 +129,16 @@ public:
         if (_fd < 0) {
             throw std::runtime_error("connect to 127.0.0.1:" + std::to_string(p) + " refused");
         }
-        if (call({"AUTH", "ops", "ops-secret"}) != "+OK\r\n") {
-            throw std::runtime_error("AUTH refused");
+        // A gateway whose AUTH admission limit is full answers "retry
+        // later" (redis_gateway admit_auth): that is load, not a refusal,
+        // and an operator's tool waits it out.
+        auto reply = call({"AUTH", "ops", "ops-secret"});
+        for (int tries = 0; tries < 40 && reply.starts_with("-ERR too many concurrent"); ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50 + 25 * tries});
+            reply = call({"AUTH", "ops", "ops-secret"});
+        }
+        if (reply != "+OK\r\n") {
+            throw std::runtime_error("AUTH refused: " + reply.substr(0, reply.find("\r\n")));
         }
     }
     ~resp_client() {
