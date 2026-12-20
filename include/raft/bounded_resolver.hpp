@@ -86,6 +86,13 @@
 // usable (the name is suspect, or its last lookup failed) and only when it
 // is newer than the last report that the name was unreachable, so a
 // resolved address always wins and a stale hint cannot be dialled twice.
+//
+// The same host is often dialled on more than one port: a Redis gateway's
+// Raft port and its client port share a name. A name with nothing usable
+// for one port borrows what is known for another port of the same host
+// (sibling_answer()), so the Raft transport's long-resolved answer, or the
+// address the peer's RPCs keep coming from, covers the first dial of the
+// client port during an aardvark-dns stall.
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -316,6 +323,118 @@ struct claim {
     bool start{false};
 };
 
+// A key's host, service and socket type (key_for()); nullopt for a key
+// not made by key_for(), such as a test's bare name.
+struct key_parts {
+    std::string host;
+    std::string service;
+    std::string socktype;
+};
+
+inline auto split_key(const std::string& key) -> std::optional<key_parts> {
+    const auto first = key.find('\0');
+    if (first == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto second = key.find('\0', first + 1);
+    if (second == std::string::npos || key.find('\0', second + 1) != std::string::npos) {
+        return std::nullopt;
+    }
+    return key_parts{key.substr(0, first), key.substr(first + 1, second - first - 1),
+                     key.substr(second + 1)};
+}
+
+// `service` as a port number, or nullopt when it is a service name or out
+// of range.
+inline auto numeric_port(const std::string& service) -> std::optional<std::uint16_t> {
+    if (service.empty() || service.size() > 5) {
+        return std::nullopt;
+    }
+    std::uint32_t port = 0;
+    for (const char ch : service) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+        port = port * 10 + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (port == 0 || port > 65535) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint16_t>(port);
+}
+
+// `addresses` with every port replaced by `port`.
+inline auto with_port(std::vector<resolved_address> addresses, std::uint16_t port)
+    -> std::vector<resolved_address> {
+    for (auto& a : addresses) {
+        if (a.family == AF_INET) {
+            reinterpret_cast<sockaddr_in&>(a.addr).sin_port = htons(port);
+        } else if (a.family == AF_INET6) {
+            reinterpret_cast<sockaddr_in6&>(a.addr).sin6_port = htons(port);
+        }
+    }
+    return addresses;
+}
+
+// Where `key`'s host is known to be under another service of the same
+// socket type, with `key`'s port, for a key DNS has nothing usable for.
+// One host serves several ports here: a gateway's Raft port and its client
+// port share a name. The Raft transport resolved that name long ago and
+// keeps learning the peer's address from its RPCs, while the first dial of
+// the client port can meet an aardvark-dns stall: under rootless Podman a
+// leader gateway went 5 s without resolving a subscriber gateway's name
+// and dropped the SPUBLISH batch meant for it, though its Raft traffic to
+// that very host never stopped. A sibling's resolved address counts, else
+// its hint, and only if newer than this key's own last unreachable report,
+// so an address the dialler just gave up on is not handed straight back.
+// Caller holds reg.mu.
+inline auto sibling_answer(const registry& reg, const std::string& key)
+    -> std::optional<std::vector<resolved_address>> {
+    const auto parts = split_key(key);
+    if (!parts) {
+        return std::nullopt;
+    }
+    const auto port = numeric_port(parts->service);
+    if (!port) {
+        return std::nullopt;
+    }
+    std::chrono::steady_clock::time_point retired_before{};
+    if (auto own = reg.known.find(key); own != reg.known.end()) {
+        retired_before = own->second.unreachable_at;
+    }
+    // The newest resolved address, else the newest hint: as for the key's
+    // own entry, DNS wins over what a peer's RPCs said.
+    const std::vector<resolved_address>* resolved = nullptr;
+    std::chrono::steady_clock::time_point resolved_at{};
+    const std::vector<resolved_address>* hinted = nullptr;
+    std::chrono::steady_clock::time_point hinted_at{};
+    for (const auto& [other, k] : reg.known) {
+        if (other == key) {
+            continue;
+        }
+        const auto o = split_key(other);
+        if (!o || o->host != parts->host || o->socktype != parts->socktype) {
+            continue;
+        }
+        if (k.result && !k.suspect && !k.result->empty() &&
+            k.at != std::chrono::steady_clock::time_point::min() && k.at > retired_before &&
+            (resolved == nullptr || k.at > resolved_at)) {
+            resolved = &*k.result;
+            resolved_at = k.at;
+        }
+        if (k.hint && !k.hint->empty() && k.hint_at > k.unreachable_at &&
+            k.hint_at > retired_before && (hinted == nullptr || k.hint_at > hinted_at)) {
+            hinted = &*k.hint;
+            hinted_at = k.hint_at;
+        }
+    }
+    const auto* best = resolved != nullptr ? resolved : hinted;
+    if (best == nullptr) {
+        return std::nullopt;
+    }
+    return with_port(*best, *port);
+}
+
 inline auto claim_for(const std::string& key, std::chrono::milliseconds max_age) -> claim {
     claim c;
     auto& reg = the_registry();
@@ -333,6 +452,13 @@ inline auto claim_for(const std::string& key, std::chrono::milliseconds max_age)
         }
         if ((k.suspect || !k.result) && k.hint && k.hint_at > k.unreachable_at) {
             c.answer = k.hint;  // DNS has nothing usable; the peer said where it is
+        }
+    }
+    if (!c.answer || !*c.answer) {
+        // Nothing usable for this service: the host may be known under
+        // another one (see sibling_answer()).
+        if (auto sibling = sibling_answer(reg, key)) {
+            c.answer = std::move(sibling);
         }
     }
     if (refresh) {

@@ -57,6 +57,23 @@ auto address(int port) -> nr::resolved_address {
     return a;
 }
 
+// An IPv4 address `10.0.0.<host>:<port>`, to tell hosts apart.
+auto address_at(int host, int port) -> nr::resolved_address {
+    auto a = address(port);
+    reinterpret_cast<sockaddr_in&>(a.addr).sin_addr.s_addr =
+        htonl(0x0A000000U | static_cast<std::uint32_t>(host));
+    return a;
+}
+
+auto host_of(const nr::resolved_address& a) -> int {
+    return static_cast<int>(ntohl(reinterpret_cast<const sockaddr_in&>(a.addr).sin_addr.s_addr) &
+                            0xFFU);
+}
+
+auto key(const std::string& host, const std::string& service) -> std::string {
+    return nr::detail::key_for(host, service, SOCK_STREAM);
+}
+
 auto port_of(const nr::resolved_address& a) -> int {
     return ntohs(reinterpret_cast<const sockaddr_in&>(a.addr).sin_port);
 }
@@ -414,6 +431,9 @@ BOOST_AUTO_TEST_CASE(connect_to_marks_a_refused_name_unreachable) {
     };
     const auto key = nr::detail::key_for("localhost", std::to_string(port), SOCK_STREAM);
     BOOST_REQUIRE(nr::resolve_using(key, 2s, loopback, 10s).has_value());
+    // Earlier cases resolved localhost on other ports, which answer for
+    // this one at once while its own lookup finishes on its own thread.
+    std::this_thread::sleep_for(50ms);
 
     BOOST_CHECK_LT(kythira::net_bind::connect_to("localhost", static_cast<std::uint16_t>(port), 1s),
                    0);
@@ -540,4 +560,70 @@ BOOST_AUTO_TEST_CASE(connect_to_gives_up_on_a_silent_address_before_the_rpc_time
     if (fd >= 0) {
         ::close(fd);
     }
+}
+
+// A host dialled on a second port borrows what the first port knows while
+// DNS has nothing for the second: a gateway's Raft port resolved long ago,
+// and the first dial of its client port met an aardvark-dns stall. The
+// answer comes at once, on the second port, and the lookup still runs.
+BOOST_AUTO_TEST_CASE(a_cold_port_borrows_the_hosts_address_from_another_port) {
+    BOOST_REQUIRE(nr::resolve_using(
+        key("sib-a", "7000"), 2s, [] { return found(address_at(7, 7000)); }, 10s));
+    std::atomic<int> runs{0};
+    auto start = clock_type::now();
+    auto borrowed = nr::resolve_using(key("sib-a", "6379"), 10s, slow_lookup(1500ms, runs), 10s);
+    BOOST_CHECK_LT(elapsed_since(start).count(), 500);
+    BOOST_REQUIRE(borrowed.has_value());
+    BOOST_REQUIRE_EQUAL(borrowed->size(), 1u);
+    BOOST_CHECK_EQUAL(host_of(borrowed->front()), 7);
+    BOOST_CHECK_EQUAL(port_of(borrowed->front()), 6379);
+    std::this_thread::sleep_for(50ms);
+    BOOST_CHECK_EQUAL(runs.load(), 1);  // the name is still looked up
+}
+
+// A peer's RPCs name its host too: a hint learned for the Raft port
+// answers for the client port.
+BOOST_AUTO_TEST_CASE(a_cold_port_borrows_an_address_learned_for_another_port) {
+    nr::learn("sib-b", "7000", SOCK_STREAM, address_at(8, 7000));
+    static std::atomic<int> runs{0};  // the lookup outlives the case
+    auto borrowed = nr::resolve_using(key("sib-b", "6379"), 10s, slow_lookup(1500ms, runs), 10s);
+    BOOST_REQUIRE(borrowed.has_value());
+    BOOST_CHECK_EQUAL(host_of(borrowed->front()), 8);
+    BOOST_CHECK_EQUAL(port_of(borrowed->front()), 6379);
+}
+
+// The port's own answer wins once it has one, and only the same host on
+// the same socket type is borrowed from.
+BOOST_AUTO_TEST_CASE(a_ports_own_answer_wins_over_another_ports) {
+    BOOST_REQUIRE(nr::resolve_using(
+        key("sib-c", "7000"), 2s, [] { return found(address_at(1, 7000)); }, 10s));
+    BOOST_REQUIRE(nr::resolve_using(
+        key("sib-c", "6379"), 2s, [] { return found(address_at(2, 6379)); }, 10s));
+    std::this_thread::sleep_for(50ms);  // port 7000 answered; the lookup finishes
+    auto own =
+        nr::resolve_using(key("sib-c", "6379"), 2s, [] { return found(address_at(3, 6379)); }, 10s);
+    BOOST_REQUIRE(own.has_value());
+    BOOST_CHECK_EQUAL(host_of(own->front()), 2);
+
+    BOOST_REQUIRE(nr::resolve_using(
+        nr::detail::key_for("sib-d", "7000", SOCK_DGRAM), 2s,
+        [] { return found(address_at(4, 7000)); }, 10s));
+    BOOST_REQUIRE(nr::resolve_using(
+        key("sib-e", "7000"), 2s, [] { return found(address_at(5, 7000)); }, 10s));
+    auto unrelated = nr::resolve_using(
+        key("sib-d", "6379"), 2s, [] { return nr::lookup_outcome{std::nullopt, true}; }, 10s);
+    BOOST_CHECK(!unrelated.has_value());
+}
+
+// The dialler gave up on the address after the other port last resolved
+// it: not handed straight back.
+BOOST_AUTO_TEST_CASE(a_borrowed_address_older_than_an_unreachable_report_is_not_used) {
+    BOOST_REQUIRE(nr::resolve_using(
+        key("sib-f", "7000"), 2s, [] { return found(address_at(6, 7000)); }, 10s));
+    auto transient = [] { return nr::lookup_outcome{std::nullopt, true}; };
+    BOOST_REQUIRE(nr::resolve_using(key("sib-f", "6379"), 2s, transient, 10s).has_value());
+    std::this_thread::sleep_for(20ms);
+    nr::mark_unreachable(key("sib-f", "6379"));
+    std::this_thread::sleep_for(20ms);
+    BOOST_CHECK(!nr::resolve_using(key("sib-f", "6379"), 2s, transient, 10s).has_value());
 }
