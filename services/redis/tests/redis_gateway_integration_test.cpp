@@ -1819,6 +1819,66 @@ BOOST_AUTO_TEST_CASE(a_forward_dials_the_address_the_peer_was_last_seen_at,
     c.heal_routes();
 }
 
+BOOST_AUTO_TEST_CASE(a_burst_of_forwards_dials_the_leader_a_few_links_at_a_time,
+                     *boost::unit_test::timeout(120)) {
+    // When a shard's leader moves, every caller on a follower that finds no
+    // idle link to the new leader's gateway used to dial it at once, and
+    // each dial's AUTH ran the leader's KDF. Past the leader's AUTH
+    // admission limit the excess was refused ("too many concurrent
+    // authentication attempts"), the refused forwards failed and dialled
+    // again on their next round, and the storm held every admission slot so
+    // that clients' own AUTH was refused too (layer_paths_chaos_test, after
+    // lp-2 was killed). Now at most two dials to one peer run at a time and
+    // the other callers wait for those links.
+    redis_gateway_config base;
+    base._max_concurrent_auth = 2;
+    cluster c(base, true, {}, [](node_id_t, redis_gateway_config& cfg) {
+        // Enough workers that the whole burst forwards at once.
+        cfg._worker_threads = 32;
+    });
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    const auto leader = c.leader_of(k_sccache_group);
+    const auto follower = c.a_follower_of(k_sccache_group);
+    BOOST_REQUIRE_NE(follower, 0u);
+
+    constexpr int k_clients = 24;
+    std::vector<std::unique_ptr<resp_client>> clients;
+    for (int i = 0; i < k_clients; ++i) {
+        clients.push_back(std::make_unique<resp_client>(c.port(follower)));
+        BOOST_REQUIRE_EQUAL(clients.back()->auth("farm", "farm-secret"), "+OK\r\n");
+    }
+    const auto busy_before = c.gateway(leader).stats()._auth_busy.load();
+    const auto failures_before = c.gateway(follower).stats()._forward_failures.load();
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::string> replies(k_clients);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < k_clients; ++i) {
+        threads.emplace_back([&, i] {
+            ++ready;
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+            replies[static_cast<std::size_t>(i)] = clients[static_cast<std::size_t>(i)]->call(
+                {"SET", "sccache/burst-" + std::to_string(i), "v"});
+        });
+    }
+    while (ready.load() < k_clients) {
+        std::this_thread::yield();
+    }
+    go = true;
+    for (auto& t : threads) {
+        t.join();
+    }
+    for (int i = 0; i < k_clients; ++i) {
+        BOOST_CHECK_MESSAGE(replies[static_cast<std::size_t>(i)] == "+OK\r\n",
+                            "client " << i << ": " << replies[static_cast<std::size_t>(i)]);
+    }
+    BOOST_CHECK_EQUAL(c.gateway(leader).stats()._auth_busy.load() - busy_before, 0u);
+    BOOST_CHECK_EQUAL(c.gateway(follower).stats()._forward_failures.load() - failures_before, 0u);
+}
+
 // ── Requirement 12.5 / task 9: forwarding and listener security ─────────────
 
 BOOST_AUTO_TEST_CASE(forwarding_without_tls_or_the_plaintext_opt_in_sends_nothing,

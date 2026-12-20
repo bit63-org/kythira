@@ -1934,10 +1934,21 @@ protected:
 
     auto build_forward_ssl_context() -> boost::asio::ssl::context;
 
+    /// Links to one peer gateway. At most `k_forward_dials_per_peer`
+    /// callers dial (connect, TLS, AUTH) at once; the rest wait for one of
+    /// those links or a free dial slot. Without the cap, a leader moving to
+    /// a peer made every caller with no idle link dial it at the same moment,
+    /// each AUTH ran the peer's KDF, the peer's AUTH admission limit refused
+    /// the excess ("too many concurrent authentication attempts"), and the
+    /// refused callers dialled again on their next 10 ms round: a storm that
+    /// held every admission slot, so clients' own AUTH was refused too.
     struct forward_pool {
         std::mutex _mutex;
+        std::condition_variable _cv;
         std::vector<std::unique_ptr<redis_forward_link>> _idle;
+        std::size_t _dialing{0};
     };
+    static constexpr std::size_t k_forward_dials_per_peer = 2;
     auto forward_socket(const std::string& endpoint, std::chrono::steady_clock::time_point deadline)
         -> std::unique_ptr<redis_forward_link>;
     auto return_forward_socket(const std::string& endpoint,
