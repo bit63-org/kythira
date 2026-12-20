@@ -375,6 +375,23 @@ public:
         return serialize(_index.begin(), _index.end(), _index.size(), _pending);
     }
 
+    /// The automatic snapshot's way in (kythira::deferred_snapshot_state_machine):
+    /// the node takes the state and a mark without waiting, keeps applying,
+    /// and saves the snapshot once the store has synced up to the mark.
+    /// Waiting in get_state() held the node mutex through the fsync in
+    /// flight, so on a busy disk (about 2 s on a shared CI runner) a leader
+    /// sent no heartbeats, lost its leadership, and the PUT streaming
+    /// through it was answered 503.
+    [[nodiscard]] auto snapshot_state_unsynced() const -> std::vector<std::byte> {
+        return serialize(_index.begin(), _index.end(), _index.size(), _pending);
+    }
+    [[nodiscard]] auto snapshot_sync_mark() -> std::uint64_t {
+        return _refs ? _refs->store().durable_mark() : 0;
+    }
+    [[nodiscard]] auto snapshot_synced(std::uint64_t mark) const -> bool {
+        return !_refs || _refs->store().durable(mark);
+    }
+
     /// Swap in a snapshot's index. References are adjusted by the difference
     /// (new ones taken before old ones dropped, so a chunk both use is never
     /// deleted in between). Chunks the snapshot names that are not on disk

@@ -29,6 +29,7 @@
 #include <folly/init/Init.h>
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -161,7 +162,7 @@ auto make_node(simulator_type& sim, const shared_persistence& persistence,
 
 // Sleep past the election timeout, then drive the check: a node alone in its
 // configuration wins its own election.
-auto elect(node_type& node, const kythira::raft_configuration& cfg) -> void {
+template<typename Node> auto elect(Node& node, const kythira::raft_configuration& cfg) -> void {
     std::this_thread::sleep_for(cfg._election_timeout_max + std::chrono::milliseconds{30});
     node.check_election_timeout();
     std::this_thread::sleep_for(std::chrono::milliseconds{100});
@@ -422,4 +423,113 @@ BOOST_AUTO_TEST_CASE(restart_restores_from_automatic_snapshot, *boost::unit_test
     BOOST_CHECK_EQUAL(counter_value(*restarted), increments + 1);
 
     restarted->stop();
+}
+
+namespace {
+
+// A counter whose writes are synced by someone else, like the disk-backed
+// cache's chunk store: the node may save a snapshot only once the sync has
+// caught up with the state it captured (kythira::deferred_snapshot_state_machine).
+std::atomic<bool> g_synced{false};
+std::atomic<int> g_synced_get_state_calls{0};
+
+class deferred_counter_state_machine : public kythira::examples::counter_state_machine {
+public:
+    [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
+        ++g_synced_get_state_calls;  // the waiting path: must not be taken
+        return counter_state_machine::get_state();
+    }
+    [[nodiscard]] auto snapshot_state_unsynced() const -> std::vector<std::byte> {
+        return counter_state_machine::get_state();
+    }
+    [[nodiscard]] auto snapshot_sync_mark() -> std::uint64_t { return ++_marks; }
+    [[nodiscard]] auto snapshot_synced(std::uint64_t /*mark*/) const -> bool {
+        return g_synced.load();
+    }
+
+private:
+    std::uint64_t _marks = 0;
+};
+
+static_assert(kythira::deferred_snapshot_state_machine<deferred_counter_state_machine>);
+
+struct deferred_counter_raft_types : counter_raft_types {
+    using state_machine_type = deferred_counter_state_machine;
+};
+
+using deferred_node_type = kythira::node<deferred_counter_raft_types>;
+
+auto make_deferred_node(simulator_type& sim, const shared_persistence& persistence,
+                        const kythira::raft_configuration& cfg)
+    -> std::unique_ptr<deferred_node_type> {
+    auto net = sim.create_node(std::to_string(node_id));
+    auto serializer = counter_raft_types::serializer_type{};
+    return std::make_unique<deferred_node_type>(
+        node_id, counter_raft_types::network_client_type{net, serializer},
+        counter_raft_types::network_server_type{net, serializer}, persistence,
+        kythira::console_logger{kythira::log_level::error}, kythira::noop_metrics{},
+        kythira::default_membership_manager<std::uint64_t>{}, cfg);
+}
+
+}  // namespace
+
+/**
+ * A state machine that defers its writes gets its automatic snapshot taken
+ * without waiting: the node captures the state at the threshold, keeps
+ * applying, and saves it (and compacts the log to it) only once the writes
+ * it covers are synced. Until then the log keeps every entry, since it is
+ * the only copy of an unsynced write. get_state(), which waits for the sync
+ * under the node mutex, is never called.
+ */
+BOOST_AUTO_TEST_CASE(deferred_writes_hold_the_snapshot_until_synced,
+                     *boost::unit_test::timeout(30)) {
+    g_synced = false;
+    g_synced_get_state_calls = 0;
+    simulator_type sim;
+    sim.start();
+    const auto cfg = make_auto_snapshot_config();
+    shared_persistence persistence;
+
+    auto node = make_deferred_node(sim, persistence, cfg);
+    node->start();
+    elect(*node, cfg);
+    BOOST_REQUIRE(node->is_leader());
+
+    for (std::int64_t i = 0; i < increments; ++i) {
+        std::move(node->submit_command(make_command("INC"), commit_timeout)).get();
+    }
+    BOOST_CHECK(!persistence.load_snapshot().has_value());
+    for (std::uint64_t index = 1; index <= node->last_applied_index(); ++index) {
+        BOOST_CHECK_MESSAGE(persistence.get_log_entry(index).has_value(),
+                            "entry " << index << " compacted before its writes were synced");
+    }
+
+    g_synced = true;
+    const auto before = node->last_applied_index();
+    std::move(node->submit_command(make_command("INC"), commit_timeout)).get();
+
+    const auto snapshot = persistence.load_snapshot();
+    BOOST_REQUIRE_MESSAGE(snapshot.has_value(), "the synced snapshot was not saved");
+    // Captured when the threshold was first reached, not at the latest
+    // index, and consistent with that index.
+    const auto included = snapshot->last_included_index();
+    BOOST_CHECK_GT(included, increments_per_snapshot);
+    BOOST_CHECK_LE(included, before);
+    BOOST_CHECK_EQUAL(decode_counter(snapshot->state_machine_state()),
+                      static_cast<std::int64_t>(included) - 1);
+    for (std::uint64_t index = 1; index <= included; ++index) {
+        BOOST_CHECK(!persistence.get_log_entry(index).has_value());
+    }
+    BOOST_CHECK(persistence.get_log_entry(included + 1).has_value());
+    BOOST_CHECK_EQUAL(g_synced_get_state_calls.load(), 0);
+
+    // Once synced, snapshots keep coming as the node keeps applying.
+    for (std::int64_t i = 0; i < increments; ++i) {
+        std::move(node->submit_command(make_command("INC"), commit_timeout)).get();
+    }
+    const auto later = persistence.load_snapshot();
+    BOOST_REQUIRE(later.has_value());
+    BOOST_CHECK_GT(later->last_included_index(), included);
+
+    node->stop();
 }

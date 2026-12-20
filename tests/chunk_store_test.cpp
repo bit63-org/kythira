@@ -899,6 +899,50 @@ BOOST_AUTO_TEST_CASE(a_failed_deferred_fsync_is_sticky_and_links_nothing,
     BOOST_CHECK_EQUAL(tmp_entries(dir._path), 0U);
 }
 
+// durable_mark() and durable() split wait_durable() for a caller that must
+// not block (the Raft node's automatic snapshot): the mark is taken at once
+// however long the fsync in flight takes, durable() says no until the
+// writes the mark covers are synced, and an fsync failure throws.
+BOOST_AUTO_TEST_CASE(a_durable_mark_is_reached_without_waiting_on_it,
+                     *boost::unit_test::timeout(60)) {
+    temp_dir dir;
+    fsync_probe probe;
+    auto opts = options_for(dir._path);
+    opts._before_fsync = probe.hook();
+    chunk_store store(opts);
+    BOOST_CHECK(store.durable(store.durable_mark()));  // nothing deferred yet
+
+    probe._stall_ms = 400;
+    const auto loose = make_bytes(200 * 1024, 90);
+    BOOST_CHECK(store.put(sha256_of(loose), loose, chunk_durability::deferred));
+    const auto started = std::chrono::steady_clock::now();
+    const auto mark = store.durable_mark();
+    BOOST_CHECK(!store.durable(mark));
+    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - started)
+                       .count(),
+                   200);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (!store.durable(mark) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    BOOST_CHECK(store.durable(mark));
+    BOOST_CHECK(fs::exists(store.loose_path(sha256_of(loose))));
+
+    probe._stall_ms = 0;
+    probe._fail = true;
+    const auto other = make_bytes(200 * 1024, 91);
+    BOOST_CHECK(store.put(sha256_of(other), other, chunk_durability::deferred));
+    const auto failing = store.durable_mark();
+    BOOST_CHECK_THROW(
+        {
+            while (!store.durable(failing)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            }
+        },
+        chunk_store_error);
+}
+
 // Removing a chunk the syncer has not linked yet drops its temporary file,
 // and the syncer then links nothing for it.
 BOOST_AUTO_TEST_CASE(removing_a_staged_chunk_unstages_it, *boost::unit_test::timeout(60)) {

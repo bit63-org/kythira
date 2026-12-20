@@ -150,7 +150,11 @@ struct node_store {
 
 class cluster {
 public:
-    explicit cluster(const std::filesystem::path& root) {
+    /// `snapshot_threshold`: bytes applied between automatic snapshots;
+    /// the default is high enough that none is taken.
+    explicit cluster(const std::filesystem::path& root,
+                     std::size_t snapshot_threshold = std::size_t{1} << 40U)
+        : _snapshot_threshold(snapshot_threshold) {
         for (node_id_t id = 1; id <= k_node_count; ++id) {
             kythira::cache_chunk_store_options opts;
             opts._data_dir = root / ("host-" + std::to_string(id));
@@ -243,9 +247,7 @@ private:
         cfg.config._election_timeout_min = std::chrono::milliseconds{150};
         cfg.config._election_timeout_max = std::chrono::milliseconds{300};
         cfg.config._heartbeat_interval = std::chrono::milliseconds{50};
-        // No automatic snapshot during the run: a snapshot waits for the
-        // syncer by design, and this test is about the writes.
-        cfg.config._snapshot_threshold_bytes = std::size_t{1} << 40U;
+        cfg.config._snapshot_threshold_bytes = _snapshot_threshold;
         cfg.logger = kythira::console_logger{kythira::log_level::warning};
         cfg.logger_factory = [](const group_id_type&) {
             return kythira::console_logger{kythira::log_level::warning};
@@ -260,6 +262,7 @@ private:
         return cfg;
     }
 
+    std::size_t _snapshot_threshold;
     message_fabric _fabric{8};
     std::vector<std::shared_ptr<node_store>> _stores;
     std::vector<std::unique_ptr<host_type>> _hosts;
@@ -380,4 +383,60 @@ BOOST_AUTO_TEST_CASE(a_stalled_fsync_does_not_cost_the_leader, *boost::unit_test
             }
         }
     }
+}
+
+// The same stall with automatic snapshots due every half MiB. A snapshot
+// may not be saved before the chunks its state names are synced, since
+// the log it compacts would otherwise be their only copy. Waiting for that
+// in get_state(), under the node mutex, held the leader's heartbeats for
+// the length of the fsync in flight: on a busy CI disk (about 2 s) the
+// cache cluster lost its leader mid-PUT and answered 503. The node now
+// captures the state and saves it once the store has synced up to it.
+BOOST_AUTO_TEST_CASE(snapshots_during_a_stalled_fsync_do_not_cost_the_leader,
+                     *boost::unit_test::timeout(180)) {
+    scratch dir;
+    cluster c(dir._path, std::size_t{512} * 1024);
+
+    const node_id_t leader = c.await_leader(std::chrono::seconds{10});
+    BOOST_REQUIRE_NE(leader, 0U);
+    const std::uint64_t term = c.term(leader);
+    std::atomic<bool> watching{true};
+    std::atomic<std::uint64_t> highest_term{term};
+    std::thread watcher([&] {
+        while (watching.load()) {
+            for (node_id_t id = 1; id <= k_node_count; ++id) {
+                if (const auto t = c.term(id); t > highest_term.load()) {
+                    highest_term = t;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+    });
+
+    g_fsync_stall_ms = static_cast<int>(k_fsync_stall.count());
+    std::mt19937_64 rng{20261220};
+    std::size_t failures = 0;
+    for (std::size_t i = 0; i < 6; ++i) {
+        kythira::redis_kv_put_chunk_command cmd;
+        cmd._key = "snap/" + std::to_string(i);
+        cmd._bytes = random_bytes(std::size_t{1} << 20U, rng);
+        cmd._sha = kythira::sha256_of(cmd._bytes);
+        try {
+            std::ignore =
+                c.host(leader)
+                    .submit_command(kythira::encode_redis_kv_command(cmd), k_submit_timeout)
+                    .get();
+        } catch (const std::exception& e) {
+            ++failures;
+            BOOST_TEST_MESSAGE("write " << i << " failed: " << e.what());
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{600});
+    watching = false;
+    watcher.join();
+
+    BOOST_TEST(failures == 0U);
+    BOOST_TEST(highest_term.load() == term,
+               "a node moved to term " << highest_term.load() << " from " << term);
+    BOOST_TEST(c.leader() == leader);
 }

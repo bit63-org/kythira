@@ -1036,6 +1036,20 @@ private:
     // the count over the threshold with nothing a snapshot could remove.
     std::size_t _bytes_applied_since_snapshot{0};
 
+    // An automatic snapshot captured but not yet saved, for a state machine
+    // that defers writes (kythira::deferred_snapshot_state_machine): saved
+    // once the state machine's writes up to `sync_mark` are on disk, so the
+    // log it compacts is never the only copy of a write.
+    struct deferred_snapshot {
+        log_index_type index{};
+        term_id_type term{};
+        cluster_configuration_type configuration;
+        std::vector<std::byte> state;
+        std::uint64_t sync_mark{0};
+        std::chrono::steady_clock::time_point captured_at;
+    };
+    std::optional<deferred_snapshot> _deferred_snapshot;
+
     // Current server state (follower, candidate, or leader)
     kythira::server_state _state;
 
@@ -1825,6 +1839,13 @@ private:
     auto create_snapshot_locked() -> void;
     // Snapshot if _bytes_applied_since_snapshot has reached the threshold.
     auto maybe_create_snapshot_automatically() -> void;
+    // Save `snap` and compact the log to it (create_snapshot_locked()'s
+    // second half, shared with the deferred path).
+    auto save_snapshot_and_compact(const snapshot_type& snap,
+                                   std::chrono::steady_clock::time_point start_time) -> void;
+    // The deferred-snapshot path of maybe_create_snapshot_automatically():
+    // save a captured snapshot whose writes are synced, or capture one.
+    auto advance_deferred_snapshot(bool threshold_reached) -> void;
     auto compact_log() -> void;
     auto install_snapshot(const snapshot_type& snap) -> void;
 
@@ -11268,6 +11289,12 @@ auto node<Types>::maybe_create_snapshot_automatically() -> void {
         }
     }
     const auto threshold = _config.snapshot_threshold_bytes();
+    if constexpr (!k_persistent_state &&
+                  kythira::deferred_snapshot_state_machine<state_machine_type>) {
+        advance_deferred_snapshot(_bytes_applied_since_snapshot >= threshold &&
+                                  _last_applied > _snapshot_index);
+        return;
+    }
     if (_bytes_applied_since_snapshot < threshold || _last_applied <= _snapshot_index) {
         return;
     }
@@ -11327,10 +11354,79 @@ auto node<Types>::create_snapshot_locked() -> void {
 
     // Create snapshot with captured state
     snapshot_type snap{_last_applied, last_applied_term, _configuration, state};
+    save_snapshot_and_compact(snap, start_time);
+}
+
+template<raft_types Types>
+
+auto node<Types>::advance_deferred_snapshot(bool threshold_reached) -> void {
+    if constexpr (!k_persistent_state &&
+                  kythira::deferred_snapshot_state_machine<state_machine_type>) {
+        // One that a newer snapshot (installed from the leader, or made on
+        // request) has overtaken is no use.
+        if (_deferred_snapshot && _deferred_snapshot->index <= _snapshot_index) {
+            _deferred_snapshot.reset();
+        }
+        if (!_deferred_snapshot) {
+            if (!threshold_reached) {
+                return;
+            }
+            _logger.info(
+                "Applied log reached the snapshot threshold, snapshotting once its "
+                "writes are on disk",
+                {{"node_id", node_id_to_string(_node_id)},
+                 {"bytes_applied_since_snapshot", std::to_string(_bytes_applied_since_snapshot)},
+                 {"snapshot_threshold_bytes", std::to_string(_config.snapshot_threshold_bytes())},
+                 {"last_applied", std::to_string(_last_applied)}});
+            term_id_type last_applied_term = term_id_type{0};
+            if (const auto term = term_at(_last_applied)) {
+                last_applied_term = *term;
+            }
+            // The mark is taken after the state, so it covers every write
+            // the state can name.
+            auto state = _state_machine.snapshot_state_unsynced();
+            const auto mark = _state_machine.snapshot_sync_mark();
+            _deferred_snapshot =
+                deferred_snapshot{_last_applied,  last_applied_term,
+                                  _configuration, std::move(state),
+                                  mark,           std::chrono::steady_clock::now()};
+            // Bytes applied from here on count toward the next snapshot.
+            _bytes_applied_since_snapshot = 0;
+        }
+        if (!_state_machine.snapshot_synced(_deferred_snapshot->sync_mark)) {
+            return;  // the next apply or tick looks again
+        }
+        auto pending = std::move(*_deferred_snapshot);
+        _deferred_snapshot.reset();
+        _logger.info("Creating snapshot from state captured before its writes were synced",
+                     {{"node_id", node_id_to_string(_node_id)},
+                      {"last_included_index", std::to_string(pending.index)},
+                      {"sync_wait_ms",
+                       std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - pending.captured_at)
+                                          .count())}});
+        snapshot_type snap{pending.index, pending.term, std::move(pending.configuration),
+                           std::move(pending.state)};
+        save_snapshot_and_compact(snap, std::chrono::steady_clock::now());
+    } else {
+        (void)threshold_reached;
+    }
+}
+
+template<raft_types Types>
+
+auto node<Types>::save_snapshot_and_compact(const snapshot_type& snap,
+                                            std::chrono::steady_clock::time_point start_time)
+    -> void {
+    const auto& state = snap.state_machine_state();
 
     // Persist snapshot to storage
     _persistence.save_snapshot(snap);
-    _bytes_applied_since_snapshot = 0;
+    if (snap.last_included_index() == _last_applied) {
+        // A deferred snapshot saved later than it was captured restarted the
+        // count at the capture; what was applied since still counts.
+        _bytes_applied_since_snapshot = 0;
+    }
 
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
