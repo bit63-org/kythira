@@ -213,3 +213,31 @@ BOOST_AUTO_TEST_CASE(member_jobs_round_trip_and_later_kinds_are_refused) {
     bytes[1 + 8 + j._id.size()] = 9;  // the kind byte, after the version and the id
     BOOST_CHECK_THROW((void)decode_redis_migration_job(bytes), redis_migration_decode_error);
 }
+
+BOOST_AUTO_TEST_CASE(a_refused_slot_leaves_the_record_and_can_be_asked_for_again) {
+    redis_member_import_state st;
+    redis_member_snapshot snap;
+    redis_bus_set_slot(snap._slots, 5, true);  // imported already
+    auto o = options();
+    o["import"] = "1-5";
+    o["export"] = "5";
+    o["export-to"] = std::string(40, 'a');
+    redis_bus_set_slot(st._refused, 2, true);
+    redis_bus_set_slot(st._export_refused, 5, true);
+
+    record_imports(o, snap, st);
+    BOOST_TEST(o["import"] == "1,3-4");
+    BOOST_TEST(!o.contains("export"));
+    BOOST_TEST(st._options.at("import") == "1,3-4");
+    BOOST_TEST(!redis_bus_slot_owned(st._refused, 2));
+    BOOST_TEST(!redis_bus_slot_owned(st._export_refused, 5));
+
+    // The operator fixes the cause and asks again: the slots stay.
+    o["import"] = "1-4";
+    o["export"] = "5";
+    record_imports(o, snap, st);
+    BOOST_TEST(o["import"] == "1-4");
+    BOOST_TEST(o["export"] == "5");
+    BOOST_TEST(st._options.at("import") == "1-4");
+    BOOST_TEST(st._options.at("export") == "5");
+}
