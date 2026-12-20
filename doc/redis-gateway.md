@@ -73,6 +73,7 @@ defconfig under `configs/`):
 | `CONFIG_REDIS_GATEWAY_SNAPSHOT_ISOLATION` | `n` | Snapshot isolation on top of transactions (*Snapshot isolation*) |
 | `CONFIG_REDIS_GATEWAY_IAM` | `y` | `AUTH` with IAM tokens (*IAM authentication*); needs `CONFIG_IAM` |
 | `CONFIG_REDIS_GATEWAY_ENGINE` | `n` | `KYTHIRA_CACHE_PERSISTENCE=engine` on RocksDB (*Engine storage*) |
+| `CONFIG_REDIS_CLUSTER_MEMBER` | `y` | Joining a self-managed Redis or Valkey Cluster as members (`KYTHIRA.CLUSTER`; [redis-cluster-membership.md](redis-cluster-membership.md)). A gateway runs none until `KYTHIRA_REDIS_CLUSTER_BUS_PORT` is set |
 
 The layer roles (*Layers*) are not a build option: every build has all
 three, and a node that sets none runs them all, as it always has.
@@ -2331,6 +2332,10 @@ an ElastiCache cluster-mode endpoint). For them,
 
 Off, these commands answer Redis's `ERR This instance has cluster support
 disabled`, which tells a cluster client to use its standalone mode.
+
+To move a self-managed Redis Cluster into Kythira slot by slot, with its
+clients still pointed at it, Kythira joins it as members instead; see
+[redis-cluster-membership.md](redis-cluster-membership.md).
 
 ### The slot keyspace
 

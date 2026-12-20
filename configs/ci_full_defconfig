@@ -89,9 +89,6 @@ CONFIG_REDIS_GATEWAY=y
 # Compile redis_gateway_node with the transaction adapter here, so CI builds
 # both daemon variants (the other defconfigs keep the unwrapped one).
 CONFIG_REDIS_GATEWAY_TRANSACTIONS=y
-# Redis Cluster members (redis-migration-tooling tasks 12-16) are off by
-# default until their membership tests run; CI builds them here.
-CONFIG_REDIS_CLUSTER_MEMBER=y
 # Protobuf is always available — `grpc` is an unconditional vcpkg.json
 # dependency and pulls it in — so unlike ion-c this is safe to select. It was
 # missing from this list while CONFIG_PROTOBUF_SERIALIZER was inert (the

@@ -393,7 +393,20 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     Docker and rootless Podman. Passed locally (Docker) on Redis 7.2 and
     Valkey 9.0.
 
-- [ ] 16. Phase B documentation and defaults
+- [x] 16. Phase B documentation and defaults
   - Membership guide with the version table and its upgrade rule;
     `CONFIG_REDIS_CLUSTER_MEMBER` default once task 15 merges
   - _Requirements: 15.7, 16.1, 16.2_
+  - Done: `doc/redis-cluster-membership.md` (when membership applies, the
+    pinned versions and the upgrade rule, configuration, the join /
+    import / export / leave runbook, failures, deviations M4 and M6,
+    licence position), linked from `doc/redis-gateway.md`. It is its own
+    file rather than a section of `doc/redis-migration.md` because that
+    file comes with phase A's open stack (task 11); that guide should
+    link here once both are on main. `CONFIG_REDIS_CLUSTER_MEMBER` now
+    defaults to `y` (no gateway runs a member until
+    `KYTHIRA_REDIS_CLUSTER_BUS_PORT` is set). Writing the guide found a
+    bug: a slot an import or export refused stayed refused for as long
+    as its holder ran, so asking for it again after fixing the cause was
+    silently dropped; the refusal is now forgotten once the slot is out
+    of the record.

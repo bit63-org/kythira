@@ -156,7 +156,7 @@ config REDIS_GATEWAY_CLUSTER
 
 config REDIS_CLUSTER_MEMBER
 	bool "Join a self-managed Redis Cluster as a member (KYTHIRA.CLUSTER)"
-	default n
+	default y
 	depends on REDIS_GATEWAY_CLUSTER
 	help
 	  Lets KYTHIRA_REDIS_CLUSTER_BUS_PORT give a gateway cluster bus
@@ -164,9 +164,11 @@ config REDIS_CLUSTER_MEMBER
 	  Redis or Valkey cluster of a pinned version: they gossip, mark
 	  failures and vote in failovers as primaries do, and any gateway
 	  with a free bus port takes a member over when its gateway
-	  fails. Off by default until the membership tests run against
-	  every pinned version. See .kiro/specs/redis-migration-tooling/
-	  tasks 12-16.
+	  fails. On by default since the membership tests run against
+	  every pinned version in CI; a gateway still runs no member until
+	  KYTHIRA_REDIS_CLUSTER_BUS_PORT is set. See doc/redis-cluster-
+	  membership.md and .kiro/specs/redis-migration-tooling/ tasks
+	  12-16.
 
 config REDIS_GATEWAY_PUBSUB
 	bool "Pub/sub in redis_gateway_node (SUBSCRIBE, PSUBSCRIBE, PUBLISH, ...)"
