@@ -353,6 +353,57 @@ BOOST_AUTO_TEST_CASE(a_split_closes_the_stream_and_opens_one_per_group) {
     BOOST_TEST(child.change_log()->current.last_seq == 0U);
 }
 
+// A node killed after a split sealed the parent's segment but before the
+// engine took the split replays it on restart and finds the segment
+// already sealed. The closed stream must still name the segment: a replica
+// that installs a snapshot from this node fetches only the segments the
+// state names, and read every record of a segment it never fetched as never
+// written (the chaos scenario's "items with no stream record").
+BOOST_AUTO_TEST_CASE(a_split_replayed_after_its_seal_reached_disk_still_names_the_segment) {
+    replica r("split-replayed");
+    (void)r.put(k_a1);
+    (void)r.put(R"({"pk":{"S":"zzz"},"sk":{"N":"1"}})");
+    const auto parent = r.sm.change_log()->current.key;
+    const auto cut = std::max(key_of("a"), key_of("zzz"));
+
+    // The kill: the seal is durable, the engine never saw the split.
+    BOOST_REQUIRE(r.store->seal(parent).has_value());
+    r.store.reset();
+    r.store = store_at(r.dir);
+    item_sm reopened;
+    reopened.set_change_log(r.store.get());
+    reopened.open(r.engine, ddb::table_range(k_table));
+    BOOST_REQUIRE(reopened.split_at({cut}).size() == 1U);
+    const auto& st = *reopened.change_log();
+    BOOST_REQUIRE(st.closed.size() == 1U);
+    BOOST_TEST(st.closed[0].key == parent);
+    BOOST_REQUIRE(st.closed[0].sealed.size() == 1U);
+    BOOST_TEST(st.closed[0].sealed[0]._last_seq == 2U);
+
+    // A replica that installs this node's snapshot fetches the segment and
+    // reads both records.
+    const auto snap = r.dir / "snap";
+    const auto manifest = reopened.checkpoint(snap);
+    const auto fdir = temp_dir("split-replayed-follower");
+    memory_kv_engine fengine;
+    auto fstore = store_at(fdir);
+    item_sm follower;
+    follower.set_change_log(fstore.get());
+    follower.open(fengine, reopened.range());
+    follower.ingest(snap, manifest, 3);
+    const auto missing = follower.missing_change_segments(parent, 1, 0);
+    BOOST_REQUIRE(missing.size() == 1U);
+    const std::vector<std::string> peers{"leader"};
+    BOOST_REQUIRE(fstore->fetch_segment(
+        missing[0], peers,
+        [&](const std::string&, const std::string& stream, std::uint64_t first,
+            std::uint64_t length) { return r.store->read_segment_bytes(stream, first, length); }));
+    BOOST_TEST(follower.change_page_of(parent, 1, 100).records.size() == 2U);
+    fstore.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(fdir, ec);
+}
+
 BOOST_AUTO_TEST_CASE(a_merge_continues_both_streams_in_one) {
     replica r("merge");
     (void)r.put(k_a1);

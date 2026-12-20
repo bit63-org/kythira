@@ -2154,13 +2154,21 @@ private:
     }
 
     /// `s` closed: its active segment sealed in the local store (every
-    /// replica seals at the same entry, so at the same record).
+    /// replica seals at the same entry, so at the same record). A node
+    /// killed after the seal reached disk but before the engine took the
+    /// entry finds the segment already sealed when the entry is replayed:
+    /// the state still names it, or no replica that later installs a
+    /// snapshot from this one would know to fetch it, and every record of
+    /// the stream it lacks would read as never written.
     [[nodiscard]] auto close_stream(log_stream s) const -> log_stream {
         s.active.reset();
         const auto first = s.sealed.empty() ? s.first_seq : s.sealed.back()._last_seq + 1;
         if (_log != nullptr && s.last_seq >= first) {
             if (auto d = _log->seal(s.key)) {
                 s.sealed.push_back(std::move(*d));
+            } else if (auto done = _log->describe(s.key, first);
+                       done && done->_sealed && done->_last_seq == s.last_seq) {
+                s.sealed.push_back(std::move(*done));
             }
         }
         return s;
