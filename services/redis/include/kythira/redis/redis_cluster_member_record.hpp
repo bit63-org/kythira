@@ -33,9 +33,11 @@
 #include <kythira/redis/redis_cluster_member.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -438,6 +440,87 @@ struct redis_cluster_nodes_line {
         out.push_back(std::move(n));
     }
     return out;
+}
+
+class redis_cluster_member_service;
+
+/// A member's slot imports (task 14), shared by its worker, the writer of
+/// its record and the import thread. The record holds what is left to
+/// import; the writer copies the import options in here at each renewal
+/// and takes imported (or refused) slots out of the record.
+struct redis_member_import_state {
+    redis_cluster_member_service* _svc = nullptr;
+    std::atomic<bool> _stop{false};
+    std::atomic<bool> _running{false};
+    std::mutex _mutex;
+    std::map<std::string, std::string> _options;  ///< the record's import options
+    redis_bus_slot_bitmap _refused{};             ///< slots that cannot be imported
+    std::string _error;                           ///< the last error, for the record
+    bool _error_retried = false;                  ///< `_error` is a step being retried
+    redis_bus_slot_bitmap _export_refused{};      ///< slots that cannot be exported
+    std::string _export_error;
+};
+
+/// At each renewal: take what the member now owns, and what the import
+/// thread refused, out of the slots left to import; record its last error;
+/// and give the import thread the record's import options. A refused slot
+/// is forgotten once it is out of the record, so a later `IMPORT` (or
+/// `EXPORT`) of it, after the operator fixed the cause, is tried again
+/// rather than dropped at the next renewal.
+inline void record_imports(std::map<std::string, std::string>& options,
+                           const redis_member_snapshot& snap, redis_member_import_state& st) {
+    std::lock_guard lock(st._mutex);
+    const auto key = std::string(redis_member_option::import_slots);
+    if (auto it = options.find(key); it != options.end()) {
+        if (auto pending = redis_member_slots_parse(it->second)) {
+            for (std::size_t b = 0; b < pending->size(); ++b) {
+                (*pending)[b] =
+                    static_cast<std::uint8_t>((*pending)[b] & ~snap._slots[b] & ~st._refused[b]);
+            }
+            auto left = redis_member_slots_text(*pending);
+            if (left.empty()) {
+                options.erase(it);
+            } else {
+                it->second = std::move(left);
+            }
+        } else {
+            options.erase(it);
+        }
+    }
+    st._refused = {};
+    if (!st._error.empty()) {
+        options[std::string(redis_member_option::import_error)] = st._error;
+    } else {
+        options.erase(std::string(redis_member_option::import_error));
+    }
+    // An export is done when the member no longer owns the slot.
+    const auto out = std::string(redis_member_option::export_slots);
+    if (auto it = options.find(out); it != options.end()) {
+        if (auto pending = redis_member_slots_parse(it->second)) {
+            for (std::size_t b = 0; b < pending->size(); ++b) {
+                (*pending)[b] = static_cast<std::uint8_t>((*pending)[b] & snap._slots[b] &
+                                                          ~st._export_refused[b]);
+            }
+            auto left = redis_member_slots_text(*pending);
+            if (left.empty()) {
+                options.erase(it);
+            } else {
+                it->second = std::move(left);
+            }
+        } else {
+            options.erase(it);
+        }
+    }
+    st._export_refused = {};
+    if (!st._export_error.empty()) {
+        options[std::string(redis_member_option::export_error)] = st._export_error;
+    }
+    st._options.clear();
+    for (const auto& [k, v] : options) {
+        if (k.starts_with("import") || k.starts_with("export")) {
+            st._options[k] = v;
+        }
+    }
 }
 
 }  // namespace kythira

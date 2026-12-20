@@ -158,80 +158,6 @@ inline constexpr std::uint64_t k_member_max_step = 1024;
     return v;
 }
 
-/// A member's slot imports (task 14), shared by its worker, the writer of
-/// its record and the import thread. The record holds what is left to
-/// import; the writer copies the import options in here at each renewal
-/// and takes imported (or refused) slots out of the record.
-struct redis_member_import_state {
-    redis_cluster_member_service* _svc = nullptr;
-    std::atomic<bool> _stop{false};
-    std::atomic<bool> _running{false};
-    std::mutex _mutex;
-    std::map<std::string, std::string> _options;  ///< the record's import options
-    redis_bus_slot_bitmap _refused{};             ///< slots that cannot be imported
-    std::string _error;                           ///< the last error, for the record
-    bool _error_retried = false;                  ///< `_error` is a step being retried
-    redis_bus_slot_bitmap _export_refused{};      ///< slots that cannot be exported
-    std::string _export_error;
-};
-
-/// At each renewal: take what the member now owns, and what the import
-/// thread refused, out of the slots left to import; record its last error;
-/// and give the import thread the record's import options.
-inline void record_imports(std::map<std::string, std::string>& options,
-                           const redis_member_snapshot& snap, redis_member_import_state& st) {
-    std::lock_guard lock(st._mutex);
-    const auto key = std::string(redis_member_option::import_slots);
-    if (auto it = options.find(key); it != options.end()) {
-        if (auto pending = redis_member_slots_parse(it->second)) {
-            for (std::size_t b = 0; b < pending->size(); ++b) {
-                (*pending)[b] =
-                    static_cast<std::uint8_t>((*pending)[b] & ~snap._slots[b] & ~st._refused[b]);
-            }
-            auto left = redis_member_slots_text(*pending);
-            if (left.empty()) {
-                options.erase(it);
-            } else {
-                it->second = std::move(left);
-            }
-        } else {
-            options.erase(it);
-        }
-    }
-    if (!st._error.empty()) {
-        options[std::string(redis_member_option::import_error)] = st._error;
-    } else {
-        options.erase(std::string(redis_member_option::import_error));
-    }
-    // An export is done when the member no longer owns the slot.
-    const auto out = std::string(redis_member_option::export_slots);
-    if (auto it = options.find(out); it != options.end()) {
-        if (auto pending = redis_member_slots_parse(it->second)) {
-            for (std::size_t b = 0; b < pending->size(); ++b) {
-                (*pending)[b] = static_cast<std::uint8_t>((*pending)[b] & snap._slots[b] &
-                                                          ~st._export_refused[b]);
-            }
-            auto left = redis_member_slots_text(*pending);
-            if (left.empty()) {
-                options.erase(it);
-            } else {
-                it->second = std::move(left);
-            }
-        } else {
-            options.erase(it);
-        }
-    }
-    if (!st._export_error.empty()) {
-        options[std::string(redis_member_option::export_error)] = st._export_error;
-    }
-    st._options.clear();
-    for (const auto& [k, v] : options) {
-        if (k.starts_with("import") || k.starts_with("export")) {
-            st._options[k] = v;
-        }
-    }
-}
-
 template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::member_lease_ms(const redis_migration_job& j) const
     -> std::uint64_t {
@@ -1268,16 +1194,20 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
     };
     std::chrono::milliseconds backoff{500};
     while (!st._stop.load()) {
-        auto pending = redis_member_slots_parse(option(redis_member_option::import_slots, {}));
-        if (!pending) {
-            return;
-        }
         auto step = redis_member_step(option(redis_member_option::import_step, "1"));
         step = std::max<std::uint64_t>(step, 1);
         const auto owned = svc.with_member([](redis_cluster_member& m) { return m.slots(); });
         std::vector<std::uint16_t> next;
         {
+            // What is left and what was refused are read together: a
+            // renewal takes a refused slot out of both at once.
             std::lock_guard lock(st._mutex);
+            const auto it = st._options.find(std::string(redis_member_option::import_slots));
+            const auto pending =
+                redis_member_slots_parse(it == st._options.end() ? std::string{} : it->second);
+            if (!pending) {
+                return;
+            }
             for (std::uint16_t slot = 0; slot < redis_bus_slots && next.size() < step; ++slot) {
                 if (redis_bus_slot_owned(*pending, slot) && !redis_bus_slot_owned(owned, slot) &&
                     !redis_bus_slot_owned(st._refused, slot)) {
@@ -1948,9 +1878,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
     };
     std::chrono::milliseconds backoff{500};
     while (!st._stop.load()) {
-        auto pending = redis_member_slots_parse(option(redis_member_option::export_slots, {}));
         const auto target = option(redis_member_option::export_to, {});
-        if (!pending || target.empty()) {
+        if (target.empty()) {
             break;
         }
         auto step = redis_member_step(option(redis_member_option::export_step, "1"));
@@ -1958,7 +1887,14 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         const auto owned = svc.with_member([](redis_cluster_member& m) { return m.slots(); });
         std::vector<std::uint16_t> next;
         {
+            // Read with the refused slots, as for imports.
             std::lock_guard lock(st._mutex);
+            const auto it = st._options.find(std::string(redis_member_option::export_slots));
+            const auto pending =
+                redis_member_slots_parse(it == st._options.end() ? std::string{} : it->second);
+            if (!pending) {
+                break;
+            }
             for (std::uint16_t slot = 0; slot < redis_bus_slots && next.size() < step; ++slot) {
                 if (redis_bus_slot_owned(*pending, slot) && redis_bus_slot_owned(owned, slot) &&
                     !redis_bus_slot_owned(st._export_refused, slot)) {
