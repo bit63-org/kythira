@@ -2216,6 +2216,15 @@ unverified completion claim.
     log by default), and `compact()` still copies and fsyncs a pack under
     the store mutex, which a deferred put then waits on. Neither has been
     seen to cost a leader; both would need the core change above.
+    **Snapshot half fixed December 20, 2026**: it did cost a leader. On
+    the shared bit63 CI runners an automatic snapshot waited ~2 s for the
+    fsync in flight, the leader went that long without heartbeats, and the
+    cache cluster test's 500 MB PUT was answered 503 (Redis Module main
+    runs from December 19). The node now captures the state and a sync
+    mark without waiting and saves the snapshot (and compacts) once the
+    store has synced up to the mark (`deferred_snapshot_state_machine`);
+    `cache_fsync_stall_test` has a case with snapshots every 512 KiB that
+    lost the leader before. Splits and `compact()` still wait as above.
   - **Assert each job's configuration actually took effect. DONE** (October
     7, 2026). Every `ci.yml` leg that configures a build now runs
     `scripts/check-build-config.py` right after configure: `KYTHIRA_KCONFIG`

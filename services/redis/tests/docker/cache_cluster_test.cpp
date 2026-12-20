@@ -688,6 +688,8 @@ BOOST_AUTO_TEST_CASE(a_500_mb_object_round_trips, *boost::unit_test::timeout(900
 // little on top of the 2x. A PUT answered 503 is retried, as sccache, vcpkg
 // and rclone retry it; each cell still reports its first answers and how
 // many PUTs needed a retry, and the /_metrics counters naming what refused.
+// Each cell has a time budget (KYTHIRA_CELL_SECONDS in run.sh) so a slow
+// shared disk shortens the cells instead of running past the time limit.
 BOOST_AUTO_TEST_CASE(write_throughput_matrix, *boost::unit_test::timeout(1800)) {
     auto r = run_client("matrix");
     const auto cells = r.all("MATRIX");
@@ -697,10 +699,14 @@ BOOST_AUTO_TEST_CASE(write_throughput_matrix, *boost::unit_test::timeout(1800)) 
             c.contains("statuses") ? ", first answers " + c.at("statuses") : std::string{};
         const std::string retried =
             c.contains("retried") ? ", retried " + c.at("retried") : std::string{};
+        // A cell sends no new PUT after its time budget (run.sh matrix_cell).
+        const std::string skipped = c.contains("skipped") && c.at("skipped") != "0"
+                                        ? ", " + c.at("skipped") + " not sent in the time budget"
+                                        : std::string{};
         BOOST_TEST_MESSAGE("writers=" << c.at("writers") << " size=" << c.at("size") << ": "
                                       << c.at("mib_per_s") << " MiB/s (" << c.at("ok") << "/"
                                       << c.at("puts") << " PUTs in " << c.at("seconds") << " s"
-                                      << first << retried << ")");
+                                      << first << retried << skipped << ")");
         // `failed` lists each last status other than 201 and its count, e.g.
         // 503x19; `statuses` tallies the first answers.
         BOOST_TEST(c.at("ok") == c.at("puts"),

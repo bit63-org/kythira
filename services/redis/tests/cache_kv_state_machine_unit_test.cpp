@@ -19,6 +19,7 @@
 #include <malloc.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -181,6 +183,30 @@ BOOST_AUTO_TEST_CASE(upload_commit_and_read_back, *boost::unit_test::timeout(30)
     BOOST_CHECK_EQUAL(sm.approximate_size_bytes(), 10000U);
     BOOST_CHECK_EQUAL(sm.approximate_key_count(), 1U);
     BOOST_CHECK_EQUAL(sm.last_applied_index(), idx);
+}
+
+// The node's automatic snapshot does not wait for the chunk store's fsyncs
+// under its mutex (kythira::deferred_snapshot_state_machine): it takes the
+// state as get_state() serializes it and a sync mark, and saves once the
+// mark is reached, which the syncer gets to on its own.
+static_assert(kythira::deferred_snapshot_state_machine<sm_type>);
+
+BOOST_AUTO_TEST_CASE(a_snapshot_waits_for_its_chunks_through_a_mark,
+                     *boost::unit_test::timeout(60)) {
+    node_fixture node;
+    auto sm = node.make_sm();
+    std::uint64_t idx = 0;
+    for (const auto& e : upload("vcpkg/marked", pattern(300000, 7), 100000)) {
+        apply_one(sm, idx, e);
+    }
+    const auto state = sm.snapshot_state_unsynced();
+    const auto mark = sm.snapshot_sync_mark();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!sm.snapshot_synced(mark) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    BOOST_CHECK(sm.snapshot_synced(mark));
+    BOOST_CHECK(state == sm.get_state());
 }
 
 // `raft`'s node configuration default-constructs the state machine before

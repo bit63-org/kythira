@@ -242,6 +242,12 @@ metric() {
 # together do not all come back in the same instant. The cell still
 # reports every first answer, so refusals stay visible.
 matrix_put() {
+    # Past the cell's time budget (see matrix_cell), a PUT not yet started
+    # is skipped rather than sent.
+    if [[ -n "${cell_deadline:-}" ]] && (($(date +%s) >= cell_deadline)); then
+        echo skip
+        return
+    fi
     local attempt code codes="" delay_ms=250
     for ((attempt = 1; attempt <= ${KYTHIRA_PUT_ATTEMPTS:-6}; attempt++)); do
         if ((attempt > 1)); then
@@ -278,6 +284,15 @@ refusal_counters() {
 # add up against the disk budget. Every key is under `sccache/`, split over
 # its sixteen hex prefixes, so both sides of the `sccache/8` cut take
 # writes, as they do from a real CI run.
+#
+# A cell starts no new PUT after KYTHIRA_CELL_SECONDS (default 120); the
+# ones in flight finish, and `puts` counts only the PUTs sent (`skipped`
+# the rest). The matrix measures, it does not set a floor, and a disk
+# whose fsyncs crawl is what a shared CI runner has: on the bit63 pool,
+# with coverage and stdexec builds beside it, one 64 KiB PUT took over
+# 100 ms where a hosted runner takes 14 ms, and the whole matrix ran past
+# the test's 30-minute limit. Eight capped cells plus the large ones stay
+# well inside it, and every PUT that was sent must still be stored.
 matrix_cell() {
     local writers="$1" size="$2" bytes count cell_bytes
     bytes=$(size_bytes "$size")
@@ -293,11 +308,18 @@ matrix_cell() {
     local begin end attempts before
     before=$(refusal_counters)
     begin=$(date +%s.%N)
+    cell_deadline=$(( $(date +%s) + ${KYTHIRA_CELL_SECONDS:-120} ))
+    export cell_deadline
     attempts=$(xargs -P "$writers" -L 1 bash -c 'matrix_put "$@"' _ < "$jobs")
     end=$(date +%s.%N)
-    # One line per PUT, its attempts' statuses first to last. ok counts PUTs
-    # whose last attempt stored the object; retried counts PUTs that needed
-    # more than one attempt.
+    # One line per PUT, its attempts' statuses first to last, or "skip" for
+    # one the time budget left unsent. ok counts PUTs whose last attempt
+    # stored the object; retried counts PUTs that needed more than one
+    # attempt.
+    local skipped
+    skipped=$(grep -cx skip <<<"$attempts")
+    attempts=$(grep -vx skip <<<"$attempts")
+    count=$(( count - skipped ))
     local ok retried
     ok=$(awk '$NF == 201' <<<"$attempts" | wc -l)
     retried=$(awk 'NF > 1' <<<"$attempts" | wc -l)
@@ -316,7 +338,7 @@ matrix_cell() {
     local seconds rate
     seconds=$(awk -v a="$begin" -v b="$end" 'BEGIN{printf "%.2f", b - a}')
     rate=$(awk -v n="$ok" -v s="$bytes" -v t="$seconds" 'BEGIN{printf "%.2f", (t > 0 ? n * s / t / 1048576 : 0)}')
-    echo "KYTHIRA_MATRIX writers=${writers} size=${size} bytes=${bytes} puts=${count} ok=${ok} failed=${failed_codes:-none} seconds=${seconds} mib_per_s=${rate} statuses=${tally} retried=${retried}"
+    echo "KYTHIRA_MATRIX writers=${writers} size=${size} bytes=${bytes} puts=${count} ok=${ok} failed=${failed_codes:-none} seconds=${seconds} mib_per_s=${rate} statuses=${tally} retried=${retried} skipped=${skipped}"
     # When any PUT was refused, which part of the path refused it: the
     # counters' growth over the cell, summed over the nodes.
     if (( retried > 0 || ok != count )); then

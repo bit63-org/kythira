@@ -229,6 +229,33 @@ concept state_machine = requires(SM& sm, const SM& const_sm, const std::vector<s
     { sm.restore_from_snapshot(snapshot_data, index) } -> std::same_as<void>;
 };
 
+/// @brief A `state_machine` whose snapshot may only be saved once writes it
+/// deferred have reached the disk, and that lets the node wait for that
+/// without blocking.
+///
+/// The disk-backed cache (`cache_kv_state_machine`) applies chunk writes
+/// with deferred durability: a background thread fsyncs them, and until it
+/// has, only the Raft log could rewrite a chunk a crash lost. So the log
+/// must not be compacted past a write that is not yet on disk. Its plain
+/// `get_state()` waits for the fsync, which under the node mutex held up
+/// heartbeats for as long as the disk took (about 2 s on a busy CI disk,
+/// enough to lose the leadership). With these members the node captures
+/// the state and a sync mark at once, keeps applying, and saves the
+/// snapshot when the mark has been reached.
+///
+/// - `snapshot_state_unsynced()`: the state, as `get_state()` would give it,
+///   without waiting for anything.
+/// - `snapshot_sync_mark()`: a mark covering every write deferred so far;
+///   asks the writer to sync them soon.
+/// - `snapshot_synced(mark)`: whether every write the mark covers is on
+///   disk. Throws if syncing failed.
+template<typename SM>
+concept deferred_snapshot_state_machine = requires(SM& sm, const SM& const_sm, std::uint64_t mark) {
+    { const_sm.snapshot_state_unsynced() } -> std::same_as<std::vector<std::byte>>;
+    { sm.snapshot_sync_mark() } -> std::same_as<std::uint64_t>;
+    { const_sm.snapshot_synced(mark) } -> std::same_as<bool>;
+};
+
 /// @brief The part of `persistent_state_machine` (persistent_state_machine.hpp)
 /// that `raft_types` can check from here: commands apply, and the state
 /// reports its applied and durable applied indices instead of moving as a

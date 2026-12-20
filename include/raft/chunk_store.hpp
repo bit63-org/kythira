@@ -403,6 +403,22 @@ public:
         rethrow_sync_error_locked();
     }
 
+    /// `wait_durable()` in two halves, for a caller that must not block: a
+    /// mark covering every deferred write made before this call (the syncer
+    /// is woken to start on them), and whether everything a mark covers is
+    /// on disk yet. `durable(mark)` throws the syncer's first fsync failure,
+    /// as `wait_durable()` does.
+    auto durable_mark() -> std::uint64_t {
+        const std::lock_guard lock(_mu);
+        _sync_cv.notify_all();
+        return _sync_queued;
+    }
+    [[nodiscard]] auto durable(std::uint64_t mark) const -> bool {
+        const std::lock_guard lock(_mu);
+        rethrow_sync_error_locked();
+        return _sync_done >= mark;
+    }
+
     /// Make a chunk that `put` reported as already present durable before
     /// returning, as a `now` put that created it would have. `false` from
     /// `put` does not say the existing copy is on disk: another writer may
