@@ -253,6 +253,34 @@ def read_stream():
     return shards, records
 
 
+def shard_holes(shards, records):
+    """Each shard's gaps in the sequence numbers read from it, against the
+    range DescribeStream gave it: one line per shard with any."""
+    by_shard = {}
+    for r in records:
+        by_shard.setdefault(r["shard"], []).append(int(r["dynamodb"]["SequenceNumber"][-15:]))
+    out = []
+    for shard in shards:
+        sid = shard["ShardId"]
+        rng = shard.get("SequenceNumberRange", {})
+        start = int(rng["StartingSequenceNumber"][-15:]) if "StartingSequenceNumber" in rng else 1
+        end = rng.get("EndingSequenceNumber")
+        seqs = sorted(by_shard.get(sid, []))
+        holes, expect = [], start
+        for q in seqs:
+            if q > expect:
+                holes.append("%d..%d" % (expect, q - 1))
+            expect = max(expect, q + 1)
+        if end is not None and int(end[-15:]) >= expect:
+            holes.append("%d..%d (end)" % (expect, int(end[-15:])))
+        if holes:
+            out.append(
+                "shard %s (%s..%s, %d read) lacks seqs %s"
+                % (sid, start, end[-15:].lstrip("0") if end else "open", len(seqs), ", ".join(holes))
+            )
+    return out
+
+
 def cmd_verify(args):
     attempted = read_ids(os.path.join(args.out, "attempted.txt"))
     acked = read_ids(os.path.join(args.out, "acked.txt"))
@@ -321,6 +349,12 @@ def cmd_verify(args):
         problems.append("%d stream records for no item, e.g. %s" % (len(unknown), unknown[:10]))
     if len(shards) < 2:
         problems.append("the stream has %d shard: no split happened" % len(shards))
+    if unrecorded:
+        # Where the missing records went: a hole in a shard's sequence
+        # numbers means a record was written and not read back; no hole
+        # means none was ever written for the item.
+        for line in shard_holes(shards, records):
+            problems.append(line)
 
     print(
         "%d attempted, %d acknowledged, %d in the table, %d GSI entries, "
