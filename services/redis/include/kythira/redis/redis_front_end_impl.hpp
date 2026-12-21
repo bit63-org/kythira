@@ -1695,6 +1695,14 @@ auto redis_front_end<Host, Logger, Metrics>::execute_command(session& s, std::st
         audit(s, "KYTHIRA.LOAD", "record-only command from a client");
         return s._writer.error("NOPERM KYTHIRA.LOAD is internal to the gateways");
     }
+    // The migration tooling's commands, where the build has it
+    // (`CONFIG_REDIS_MIGRATION`, redis-migration-tooling Requirement 16.1).
+    // `ROLE` and `WAIT` are the server surface and stay.
+    if (!_config._migration &&
+        (upper == "KYTHIRA.MIGRATE" || upper == "KYTHIRA.RDB" || upper == "REPLICAOF" ||
+         upper == "SLAVEOF" || upper == "SYNC" || upper == "PSYNC" || upper == "REPLCONF")) {
+        return unknown_command(s, cmd);
+    }
     if (upper == "KYTHIRA.MIGRATE") {
         return handle_migration_job(s, cmd);
     }
@@ -12734,6 +12742,12 @@ auto redis_front_end<Host, Logger, Metrics>::run_migration_jobs() -> void {
     try {
         for (const auto& r : store->list()) {
             const auto& j = r._job;
+            // A build without the tooling claims no migration job
+            // (Requirement 16.1); cluster members (CONFIG_REDIS_CLUSTER_MEMBER)
+            // share this worker pool and run either way.
+            if (!_config._migration && j._kind != redis_migration_kind::cluster_member) {
+                continue;
+            }
             if (busy.contains(j._id) || (j._kind != redis_migration_kind::rdb_import &&
                                          j._kind != redis_migration_kind::rdb_export &&
                                          j._kind != redis_migration_kind::replicate_in &&
