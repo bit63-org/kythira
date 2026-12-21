@@ -69,6 +69,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
 
+#include <raft/file_stamp.hpp>
 #include <raft/tls_material_source.hpp>
 
 #include <openssl/ssl.h>
@@ -304,7 +305,7 @@ inline auto keep_alive_timeout(std::string_view value) -> std::optional<std::chr
 
 /// The stamps of the files a client's TLS context is read from (CA,
 /// certificate, key), to see when they change.
-using material_stamps = std::array<std::optional<tls_material_detail::file_stamp>, 3>;
+using material_stamps = std::array<std::optional<file_stamp>, 3>;
 
 /// The idle connections a client keeps (see the file comment), and the
 /// TLS context new connections are dialled with, read again whenever one
@@ -536,11 +537,10 @@ private:
     /// again, and every kept connection retired, once a file changed.
     [[nodiscard]] auto tls_context() const
         -> std::pair<std::shared_ptr<boost::asio::ssl::context>, std::uint64_t> {
-        using tls_material_detail::stamp_of;
         const detail::material_stamps stamps{
-            stamp_of(_config.ca_path),
-            _config.client_certificate ? stamp_of(_config.cert_path) : std::nullopt,
-            _config.client_certificate ? stamp_of(_config.key_path) : std::nullopt};
+            file_stamp_of(_config.ca_path),
+            _config.client_certificate ? file_stamp_of(_config.cert_path) : std::nullopt,
+            _config.client_certificate ? file_stamp_of(_config.key_path) : std::nullopt};
         return _pool->context(stamps, [this] { return build_tls_context(); });
     }
 
