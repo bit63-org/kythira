@@ -54,15 +54,21 @@ for live update; 16-17 for lifecycle; 18 closes.
   groups, EIP allocation from the cell's prefixes, cross-cell moves.
   _Requirements: 7.1, 7.2_
 
-- [ ] 9. **(antikythera)** Host images as `AKIMAGE`: `ak-image-pack` for
-  UKI plus root, the signed `HostRelease` record, a boot loader that
-  verifies the release and every chunk and measures into the TPM.
+- [ ] 9. **(antikythera)** Host images as `AKIMAGE`: `ak-image-pack --host`
+  for UKI plus root, the signed `HostRelease` record, and helm's fetch
+  path (option A, Clark 2026-12-01): release, manifest and every chunk
+  checked as they arrive from rack caches and cell boot servers, then
+  handed to the profile's boot delivery (HTTP Boot on a BlueField-2,
+  the boot function elsewhere). No host-side boot loader.
   _Requirements: 8.1_
+  - In antikythera #232 (record, packing), #233 (helm's chunked fetch,
+    `boot-cache`) and #234 (HTTP Boot from ak-helm).
 
-- [ ] 10. Cell boot servers and rack boot caches: DHCP relay and
-  proxyDHCP config, HTTP boot service, read-through rack caches with miss
-  coalescing; seed boots only cell control planes; boot-storm harness and
-  the 15-minute measurement. _Requirements: 8.2-8.5, 13.4_
+- [ ] 10. Cell boot servers and rack boot caches: the boot store helm
+  fetches from (release, manifest, ranged data GETs), read-through rack
+  caches with miss coalescing, DHCP relay and proxyDHCP for hosts
+  without helm; seed boots only cell control planes; boot-storm harness
+  and the 15-minute measurement. _Requirements: 8.2-8.5, 13.4_
 
 - [ ] 11. Chunk cache: per-cell Range-GET cache keyed by manifest and
   chunk, miss coalescing, popular-image pre-warm, snapshot hydration

@@ -220,10 +220,13 @@ event in minutes, and the seed to bootstrap only cell control planes.
 1. Host images SHALL be content-addressed: a manifest of SHA-256 chunk
    digests in antikythera's `AKIMAGE` format, signed by the release key,
    so any cache or peer can serve chunks without being trusted.
-2. Each cell SHALL run boot servers (DHCP proxy or relay, iPXE/UEFI HTTP
-   boot) that serve its hosts, and each rack SHALL have a boot cache (a
-   service on one or more of its servers, or the top-of-rack switch where
-   it can run one) that fetches each chunk once and serves the rack.
+2. Each cell SHALL run boot servers that serve its hosts' images, and
+   each rack SHALL have a boot cache (a service on one or more of its
+   servers, or the top-of-rack switch where it can run one) that fetches
+   each chunk once and serves the rack. On antikythera servers helm
+   fetches the image and delivers it to its host (design "Host boot");
+   hosts without helm boot by iPXE/UEFI HTTP boot through the rack's DHCP
+   relay and proxyDHCP.
 3. The seed control plane SHALL boot cell control planes and boot servers
    only; hosts SHALL boot from their cell.
 4. A cell of 25,000 hosts SHALL be able to cold boot from its boot

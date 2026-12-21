@@ -185,19 +185,35 @@ uses antikythera's forward or re-home mode.
 
 ```
 seed (outside the fleet) ──► cell control plane nodes + cell boot servers
-cell boot servers ──► rack boot caches ──► hosts
-                    (chunks by digest)   (DHCP relay → proxyDHCP, iPXE/UEFI HTTP boot)
+cell boot servers ──► rack boot caches ──► helm on each server ──► its host
+                    (chunks by digest)    (release, manifest,      (profile's boot
+                                           ranged chunk GETs)       delivery)
 ```
 
 - **Image format.** A host image is a UKI plus an initramfs root, packed
-  with `ak-image-pack` into `AKIMAGE` chunks (1 MiB) with a manifest. The
-  release key signs the manifest digest in a small `HostRelease` record
-  (release ID, manifest digest, minimum firmware, rollout channel).
-- **Boot path.** The host's firmware gets a boot loader from its rack's
-  DHCP relay and proxyDHCP; the loader fetches the `HostRelease` for its
-  channel, verifies it, then fetches chunks from the rack cache
-  (falling back to the cell boot servers), verifying each digest, and
-  measures the result into the TPM for enrollment.
+  with `ak-image-pack --host` into a data object and an `AKIMAGE`
+  manifest of 1 MiB chunks. The release key signs a small `HostRelease`
+  record (release ID, image digest, manifest digest, minimum firmware,
+  rollout channel), and the controller's `boot_image` assignment carries
+  the image's signed `HostImage` descriptor, as for any antikythera host
+  image.
+- **Boot path (through helm; Clark, 2026-12-01, option A).** There is no
+  boot loader on the host. helm, which already holds the host's power
+  and its last-known-good image, fetches the image the controller
+  assigned: the `HostRelease` from the first store (its rack caches,
+  then the cell boot servers) whose copy verifies and names exactly the
+  assigned image, then the manifest that hashes to the release's name,
+  then each chunk by ranged GET from the first store whose bytes match.
+  A bad chunk costs one chunk from the next store, not the image. helm
+  checks the whole image against the descriptor, keeps it in its image
+  cache (last-known-good and previous), and hands it to its profile's
+  boot delivery: UEFI HTTP Boot over the host port on a BlueField-2
+  (antikythera dpu-profiles Requirement 4), the read-only boot function
+  on the backplane and BlueField-3. The host's firmware boots the UKI
+  under Secure Boot and hull-init measures the provisioning frame into
+  PCR 15, as on every antikythera server. Hosts that run Kythira's own
+  image (khold, S3) have no helm and keep metal's iPXE path, through
+  the rack's DHCP relay and proxyDHCP.
 - **Rack caches** run on a few servers per rack (a small service in the
   storage hosts' or a designated host's image, or on switches that can
   run containers): read-through to the cell boot servers, coalescing
@@ -296,7 +312,7 @@ when hull refuses.
   the regional layer killed (cells keep running and placing in-cell).
 - Migration both ways: one cell → two → one with instances running;
   single key table → delegated keys → single.
-- Boot storm: simulated hosts (containers running the boot loader logic)
+- Boot storm: simulated servers (containers running helm's fetch path)
   against real boot servers and rack caches; reduced scale in CI, a full
   25,000-host run on demand.
 - Chunk cache: hot-image launch burst with and without the cache, object
