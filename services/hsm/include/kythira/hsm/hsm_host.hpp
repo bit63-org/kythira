@@ -359,8 +359,16 @@ public:
     }
 
     /// A read barrier on the catalog group (unseal checks the catalog
-    /// record a leader has, not a lagging replica's).
-    auto catalog_barrier() -> ck_result<void> { return barrier(0); }
+    /// record a leader has, not a lagging replica's). The maintenance
+    /// thread creates the groups of new tokens only on its next pass, so
+    /// the barrier creates them here at once.
+    auto catalog_barrier() -> ck_result<void> override {
+        if (auto b = barrier(0); !b) {
+            return b;
+        }
+        reconcile();
+        return {};
+    }
 
     // -- The leader's side of forwarding -------------------------------------
 

@@ -299,6 +299,8 @@ public:
         return fetch_token(token_id);
     }
 
+    auto catalog_barrier() -> ck_result<void> override { return refresh_catalog(); }
+
 private:
     using clock = std::chrono::steady_clock;
 

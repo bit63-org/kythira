@@ -353,7 +353,7 @@ public:
     auto init_token(app_id app, CK_SLOT_ID slot, std::string_view so_pin, std::string_view label)
         -> ck_result<void> {
         const auto t0 = audit_clock::now();
-        auto r = check_slot(app, slot);
+        auto r = check_hosted_slot(app, slot);
         if (r) {
             r = permitted(identity_of(app).value_or(""), slot, "hsm:InitToken");
         }
@@ -374,7 +374,7 @@ public:
 private:
     auto init_token_unaudited(app_id app, CK_SLOT_ID slot, std::string_view so_pin,
                               std::string_view label) -> ck_result<void> {
-        if (auto r = check_slot(app, slot); !r) {
+        if (auto r = check_hosted_slot(app, slot); !r) {
             return unexpected(r.error());
         }
         if (auto r = check_pin_length(so_pin); !r) {
@@ -387,9 +387,6 @@ private:
                     return unexpected(CKR_SESSION_EXISTS);
                 }
             }
-        }
-        if (!_store->hosts(slot)) {
-            return unexpected(CKR_DEVICE_ERROR);
         }
         if (auto rec = _store->token_record_of(slot); rec && rec->so_pin) {
             if (auto r = verify_pin(slot, pin_user::so, so_pin); !r) {
@@ -416,14 +413,11 @@ public:
     // -- Sessions ------------------------------------------------------------
 
     auto open_session(app_id app, CK_SLOT_ID slot, CK_FLAGS flags) -> ck_result<CK_SESSION_HANDLE> {
-        if (auto r = check_slot(app, slot); !r) {
+        if (auto r = check_hosted_slot(app, slot); !r) {
             return unexpected(r.error());
         }
         if ((flags & CKF_SERIAL_SESSION) == 0) {
             return unexpected(CKR_SESSION_PARALLEL_NOT_SUPPORTED);
-        }
-        if (!_store->hosts(slot)) {
-            return unexpected(CKR_DEVICE_ERROR);
         }
         // A token initialized through another member may not have reached
         // this replica yet: only a caught-up replica says it is not.
@@ -1814,6 +1808,32 @@ private:
         }
         if (!_store->token(slot) || !may_open(*identity, slot)) {
             return unexpected(CKR_TOKEN_NOT_PRESENT);
+        }
+        return {};
+    }
+
+    /// check_slot() for a call that needs the token's group here. A member
+    /// that lags the catalog does not know a token (or a binding) another
+    /// member has just committed, and one that knows it may not host its
+    /// group until the next maintenance pass; either answered
+    /// CKR_TOKEN_NOT_PRESENT or CKR_DEVICE_ERROR for a token that exists.
+    /// Only a member caught up with the catalog says so.
+    auto check_hosted_slot(app_id app, CK_SLOT_ID slot) -> ck_result<void> {
+        auto r = check_slot(app, slot);
+        if (r && _store->hosts(slot)) {
+            return {};
+        }
+        if (!r && r.error() != CKR_TOKEN_NOT_PRESENT) {
+            return r;
+        }
+        if (auto b = _store->catalog_barrier(); !b) {
+            return b;
+        }
+        if (auto again = check_slot(app, slot); !again) {
+            return again;
+        }
+        if (!_store->hosts(slot)) {
+            return unexpected(CKR_DEVICE_ERROR);
         }
         return {};
     }
