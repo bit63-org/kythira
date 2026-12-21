@@ -73,6 +73,11 @@ public:
     /// Waits until this replica has applied what the token's group had
     /// committed when called.
     virtual auto read_barrier(std::uint64_t token_id) -> ck_result<void> = 0;
+    /// Waits until this replica has applied what the catalog had committed
+    /// when called, and hosts the groups of the tokens it names by then. A
+    /// member that lags the catalog does not know a token another member
+    /// has just created, or does not host its group yet.
+    virtual auto catalog_barrier() -> ck_result<void> = 0;
 };
 
 }  // namespace kythira::hsm

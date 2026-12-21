@@ -6,7 +6,8 @@
 // An hsm_store for unit tests: the catalog and token state machines on one
 // memory engine, applied to directly with a counter standing in for the
 // Raft log. Hooks let a test fail the barrier or proposals, and act as
-// another node between a call's start and its read-index round.
+// another node between a call's start and its read-index round (on a
+// token group or on the catalog).
 
 #include <kythira/hsm/catalog_state_machine.hpp>
 #include <kythira/hsm/hsm_store.hpp>
@@ -111,6 +112,30 @@ public:
         return {};
     }
 
+    auto catalog_barrier() -> ck_result<void> override {
+        ++catalog_barriers;
+        if (before_catalog_barrier) {
+            auto hook = std::move(before_catalog_barrier);
+            before_catalog_barrier = nullptr;
+            hook();
+        }
+        if (fail_barrier) {
+            return unexpected(CKR_DEVICE_ERROR);
+        }
+        for (const auto& t : _catalog.tokens()) {
+            ensure_group(t.token_id);
+        }
+        return {};
+    }
+
+    /// Applies a catalog command as if another node had proposed it and
+    /// this replica had not applied it yet: the catalog names a new token
+    /// at once, but its group is created only at the next catalog barrier
+    /// (hsm_host's maintenance pass or barrier).
+    auto apply_catalog_elsewhere(const std::vector<std::byte>& command) -> std::vector<std::byte> {
+        return _catalog.apply(command, ++_index);
+    }
+
     /// Applies a token command as if another node had proposed it.
     auto apply_elsewhere(std::uint64_t id, const std::vector<std::byte>& command)
         -> std::vector<std::byte> {
@@ -122,7 +147,9 @@ public:
     bool fail_barrier = false;
     bool fail_proposals = false;
     std::function<void()> before_barrier;
+    std::function<void()> before_catalog_barrier;
     std::uint64_t barriers = 0;
+    std::uint64_t catalog_barriers = 0;
     std::uint64_t proposals = 0;
     std::vector<std::vector<std::byte>> log;
 

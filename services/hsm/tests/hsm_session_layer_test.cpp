@@ -112,6 +112,48 @@ BOOST_AUTO_TEST_CASE(tokens_not_bound_to_the_identity_are_not_present) {
     BOOST_TEST(info->rw_session_count == 1U);
 }
 
+BOOST_AUTO_TEST_CASE(a_member_behind_the_catalog_catches_up_before_saying_not_present) {
+    // hsm_node_cluster_test's no_secret_reaches_a_data_directory opened a
+    // session on a member that had not applied the token's creation (or
+    // its binding) yet, or had not created the token's group: it answered
+    // CKR_TOKEN_NOT_PRESENT or CKR_DEVICE_ERROR for a token that exists.
+    node n;
+    constexpr std::uint64_t id = 3;
+    auto t = hsm::prepare_token(n.mk.view(), 1, id, "gamma");
+    // Committed through another member; this replica applies it only in
+    // the catalog's read-index round.
+    n.store.before_catalog_barrier = [&] {
+        n.store.apply_catalog_elsewhere(hsm::make_create_token_command(t.entry));
+        n.store.apply_catalog_elsewhere(hsm::make_bind_command("app-a", id));
+    };
+    BOOST_TEST(rv(n.client->init_token(id, k_so_pin, "gamma")) == CKR_OK);
+    BOOST_TEST(n.store.catalog_barriers == 1U);
+    BOOST_TEST(n.store.hosts(id));
+
+    // Named by the catalog here, but its group not created yet.
+    constexpr std::uint64_t later = 4;
+    auto u = hsm::prepare_token(n.mk.view(), 1, later, "delta");
+    n.store.apply_catalog_elsewhere(hsm::make_create_token_command(u.entry));
+    n.store.apply_catalog_elsewhere(hsm::make_bind_command("app-a", later));
+    BOOST_TEST(!n.store.hosts(later));
+    BOOST_TEST(rv(n.client->init_token(later, k_so_pin, "delta")) == CKR_OK);
+    BOOST_TEST(n.store.catalog_barriers == 2U);
+    auto s = n.client->open_session(later, CKF_SERIAL_SESSION | CKF_RW_SESSION);
+    BOOST_TEST(s.has_value());
+    // A hosted token needs no round.
+    BOOST_TEST(n.store.catalog_barriers == 2U);
+
+    // A token that does not exist is still not present, after the round;
+    // so is one not bound to the application.
+    BOOST_TEST(rv(n.client->open_session(99, CKF_SERIAL_SESSION)) == CKR_TOKEN_NOT_PRESENT);
+    BOOST_TEST(n.store.catalog_barriers == 3U);
+    BOOST_TEST(rv(n.client->open_session(k_other_token, CKF_SERIAL_SESSION)) ==
+               CKR_TOKEN_NOT_PRESENT);
+    // And a failed round is a device error, not a verdict.
+    n.store.fail_barrier = true;
+    BOOST_TEST(rv(n.client->open_session(99, CKF_SERIAL_SESSION)) == CKR_DEVICE_ERROR);
+}
+
 BOOST_AUTO_TEST_CASE(session_states_follow_pkcs11) {
     node n;
     auto& c = *n.client;

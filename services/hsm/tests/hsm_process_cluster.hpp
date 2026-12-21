@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <string>
@@ -464,15 +465,17 @@ private:
         return r.empty() || r.find(role) != std::string::npos;
     }
 
+    /// To stderr, not BOOST_TEST_MESSAGE: CI runs the tests at Boost.Test's
+    /// default log level, which drops messages, so a failed case on main
+    /// left nothing to read but the failed check.
     void dump_logs() const {
         for (std::size_t i = 0; i < _slots.size(); ++i) {
             const auto text = log(i);
             const auto tail = text.size() > 6000 ? text.substr(text.size() - 6000) : text;
-            BOOST_TEST_MESSAGE("---- hsm_node "
-                               << i + 1 << " ("
-                               << (_slots[i].roles.empty() ? "all roles" : _slots[i].roles)
-                               << ") log tail ----\n"
-                               << tail);
+            std::cerr << "---- hsm_node " << i + 1 << " ("
+                      << (_slots[i].roles.empty() ? "all roles" : _slots[i].roles)
+                      << ") log tail ----\n"
+                      << tail << '\n';
         }
     }
 
