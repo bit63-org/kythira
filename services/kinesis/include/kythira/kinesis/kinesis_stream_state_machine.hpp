@@ -1262,6 +1262,26 @@ public:
         return _last_applied_index;
     }
 
+    // ---- kythira::batched_durability_state_machine -------------------------
+
+    /// From here to `end_deferred_durability()`, appends skip their segment
+    /// barrier and leave it owed. The node brackets each run of entries it
+    /// applies under its mutex with these, so a follower replaying a backlog
+    /// pays one round of fsyncs per run instead of one per entry; the node
+    /// hands out none of the run's results before the end returns.
+    void begin_deferred_durability() noexcept { _durability_deferred = true; }
+
+    /// Fsync every segment the run wrote. Throws `record_segment_error` if
+    /// that fails; the store keeps the segments dirty, so the next barrier
+    /// (the next append, or the next end) covers them again.
+    void end_deferred_durability() {
+        _durability_deferred = false;
+        if (_barrier_owed && _store != nullptr) {
+            _store->barrier();
+        }
+        _barrier_owed = false;
+    }
+
     // ---- kythira::splittable_state_machine ---------------------------------
 
     [[nodiscard]] auto approximate_size_bytes() const noexcept -> std::size_t {
@@ -1654,7 +1674,7 @@ private:
     auto apply_one(const append_records_command& c) -> apply_result {
         auto r = append_one(c);
         if (_store != nullptr && r._status == apply_status::ok) {
-            _store->barrier();
+            barrier_or_owe();
         }
         return r;
     }
@@ -1676,9 +1696,19 @@ private:
         }
         // One barrier for every shard's records: the point of the batch.
         if (_store != nullptr && wrote) {
-            _store->barrier();
+            barrier_or_owe();
         }
         return out;
+    }
+
+    /// The append's durability barrier, now or, inside a deferred run, at
+    /// its end.
+    void barrier_or_owe() {
+        if (_durability_deferred) {
+            _barrier_owed = true;
+        } else {
+            _store->barrier();
+        }
     }
 
     /// An append without the durability barrier, which the caller owns.
@@ -2330,6 +2360,10 @@ private:
     segment_store* _store = nullptr;
     segment_fetcher _fetch;
     LogIndex _last_applied_index{};
+    // begin_deferred_durability() .. end_deferred_durability(), and whether
+    // an append in that run still needs its barrier.
+    bool _durability_deferred = false;
+    bool _barrier_owed = false;
 };
 
 }  // namespace kythira::kinesis
