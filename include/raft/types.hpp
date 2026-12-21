@@ -242,6 +242,31 @@ concept persistent_state_machine_shape =
         { const_sm.durable_applied_index() } -> std::same_as<LogIndex>;
     };
 
+/// @brief A `state_machine` that makes each applied entry durable itself
+/// (an fsync before `apply()` returns) and can share that work across a
+/// batch of entries instead.
+///
+/// The Kinesis stream state machine fsyncs the record segments an append
+/// wrote before `apply()` returns, so a result the node hands back is never
+/// ahead of the disk. `node` applies committed entries under its mutex, up
+/// to 100 at a time, so a follower catching up after a restart paid one
+/// fsync per entry with the mutex held: on a busy CI disk (a few hundred
+/// milliseconds an fsync) that kept the node from ticking, voting or
+/// answering AppendEntries for 30 to 50 s and cost its groups their
+/// leaders. With these members the node applies a run of entries, makes
+/// them durable once, and only then hands their results to the waiters.
+///
+/// - `begin_deferred_durability()`: until the matching end, `apply()` may
+///   leave its writes not yet durable.
+/// - `end_deferred_durability()`: makes every write applied since the begin
+///   durable, and leaves deferred mode. Throws if that fails; the results
+///   of the entries it covered must then not be handed out as successes.
+template<typename SM>
+concept batched_durability_state_machine = requires(SM& sm) {
+    { sm.begin_deferred_durability() } -> std::same_as<void>;
+    { sm.end_deferred_durability() } -> std::same_as<void>;
+};
+
 /// @brief Default snapshot implementation.
 /// @tparam NodeId   Node identifier type; defaults to `uint64_t`.
 /// @tparam TermId   Term number type; defaults to `uint64_t`.

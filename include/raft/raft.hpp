@@ -10831,6 +10831,58 @@ auto node<Types>::apply_committed_entries() -> void {
     auto catchup_start_time = std::chrono::steady_clock::now();
     log_index_type entries_applied_in_batch = 0;
 
+    // A state machine that makes each entry durable before apply() returns
+    // (kythira::batched_durability_state_machine) does it once for a run of
+    // normal entries instead: one fsync where there were up to 100, all of
+    // them under `_mutex`. Results wait in `deferred_results` until that
+    // fsync, so no waiter hears of an entry the disk does not have yet.
+    constexpr bool k_batched_durability =
+        !k_persistent_state && kythira::batched_durability_state_machine<state_machine_type>;
+    [[maybe_unused]] std::vector<std::pair<log_index_type, std::shared_ptr<std::vector<std::byte>>>>
+        deferred_results;
+    [[maybe_unused]] bool durability_deferred = false;
+    bool durability_failed = false;
+    // Ends a deferred run: makes it durable, then hands out its results.
+    // False if that failed, in which case its waiters get the error.
+    auto settle_deferred_results = [&]() -> bool {
+        if constexpr (k_batched_durability) {
+            if (!durability_deferred) {
+                return true;
+            }
+            durability_deferred = false;
+            try {
+                _state_machine.end_deferred_durability();
+            } catch (const std::exception& e) {
+                durability_failed = true;
+                _logger.error(
+                    "Failed to make a run of applied entries durable",
+                    {{"node_id", node_id_to_string(_node_id)},
+                     {"first_index", deferred_results.empty()
+                                         ? std::string{}
+                                         : std::to_string(deferred_results.front().first)},
+                     {"last_index", deferred_results.empty()
+                                        ? std::string{}
+                                        : std::to_string(deferred_results.back().first)},
+                     {"error", e.what()}});
+                auto exception_ptr = std::current_exception();
+                for (const auto& pending : deferred_results) {
+                    _commit_waiter.notify_committed_and_applied(
+                        pending.first, [exception_ptr](log_index_type) -> std::vector<std::byte> {
+                            std::rethrow_exception(exception_ptr);
+                        });
+                }
+                deferred_results.clear();
+                return false;
+            }
+            for (const auto& pending : deferred_results) {
+                _commit_waiter.notify_committed_and_applied(
+                    pending.first, [result = pending.second](log_index_type) { return *result; });
+            }
+            deferred_results.clear();
+        }
+        return true;
+    };
+
     // Apply all entries from last_applied + 1 to commit_index (or batch limit)
     while (_last_applied < _commit_index && entries_applied_in_batch < entries_to_apply) {
         auto next_index = _last_applied + 1;
@@ -10847,6 +10899,13 @@ auto node<Types>::apply_committed_entries() -> void {
         }
 
         auto& entry = entry_opt.value();
+
+        // Administration, no-op and configuration entries below act on what
+        // the entries before them applied (a split reads the state machine)
+        // and notify their own waiters, so a deferred run ends first.
+        if (entry.type() != entry_type::normal && !settle_deferred_results()) {
+            break;
+        }
 
         // Counts this entry toward the automatic-snapshot threshold on every
         // path below that moves _last_applied past it (applied, skipped,
@@ -11016,6 +11075,13 @@ auto node<Types>::apply_committed_entries() -> void {
 
         auto start_time = std::chrono::steady_clock::now();
 
+        if constexpr (k_batched_durability) {
+            if (!durability_deferred) {
+                _state_machine.begin_deferred_durability();
+                durability_deferred = true;
+            }
+        }
+
         try {
             // Apply entry to state machine and capture the result
             auto result = _state_machine.apply(entry.command(), entry.index());
@@ -11044,8 +11110,12 @@ auto node<Types>::apply_committed_entries() -> void {
             // This will fulfill any pending futures waiting for this entry
             // Use shared_ptr to allow the lambda to be called multiple times
             auto shared_result = std::make_shared<std::vector<std::byte>>(std::move(result));
-            _commit_waiter.notify_committed_and_applied(
-                next_index, [shared_result](log_index_type) { return *shared_result; });
+            if constexpr (k_batched_durability) {
+                deferred_results.emplace_back(next_index, std::move(shared_result));
+            } else {
+                _commit_waiter.notify_committed_and_applied(
+                    next_index, [shared_result](log_index_type) { return *shared_result; });
+            }
 
             // Emit commit-to-application latency metric
             _metrics.set_metric_name("commit_to_application_latency");
@@ -11061,6 +11131,12 @@ auto node<Types>::apply_committed_entries() -> void {
                            {"command_size", std::to_string(entry.command().size())},
                            {"error", e.what()},
                            {"error_type", typeid(e).name()}});
+
+            // The entries before this one stand on their own: end their
+            // run, so a retry below applies (and syncs) this one by itself.
+            if (!settle_deferred_results()) {
+                break;
+            }
 
             // Emit application failure metric
             _metrics.set_metric_name("entry_application_failed");
@@ -11211,6 +11287,9 @@ auto node<Types>::apply_committed_entries() -> void {
         }
     }
 
+    // A run still open (the batch limit, or the commit index, ended it).
+    settle_deferred_results();
+
     // Log catchup completion
     auto catchup_end_time = std::chrono::steady_clock::now();
     auto catchup_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -11239,7 +11318,12 @@ auto node<Types>::apply_committed_entries() -> void {
         _metrics.add_duration(catchup_duration);
         _metrics.emit();
 
-        maybe_create_snapshot_automatically();
+        // Never compact the log over entries whose writes failed to sync:
+        // the log is then their only copy. The next run that syncs covers
+        // them again (a failed sync keeps them owed) and snapshots then.
+        if (!durability_failed) {
+            maybe_create_snapshot_automatically();
+        }
 
         // Emit remaining lag metric
         if (remaining_lag > 0) {

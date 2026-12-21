@@ -603,6 +603,14 @@ set_tests_properties(raft_snapshot_creation_integration_test PROPERTIES
     LABELS "integration;raft;snapshot"
 )
 
+# A batched_durability_state_machine is made durable once per run of applied
+# entries, not once per entry under the node mutex, and a failed sync fails
+# the run's waiters (Kinesis replay stall, run 50571847828).
+add_raft_completion_test(raft_batched_durability_test raft_batched_durability_test.cpp)
+set_tests_properties(raft_batched_durability_test PROPERTIES
+    LABELS "integration;raft"
+)
+
 # A reader/writer-locked state machine under concurrent apply, get_state and
 # restore_from_snapshot (raft-consensus task 606). Wall-clock bounded at ~3s.
 add_raft_completion_test(state_machine_concurrent_access_integration_test state_machine_concurrent_access_integration_test.cpp)

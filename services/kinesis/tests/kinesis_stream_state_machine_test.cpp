@@ -19,6 +19,7 @@
 #include <raft/segment_volume_placement.hpp>
 #include <raft/segment_volume_service.hpp>
 #include <raft/splittable_state_machine.hpp>
+#include <raft/txn_state_machine.hpp>
 #include <raft/types.hpp>
 
 #include <cstddef>
@@ -1074,6 +1075,75 @@ BOOST_AUTO_TEST_CASE(volume_assignments_change_only_by_epoch_compare_and_set) {
     sm_type left;
     left.restore_from_snapshot(parts[0], d._index);
     BOOST_TEST(left.entries().contains(k::volume_key("2")));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Appends are made durable once per run the node applies, not once per
+// entry: a follower replaying a backlog after a restart paid one fsync per
+// entry under the Raft node mutex, which on a slow CI disk stalled it for
+// 30 to 50 s (Kinesis Module run 50571847828, channel delivery case).
+BOOST_AUTO_TEST_SUITE(batched_durability)
+
+namespace {
+
+/// Barriers on, so the store counts them.
+auto make_synced_store(const temp_dir& dir) -> std::unique_ptr<kythira::record_segment_store> {
+    return std::make_unique<kythira::record_segment_store>(kythira::record_segment_store_options{
+        ._data_dir = dir._path,
+        ._max_segment_bytes = 1U << 20U,
+        ._max_segment_age_ms = 0,
+        ._max_record_bytes = 4096,
+        ._index_interval_bytes = 128,
+        ._barriers_enabled = true,
+    });
+}
+
+struct key_of_nothing {
+    [[nodiscard]] auto key_of(const std::vector<std::byte>&) const -> std::string { return {}; }
+};
+
+static_assert(kythira::batched_durability_state_machine<sm_type>);
+// The daemon's wrapper passes the run through to the stream machine.
+static_assert(kythira::batched_durability_state_machine<
+              kythira::transactional_state_machine<sm_type, std::string, key_of_nothing>>);
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_run_of_appends_is_synced_once_at_its_end) {
+    temp_dir dir;
+    auto store = make_synced_store(dir);
+    sm_type sm{store.get()};
+    driver d{sm};
+    const auto id = create_and_open(d, "s", 2);
+    const auto key0 = k::routing_key(id, 0);
+    const auto key1 = k::routing_key(id, 1);
+
+    // Outside a run every append syncs before apply() returns.
+    auto before = store->stats()._barriers;
+    BOOST_REQUIRE(d.run(append(key0, 2000, 2))._status == k::apply_status::ok);
+    BOOST_CHECK_EQUAL(store->stats()._barriers, before + 1);
+
+    before = store->stats()._barriers;
+    sm.begin_deferred_durability();
+    for (int i = 0; i < 20; ++i) {
+        BOOST_REQUIRE(d.run(append(i % 2 == 0 ? key0 : key1, 2001 + i, 3))._status ==
+                      k::apply_status::ok);
+        BOOST_REQUIRE(
+            d.run(k::append_batch_command{{append(key0, 2001 + i, 1), append(key1, 2001 + i, 1)}})
+                ._status == k::apply_status::ok);
+    }
+    BOOST_CHECK_EQUAL(store->stats()._barriers, before);
+    sm.end_deferred_durability();
+    BOOST_CHECK_EQUAL(store->stats()._barriers, before + 1);
+
+    // A run with no append owes nothing, and the mode ends with the run.
+    before = store->stats()._barriers;
+    sm.begin_deferred_durability();
+    sm.end_deferred_durability();
+    BOOST_CHECK_EQUAL(store->stats()._barriers, before);
+    BOOST_REQUIRE(d.run(append(key1, 3000, 1))._status == k::apply_status::ok);
+    BOOST_CHECK_EQUAL(store->stats()._barriers, before + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

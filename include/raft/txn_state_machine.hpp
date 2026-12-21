@@ -300,6 +300,24 @@ public:
                             _inner.get_state());
     }
 
+    // ── batched_durability_state_machine, exactly when SM is ────────────────
+    //
+    // Every write this wrapper makes durable is the inner machine's (the
+    // transaction tables live in the snapshot, not on disk), so the inner
+    // machine's run covers it.
+
+    auto begin_deferred_durability() -> void
+    requires batched_durability_state_machine<SM>
+    {
+        _inner.begin_deferred_durability();
+    }
+
+    auto end_deferred_durability() -> void
+    requires batched_durability_state_machine<SM>
+    {
+        _inner.end_deferred_durability();
+    }
+
     /// @throws serialization_exception for a snapshot in any other format,
     ///         naming both, so a host restored from an unwrapped snapshot (or
     ///         the reverse) fails at once rather than misreading the bytes.
