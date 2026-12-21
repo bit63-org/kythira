@@ -46,7 +46,6 @@ A scheduled or manually dispatched run of:
 | Workflow | Jobs placed | Picked in |
 |---|---|---|
 | `nightly.yml` | x86_64 build, publish | `gate` |
-| `real-cloud-tests.yml` | every selected x86_64 job (arm64 legs stay hosted) | `run-plan` |
 | `tidy-audit.yml` | the six uncached shards, the report | `pick-runner` |
 | `container-tests.yml` | the docker leg (podman is always hosted) | `pick-runner` |
 
@@ -62,6 +61,11 @@ Not split, on purpose:
   LAN build cache that bit63 jobs read; on a hosted runner they would warm
   only the OCI cache.
 - **`cache-cluster-measure.yml`**, which measures the LAN cache itself.
+- **`real-cloud-tests.yml`**, which always runs hosted. Its jobs call five
+  clouds' APIs and end in leak audits that must reach them; the bit63 pods
+  have no `gcloud` and their DNS fails transiently, so the 2026-12-21
+  weekly run, placed on an idle bit63, could not audit Azure or shrink the
+  GCP test MIG.
 - **`perf-cloud.yml` and `coap-flake-measure.yml`**, whose results depend on
   the machine they ran on. Mixing pools between runs would make them
   incomparable.
