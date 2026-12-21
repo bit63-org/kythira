@@ -3134,6 +3134,34 @@ BOOST_AUTO_TEST_CASE(migration_job_controls, *boost::unit_test::timeout(120)) {
     BOOST_CHECK(farm.call({"KYTHIRA.MIGRATE", "STATUS"}).starts_with("-NOPERM"));
 }
 
+// redis-migration-tooling task 11a: a build without CONFIG_REDIS_MIGRATION
+// (`_migration` off) answers the tooling's commands as unknown, while the
+// server surface (ROLE, WAIT) stays.
+BOOST_AUTO_TEST_CASE(migration_commands_need_the_build_option, *boost::unit_test::timeout(120)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level) {
+        return;
+    }
+    redis_gateway_config cfg;
+    cfg._migration = false;
+    cfg._migration_dir = KYTHIRA_REDIS_RDB_GOLDEN_DIR;
+    auto c = typed_cluster(cfg);
+    resp_client r(c->port(c->a_follower_of(k_sccache_group)));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    for (const std::vector<std::string> argv : {
+             std::vector<std::string>{"KYTHIRA.MIGRATE", "STATUS"},
+             {"KYTHIRA.RDB", "IMPORT", "redis-8.4.rdb"},
+             {"REPLICAOF", "127.0.0.1", "1"},
+             {"SLAVEOF", "NO", "ONE"},
+             {"SYNC"},
+             {"PSYNC", "?", "-1"},
+             {"REPLCONF", "listening-port", "1"},
+         }) {
+        BOOST_CHECK_MESSAGE(r.call(argv).starts_with("-ERR unknown command"), argv[0]);
+    }
+    BOOST_CHECK(r.call({"ROLE"}).starts_with("*3\r\n$6\r\nmaster"));
+    BOOST_CHECK_EQUAL(r.call({"WAIT", "0", "0"}), ":0\r\n");
+}
+
 // redis-migration-tooling task 3: KYTHIRA.RDB IMPORT of a real Redis
 // dump.rdb into the cluster, as a job.
 namespace {

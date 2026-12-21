@@ -185,3 +185,19 @@ config REDIS_GATEWAY_PUBSUB
 	  SUNSUBSCRIBE and SPUBLISH, and keyspace notifications
 	  (notify-keyspace-events). See .kiro/specs/
 	  redis-general-data-types/ tasks 29-30 and doc/redis-gateway.md.
+
+config REDIS_MIGRATION
+	bool "Migration tooling in redis_gateway_node and kythira-redis-migrate"
+	default n
+	depends on REDIS_GATEWAY
+	help
+	  Moves data between Redis (Redis OSS, Valkey, ElastiCache, MemoryDB)
+	  and Kythira both ways: KYTHIRA.RDB IMPORT and EXPORT, REPLICAOF and
+	  SLAVEOF (Kythira as a replica), SYNC, PSYNC and REPLCONF (Kythira as
+	  a primary for a Redis replica), KYTHIRA.MIGRATE FROM, TO, VERIFY and
+	  the job controls, the `migration` role, and the stand-alone
+	  kythira-redis-migrate tool. Off, those commands answer as unknown,
+	  KYTHIRA_REDIS_ROLES refuses `migration`, and the tool is not built.
+	  Off by default until the migration path tests pass (.kiro/specs/
+	  redis-migration-tooling/ task 9, Requirement 16.1). See
+	  doc/redis-migration.md.

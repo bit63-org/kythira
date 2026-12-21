@@ -134,6 +134,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
   19 s, `dynamodb_capacity_test` 50 to 21 s, `dynamodb_ttl_test` 54 to
   33 s, `dynamodb_table_keys_test` 123 to 72 s, for 44 s once.
 
+- **`CONFIG_REDIS_MIGRATION`.** The migration tooling is now a build
+  option, off by default until its path tests pass: without it
+  `redis_gateway_node` answers `KYTHIRA.RDB`, `KYTHIRA.MIGRATE`,
+  `REPLICAOF`/`SLAVEOF`, `SYNC`, `PSYNC` and `REPLCONF` as unknown
+  commands, claims no migration job, refuses `KYTHIRA_REDIS_ROLES=
+  migration`, and `kythira-redis-migrate` is not built. The CI
+  configurations that test the tooling and the container image turn it
+  on (`.kiro/specs/redis-migration-tooling/` task 11a).
+
 - **Migration path container scenario.** `docker-redis-migration-paths-tests`
   (`services/redis/docker/migration-paths/`, run in the Redis module's
   container job) drives all six paths against Redis 7.2 and Valkey 8 in

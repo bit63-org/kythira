@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 10/20 tasks complete (phase A: 10/15, phase B: 0/5)
+## Status: 11/20 tasks complete (phase A: 11/15, phase B: 0/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -229,7 +229,7 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
 
 Lettered so phase B keeps its numbers. Each is one PR.
 
-- [ ] 11a. `CONFIG_REDIS_MIGRATION` build switch
+- [x] 11a. `CONFIG_REDIS_MIGRATION` build switch
   - Kconfig entry under the Redis module, default `n`; the gateway
     leaves the migration commands (`KYTHIRA.RDB`, `KYTHIRA.LOAD`,
     `KYTHIRA.MIGRATE`, `REPLICAOF`/`SLAVEOF`, `SYNC`/`PSYNC`, the
@@ -240,6 +240,14 @@ Lettered so phase B keeps its numbers. Each is one PR.
   - Default flips to `y` in the PR that ticks task 9 (Requirement
     16.1's "until its acceptance tasks merge")
   - _Requirements: 16.1_
+  - Done 2026-12-17: `services/redis/Kconfig` `REDIS_MIGRATION` (default
+    `n`); `redis_gateway_config::_migration` (on for library users and
+    tests, off in `redis_gateway_node` unless built with it) gates the
+    commands and job claiming; `KYTHIRA_REDIS_ROLES=migration` refused
+    without it; `kythira-redis-migrate` built only with it. On in
+    `ci_full`, `ci_dynamodb` and `nightly` defconfigs and in
+    `redis_gateway_node_snapshot`. `ROLE`, `WAIT`, `DUMP`/`RESTORE`/
+    `MIGRATE` are the server surface and answer either way.
 
 - [ ] 11b. Gateway jobs carry function libraries
   - RDB import applies `FUNCTION2` records instead of counting them as
