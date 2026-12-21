@@ -214,6 +214,14 @@ target_sources(redis_gateway_node_config_unit_test PRIVATE
                "${CMAKE_CURRENT_SOURCE_DIR}/../cmd/redis_gateway_node/config.cpp")
 target_include_directories(redis_gateway_node_config_unit_test PRIVATE
                            "${CMAKE_CURRENT_SOURCE_DIR}/../cmd/redis_gateway_node")
+# config.cpp refuses the migration role unless the node is built with
+# CONFIG_REDIS_MIGRATION (redis-migration-tooling Requirement 16.1); the
+# test compiles it the way the node does, and checks whichever side the
+# build is on.
+if(KCONFIG_REDIS_MIGRATION)
+    target_compile_definitions(redis_gateway_node_config_unit_test PRIVATE
+                               KYTHIRA_REDIS_GATEWAY_MIGRATION)
+endif()
 # .kiro/specs/disk-backed-build-cache/ task 2: the per-node chunk store
 # is core now (include/raft/chunk_store.hpp); its test is
 # tests/chunk_store_test.cpp.

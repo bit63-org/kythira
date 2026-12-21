@@ -977,6 +977,25 @@ BOOST_AUTO_TEST_CASE(a_front_end_without_data_needs_the_data_nodes) {
 // ── migration nodes (redis-migration-tooling Requirement 8.2) ─────────────
 
 BOOST_AUTO_TEST_CASE(a_migration_node_runs_alone_and_needs_the_data_nodes) {
+#ifndef KYTHIRA_REDIS_GATEWAY_MIGRATION
+    // CONFIG_REDIS_MIGRATION off (Requirement 16.1): the role is refused
+    // outright, whatever else is set.
+    {
+        const gateway_env env;
+        ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
+        ::setenv("KYTHIRA_REDIS_ROLES", "migration", 1);
+        ::setenv("KYTHIRA_NODE_INSECURE_PLAINTEXT", "1", 1);
+        ::setenv("KYTHIRA_REDIS_DATA_NODES", "data-1:6379", 1);
+        try {
+            (void)from_env();
+            BOOST_FAIL("a migration node started without CONFIG_REDIS_MIGRATION");
+        } catch (const std::invalid_argument& e) {
+            const std::string what = e.what();
+            BOOST_TEST(what.find("needs a build with CONFIG_REDIS_MIGRATION") != std::string::npos,
+                       what);
+        }
+    }
+#else
     {
         const gateway_env env;
         ::setenv("KYTHIRA_RAFT_BIND", "127.0.0.1", 1);
@@ -1003,6 +1022,7 @@ BOOST_AUTO_TEST_CASE(a_migration_node_runs_alone_and_needs_the_data_nodes) {
         BOOST_TEST(kythira::redis_runs_migration_workers(o._gateway._layer_roles));
         BOOST_TEST(!kythira::redis_roles_colocated(o._gateway._layer_roles));
     }
+#endif
     for (const char* bad : {"migration,gateway", "front_end,migration", "migration,data",
                             "migration,migration", "delivery", "gateway,delivery"}) {
         const gateway_env env;

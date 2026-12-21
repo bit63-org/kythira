@@ -357,8 +357,15 @@ membership; see [redis-cluster-membership.md](redis-cluster-membership.md).
 
 ## Building
 
-The migration commands are built into every `redis_gateway_node` with
-`CONFIG_REDIS_GATEWAY` and need no other dependency (the RDB codec, LZF
-and CRC64 are in-tree); `kythira-redis-migrate` is built beside it. The
-`CONFIG_REDIS_MIGRATION` switch the spec names (Requirement 16.1) does not
-exist yet, so the tooling cannot be compiled out.
+The tooling is behind `CONFIG_REDIS_MIGRATION` (Requirement 16.1), off by
+default until the migration path tests pass. With it on, `redis_gateway_node`
+accepts `KYTHIRA.RDB`, `KYTHIRA.MIGRATE`, `REPLICAOF`/`SLAVEOF`, `SYNC`,
+`PSYNC` and `REPLCONF`, runs job workers and takes the `migration` role,
+and `kythira-redis-migrate` is built beside it. Off, those commands answer
+as unknown (they still appear in `COMMAND`, whose table is the same in
+every build), `KYTHIRA_REDIS_ROLES=migration` stops the node at start, and
+the tool is not built; `ROLE` and `WAIT` answer either way. It needs no
+other dependency: the RDB codec, LZF and CRC64 are in-tree. The CI
+configurations that test the tooling (`configs/ci_full_defconfig`,
+`ci_dynamodb_defconfig`, `nightly_defconfig`) turn it on, and so does the
+image the container scenarios use (`redis_gateway_node_snapshot`).
