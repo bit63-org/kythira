@@ -53,6 +53,16 @@ def main():
                 username=os.environ.get("KYTHIRA_CM_USER"),
                 password=os.environ.get("KYTHIRA_CM_PASSWORD"),
                 retry=Retry(ExponentialBackoff(cap=1.0, base=0.05), 20),
+                # Keep refreshing the topology through the seed names.
+                # By default redis-py swaps its startup nodes for the IPs
+                # of the nodes CLUSTER SLOTS listed at the last refresh;
+                # while the member owns every slot that is the member's
+                # gateway alone. Rootless Podman gives a killed and
+                # restarted container a new IP, so once that gateway dies
+                # no startup node is reachable again and every later
+                # command and the read-back fail with "Redis Cluster
+                # cannot be connected" (Docker keeps the IP, which hid it).
+                dynamic_startup_nodes=False,
                 socket_timeout=5,
                 socket_connect_timeout=5,
             )
