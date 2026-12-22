@@ -460,6 +460,7 @@ member deadline 1 s, lease 900 ms, resync window 15 min.
 | Torn write | restart | Suspect ranges absorb expected CRC mismatches; repaired from the leader | nothing | store crash tests |
 | No data replica holds every committed entry | election cannot succeed | Group refuses I/O; volume `impaired`, I/O suspended; `EnableVolumeIO` resumes from the most complete replica, recording possible loss | I/O errors after 30 s until an operator acts | sim `no_up_to_date_replica` |
 | Latent bad block | read CRC, scrub | Repaired from a peer; unrepairable → `checksum_unrepairable`, replica replaced (follower) or leadership moved (leader) | nothing, or an error on that read | sim `bit_rot`, `scrub_mends` |
+| Two overlapping faults on the data replicas (impaired) | reconcile | A block no copy can vouch for (each suspect: a truncated in-place write, a restart that could not check it) is recorded lost after `unrepairable_after` and reported as `checksum_unrepairable` | an error on reads of that block | sim `two_leaders_cut_off_in_turn` |
 | Drive full under overcommit | block store | `no_space` for writes that need space; volume `warning`; controller moves groups off | I/O error on those writes only | sim `overcommit_full` |
 | Raft log device full | log append | Treated as a store failure for that replica | pause ≤ 3 s | sim `log_full` |
 | Clock jump on a leader | monotonic clocks | Leases use monotonic time; wall-clock jumps change nothing; drift beyond the bound is a configuration error the self-test checks | nothing | sim `clock_drift_bound` |
