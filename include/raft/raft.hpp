@@ -1344,6 +1344,18 @@ private:
     // reaches this node in a LATER term, and is the target, proves the
     // transfer's goal was met even if TimeoutNow never went out.
     term_id_type _transfer_term{};
+    // Once the target accepts TimeoutNow the transfer is settled, but the
+    // target campaigns only on its next tick. Commands accepted in that gap
+    // put entries in this log that the target lacks, so every voter that has
+    // them refuses the target as "not up to date" (§5.4.1) and the handover
+    // quietly fails while the caller was told it worked. The command block
+    // therefore outlives the transfer, in the term this node led, until the
+    // caller's transfer deadline (at least election_timeout_max from the
+    // acceptance): the budget the caller gave the whole handover, election
+    // included. If the target never wins (it died), this leader resumes
+    // taking commands then, as it would after a refused transfer.
+    term_id_type _handed_over_term{};
+    std::chrono::steady_clock::time_point _handed_over_until{};
 
     // ========================================================================
     // Server addition with learner catch-up (dissertation §4.2.1, Req 9.4)
@@ -3734,10 +3746,14 @@ auto node<Types>::submit_command(const std::vector<std::byte>& command,
     // match index to reach this leader's last log index, and every command
     // accepted here moves that target further away. Without the block, a
     // steadily-written shard can never transfer at all.
-    if (_transfer_target.has_value()) {
+    // The block also covers the gap after an accepted TimeoutNow; see
+    // _handed_over_until.
+    if (_transfer_target.has_value() || (_handed_over_term == _current_term &&
+                                         std::chrono::steady_clock::now() < _handed_over_until)) {
         _logger.debug("Rejected command submission: leadership transfer in flight",
                       {{"node_id", node_id_to_string(_node_id)},
-                       {"target", node_id_to_string(*_transfer_target)}});
+                       {"target", _transfer_target ? node_id_to_string(*_transfer_target)
+                                                   : std::string{"(handed over)"}}});
         _metrics.set_metric_name("command_rejected");
         _metrics.add_dimension("node_id", node_id_to_string(_node_id));
         _metrics.add_dimension("reason", "leadership_transfer");
@@ -4367,6 +4383,10 @@ template<raft_types Types> auto node<Types>::drive_leader_transfer() -> void {
                 _logger.info("TimeoutNow accepted; target is campaigning",
                              {{"node_id", node_id_to_string(_node_id)},
                               {"target", node_id_to_string(target)}});
+                _handed_over_term = _transfer_term;
+                _handed_over_until =
+                    std::max(_transfer_deadline,
+                             std::chrono::steady_clock::now() + _config.election_timeout_max());
                 auto settle = finish_leader_transfer(nullptr);
                 inner.unlock();
                 settle();
@@ -8930,6 +8950,7 @@ auto node<Types>::become_leader() -> void {
     _state = kythira::server_state::leader;
     _lease_ack_sent.clear();
     _lease_forfeited = false;
+    _handed_over_until = {};
     if (_leadership_history.size() == leadership_history_capacity) {
         _leadership_history.pop_front();
     }
