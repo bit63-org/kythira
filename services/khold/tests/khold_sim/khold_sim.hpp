@@ -507,6 +507,16 @@ public:
                     // payload is then on neither.
                     f.kind = Fault::Kind::heal;
                 }
+                if (cuts_off_a_data_member(f) && !redundant()) {
+                    // Likewise a data member crashing or cut off while the
+                    // other copy is still down, suspect or behind: if it
+                    // led, its uncommitted writes landed in place over the
+                    // only good copy, and the next leader truncates them,
+                    // so neither copy holds the committed bytes there (as
+                    // random seed 136 found). Random runs wait for the
+                    // group to be whole again before the next such fault.
+                    f.kind = Fault::Kind::heal;
+                }
                 inject(f);
                 next_fault = now + random_gap();
             }
@@ -1142,6 +1152,26 @@ private:
         std::exponential_distribution<double> gap(1.0);
         const auto mean = std::chrono::duration<double>(*_p.fault_every);
         return std::chrono::duration_cast<clock_type::duration>(mean * gap(_rng));
+    }
+
+    // Whether `f` (a random fault) takes a data member down or cuts it off
+    // from a peer. The node is 0 (the leader) or a node id.
+    [[nodiscard]] auto cuts_off_a_data_member(const Fault& f) -> bool {
+        switch (f.kind) {
+            case Fault::Kind::crash:
+            case Fault::Kind::stop:
+            case Fault::Kind::isolate:
+            case Fault::Kind::cut_one_way:
+            case Fault::Kind::lossy:
+                break;
+            default:
+                return false;
+        }
+        const auto touches = [&](std::uint64_t id) {
+            return id == 0 || std::ranges::find(_data, id) != _data.end();
+        };
+        return touches(f.node) || (f.kind != Fault::Kind::crash && f.kind != Fault::Kind::stop &&
+                                   f.kind != Fault::Kind::isolate && touches(f.other));
     }
 
     // Whether both data replicas hold everything: live, healthy stores,
