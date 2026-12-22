@@ -496,6 +496,7 @@ public:
             }
         }
         std::vector<BlockRange> ranges;
+        std::map<std::uint64_t, std::uint32_t> unverified;
         std::vector<std::byte> block(_block_size);
         std::array<std::uint32_t, 1> crc{};
         for (const auto& [lba, want] : expect) {
@@ -503,6 +504,11 @@ public:
             if (want) {
                 auto bad = _store->read(lba, block, crc);
                 good = bad && bad->empty() && ak::crc32c::of(block) == *want;
+                if (bad && !bad->empty()) {
+                    // It would not read (a read error now, or a torn
+                    // block): check it again once it reads clean.
+                    unverified[lba] = *want;
+                }
             }
             if (!good) {
                 block_store_format::add_range(ranges, {lba, 1},
@@ -516,6 +522,7 @@ public:
         for (const auto& r : ranges) {
             forget_unreadable(r);
         }
+        _unverified.merge(unverified);
         if (!ranges.empty() && !_store->add_suspect(ranges)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
         }
@@ -682,6 +689,19 @@ private:
         if (_store) {
             _store->forget_unreadable(r);
         }
+        _unverified.erase(_unverified.lower_bound(r.lba), _unverified.lower_bound(r.end()));
+    }
+
+    // Whether this member can vouch for suspect block `lba`, whose content
+    // is `block`: it is suspect only because it would not read, or a
+    // restart could not read it and it now holds the data its newest
+    // entry then gave it (see recover_suspect).
+    [[nodiscard]] auto vouched(std::uint64_t lba, std::span<const std::byte> block) const -> bool {
+        if (only_unreadable({lba, 1}, {lba, 1})) {
+            return true;
+        }
+        const auto it = _unverified.find(lba);
+        return it != _unverified.end() && ak::crc32c::of(block) == it->second;
     }
 
 public:
@@ -1164,30 +1184,27 @@ public:
         if (!bad->empty()) {
             return {std::nullopt, true};
         }
-        for (const auto& s : _store->suspect()) {
-            if (overlaps(s, r) && !only_unreadable(s, r)) {
+        for (std::uint64_t i = 0; i < r.blocks; ++i) {
+            const auto block = std::span{c.payload}.subspan(
+                static_cast<std::size_t>(i) * _block_size, _block_size);
+            if (is_suspect(r.lba + i) && !vouched(r.lba + i, block)) {
                 return {};
             }
-        }
-        for (std::uint64_t i = 0; i < r.blocks; ++i) {
-            c.crcs[i] = ak::crc32c::of(std::span{c.payload}.subspan(
-                static_cast<std::size_t>(i) * _block_size, _block_size));
+            c.crcs[i] = ak::crc32c::of(block);
         }
         return {std::move(c), false};
     }
 
     // On a leader, for its own suspect blocks: a reconcile command carrying
     // them if every one is suspect only because it would not read
-    // (mark_unreadable) and now reads back clean. A block suspect for any
-    // other reason (a crash, a truncated entry) may be stale and needs a
-    // peer. Nothing while an unapplied entry overlaps the range: its
+    // (mark_unreadable) and now reads back clean, or is one a restart
+    // could not read that now holds its newest entry's data (vouched()).
+    // A block suspect for any other reason (a crash, a truncated entry)
+    // may be stale and needs a peer. Nothing while an unapplied entry overlaps the range: its
     // content is still moving.
     [[nodiscard]] auto reread(BlockRange r) const -> std::optional<GroupCommand> {
         const std::lock_guard lock{_mu};
         if (!_store || r.blocks == 0 || r.blocks > GroupCommand::max_blocks) {
-            return std::nullopt;
-        }
-        if (!only_unreadable(r, r)) {
             return std::nullopt;
         }
         for (const auto& [_, p] : _pending) {
@@ -1206,8 +1223,12 @@ public:
             return std::nullopt;
         }
         for (std::uint64_t i = 0; i < r.blocks; ++i) {
-            c.crcs[i] = ak::crc32c::of(std::span{c.payload}.subspan(
-                static_cast<std::size_t>(i) * _block_size, _block_size));
+            const auto block = std::span{c.payload}.subspan(
+                static_cast<std::size_t>(i) * _block_size, _block_size);
+            if (!vouched(r.lba + i, block)) {
+                return std::nullopt;
+            }
+            c.crcs[i] = ak::crc32c::of(block);
         }
         return c;
     }
@@ -1391,6 +1412,11 @@ private:
         return {};
     }
 
+    [[nodiscard]] auto is_suspect(std::uint64_t lba) const -> bool {
+        return std::ranges::any_of(
+            _store->suspect(), [&](const BlockRange& s) { return s.lba <= lba && lba < s.end(); });
+    }
+
     // Whether every block of `s` within `r` is suspect only as unreadable.
     [[nodiscard]] auto only_unreadable(const BlockRange& s, const BlockRange& r) const -> bool {
         const auto from = std::max(s.lba, r.lba);
@@ -1508,6 +1534,9 @@ private:
     std::vector<BlockRange> _remote_suspect;
     std::vector<BlockRange> _remote_todo;  // reported, not yet reconciled
     std::vector<BlockRange> _reconciling;
+    // Blocks a restart could not read, with the CRC their newest entry
+    // gave them then (recover_suspect); in memory, rebuilt each restart.
+    std::map<std::uint64_t, std::uint32_t> _unverified;
     std::optional<proto::VolumeLayout> _layout;
     std::vector<std::byte> _layout_frame;
     std::optional<ColumnGeometry> _geometry;
