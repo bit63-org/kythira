@@ -313,6 +313,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -892,6 +895,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -1105,6 +1111,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -1371,6 +1380,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -1694,6 +1706,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -1979,6 +1994,9 @@ jobs:
               exit 1
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           # The package starts the daemon on install; make sure, and fail here
@@ -2231,6 +2249,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -2505,6 +2526,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -2789,6 +2813,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -3020,6 +3047,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed or timed out (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -3457,6 +3487,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -3853,6 +3886,9 @@ jobs:
               exit 0
             fi
             echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::apt-get install failed after 3 attempts" >&2
@@ -4281,6 +4317,9 @@ jobs:
               exit 0
             fi
             echo "::warning::Packer/shellcheck install failed or timed out (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::Packer/shellcheck install failed after 3 attempts" >&2
@@ -4525,6 +4564,9 @@ jobs:
               exit 0
             fi
             echo "::warning::doxygen install failed or timed out (attempt ${attempt}/3), retrying in 30s..."
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 30
           done
           echo "::error::doxygen install failed after 3 attempts" >&2
