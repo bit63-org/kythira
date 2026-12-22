@@ -271,6 +271,54 @@ BOOST_AUTO_TEST_CASE(property_remove_server_commits_final_configuration,
     BOOST_CHECK(after.resolved);
 }
 
+BOOST_AUTO_TEST_CASE(property_remove_server_stops_replicating_to_the_removed_server,
+                     *boost::unit_test::timeout(90)) {
+    // Requirement 29.4: once C_new commits, the leader no longer replicates
+    // to the server it removed. Until C_new applies, the leader's
+    // configuration is still C_old,new, so the removed server's own
+    // acknowledgement can be the one that completes C_old's majority. Here
+    // it is made so: {1, 2, 3, 4} drops 4 with node 3 cut off and node 4's
+    // replies slower than node 2's, so C_new ({1, 2, 3}) has its majority
+    // from node 2 but C_old (3 of 4) only once node 4 answers.
+    // That reply's handler applied C_new, which dropped node 4 from the
+    // leader's peers, and then read its next index back with operator[],
+    // putting node 4 back with next index 0. The leader then sent it an
+    // InstallSnapshot ("No snapshot available to send" on every tick here)
+    // or AppendEntries for the rest of the term, and a removed KMS member
+    // that restarted got a catalog replica no evacuation had added
+    // (kms_node_migration_test, the_data_role_moves_to_data_nodes_and_back).
+    BOOST_TEST_MESSAGE("Property 93.6b: Remove server stops replicating to the removed server");
+    cluster c;
+    c.spare();
+    outcome added;
+    watch(c.leader().add_server(4), added);
+    BOOST_REQUIRE(c.pump([&] { return added.done(); }, 10000ms));
+    BOOST_REQUIRE(added.resolved);
+
+    c.isolate(3);
+    c.slow(4, 1, 40ms);
+    outcome removed;
+    watch(c.leader().remove_server(4), removed);
+    BOOST_REQUIRE(c.pump([&] { return removed.done(); }, 10000ms));
+    BOOST_REQUIRE_MESSAGE(removed.resolved, removed.message());
+    BOOST_REQUIRE(c.pump([&] {
+        const auto v = c.leader().current_membership();
+        return !v.joint && v.voters == std::vector<std::uint64_t>{1, 2, 3};
+    }));
+
+    // Long enough for several heartbeat rounds and for node 4's delayed
+    // replies to land.
+    c.pump_for(600ms);
+    const auto snapshot_targets =
+        c.logs(1).field_values("Sending InstallSnapshot to follower", "target");
+    BOOST_CHECK(std::find(snapshot_targets.begin(), snapshot_targets.end(), "4") ==
+                snapshot_targets.end());
+    BOOST_CHECK_EQUAL(c.logs(1).count("No snapshot available to send"), 0u);
+    const auto appends_before = c.logs(4).count("Received AppendEntries RPC");
+    c.pump_for(300ms);
+    BOOST_CHECK_EQUAL(c.logs(4).count("Received AppendEntries RPC"), appends_before);
+}
+
 BOOST_AUTO_TEST_CASE(property_remove_server_leader_steps_down, *boost::unit_test::timeout(90)) {
     // Requirement 9.5: a leader that removes itself steps down once C_new
     // commits, and the remaining voters elect a leader among themselves.
