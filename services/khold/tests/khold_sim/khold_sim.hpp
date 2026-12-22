@@ -1101,8 +1101,14 @@ private:
             if (o.write) {
                 for (std::uint32_t b = 0; b < o.blocks; ++b) {
                     _acked_blocks.insert(o.lba + b);
-                    // Rewritten: no longer lost wherever it rotted.
-                    _lost_expected.erase(o.lba + b);
+                    // Rewritten: no longer lost wherever it rotted, if the
+                    // write began after the rot. One already in flight may
+                    // have reached every store first, and the rot then
+                    // spoiled its bytes too: the block stays lost.
+                    const auto rot = _lost_expected.find(o.lba + b);
+                    if (rot != _lost_expected.end() && o.invoked > rot->second) {
+                        _lost_expected.erase(rot);
+                    }
                 }
             }
         }
@@ -1116,7 +1122,8 @@ private:
         return it != set.end() && *it < lba + blocks;
     }
     [[nodiscard]] auto touches_lost(std::uint64_t lba, std::uint32_t blocks) const -> bool {
-        return touches(_lost_expected, lba, blocks);
+        const auto it = _lost_expected.lower_bound(lba);
+        return it != _lost_expected.end() && it->first < lba + blocks;
     }
 
     auto tick_guests() -> void {
@@ -1425,7 +1432,7 @@ private:
                 }
                 _rotted.insert(*lba);
                 if (f.everywhere) {
-                    _lost_expected.insert(*lba);
+                    _lost_expected.insert_or_assign(*lba, clock_type::now());
                     for (const auto d : _data) {
                         rot(d, *lba);
                     }
@@ -2232,9 +2239,10 @@ private:
     std::uint64_t _fence_epoch{0};
     std::set<std::uint64_t> _late;  // the dead compute server's late writes
     std::array<kh::ScrubScheduler, krg::max_members> _scrub{};
-    std::set<std::uint64_t> _acked_blocks;   // blocks some acknowledged write covers
-    std::set<std::uint64_t> _rotted;         // blocks bit_rot changed somewhere
-    std::set<std::uint64_t> _lost_expected;  // ... on every data replica
+    std::set<std::uint64_t> _acked_blocks;  // blocks some acknowledged write covers
+    std::set<std::uint64_t> _rotted;        // blocks bit_rot changed somewhere
+    // ... on every data replica, with when it rotted
+    std::map<std::uint64_t, clock_type::time_point> _lost_expected;
     Outcome _out;
 };
 
