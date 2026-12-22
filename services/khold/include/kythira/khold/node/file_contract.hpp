@@ -15,7 +15,9 @@
 //                 it must name this server and the file's volume; then only
 //                 an epoch newer than the last one taken for that volume is
 //                 handed out. Refusals are counted and the file is tried
-//                 again only once it changes.
+//                 again only once it changes: its stamp (mtime, device,
+//                 inode, size) differs, or, while its mtime is too recent
+//                 to tell a same-tick replacement apart, its bytes do.
 //   ReportOutbox  writes encoded proto::Report frames to report_dir, each
 //                 through a temporary name not ending in .rpt and a rename
 //                 to <20-digit counter>.rpt, so name order is write order;
@@ -29,8 +31,11 @@
 
 #include <kythira/khold/khold_proto.hpp>
 
+#include <raft/file_stamp.hpp>
+
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -84,16 +89,28 @@ public:
         }
         std::ranges::sort(files);
         for (const auto& p : files) {
-            const auto stamp = file_stamp(p);
+            const auto stamp = kythira::file_stamp_of(p.string());
             if (!stamp) {
                 continue;  // gone between the listing and now
             }
-            auto& seen = _seen[p.filename().string()];
-            if (seen == *stamp) {
+            const auto [it, first] = _seen.try_emplace(p.filename().string());
+            auto& seen = it->second;
+            if (!first && seen.stamp == *stamp && !seen.racy) {
                 continue;
             }
-            seen = *stamp;
-            if (auto l = take(p)) {
+            auto bytes = read(p);
+            const bool unchanged = !first && seen.stamp == *stamp && bytes == seen.bytes;
+            seen.stamp = *stamp;
+            seen.racy = racy(*stamp);
+            if (unchanged) {
+                continue;
+            }
+            seen.bytes = bytes;
+            if (!bytes) {
+                ++_stats.unreadable;
+                continue;
+            }
+            if (auto l = take(p, std::move(*bytes))) {
                 out.push_back(std::move(*l));
             }
         }
@@ -115,31 +132,42 @@ public:
     [[nodiscard]] auto stats() const -> const LayoutInboxStats& { return _stats; }
 
 private:
-    using Stamp = std::pair<std::filesystem::file_time_type, std::uintmax_t>;
+    // A file as last read. Where timestamps advance once per kernel tick,
+    // ak-khold's next rename can land in the same tick with a frame of the
+    // same size (a new epoch usually is) and the inode just freed, so the
+    // stamp alone does not change. While the mtime is within racy_window of
+    // the read, the file is read again each scan and its bytes compared,
+    // as git does for "racily clean" index entries.
+    struct Seen {
+        kythira::file_stamp stamp;
+        std::optional<std::vector<std::byte>> bytes;
+        bool racy{false};
+    };
 
-    [[nodiscard]] static auto file_stamp(const std::filesystem::path& p) -> std::optional<Stamp> {
-        std::error_code ec;
-        const auto t = std::filesystem::last_write_time(p, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-        const auto n = std::filesystem::file_size(p, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-        return Stamp{t, n};
+    static constexpr std::chrono::seconds racy_window{2};
+
+    [[nodiscard]] static auto racy(const kythira::file_stamp& s) -> bool {
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+        return now - s.mtime_ns < std::chrono::nanoseconds{racy_window}.count();
     }
 
-    [[nodiscard]] auto take(const std::filesystem::path& p) -> std::optional<Layout> {
+    [[nodiscard]] static auto read(const std::filesystem::path& p)
+        -> std::optional<std::vector<std::byte>> {
         std::ifstream in{p, std::ios::binary};
         if (!in) {
-            ++_stats.unreadable;
             return std::nullopt;
         }
         const std::string raw{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
         std::vector<std::byte> frame(raw.size());
         std::ranges::transform(raw, frame.begin(),
                                [](char c) { return static_cast<std::byte>(c); });
+        return frame;
+    }
+
+    [[nodiscard]] auto take(const std::filesystem::path& p, std::vector<std::byte> frame)
+        -> std::optional<Layout> {
         auto l = proto::decode_volume_layout(frame);
         if (!l) {
             ++_stats.bad_frame;
@@ -171,7 +199,7 @@ private:
     std::filesystem::path _dir;
     std::uint64_t _server_id;
     const KeyRing* _keys;
-    std::map<std::string, Stamp> _seen;
+    std::map<std::string, Seen> _seen;
     std::map<std::uint64_t, Layout> _newest;
     LayoutInboxStats _stats;
 };

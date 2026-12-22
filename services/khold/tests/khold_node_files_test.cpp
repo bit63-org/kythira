@@ -111,6 +111,45 @@ BOOST_AUTO_TEST_CASE(keys_parse_and_verify, *boost::unit_test::timeout(30)) {
     BOOST_CHECK(!ring.verify_layout(*other.sign_layout(layout(1)), *decoded));
 }
 
+// Main's Build & Test (g++-14, x64) on the bit63 runner failed the case
+// below at "an older epoch is refused": the rewrite landed in the same
+// timestamp tick as the one before, with the same size, so the old
+// (mtime, size) stamp said nothing changed. Here the replacement keeps the
+// inode and the mtime outright, which only the bytes can tell apart.
+BOOST_AUTO_TEST_CASE(the_inbox_sees_a_same_tick_same_size_replacement,
+                     *boost::unit_test::timeout(30)) {
+    TempDir d;
+    const kn::KeySigner signer{seed(3)};
+    kn::KeyRing ring;
+    BOOST_REQUIRE(ring.add(khold_test::key_id, signer.public_key()));
+    kn::LayoutInbox inbox{d.path, 1, ring};
+    const auto name = d.path / kn::layout_file_name(khold_test::volume_id);
+    const auto in_place = [&](const std::vector<std::byte>& bytes) {
+        const auto before = fs::last_write_time(name);
+        {
+            std::ofstream out{name, std::ios::binary | std::ios::trunc};
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        fs::last_write_time(name, before);
+    };
+
+    write(name, *signer.sign_layout(layout(2)));
+    BOOST_REQUIRE_EQUAL(inbox.scan().size(), 1U);
+    const auto newer = *signer.sign_layout(layout(3));
+    BOOST_REQUIRE_EQUAL(newer.size(), signer.sign_layout(layout(2))->size());
+    in_place(newer);
+    auto got = inbox.scan();
+    BOOST_REQUIRE_EQUAL(got.size(), 1U);
+    BOOST_CHECK_EQUAL(got[0].layout.epoch, 3U);
+    // Re-reading an unchanged racy file counts nothing.
+    BOOST_CHECK(inbox.scan().empty());
+    BOOST_CHECK_EQUAL(inbox.stats().stale, 0U);
+    in_place(*signer.sign_layout(layout(1)));
+    BOOST_CHECK(inbox.scan().empty());
+    BOOST_CHECK_EQUAL(inbox.stats().stale, 1U);
+}
+
 BOOST_AUTO_TEST_CASE(the_inbox_takes_only_new_verified_layouts_for_this_server,
                      *boost::unit_test::timeout(30)) {
     TempDir d;
