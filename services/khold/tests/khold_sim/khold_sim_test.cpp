@@ -219,6 +219,36 @@ BOOST_AUTO_TEST_CASE(leader_eio_read_around_a_crash, *boost::unit_test::timeout(
     BOOST_CHECK_GT(out.repairing, 0U);
 }
 
+BOOST_AUTO_TEST_CASE(two_leaders_cut_off_in_turn, *boost::unit_test::timeout(180)) {
+    // Random seed 136's faults, an impaired case: the first leader is cut
+    // off and crashes, so its in-place writes are truncated, and before the
+    // second leader has rewritten them it is cut off in turn, writing in
+    // place over the only good copy, which the next leader truncates too.
+    // No copy can be vouched for there: after `unrepairable_after` the
+    // leader records those blocks lost and reports checksum_unrepairable,
+    // reads of them fail with io_error, and the group quiesces instead of
+    // answering `repairing` for good.
+    auto p = quiet(first_named_seed + 33);
+    p.impaired = true;
+    p.schedule = {at(125ms, {.kind = K::lossy, .node = 3, .other = 1}),
+                  at(155ms, {.kind = K::heal}),
+                  at(266ms, {.kind = K::isolate, .node = 1}),
+                  at(499ms, {.kind = K::split, .node = 3}),
+                  at(569ms, {.kind = K::eio_read, .node = 1}),
+                  at(913ms, {.kind = K::crash, .node = 1}),
+                  at(1118ms, {.kind = K::isolate, .node = 2}),
+                  at(1133ms, {.kind = K::crash, .node = 3, .power_loss = true}),
+                  at(1208ms, {.kind = K::eio_read, .node = 2}),
+                  at(1264ms, {.kind = K::heal}),
+                  at(1483ms, {.kind = K::isolate, .node = 2})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.acked_writes, 20U);
+    BOOST_TEST_MESSAGE("two_leaders_cut_off_in_turn: " << out.impaired_lost << " blocks lost, "
+                                                       << out.unrepairable
+                                                       << " unrepairable reports");
+}
+
 BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     // The data follower's store fails: it stops acknowledging, the leader
     // records it lagging after the member deadline, and writes go on.

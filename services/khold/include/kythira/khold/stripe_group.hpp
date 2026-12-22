@@ -1154,14 +1154,16 @@ public:
 
     // copy_out, saying why nothing came: `corrupt` when this member's
     // copy reads bad (an EIO, a CRC mismatch, or a block recorded lost),
-    // as opposed to a range it cannot vouch for yet (suspect).
+    // `suspect` when it reads clean but this member cannot vouch for it
+    // (a truncated entry, a restart it could not check).
     struct PeerCopyResult {
         PeerCopyResult() = default;
         // NOLINTNEXTLINE(google-explicit-constructor): a plain copy converts
-        PeerCopyResult(std::optional<GroupCommand> c, bool bad = false)
-            : command{std::move(c)}, corrupt{bad} {}
+        PeerCopyResult(std::optional<GroupCommand> c, bool bad = false, bool unvouched = false)
+            : command{std::move(c)}, corrupt{bad}, suspect{unvouched} {}
         std::optional<GroupCommand> command;
         bool corrupt{false};
+        bool suspect{false};
     };
     [[nodiscard]] auto copy_out_checked(BlockRange r) const -> PeerCopyResult {
         const std::lock_guard lock{_mu};
@@ -1188,7 +1190,7 @@ public:
             const auto block = std::span{c.payload}.subspan(
                 static_cast<std::size_t>(i) * _block_size, _block_size);
             if (is_suspect(r.lba + i) && !vouched(r.lba + i, block)) {
-                return {};
+                return {std::nullopt, false, true};
             }
             c.crcs[i] = ak::crc32c::of(block);
         }

@@ -83,6 +83,7 @@ enum class CopyStatus : std::uint8_t {
     copied = 0,     // the command follows
     not_ready = 1,  // other term, behind, or no replica: ask again later
     corrupt = 2,    // this member's copy reads bad
+    suspect = 3,    // this member cannot vouch for its copy either
 };
 struct CopyAnswer {
     CopyStatus status{CopyStatus::not_ready};
@@ -210,9 +211,13 @@ inline constexpr std::size_t max_suspect_ranges = 4096;
     std::vector<std::byte> out;
     ak::wire::Writer w{out};
     const bool with = a.status == CopyStatus::copied && a.command;
-    w.u8(static_cast<std::uint8_t>(
-        with ? CopyStatus::copied
-             : (a.status == CopyStatus::corrupt ? CopyStatus::corrupt : CopyStatus::not_ready)));
+    auto status = CopyStatus::not_ready;
+    if (with) {
+        status = CopyStatus::copied;
+    } else if (a.status == CopyStatus::corrupt || a.status == CopyStatus::suspect) {
+        status = a.status;
+    }
+    w.u8(static_cast<std::uint8_t>(status));
     if (with) {
         w.bytes(encode_command(*a.command));
     }
@@ -224,7 +229,7 @@ inline constexpr std::size_t max_suspect_ranges = 4096;
     -> std::optional<CopyAnswer> {
     ak::wire::Reader r{bytes};
     const auto status = r.u8();
-    if (!status || *status > static_cast<std::uint8_t>(CopyStatus::corrupt)) {
+    if (!status || *status > static_cast<std::uint8_t>(CopyStatus::suspect)) {
         return std::nullopt;
     }
     CopyAnswer a;

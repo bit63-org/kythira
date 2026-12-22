@@ -467,6 +467,13 @@ BOOST_AUTO_TEST_CASE(peer_wire_round_trips) {
     const auto nr = kn::decode_copy_answer(kn::encode(kn::CopyAnswer{}), bs);
     BOOST_REQUIRE(nr.has_value());
     BOOST_TEST((nr->status == kn::CopyStatus::not_ready));
+    for (const auto st : {kn::CopyStatus::corrupt, kn::CopyStatus::suspect}) {
+        const auto back = kn::decode_copy_answer(kn::encode(kn::CopyAnswer{st, std::nullopt}), bs);
+        BOOST_REQUIRE(back.has_value());
+        BOOST_TEST((back->status == st));
+    }
+    const std::array<std::byte, 1> unknown{std::byte{4}};
+    BOOST_TEST(!kn::decode_copy_answer(unknown, bs).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(members_found_the_group_from_layouts_and_serve_writes) {

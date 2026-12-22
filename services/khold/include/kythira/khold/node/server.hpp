@@ -1091,7 +1091,8 @@ private:
 
     // RaftLocalGroup's PeerCopy: every other data member is asked at once;
     // the first copy wins, `corrupt` only if every one that answered says
-    // its copy reads bad.
+    // its copy reads bad, `suspect` if every one answered and none can
+    // vouch for its copy (bad or suspect, at least one suspect).
     auto peer_copy(std::uint64_t id, BlockRange r, std::function<void(PeerCopyResult)> done)
         -> void {
         const auto peers = data_peers(id);
@@ -1106,6 +1107,8 @@ private:
             std::size_t waiting{0};
             bool answered{false};
             bool all_corrupt{true};
+            bool all_unvouched{true};
+            bool any_suspect{false};
             bool finished{false};
             std::function<void(PeerCopyResult)> done;
         };
@@ -1141,10 +1144,17 @@ private:
                             }
                             gather->all_corrupt =
                                 gather->all_corrupt && (a && a->status == CopyStatus::corrupt);
+                            gather->all_unvouched =
+                                gather->all_unvouched && (a && (a->status == CopyStatus::corrupt ||
+                                                                a->status == CopyStatus::suspect));
+                            gather->any_suspect =
+                                gather->any_suspect || (a && a->status == CopyStatus::suspect);
                             if (gather->waiting == 0) {
                                 gather->finished = true;
-                                result = PeerCopyResult{std::nullopt,
-                                                        gather->answered && gather->all_corrupt};
+                                const bool corrupt = gather->answered && gather->all_corrupt;
+                                result = PeerCopyResult{
+                                    std::nullopt, corrupt,
+                                    !corrupt && gather->all_unvouched && gather->any_suspect};
                                 fire = std::move(gather->done);
                             }
                         }
@@ -1233,6 +1243,8 @@ private:
                 bump(&ServerStats::copies_served);
             } else if (c.corrupt) {
                 a.status = CopyStatus::corrupt;
+            } else if (c.suspect) {
+                a.status = CopyStatus::suspect;
             }
             w.done(encode(a));
             return true;

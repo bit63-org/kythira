@@ -358,6 +358,10 @@ struct Params {
     std::size_t guests{4};
     std::uint64_t blocks{64};  // the volume: four stripe units
     double write_ratio{0.6};
+    // Named impaired cases (two overlapping faults on the data replicas):
+    // khold may record blocks lost that no copy can vouch for, so a read
+    // there may fail with io_error.
+    bool impaired{false};
     clock_type::duration op_deadline{2s};
     clock_type::duration attempt_timeout{400ms};
     // Random faults: one every `fault_every` on average; none when empty.
@@ -399,13 +403,14 @@ struct Outcome {
     std::vector<std::uint64_t> fault_nodes;
     // The data members at the end (a `replace` puts the spare in).
     std::vector<std::uint64_t> data;
-    std::size_t stale_epochs{0};  // parts answered stale_epoch
-    std::size_t no_space{0};      // writes refused with no_space
-    std::size_t scrub_found{0};   // bad blocks scrubbing found
-    std::size_t io_errors{0};     // reads answered io_error (lost blocks)
-    std::size_t unrepairable{0};  // checksum_unrepairable reports
-    std::size_t via_gateway{0};   // ops a guest completed through the gateway node
-    std::uint64_t forwarded{0};   // parts the gateway node forwarded
+    std::size_t stale_epochs{0};   // parts answered stale_epoch
+    std::size_t no_space{0};       // writes refused with no_space
+    std::size_t scrub_found{0};    // bad blocks scrubbing found
+    std::size_t impaired_lost{0};  // blocks khold recorded lost (impaired cases)
+    std::size_t io_errors{0};      // reads answered io_error (lost blocks)
+    std::size_t unrepairable{0};   // checksum_unrepairable reports
+    std::size_t via_gateway{0};    // ops a guest completed through the gateway node
+    std::uint64_t forwarded{0};    // parts the gateway node forwarded
     // Ops completed while the controller was down or cut from a member,
     // and the controller actions that waited for it.
     std::size_t ops_without_controller{0};
@@ -513,8 +518,10 @@ public:
                     // led, its uncommitted writes landed in place over the
                     // only good copy, and the next leader truncates them,
                     // so neither copy holds the committed bytes there (as
-                    // random seed 136 found). Random runs wait for the
-                    // group to be whole again before the next such fault.
+                    // random seed 136 found) and khold records them lost
+                    // (named case two_leaders_cut_off_in_turn). Random runs
+                    // wait for the group to be whole again before the next
+                    // such fault.
                     f.kind = Fault::Kind::heal;
                 }
                 inject(f);
@@ -804,6 +811,8 @@ private:
     // reads bad.
     auto peer_copy(std::uint64_t id, kh::BlockRange r) -> kh::PeerCopyResult {
         bool every_copy_bad = true;
+        bool every_copy_unvouched = true;
+        bool any_suspect = false;
         bool asked = false;
         for (const auto peer : _data) {
             if (peer == id) {
@@ -813,6 +822,7 @@ private:
                                _cluster.log_tail(peer) == _cluster.log_tail(id);
             if (!ready) {
                 every_copy_bad = false;
+                every_copy_unvouched = false;
                 continue;
             }
             asked = true;
@@ -821,8 +831,11 @@ private:
                 return c;
             }
             every_copy_bad = every_copy_bad && c.corrupt;
+            every_copy_unvouched = every_copy_unvouched && (c.corrupt || c.suspect);
+            any_suspect = any_suspect || c.suspect;
         }
-        return {std::nullopt, asked && every_copy_bad};
+        const bool corrupt = asked && every_copy_bad;
+        return {std::nullopt, corrupt, !corrupt && asked && every_copy_unvouched && any_suspect};
     }
 
     // ── the initiator ─────────────────────────────────────────────────────
@@ -1056,7 +1069,7 @@ private:
             case proto::HoldV2Status::io_error:
                 // Requirement 8.4: a block no replica could mend fails the
                 // read, only where the world rotted every copy.
-                BOOST_REQUIRE_MESSAGE(!o.write && touches_lost(o.lba, o.blocks),
+                BOOST_REQUIRE_MESSAGE(!o.write && (touches_lost(o.lba, o.blocks) || _p.impaired),
                                       "op " << op << " failed with io_error");
                 ++_out.io_errors;
                 complete(gi, false);
@@ -2012,8 +2025,8 @@ private:
                 send(0);
                 drain(_p.op_deadline + 500ms);
                 BOOST_REQUIRE_MESSAGE(
-                    _ops.at(g.op).ok ||
-                        (g.last_status == proto::HoldV2Status::io_error && touches_lost(at, 4)),
+                    _ops.at(g.op).ok || (g.last_status == proto::HoldV2Status::io_error &&
+                                         (touches_lost(at, 4) || _p.impaired)),
                     "seed " << _p.seed << ": the final read at " << at << " failed; last status "
                             << (g.last_status ? static_cast<int>(*g.last_status) : -1)
                             << ", target " << g.target << ", leader "
@@ -2042,13 +2055,22 @@ private:
         auto ra = group(_data[0])->read(0, a, ca);
         auto rb = group(_data[1])->read(0, b, cb);
         BOOST_REQUIRE(ra.has_value() && rb.has_value());
-        // Only blocks rotted on every copy may read bad, on both alike.
-        BOOST_CHECK_MESSAGE(
-            *ra == *rb && std::ranges::all_of(
-                              *ra, [&](std::uint64_t b) { return _lost_expected.contains(b); }),
-            "seed " << _p.seed << ": bad blocks");
+        // Only blocks rotted on every copy may read bad, on both alike; in
+        // an impaired case also blocks khold recorded lost on both.
+        const auto lost_a = group(_data[0])->lost(*ra);
+        const auto lost_b = group(_data[1])->lost(*rb);
+        const auto may_be_bad = [&](std::uint64_t blk) {
+            return _lost_expected.contains(blk) ||
+                   (_p.impaired && std::ranges::find(lost_a, blk) != lost_a.end() &&
+                    std::ranges::find(lost_b, blk) != lost_b.end());
+        };
+        BOOST_CHECK_MESSAGE(*ra == *rb && std::ranges::all_of(*ra, may_be_bad),
+                            "seed " << _p.seed << ": bad blocks");
+        if (_p.impaired) {
+            _out.impaired_lost = lost_a.size();
+        }
         for (std::uint64_t blk = 0; blk < n; ++blk) {
-            if (_lost_expected.contains(blk)) {
+            if (may_be_bad(blk)) {
                 continue;
             }
             const auto x = std::span{a}.subspan(blk * bs, bs);

@@ -808,10 +808,13 @@ private:
                         } else if (c.command) {
                             s->_corrupt_since.erase(at);
                             s->submit_reconcile(round, *c.command);
-                        } else if (c.corrupt && s->unrepairable(at)) {
+                        } else if ((c.corrupt || c.suspect) && s->unrepairable(at)) {
+                            // No copy reads clean, or none can be vouched
+                            // for (this one needs a peer, the peers' are
+                            // suspect or bad): the block is lost.
                             s->submit_reconcile(round, StripeGroup::lost_command({at, 1}));
                         } else {
-                            if (!c.corrupt) {
+                            if (!c.corrupt && !c.suspect) {
                                 s->_corrupt_since.erase(at);
                             }
                             round->complete = false;
@@ -824,8 +827,9 @@ private:
         settle(round);
     }
 
-    // Every copy of block `at` reads bad: true once that has lasted
-    // `unrepairable_after`, reporting checksum_unrepairable then.
+    // No copy of block `at` reads clean, or none can be vouched for: true
+    // once that has lasted `unrepairable_after`, reporting
+    // checksum_unrepairable then.
     auto unrepairable(std::uint64_t at) -> bool {
         const auto now = clock::now();
         const auto [it, fresh] = _corrupt_since.try_emplace(at, now);
