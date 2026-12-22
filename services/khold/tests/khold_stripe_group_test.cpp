@@ -613,6 +613,48 @@ BOOST_AUTO_TEST_CASE(an_unreadable_block_settles_once_it_reads_clean,
 // copy afterwards, so a peer whose copy is suspect too (a snapshot
 // install, a truncated entry) no longer leaves both stuck. An unapplied
 // entry that may have rewritten such a block takes the reason away.
+// A restart that cannot read a block past the apply mark (a read error
+// at that moment) records it suspect, but checks it again later: once it
+// reads clean, holds the data its newest entry gave it, and that entry
+// applied, it settles from this copy (reread here, copy_out on a peer).
+BOOST_AUTO_TEST_CASE(a_block_a_restart_could_not_read_is_checked_again,
+                     *boost::unit_test::timeout(30)) {
+    Replica r;
+    std::map<std::uint64_t, std::vector<std::byte>> log;
+    auto first = kh::encode_command(write_cmd(30, 2, 61));
+    log[1] = r.group->on_append(1, first);
+    r.group->sync();
+    r.group->apply(first, 1);
+    r.group->sync();
+    // Entry 2 lands and syncs but is not applied before the restart.
+    const auto second = write_cmd(30, 2, 62);
+    log[2] = r.group->on_append(2, kh::encode_command(second));
+    r.group->sync();
+    r.restart(seed);
+    r.files.add_fault({"/data", kh::MemOp::read});
+    r.group->recover_suspect(log);
+    BOOST_CHECK(!r.group->suspect().empty());
+    r.files.clear_faults();
+
+    BOOST_CHECK(!r.group->reread({30, 1}).has_value());  // entry 2 still pending
+    r.group->apply(kh::encode_command(second), 2);
+    auto c = r.group->reread({30, 1});
+    BOOST_REQUIRE(c.has_value());
+    BOOST_CHECK(std::ranges::equal(c->payload, std::span{second.payload}.first(bs)));
+    BOOST_CHECK(r.group->copy_out({30, 2}).has_value());
+
+    // Another write changes block 31: no longer the data the restart
+    // expected, so it is not vouched for; a truncation forgets block 30.
+    auto third = kh::encode_command(write_cmd(31, 1, 63));
+    (void)r.group->on_append(3, third);
+    r.group->sync();
+    r.group->apply(third, 3);
+    BOOST_CHECK(!r.group->reread({31, 1}).has_value());
+    (void)r.group->on_append(4, kh::encode_command(write_cmd(30, 1, 64)));
+    r.group->on_truncate(4);
+    BOOST_CHECK(!r.group->reread({30, 1}).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(the_unreadable_reason_survives_a_restart, *boost::unit_test::timeout(30)) {
     Replica r;
     std::map<std::uint64_t, std::vector<std::byte>> log;
