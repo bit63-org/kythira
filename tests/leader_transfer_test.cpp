@@ -494,6 +494,69 @@ BOOST_AUTO_TEST_CASE(the_old_leader_refuses_commands_while_transferring,
     cluster.stop();
 }
 
+BOOST_AUTO_TEST_CASE(the_old_leader_keeps_refusing_commands_until_the_target_campaigns,
+                     *boost::unit_test::timeout(120)) {
+    // The target campaigns on its next tick after accepting TimeoutNow, not in
+    // the handler. khold's sim caught the gap: the old leader took writes in
+    // it, its log passed the target's, and both other voters refused the
+    // target as not up to date, so the leader that had asked to hand over
+    // won the next term again (slow_disk_leader, about 1 run in 6). The
+    // block must outlive the accepted TimeoutNow.
+    transfer_cluster cluster{{1, 2, 3}};
+    cluster.create_group(k_group);
+    cluster.start();
+
+    const auto from = cluster.require_settled_leader(k_group);
+    std::uint64_t to = 0;
+    std::uint64_t bystander = 0;
+    for (auto id : cluster.nodes()) {
+        if (id == from) {
+            continue;
+        }
+        (to == 0 ? to : bystander) = id;
+    }
+    // Some heartbeats, so the leader knows the target holds its whole log
+    // and sends TimeoutNow at once.
+    std::ignore = cluster.tick_until([] { return false; }, std::chrono::milliseconds{200});
+
+    // Freeze the target's campaign where it starts: its votes reach nobody,
+    // and nothing the leader sends reaches it, so no answer in its new term
+    // deposes the leader. The leader stays leader in its old term, inside
+    // the gap the block has to cover.
+    cluster.fabric().block_rpc(from, "request_vote");
+    cluster.fabric().block_rpc(bystander, "request_vote");
+    cluster.fabric().block_rpc(from, "request_pre_vote");
+    cluster.fabric().block_rpc(bystander, "request_pre_vote");
+    cluster.fabric().block_rpc(to, "append_entries");
+
+    auto* node = cluster.host(from).group_node(k_group);
+    BOOST_REQUIRE(node != nullptr);
+    const auto budget = std::chrono::milliseconds{1500};
+    const auto outcome = cluster.settle(node->transfer_leadership(to, budget));
+    const auto accepted = std::chrono::steady_clock::now();
+    BOOST_REQUIRE_MESSAGE(!outcome, "transfer failed: " << describe(outcome));
+    BOOST_REQUIRE(!node->leadership_transfer_target().has_value());
+    BOOST_REQUIRE(node->is_leader());
+
+    const auto command =
+        kythira::test_key_value_state_machine<std::uint64_t>::make_put_command("a", "b");
+    BOOST_CHECK(is_a<leader_transfer_exception>(
+        cluster.settle(node->submit_command(command, std::chrono::milliseconds{500}))));
+
+    // The target never won, so once the transfer's budget is spent the leader
+    // takes commands again (the bystander still makes a quorum).
+    std::ignore = cluster.tick_until(
+        [&] { return std::chrono::steady_clock::now() > accepted + budget; }, budget * 2);
+    BOOST_REQUIRE(node->is_leader());
+    const auto resumed =
+        cluster.settle(node->submit_command(command, std::chrono::milliseconds{2000}));
+    BOOST_CHECK_MESSAGE(!resumed, "the leader still refused commands after the transfer budget: "
+                                      << describe(resumed));
+
+    cluster.fabric().heal_all();
+    cluster.stop();
+}
+
 // ── refusals, all of which leave the cluster where it started ────────────────
 
 BOOST_AUTO_TEST_CASE(a_follower_cannot_transfer_leadership, *boost::unit_test::timeout(120)) {
