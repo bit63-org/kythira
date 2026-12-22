@@ -48,7 +48,11 @@ auto seed_header() -> kh::BlockStoreHeader {
     constexpr std::uint64_t member = 5;
     constexpr std::uint64_t seq = 9;
     constexpr std::uint64_t mark = 4242;
-    return {{group, member, test_capacity, test_block}, seq, mark, {{3, 2}, {10, 1}, {500, 20}}};
+    return {{group, member, test_capacity, test_block},
+            seq,
+            mark,
+            {{3, 2}, {10, 1}, {500, 20}},
+            {{4, 1}, {505, 3}}};
 }
 
 // One random mutation of the slot: flip bits, set bytes, or recompute the
@@ -116,6 +120,12 @@ BOOST_AUTO_TEST_CASE(mutated_headers_are_refused_or_canonical, *boost::unit_test
             if (r > 0) {
                 BOOST_REQUIRE(h->suspect[r - 1].end() < h->suspect[r].lba);
             }
+        }
+        BOOST_REQUIRE(h->unreadable.size() <= fmt::max_unreadable);
+        for (const auto& u : h->unreadable) {
+            BOOST_REQUIRE(std::ranges::any_of(h->suspect, [&](const kh::BlockRange& x) {
+                return x.lba <= u.lba && u.end() <= x.end();
+            }));
         }
         const auto again = fmt::encode_header(*h);
         BOOST_REQUIRE(std::ranges::equal(again, slot));

@@ -29,9 +29,10 @@
 //   0x0C reserved u32 = 0        0x10 group_id u64
 //   0x18 member_id u64           0x20 capacity_blocks u64
 //   0x28 header_seq u64          0x30 apply_mark u64
-//   0x38 suspect_count u32       0x3C reserved u32 = 0
+//   0x38 suspect_count u32       0x3C unreadable_count u32
 //   0x40 suspect ranges, {lba u64, blocks u64} each, sorted, disjoint,
-//        not adjacent; zero to the slot's last 4 bytes
+//        not adjacent; then the unreadable ranges, the same way, each
+//        inside a suspect range; zero to the slot's last 4 bytes
 //   slot end - 4: CRC32C over the rest of the slot
 //
 // An update writes the slot not holding the newest copy with
@@ -49,6 +50,15 @@
 // return) before acknowledging anything else, and a torn block reads back
 // as a bad block, never as silently good data. The store's crash tests
 // check exactly that contract at every step of every operation.
+//
+// **Unreadable** ranges are suspect ranges recorded as suspect only
+// because a leader's read of them failed (add_unreadable): their content
+// was current, so once they read clean again they may settle from this
+// copy. The reason lives in the header beside the suspect ranges, so it
+// survives a restart and is never durable without them; anything else
+// that makes a block suspect forgets it (forget_unreadable) before that
+// new reason is recorded. Losing the reason is always safe (the block
+// stays suspect and needs a peer); the set never widens.
 //
 // **Never-written blocks** read as zeros with a CRC of 0 (Requirement
 // 4.1). zero() serves DISCARD and WRITE_ZEROES: it clears the blocks'
@@ -147,6 +157,7 @@ struct BlockStoreHeader {
     std::uint64_t seq{0};
     std::uint64_t apply_mark{0};
     std::vector<BlockRange> suspect;
+    std::vector<BlockRange> unreadable;  // within `suspect`
     friend auto operator==(const BlockStoreHeader&, const BlockStoreHeader&) -> bool = default;
 };
 
@@ -161,7 +172,11 @@ inline constexpr std::size_t entry_size = 8;
 inline constexpr std::size_t fixed_size = 0x40;
 inline constexpr std::size_t range_size = 16;
 inline constexpr std::size_t crc_size = 4;
-inline constexpr std::size_t max_suspect = (slot_size - fixed_size - crc_size) / range_size;
+inline constexpr std::size_t max_ranges = (slot_size - fixed_size - crc_size) / range_size;
+// Unreadable ranges take at most this many of the slot's ranges; past it
+// a block stays only suspect, which is safe.
+inline constexpr std::size_t max_unreadable = 256;
+inline constexpr std::size_t max_suspect = max_ranges - max_unreadable;
 inline constexpr std::uint32_t flag_written = 1;
 // The block's content is gone (no replica held a copy that passed its CRC):
 // it reads bad, needs space again to be written, and is not to be repaired.
@@ -186,7 +201,7 @@ inline constexpr std::uint64_t max_capacity_blocks = std::uint64_t{1} << 36U;
     -> std::array<std::byte, slot_size> {
     std::array<std::byte, slot_size> slot{};
     std::vector<std::byte> buf;
-    buf.reserve(fixed_size + h.suspect.size() * range_size);
+    buf.reserve(fixed_size + (h.suspect.size() + h.unreadable.size()) * range_size);
     ak::wire::Writer w{buf};
     w.le64(magic);
     w.le16(version);
@@ -199,8 +214,12 @@ inline constexpr std::uint64_t max_capacity_blocks = std::uint64_t{1} << 36U;
     w.le64(h.seq);
     w.le64(h.apply_mark);
     w.le32(static_cast<std::uint32_t>(h.suspect.size()));
-    w.le32(0);
+    w.le32(static_cast<std::uint32_t>(h.unreadable.size()));
     for (const auto& r : h.suspect) {
+        w.le64(r.lba);
+        w.le64(r.blocks);
+    }
+    for (const auto& r : h.unreadable) {
         w.le64(r.lba);
         w.le64(r.blocks);
     }
@@ -240,36 +259,50 @@ inline constexpr std::uint64_t max_capacity_blocks = std::uint64_t{1} << 36U;
     const auto seq = r.le64();
     const auto mark = r.le64();
     const auto count = r.le32();
-    const auto rsvd2 = r.le32();
+    const auto ucount = r.le32();
     if (!m || !v || !shift || !flags || !rsvd || !gid || !mid || !cap || !seq || !mark || !count ||
-        !rsvd2) {
+        !ucount) {
         return std::nullopt;
     }
-    if (*m != magic || *v != version || *flags != 0 || *rsvd != 0 || *rsvd2 != 0) {
+    if (*m != magic || *v != version || *flags != 0 || *rsvd != 0) {
         return std::nullopt;
     }
     if (*shift != shift_512 && *shift != shift_4k) {
         return std::nullopt;
     }
-    if (*cap == 0 || *cap > max_capacity_blocks || *count > max_suspect) {
+    if (*cap == 0 || *cap > max_capacity_blocks || *count > max_suspect ||
+        *ucount > max_unreadable) {
         return std::nullopt;
     }
     h.config = {*gid, *mid, *cap, std::uint32_t{1} << *shift};
     h.seq = *seq;
     h.apply_mark = *mark;
-    h.suspect.reserve(*count);
-    std::uint64_t prev_end = 0;
-    for (std::uint32_t i = 0; i < *count; ++i) {
-        const auto lba = r.le64();
-        const auto blocks = r.le64();
-        if (!lba || !blocks || *blocks == 0 || *lba > *cap || *blocks > *cap - *lba) {
+    const auto ranges = [&](std::uint32_t n, std::vector<BlockRange>& out) -> bool {
+        out.reserve(n);
+        std::uint64_t prev_end = 0;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto lba = r.le64();
+            const auto blocks = r.le64();
+            if (!lba || !blocks || *blocks == 0 || *lba > *cap || *blocks > *cap - *lba) {
+                return false;
+            }
+            if (i > 0 && *lba <= prev_end) {  // unsorted, overlapping or adjacent
+                return false;
+            }
+            prev_end = *lba + *blocks;
+            out.push_back({*lba, *blocks});
+        }
+        return true;
+    };
+    if (!ranges(*count, h.suspect) || !ranges(*ucount, h.unreadable)) {
+        return std::nullopt;
+    }
+    for (const auto& u : h.unreadable) {
+        const bool inside = std::ranges::any_of(
+            h.suspect, [&](const BlockRange& s) { return s.lba <= u.lba && u.end() <= s.end(); });
+        if (!inside) {
             return std::nullopt;
         }
-        if (i > 0 && *lba <= prev_end) {  // unsorted, overlapping or adjacent
-            return std::nullopt;
-        }
-        prev_end = *lba + *blocks;
-        h.suspect.push_back({*lba, *blocks});
     }
     for (const auto b : r.rest()) {
         if (b != std::byte{0}) {
@@ -827,7 +860,49 @@ public:
         auto before = _header.suspect;
         block_store_format::remove_range(_header.suspect, range);
         _header_dirty = _header_dirty || before != _header.suspect;
+        forget_unreadable(range);
         return {};
+    }
+
+    // Suspect ranges that are suspect only because a read of them failed
+    // (see the file comment).
+    [[nodiscard]] auto unreadable() const noexcept -> const std::vector<BlockRange>& {
+        return _header.unreadable;
+    }
+    // Records ranges as suspect and unreadable, durably, before returning.
+    // A range past max_unreadable is recorded only suspect.
+    [[nodiscard]] auto add_unreadable(std::span<const BlockRange> ranges)
+        -> std::expected<void, StoreError> {
+        for (const auto& r : ranges) {
+            if (auto ok = usable(r.lba, r.blocks); !ok) {
+                return ok;
+            }
+        }
+        for (const auto& r : ranges) {
+            block_store_format::add_range(_header.suspect, r, block_store_format::max_suspect);
+            auto next = _header.unreadable;
+            block_store_format::add_range(next, r, std::numeric_limits<std::size_t>::max());
+            if (next.size() <= block_store_format::max_unreadable) {
+                _header.unreadable = std::move(next);
+            }
+        }
+        _header_dirty = true;
+        return sync();
+    }
+    // `range` is no longer suspect only because a read failed (something
+    // else made it suspect, or it settled). Durable at the next sync(),
+    // which the caller's add_suspect() makes at once; never narrower than
+    // safe, since a split past max_unreadable drops ranges.
+    auto forget_unreadable(BlockRange range) -> void {
+        if (range.blocks == 0 || _header.unreadable.empty()) {
+            return;
+        }
+        auto before = _header.unreadable;
+        block_store_format::remove_range(_header.unreadable, range);
+        while (_header.unreadable.size() > block_store_format::max_unreadable) {
+            _header.unreadable.pop_back();
+        }
+        _header_dirty = _header_dirty || before != _header.unreadable;
     }
 
     // Whether any block of [lba, lba + blocks) holds written data.

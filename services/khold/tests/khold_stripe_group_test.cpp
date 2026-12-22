@@ -608,6 +608,55 @@ BOOST_AUTO_TEST_CASE(an_unreadable_block_settles_once_it_reads_clean,
     BOOST_CHECK(!r.group->reread({20, 1}).has_value());
 }
 
+// The reason survives a restart: a leader that crashed with blocks
+// suspect only because they would not read settles them from its own
+// copy afterwards, so a peer whose copy is suspect too (a snapshot
+// install, a truncated entry) no longer leaves both stuck. An unapplied
+// entry that may have rewritten such a block takes the reason away.
+BOOST_AUTO_TEST_CASE(the_unreadable_reason_survives_a_restart, *boost::unit_test::timeout(30)) {
+    Replica r;
+    std::map<std::uint64_t, std::vector<std::byte>> log;
+    auto first = kh::encode_command(write_cmd(10, 4, 51));
+    log[1] = r.group->on_append(1, first);
+    r.group->sync();
+    r.group->apply(first, 1);
+    r.group->sync();
+
+    const std::array<std::uint64_t, 4> bad{10, 11, 12, 13};
+    BOOST_REQUIRE(r.group->mark_unreadable(bad));
+    // Entry 2 rewrites block 13 in place and never syncs: the crash may
+    // drop, tear or keep it.
+    auto second = write_cmd(13, 1, 52);
+    log[2] = r.group->on_append(2, kh::encode_command(second));
+    r.restart(seed);
+    BOOST_CHECK(r.group->has_unreadable());
+    r.group->recover_suspect(log);
+
+    // Blocks 10-12 hold entry 1's bytes, current when they failed to read.
+    const auto written = write_cmd(10, 4, 51);
+    for (const std::uint64_t lba : {10U, 11U, 12U}) {
+        auto c = r.group->reread({lba, 1});
+        BOOST_REQUIRE_MESSAGE(c.has_value(), "block " << lba);
+        BOOST_CHECK(std::ranges::equal(c->payload,
+                                       std::span{written.payload}.subspan((lba - 10) * bs, bs)));
+    }
+    BOOST_CHECK(r.group->copy_out({10, 3}).has_value());
+    // Block 13: unless it holds entry 2's bytes, the reason is gone; and
+    // while entry 2 is unapplied nothing settles it from here either way.
+    BOOST_CHECK(!r.group->reread({13, 1}).has_value());
+    const bool suspect13 = std::ranges::any_of(
+        r.group->suspect(), [](const kh::BlockRange& x) { return x.lba <= 13 && 13 < x.end(); });
+    BOOST_CHECK(suspect13);
+
+    // A truncation of entry 2 forgets it for good, across another restart.
+    r.group->on_truncate(2);
+    log.erase(2);
+    r.restart(seed + 1);
+    r.group->recover_suspect(log);
+    BOOST_CHECK(!r.group->reread({13, 1}).has_value());
+    BOOST_CHECK(r.group->reread({12, 1}).has_value());
+}
+
 // A reconcile must not settle a range that a later entry, truncated
 // before the reconcile applied, left holding its own bytes.
 BOOST_AUTO_TEST_CASE(an_earlier_reconcile_does_not_settle_a_later_truncated_entry,
