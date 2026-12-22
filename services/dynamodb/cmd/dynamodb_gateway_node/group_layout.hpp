@@ -28,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -125,6 +126,9 @@ public:
     }
 
     /// Replaces the saved layout. False when it could not be saved durably.
+    /// Saves are serialized: every one writes the same sibling temp file,
+    /// and two at once truncated and renamed it under each other, so one
+    /// failed (and a restart could lose a split's groups).
     [[nodiscard]] auto save(const std::vector<Descriptor>& layout) const -> bool {
         boost::json::array groups;
         for (const auto& d : layout) {
@@ -152,13 +156,16 @@ public:
         boost::json::object doc;
         doc["version"] = 1;
         doc["groups"] = std::move(groups);
-        return write_durably(_path, boost::json::serialize(doc) + "\n");
+        const auto text = boost::json::serialize(doc) + "\n";
+        const std::lock_guard lock(_save_mutex);
+        return write_durably(_path, text);
     }
 
 private:
     std::filesystem::path _path;
     to_text_fn _to_text;
     from_text_fn _from_text;
+    mutable std::mutex _save_mutex;
 };
 
 }  // namespace dynamodb_gateway

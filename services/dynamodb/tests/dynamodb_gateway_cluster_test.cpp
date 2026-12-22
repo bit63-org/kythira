@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -142,6 +143,48 @@ BOOST_AUTO_TEST_CASE(a_saved_group_layout_loads_back) {
         std::ofstream(dir / "layout.json") << "{\"groups\": [";
     }
     BOOST_CHECK_THROW((void)file.load(), std::runtime_error);
+    std::filesystem::remove_all(dir);
+}
+
+// Splits of different groups apply at once and each saves the layout.
+// Every save shares one temp file, so unserialized saves truncated and
+// renamed it under each other: most failed ("cannot save the group
+// layout"), and a node restarted afterwards without a split's groups.
+BOOST_AUTO_TEST_CASE(group_layout_saves_at_once_all_succeed) {
+    using descriptor = kythira::shard_descriptor<std::uint64_t, std::string, std::uint64_t>;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("kythira-ddb-layout-race-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const dynamodb_gateway::group_layout_file<descriptor, std::uint64_t> file(
+        dir / "layout.json", [](const std::uint64_t& n) { return std::to_string(n); },
+        [](const std::string& t) { return static_cast<std::uint64_t>(std::stoull(t)); });
+    constexpr int k_threads = 8;
+    constexpr int k_saves = 100;
+    std::atomic<int> failed{0};
+    std::vector<std::thread> savers;
+    savers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        savers.emplace_back([&, t] {
+            std::vector<descriptor> layout(static_cast<std::size_t>(20 + t));
+            for (std::size_t i = 0; i < layout.size(); ++i) {
+                layout[i]._group_id = i;
+                layout[i]._voters = {1, 2, 3};
+            }
+            for (int i = 0; i < k_saves; ++i) {
+                if (!file.save(layout)) {
+                    failed.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& s : savers) {
+        s.join();
+    }
+    BOOST_TEST(failed.load() == 0);
+    const auto loaded = file.load();
+    BOOST_TEST_REQUIRE(loaded.has_value());
+    BOOST_TEST((loaded->size() >= 20U && loaded->size() < 20U + k_threads));
     std::filesystem::remove_all(dir);
 }
 

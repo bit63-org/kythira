@@ -2049,7 +2049,8 @@ private:
     [[nodiscard]] auto liveness_check_due(const group_state& g, std::int64_t now) const -> bool;
 
     auto persist_tombstones() -> void;
-    /// Hands `on_local_layout_changed` the local groups' descriptors.
+    /// Hands `on_local_layout_changed` the local groups' descriptors, one
+    /// report at a time (`_layout_report_mutex`).
     auto report_local_layout() -> void;
 
     /// @brief A reference to the current pool that stays valid while held.
@@ -2327,6 +2328,12 @@ private:
 
     mutable std::mutex _tombstone_mutex;
     tombstone_set_type _tombstones;
+
+    /// Held from collecting a layout report until `on_local_layout_changed`
+    /// returns. Splits of different groups apply on different stripes at
+    /// once; unserialized, their reports raced in the host's save, and an
+    /// older layout could land after a newer one.
+    std::mutex _layout_report_mutex;
 
     std::atomic<bool> _running{false};
 
