@@ -9786,10 +9786,24 @@ auto node<Types>::send_append_entries_to(node_id_type target) -> void {
                     // Still behind: send the next batch now rather than at the
                     // next tick or command, so a lagging follower is fed one
                     // batch after another with one in flight (_append_in_flight).
-                    if (entry_count != 0 && _state == kythira::server_state::leader &&
-                        _next_index[target] <= get_last_log_index()) {
-                        lock.unlock();
-                        send_append_entries_to(target);
+                    //
+                    // Looked up, not indexed: the commit above can apply a
+                    // C_new that drops `target` from `_next_index`. Until
+                    // C_new applies the leader is still under C_old,new, so
+                    // the removed server's own reply can be the one that
+                    // completes C_old's majority, and `_next_index[target]`
+                    // here put it straight back with next index 0. The leader
+                    // then sent it InstallSnapshot and AppendEntries until the
+                    // next configuration change pruned it again, and a
+                    // removed KMS member that restarted with the data role in
+                    // that window got a catalog replica nothing had added
+                    // (kms_node_migration_test).
+                    if (entry_count != 0 && _state == kythira::server_state::leader) {
+                        if (const auto it = _next_index.find(target);
+                            it != _next_index.end() && it->second <= get_last_log_index()) {
+                            lock.unlock();
+                            send_append_entries_to(target);
+                        }
                     }
                 } else {
                     // A rejection of a request sent from a next_index that has
