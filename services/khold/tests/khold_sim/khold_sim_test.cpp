@@ -581,18 +581,26 @@ BOOST_AUTO_TEST_CASE(controller_link_cut, *boost::unit_test::timeout(180)) {
     BOOST_CHECK_GE(out.layout_commits[0].second, 900);
 }
 
-// ... and when the cut leader crashes, the new leader (which the
+// ... and when the cut leader goes down, the new leader (which the
 // controller reaches) commits the layout without waiting for the link.
+// The old leader stays down until the link heals: restarted at once (a
+// crash), it may win the next election again, still cut off, and then
+// rightly waits for the link like the case above. The link heals a full
+// second after the layout could commit: a new leader takes an election
+// or more (pre-vote rounds a follower that heard the old leader within its
+// election timeout refuses, measured up to ~800 ms here) and then the
+// member deadline (200 ms) before the down member stops holding commits.
 BOOST_AUTO_TEST_CASE(controller_link_cut_leader_crash, *boost::unit_test::timeout(180)) {
     auto p = quiet(first_named_seed + 31);
-    p.workload = 2000ms;
+    p.workload = 3000ms;
     p.schedule = {at(150ms, {.kind = K::controller_cut, .node = leader}),
                   at(250ms, {.kind = K::layout_bump}),
-                  at(450ms, {.kind = K::crash, .node = last_hit}), at(1500ms, {.kind = K::heal})};
+                  at(450ms, {.kind = K::stop, .node = last_hit}),
+                  at(2500ms, {.kind = K::start, .node = last_hit}), at(2500ms, {.kind = K::heal})};
     World w{p};
     const auto out = w.run();
     BOOST_REQUIRE_EQUAL(out.layout_commits.size(), 1U);
-    BOOST_CHECK_LT(out.layout_commits[0].second, 1500);
+    BOOST_CHECK_LT(out.layout_commits[0].second, 2500);
     BOOST_CHECK_GE(out.leaders.size(), 2U);
 }
 
