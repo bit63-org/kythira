@@ -501,15 +501,6 @@ public:
                     // faults; named cases may go further.
                     f.power_loss = false;
                 }
-                if (f.kind == Fault::Kind::crash && group(f.node) != nullptr &&
-                    group(f.node)->has_unreadable() && !redundant()) {
-                    // A restart forgets that a block is suspect only
-                    // because it would not read, so with the other copy
-                    // suspect too (a truncated entry) neither can settle
-                    // it: a third fault on top of the two. Kept out until
-                    // the store records why a block is suspect.
-                    f.kind = Fault::Kind::heal;
-                }
                 if (f.kind == Fault::Kind::eio_write && !redundant()) {
                     // Likewise a write failing on the second data replica
                     // while the first is down or rebuilding: the entry's

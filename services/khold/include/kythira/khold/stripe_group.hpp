@@ -70,7 +70,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -510,6 +509,13 @@ public:
                                               std::numeric_limits<std::size_t>::max());
             }
         }
+        // A block unreadable before the crash that an unapplied entry may
+        // have rewritten no longer holds content that was current then. One
+        // that holds its newest entry's data still does: that data becomes
+        // current once the entry applies.
+        for (const auto& r : ranges) {
+            forget_unreadable(r);
+        }
         if (!ranges.empty() && !_store->add_suspect(ranges)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
         }
@@ -670,8 +676,12 @@ private:
 
     // A block that became suspect for another reason, or was settled, is
     // no longer only unreadable.
+    // The store keeps the reason with the suspect ranges, so the caller's
+    // next add_suspect() makes this durable with the new reason.
     auto forget_unreadable(const BlockRange& r) -> void {
-        _unreadable.erase(_unreadable.lower_bound(r.lba), _unreadable.lower_bound(r.end()));
+        if (_store) {
+            _store->forget_unreadable(r);
+        }
     }
 
 public:
@@ -865,6 +875,9 @@ public:
         if (!_store->sync()) {
             throw StripeGroupError("khold: syncing before a snapshot install failed");
         }
+        for (const auto& r : suspect) {
+            forget_unreadable(r);  // its bytes may be older than the snapshot
+        }
         if (!suspect.empty() && !_store->add_suspect(suspect)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
         }
@@ -989,14 +1002,16 @@ public:
     }
 
     // The blocks a leader's read found bad (EIO or CRC mismatch): suspect,
-    // as mark_suspect, and remembered in memory as suspect only because
-    // they would not read. The content of such a block was current when
+    // as mark_suspect, and recorded in the store as suspect only because
+    // they would not read (BlockStore::add_unreadable, durable like the
+    // suspect ranges, so a restart keeps the reason). The content of such a block was current when
     // the leader read it, and stays current while this member applies
     // every entry, so once it reads back clean against its stored CRC it
     // may settle the range (reread() on a leader, copy_out() on a peer),
     // even when the other data replica's copy is suspect too. Any other
     // reason to suspect the block (a truncated entry, a restored payload,
-    // a snapshot, a restart) forgets it. A CRC mismatch never reads clean.
+    // a snapshot, an unapplied entry that a restart cannot vouch for)
+    // forgets it. A CRC mismatch never reads clean.
     [[nodiscard]] auto mark_unreadable(std::span<const std::uint64_t> blocks) -> bool {
         const std::lock_guard lock{_mu};
         if (!_store) {
@@ -1006,19 +1021,14 @@ public:
         for (const auto b : blocks) {
             block_store_format::add_range(ranges, {b, 1}, std::numeric_limits<std::size_t>::max());
         }
-        if (!_store->add_suspect(ranges)) {
-            return false;
-        }
-        _unreadable.insert(blocks.begin(), blocks.end());
-        return true;
+        return _store->add_unreadable(ranges).has_value();
     }
 
     // Whether some block is suspect only because it would not read (see
-    // mark_unreadable). A restart forgets that reason: the block stays
-    // suspect and needs a peer's copy.
+    // mark_unreadable).
     [[nodiscard]] auto has_unreadable() const -> bool {
         const std::lock_guard lock{_mu};
-        return !_unreadable.empty();
+        return _store && !_store->unreadable().empty();
     }
 
     // A new leader adds what a member reported.
@@ -1385,12 +1395,14 @@ private:
     [[nodiscard]] auto only_unreadable(const BlockRange& s, const BlockRange& r) const -> bool {
         const auto from = std::max(s.lba, r.lba);
         const auto to = std::min(s.end(), r.end());
-        for (auto b = from; b < to; ++b) {
-            if (!_unreadable.contains(b)) {
-                return false;
-            }
+        if (from >= to) {
+            return true;
         }
-        return true;
+        // The store's unreadable ranges are disjoint and not adjacent, so
+        // one of them holds the whole span or it is not only unreadable.
+        return std::ranges::any_of(_store->unreadable(), [&](const BlockRange& u) {
+            return u.lba <= from && to <= u.end();
+        });
     }
 
     using Window = std::map<std::uint64_t, std::vector<std::byte>>;
@@ -1491,7 +1503,6 @@ private:
     std::uint64_t _replayed_through{0};                       // appended, not applied
     std::map<std::uint64_t, std::vector<std::byte>> _window;  // payloads by index
     std::size_t _window_bytes{0};
-    std::set<std::uint64_t> _unreadable;  // see mark_unreadable()
     std::size_t _window_limit{default_window_limit};
     std::vector<BlockRange> _witness_suspect;
     std::vector<BlockRange> _remote_suspect;

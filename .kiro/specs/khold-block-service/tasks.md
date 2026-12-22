@@ -282,10 +282,11 @@ spec.
     before the layout moves it away (`node::current_configuration` in
     the Raft core). Sim cases `follower_replaced`, `leader_moved`,
     `drive_loss` and `server_loss` move a replica to a spare server while
-    writes run. A restart forgets that a block is suspect only because
-    it would not read, so random runs leave out a crash of a member that
-    has such blocks (with the other copy suspect too, neither could
-    settle it) until the store records why a block is suspect. Sim
+    writes run. The store records which suspect ranges are suspect only
+    because a leader's read failed (header `unreadable` ranges, inside
+    the suspect ones), so a member that crashes with such blocks still
+    settles them from its own copy when the other copy is suspect too;
+    random runs crash such members again. Sim
     `controller_outage` (the controller down through a leader and a
     follower crash: I/O and failover go on, its replacement and QoS
     change wait and run once it is back) and `controller_link_cut` (the
@@ -294,8 +295,7 @@ spec.
     group commits it, because the controller now publishes to members
     first and to gateways and attachment servers once every group
     committed, as hold's master does). `evacuate` is the controller's
-    `drain` (task 11). Left: the durable "unreadable" reason above,
-    yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
+    `drain` (task 11). Left: yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
     log engine to surface a full device to the group (today the binary
     log engine throws) and a log device model in the sim (its log is in
     memory).

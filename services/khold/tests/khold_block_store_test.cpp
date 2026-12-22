@@ -435,6 +435,60 @@ BOOST_AUTO_TEST_CASE(suspect_ranges_coalesce_past_the_cap, *boost::unit_test::ti
     BOOST_CHECK_LE((*o)->suspect().size(), fmt::max_suspect);
 }
 
+BOOST_AUTO_TEST_CASE(unreadable_ranges_persist_inside_the_suspect_ones,
+                     *boost::unit_test::timeout(60)) {
+    // add_unreadable records ranges suspect and unreadable at once,
+    // durably; forget_unreadable and clear_suspect narrow the reason, and
+    // the next sync makes that durable. Past max_unreadable a range is
+    // only suspect: the reason is never widened.
+    kh::MemFileLayer files;
+    auto s = mem_store(files, large_block, 4096);
+    BOOST_REQUIRE(s->add_unreadable(std::array<kh::BlockRange, 2>{{{10, 4}, {40, 2}}}).has_value());
+    BOOST_CHECK((s->unreadable() == std::vector<kh::BlockRange>{{10, 4}, {40, 2}}));
+    BOOST_CHECK((s->suspect() == std::vector<kh::BlockRange>{{10, 4}, {40, 2}}));
+    s.reset();
+    auto o = kh::BlockStore::open(files, store_dir);
+    BOOST_REQUIRE(o.has_value());
+    BOOST_CHECK(((*o)->unreadable() == std::vector<kh::BlockRange>{{10, 4}, {40, 2}}));
+
+    (*o)->forget_unreadable({11, 1});
+    BOOST_REQUIRE((*o)->add_suspect(std::array<kh::BlockRange, 1>{{{11, 1}}}).has_value());
+    BOOST_REQUIRE((*o)->clear_suspect({40, 2}).has_value());
+    BOOST_REQUIRE((*o)->sync().has_value());
+    o->reset();
+    auto o2 = kh::BlockStore::open(files, store_dir);
+    BOOST_REQUIRE(o2.has_value());
+    BOOST_CHECK(((*o2)->unreadable() == std::vector<kh::BlockRange>{{10, 1}, {12, 2}}));
+    BOOST_CHECK(((*o2)->suspect() == std::vector<kh::BlockRange>{{10, 4}}));
+
+    std::vector<kh::BlockRange> many;
+    for (std::uint64_t b = 64; b < 64 + (2 * (fmt::max_unreadable + 8)); b += 2) {
+        many.push_back({b, 1});
+    }
+    BOOST_REQUIRE((*o2)->add_unreadable(many).has_value());
+    BOOST_CHECK_LE((*o2)->unreadable().size(), fmt::max_unreadable);
+    for (const auto& r : many) {
+        BOOST_CHECK(std::ranges::any_of(
+            (*o2)->suspect(), [&](const auto& x) { return x.lba <= r.lba && r.end() <= x.end(); }));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_header_with_unreadable_outside_suspect_is_refused,
+                     *boost::unit_test::timeout(30)) {
+    kh::BlockStoreHeader h;
+    h.config = config(large_block);
+    h.seq = 2;
+    h.suspect = {{10, 4}};
+    h.unreadable = {{12, 2}};
+    auto slot = fmt::encode_header(h);
+    auto back = fmt::decode_header(slot);
+    BOOST_REQUIRE(back.has_value());
+    BOOST_CHECK(*back == h);
+    h.unreadable = {{12, 4}};  // runs past the suspect range
+    slot = fmt::encode_header(h);
+    BOOST_CHECK(!fmt::decode_header(slot).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(apply_mark_persists_at_sync, *boost::unit_test::timeout(30)) {
     constexpr std::uint64_t mark = 1234;
     kh::MemFileLayer files;
