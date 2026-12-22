@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -221,10 +222,21 @@ public:
     [[nodiscard]] auto unseal(std::size_t i, const share_set& set,
                               std::chrono::seconds timeout = std::chrono::seconds{60}) const
         -> bool {
-        return eventually(
+        // What member i last answered, written out when it never unseals:
+        // a status that failed, one behind these shares' generation, and
+        // a refused share each point at a different fault. On stderr, as
+        // BOOST_TEST_MESSAGE is dropped at the CI log level.
+        std::string last = "no attempt";
+        const auto describe = [](std::string_view what, const std::optional<answer>& a) {
+            return std::string(what) + ": " +
+                   (a ? std::to_string(a->status) + " " + boost::json::serialize(a->body)
+                      : std::string("no answer"));
+        };
+        const bool done = eventually(
             [&] {
-                auto s = status(i);
-                if (!s) {
+                auto s = admin(i, "GET", "/v1/status");
+                if (!s || s->status != 200 || !s->body.is_object()) {
+                    last = describe("status", s);
                     return false;
                 }
                 const auto* gen = s->obj().if_contains("generation");
@@ -235,10 +247,13 @@ public:
                     // node learns of a rekey from its next store answer and
                     // seals then; until it reports the generation, it may
                     // still hold the old master key.
+                    last = describe("status (unsealed, other generation)", s);
                     return current_generation;
                 }
                 if (!current_generation) {
-                    return false;  // not yet applied the entry these shares are for
+                    // Not yet applied the entry these shares are for.
+                    last = describe("status (sealed, other generation)", s);
+                    return false;
                 }
                 (void)admin(i, "DELETE", "/v1/unseal");
                 for (std::size_t k = 0; k < 2 && k < set.shares.size(); ++k) {
@@ -248,10 +263,16 @@ public:
                     if (r && r->status == 200 && !r->flag("sealed")) {
                         return true;
                     }
+                    last = describe("share " + std::to_string(k + 1), r);
                 }
                 return false;
             },
             timeout);
+        if (!done) {
+            std::cerr << "member " << i + 1 << " not unsealed with generation " << set.generation
+                      << " in " << timeout.count() << " s; last " << last << '\n';
+        }
+        return done;
     }
 
     /// A PKCS#11 client on member i's mutual TLS listener, as the
