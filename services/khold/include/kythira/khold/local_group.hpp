@@ -880,9 +880,15 @@ private:
             // Otherwise reported ranges wait: the next round takes them.
         } else if (!leading) {
             _group->end_reconcile();  // the next term starts over
+        } else {
+            // Blocks still wait for a peer, or a command did not commit:
+            // they stay under reconcile (reads answer `repairing`) and a
+            // later turn retries. That turn must not take an earlier round
+            // of this term for the last word: once the suspect ranges
+            // clear, the ranges this round gated would otherwise answer
+            // `repairing` with nothing left to take them back.
+            _reconciled_term = 0;
         }
-        // Otherwise blocks still wait for a peer: they stay under
-        // reconcile (reads answer `repairing`) and a later turn retries.
     }
 
     Node& _node;

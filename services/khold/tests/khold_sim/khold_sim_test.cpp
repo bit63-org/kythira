@@ -196,6 +196,29 @@ BOOST_AUTO_TEST_CASE(leader_eio_read, *boost::unit_test::timeout(120)) {
     BOOST_CHECK_EQUAL(out.media_errors, 0U);  // a read error alone fails nothing
 }
 
+BOOST_AUTO_TEST_CASE(leader_eio_read_around_a_crash, *boost::unit_test::timeout(120)) {
+    // Random seed 50's faults: the leader's reads fail before and after
+    // it crashes and leads again, the last time near the end of the
+    // workload. A reconcile round that cannot finish (its peer copy not
+    // ready, a command that missed its deadline) leaves its ranges gated;
+    // the next turn must run another round even though an earlier round
+    // of the same term had settled everything, or those ranges answer
+    // `repairing` after every suspect block is mended. Under CPU load the
+    // replay failed about one run in fifty before the fix.
+    auto p = quiet(first_named_seed + 32);
+    p.workload = 2000ms;
+    p.schedule = {at(36ms, {.kind = K::eio_read, .node = leader}),
+                  at(261ms, {.kind = K::slow_disk, .node = data_follower}),
+                  at(582ms, {.kind = K::isolate, .node = leader}),
+                  at(733ms, {.kind = K::crash, .node = last_hit}),
+                  at(1062ms, {.kind = K::eio_read, .node = leader}),
+                  at(1277ms, {.kind = K::heal}),
+                  at(1840ms, {.kind = K::eio_read, .node = leader})};
+    World w{p};
+    const auto out = w.run();
+    BOOST_CHECK_GT(out.repairing, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(follower_eio, *boost::unit_test::timeout(120)) {
     // The data follower's store fails: it stops acknowledging, the leader
     // records it lagging after the member deadline, and writes go on.

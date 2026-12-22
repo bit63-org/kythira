@@ -1944,8 +1944,11 @@ private:
                     return false;
                 }
                 const auto n = group(id)->geometry()->column_blocks();
+                // Nothing pending, and nothing left under reconcile: a
+                // range still gated there answers `repairing` for good.
                 const auto idle = [&](std::uint64_t m) {
-                    return group(m)->read_gate(0, n).wait_for_index == 0;
+                    const auto gate = group(m)->read_gate(0, n);
+                    return gate.wait_for_index == 0 && gate.status == proto::HoldV2Status::ok;
                 };
                 return group(id)->suspect().empty() && group(other)->suspect().empty() &&
                        group(krg::witness_id)->suspect().empty() &&
