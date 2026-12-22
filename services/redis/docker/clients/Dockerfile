@@ -21,8 +21,20 @@ ARG REGISTRY=docker.io/
 FROM ${REGISTRY}library/golang:1.24-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS go-build
 ARG GO_REDIS_REF=v9.22.0
 ARG GO_REDIS_COMMIT=c7f59a2a950eb5131cc27bfff716d6d3382e4490
-RUN git clone --quiet --depth 1 --branch "${GO_REDIS_REF}" \
-        https://github.com/redis/go-redis.git /opt/go-redis \
+# GitHub sometimes resets a clone part way through ("Recv failure:
+# Connection reset by peer", Redis Module run 51078766041), which
+# failed the whole image build. Each clone retries up to 5 times,
+# 15-60 s apart, and gives up on a connection below 1 KB/s for 60 s
+# rather than sitting on it.
+RUN for attempt in 1 2 3 4 5; do \
+        git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+            clone --quiet --depth 1 --branch "${GO_REDIS_REF}" \
+            https://github.com/redis/go-redis.git /opt/go-redis && break; \
+        rm -rf /opt/go-redis; \
+        [ "$attempt" -eq 5 ] && exit 1; \
+        echo "git clone failed (attempt $attempt/5), retrying in $((attempt * 15))s" >&2; \
+        sleep $((attempt * 15)); \
+    done \
     && test "$(git -C /opt/go-redis rev-parse HEAD)" = "${GO_REDIS_COMMIT}"
 WORKDIR /opt/go-redis
 RUN CGO_ENABLED=0 go test -c -o /opt/go-redis/go-redis.test .
@@ -40,8 +52,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # redis-py: the library from its own checkout, and the test runner's
 # plugins at fixed versions.
-RUN git clone --quiet --depth 1 --branch "${REDIS_PY_REF}" \
-        https://github.com/redis/redis-py.git /opt/redis-py \
+RUN for attempt in 1 2 3 4 5; do \
+        git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+            clone --quiet --depth 1 --branch "${REDIS_PY_REF}" \
+            https://github.com/redis/redis-py.git /opt/redis-py && break; \
+        rm -rf /opt/redis-py; \
+        [ "$attempt" -eq 5 ] && exit 1; \
+        echo "git clone failed (attempt $attempt/5), retrying in $((attempt * 15))s" >&2; \
+        sleep $((attempt * 15)); \
+    done \
     && test "$(git -C /opt/redis-py rev-parse HEAD)" = "${REDIS_PY_COMMIT}" \
     && python3 -m venv /opt/redis-py-venv \
     && /opt/redis-py-venv/bin/pip install --quiet --no-cache-dir \
@@ -49,8 +68,15 @@ RUN git clone --quiet --depth 1 --branch "${REDIS_PY_REF}" \
         packaging==26.3
 
 # ioredis: its locked dev dependencies (mocha, ts-node, chai, sinon).
-RUN git clone --quiet --depth 1 --branch "${IOREDIS_REF}" \
-        https://github.com/redis/ioredis.git /opt/ioredis \
+RUN for attempt in 1 2 3 4 5; do \
+        git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+            clone --quiet --depth 1 --branch "${IOREDIS_REF}" \
+            https://github.com/redis/ioredis.git /opt/ioredis && break; \
+        rm -rf /opt/ioredis; \
+        [ "$attempt" -eq 5 ] && exit 1; \
+        echo "git clone failed (attempt $attempt/5), retrying in $((attempt * 15))s" >&2; \
+        sleep $((attempt * 15)); \
+    done \
     && test "$(git -C /opt/ioredis rev-parse HEAD)" = "${IOREDIS_COMMIT}" \
     && cd /opt/ioredis && npm ci --no-audit --no-fund --loglevel=error
 

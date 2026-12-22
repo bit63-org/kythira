@@ -25,8 +25,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # The SDK version the repository's other SDK builds use.
 ARG AWS_SDK_CPP_VERSION=1.11.665
-RUN git clone --depth 1 --branch "${AWS_SDK_CPP_VERSION}" --recurse-submodules \
-        --shallow-submodules https://github.com/aws/aws-sdk-cpp.git /src/aws-sdk-cpp \
+# GitHub sometimes resets a clone part way through ("Recv failure:
+# Connection reset by peer", Redis Module run 51078766041), which
+# failed the whole image build. Each clone retries up to 5 times,
+# 15-60 s apart, and gives up on a connection below 1 KB/s for 60 s
+# rather than sitting on it.
+RUN for attempt in 1 2 3 4 5; do \
+        git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+            clone --depth 1 --branch "${AWS_SDK_CPP_VERSION}" --recurse-submodules \
+            --shallow-submodules https://github.com/aws/aws-sdk-cpp.git /src/aws-sdk-cpp && break; \
+        rm -rf /src/aws-sdk-cpp; \
+        [ "$attempt" -eq 5 ] && exit 1; \
+        echo "git clone failed (attempt $attempt/5), retrying in $((attempt * 15))s" >&2; \
+        sleep $((attempt * 15)); \
+    done \
     && cmake -S /src/aws-sdk-cpp -B /build/aws-sdk-cpp -G Ninja \
         -DBUILD_ONLY=kinesis \
         -DBUILD_SHARED_LIBS=OFF \
