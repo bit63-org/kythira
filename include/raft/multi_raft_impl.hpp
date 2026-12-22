@@ -2738,6 +2738,10 @@ auto multi_raft<Types, Key, GroupId>::report_local_layout() -> void {
     if (!_cfg.on_local_layout_changed) {
         return;
     }
+    // Collected under the lock too: the report handed over last is then
+    // always the newest, so what the host saved last is what a restart
+    // finds.
+    const std::lock_guard lock(_layout_report_mutex);
     std::vector<descriptor_type> layout;
     for (const auto& g : all_groups()) {
         if (!g->_destroyed.load(std::memory_order_acquire)) {
