@@ -40,6 +40,9 @@ for attempt in 1 2 3; do
         break
     fi
     echo "apt attempt ${attempt} failed; retrying in 30s"
+    # A killed install leaves dpkg half-configured, and every later
+    # apt-get then stops at "dpkg was interrupted"; finish it first.
+    timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
     sleep 30
 done
 

@@ -82,6 +82,9 @@ runs:
             fi
             [ "$attempt" -eq 3 ] && { echo "::error::baseline apt-get install failed after 3 attempts"; exit 1; }
             echo "::warning::baseline apt-get install failed (attempt ${attempt}/3), retrying in 20s"
+            # A killed install leaves dpkg half-configured, and every later
+            # apt-get then stops at "dpkg was interrupted"; finish it first.
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
             sleep 20
           done
         else
