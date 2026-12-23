@@ -1,6 +1,6 @@
 # Implementation Plan
 
-## Status: 14/20 tasks complete (phase A: 14/15, phase B: 0/5)
+## Status: 20/21 tasks complete (phase A: 15/16, phase B: 5/5)
 
 Each task is one PR unless noted. Needs `redis-general-data-types`
 phase 1 and its task 43 (RDB value codec, `DUMP`/`RESTORE`, `MIGRATE`).
@@ -182,8 +182,11 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     inbound and an outbound replication; Docker and rootless Podman
   - _Requirements: 13.1-13.5_
   - Functions on every path need task 11b first; the layer move and
-    split/merge cases need task 11d.
-  - Built 2026-12-17 (open until 11b and 11d add the rest):
+    split/merge cases need task 11d (built 2026-12-23, below).
+  - Still open: Requirement 13.3's worker and data-leader kills run on
+    the RDB import and the copy in only; the other four paths have their
+    connection cut, not their worker or a leader killed.
+  - Built 2026-12-17:
     `services/redis/docker/migration-paths/` and
     `migration_paths_test.cpp` cover the six paths against Redis 7.2 and
     Valkey 8 under writes where live, several databases and deadlines,
@@ -308,7 +311,7 @@ Lettered so phase B keeps its numbers. Each is one PR.
     `client_pause_holds_clients_on_every_gateway` (four gateways, one
     without a catalog replica) cover it instead.
 
-- [ ] 11d. Remaining migration path test cases
+- [x] 11d. Remaining migration path test cases
   - Add to `migration_paths_test` (container): a job moving between a
     front end and a `migration` node both ways mid-copy; a Kythira
     layer split and a merge during an inbound and during an outbound
@@ -316,6 +319,35 @@ Lettered so phase B keeps its numbers. Each is one PR.
     `CLIENT PAUSE` cut-over in the bulk-copy cases (after 11c)
   - Run once under rootless Podman as well as Docker
   - _Requirements: 13.3-13.5_
+  - Built 2026-12-23 in `migration_paths_test.cpp`: every dataset carries
+    a `no-writes` library, checked callable at the end of all six paths
+    (with `functions-loaded` on the import and both copies); the copies'
+    catch-up and verification run under `CLIENT PAUSE WRITE` on the
+    source, Kythira's sent to kv2 while the writer is on kv1, with
+    `DBSIZE` unchanged through it; `a_running_copy_moves_to_a_migration_node_and_back`
+    drains kv2, kv3 and then kv1 in the layer membership group (one
+    voter, kv1) so the copy moves to km4, then serves kv3 and drains km4
+    so it comes back, from its checkpoint; and
+    `layers_split_and_merge_under_replication_both_ways` runs Redis ->
+    Kythira -> Valkey with the writer on Redis while kv3's replicas are
+    evacuated to kv5, kv3 comes back without data, and kv3 rejoins and
+    takes them back, checking a fresh write reaches Valkey after each
+    step and verifying both links at the end.
+  - Passed on both CI legs 2026-12-27, after the Raft fix (#1278) for the
+    stall it found first: once kv3 ran without data, the data groups'
+    leader kept sending AppendEntries and InstallSnapshot to the removed
+    node 3, and inbound replication slowed to about one command a second.
+  - The h:*/l:* divergence seen once on podman (2026-12-26) was the
+    inbound link lagging, not lost writes: looped locally, the case
+    failed 3 of 20 runs, every time lagging; once with Kythira 600 KB
+    (about 5,000 writer rounds) behind Redis when VERIFY ran and the
+    keys the writer adds missing. Kythira applies the stream one command
+    at a time through Raft, so minutes of writes plus the evacuations'
+    elections leave it behind, and VERIFY's 60 s settle was too short.
+    The case now waits for Kythira's offset to reach Redis's and for
+    Valkey's to hold still before verifying. Follow-up (not built):
+    pipeline inbound commands per group so a busy primary's replica
+    keeps up.
 
 - [x] 11e. Credentials kept in the catalog under KMS
   - `KYTHIRA.MIGRATE SECRET SET|DEL|LIST <name>`: the secret is sealed
