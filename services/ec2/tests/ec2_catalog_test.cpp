@@ -93,6 +93,27 @@ BOOST_AUTO_TEST_CASE(prefixes_are_ec2s) {
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::network_interface_attachment) == "eni-attach-");
 }
 
+// An account's default VPC is set only from the value the caller saw, so
+// two racing front ends agree on one; it survives snapshots.
+BOOST_AUTO_TEST_CASE(default_vpcs_are_compare_and_set) {
+    cluster c;
+    auto first = c.run(ec2::set_default_vpc_command{"111122223333", 0, 7});
+    BOOST_TEST((first._status == ec2::catalog_status::ok));
+    auto racer = c.run(ec2::set_default_vpc_command{"111122223333", 0, 8});
+    BOOST_TEST((racer._status == ec2::catalog_status::mismatch));
+    BOOST_TEST(racer._first == 7U);
+    BOOST_TEST((c.run(ec2::set_default_vpc_command{"111122223333", 0, 7})._status ==
+                ec2::catalog_status::ok));  // retried
+    c.take_snapshot();
+    c.change_leader();
+    BOOST_TEST(c.leader.default_vpc("111122223333") == 7U);
+    BOOST_TEST(c.leader.default_vpc("444455556666") == 0U);
+    // Deleted and replaced (CreateDefaultVpc after DeleteVpc).
+    BOOST_TEST((c.run(ec2::set_default_vpc_command{"111122223333", 7, 9})._status ==
+                ec2::catalog_status::ok));
+    BOOST_TEST(c.leader.default_vpc("111122223333") == 9U);
+}
+
 // A version 1 snapshot (before the attachment kind) restores with every
 // counter it had and the attachment counter at its start.
 BOOST_AUTO_TEST_CASE(version_1_snapshot_restores) {
