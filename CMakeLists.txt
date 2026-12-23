@@ -2899,7 +2899,7 @@ endif()
 # module is analysed as usual.
 if(NOT KYTHIRA_EC2_FLEET)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX
-        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|workflow|volume_master|network_frames)_test\\.cpp$")
+        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|workflow|volume_master|network_frames|network_publisher)_test\\.cpp$")
 endif()
 list(SORT TIDY_SOURCES)
 
