@@ -35,6 +35,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
   retrying until the data layer answers (metal-host-lifecycle task
   12c).
 
+- **The Redis migration path scenario covers layers, libraries and the
+  cut-over.** `migration_paths_test` now moves a running copy from a
+  co-located front end onto a `migration` node and back by draining
+  them in the layer membership group, splits and merges the cluster's
+  layers (kv3's replicas evacuated to a joining data node and back)
+  while Kythira replicates Redis and Valkey replicates Kythira, checks a
+  function library arrives on all six paths, and runs each bulk copy's
+  catch-up under `CLIENT PAUSE WRITE` on its source
+  (`.kiro/specs/redis-migration-tooling/` task 11d).
+
 - **A role image enrolls with the machine's own TPM.** The boot images'
   init now also reads a role image's provisioning file, measures it into
   PCR 15 and enrolls through its boot node in raw TPM 2.0 commands:
