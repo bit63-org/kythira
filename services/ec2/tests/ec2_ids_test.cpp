@@ -37,6 +37,7 @@ constexpr std::array all_kinds{
     ec2::id_kind::route_table_association,
     ec2::id_kind::vpc_cidr_association,
     ec2::id_kind::subnet_cidr_association,
+    ec2::id_kind::network_interface_attachment,
 };
 static_assert(all_kinds.size() == ec2::k_id_kinds);
 
