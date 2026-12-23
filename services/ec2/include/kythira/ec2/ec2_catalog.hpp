@@ -48,6 +48,7 @@
 #include <openssl/sha.h>
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -164,10 +165,18 @@ struct record_token_command {
 struct expire_tokens_command {
     std::int64_t _now_ms = 0;
 };
+/// Sets an account's default VPC if it is still `_expected` (0: none), so
+/// two front ends racing to make an account's first default VPC agree on
+/// one (task 10, Requirement 11.5).
+struct set_default_vpc_command {
+    std::string _account;
+    std::uint64_t _expected = 0;
+    std::uint64_t _vpc_id = 0;
+};
 
 using catalog_command =
     std::variant<allocate_ids_command, allocate_vni_command, allocate_mac_command,
-                 record_token_command, expire_tokens_command>;
+                 record_token_command, expire_tokens_command, set_default_vpc_command>;
 
 enum class catalog_status : std::uint8_t {
     ok,
@@ -184,7 +193,8 @@ struct catalog_result {
     std::uint64_t _first = 0;
     std::uint64_t _end = 0;
     /// record_token: the stored result (the new one, or the original on
-    /// `duplicate`); expire_tokens: empty.
+    /// `duplicate`); expire_tokens: empty. set_default_vpc: `_first` is the
+    /// account's default VPC afterwards (the current one on `mismatch`).
     std::string _result{};
     std::uint64_t _expired = 0;
 
@@ -206,6 +216,8 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
                 w.str(v._result).i64(v._now_ms).i64(v._retention_ms);
             } else if constexpr (std::is_same_v<T, expire_tokens_command>) {
                 w.i64(v._now_ms);
+            } else if constexpr (std::is_same_v<T, set_default_vpc_command>) {
+                w.str(v._account).u64(v._expected).u64(v._vpc_id);
             }
         },
         c);
@@ -247,6 +259,14 @@ inline constexpr std::uint8_t k_catalog_command_version = 1;
         case 4:
             out = expire_tokens_command{r.i64()};
             break;
+        case 5: {
+            set_default_vpc_command c;
+            c._account = r.str();
+            c._expected = r.u64();
+            c._vpc_id = r.u64();
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown catalog command");
     }
@@ -352,13 +372,14 @@ public:
             w.str(std::get<0>(key)).str(std::get<1>(key)).str(std::get<2>(key));
             w.str(t._fingerprint).str(t._result).i64(t._created_ms).i64(t._expires_ms);
         }
+        w.strings(default_vpc_strings());
         return w.take();
     }
 
     auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void {
         codec::reader r(data);
         const auto version = r.u8();
-        if (version != k_snapshot_version && version != 1) {
+        if (version < 1 || version > k_snapshot_version) {
             throw ec2_codec_error("ec2 codec: unknown catalog snapshot version");
         }
         // Version 1 predates the attachment kind (the last one): its
@@ -382,11 +403,23 @@ public:
             t._expires_ms = r.i64();
             tokens.emplace(std::move(key), std::move(t));
         }
+        std::map<std::string, std::uint64_t, std::less<>> defaults;
+        if (version >= 3) {
+            for (const auto& [account, id] : r.strings()) {
+                std::uint64_t v = 0;
+                const auto [end, ec] = std::from_chars(id.data(), id.data() + id.size(), v);
+                if (ec != std::errc{} || end != id.data() + id.size()) {
+                    throw ec2_codec_error("ec2 codec: bad default VPC in catalog snapshot");
+                }
+                defaults.emplace(account, v);
+            }
+        }
         r.expect_end("catalog snapshot");
         _next_id = next;
         _next_vni = vni;
         _next_mac = mac;
         _tokens = std::move(tokens);
+        _default_vpcs = std::move(defaults);
         _last_applied = index;
     }
 
@@ -398,6 +431,11 @@ public:
     }
     [[nodiscard]] auto next_vni() const -> std::uint32_t { return _next_vni; }
     [[nodiscard]] auto token_count() const -> std::size_t { return _tokens.size(); }
+    /// The account's default VPC, 0 when it has none.
+    [[nodiscard]] auto default_vpc(std::string_view account) const -> std::uint64_t {
+        const auto it = _default_vpcs.find(account);
+        return it == _default_vpcs.end() ? 0 : it->second;
+    }
 
     /// A live token's record (expired ones read as absent), for a front end
     /// that checks before it starts the work.
@@ -427,8 +465,9 @@ public:
 
 private:
     using token_key = std::tuple<std::string, std::string, std::string>;
-    /// Version 2 added `network_interface_attachment` (task 10).
-    static constexpr std::uint8_t k_snapshot_version = 2;
+    /// Version 2 added `network_interface_attachment` and the default VPCs
+    /// (task 10).
+    static constexpr std::uint8_t k_snapshot_version = 3;
     static constexpr std::size_t k_id_kinds_v1 = 11;
 
     catalog_config _config;
@@ -440,7 +479,36 @@ private:
     std::uint32_t _next_vni = 0;  // 0: not started, the configured first VNI
     std::uint64_t _next_mac = 1;
     std::map<token_key, token_record, std::less<>> _tokens;
+    std::map<std::string, std::uint64_t, std::less<>> _default_vpcs;
     std::uint64_t _last_applied = 0;
+
+    [[nodiscard]] auto default_vpc_strings() const
+        -> std::map<std::string, std::string, std::less<>> {
+        std::map<std::string, std::string, std::less<>> out;
+        for (const auto& [account, id] : _default_vpcs) {
+            out.emplace(account, std::to_string(id));
+        }
+        return out;
+    }
+
+    auto apply_one(const set_default_vpc_command& c) -> catalog_result {
+        if (c._account.empty()) {
+            return {._status = catalog_status::invalid};
+        }
+        const auto current = default_vpc(c._account);
+        if (current == c._vpc_id) {
+            return {._first = current};  // a retried proposal
+        }
+        if (current != c._expected) {
+            return {._status = catalog_status::mismatch, ._first = current};
+        }
+        if (c._vpc_id == 0) {
+            _default_vpcs.erase(c._account);
+        } else {
+            _default_vpcs.insert_or_assign(c._account, c._vpc_id);
+        }
+        return {._first = c._vpc_id};
+    }
 
     auto apply_one(const allocate_ids_command& c) -> catalog_result {
         if (c._count == 0 || c._count > _config._max_block) {
