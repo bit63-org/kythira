@@ -359,9 +359,18 @@ is one PR unless noted.
     refused), `ModifyEbsDefaultKmsKeyId` stores the account's default key
     as an ARN from a key ID, alias or ARN, `ResetEbsDefaultKmsKeyId` and
     an unset Get answer `alias/aws/ebs`. They live in a new per-account
-    settings group, served in-process by `ec2_node`. Still open: the
-    volume operations over the volume master, lineage keys, grants and
-    `VolumeKey`.
+    settings group, served in-process by `ec2_node`.
+  - Part done (December 23, 2026): the volume operations
+    (`ec2_volumes.hpp`, `ec2_volume_backend.hpp`): `CreateVolume`
+    (without `SnapshotId`, which waits for task 12), `DeleteVolume`,
+    `DescribeVolumes`, `DescribeVolumeStatus`, `ModifyVolume`,
+    `DescribeVolumesModifications`, `EnableVolumeIO` and the
+    `AutoEnableIO` attribute, over a volume-record group and the volume
+    master. States, status and modification progress are derived from
+    the master's view of each volume on every describe, never stored.
+    `ec2_node` serves them once it hosts a volume group (task 13), and
+    `AttachVolume` / `DetachVolume` need instances, so both moved to
+    task 13. Still open: lineage keys, grants and `VolumeKey`.
 
 - [ ] 12. Snapshots and images
   - `CreateSnapshot`, `CreateSnapshots`, `DeleteSnapshot`,

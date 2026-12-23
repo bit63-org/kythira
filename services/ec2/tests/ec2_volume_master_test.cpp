@@ -23,6 +23,7 @@
 #define BOOST_TEST_MODULE ec2_volume_master_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/ec2/ec2_volume_backend.hpp>
 #include <kythira/ec2/ec2_volume_group.hpp>
 #include <kythira/ec2/ec2_volume_master.hpp>
 
@@ -986,6 +987,72 @@ BOOST_AUTO_TEST_CASE(the_same_disconnections_unannounced_do_fail_over) {
         lost += w.lost_servers;
     }
     BOOST_TEST(lost > 0U);
+}
+
+// The volume operations' backend (task 11): EC2 specs become the master's
+// calls, the master's volume the condition EC2 states come from.
+BOOST_AUTO_TEST_CASE(volume_backend_drives_the_master) {
+    rig r;
+    ec2::master_volume_backend b(*r.vm, [&r] { return r.now; });
+    const ec2::volume_spec gp3{._id = 10,
+                               ._lineage = 10,
+                               ._capacity_blocks = 10 * gib / 512,
+                               ._provisioned = false,
+                               ._iops = 3000,
+                               ._mib_per_s = 125};
+    BOOST_TEST((b.create(gp3) == ec2::volume_refusal::none));
+    BOOST_TEST((b.create(gp3) == ec2::volume_refusal::none));  // a retry
+    auto other = gp3;
+    other._lineage = 11;
+    BOOST_TEST((b.create(other) == ec2::volume_refusal::other));
+    const auto& v = r.vol(10);
+    BOOST_TEST(v.spec.block_size == 512U);
+    BOOST_TEST(v.spec.volume_class.replicas == 2U);
+    BOOST_TEST(v.qos.iops == 3000U);
+    auto c = b.condition(10).value();
+    BOOST_TEST(c._members == 2U);
+    BOOST_TEST(c._reported == 0U);
+    r.all_status(10);
+    c = b.condition(10).value();
+    BOOST_TEST(c._reported == 2U);
+    BOOST_TEST(c._in_sync == 2U);
+    BOOST_TEST(c._replicas == 2U);
+    BOOST_TEST(c._primary_leased);
+    BOOST_TEST(!c._io_suspended);
+
+    // gp3 -> io2 at twice the size: grow, then the class with its QoS.
+    auto io2 = gp3;
+    io2._capacity_blocks *= 2;
+    io2._provisioned = true;
+    io2._iops = 8000;
+    io2._mib_per_s = 1000;
+    BOOST_TEST((b.modify(io2) == ec2::volume_refusal::none));
+    BOOST_TEST(r.vol(10).spec.capacity_blocks == 20 * gib / 512);
+    BOOST_TEST(r.vol(10).spec.volume_class.replicas == 3U);
+    BOOST_TEST(b.condition(10)->_replicas == 3U);
+    BOOST_TEST(b.condition(10)->_in_sync < 3U);  // the third replica is joining
+    // QoS alone.
+    io2._iops = 9000;
+    BOOST_TEST((b.modify(io2) == ec2::volume_refusal::none));
+    BOOST_TEST(r.vol(10).qos.iops == 9000U);
+    auto smaller = io2;
+    smaller._capacity_blocks = gib / 512;
+    BOOST_TEST((b.modify(smaller) == ec2::volume_refusal::shrink));
+
+    BOOST_TEST((b.enable_io(10) == ec2::volume_refusal::none));  // not suspended: nothing to do
+    BOOST_TEST((b.destroy(10) == ec2::volume_refusal::none));
+    BOOST_TEST(!b.condition(10).has_value());
+    BOOST_TEST((b.destroy(10) == ec2::volume_refusal::unknown));
+    BOOST_TEST((b.modify(io2) == ec2::volume_refusal::unknown));
+
+    // Three replicas need three failure domains.
+    rig two(2);
+    ec2::master_volume_backend small(*two.vm, [&two] { return two.now; });
+    auto p = gp3;
+    p._provisioned = true;
+    BOOST_TEST((small.create(p) == ec2::volume_refusal::no_placement));
+    two.vm->step_down();
+    BOOST_TEST((small.create(gp3) == ec2::volume_refusal::unavailable));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
