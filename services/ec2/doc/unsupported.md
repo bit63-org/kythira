@@ -10,7 +10,8 @@ is placed.
 
 The pinned model has 811 operations. `ec2_node` implements the region
 describes (DescribeRegions, DescribeAvailabilityZones, DescribeInstanceTypes)
-and task 10's VPC, subnet, route-table and network-interface operations;
+task 10's VPC, subnet, route-table and network-interface operations, and
+task 14's key pairs;
 every operation listed here is answered with EC2's `UnsupportedOperation` error (HTTP 400, in EC2's
 `<Response><Errors><Error>` document), never with an empty success, so a
 caller cannot mistake a refusal for an accepted change (Requirement 14.1).
@@ -138,7 +139,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateIpamResourceDiscovery` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateIpamRoutingPolicyRegistration` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateIpamScope` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `CreateKeyPair` | task 14 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `CreateLaunchTemplate` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateLaunchTemplateVersion` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateLocalGatewayRoute` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -233,7 +233,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteIpamResourceDiscovery` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteIpamRoutingPolicyRegistration` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteIpamScope` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteKeyPair` | task 14 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteLaunchTemplate` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteLaunchTemplateVersions` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteLocalGatewayRoute` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -393,7 +392,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeIpamScopes` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIpams` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeIpv6Pools` | none (out of scope) | Bring-your-own IPv6 pools have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeKeyPairs` | task 14 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeLaunchTemplateVersions` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeLaunchTemplates` | none (out of scope) | Launch templates are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeLocalGatewayRouteTableVirtualInterfaceGroupAssociations` | none (out of scope) | Outposts local gateways have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -651,7 +649,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `ImportClientVpnClientCertificateRevocationList` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ImportImage` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
 | `ImportInstance` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
-| `ImportKeyPair` | task 14 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `ImportSnapshot` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
 | `ImportVolume` | none (out of scope) | VM import has no Kythira counterpart; images come from RegisterImage. | `UnsupportedOperation`, HTTP 400 |
 | `ListImagesInRecycleBin` | none (out of scope) | The Recycle Bin has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |

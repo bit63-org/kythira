@@ -11,11 +11,13 @@ AssociateSubnetCidrBlock
 AssociateVpcCidrBlock
 CreateDefaultSubnet
 CreateDefaultVpc
+CreateKeyPair
 CreateNetworkInterface
 CreateRoute
 CreateRouteTable
 CreateSubnet
 CreateVpc
+DeleteKeyPair
 DeleteNetworkInterface
 DeleteRoute
 DeleteRouteTable
@@ -23,6 +25,7 @@ DeleteSubnet
 DeleteVpc
 DescribeAvailabilityZones
 DescribeInstanceTypes
+DescribeKeyPairs
 DescribeNetworkInterfaces
 DescribeRegions
 DescribeRouteTables
@@ -31,6 +34,7 @@ DescribeVpcs
 DisassociateRouteTable
 DisassociateSubnetCidrBlock
 DisassociateVpcCidrBlock
+ImportKeyPair
 ModifySubnetAttribute
 ReplaceRoute
 ReplaceRouteTableAssociation
