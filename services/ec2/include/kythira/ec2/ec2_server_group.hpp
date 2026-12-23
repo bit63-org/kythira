@@ -353,6 +353,13 @@ struct store_frame_command {
     std::uint16_t _key_id = 0;
     std::vector<std::byte> _payload{};
 };
+/// Removes the frames whose keys start with `_prefix` (a VPC's frames once
+/// the server left it, task 10), so a frame of a network the server no
+/// longer holds is never sent again. Removing nothing is success.
+struct drop_frames_command {
+    std::uint64_t _server_id = 0;
+    std::string _prefix{};
+};
 
 /// Holds capacity for one instance (idempotent by `_id`).
 struct reserve_command {
@@ -373,7 +380,8 @@ using server_command =
     std::variant<register_server_command, link_up_command, link_down_command,
                  submit_reports_command, declare_lost_command, reinstate_command,
                  record_certificate_command, set_expected_command, record_command_command,
-                 store_envelope_command, store_frame_command, reserve_command, release_command>;
+                 store_envelope_command, store_frame_command, reserve_command, release_command,
+                 drop_frames_command>;
 
 enum class server_group_status : std::uint8_t {
     ok,
@@ -507,6 +515,8 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
                 w.u32(v._pages_1g).u16(v._nics);
             } else if constexpr (std::is_same_v<T, release_command>) {
                 w.u64(v._server_id).str(v._id);
+            } else if constexpr (std::is_same_v<T, drop_frames_command>) {
+                w.u64(v._server_id).str(v._prefix);
             }
         },
         c);
@@ -633,6 +643,13 @@ inline auto read_bytes(codec::reader& r) -> std::vector<std::byte> {
             release_command c;
             c._server_id = r.u64();
             c._id = r.str();
+            out = std::move(c);
+            break;
+        }
+        case 13: {
+            drop_frames_command c;
+            c._server_id = r.u64();
+            c._prefix = r.str();
             out = std::move(c);
             break;
         }
@@ -1261,6 +1278,18 @@ private:
             }
         }
         s->_reservations[c._id] = std::move(r);
+        return {};
+    }
+
+    auto apply_one(const drop_frames_command& c) -> server_group_result {
+        auto* s = find(c._server_id);
+        if (s == nullptr) {
+            return {._status = server_group_status::unknown_server};
+        }
+        if (c._prefix.empty()) {
+            return {._status = server_group_status::invalid};
+        }
+        std::erase_if(s->_frames, [&](const auto& kv) { return kv.first.starts_with(c._prefix); });
         return {};
     }
 
