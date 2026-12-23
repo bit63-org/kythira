@@ -62,8 +62,8 @@ wanted() {
 
 # Build while the network is there.
 if wanted java; then
-    (cd "$evidence/clients/java-sdk-v2" && mvn -q -B compile dependency:build-classpath \
-        -Dmdep.outputFile=target/cp.txt)
+    # Retries Maven Central's 429s and falls back to its Google mirror.
+    "$here/../../../../scripts/maven-resolve-classpath.sh" "$evidence/clients/java-sdk-v2"
 fi
 if wanted go; then
     (cd "$evidence/clients/go-sdk-v2" && go build -o go-evidence .)

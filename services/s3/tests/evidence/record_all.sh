@@ -19,8 +19,7 @@ mkdir -p data
 
 # Build first, while the network (and any proxy) is available; the runs
 # themselves need none.
-(cd clients/java-sdk-v2 && mvn -q -B compile dependency:build-classpath \
-  -Dmdep.outputFile=target/cp.txt)
+../../../../scripts/maven-resolve-classpath.sh clients/java-sdk-v2
 (cd clients/go-sdk-v2 && go build -o go-evidence .)
 (cd clients/js-sdk-v3 && npm ci --no-audit --no-fund --silent)
 
