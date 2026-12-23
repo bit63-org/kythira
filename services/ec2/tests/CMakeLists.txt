@@ -97,6 +97,7 @@ kythira_ec2_test(ec2_describe_test ec2_describe_test.cpp)
 kythira_ec2_test(ec2_vpc_service_test ec2_vpc_service_test.cpp)
 kythira_ec2_test(ec2_key_pairs_test ec2_key_pairs_test.cpp)
 kythira_ec2_test(ec2_account_settings_test ec2_account_settings_test.cpp)
+kythira_ec2_test(ec2_volumes_test ec2_volumes_test.cpp)
 # What ec2_node serves before the data layer is hosted: its settings, and
 # the region describes over core's Beast server with SigV4 end to end.
 find_package(Threads REQUIRED)

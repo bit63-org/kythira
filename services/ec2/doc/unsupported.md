@@ -80,7 +80,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `AttachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `AttachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `AttachVolume` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `AttachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
 | `AttachVpnGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AuthorizeClientVpnIngress` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `AuthorizeSecurityGroupEgress` | task 13 (refusal) | Security groups have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -194,7 +194,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `CreateVerifiedAccessGroup` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateVerifiedAccessInstance` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `CreateVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `CreateVolume` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `CreateVolume` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `CreateVpcBlockPublicAccessExclusion` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateVpcEncryptionControl` | none (out of scope) | VPC encryption controls are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `CreateVpcEndpoint` | none (out of scope) | VPC endpoints and PrivateLink have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -286,7 +286,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DeleteVerifiedAccessGroup` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteVerifiedAccessInstance` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DeleteVolume` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DeleteVolume` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteVpcBlockPublicAccessExclusion` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteVpcEncryptionControl` | none (out of scope) | VPC encryption controls are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DeleteVpcEndpointConnectionNotifications` | none (out of scope) | VPC endpoints and PrivateLink have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -469,10 +469,10 @@ The `Planned` column says which task of the spec takes the operation:
 | `DescribeVerifiedAccessInstanceLoggingConfigurations` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVerifiedAccessInstances` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVerifiedAccessTrustProviders` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeVolumeAttribute` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeVolumeStatus` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeVolumes` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `DescribeVolumesModifications` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeVolumeAttribute` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeVolumeStatus` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeVolumes` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
+| `DescribeVolumesModifications` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVpcAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVpcBlockPublicAccessExclusions` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `DescribeVpcBlockPublicAccessOptions` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -495,7 +495,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `DetachInternetGateway` | task 13 (refusal) | Internet gateways wait for the vpc-internet-gateways spec's build (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DetachNetworkInterface` | task 13 | Needs instances; task 10 built the network group's attach and detach, which task 13 drives with the frame workflow. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `DetachVolume` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `DetachVolume` | task 13 | Needs instances; the volume master's attach and detach are built, task 13 drives them. | `UnsupportedOperation`, HTTP 400 |
 | `DetachVpnGateway` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `DisableAddressTransfer` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `DisableAllowedImagesSettings` | none (out of scope) | Allowed-images settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
@@ -556,7 +556,7 @@ The `Planned` column says which task of the spec takes the operation:
 | `EnableSnapshotBlockPublicAccess` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `EnableTransitGatewayRouteTablePropagation` | task 13 (refusal) | Transit gateways have no antikythera backing (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `EnableVgwRoutePropagation` | none (out of scope) | Site-to-site VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `EnableVolumeIO` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `EnableVolumeIO` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `EnableVpcClassicLink` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `EnableVpcClassicLinkDnsSupport` | none (out of scope) | EC2-Classic is retired on AWS and has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ExportClientVpnClientCertificateRevocationList` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -718,8 +718,8 @@ The `Planned` column says which task of the spec takes the operation:
 | `ModifyVerifiedAccessInstance` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyVerifiedAccessInstanceLoggingConfiguration` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyVerifiedAccessTrustProvider` | none (out of scope) | Verified Access has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `ModifyVolume` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `ModifyVolumeAttribute` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
+| `ModifyVolume` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
+| `ModifyVolumeAttribute` | task 13 | Built (`ec2_volumes.hpp` over the volume master); answered as unsupported until `ec2_node` hosts a volume group, which comes with task 13. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyVpcAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyVpcBlockPublicAccessExclusion` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyVpcBlockPublicAccessOptions` | none (out of scope) | Block public access settings are not in the spec. | `UnsupportedOperation`, HTTP 400 |
