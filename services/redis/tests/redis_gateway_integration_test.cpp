@@ -79,6 +79,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -535,11 +536,24 @@ public:
         return reply;
     }
 
-    /// True once the peer has closed the connection (EOF on read).
-    auto wait_closed() -> bool {
+    /// True once the peer has closed the connection (EOF on read); false
+    /// if it is still open after `within`. Bounded so that a server that
+    /// never closes fails the check rather than holding the case until its
+    /// Boost timeout, which leaves by longjmp with the case's threads and
+    /// servers still running and crashes the next case.
+    auto wait_closed(std::chrono::milliseconds within = std::chrono::seconds{30}) -> bool {
         std::array<char, 16> chunk{};
         boost::system::error_code ec;
+        const auto deadline = std::chrono::steady_clock::now() + within;
         while (true) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            const bool tls_pending = _tls && SSL_pending(_tls->native_handle()) > 0;
+            pollfd pfd{lowest().native_handle(), POLLIN, 0};
+            const auto wait_ms = static_cast<int>(std::max<std::int64_t>(0, left.count()));
+            if (!tls_pending && ::poll(&pfd, 1, wait_ms) == 0) {
+                return false;
+            }
             auto n = read_some(boost::asio::buffer(chunk), ec);
             if (ec == boost::asio::error::eof) {
                 return true;
@@ -564,6 +578,8 @@ public:
     }
 
 private:
+    auto lowest() -> boost::asio::ip::tcp::socket& { return _tls ? _tls->next_layer() : *_plain; }
+
     auto read_some(boost::asio::mutable_buffer into, boost::system::error_code& ec) -> std::size_t {
         return _tls ? _tls->read_some(into, ec) : _plain->read_some(into, ec);
     }
@@ -6931,6 +6947,40 @@ BOOST_AUTO_TEST_CASE(a_draining_gateway_finishes_what_it_received,
     gw2.drain();
     BOOST_CHECK(!gw2.is_running());
     BOOST_CHECK(k2.wait_closed());
+}
+
+// stop() closes every connection, not only the ones its I/O thread reached
+// first. It used to post each close to the connection's strand and then
+// stop the I/O context, which drops the handlers it has not run: those
+// connections kept their sockets open until the gateway was destroyed. A
+// drained client then waited for an EOF that never came (the drain case
+// above hung so on a loaded runner). Many idle connections and one I/O
+// thread make the old race all but certain.
+BOOST_AUTO_TEST_CASE(a_stopped_gateway_closes_every_connection, *boost::unit_test::timeout(120)) {
+    fake_front_end front(std::chrono::milliseconds{0}, "+OK\r\n");
+    redis_gateway_config base;
+    base._insecure_plaintext = true;
+    cluster c(base);
+
+    auto& gw = c.add_gateway(insecure_gateway_config({front.endpoint()}));
+    std::vector<std::unique_ptr<resp_client>> clients;
+    for (int i = 0; i < 64; ++i) {
+        clients.push_back(std::make_unique<resp_client>(gw.port()));
+        BOOST_REQUIRE_EQUAL(clients.back()->auth("farm", "farm-secret"), "+OK\r\n");
+    }
+    gw.stop();
+    BOOST_CHECK(!gw.is_running());
+    // One bound for all of them: a closed socket answers at once.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    int open = 0;
+    for (auto& k : clients) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (!k->wait_closed(std::max(left, std::chrono::milliseconds{0}))) {
+            ++open;
+        }
+    }
+    BOOST_CHECK_EQUAL(open, 0);
 }
 
 BOOST_AUTO_TEST_CASE(internal_commands_check_the_callers_layer_roles,
