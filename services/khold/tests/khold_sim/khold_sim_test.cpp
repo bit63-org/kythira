@@ -609,14 +609,19 @@ BOOST_AUTO_TEST_CASE(random_seeds, *boost::unit_test::timeout(3600)) {
     const auto count = env_number("KYTHIRA_KHOLD_SIM_SEEDS").value_or(default_seeds);
     Outcome total;
     for (auto seed = first; seed < first + count; ++seed) {
-        Params p;
-        p.seed = seed;
-        World w{p};
-        const auto out = w.run();
-        total.ops += out.ops;
-        total.acked_writes += out.acked_writes;
-        total.faults += out.faults;
-        total.elections += out.elections;
+        // The seed prints with any failure: the per-seed message is only
+        // shown at --log_level=message, which CI does not set, and a
+        // failure that names no seed cannot be replayed.
+        BOOST_TEST_CONTEXT("seed " << seed) {
+            Params p;
+            p.seed = seed;
+            World w{p};
+            const auto out = w.run();
+            total.ops += out.ops;
+            total.acked_writes += out.acked_writes;
+            total.faults += out.faults;
+            total.elections += out.elections;
+        }
     }
     BOOST_TEST_MESSAGE("random seeds " << first << ".." << first + count - 1 << ": " << total.ops
                                        << " ops, " << total.acked_writes << " writes acked, "
