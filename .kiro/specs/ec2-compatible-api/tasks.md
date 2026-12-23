@@ -353,6 +353,15 @@ is one PR unless noted.
     `VolumeKey` through task 8, lineage key deletion, the EBS
     encryption-by-default calls
   - _Requirements: 9.1, 9.7, 10.1, 10.4-10.6_
+  - Part done (December 23, 2026): the EBS encryption-by-default calls
+    (`ec2_account_settings.hpp`): `EnableEbsEncryptionByDefault` and
+    `GetEbsEncryptionByDefault` always answer true (Disable stays
+    refused), `ModifyEbsDefaultKmsKeyId` stores the account's default key
+    as an ARN from a key ID, alias or ARN, `ResetEbsDefaultKmsKeyId` and
+    an unset Get answer `alias/aws/ebs`. They live in a new per-account
+    settings group, served in-process by `ec2_node`. Still open: the
+    volume operations over the volume master, lineage keys, grants and
+    `VolumeKey`.
 
 - [ ] 12. Snapshots and images
   - `CreateSnapshot`, `CreateSnapshots`, `DeleteSnapshot`,

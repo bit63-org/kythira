@@ -10,8 +10,8 @@ is placed.
 
 The pinned model has 811 operations. `ec2_node` implements the region
 describes (DescribeRegions, DescribeAvailabilityZones, DescribeInstanceTypes)
-task 10's VPC, subnet, route-table and network-interface operations, and
-task 14's key pairs;
+task 10's VPC, subnet, route-table and network-interface operations,
+task 11's EBS encryption-by-default calls, and task 14's key pairs;
 every operation listed here is answered with EC2's `UnsupportedOperation` error (HTTP 400, in EC2's
 `<Response><Errors><Error>` document), never with an empty success, so a
 caller cannot mistake a refusal for an accepted change (Requirement 14.1).
@@ -540,7 +540,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `EnableApplicationStatusCheckSuppression` | none (out of scope) | Application status checks are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `EnableAwsNetworkPerformanceMetricSubscription` | none (out of scope) | AWS network performance metrics have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `EnableCapacityManager` | none (out of scope) | Capacity Manager has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `EnableEbsEncryptionByDefault` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `EnableFastLaunch` | none (out of scope) | Windows fast launch has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `EnableFastSnapshotRestores` | task 12 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `EnableImage` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
@@ -582,8 +581,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `GetConsoleScreenshot` | none (out of scope) | Console output and screenshots are not in the spec. | `UnsupportedOperation`, HTTP 400 |
 | `GetDeclarativePoliciesReportSummary` | none (out of scope) | AWS Organizations declarative policies have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `GetDefaultCreditSpecification` | none (out of scope) | Burstable credit specifications have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `GetEbsDefaultKmsKeyId` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
-| `GetEbsEncryptionByDefault` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `GetEnabledIpamPolicy` | none (out of scope) | IPAM has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `GetFlowLogsIntegrationTemplate` | none (out of scope) | Flow logs have no antikythera backing. | `UnsupportedOperation`, HTTP 400 |
 | `GetGroupsForCapacityReservation` | none (out of scope) | Capacity reservations have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
@@ -664,7 +661,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `ModifyClientVpnEndpoint` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyClientVpnEndpointAuthorizationPolicy` | none (out of scope) | Client VPN has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyDefaultCreditSpecification` | none (out of scope) | Burstable credit specifications have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
-| `ModifyEbsDefaultKmsKeyId` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyFleet` | none (out of scope) | EC2 Fleet has no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyFpgaImageAttribute` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ModifyHosts` | task 13 (refusal) | Dedicated hosts have no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
@@ -779,7 +775,6 @@ The `Planned` column says which task of the spec takes the operation:
 | `RequestSpotFleet` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `RequestSpotInstances` | task 13 (refusal) | Spot capacity has no Kythira counterpart (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
 | `ResetAddressAttribute` | task 13 (refusal) | Elastic IP addresses have no antikythera backing yet (Requirement 14.1). | `UnsupportedOperation`, HTTP 400 |
-| `ResetEbsDefaultKmsKeyId` | task 11 | Planned; answered as unsupported until that task lands. | `UnsupportedOperation`, HTTP 400 |
 | `ResetFpgaImageAttribute` | none (out of scope) | FPGA images have no Kythira counterpart. | `UnsupportedOperation`, HTTP 400 |
 | `ResetImageAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |
 | `ResetInstanceAttribute` | none (out of scope) | Not in the spec: no antikythera backing or Kythira counterpart yet. | `UnsupportedOperation`, HTTP 400 |

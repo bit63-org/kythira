@@ -18,6 +18,7 @@
 /// DescribeInstanceTypes); every other modelled operation is
 /// `UnsupportedOperation`.
 
+#include <kythira/ec2/ec2_account_settings.hpp>
 #include <kythira/ec2/ec2_actions.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_key_pairs.hpp>
@@ -97,9 +98,9 @@ private:
 
 /// The region describes and the VPC operations behind the full front end,
 /// as `ec2_node` serves them. `endpoint` is the host DescribeRegions
-/// reports. VPCs and key pairs live in in-process stores
-/// (`ec2_local_network.hpp`, `ec2_key_pairs.hpp`) until the node hosts the
-/// catalog, network and key-pair groups.
+/// reports. VPCs, key pairs and account settings live in in-process
+/// stores (`ec2_local_network.hpp`, `ec2_key_pairs.hpp`,
+/// `ec2_account_settings.hpp`) until the node hosts their groups.
 class ec2_region_stack {
 public:
     using clock_fn = std::function<std::chrono::system_clock::time_point()>;
@@ -120,11 +121,13 @@ public:
           _vpc(_network, region_config{._name = o._region, ._endpoint = {}, ._zones = o._zones},
                make_sealer()),
           _key_pairs(_key_pair_store),
+          _ebs_defaults(_settings),
           _handler(_front_end) {
         _auth.register_service(ec2_static_roles());
         _region.register_with(_front_end);
         _vpc.register_with(_front_end);
         _key_pairs.register_with(_front_end);
+        _ebs_defaults.register_with(_front_end);
     }
 
     ec2_region_stack(const ec2_region_stack&) = delete;
@@ -160,6 +163,8 @@ private:
     vpc_service _vpc;
     local_key_pair_store _key_pair_store;
     key_pair_service _key_pairs;
+    local_settings_store _settings;
+    ebs_defaults_service _ebs_defaults;
     ec2_http_handler<kythira::ec2::front_end<aws_auth::static_key_authorizer>> _handler;
 };
 
