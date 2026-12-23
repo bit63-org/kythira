@@ -25,6 +25,12 @@
 /// asks the master first, then marks the record deleted; a deleted record
 /// is shown as `deleted` for an hour, then purged.
 ///
+/// Every volume is encrypted under its lineage's own KMS key
+/// (ec2_lineage_keys.hpp): a create provisions the lineage's key and
+/// wrapped data key before it asks the master, and a delete that leaves
+/// the lineage unused retires them (`purge` retries one KMS could not
+/// finish). A KMS refusal fails the create with the record in `error`.
+///
 /// ### States, derived
 ///
 /// The state is never stored: it is derived on every describe from the
@@ -63,6 +69,7 @@
 #include <kythira/ec2/ec2_filters.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
 #include <kythira/ec2/ec2_ids.hpp>
+#include <kythira/ec2/ec2_lineage_keys.hpp>
 #include <kythira/ec2/ec2_region.hpp>
 #include <kythira/ec2/ec2_tags.hpp>
 
@@ -190,7 +197,8 @@ struct purge_volumes_command {
 
 using volume_record_command =
     std::variant<put_volume_command, fail_volume_command, delete_volume_record_command,
-                 modify_volume_record_command, set_auto_enable_io_command, purge_volumes_command>;
+                 modify_volume_record_command, set_auto_enable_io_command, purge_volumes_command,
+                 put_lineage_command, lineage_ready_command, lineage_state_command>;
 
 /// 0 applied, 1 unknown volume, 2 duplicate ID (a retried create: done),
 /// 3 invalid.
@@ -293,8 +301,14 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
                 volume_codec::put(w, v._modification);
             } else if constexpr (std::is_same_v<T, set_auto_enable_io_command>) {
                 w.str(v._account).u64(v._id).boolean(v._value);
-            } else {
+            } else if constexpr (std::is_same_v<T, purge_volumes_command>) {
                 w.i64(v._now_ms);
+            } else if constexpr (std::is_same_v<T, put_lineage_command>) {
+                lineage_codec::put(w, v._record);
+            } else if constexpr (std::is_same_v<T, lineage_ready_command>) {
+                w.str(v._account).u64(v._id).str(v._key).bytes(v._wrapped).str(v._grant);
+            } else {
+                w.str(v._account).u64(v._id).u8(static_cast<std::uint8_t>(v._state));
             }
         },
         c);
@@ -346,6 +360,31 @@ inline constexpr std::uint8_t k_volume_command_version = 1;
         case 5:
             out = purge_volumes_command{r.i64()};
             break;
+        case 6:
+            out = put_lineage_command{lineage_codec::get(r)};
+            break;
+        case 7: {
+            lineage_ready_command c;
+            c._account = r.str();
+            c._id = r.u64();
+            c._key = r.str();
+            c._wrapped = r.bytes();
+            c._grant = r.str();
+            out = std::move(c);
+            break;
+        }
+        case 8: {
+            lineage_state_command c;
+            c._account = r.str();
+            c._id = r.u64();
+            const auto st = r.u8();
+            if (st > static_cast<std::uint8_t>(lineage_state::retired)) {
+                throw ec2_codec_error("ec2 codec: unknown lineage state");
+            }
+            c._state = static_cast<lineage_state>(st);
+            out = std::move(c);
+            break;
+        }
         default:
             throw ec2_codec_error("ec2 codec: unknown volume command");
     }
@@ -359,14 +398,15 @@ public:
     auto apply(const std::vector<std::byte>& command, std::uint64_t index)
         -> std::vector<std::byte> {
         _last_applied = index;
-        volume_record_status st = volume_record_status::invalid;
+        auto st = static_cast<std::uint8_t>(volume_record_status::invalid);
         try {
             const auto c = decode_volume_command(command);
-            st = std::visit([this](const auto& v) { return apply_one(v); }, c);
+            st = std::visit(
+                [this](const auto& v) { return static_cast<std::uint8_t>(apply_one(v)); }, c);
         } catch (const ec2_codec_error&) {
-            st = volume_record_status::invalid;
+            st = static_cast<std::uint8_t>(volume_record_status::invalid);
         }
-        return {std::byte{static_cast<unsigned char>(st)}};
+        return {std::byte{st}};
     }
 
     [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
@@ -375,12 +415,14 @@ public:
         for (const auto& [_, v] : _volumes) {
             volume_codec::put(w, v);
         }
+        _lineages.put(w);
         return w.take();
     }
 
     auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void {
         codec::reader r(data);
-        if (r.u8() != k_snapshot_version) {
+        const auto version = r.u8();
+        if (version < 1 || version > k_snapshot_version) {
             throw ec2_codec_error("ec2 codec: unknown volume snapshot version");
         }
         std::map<std::uint64_t, volume_record> out;
@@ -391,8 +433,13 @@ public:
                 throw ec2_codec_error("ec2 codec: bad volume ID in snapshot");
             }
         }
+        lineage_table lineages;
+        if (version >= 2) {
+            lineages.get(r);
+        }
         r.expect_end("volume snapshot");
         _volumes = std::move(out);
+        _lineages = std::move(lineages);
         _last_applied = index;
     }
 
@@ -405,9 +452,18 @@ public:
         const auto it = _volumes.find(id);
         return it == _volumes.end() || it->second._account != account ? nullptr : &it->second;
     }
+    [[nodiscard]] auto lineages() const -> const lineage_table& { return _lineages; }
+    /// Whether any volume of `lineage` is not deleted (snapshots, task 12,
+    /// will hold lineages too).
+    [[nodiscard]] auto lineage_in_use(std::uint64_t lineage) const -> bool {
+        return std::ranges::any_of(_volumes, [&](const auto& kv) {
+            return kv.second._lineage == lineage && kv.second._deleted_ms == 0;
+        });
+    }
 
 private:
-    static constexpr std::uint8_t k_snapshot_version = 1;
+    /// v1: volumes; v2 adds lineages.
+    static constexpr std::uint8_t k_snapshot_version = 2;
 
     auto mutable_find(std::string_view account, std::uint64_t id) -> volume_record* {
         const auto it = _volumes.find(id);
@@ -479,7 +535,12 @@ private:
         return volume_record_status::ok;
     }
 
+    auto apply_one(const put_lineage_command& c) -> lineage_status { return _lineages.apply(c); }
+    auto apply_one(const lineage_ready_command& c) -> lineage_status { return _lineages.apply(c); }
+    auto apply_one(const lineage_state_command& c) -> lineage_status { return _lineages.apply(c); }
+
     std::map<std::uint64_t, volume_record> _volumes;
+    lineage_table _lineages;
     std::uint64_t _last_applied = 0;
 };
 
@@ -543,26 +604,32 @@ public:
 };
 
 /// The volume-record group, as the service reaches it.
-class volume_record_store {
+class volume_record_store : public lineage_store {
 public:
-    volume_record_store() = default;
-    volume_record_store(const volume_record_store&) = delete;
-    volume_record_store(volume_record_store&&) = delete;
-    auto operator=(const volume_record_store&) -> volume_record_store& = delete;
-    auto operator=(volume_record_store&&) -> volume_record_store& = delete;
-    virtual ~volume_record_store() = default;
-
     virtual auto submit(const volume_record_command& c) -> std::optional<volume_record_status> = 0;
     virtual auto read(const std::function<void(const volume_record_state_machine&)>& f) const
         -> void = 0;
+
+    [[nodiscard]] auto lineage(std::string_view account, std::uint64_t id) const
+        -> std::optional<lineage_record> override {
+        std::optional<lineage_record> out;
+        read([&](const volume_record_state_machine& sm) {
+            if (const auto* l = sm.lineages().find(account, id)) {
+                out = *l;
+            }
+        });
+        return out;
+    }
 };
 
 class local_volume_record_store final : public volume_record_store {
 public:
     auto submit(const volume_record_command& c) -> std::optional<volume_record_status> override {
-        const std::scoped_lock lock(_mutex);
-        return static_cast<volume_record_status>(
-            std::to_integer<std::uint8_t>(_sm.apply(encode_command(c), ++_index).front()));
+        return static_cast<volume_record_status>(apply(c));
+    }
+    auto submit_lineage(const lineage_command& c) -> std::optional<lineage_status> override {
+        return static_cast<lineage_status>(
+            std::visit([this](const auto& v) { return apply(volume_record_command{v}); }, c));
     }
     auto read(const std::function<void(const volume_record_state_machine&)>& f) const
         -> void override {
@@ -571,6 +638,11 @@ public:
     }
 
 private:
+    auto apply(const volume_record_command& c) -> std::uint8_t {
+        const std::scoped_lock lock(_mutex);
+        return std::to_integer<std::uint8_t>(_sm.apply(encode_command(c), ++_index).front());
+    }
+
     mutable std::mutex _mutex;
     volume_record_state_machine _sm;
     std::uint64_t _index = 0;
@@ -616,11 +688,13 @@ public:
     using default_key_fn = std::function<std::string(const call_context&)>;
 
     volume_service(catalog_store& catalog, volume_record_store& records, volume_backend& backend,
-                   region_config region, std::shared_ptr<const aws_query::marker_sealer> sealer,
+                   lineage_keys& keys, region_config region,
+                   std::shared_ptr<const aws_query::marker_sealer> sealer,
                    default_key_fn default_key, volume_limits limits = {})
         : _catalog(catalog),
           _records(records),
           _backend(backend),
+          _keys(keys),
           _region(std::move(region)),
           _sealer(std::move(sealer)),
           _default_key(std::move(default_key)),
@@ -656,8 +730,21 @@ public:
         fe.on("DescribeVolumesModifications", read(&volume_service::describe_modifications));
     }
 
-    /// Drops records deleted more than an hour ago (the leader runs it).
+    /// The leader's sweep: retires lineages no volume uses (finishing any a
+    /// lost answer left half done), then drops records deleted more than
+    /// an hour ago.
     auto purge(std::int64_t now_ms) -> void {
+        std::vector<std::pair<std::string, std::uint64_t>> unused;
+        _records.read([&](const volume_record_state_machine& sm) {
+            for (const auto& [id, l] : sm.lineages().all()) {
+                if (l._state != lineage_state::retired && !sm.lineage_in_use(id)) {
+                    unused.emplace_back(l._account, id);
+                }
+            }
+        });
+        for (const auto& [account, id] : unused) {
+            (void)_keys.retire(account, id);
+        }
         (void)_records.submit(purge_volumes_command{now_ms});
     }
 
@@ -665,6 +752,7 @@ private:
     catalog_store& _catalog;
     volume_record_store& _records;
     volume_backend& _backend;
+    lineage_keys& _keys;
     region_config _region;
     std::shared_ptr<const aws_query::marker_sealer> _sealer;
     default_key_fn _default_key;
@@ -1103,6 +1191,10 @@ private:
                 (*put != volume_record_status::ok && *put != volume_record_status::duplicate)) {
                 return unavailable();
             }
+            if (auto e = _keys.provision(v._account, v._lineage, v._kms_key)) {
+                (void)_records.submit(fail_volume_command{v._account, v._id});
+                return *e;
+            }
             const auto r = _backend.create(spec_of(v._id, v._lineage, in->_shape));
             if (r != volume_refusal::none) {
                 (void)_records.submit(fail_volume_command{v._account, v._id});
@@ -1130,6 +1222,11 @@ private:
         const auto d = _records.submit(delete_volume_record_command{v->_account, id, now_ms()});
         if (!d) {
             return unavailable();
+        }
+        const auto in_use = read_records(
+            [&](const volume_record_state_machine& sm) { return sm.lineage_in_use(v->_lineage); });
+        if (!in_use) {
+            (void)_keys.retire(v->_account, v->_lineage);  // purge() retries a failure
         }
         return std::string(aws_ec2::return_true);
     }

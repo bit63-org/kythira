@@ -71,7 +71,8 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `tests/ec2_account_settings_test.cpp` | the EBS default calls, KMS key forms, the group's snapshot | 11 |
 | `include/kythira/ec2/ec2_client_token.hpp` | ClientToken idempotency over the catalog's token index, shared by every service whose creates take a token | 4, 10, 11 |
 | `include/kythira/ec2/ec2_volumes.hpp` | the EBS volume operations (Create, Delete, Describe, DescribeVolumeStatus, Modify, DescribeVolumesModifications, EnableVolumeIO, the AutoEnableIO attribute): EBS's type bounds, gp2/gp3 to class `general` and io1/io2 to `provisioned`, states and status derived from the master's view, the volume-record group's state machine and its in-process store | 11 |
-| `tests/ec2_volumes_test.cpp` | the volume operations over a fake master, the record group's codec and snapshot | 11 |
+| `include/kythira/ec2/ec2_lineage_keys.hpp` | per-lineage KMS keys: the `kms_client` calls the controller makes, the lineage records (provisioning, ready, retiring, retired) kept in the volume-record group, provisioning with the tenant layer through a grant, the VolumeKey sealed to a helm by KMS, retirement with the shortest deletion window | 11 |
+| `tests/ec2_volumes_test.cpp` | the volume operations over a fake master and a fake KMS, lineage keys and grants, the record group's codec and snapshot | 11 |
 | `include/kythira/ec2/ec2_volume_backend.hpp` | the volume operations' backend over a volume group's master (`KYTHIRA_EC2_FLEET`); its test is a case of `ec2_volume_master_test` | 11 |
 | `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
 
