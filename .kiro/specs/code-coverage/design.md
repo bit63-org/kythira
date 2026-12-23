@@ -42,7 +42,7 @@ git commit
             │   built with a different compiler)
             ├── cmake --build build-coverage   (incremental instrumented build)
             ├── delete stale *.profraw
-            ├── LLVM_PROFILE_FILE=%p-%m.profraw ctest -LE "^(slow|performance|verbose|benchmark|docker)$"
+            ├── LLVM_PROFILE_FILE=profiles/%m.profraw ctest -LE "^(slow|performance|verbose|benchmark|docker)$"
             │       --repeat until-pass:3   (fast subset; retries absorb flakes)
             ├── llvm-profdata merge -sparse *.profraw -o merged.profdata
             ├── llvm-cov report --instr-profile=merged.profdata <bins> --ignore-filename-regex=...
@@ -96,8 +96,11 @@ Three custom targets are defined (`CMakeLists.txt:857-939`):
 - **`coverage-reset`** — deletes all `*.profraw` files under the build
   directory without rebuilding or re-running tests.
 - **`coverage`** — deletes stale `*.profraw`; runs the full CTest suite with
-  `LLVM_PROFILE_FILE=<dir>/%p-%m.profraw` so every test process (including
-  multi-process fixtures) writes its own uniquely named raw profile; invokes
+  `LLVM_PROFILE_FILE=<dir>/profiles/%m.profraw`, so every process of one
+  binary (including multi-process fixtures and their daemons) merges its
+  counters into that binary's one raw profile under a file lock. One profile
+  per process (`%p-%m`) gave the same sums but left one copy of a binary's
+  counter, data and name sections per process start; invokes
   `cmake/llvm_coverage.cmake` in `MODE=report`, which merges profiles with
   `llvm-profdata merge -sparse` and prints a filtered `llvm-cov report`
   summary.

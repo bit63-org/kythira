@@ -110,7 +110,7 @@ pre-commit hook.
 
 - [x] 5. Define `coverage` target
   - Steps: delete `*.profraw` → `ctest -j$(nproc)` with
-    `LLVM_PROFILE_FILE=%p-%m.profraw` → `cmake/llvm_coverage.cmake` (merge +
+    `LLVM_PROFILE_FILE=profiles/%m.profraw` (one merged profile per binary) → `cmake/llvm_coverage.cmake` (merge +
     `llvm-cov report`)
   - Exclusions: `build-coverage/`, `vcpkg_installed/`, `/usr/`, `cmd/`,
     `tests/docker_chaos/`, `examples/`
