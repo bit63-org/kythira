@@ -125,6 +125,10 @@ public:
         boost::asio::post(_strand, [self] { self->do_close(); });
     }
 
+    /// Close here and now, on the calling thread. Only for stop(), once no
+    /// thread runs the I/O context: nothing else can be on the strand.
+    auto close_unstranded() -> void { do_close(); }
+
     [[nodiscard]] auto source() const -> const std::string& { return _session._source; }
 
     /// A pub/sub message from any thread (task 29). Past the output buffer
@@ -973,6 +977,23 @@ auto redis_gateway<Host, Logger, Metrics>::stop() -> void {
         }
     }
     _io_threads.clear();
+    // io_context::stop() drops handlers that have not run yet, and the
+    // close() posted above may be one of them: its connection then kept a
+    // pending read, and with it an open socket, until the gateway was
+    // destroyed, so a drained client waited for an EOF that never came. No
+    // thread runs the strands now, so close what is still open here.
+    {
+        std::lock_guard<std::mutex> lock(_connections_mutex);
+        for (auto& [ptr, weak] : _connections) {
+            if (auto c = weak.lock()) {
+                live.push_back(std::move(c));
+            }
+        }
+    }
+    for (auto& c : live) {
+        c->close_unstranded();
+    }
+    live.clear();
     _acceptors.clear();
     _tls_acceptors.clear();
     {
