@@ -331,6 +331,36 @@ if(ENABLE_COVERAGE)
         message(STATUS "ENABLE_COVERAGE: forcing CMAKE_BUILD_TYPE=Debug")
     endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprofile-instr-generate -fcoverage-mapping")
+    # Line tables, not full DWARF. Coverage reads only the
+    # __llvm_covmap/__llvm_covfun/__llvm_prf_* sections, so the type and
+    # variable DWARF that Debug's -g adds is dead weight here, and it is most
+    # of the build: measured on beast_server_test (clang 18, mold), -g made a
+    # 146 MB binary from a 75 MB object; line tables alone make 63 MB from
+    # 43 MB, with an identical llvm-cov report. Line tables still give
+    # backtraces file:line. This option comes after CMAKE_CXX_FLAGS_DEBUG on
+    # the command line, and the last -g* flag wins. Set it to -g to get full
+    # debug info back for a debugging session.
+    set(KYTHIRA_COVERAGE_DEBUG_INFO "-gline-tables-only" CACHE STRING
+        "Debug-info flag for ENABLE_COVERAGE builds (-gline-tables-only, -g, -g0)")
+    if(KYTHIRA_COVERAGE_DEBUG_INFO)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${KYTHIRA_COVERAGE_DEBUG_INFO}>")
+    endif()
+    # Strip executables at link time. After the debug-info change above, a
+    # CI coverage run still held 117 GiB of executables (1,065 of them),
+    # mostly .symtab/.strtab: every instrumented function also carries
+    # __profc_/__profd_ symbols with its full mangled name. mold's
+    # --strip-all drops the symbol tables and debug sections but keeps the
+    # non-allocated __llvm_covfun/__llvm_covmap sections llvm-cov reads
+    # (llvm-strip --strip-all does not, so a post-link strip would break
+    # the report). Measured on beast_server_test: 63 MB -> 18 MB, and
+    # llvm-cov report and show output byte for byte the same. The cost is
+    # unsymbolized crash backtraces in this build only, so it is opt-in;
+    # ci.yml's Coverage job turns it on.
+    option(KYTHIRA_COVERAGE_STRIP
+        "Link ENABLE_COVERAGE executables with --strip-all (keeps coverage sections under mold)" OFF)
+    if(KYTHIRA_COVERAGE_STRIP)
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--strip-all")
+    endif()
     # -latomic: clang with GCC's libstdc++ doesn't provide __atomic_is_lock_free
     # as a compiler builtin the way GCC does; libatomic supplies it at link time.
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fprofile-instr-generate -latomic")
@@ -2692,10 +2722,16 @@ if(ENABLE_COVERAGE)
             COMMENT "Resetting coverage counters"
         )
 
+        # %m, not %p-%m: every process of one binary merges its counters
+        # into that binary's single profile under a file lock, instead of
+        # leaving its own copy of the binary's whole counter, data and name
+        # sections behind. The sums are the same; the disk used is one
+        # profile per binary rather than one per process, which matters for
+        # tests that start and kill daemons hundreds of times.
         add_custom_target(coverage
             COMMAND find "${CMAKE_BINARY_DIR}" -name "*.profraw" -delete
             COMMAND ${CMAKE_COMMAND} -E env
-                    "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/%p-%m.profraw"
+                    "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/profiles/%m.profraw"
                     ${CMAKE_CTEST_COMMAND} -j${PROCESSOR_COUNT} --output-on-failure
             COMMAND ${CMAKE_COMMAND}
                     -DBUILD_DIR=${CMAKE_BINARY_DIR}
@@ -2712,7 +2748,7 @@ if(ENABLE_COVERAGE)
         add_custom_target(coverage-html
             COMMAND find "${CMAKE_BINARY_DIR}" -name "*.profraw" -delete
             COMMAND ${CMAKE_COMMAND} -E env
-                    "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/%p-%m.profraw"
+                    "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/profiles/%m.profraw"
                     ${CMAKE_CTEST_COMMAND} -j${PROCESSOR_COUNT} --output-on-failure
             COMMAND ${CMAKE_COMMAND}
                     -DBUILD_DIR=${CMAKE_BINARY_DIR}

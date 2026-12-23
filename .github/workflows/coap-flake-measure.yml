@@ -336,7 +336,7 @@ jobs:
             # Under the coverage profile, set the same profile-file pattern
             # ci.yml's Coverage job uses, so instrumentation cost is included.
             if [ "$PROFILE" = "coverage" ]; then
-              export LLVM_PROFILE_FILE="$PWD/build/%p-%m.profraw"
+              export LLVM_PROFILE_FILE="$PWD/build/profiles/%m.profraw"
             fi
             ctest --test-dir build "${SEL[@]}" -j"$JOBS" \
               --output-junit "$PWD/flake-results/run-$i.xml" \

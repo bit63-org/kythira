@@ -202,9 +202,10 @@ else
     CTEST_LABEL_ARGS="-LE ^(slow|performance|verbose|benchmark|docker)$"
 fi
 
-# Each test process writes its own profraw file keyed by PID + module hash.
+# Every process of one test binary merges into that binary's profile (%m),
+# so disk use is one profile per binary, not one per process.
 # shellcheck disable=SC2086
-if ! LLVM_PROFILE_FILE="${COVERAGE_BUILD}/%p-%m.profraw" \
+if ! LLVM_PROFILE_FILE="${COVERAGE_BUILD}/profiles/%m.profraw" \
      ctest --test-dir "${COVERAGE_BUILD}" \
            -j"$(nproc)" \
            ${CTEST_LABEL_ARGS} \

@@ -3171,6 +3171,7 @@ jobs:
           # feature set and coverage instrumentation compose.
           cmake -B build-coverage -G Ninja \
             -DENABLE_COVERAGE=ON \
+            -DKYTHIRA_COVERAGE_STRIP=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
             -DKYTHIRA_KCONFIG_STRICT=ON \
@@ -3190,6 +3191,8 @@ jobs:
             --compiler clang++-18 \
             --expect CMAKE_BUILD_TYPE=Debug \
             --expect ENABLE_COVERAGE=ON \
+            --expect KYTHIRA_COVERAGE_DEBUG_INFO=-gline-tables-only \
+            --expect KYTHIRA_COVERAGE_STRIP=ON \
             --expect KYTHIRA_KCONFIG_STRICT=ON \
             --expect KYTHIRA_TEST_TIMEOUT_SCALE=4 \
             --expect KYTHIRA_TEST_REPORT_DIR=${{ github.workspace }}/case-reports
@@ -3197,14 +3200,26 @@ jobs:
       - name: Build (Coverage)
         run: cmake --build build-coverage -j$(nproc)
 
-      # So the next disk-space failure shows how close the build came.
+      # So the next disk-space failure shows how close the build came, and
+      # what in build-coverage took the room. On bit63 `df` shows the whole
+      # shared host disk, so the du lines are this job's own numbers.
       - name: Disk after the coverage build
         if: ${{ !cancelled() }}
-        run: df -h / /mnt build-coverage 2>/dev/null || true
+        run: scripts/coverage-disk-report.sh build-coverage
 
       # Same check as build-and-test's; see scripts/check-linker.sh.
       - name: Assert binaries were linked by mold
         run: scripts/check-linker.sh mold build-coverage
+
+      # Nothing after this point reads an object file or a static archive:
+      # the tests run the linked binaries and llvm-cov reads their coverage
+      # sections. Deleting them before the tests shrinks the build's share
+      # of the disk to the binaries for the rest of the job, which leaves
+      # the test run's profiles room on a shared or small disk.
+      - name: Drop object files and archives the tests do not need
+        run: |
+          find build-coverage \( -name '*.o' -o -name '*.a' \) -type f -delete
+          du -sh build-coverage
 
       # The numbers Requirement 5.5 wants in the job summary, and the ones
       # Requirement 6 is checked against. `always()` so a failed build still
@@ -3225,7 +3240,12 @@ jobs:
         run: |
           set -o pipefail
           find build-coverage -name '*.profraw' -delete
-          LLVM_PROFILE_FILE='${{ github.workspace }}/build-coverage/%p-%m.profraw' \
+          # %m, not %p-%m: every process of a binary merges its counters
+          # into that binary's one profile under a file lock. With %p each
+          # process left its own full copy of the binary's counter, data
+          # and name sections, and tests that start and kill daemons over
+          # and over left one per start. The merged counts are the same.
+          LLVM_PROFILE_FILE='${{ github.workspace }}/build-coverage/profiles/%m.profraw' \
           ctest --test-dir build-coverage \
             -j$(nproc) \
             --output-on-failure \
@@ -3236,6 +3256,10 @@ jobs:
             -LE '^(slow|performance|verbose|benchmark|docker)$' \
             2>&1 | tee ctest-coverage-out.txt
         continue-on-error: true
+
+      - name: Disk after the coverage tests
+        if: ${{ !cancelled() }}
+        run: scripts/coverage-disk-report.sh build-coverage
 
       # The coverage percentage is only meaningful if the tests behind it ran.
       # A silently shrinking test set lowers coverage without any job turning
