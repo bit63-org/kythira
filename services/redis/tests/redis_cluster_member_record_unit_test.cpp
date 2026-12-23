@@ -155,6 +155,58 @@ BOOST_AUTO_TEST_CASE(cluster_nodes_lines_are_read) {
     BOOST_TEST(!redis_parse_cluster_nodes("garbage line").has_value());
 }
 
+BOOST_AUTO_TEST_CASE(cluster_nodes_lines_carry_the_slots_a_node_imports) {
+    const std::string text = std::string(40, 'b') +
+                             " 10.0.0.2:7001@17001 myself,master - 0 0 2 connected 0-15 [16-<-" +
+                             std::string(40, 'e') + "] [17-<-" + std::string(40, 'e') +
+                             "] [5461->-" + std::string(40, 'a') + "]\n";
+    auto nodes = redis_parse_cluster_nodes(text);
+    BOOST_REQUIRE_MESSAGE(nodes.has_value(), (nodes ? "" : nodes.error()));
+    BOOST_REQUIRE_EQUAL(nodes->size(), 1U);
+    BOOST_TEST(redis_member_slots_text((*nodes)[0]._slots) == "0-15");
+    BOOST_TEST(redis_member_slots_text((*nodes)[0]._importing) == "16-17");
+}
+
+namespace {
+
+auto slot_set(std::string_view text) -> redis_bus_slot_bitmap {
+    auto s = redis_member_slots_parse(text);
+    BOOST_REQUIRE(s.has_value());
+    return *s;
+}
+
+}  // namespace
+
+// Regression: a holder killed mid-export finished steps after its last
+// record write; the gateway that took over restored a member that still
+// owned them and, routing only the first step as migrating, created a
+// key the Redis node had already taken (one lost INCR, one key left in
+// Kythira after EXPORT, cluster_member_chaos_test on Podman).
+BOOST_AUTO_TEST_CASE(a_takeover_gives_up_the_slots_the_target_already_owns) {
+    redis_cluster_nodes_line target;
+    target._slots = slot_set("0-47");       // three steps of 16 finished
+    target._importing = slot_set("48-63");  // the fourth under way
+    const auto plan =
+        redis_member_takeover_plan_of(slot_set("0-5460"), slot_set("0-16383"), 16, target);
+    BOOST_TEST(redis_member_slots_text(plan._release) == "0-47");
+    BOOST_TEST(redis_member_slots_text(plan._ask) == "48-63");
+}
+
+BOOST_AUTO_TEST_CASE(a_takeover_routes_the_first_step_as_migrating_when_the_target_imports_none) {
+    const redis_cluster_nodes_line target;
+    const auto plan =
+        redis_member_takeover_plan_of(slot_set("100-200"), slot_set("0-16383"), 16, target);
+    BOOST_TEST(plan._release.empty());
+    BOOST_TEST(redis_member_slots_text(plan._ask) == "100-115");
+}
+
+BOOST_AUTO_TEST_CASE(a_takeover_without_the_target_routes_every_slot_left_as_migrating) {
+    const auto plan =
+        redis_member_takeover_plan_of(slot_set("0-99"), slot_set("50-16383"), 16, std::nullopt);
+    BOOST_TEST(plan._release.empty());
+    BOOST_TEST(redis_member_slots_text(plan._ask) == "50-99");
+}
+
 BOOST_AUTO_TEST_CASE(a_new_holder_restores_the_member_and_pings_its_peers) {
     auto c = redis_member_config_of(options(), "10.0.0.9", 6379, 16379);
     BOOST_REQUIRE(c.has_value());

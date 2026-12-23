@@ -384,6 +384,7 @@ struct redis_cluster_nodes_line {
     std::uint64_t _config_epoch = 0;
     bool _connected = false;
     redis_bus_slot_bitmap _slots{};
+    redis_bus_slot_bitmap _importing{};  ///< `[slot-<-id]`: slots this node is importing
 
     [[nodiscard]] auto has(std::string_view f) const -> bool {
         return std::ranges::find(_flags, f) != _flags.end();
@@ -391,8 +392,9 @@ struct redis_cluster_nodes_line {
 };
 
 /// Every line of a `CLUSTER NODES` reply; the reason when one is
-/// unreadable. Slot ranges are read; migrating/importing entries
-/// (`[slot->-id]`) are skipped.
+/// unreadable. Slot ranges are read, and so are the slots a node is
+/// importing (`[slot-<-id]`, which only its own line shows); migrating
+/// entries (`[slot->-id]`) are skipped.
 [[nodiscard]] inline auto redis_parse_cluster_nodes(std::string_view text)
     -> redis_bus_result<std::vector<redis_cluster_nodes_line>, std::string> {
     using namespace redis_member_detail;
@@ -427,6 +429,12 @@ struct redis_cluster_nodes_line {
         n._connected = f[7] == "connected";
         for (std::size_t i = 8; i < f.size(); ++i) {
             if (f[i].starts_with('[')) {
+                if (const auto arrow = f[i].find("-<-"); arrow != std::string_view::npos) {
+                    if (const auto slot = number<std::uint16_t>(f[i].substr(1, arrow - 1));
+                        slot && *slot < redis_bus_slots) {
+                        redis_bus_set_slot(n._importing, *slot, true);
+                    }
+                }
                 continue;
             }
             auto slots = redis_member_slots_parse(f[i]);
@@ -440,6 +448,52 @@ struct redis_cluster_nodes_line {
         out.push_back(std::move(n));
     }
     return out;
+}
+
+/// What a gateway taking a member over in the middle of an export does
+/// with the slots still to export that the member's record says it owns.
+struct redis_member_takeover_plan {
+    /// Slots the target already owns: the previous holder finished them
+    /// (`CLUSTER SETSLOT NODE`) after its last record write. The member
+    /// gives them up before it serves anyone.
+    std::vector<std::uint16_t> _release;
+    /// Slots routed as migrating (a key missing here is `-ASK`ed to the
+    /// target, never created here) until the export carries on.
+    std::vector<std::uint16_t> _ask;
+};
+
+/// The plan for `pending` (the slots left to export), `owned` (the slots
+/// the restored member owns), `step` (slots per export step) and the
+/// target's own `CLUSTER NODES` line, if it could be read.
+///
+/// The record is written a few times a lease, so it can be behind the
+/// previous holder by several finished steps. A slot the target owns is
+/// released. One it is importing, and the first `step` the export resumes
+/// with, are routed as migrating: some of their keys may already be on
+/// the target. Without the target's line nothing says how far the
+/// previous holder got, so every slot left is routed as migrating: a new
+/// key there is sent to the target (which may answer `-MOVED` back until
+/// the export reaches it) rather than written here, where it could stay
+/// behind in a slot Redis owns.
+[[nodiscard]] inline auto redis_member_takeover_plan_of(
+    const redis_bus_slot_bitmap& pending, const redis_bus_slot_bitmap& owned, std::uint64_t step,
+    const std::optional<redis_cluster_nodes_line>& target) -> redis_member_takeover_plan {
+    redis_member_takeover_plan plan;
+    std::uint64_t left = 0;  // slots left to export, in order
+    for (std::uint16_t slot = 0; slot < redis_bus_slots; ++slot) {
+        if (!redis_bus_slot_owned(pending, slot) || !redis_bus_slot_owned(owned, slot)) {
+            continue;
+        }
+        if (target && redis_bus_slot_owned(target->_slots, slot)) {
+            plan._release.push_back(slot);
+            continue;
+        }
+        if (!target || redis_bus_slot_owned(target->_importing, slot) || left < step) {
+            plan._ask.push_back(slot);
+        }
+        ++left;
+    }
+    return plan;
 }
 
 class redis_cluster_member_service;
