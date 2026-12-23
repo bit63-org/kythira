@@ -13,6 +13,9 @@
 #include <kythira/ec2/ec2_volumes.hpp>
 
 #include <array>
+#include <functional>
+#include <span>
+#include <vector>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -123,16 +126,141 @@ struct fake_backend final : ec2::volume_backend {
     }
 };
 
+/// KMS as maps: ciphertexts name their key, so a test can see which key
+/// sealed what; the recipient frame is the inner blob, the recipient and
+/// the AAD side by side.
+struct fake_kms final : ec2::kms_client {
+    std::map<std::string, bool, std::less<>> _keys;  ///< ARN -> enabled
+    std::map<std::string, std::uint32_t, std::less<>> _scheduled;
+    std::map<std::string, std::string, std::less<>> _grants;  ///< grant -> key
+    std::vector<std::string> _calls;
+    int _created = 0;
+    bool _down = false;
+
+    static auto bytes(std::string_view s) -> ec2::kms_bytes {
+        ec2::kms_bytes b;
+        for (const char c : s) {
+            b.push_back(static_cast<std::byte>(c));
+        }
+        return b;
+    }
+    static auto text(std::span<const std::byte> b) -> std::string {
+        std::string s;
+        for (const auto c : b) {
+            s.push_back(static_cast<char>(c));
+        }
+        return s;
+    }
+    static auto ctx_text(const ec2::kms_context& c) -> std::string {
+        std::string s;
+        for (const auto& [k, v] : c) {
+            s += k + "=" + v + ";";
+        }
+        return s;
+    }
+    template<class T> auto check(std::string_view key) -> std::optional<ec2::kms_result<T>> {
+        if (_down) {
+            return ec2::kms_result<T>{ec2::kms_failure::unavailable};
+        }
+        const auto it = _keys.find(key);
+        if (it == _keys.end()) {
+            return ec2::kms_result<T>{ec2::kms_failure::not_found};
+        }
+        if (!it->second || _scheduled.contains(key)) {
+            return ec2::kms_result<T>{ec2::kms_failure::disabled};
+        }
+        return std::nullopt;
+    }
+
+    auto create_key(std::string_view description) -> ec2::kms_result<std::string> override {
+        _calls.emplace_back("CreateKey " + std::string(description));
+        if (_down) {
+            return ec2::kms_failure::unavailable;
+        }
+        auto arn = "arn:aws:kms:us-east-1:000000000000:key/lineage-" + std::to_string(++_created);
+        _keys[arn] = true;
+        return arn;
+    }
+    auto generate_data_key_without_plaintext(std::string_view key, const ec2::kms_context& c)
+        -> ec2::kms_result<ec2::kms_bytes> override {
+        if (auto e = check<ec2::kms_bytes>(key)) {
+            return *e;
+        }
+        return bytes("W[" + std::string(key) + "|" + ctx_text(c) + "]");
+    }
+    auto create_grant(std::string_view key, std::string_view account, const ec2::kms_context&)
+        -> ec2::kms_result<std::string> override {
+        if (auto e = check<std::string>(key)) {
+            return *e;
+        }
+        if (account != "111122223333") {
+            return ec2::kms_failure::access_denied;
+        }
+        auto id = "grant-" + std::to_string(_grants.size() + 1);
+        _grants[id] = std::string(key);
+        return id;
+    }
+    auto encrypt(std::string_view key, std::span<const std::byte> plain, const ec2::kms_context&)
+        -> ec2::kms_result<ec2::kms_bytes> override {
+        if (auto e = check<ec2::kms_bytes>(key)) {
+            return *e;
+        }
+        return bytes("E[" + std::string(key) + "|" + text(plain) + "]");
+    }
+    auto decrypt(std::string_view key, std::span<const std::byte> cipher, const ec2::kms_context&)
+        -> ec2::kms_result<ec2::kms_bytes> override {
+        if (auto e = check<ec2::kms_bytes>(key)) {
+            return *e;
+        }
+        const auto t = text(cipher);
+        const auto prefix = "E[" + std::string(key) + "|";
+        if (!t.starts_with(prefix)) {
+            return ec2::kms_failure::access_denied;
+        }
+        return bytes(t.substr(prefix.size(), t.size() - prefix.size() - 1));
+    }
+    auto decrypt_for_recipient(std::string_view key, std::span<const std::byte> cipher,
+                               const ec2::kms_context&, std::span<const std::byte> recipient,
+                               std::span<const std::byte> aad)
+        -> ec2::kms_result<ec2::kms_bytes> override {
+        if (auto e = check<ec2::kms_bytes>(key)) {
+            return *e;
+        }
+        if (!text(cipher).starts_with("W[" + std::string(key) + "|")) {
+            return ec2::kms_failure::access_denied;
+        }
+        return bytes("H[" + text(recipient) + "|" + text(aad) + "|" + text(cipher) + "]");
+    }
+    auto retire_grant(std::string_view, std::string_view grant) -> ec2::kms_result<bool> override {
+        if (_down) {
+            return ec2::kms_failure::unavailable;
+        }
+        _grants.erase(std::string(grant));
+        return true;
+    }
+    auto schedule_key_deletion(std::string_view key, std::uint32_t days)
+        -> ec2::kms_result<bool> override {
+        if (_down) {
+            return ec2::kms_failure::unavailable;
+        }
+        _scheduled[std::string(key)] = days;
+        return true;
+    }
+};
+
 struct fixture {
     allow_all auth;
     ec2::front_end<allow_all> fe{ec2::front_end_config{}, auth};
     ec2::local_network_store catalog;
     ec2::local_volume_record_store records;
     fake_backend backend;
+    fake_kms kms;
+    ec2::lineage_keys keys{records, kms};
     ec2::volume_service svc{
         catalog,
         records,
         backend,
+        keys,
         ec2::region_config{"us-east-1",
                            "ec2.us-east-1.amazonaws.com",
                            {{"us-east-1a", "use1-az1"}, {"us-east-1b", "use1-az2"}}},
@@ -195,6 +323,7 @@ BOOST_FIXTURE_TEST_CASE(create_maps_types_to_classes, fixture) {
     BOOST_TEST(element(ok("Action=CreateVolume&AvailabilityZone=us-east-1a&Size=1"), "iops") ==
                "100");
 
+    kms._keys["arn:aws:kms:us-east-1:111122223333:alias/team"] = true;
     const auto io2 =
         ok("Action=CreateVolume&AvailabilityZoneId=use1-az2&Size=100&VolumeType=io2"
            "&Iops=20000&MultiAttachEnabled=true&KmsKeyId=alias/team");
@@ -369,6 +498,89 @@ BOOST_FIXTURE_TEST_CASE(client_token_creates_once, fixture) {
                "IdempotentParameterMismatch");
 }
 
+BOOST_FIXTURE_TEST_CASE(each_lineage_gets_its_own_key, fixture) {
+    const auto a = id_of(make());
+    const auto b = id_of(make());
+    BOOST_TEST(kms._created == 2);
+    const auto la = records.lineage("111122223333", a).value();
+    BOOST_TEST((la._state == ec2::lineage_state::ready));
+    BOOST_TEST(la._tenant_key.empty());  // the AWS managed key: no tenant layer
+    BOOST_TEST(la._grant.empty());
+    BOOST_TEST(fake_kms::text(la._wrapped).starts_with("W[" + la._key + "|"));
+    BOOST_TEST(fake_kms::text(la._wrapped).find("kythira:ec2:lineage=" + std::to_string(a)) !=
+               std::string::npos);
+    BOOST_TEST(records.lineage("111122223333", b)->_key != la._key);
+    BOOST_TEST(kms._calls.front() == "CreateKey kythira ec2 volume lineage " + std::to_string(a));
+
+    // The VolumeKey leaves KMS sealed to the recipient with the AAD.
+    const auto recipient = fake_kms::bytes("helm-x25519");
+    const auto aad = fake_kms::bytes("server|volume|attachment|gen");
+    const auto frame = keys.volume_key("111122223333", a, recipient, aad);
+    BOOST_REQUIRE(frame.index() == 0U);
+    BOOST_TEST(fake_kms::text(std::get<0>(frame)) ==
+               "H[helm-x25519|server|volume|attachment|gen|" + fake_kms::text(la._wrapped) + "]");
+
+    // The last volume of a lineage gone: its key is scheduled for deletion
+    // with the shortest window.
+    ok("Action=DeleteVolume&VolumeId=" + ec2::render_id(ec2::id_kind::volume, a));
+    BOOST_TEST(kms._scheduled.at(la._key) == 7U);
+    BOOST_TEST((records.lineage("111122223333", a)->_state == ec2::lineage_state::retired));
+    BOOST_TEST(records.lineage("111122223333", a)->_wrapped.empty());
+    BOOST_TEST(keys.volume_key("111122223333", a, recipient, aad).index() == 1U);
+    BOOST_TEST(!kms._scheduled.contains(records.lineage("111122223333", b)->_key));
+}
+
+BOOST_FIXTURE_TEST_CASE(tenant_keys_wrap_the_data_key_through_a_grant, fixture) {
+    const std::string tenant = "arn:aws:kms:us-east-1:111122223333:key/tenant";
+    kms._keys[tenant] = true;
+    const auto id = id_of(make("&KmsKeyId=" + tenant));
+    const auto l = records.lineage("111122223333", id).value();
+    BOOST_TEST(l._tenant_key == tenant);
+    BOOST_TEST(kms._grants.at(l._grant) == tenant);
+    // Only W' is kept: the inner blob under the tenant key.
+    BOOST_TEST(fake_kms::text(l._wrapped).starts_with("E[" + tenant + "|W[" + l._key));
+
+    const auto recipient = fake_kms::bytes("helm");
+    const auto aad = fake_kms::bytes("aad");
+    BOOST_TEST(keys.volume_key("111122223333", id, recipient, aad).index() == 0U);
+    // Disabling the tenant key stops every later attach of the lineage.
+    kms._keys[tenant] = false;
+    const auto refused = keys.volume_key("111122223333", id, recipient, aad);
+    BOOST_REQUIRE(refused.index() == 1U);
+    BOOST_TEST(std::get<1>(refused).code == "InvalidKMSKey.InvalidState");
+    // ...and every create under it.
+    BOOST_TEST(code("Action=CreateVolume&AvailabilityZone=us-east-1a&Size=10&KmsKeyId=" + tenant) ==
+               "InvalidKMSKey.InvalidState");
+    BOOST_TEST(code("Action=CreateVolume&AvailabilityZone=us-east-1a&Size=10&KmsKeyId="
+                    "arn:aws:kms:us-east-1:111122223333:key/missing") ==
+               "InvalidKMSKey.InvalidState");
+    BOOST_TEST(backend._specs.size() == 1U);  // the master was never asked
+
+    // Deleting retires the grant before the lineage key.
+    ok("Action=DeleteVolume&VolumeId=" + ec2::render_id(ec2::id_kind::volume, id));
+    BOOST_TEST(kms._grants.empty());
+    BOOST_TEST(kms._scheduled.contains(l._key));
+    BOOST_TEST(!kms._scheduled.contains(tenant));
+}
+
+BOOST_FIXTURE_TEST_CASE(kms_outages_are_retried, fixture) {
+    kms._down = true;
+    BOOST_TEST(code("Action=CreateVolume&AvailabilityZone=us-east-1a&Size=10") == "InternalError");
+    BOOST_TEST(backend._specs.empty());
+    kms._down = false;
+    const auto id = id_of(make());
+    const auto l = records.lineage("111122223333", id).value();
+
+    kms._down = true;
+    ok("Action=DeleteVolume&VolumeId=" + ec2::render_id(ec2::id_kind::volume, id));
+    BOOST_TEST((records.lineage("111122223333", id)->_state == ec2::lineage_state::retiring));
+    BOOST_TEST(kms._scheduled.empty());
+    kms._down = false;
+    svc.purge(0);  // the sweep finishes it
+    BOOST_TEST(kms._scheduled.contains(l._key));
+    BOOST_TEST((records.lineage("111122223333", id)->_state == ec2::lineage_state::retired));
+}
+
 BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     ec2::volume_record_state_machine sm;
     ec2::volume_record v;
@@ -403,6 +615,35 @@ BOOST_AUTO_TEST_CASE(record_group_round_trips) {
     BOOST_TEST(copy.find(v._account, 7)->_size_gib == 20U);
     BOOST_TEST(copy.find(v._account, 7)->_deleted_ms == 1000);
 
-    BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 8) == 0);
+    ec2::lineage_record l;
+    l._id = 7;
+    l._account = v._account;
+    l._tenant_key = "arn:aws:kms:us-east-1:111122223333:key/t";
+    BOOST_TEST(st(ec2::put_lineage_command{l}, 8) == 0);
+    BOOST_TEST(st(ec2::put_lineage_command{l}, 9) == 2);
+    BOOST_TEST(st(ec2::lineage_state_command{v._account, 7, ec2::lineage_state::retired}, 10) ==
+               4);  // retired before retiring
+    BOOST_TEST(st(ec2::lineage_ready_command{v._account, 7, "arn:k", {std::byte{1}}, "g"}, 11) ==
+               0);
+    BOOST_TEST(st(ec2::lineage_ready_command{v._account, 7, "arn:k", {std::byte{1}}, "g"}, 12) ==
+               2);
+    BOOST_TEST(st(ec2::lineage_state_command{v._account, 7, ec2::lineage_state::retiring}, 13) ==
+               0);
+    BOOST_TEST(st(ec2::lineage_ready_command{v._account, 7, "arn:k", {std::byte{1}}, "g"}, 14) ==
+               4);  // ready after retiring
+    ec2::volume_record_state_machine with_lineage;
+    with_lineage.restore_from_snapshot(sm.get_state(), 14);
+    BOOST_TEST((with_lineage.lineages().all() == sm.lineages().all()));
+    BOOST_TEST(with_lineage.lineages().find(v._account, 7)->_grant == "g");
+
+    // A v1 snapshot (volumes only) still restores.
+    auto v1 = copy.get_state();
+    v1.front() = std::byte{1};
+    v1.resize(v1.size() - 4);  // the empty lineage table's count
+    ec2::volume_record_state_machine old;
+    old.restore_from_snapshot(v1, 7);
+    BOOST_TEST((old.volumes() == copy.volumes()));
+
+    BOOST_TEST(st(ec2::purge_volumes_command{1000 + ec2::k_deleted_shown_ms + 1}, 15) == 0);
     BOOST_TEST(sm.volumes().empty());
 }

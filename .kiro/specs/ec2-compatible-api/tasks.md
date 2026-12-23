@@ -370,7 +370,19 @@ is one PR unless noted.
     the master's view of each volume on every describe, never stored.
     `ec2_node` serves them once it hosts a volume group (task 13), and
     `AttachVolume` / `DetachVolume` need instances, so both moved to
-    task 13. Still open: lineage keys, grants and `VolumeKey`.
+    task 13.
+  - Part done (December 23, 2026): per-lineage keys
+    (`ec2_lineage_keys.hpp`). A create commits the lineage as
+    `provisioning`, then makes its KMS key and wrapped data key (with a
+    grant on the tenant's key and only the outer blob kept when
+    `KmsKeyId` names one), then commits it `ready`. `volume_key` peels
+    the tenant layer and has KMS seal the data key to the attaching
+    helm. A delete that leaves the lineage unused retires the grant and
+    schedules the key with the shortest window, and the leader's sweep
+    finishes one KMS couldn't. Still open: the `kms_client` over the
+    Kythira KMS module's API (ec2_node's wiring, with task 13), and
+    sweeping keys a lost `CreateKey` answer left behind (found by their
+    description).
 
 - [ ] 12. Snapshots and images
   - `CreateSnapshot`, `CreateSnapshots`, `DeleteSnapshot`,
