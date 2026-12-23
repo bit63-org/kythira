@@ -31,6 +31,9 @@ And one check for all of them: `KYTHIRA.MIGRATE VERIFY` (or the tool's
   short write stop for the final pass and a verify. Use the **RDB file**
   path when an outage the length of a backup and import is acceptable, or
   to seed a new cache before Kythira exists.
+- A self-managed Redis or Valkey **Cluster** of a pinned version: join it
+  as a member and move slots (see *Cluster membership*); clients keep
+  running against the same seeds.
 - Out of Kythira to a self-managed server: replication again (the server
   becomes Kythira's replica). Out to ElastiCache or MemoryDB: bulk copy,
   or an export restored through S3.
@@ -324,13 +327,20 @@ writes on Kythira and repoint the clients.
 
 ## Cluster membership
 
-Joining an existing Redis Cluster as a member (so that a cluster migrates
-by moving slots to Kythira's members, with `CLUSTER` commands and no
-client change) is phase B of the spec (tasks 12-16): the cluster bus,
-gossip, failure detection and slot import and export. **It is not built
-yet**; until it is, use the paths above. A source Redis Cluster is read
-per primary by the bulk copy, and the tool writes a cluster-mode target
-slot by slot.
+A self-managed Redis Cluster or Valkey Cluster of a pinned version can
+also migrate without any of the paths above: Kythira joins it as one or
+more **members** (`KYTHIRA.CLUSTER JOIN`), and slots move from the Redis
+primaries into the members and back (`KYTHIRA.CLUSTER IMPORT` /
+`EXPORT`) one step at a time. Cluster clients keep their seed list and
+are sent on with `-ASK` and `-MOVED` as between two Redis nodes, so
+nothing is repointed and writes never stop. This is phase B of the spec
+(tasks 12-16); the runbook, the pinned versions and the failure handling
+are in [redis-cluster-membership.md](redis-cluster-membership.md).
+
+Managed services (ElastiCache, MemoryDB) do not admit outside cluster
+members, and standalone or Sentinel setups have no cluster bus: use the
+paths above for those. A source Redis Cluster is read per primary by the
+bulk copy, and the tool writes a cluster-mode target slot by slot.
 
 ## Deviations from Redis
 
@@ -341,8 +351,9 @@ slot by slot.
 | M3 | Exports without the snapshot build are consistent per group, not across groups | Stop writes for an export you need consistent across keys; the file's `kythira-consistency` field says `per-group` |
 | M5 | Bulk copy without keyspace notifications needs writes stopped for an exact final state | Without notifications the final pass is a second walk, and keys deleted since the first show as `extra` in the verify |
 
-M4 (a Kythira member is a primary with no replicas) belongs to cluster
-membership, which is not built.
+M4 (a Kythira member is a primary with no replicas) and M6 (an export
+deletes moved keys without the snapshot build) belong to cluster
+membership; see [redis-cluster-membership.md](redis-cluster-membership.md).
 
 ## Building
 
