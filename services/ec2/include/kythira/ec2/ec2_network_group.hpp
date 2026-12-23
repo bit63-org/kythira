@@ -1,0 +1,2441 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file ec2_network_group.hpp
+/// @brief The network group: VPCs, their CIDR blocks, subnets with their
+///        address pools, route tables, routes and associations, and network
+///        interfaces, as a replicated state machine
+///        (`.kiro/specs/ec2-compatible-api/` task 10, design "VPCs, subnets
+///        and route tables" and "Partitioning", Requirements 4.1 and
+///        11.1-11.11).
+///
+/// ### What it holds
+///
+/// Everything antikythera's `VpcConfig` carries for a VPC (its blocks,
+/// subnets, route tables with their routes, the subnets' associations and
+/// the main table), every interface's subnet, MAC, addresses and
+/// attachment (which `MapUpdate` carries), and the address allocators: one
+/// bitmap per subnet IPv4 prefix (8 KiB for a /16) with the five reserved
+/// addresses set from the start, and a growing counter per IPv6 /64.
+/// Groups are keyed `n/<vni>`, so one group may hold many VPCs; nothing
+/// here relates two VPCs.
+///
+/// ### Commands decide, callers allocate
+///
+/// IDs, VNIs and MACs come from the catalog (`ec2_catalog.hpp`) before the
+/// command is proposed, so a create names everything it makes. A create
+/// whose ID already exists is a retried proposal and changes nothing
+/// (`_duplicate`); a client's retry is the ClientToken index's business,
+/// one level up. Every other rule is checked here, against committed
+/// state, so two front ends racing for the last subnet slot or the same
+/// address cannot both win, and every error is EC2's code and message,
+/// decided alike on every replica. Every command carries the caller's
+/// account: another account's resource reads as not found, as on EC2.
+///
+/// ### Versions
+///
+/// Each VPC has a config version and a map version, both starting at 1
+/// and never going back. Every committed change to what `VpcConfig` carries
+/// (a block, subnet, table, route or association) bumps the config version
+/// in the same commit; every change to what `MapUpdate` carries (an
+/// interface attached or detached, its source/destination check) bumps the
+/// map version. The frames themselves are built from this state
+/// (`ec2_network_frames.hpp`), signed and committed to the outboxes of the
+/// VPC's member servers, which are the servers its attached interfaces
+/// are on. `map_applied` records each member's newest applied map version;
+/// a VPC is converged when every member has applied the newest
+/// (Requirement 11.11).
+///
+/// ### Bounds
+///
+/// The commands refuse anything that would make a frame antikythera's
+/// encoder refuses (Requirement 11.7): five IPv4 blocks and one IPv6 /56,
+/// 200 subnets, 200 tables, 1,000 interface routes per table and 4,096
+/// routes across the tables (local routes included), 4,096 interfaces and
+/// 8,192 addresses of each family per VPC. They are checked before the
+/// commit, so the encoder never fails after one.
+///
+/// ### Error codes
+///
+/// Codes follow EC2's documented error list. Where the list leaves the
+/// exact code for a case open (a block still used by a subnet, the main
+/// association) the choice is noted at the site; task 19's recorded EC2
+/// responses confirm or correct them.
+
+#include <kythira/ec2/ec2_codec.hpp>
+#include <kythira/ec2/ec2_tags.hpp>
+
+#include <raft/aws_ec2_protocol.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace kythira::ec2 {
+
+// ---- limits (antikythera's VpcConfig and MapUpdate bounds) ---------------
+
+inline constexpr std::size_t k_max_vpc_ipv4_blocks = 5;
+inline constexpr std::size_t k_max_vpc_subnets = 200;
+inline constexpr std::size_t k_max_vpc_route_tables = 200;
+inline constexpr std::size_t k_max_vpc_routes = 4096;  ///< every table's, local included
+inline constexpr std::size_t k_max_table_nic_routes = 1000;
+inline constexpr std::size_t k_max_vpc_interfaces = 4096;
+inline constexpr std::size_t k_max_vpc_addresses = 8192;  ///< per address family
+/// Addresses of one family on one interface (EC2's largest instance types
+/// allow 50 IPv4 addresses per interface).
+inline constexpr std::size_t k_max_interface_addresses = 50;
+inline constexpr std::uint8_t k_min_ipv4_length = 16;
+inline constexpr std::uint8_t k_max_ipv4_length = 28;
+inline constexpr std::uint8_t k_vpc_ipv6_length = 56;
+inline constexpr std::uint8_t k_subnet_ipv6_length = 64;
+/// The first IPv6 interface ID handed out in a /64: EC2 reserves the
+/// first four, like IPv4's.
+inline constexpr std::uint64_t k_first_ipv6_host = 4;
+
+using ipv6_address = std::array<std::uint8_t, 16>;
+
+/// An IPv4 prefix: the address in host order and its length.
+struct ipv4_cidr {
+    std::uint32_t _prefix = 0;
+    std::uint8_t _length = 0;
+    friend auto operator==(const ipv4_cidr&, const ipv4_cidr&) -> bool = default;
+};
+
+/// An IPv6 prefix.
+struct ipv6_cidr {
+    ipv6_address _prefix{};
+    std::uint8_t _length = 0;
+    friend auto operator==(const ipv6_cidr&, const ipv6_cidr&) -> bool = default;
+};
+
+namespace network_detail {
+
+[[nodiscard]] constexpr auto mask4(std::uint8_t length) -> std::uint32_t {
+    return length == 0 ? 0U : ~std::uint32_t{0} << (32U - length);
+}
+
+[[nodiscard]] constexpr auto host_bits_clear(const ipv4_cidr& c) -> bool {
+    return (c._prefix & ~mask4(c._length)) == 0;
+}
+
+[[nodiscard]] constexpr auto inside4(std::uint32_t a, const ipv4_cidr& c) -> bool {
+    return (a & mask4(c._length)) == c._prefix;
+}
+
+[[nodiscard]] constexpr auto inside4(const ipv4_cidr& inner, const ipv4_cidr& outer) -> bool {
+    return inner._length >= outer._length && inside4(inner._prefix, outer);
+}
+
+[[nodiscard]] constexpr auto overlap4(const ipv4_cidr& a, const ipv4_cidr& b) -> bool {
+    return inside4(a, b) || inside4(b, a);
+}
+
+[[nodiscard]] inline auto prefix_match6(const ipv6_address& a, const ipv6_address& b,
+                                        std::uint8_t length) -> bool {
+    std::size_t bits = length;
+    for (std::size_t i = 0; i < a.size() && bits > 0; ++i) {
+        const auto take = std::min<std::size_t>(bits, 8);
+        const auto m = static_cast<std::uint8_t>(0xFFU << (8U - take));
+        if ((a.at(i) & m) != (b.at(i) & m)) {
+            return false;
+        }
+        bits -= take;
+    }
+    return true;
+}
+
+[[nodiscard]] inline auto host_bits_clear(const ipv6_cidr& c) -> bool {
+    ipv6_address zero{};
+    for (std::size_t i = 0; i < 16; ++i) {
+        const auto bit = i * 8;
+        if (bit + 8 <= c._length) {
+            zero.at(i) = c._prefix.at(i);
+        } else if (bit < c._length) {
+            const auto m = static_cast<std::uint8_t>(0xFFU << (8U - (c._length - bit)));
+            zero.at(i) = static_cast<std::uint8_t>(c._prefix.at(i) & m);
+        }
+    }
+    return zero == c._prefix;
+}
+
+[[nodiscard]] inline auto inside6(const ipv6_cidr& inner, const ipv6_cidr& outer) -> bool {
+    return inner._length >= outer._length &&
+           prefix_match6(inner._prefix, outer._prefix, outer._length);
+}
+
+/// The low 64 bits (the interface ID inside a /64).
+[[nodiscard]] inline auto low64(const ipv6_address& a) -> std::uint64_t {
+    std::uint64_t v = 0;
+    for (std::size_t i = 8; i < 16; ++i) {
+        v = (v << 8U) | a.at(i);
+    }
+    return v;
+}
+
+[[nodiscard]] inline auto with_low64(ipv6_address a, std::uint64_t v) -> ipv6_address {
+    for (std::size_t i = 15; i >= 8; --i) {
+        a.at(i) = static_cast<std::uint8_t>(v & 0xFFU);
+        v >>= 8U;
+    }
+    return a;
+}
+
+[[nodiscard]] inline auto err(std::string_view code, std::string message) -> aws_ec2::error {
+    return aws_ec2::make_error(code, std::move(message));
+}
+
+}  // namespace network_detail
+
+// ---- records ---------------------------------------------------------------
+
+/// One of a VPC's IPv4 blocks, with its association ID.
+struct vpc_ipv4_block {
+    std::uint64_t _association_id = 0;
+    ipv4_cidr _cidr{};
+    friend auto operator==(const vpc_ipv4_block&, const vpc_ipv4_block&) -> bool = default;
+};
+
+/// A VPC's or a subnet's IPv6 block (a /56 or a /64).
+struct ipv6_block {
+    std::uint64_t _association_id = 0;
+    ipv6_address _prefix{};
+    friend auto operator==(const ipv6_block&, const ipv6_block&) -> bool = default;
+};
+
+/// Where a route sends traffic. Gateways (task 17a) add kinds.
+enum class route_target : std::uint8_t {
+    local,
+    network_interface,
+};
+inline constexpr std::uint8_t k_max_route_target =
+    static_cast<std::uint8_t>(route_target::network_interface);
+
+/// How a route was made, as `DescribeRouteTables` shows it (`Origin`).
+enum class route_origin : std::uint8_t {
+    create_route_table,
+    create_route,
+};
+inline constexpr std::uint8_t k_max_route_origin =
+    static_cast<std::uint8_t>(route_origin::create_route);
+
+struct route_record {
+    std::uint8_t _family = 4;  ///< 4 or 6
+    ipv6_address _prefix{};    ///< IPv4 in the first four bytes, the rest zero
+    std::uint8_t _length = 0;
+    route_target _target = route_target::local;
+    std::uint64_t _interface_id = 0;  ///< the target interface; 0 for local
+    std::uint64_t _instance_id = 0;   ///< when made with InstanceId, for display
+    route_origin _origin = route_origin::create_route_table;
+    friend auto operator==(const route_record&, const route_record&) -> bool = default;
+};
+
+/// Routes are ordered as antikythera orders them: family, prefix, length.
+[[nodiscard]] inline auto route_key_less(const route_record& a, const route_record& b) -> bool {
+    if (a._family != b._family) {
+        return a._family < b._family;
+    }
+    if (a._prefix != b._prefix) {
+        return a._prefix < b._prefix;
+    }
+    return a._length < b._length;
+}
+
+[[nodiscard]] inline auto same_destination(const route_record& a, const route_record& b) -> bool {
+    return a._family == b._family && a._prefix == b._prefix && a._length == b._length;
+}
+
+struct route_table_record {
+    std::uint64_t _id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::string _account{};
+    std::uint16_t _number = 0;  ///< the frame's table number, the lowest free one
+    bool _main = false;
+    std::vector<route_record> _routes{};  ///< in route_key_less order
+    tag_map _tags{};
+    friend auto operator==(const route_table_record&, const route_table_record&) -> bool = default;
+};
+
+/// A subnet's explicit association with a table (the main association is
+/// the VPC's `_main_association_id`).
+struct route_table_association {
+    std::uint64_t _id = 0;
+    std::uint64_t _table_id = 0;
+    std::uint64_t _subnet_id = 0;
+    friend auto operator==(const route_table_association&, const route_table_association&)
+        -> bool = default;
+};
+
+struct subnet_record {
+    std::uint64_t _id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::string _account{};
+    std::string _zone{};
+    ipv4_cidr _cidr{};
+    std::optional<ipv6_block> _ipv6{};  ///< a /64
+    bool _assign_ipv6_on_creation = false;
+    bool _default_for_az = false;
+    tag_map _tags{};
+    /// One bit per address of the prefix, the reserved five set.
+    std::vector<std::uint64_t> _used4{};
+    std::uint32_t _free4 = 0;
+    /// IPv6 interface IDs in use, and the next one the counter hands out.
+    std::set<std::uint64_t> _used6{};
+    std::uint64_t _next6 = k_first_ipv6_host;
+    friend auto operator==(const subnet_record&, const subnet_record&) -> bool = default;
+
+    [[nodiscard]] auto size4() const -> std::uint32_t {
+        return std::uint32_t{1} << (32U - _cidr._length);
+    }
+    [[nodiscard]] auto used4(std::uint32_t offset) const -> bool {
+        return ((_used4.at(offset / 64) >> (offset % 64)) & 1U) != 0;
+    }
+    auto set4(std::uint32_t offset, bool on) -> void {
+        auto& w = _used4.at(offset / 64);
+        const auto bit = std::uint64_t{1} << (offset % 64);
+        if (on) {
+            w |= bit;
+        } else {
+            w &= ~bit;
+        }
+    }
+    /// Base, base + 1 (gateway), + 2 (DNS), + 3, and the last.
+    [[nodiscard]] auto reserved4(std::uint32_t offset) const -> bool {
+        return offset <= 3 || offset == size4() - 1;
+    }
+};
+
+/// Where an interface is attached.
+struct interface_attachment {
+    std::uint64_t _attachment_id = 0;
+    std::uint64_t _instance_id = 0;
+    std::uint64_t _server_id = 0;
+    ipv6_address _vtep{};  ///< the server's VTEP (IPv6 underlay address)
+    std::uint32_t _device_index = 0;
+    bool _delete_on_termination = false;
+    std::int64_t _attached_ms = 0;
+    friend auto operator==(const interface_attachment&, const interface_attachment&)
+        -> bool = default;
+};
+
+struct interface_record {
+    std::uint64_t _id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _subnet_id = 0;
+    std::string _account{};
+    std::uint64_t _mac = 0;  ///< 48 bits
+    std::string _description{};
+    bool _source_dest_check = true;
+    std::vector<std::uint32_t> _ipv4{};  ///< the primary first
+    std::vector<ipv6_address> _ipv6{};
+    std::optional<interface_attachment> _attachment{};
+    tag_map _tags{};
+    friend auto operator==(const interface_record&, const interface_record&) -> bool = default;
+};
+
+struct vpc_record {
+    std::uint64_t _id = 0;
+    std::string _account{};
+    std::uint32_t _vni = 0;
+    bool _default = false;
+    std::vector<vpc_ipv4_block> _ipv4{};  ///< the primary first, then in association order
+    std::optional<ipv6_block> _ipv6{};    ///< a /56
+    std::uint64_t _main_table_id = 0;
+    std::uint64_t _main_association_id = 0;
+    tag_map _tags{};
+    std::uint64_t _config_version = 0;
+    std::uint64_t _map_version = 0;
+    std::set<std::uint64_t> _subnets{};
+    std::set<std::uint64_t> _tables{};
+    std::set<std::uint64_t> _interfaces{};
+    /// Each member server's newest applied map version.
+    std::map<std::uint64_t, std::uint64_t> _applied{};
+    friend auto operator==(const vpc_record&, const vpc_record&) -> bool = default;
+};
+
+// ---- commands ---------------------------------------------------------------
+
+struct create_vpc_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint32_t _vni = 0;
+    std::uint64_t _block_association_id = 0;
+    ipv4_cidr _cidr{};
+    std::optional<ipv6_block> _ipv6{};
+    std::uint64_t _main_table_id = 0;
+    std::uint64_t _main_association_id = 0;
+    bool _default = false;
+    tag_map _tags{};
+};
+struct delete_vpc_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+};
+/// An IPv4 block, or with `_ipv6` the VPC's /56.
+struct associate_vpc_cidr_command {
+    std::string _account{};
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _association_id = 0;
+    ipv4_cidr _cidr{};
+    std::optional<ipv6_address> _ipv6{};
+};
+struct disassociate_vpc_cidr_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+};
+struct create_subnet_command {
+    std::string _account{};
+    std::uint64_t _subnet_id = 0;
+    std::uint64_t _vpc_id = 0;
+    std::string _zone{};
+    ipv4_cidr _cidr{};
+    std::optional<ipv6_block> _ipv6{};
+    bool _default_for_az = false;
+    tag_map _tags{};
+};
+struct delete_subnet_command {
+    std::string _account{};
+    std::uint64_t _subnet_id = 0;
+};
+struct modify_subnet_command {
+    std::string _account{};
+    std::uint64_t _subnet_id = 0;
+    bool _assign_ipv6_on_creation = false;
+};
+struct associate_subnet_cidr_command {
+    std::string _account{};
+    std::uint64_t _subnet_id = 0;
+    std::uint64_t _association_id = 0;
+    ipv6_address _prefix{};
+};
+struct disassociate_subnet_cidr_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+};
+struct create_route_table_command {
+    std::string _account{};
+    std::uint64_t _table_id = 0;
+    std::uint64_t _vpc_id = 0;
+    tag_map _tags{};
+};
+struct delete_route_table_command {
+    std::string _account{};
+    std::uint64_t _table_id = 0;
+};
+struct associate_route_table_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+    std::uint64_t _table_id = 0;
+    std::uint64_t _subnet_id = 0;
+};
+struct disassociate_route_table_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+};
+/// Moves a subnet's association, or the main one, to another table under
+/// a new association ID.
+struct replace_route_table_association_command {
+    std::string _account{};
+    std::uint64_t _association_id = 0;
+    std::uint64_t _new_association_id = 0;
+    std::uint64_t _table_id = 0;
+};
+/// CreateRoute or ReplaceRoute (`_replace`): a destination and an interface,
+/// or an instance with one interface in the VPC.
+struct put_route_command {
+    std::string _account{};
+    std::uint64_t _table_id = 0;
+    std::uint8_t _family = 4;
+    ipv6_address _prefix{};
+    std::uint8_t _length = 0;
+    std::uint64_t _interface_id = 0;
+    std::uint64_t _instance_id = 0;
+    bool _replace = false;
+};
+struct delete_route_command {
+    std::string _account{};
+    std::uint64_t _table_id = 0;
+    std::uint8_t _family = 4;
+    ipv6_address _prefix{};
+    std::uint8_t _length = 0;
+};
+struct create_interface_command {
+    std::string _account{};
+    std::uint64_t _interface_id = 0;
+    std::uint64_t _subnet_id = 0;
+    std::uint64_t _mac = 0;
+    std::string _description{};
+    /// Asked-for IPv4 addresses (the primary first; without any, the
+    /// primary comes from the pool), then `_ipv4_count` secondaries from the
+    /// pool (`SecondaryPrivateIpAddressCount`).
+    std::vector<std::uint32_t> _ipv4{};
+    std::uint32_t _ipv4_count = 0;
+    std::vector<ipv6_address> _ipv6{};
+    std::uint32_t _ipv6_count = 0;
+    /// Without asked-for IPv6 addresses: one when the subnet assigns IPv6
+    /// on creation.
+    bool _ipv6_subnet_default = true;
+    tag_map _tags{};
+};
+struct delete_interface_command {
+    std::string _account{};
+    std::uint64_t _interface_id = 0;
+};
+struct attach_interface_command {
+    std::string _account{};
+    std::uint64_t _interface_id = 0;
+    interface_attachment _attachment{};
+};
+struct detach_interface_command {
+    std::string _account{};
+    std::uint64_t _attachment_id = 0;
+};
+struct modify_interface_command {
+    std::string _account{};
+    std::uint64_t _interface_id = 0;
+    std::optional<bool> _source_dest_check{};
+    std::optional<std::string> _description{};
+};
+/// CreateTags (`_tags`) or DeleteTags (`_delete`) on one resource of the group.
+struct tag_resource_command {
+    std::string _account{};
+    std::string _resource{};  ///< the resource's EC2 ID, its prefix telling the kind
+    std::vector<aws_ec2::tag> _tags{};
+    bool _delete = false;
+};
+/// A member server's `map_applied` report.
+struct map_applied_command {
+    std::uint64_t _vpc_id = 0;
+    std::uint64_t _server_id = 0;
+    std::uint64_t _version = 0;
+};
+
+using network_command =
+    std::variant<create_vpc_command, delete_vpc_command, associate_vpc_cidr_command,
+                 disassociate_vpc_cidr_command, create_subnet_command, delete_subnet_command,
+                 modify_subnet_command, associate_subnet_cidr_command,
+                 disassociate_subnet_cidr_command, create_route_table_command,
+                 delete_route_table_command, associate_route_table_command,
+                 disassociate_route_table_command, replace_route_table_association_command,
+                 put_route_command, delete_route_command, create_interface_command,
+                 delete_interface_command, attach_interface_command, detach_interface_command,
+                 modify_interface_command, tag_resource_command, map_applied_command>;
+
+/// What a command did. An empty `_code` is success.
+struct network_result {
+    std::string _code{};
+    std::string _message{};
+    /// A create whose ID already existed: a retried proposal, nothing changed.
+    bool _duplicate = false;
+    std::uint64_t _vpc_id = 0;
+    std::uint32_t _vni = 0;
+    std::uint64_t _config_version = 0;
+    std::uint64_t _map_version = 0;
+    /// The servers whose frames changed: every member of the VPC after the
+    /// change, plus a server a detach removed.
+    std::vector<std::uint64_t> _servers{};
+    /// create_interface: the addresses given out.
+    std::vector<std::uint32_t> _ipv4{};
+    std::vector<ipv6_address> _ipv6{};
+    /// create_route by InstanceId: the interface it resolved to.
+    std::uint64_t _interface_id = 0;
+    friend auto operator==(const network_result&, const network_result&) -> bool = default;
+
+    [[nodiscard]] auto ok() const -> bool { return _code.empty(); }
+    [[nodiscard]] auto error() const -> aws_ec2::error {
+        return aws_ec2::make_error(_code, _message);
+    }
+};
+
+// ---- codec -------------------------------------------------------------------
+
+namespace network_codec {
+
+inline auto put(codec::writer& w, const ipv6_address& a) -> void {
+    for (const auto b : a) {
+        w.u8(b);
+    }
+}
+inline auto get6(codec::reader& r) -> ipv6_address {
+    ipv6_address a{};
+    for (auto& b : a) {
+        b = r.u8();
+    }
+    return a;
+}
+inline auto put(codec::writer& w, const ipv4_cidr& c) -> void {
+    w.u32(c._prefix).u8(c._length);
+}
+inline auto get4(codec::reader& r) -> ipv4_cidr {
+    ipv4_cidr c;
+    c._prefix = r.u32();
+    c._length = r.u8();
+    return c;
+}
+inline auto put(codec::writer& w, const std::optional<ipv6_block>& b) -> void {
+    w.boolean(b.has_value());
+    if (b) {
+        w.u64(b->_association_id);
+        put(w, b->_prefix);
+    }
+}
+inline auto get_block6(codec::reader& r) -> std::optional<ipv6_block> {
+    if (!r.boolean()) {
+        return std::nullopt;
+    }
+    ipv6_block b;
+    b._association_id = r.u64();
+    b._prefix = get6(r);
+    return b;
+}
+inline auto put(codec::writer& w, const tag_map& t) -> void {
+    w.u32(static_cast<std::uint32_t>(t.size()));
+    for (const auto& [k, v] : t) {
+        w.str(k).str(v);
+    }
+}
+inline auto get_tags(codec::reader& r) -> tag_map {
+    tag_map t;
+    const auto n = r.count(8);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        auto k = r.str();
+        t.insert_or_assign(std::move(k), r.str());
+    }
+    return t;
+}
+inline auto put(codec::writer& w, const interface_attachment& a) -> void {
+    w.u64(a._attachment_id).u64(a._instance_id).u64(a._server_id);
+    put(w, a._vtep);
+    w.u32(a._device_index).boolean(a._delete_on_termination).i64(a._attached_ms);
+}
+inline auto get_attachment(codec::reader& r) -> interface_attachment {
+    interface_attachment a;
+    a._attachment_id = r.u64();
+    a._instance_id = r.u64();
+    a._server_id = r.u64();
+    a._vtep = get6(r);
+    a._device_index = r.u32();
+    a._delete_on_termination = r.boolean();
+    a._attached_ms = r.i64();
+    return a;
+}
+template<class T, class F> auto put_list(codec::writer& w, const std::vector<T>& v, F f) -> void {
+    w.u32(static_cast<std::uint32_t>(v.size()));
+    for (const auto& x : v) {
+        f(x);
+    }
+}
+template<class T, class F>
+auto get_list(codec::reader& r, std::size_t min_bytes, F f) -> std::vector<T> {
+    std::vector<T> v;
+    const auto n = r.count(min_bytes);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        v.push_back(f());
+    }
+    return v;
+}
+
+}  // namespace network_codec
+
+inline constexpr std::uint8_t k_network_command_version = 1;
+
+[[nodiscard]] inline auto encode_command(const network_command& c) -> std::vector<std::byte> {
+    using namespace network_codec;
+    codec::writer w;
+    w.u8(k_network_command_version).u8(static_cast<std::uint8_t>(c.index()));
+    std::visit(
+        [&w](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, create_vpc_command>) {
+                w.str(v._account).u64(v._vpc_id).u32(v._vni).u64(v._block_association_id);
+                put(w, v._cidr);
+                put(w, v._ipv6);
+                w.u64(v._main_table_id).u64(v._main_association_id).boolean(v._default);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_vpc_command>) {
+                w.str(v._account).u64(v._vpc_id);
+            } else if constexpr (std::is_same_v<T, associate_vpc_cidr_command>) {
+                w.str(v._account).u64(v._vpc_id).u64(v._association_id);
+                put(w, v._cidr);
+                w.boolean(v._ipv6.has_value());
+                if (v._ipv6) {
+                    put(w, *v._ipv6);
+                }
+            } else if constexpr (std::is_same_v<T, disassociate_vpc_cidr_command> ||
+                                 std::is_same_v<T, disassociate_subnet_cidr_command> ||
+                                 std::is_same_v<T, disassociate_route_table_command>) {
+                w.str(v._account).u64(v._association_id);
+            } else if constexpr (std::is_same_v<T, create_subnet_command>) {
+                w.str(v._account).u64(v._subnet_id).u64(v._vpc_id).str(v._zone);
+                put(w, v._cidr);
+                put(w, v._ipv6);
+                w.boolean(v._default_for_az);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_subnet_command>) {
+                w.str(v._account).u64(v._subnet_id);
+            } else if constexpr (std::is_same_v<T, modify_subnet_command>) {
+                w.str(v._account).u64(v._subnet_id).boolean(v._assign_ipv6_on_creation);
+            } else if constexpr (std::is_same_v<T, associate_subnet_cidr_command>) {
+                w.str(v._account).u64(v._subnet_id).u64(v._association_id);
+                put(w, v._prefix);
+            } else if constexpr (std::is_same_v<T, create_route_table_command>) {
+                w.str(v._account).u64(v._table_id).u64(v._vpc_id);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_route_table_command>) {
+                w.str(v._account).u64(v._table_id);
+            } else if constexpr (std::is_same_v<T, associate_route_table_command>) {
+                w.str(v._account).u64(v._association_id).u64(v._table_id).u64(v._subnet_id);
+            } else if constexpr (std::is_same_v<T, replace_route_table_association_command>) {
+                w.str(v._account).u64(v._association_id).u64(v._new_association_id);
+                w.u64(v._table_id);
+            } else if constexpr (std::is_same_v<T, put_route_command>) {
+                w.str(v._account).u64(v._table_id).u8(v._family);
+                put(w, v._prefix);
+                w.u8(v._length).u64(v._interface_id).u64(v._instance_id).boolean(v._replace);
+            } else if constexpr (std::is_same_v<T, delete_route_command>) {
+                w.str(v._account).u64(v._table_id).u8(v._family);
+                put(w, v._prefix);
+                w.u8(v._length);
+            } else if constexpr (std::is_same_v<T, create_interface_command>) {
+                w.str(v._account).u64(v._interface_id).u64(v._subnet_id).u64(v._mac);
+                w.str(v._description);
+                put_list(w, v._ipv4, [&w](std::uint32_t a) { w.u32(a); });
+                w.u32(v._ipv4_count);
+                put_list(w, v._ipv6, [&w](const ipv6_address& a) { put(w, a); });
+                w.u32(v._ipv6_count).boolean(v._ipv6_subnet_default);
+                put(w, v._tags);
+            } else if constexpr (std::is_same_v<T, delete_interface_command>) {
+                w.str(v._account).u64(v._interface_id);
+            } else if constexpr (std::is_same_v<T, attach_interface_command>) {
+                w.str(v._account).u64(v._interface_id);
+                put(w, v._attachment);
+            } else if constexpr (std::is_same_v<T, detach_interface_command>) {
+                w.str(v._account).u64(v._attachment_id);
+            } else if constexpr (std::is_same_v<T, modify_interface_command>) {
+                w.str(v._account).u64(v._interface_id);
+                w.boolean(v._source_dest_check.has_value());
+                if (v._source_dest_check) {
+                    w.boolean(*v._source_dest_check);
+                }
+                w.boolean(v._description.has_value());
+                if (v._description) {
+                    w.str(*v._description);
+                }
+            } else if constexpr (std::is_same_v<T, tag_resource_command>) {
+                w.str(v._account).str(v._resource).boolean(v._delete);
+                put_list(w, v._tags, [&w](const aws_ec2::tag& t) {
+                    w.str(t.key).boolean(t.value.has_value());
+                    if (t.value) {
+                        w.str(*t.value);
+                    }
+                });
+            } else if constexpr (std::is_same_v<T, map_applied_command>) {
+                w.u64(v._vpc_id).u64(v._server_id).u64(v._version);
+            }
+        },
+        c);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_network_command(std::span<const std::byte> bytes)
+    -> network_command {
+    using namespace network_codec;
+    codec::reader r(bytes);
+    if (r.u8() != k_network_command_version) {
+        throw ec2_codec_error("ec2 codec: unknown network command version");
+    }
+    network_command out;
+    switch (r.u8()) {
+        case 0: {
+            create_vpc_command c;
+            c._account = r.str();
+            c._vpc_id = r.u64();
+            c._vni = r.u32();
+            c._block_association_id = r.u64();
+            c._cidr = get4(r);
+            c._ipv6 = get_block6(r);
+            c._main_table_id = r.u64();
+            c._main_association_id = r.u64();
+            c._default = r.boolean();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 1: {
+            delete_vpc_command c;
+            c._account = r.str();
+            c._vpc_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 2: {
+            associate_vpc_cidr_command c;
+            c._account = r.str();
+            c._vpc_id = r.u64();
+            c._association_id = r.u64();
+            c._cidr = get4(r);
+            if (r.boolean()) {
+                c._ipv6 = get6(r);
+            }
+            out = std::move(c);
+            break;
+        }
+        case 3: {
+            disassociate_vpc_cidr_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 4: {
+            create_subnet_command c;
+            c._account = r.str();
+            c._subnet_id = r.u64();
+            c._vpc_id = r.u64();
+            c._zone = r.str();
+            c._cidr = get4(r);
+            c._ipv6 = get_block6(r);
+            c._default_for_az = r.boolean();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 5: {
+            delete_subnet_command c;
+            c._account = r.str();
+            c._subnet_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 6: {
+            modify_subnet_command c;
+            c._account = r.str();
+            c._subnet_id = r.u64();
+            c._assign_ipv6_on_creation = r.boolean();
+            out = std::move(c);
+            break;
+        }
+        case 7: {
+            associate_subnet_cidr_command c;
+            c._account = r.str();
+            c._subnet_id = r.u64();
+            c._association_id = r.u64();
+            c._prefix = get6(r);
+            out = std::move(c);
+            break;
+        }
+        case 8: {
+            disassociate_subnet_cidr_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 9: {
+            create_route_table_command c;
+            c._account = r.str();
+            c._table_id = r.u64();
+            c._vpc_id = r.u64();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 10: {
+            delete_route_table_command c;
+            c._account = r.str();
+            c._table_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 11: {
+            associate_route_table_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            c._table_id = r.u64();
+            c._subnet_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 12: {
+            disassociate_route_table_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 13: {
+            replace_route_table_association_command c;
+            c._account = r.str();
+            c._association_id = r.u64();
+            c._new_association_id = r.u64();
+            c._table_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 14: {
+            put_route_command c;
+            c._account = r.str();
+            c._table_id = r.u64();
+            c._family = r.u8();
+            c._prefix = get6(r);
+            c._length = r.u8();
+            c._interface_id = r.u64();
+            c._instance_id = r.u64();
+            c._replace = r.boolean();
+            out = std::move(c);
+            break;
+        }
+        case 15: {
+            delete_route_command c;
+            c._account = r.str();
+            c._table_id = r.u64();
+            c._family = r.u8();
+            c._prefix = get6(r);
+            c._length = r.u8();
+            out = std::move(c);
+            break;
+        }
+        case 16: {
+            create_interface_command c;
+            c._account = r.str();
+            c._interface_id = r.u64();
+            c._subnet_id = r.u64();
+            c._mac = r.u64();
+            c._description = r.str();
+            c._ipv4 = get_list<std::uint32_t>(r, 4, [&r] { return r.u32(); });
+            c._ipv4_count = r.u32();
+            c._ipv6 = get_list<ipv6_address>(r, 16, [&r] { return get6(r); });
+            c._ipv6_count = r.u32();
+            c._ipv6_subnet_default = r.boolean();
+            c._tags = get_tags(r);
+            out = std::move(c);
+            break;
+        }
+        case 17: {
+            delete_interface_command c;
+            c._account = r.str();
+            c._interface_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 18: {
+            attach_interface_command c;
+            c._account = r.str();
+            c._interface_id = r.u64();
+            c._attachment = get_attachment(r);
+            out = std::move(c);
+            break;
+        }
+        case 19: {
+            detach_interface_command c;
+            c._account = r.str();
+            c._attachment_id = r.u64();
+            out = std::move(c);
+            break;
+        }
+        case 20: {
+            modify_interface_command c;
+            c._account = r.str();
+            c._interface_id = r.u64();
+            if (r.boolean()) {
+                c._source_dest_check = r.boolean();
+            }
+            if (r.boolean()) {
+                c._description = r.str();
+            }
+            out = std::move(c);
+            break;
+        }
+        case 21: {
+            tag_resource_command c;
+            c._account = r.str();
+            c._resource = r.str();
+            c._delete = r.boolean();
+            c._tags = get_list<aws_ec2::tag>(r, 5, [&r] {
+                aws_ec2::tag t;
+                t.key = r.str();
+                if (r.boolean()) {
+                    t.value = r.str();
+                }
+                return t;
+            });
+            out = std::move(c);
+            break;
+        }
+        case 22: {
+            map_applied_command c;
+            c._vpc_id = r.u64();
+            c._server_id = r.u64();
+            c._version = r.u64();
+            out = c;
+            break;
+        }
+        default:
+            throw ec2_codec_error("ec2 codec: unknown network command");
+    }
+    r.expect_end("network command");
+    return out;
+}
+
+[[nodiscard]] inline auto encode_network_result(const network_result& res)
+    -> std::vector<std::byte> {
+    using namespace network_codec;
+    codec::writer w;
+    w.str(res._code).str(res._message).boolean(res._duplicate).u64(res._vpc_id).u32(res._vni);
+    w.u64(res._config_version).u64(res._map_version);
+    put_list(w, res._servers, [&w](std::uint64_t s) { w.u64(s); });
+    put_list(w, res._ipv4, [&w](std::uint32_t a) { w.u32(a); });
+    put_list(w, res._ipv6, [&w](const ipv6_address& a) { put(w, a); });
+    w.u64(res._interface_id);
+    return w.take();
+}
+
+[[nodiscard]] inline auto decode_network_result(std::span<const std::byte> bytes)
+    -> network_result {
+    using namespace network_codec;
+    codec::reader r(bytes);
+    network_result out;
+    out._code = r.str();
+    out._message = r.str();
+    out._duplicate = r.boolean();
+    out._vpc_id = r.u64();
+    out._vni = r.u32();
+    out._config_version = r.u64();
+    out._map_version = r.u64();
+    out._servers = get_list<std::uint64_t>(r, 8, [&r] { return r.u64(); });
+    out._ipv4 = get_list<std::uint32_t>(r, 4, [&r] { return r.u32(); });
+    out._ipv6 = get_list<ipv6_address>(r, 16, [&r] { return get6(r); });
+    out._interface_id = r.u64();
+    r.expect_end("network result");
+    return out;
+}
+
+// ---- the state machine ---------------------------------------------------------
+
+class network_state_machine {
+public:
+    // ---- kythira::state_machine -------------------------------------------
+
+    auto apply(const std::vector<std::byte>& command, std::uint64_t index)
+        -> std::vector<std::byte> {
+        _last_applied = index;
+        network_command c;
+        try {
+            c = decode_network_command(command);
+        } catch (const ec2_codec_error&) {
+            return encode_network_result(
+                fail(aws_ec2::codes::invalid_parameter_value, "The command does not decode."));
+        }
+        return encode_network_result(std::visit([this](const auto& v) { return apply_one(v); }, c));
+    }
+
+    [[nodiscard]] auto get_state() const -> std::vector<std::byte>;
+    auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void;
+
+    // ---- queries -------------------------------------------------------------
+
+    [[nodiscard]] auto last_applied_index() const -> std::uint64_t { return _last_applied; }
+    [[nodiscard]] auto vpcs() const -> const std::map<std::uint64_t, vpc_record>& { return _vpcs; }
+    [[nodiscard]] auto subnets() const -> const std::map<std::uint64_t, subnet_record>& {
+        return _subnets;
+    }
+    [[nodiscard]] auto tables() const -> const std::map<std::uint64_t, route_table_record>& {
+        return _tables;
+    }
+    [[nodiscard]] auto associations() const
+        -> const std::map<std::uint64_t, route_table_association>& {
+        return _associations;
+    }
+    [[nodiscard]] auto interfaces() const -> const std::map<std::uint64_t, interface_record>& {
+        return _interfaces;
+    }
+
+    [[nodiscard]] auto find_vpc(std::uint64_t id) const -> const vpc_record* {
+        return find(_vpcs, id);
+    }
+    [[nodiscard]] auto find_subnet(std::uint64_t id) const -> const subnet_record* {
+        return find(_subnets, id);
+    }
+    [[nodiscard]] auto find_table(std::uint64_t id) const -> const route_table_record* {
+        return find(_tables, id);
+    }
+    [[nodiscard]] auto find_interface(std::uint64_t id) const -> const interface_record* {
+        return find(_interfaces, id);
+    }
+
+    /// The table a subnet's traffic follows: its association's, or the main one.
+    [[nodiscard]] auto table_of(const subnet_record& s) const -> const route_table_record* {
+        for (const auto& [_, a] : _associations) {
+            if (a._subnet_id == s._id) {
+                return find_table(a._table_id);
+            }
+        }
+        const auto* v = find_vpc(s._vpc_id);
+        return v == nullptr ? nullptr : find_table(v->_main_table_id);
+    }
+
+    /// The explicit association of a subnet, if it has one.
+    [[nodiscard]] auto association_of(std::uint64_t subnet_id) const
+        -> const route_table_association* {
+        for (const auto& [_, a] : _associations) {
+            if (a._subnet_id == subnet_id) {
+                return &a;
+            }
+        }
+        return nullptr;
+    }
+
+    /// `DescribeRouteTables`' state: an interface route is `blackhole` while
+    /// its interface is detached or gone (Requirement 11.8).
+    [[nodiscard]] auto route_active(const route_record& r) const -> bool {
+        if (r._target == route_target::local) {
+            return true;
+        }
+        const auto* i = find_interface(r._interface_id);
+        return i != nullptr && i->_attachment.has_value();
+    }
+
+    /// The servers hosting an interface of the VPC, ascending.
+    [[nodiscard]] auto members(const vpc_record& v) const -> std::vector<std::uint64_t> {
+        std::set<std::uint64_t> s;
+        for (const auto id : v._interfaces) {
+            const auto& i = _interfaces.at(id);
+            if (i._attachment) {
+                s.insert(i._attachment->_server_id);
+            }
+        }
+        return {s.begin(), s.end()};
+    }
+
+    /// Every member has applied the newest map version (Requirement 11.11).
+    [[nodiscard]] auto converged(const vpc_record& v) const -> bool {
+        for (const auto server : members(v)) {
+            const auto it = v._applied.find(server);
+            if (it == v._applied.end() || it->second < v._map_version) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    static constexpr std::uint8_t k_snapshot_version = 1;
+
+    std::map<std::uint64_t, vpc_record> _vpcs{};
+    std::map<std::uint64_t, subnet_record> _subnets{};
+    std::map<std::uint64_t, route_table_record> _tables{};
+    std::map<std::uint64_t, route_table_association> _associations{};
+    std::map<std::uint64_t, interface_record> _interfaces{};
+    std::uint64_t _last_applied = 0;
+
+    template<class M>
+    [[nodiscard]] static auto find(const M& m, std::uint64_t id) -> const typename M::mapped_type* {
+        const auto it = m.find(id);
+        return it == m.end() ? nullptr : &it->second;
+    }
+    template<class M>
+    [[nodiscard]] static auto find(M& m, std::uint64_t id) -> typename M::mapped_type* {
+        const auto it = m.find(id);
+        return it == m.end() ? nullptr : &it->second;
+    }
+
+    static auto fail(std::string_view code, std::string message) -> network_result {
+        network_result r;
+        r._code = std::string(code);
+        r._message = std::move(message);
+        return r;
+    }
+    static auto fail(const aws_ec2::error& e) -> network_result { return fail(e.code, e.message); }
+
+    // Lookups that read another account's resource as absent.
+    template<class R> static auto owned(R* r, std::string_view account) -> R* {
+        return r != nullptr && r->_account == account ? r : nullptr;
+    }
+    auto vpc_of(std::uint64_t id, std::string_view account) -> vpc_record* {
+        return owned(find(_vpcs, id), account);
+    }
+    auto subnet_of(std::uint64_t id, std::string_view account) -> subnet_record* {
+        return owned(find(_subnets, id), account);
+    }
+    auto table_of_id(std::uint64_t id, std::string_view account) -> route_table_record* {
+        return owned(find(_tables, id), account);
+    }
+    auto interface_of(std::uint64_t id, std::string_view account) -> interface_record* {
+        return owned(find(_interfaces, id), account);
+    }
+
+    static auto vpc_not_found(std::uint64_t id) -> network_result {
+        return fail("InvalidVpcID.NotFound",
+                    "The vpc ID '" + id_text("vpc-", id) + "' does not exist");
+    }
+    static auto subnet_not_found(std::uint64_t id) -> network_result {
+        return fail("InvalidSubnetID.NotFound",
+                    "The subnet ID '" + id_text("subnet-", id) + "' does not exist");
+    }
+    static auto table_not_found(std::uint64_t id) -> network_result {
+        return fail("InvalidRouteTableID.NotFound",
+                    "The routeTable ID '" + id_text("rtb-", id) + "' does not exist");
+    }
+    static auto interface_not_found(std::uint64_t id) -> network_result {
+        return fail("InvalidNetworkInterfaceID.NotFound",
+                    "The networkInterface ID '" + id_text("eni-", id) + "' does not exist");
+    }
+    static auto association_not_found(std::uint64_t id, std::string_view prefix) -> network_result {
+        return fail("InvalidAssociationID.NotFound",
+                    "The association ID '" + id_text(prefix, id) + "' does not exist");
+    }
+
+    /// The EC2 form of an ID, for messages (the same text proto::ec2_id renders).
+    static auto id_text(std::string_view prefix, std::uint64_t id) -> std::string {
+        static constexpr std::string_view hex = "0123456789abcdef";
+        std::string out(prefix);
+        out.push_back('0');
+        for (int s = 60; s >= 0; s -= 4) {
+            out.push_back(hex[(id >> static_cast<unsigned>(s)) & 0xFU]);
+        }
+        return out;
+    }
+
+    auto config_changed(vpc_record& v) -> network_result {
+        ++v._config_version;
+        network_result r;
+        r._vpc_id = v._id;
+        r._vni = v._vni;
+        r._config_version = v._config_version;
+        r._map_version = v._map_version;
+        r._servers = members(v);
+        return r;
+    }
+
+    auto map_changed(vpc_record& v, std::optional<std::uint64_t> also = std::nullopt)
+        -> network_result {
+        ++v._map_version;
+        network_result r;
+        r._vpc_id = v._id;
+        r._vni = v._vni;
+        r._config_version = v._config_version;
+        r._map_version = v._map_version;
+        r._servers = members(v);
+        if (also && !std::ranges::binary_search(r._servers, *also)) {
+            r._servers.insert(std::ranges::upper_bound(r._servers, *also), *also);
+        }
+        return r;
+    }
+
+    [[nodiscard]] auto unchanged(const vpc_record& v, bool duplicate = false) const
+        -> network_result {
+        network_result r;
+        r._duplicate = duplicate;
+        r._vpc_id = v._id;
+        r._vni = v._vni;
+        r._config_version = v._config_version;
+        r._map_version = v._map_version;
+        r._servers = members(v);
+        return r;
+    }
+
+    // ---- routes -------------------------------------------------------------
+
+    static auto local_route4(const ipv4_cidr& c) -> route_record {
+        route_record r;
+        r._family = 4;
+        r._prefix.at(0) = static_cast<std::uint8_t>(c._prefix >> 24U);
+        r._prefix.at(1) = static_cast<std::uint8_t>(c._prefix >> 16U);
+        r._prefix.at(2) = static_cast<std::uint8_t>(c._prefix >> 8U);
+        r._prefix.at(3) = static_cast<std::uint8_t>(c._prefix);
+        r._length = c._length;
+        return r;
+    }
+    static auto local_route6(const ipv6_address& p) -> route_record {
+        route_record r;
+        r._family = 6;
+        r._prefix = p;
+        r._length = k_vpc_ipv6_length;
+        return r;
+    }
+    static auto insert_route(route_table_record& t, route_record r) -> void {
+        t._routes.insert(std::ranges::upper_bound(t._routes, r, route_key_less), std::move(r));
+    }
+    [[nodiscard]] auto local_routes(const vpc_record& v) const -> std::vector<route_record> {
+        std::vector<route_record> out;
+        for (const auto& b : v._ipv4) {
+            out.push_back(local_route4(b._cidr));
+        }
+        if (v._ipv6) {
+            out.push_back(local_route6(v._ipv6->_prefix));
+        }
+        return out;
+    }
+    [[nodiscard]] auto route_count(const vpc_record& v) const -> std::size_t {
+        std::size_t n = 0;
+        for (const auto id : v._tables) {
+            n += _tables.at(id)._routes.size();
+        }
+        return n;
+    }
+    static auto route_limit() -> network_result {
+        return fail("RouteLimitExceeded",
+                    "The maximum number of routes has been reached for the route table.");
+    }
+
+    [[nodiscard]] auto lowest_free_table_number(const vpc_record& v) const -> std::uint16_t {
+        std::set<std::uint16_t> used;
+        for (const auto id : v._tables) {
+            used.insert(_tables.at(id)._number);
+        }
+        std::uint16_t n = 1;
+        while (used.contains(n)) {
+            ++n;
+        }
+        return n;
+    }
+
+    // ---- addresses ------------------------------------------------------------
+
+    static auto make_pool(subnet_record& s) -> void {
+        const auto size = s.size4();
+        s._used4.assign((size + 63) / 64, 0);
+        s._free4 = 0;
+        for (std::uint32_t o = 0; o < size; ++o) {
+            if (s.reserved4(o)) {
+                s.set4(o, true);
+            } else {
+                ++s._free4;
+            }
+        }
+    }
+    static auto take4(subnet_record& s) -> std::optional<std::uint32_t> {
+        const auto size = s.size4();
+        for (std::uint32_t o = 0; o < size; ++o) {
+            if (!s.used4(o)) {
+                s.set4(o, true);
+                --s._free4;
+                return s._cidr._prefix + o;
+            }
+        }
+        return std::nullopt;
+    }
+    static auto release4(subnet_record& s, std::uint32_t a) -> void {
+        const auto o = a - s._cidr._prefix;
+        if (o < s.size4() && !s.reserved4(o) && s.used4(o)) {
+            s.set4(o, false);
+            ++s._free4;
+        }
+    }
+    static auto release6(subnet_record& s, const ipv6_address& a) -> void {
+        s._used6.erase(network_detail::low64(a));
+    }
+
+    [[nodiscard]] auto vpc_addresses(const vpc_record& v, std::uint8_t family) const
+        -> std::size_t {
+        std::size_t n = 0;
+        for (const auto id : v._interfaces) {
+            const auto& i = _interfaces.at(id);
+            n += family == 4 ? i._ipv4.size() : i._ipv6.size();
+        }
+        return n;
+    }
+
+    // ---- apply ------------------------------------------------------------------
+
+    auto apply_one(const create_vpc_command& c) -> network_result;
+    auto apply_one(const delete_vpc_command& c) -> network_result;
+    auto apply_one(const associate_vpc_cidr_command& c) -> network_result;
+    auto apply_one(const disassociate_vpc_cidr_command& c) -> network_result;
+    auto apply_one(const create_subnet_command& c) -> network_result;
+    auto apply_one(const delete_subnet_command& c) -> network_result;
+    auto apply_one(const modify_subnet_command& c) -> network_result;
+    auto apply_one(const associate_subnet_cidr_command& c) -> network_result;
+    auto apply_one(const disassociate_subnet_cidr_command& c) -> network_result;
+    auto apply_one(const create_route_table_command& c) -> network_result;
+    auto apply_one(const delete_route_table_command& c) -> network_result;
+    auto apply_one(const associate_route_table_command& c) -> network_result;
+    auto apply_one(const disassociate_route_table_command& c) -> network_result;
+    auto apply_one(const replace_route_table_association_command& c) -> network_result;
+    auto apply_one(const put_route_command& c) -> network_result;
+    auto apply_one(const delete_route_command& c) -> network_result;
+    auto apply_one(const create_interface_command& c) -> network_result;
+    auto apply_one(const delete_interface_command& c) -> network_result;
+    auto apply_one(const attach_interface_command& c) -> network_result;
+    auto apply_one(const detach_interface_command& c) -> network_result;
+    auto apply_one(const modify_interface_command& c) -> network_result;
+    auto apply_one(const tag_resource_command& c) -> network_result;
+    auto apply_one(const map_applied_command& c) -> network_result;
+
+    auto check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
+        -> std::optional<aws_ec2::error>;
+};
+
+// ---- apply: VPCs ---------------------------------------------------------------
+
+inline auto network_state_machine::check_vpc_block(const vpc_record* v, const ipv4_cidr& c) const
+    -> std::optional<aws_ec2::error> {
+    using network_detail::err;
+    if (c._length < k_min_ipv4_length || c._length > k_max_ipv4_length) {
+        return err("InvalidVpc.Range",
+                   "The CIDR block size must be between a /16 netmask and "
+                   "/28 netmask.");
+    }
+    if (!network_detail::host_bits_clear(c)) {
+        return err(aws_ec2::codes::invalid_parameter_value,
+                   "The CIDR block has bits set past its prefix length.");
+    }
+    if (v != nullptr) {
+        for (const auto& b : v->_ipv4) {
+            if (network_detail::overlap4(b._cidr, c)) {
+                return err("InvalidVpc.Range",
+                           "The CIDR block conflicts with a CIDR block of the VPC.");
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+inline auto network_state_machine::apply_one(const create_vpc_command& c) -> network_result {
+    if (const auto* v = find(_vpcs, c._vpc_id)) {
+        return unchanged(*v, true);
+    }
+    if (c._account.empty() || c._vpc_id == 0 || c._vni == 0 || c._block_association_id == 0 ||
+        c._main_table_id == 0 || c._main_association_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The VPC is missing an identifier.");
+    }
+    if (_tables.contains(c._main_table_id)) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The main table ID is in use.");
+    }
+    for (const auto& [_, v] : _vpcs) {
+        if (v._vni == c._vni) {
+            return fail(aws_ec2::codes::invalid_parameter_value, "The VNI is in use.");
+        }
+    }
+    if (auto e = check_vpc_block(nullptr, c._cidr)) {
+        return fail(*e);
+    }
+    if (c._ipv6 && (c._ipv6->_association_id == 0 || !network_detail::host_bits_clear(ipv6_cidr{
+                                                         c._ipv6->_prefix, k_vpc_ipv6_length}))) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The IPv6 block is not a /56.");
+    }
+    vpc_record v;
+    v._id = c._vpc_id;
+    v._account = c._account;
+    v._vni = c._vni;
+    v._default = c._default;
+    v._ipv4.push_back({c._block_association_id, c._cidr});
+    v._ipv6 = c._ipv6;
+    v._main_table_id = c._main_table_id;
+    v._main_association_id = c._main_association_id;
+    v._tags = c._tags;
+    v._map_version = 1;
+    v._tables.insert(c._main_table_id);
+
+    route_table_record t;
+    t._id = c._main_table_id;
+    t._vpc_id = c._vpc_id;
+    t._account = c._account;
+    t._number = 1;
+    t._main = true;
+    for (auto r : local_routes(v)) {
+        insert_route(t, std::move(r));
+    }
+    _tables.emplace(t._id, std::move(t));
+    auto& stored = _vpcs.emplace(v._id, std::move(v)).first->second;
+    return config_changed(stored);
+}
+
+inline auto network_state_machine::apply_one(const delete_vpc_command& c) -> network_result {
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (!v->_subnets.empty() || !v->_interfaces.empty() || v->_tables.size() > 1) {
+        return fail("DependencyViolation", "The vpc '" + id_text("vpc-", v->_id) +
+                                               "' has dependencies and cannot be deleted.");
+    }
+    network_result r;
+    r._vpc_id = v->_id;
+    r._vni = v->_vni;
+    r._config_version = v->_config_version;
+    r._map_version = v->_map_version;
+    _tables.erase(v->_main_table_id);
+    _vpcs.erase(c._vpc_id);
+    return r;
+}
+
+inline auto network_state_machine::apply_one(const associate_vpc_cidr_command& c)
+    -> network_result {
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._association_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The association ID is missing.");
+    }
+    const auto already = std::ranges::any_of(
+        v->_ipv4, [&](const auto& b) { return b._association_id == c._association_id; });
+    if (already || (v->_ipv6 && v->_ipv6->_association_id == c._association_id)) {
+        return unchanged(*v, true);
+    }
+    // Every table gains the block's local route.
+    if (route_count(*v) + v->_tables.size() > k_max_vpc_routes) {
+        return route_limit();
+    }
+    if (c._ipv6) {
+        if (v->_ipv6) {
+            return fail("CidrLimitExceeded", "The VPC already has an IPv6 CIDR block.");
+        }
+        v->_ipv6 = ipv6_block{c._association_id, *c._ipv6};
+        for (const auto id : v->_tables) {
+            insert_route(_tables.at(id), local_route6(*c._ipv6));
+        }
+        return config_changed(*v);
+    }
+    if (v->_ipv4.size() >= k_max_vpc_ipv4_blocks) {
+        return fail("CidrLimitExceeded",
+                    "The maximum number of IPv4 CIDR blocks has been reached for the VPC.");
+    }
+    if (auto e = check_vpc_block(v, c._cidr)) {
+        return fail(*e);
+    }
+    v->_ipv4.push_back({c._association_id, c._cidr});
+    for (const auto id : v->_tables) {
+        insert_route(_tables.at(id), local_route4(c._cidr));
+    }
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const disassociate_vpc_cidr_command& c)
+    -> network_result {
+    for (auto& [_, v] : _vpcs) {
+        if (v._account != c._account) {
+            continue;
+        }
+        if (v._ipv6 && v._ipv6->_association_id == c._association_id) {
+            for (const auto sid : v._subnets) {
+                if (_subnets.at(sid)._ipv6) {
+                    // EC2 refuses a block its subnets still use; the code is
+                    // the one its documentation gives for a resource in the
+                    // wrong state (task 19's fixtures pin it).
+                    return fail("IncorrectState", "The IPv6 CIDR block is in use by a subnet.");
+                }
+            }
+            const auto local = local_route6(v._ipv6->_prefix);
+            for (const auto id : v._tables) {
+                std::erase_if(_tables.at(id)._routes, [&](const route_record& r) {
+                    return r._target == route_target::local && same_destination(r, local);
+                });
+            }
+            v._ipv6.reset();
+            return config_changed(v);
+        }
+        const auto it =
+            std::ranges::find(v._ipv4, c._association_id, &vpc_ipv4_block::_association_id);
+        if (it == v._ipv4.end()) {
+            continue;
+        }
+        if (it == v._ipv4.begin()) {
+            return fail("OperationNotPermitted",
+                        "The primary IPv4 CIDR block of a VPC cannot be disassociated.");
+        }
+        for (const auto sid : v._subnets) {
+            if (network_detail::inside4(_subnets.at(sid)._cidr, it->_cidr)) {
+                return fail("IncorrectState", "The IPv4 CIDR block is in use by a subnet.");
+            }
+        }
+        const auto local = local_route4(it->_cidr);
+        for (const auto id : v._tables) {
+            std::erase_if(_tables.at(id)._routes, [&](const route_record& r) {
+                return r._target == route_target::local && same_destination(r, local);
+            });
+        }
+        v._ipv4.erase(it);
+        return config_changed(v);
+    }
+    return association_not_found(c._association_id, "vpc-cidr-assoc-");
+}
+
+// ---- apply: subnets --------------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const create_subnet_command& c) -> network_result {
+    using network_detail::inside4;
+    if (const auto* s = find(_subnets, c._subnet_id)) {
+        return unchanged(_vpcs.at(s->_vpc_id), true);
+    }
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._subnet_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The subnet ID is missing.");
+    }
+    if (v->_subnets.size() >= k_max_vpc_subnets) {
+        return fail("SubnetLimitExceeded",
+                    "The maximum number of subnets has been reached for the VPC.");
+    }
+    if (c._cidr._length < k_min_ipv4_length || c._cidr._length > k_max_ipv4_length ||
+        !network_detail::host_bits_clear(c._cidr) ||
+        std::ranges::none_of(v->_ipv4, [&](const auto& b) { return inside4(c._cidr, b._cidr); })) {
+        return fail("InvalidSubnet.Range", "The CIDR is invalid.");
+    }
+    for (const auto sid : v->_subnets) {
+        const auto& other = _subnets.at(sid);
+        if (network_detail::overlap4(other._cidr, c._cidr)) {
+            return fail("InvalidSubnet.Conflict", "The CIDR conflicts with another subnet.");
+        }
+    }
+    if (c._ipv6) {
+        if (!v->_ipv6) {
+            return fail(aws_ec2::codes::invalid_parameter_value, "The VPC has no IPv6 CIDR block.");
+        }
+        const ipv6_cidr p{c._ipv6->_prefix, k_subnet_ipv6_length};
+        if (c._ipv6->_association_id == 0 || !network_detail::host_bits_clear(p) ||
+            !network_detail::inside6(p, {v->_ipv6->_prefix, k_vpc_ipv6_length})) {
+            return fail("InvalidSubnet.Range", "The IPv6 CIDR is invalid.");
+        }
+        for (const auto sid : v->_subnets) {
+            const auto& other = _subnets.at(sid);
+            if (other._ipv6 && other._ipv6->_prefix == c._ipv6->_prefix) {
+                return fail("InvalidSubnet.Conflict",
+                            "The IPv6 CIDR conflicts with another subnet.");
+            }
+        }
+    }
+    subnet_record s;
+    s._id = c._subnet_id;
+    s._vpc_id = c._vpc_id;
+    s._account = c._account;
+    s._zone = c._zone;
+    s._cidr = c._cidr;
+    s._ipv6 = c._ipv6;
+    s._default_for_az = c._default_for_az;
+    s._tags = c._tags;
+    make_pool(s);
+    _subnets.emplace(s._id, std::move(s));
+    v->_subnets.insert(c._subnet_id);
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const delete_subnet_command& c) -> network_result {
+    auto* s = subnet_of(c._subnet_id, c._account);
+    if (s == nullptr) {
+        return subnet_not_found(c._subnet_id);
+    }
+    auto& v = _vpcs.at(s->_vpc_id);
+    for (const auto id : v._interfaces) {
+        if (_interfaces.at(id)._subnet_id == c._subnet_id) {
+            return fail("DependencyViolation", "The subnet '" + id_text("subnet-", c._subnet_id) +
+                                                   "' has dependencies and cannot be deleted.");
+        }
+    }
+    std::erase_if(_associations,
+                  [&](const auto& kv) { return kv.second._subnet_id == c._subnet_id; });
+    v._subnets.erase(c._subnet_id);
+    _subnets.erase(c._subnet_id);
+    return config_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const modify_subnet_command& c) -> network_result {
+    auto* s = subnet_of(c._subnet_id, c._account);
+    if (s == nullptr) {
+        return subnet_not_found(c._subnet_id);
+    }
+    s->_assign_ipv6_on_creation = c._assign_ipv6_on_creation;
+    // Not in the frame: antikythera sees the addresses, not the policy.
+    return unchanged(_vpcs.at(s->_vpc_id));
+}
+
+inline auto network_state_machine::apply_one(const associate_subnet_cidr_command& c)
+    -> network_result {
+    auto* s = subnet_of(c._subnet_id, c._account);
+    if (s == nullptr) {
+        return subnet_not_found(c._subnet_id);
+    }
+    auto& v = _vpcs.at(s->_vpc_id);
+    if (s->_ipv6) {
+        if (s->_ipv6->_association_id == c._association_id) {
+            return unchanged(v, true);
+        }
+        return fail("CidrLimitExceeded", "The subnet already has an IPv6 CIDR block.");
+    }
+    if (c._association_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The association ID is missing.");
+    }
+    if (!v._ipv6) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The VPC has no IPv6 CIDR block.");
+    }
+    const ipv6_cidr p{c._prefix, k_subnet_ipv6_length};
+    if (!network_detail::host_bits_clear(p) ||
+        !network_detail::inside6(p, {v._ipv6->_prefix, k_vpc_ipv6_length})) {
+        return fail("InvalidSubnet.Range", "The IPv6 CIDR is invalid.");
+    }
+    for (const auto sid : v._subnets) {
+        const auto& other = _subnets.at(sid);
+        if (other._ipv6 && other._ipv6->_prefix == c._prefix) {
+            return fail("InvalidSubnet.Conflict", "The IPv6 CIDR conflicts with another subnet.");
+        }
+    }
+    s->_ipv6 = ipv6_block{c._association_id, c._prefix};
+    s->_used6.clear();
+    s->_next6 = k_first_ipv6_host;
+    return config_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const disassociate_subnet_cidr_command& c)
+    -> network_result {
+    for (auto& [_, s] : _subnets) {
+        if (s._account != c._account || !s._ipv6 || s._ipv6->_association_id != c._association_id) {
+            continue;
+        }
+        if (!s._used6.empty()) {
+            return fail("IncorrectState", "The IPv6 CIDR block is in use by a network interface.");
+        }
+        s._ipv6.reset();
+        s._assign_ipv6_on_creation = false;
+        return config_changed(_vpcs.at(s._vpc_id));
+    }
+    return association_not_found(c._association_id, "subnet-cidr-assoc-");
+}
+
+// ---- apply: route tables -----------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const create_route_table_command& c)
+    -> network_result {
+    if (const auto* t = find(_tables, c._table_id)) {
+        return unchanged(_vpcs.at(t->_vpc_id), true);
+    }
+    auto* v = vpc_of(c._vpc_id, c._account);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (c._table_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The route table ID is missing.");
+    }
+    if (v->_tables.size() >= k_max_vpc_route_tables) {
+        return fail("RouteTableLimitExceeded",
+                    "The maximum number of route tables has been reached for the VPC.");
+    }
+    const auto locals = local_routes(*v);
+    if (route_count(*v) + locals.size() > k_max_vpc_routes) {
+        return route_limit();
+    }
+    route_table_record t;
+    t._id = c._table_id;
+    t._vpc_id = c._vpc_id;
+    t._account = c._account;
+    t._number = lowest_free_table_number(*v);
+    t._tags = c._tags;
+    for (const auto& r : locals) {
+        insert_route(t, r);
+    }
+    _tables.emplace(t._id, std::move(t));
+    v->_tables.insert(c._table_id);
+    return config_changed(*v);
+}
+
+inline auto network_state_machine::apply_one(const delete_route_table_command& c)
+    -> network_result {
+    auto* t = table_of_id(c._table_id, c._account);
+    if (t == nullptr) {
+        return table_not_found(c._table_id);
+    }
+    auto& v = _vpcs.at(t->_vpc_id);
+    const auto associated = std::ranges::any_of(
+        _associations, [&](const auto& kv) { return kv.second._table_id == c._table_id; });
+    if (t->_main || associated) {
+        return fail("DependencyViolation", "The routeTable '" + id_text("rtb-", c._table_id) +
+                                               "' has dependencies and cannot be deleted.");
+    }
+    v._tables.erase(c._table_id);
+    _tables.erase(c._table_id);
+    return config_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const associate_route_table_command& c)
+    -> network_result {
+    if (const auto* a = find(_associations, c._association_id)) {
+        return unchanged(_vpcs.at(_tables.at(a->_table_id)._vpc_id), true);
+    }
+    auto* t = table_of_id(c._table_id, c._account);
+    if (t == nullptr) {
+        return table_not_found(c._table_id);
+    }
+    auto* s = subnet_of(c._subnet_id, c._account);
+    if (s == nullptr) {
+        return subnet_not_found(c._subnet_id);
+    }
+    if (c._association_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The association ID is missing.");
+    }
+    if (s->_vpc_id != t->_vpc_id) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The route table and subnet belong to different networks.");
+    }
+    if (association_of(c._subnet_id) != nullptr) {
+        return fail("Resource.AlreadyAssociated",
+                    "The subnet '" + id_text("subnet-", c._subnet_id) +
+                        "' is already associated with a route table.");
+    }
+    _associations.emplace(c._association_id,
+                          route_table_association{c._association_id, c._table_id, c._subnet_id});
+    return config_changed(_vpcs.at(t->_vpc_id));
+}
+
+inline auto network_state_machine::apply_one(const disassociate_route_table_command& c)
+    -> network_result {
+    for (const auto& [_, v] : _vpcs) {
+        if (v._account == c._account && v._main_association_id == c._association_id) {
+            // The main association moves (ReplaceRouteTableAssociation); it
+            // is never dropped.
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "The main route table association cannot be disassociated.");
+        }
+    }
+    const auto it = _associations.find(c._association_id);
+    if (it == _associations.end() || _tables.at(it->second._table_id)._account != c._account) {
+        return association_not_found(c._association_id, "rtbassoc-");
+    }
+    auto& v = _vpcs.at(_tables.at(it->second._table_id)._vpc_id);
+    _associations.erase(it);
+    return config_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const replace_route_table_association_command& c)
+    -> network_result {
+    auto* t = table_of_id(c._table_id, c._account);
+    if (t == nullptr) {
+        return table_not_found(c._table_id);
+    }
+    auto& v = _vpcs.at(t->_vpc_id);
+    if (c._new_association_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The association ID is missing.");
+    }
+    if (v._main_association_id == c._new_association_id ||
+        _associations.contains(c._new_association_id)) {
+        return unchanged(v, true);  // the retried move
+    }
+    if (v._main_association_id == c._association_id) {
+        _tables.at(v._main_table_id)._main = false;
+        t->_main = true;
+        v._main_table_id = c._table_id;
+        v._main_association_id = c._new_association_id;
+        return config_changed(v);
+    }
+    const auto it = _associations.find(c._association_id);
+    if (it == _associations.end() || _tables.at(it->second._table_id)._vpc_id != v._id) {
+        return association_not_found(c._association_id, "rtbassoc-");
+    }
+    auto moved = it->second;
+    _associations.erase(it);
+    moved._id = c._new_association_id;
+    moved._table_id = c._table_id;
+    _associations.emplace(moved._id, moved);
+    return config_changed(v);
+}
+
+// ---- apply: routes ------------------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const put_route_command& c) -> network_result {
+    auto* t = table_of_id(c._table_id, c._account);
+    if (t == nullptr) {
+        return table_not_found(c._table_id);
+    }
+    auto& v = _vpcs.at(t->_vpc_id);
+    route_record r;
+    r._family = c._family;
+    r._prefix = c._prefix;
+    r._length = c._length;
+    r._target = route_target::network_interface;
+    r._origin = route_origin::create_route;
+    if ((c._family != 4 && c._family != 6) || (c._family == 4 && c._length > 32) ||
+        c._length > 128) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The destination is invalid.");
+    }
+    if (c._family == 4) {
+        const ipv4_cidr d{(std::uint32_t{c._prefix[0]} << 24U) |
+                              (std::uint32_t{c._prefix[1]} << 16U) |
+                              (std::uint32_t{c._prefix[2]} << 8U) | c._prefix[3],
+                          c._length};
+        const bool tail_zero =
+            std::all_of(c._prefix.begin() + 4, c._prefix.end(), [](auto b) { return b == 0; });
+        if (!network_detail::host_bits_clear(d) || !tail_zero) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "The destination has bits set past its prefix length.");
+        }
+    } else if (!network_detail::host_bits_clear(ipv6_cidr{c._prefix, c._length})) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The destination has bits set past its prefix length.");
+    }
+    for (const auto& l : local_routes(v)) {
+        if (same_destination(l, r)) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "The route matches a local route of the VPC and cannot be changed.");
+        }
+    }
+    // The target: an interface in the VPC, or the one interface of an instance.
+    std::uint64_t target = c._interface_id;
+    if (c._instance_id != 0) {
+        std::vector<std::uint64_t> found;
+        for (const auto id : v._interfaces) {
+            const auto& i = _interfaces.at(id);
+            if (i._attachment && i._attachment->_instance_id == c._instance_id) {
+                found.push_back(id);
+            }
+        }
+        if (found.empty()) {
+            return fail("InvalidInstanceID.NotFound", "The instance ID '" +
+                                                          id_text("i-", c._instance_id) +
+                                                          "' has no network interface in the VPC.");
+        }
+        if (found.size() > 1) {
+            return fail("InvalidInstanceID",
+                        "There are multiple interfaces attached to instance '" +
+                            id_text("i-", c._instance_id) +
+                            "'. Please specify an interface ID "
+                            "for the operation instead.");
+        }
+        target = found.front();
+        r._instance_id = c._instance_id;
+    } else {
+        const auto* i = owned(find(_interfaces, target), c._account);
+        if (i == nullptr) {
+            return interface_not_found(target);
+        }
+        if (i->_vpc_id != v._id) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "The network interface is not in the route table's VPC.");
+        }
+    }
+    r._interface_id = target;
+    const auto it =
+        std::ranges::find_if(t->_routes, [&](const auto& x) { return same_destination(x, r); });
+    if (c._replace) {
+        if (it == t->_routes.end()) {
+            return fail("InvalidRoute.NotFound",
+                        "There is no route with that destination in "
+                        "the route table.");
+        }
+        if (*it == r) {
+            return unchanged(v, true);
+        }
+        *it = r;
+    } else {
+        if (it != t->_routes.end()) {
+            if (*it == r) {
+                return unchanged(v, true);  // the retried proposal
+            }
+            return fail("RouteAlreadyExists",
+                        "The route identified by the destination already exists.");
+        }
+        const auto nic_routes = std::ranges::count_if(
+            t->_routes, [](const auto& x) { return x._target != route_target::local; });
+        if (static_cast<std::size_t>(nic_routes) >= k_max_table_nic_routes ||
+            route_count(v) >= k_max_vpc_routes) {
+            return route_limit();
+        }
+        insert_route(*t, r);
+    }
+    network_result res = config_changed(v);
+    res._interface_id = target;
+    return res;
+}
+
+inline auto network_state_machine::apply_one(const delete_route_command& c) -> network_result {
+    auto* t = table_of_id(c._table_id, c._account);
+    if (t == nullptr) {
+        return table_not_found(c._table_id);
+    }
+    auto& v = _vpcs.at(t->_vpc_id);
+    route_record key;
+    key._family = c._family;
+    key._prefix = c._prefix;
+    key._length = c._length;
+    const auto it =
+        std::ranges::find_if(t->_routes, [&](const auto& x) { return same_destination(x, key); });
+    if (it == t->_routes.end()) {
+        return fail("InvalidRoute.NotFound",
+                    "There is no route with that destination in the route table.");
+    }
+    if (it->_target == route_target::local) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The local route of a VPC block cannot be deleted.");
+    }
+    t->_routes.erase(it);
+    return config_changed(v);
+}
+
+// ---- apply: interfaces -----------------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const create_interface_command& c) -> network_result {
+    if (const auto* i = find(_interfaces, c._interface_id)) {
+        network_result r = unchanged(_vpcs.at(i->_vpc_id), true);
+        r._ipv4 = i->_ipv4;
+        r._ipv6 = i->_ipv6;
+        return r;
+    }
+    auto* s = subnet_of(c._subnet_id, c._account);
+    if (s == nullptr) {
+        return subnet_not_found(c._subnet_id);
+    }
+    auto& v = _vpcs.at(s->_vpc_id);
+    if (c._interface_id == 0 || c._mac == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value,
+                    "The interface is missing an ID or MAC.");
+    }
+    if (v._interfaces.size() >= k_max_vpc_interfaces) {
+        return fail("NetworkInterfaceLimitExceeded",
+                    "The maximum number of network interfaces has been reached for the VPC.");
+    }
+    const std::size_t want4 = (c._ipv4.empty() ? 1 : c._ipv4.size()) + c._ipv4_count;
+    std::size_t want6 = c._ipv6.size() + c._ipv6_count;
+    if (want6 == 0 && c._ipv6_subnet_default && s->_ipv6 && s->_assign_ipv6_on_creation) {
+        want6 = 1;
+    }
+    if (want4 > k_max_interface_addresses || want6 > k_max_interface_addresses) {
+        return fail("PrivateIpAddressLimitExceeded",
+                    "The number of addresses exceeds the limit for a network interface.");
+    }
+    if (vpc_addresses(v, 4) + want4 > k_max_vpc_addresses ||
+        vpc_addresses(v, 6) + want6 > k_max_vpc_addresses) {
+        return fail("PrivateIpAddressLimitExceeded",
+                    "The maximum number of addresses has been reached for the VPC.");
+    }
+    if (want6 > 0 && !s->_ipv6) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The subnet has no IPv6 CIDR block.");
+    }
+    // Check every asked-for address before taking any, so a refusal changes nothing.
+    std::set<std::uint32_t> asked4;
+    for (const auto a : c._ipv4) {
+        const auto o = a - s->_cidr._prefix;
+        if (!network_detail::inside4(a, s->_cidr) || s->reserved4(o)) {
+            return fail("InvalidParameterValue",
+                        "The address is not an available address of the subnet.");
+        }
+        if (s->used4(o) || !asked4.insert(a).second) {
+            return fail("InvalidIPAddress.InUse", "The address is already in use.");
+        }
+    }
+    if (s->_free4 < want4) {
+        return fail("InsufficientFreeAddressesInSubnet",
+                    "There are not enough free addresses in the subnet.");
+    }
+    std::set<std::uint64_t> asked6;
+    for (const auto& a : c._ipv6) {
+        const auto host = network_detail::low64(a);
+        if (!network_detail::prefix_match6(a, s->_ipv6->_prefix, k_subnet_ipv6_length) ||
+            host < k_first_ipv6_host || host == ~std::uint64_t{0}) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "The IPv6 address is not an available address of the subnet.");
+        }
+        if (s->_used6.contains(host) || !asked6.insert(host).second) {
+            return fail("InvalidIPAddress.InUse", "The IPv6 address is already in use.");
+        }
+    }
+    interface_record i;
+    i._id = c._interface_id;
+    i._vpc_id = v._id;
+    i._subnet_id = s->_id;
+    i._account = c._account;
+    i._mac = c._mac;
+    i._description = c._description;
+    i._tags = c._tags;
+    for (const auto a : c._ipv4) {
+        s->set4(a - s->_cidr._prefix, true);
+        --s->_free4;
+        i._ipv4.push_back(a);
+    }
+    while (i._ipv4.size() < want4) {
+        i._ipv4.push_back(*take4(*s));
+    }
+    for (const auto& a : c._ipv6) {
+        s->_used6.insert(network_detail::low64(a));
+        i._ipv6.push_back(a);
+    }
+    while (i._ipv6.size() < want6) {
+        while (s->_used6.contains(s->_next6)) {
+            ++s->_next6;
+        }
+        s->_used6.insert(s->_next6);
+        i._ipv6.push_back(network_detail::with_low64(s->_ipv6->_prefix, s->_next6++));
+    }
+    network_result r = unchanged(v);
+    r._ipv4 = i._ipv4;
+    r._ipv6 = i._ipv6;
+    v._interfaces.insert(i._id);
+    _interfaces.emplace(i._id, std::move(i));
+    return r;
+}
+
+inline auto network_state_machine::apply_one(const delete_interface_command& c) -> network_result {
+    auto* i = interface_of(c._interface_id, c._account);
+    if (i == nullptr) {
+        return interface_not_found(c._interface_id);
+    }
+    if (i->_attachment) {
+        return fail("InvalidNetworkInterface.InUse", "The network interface '" +
+                                                         id_text("eni-", c._interface_id) +
+                                                         "' is currently in use.");
+    }
+    auto& v = _vpcs.at(i->_vpc_id);
+    auto& s = _subnets.at(i->_subnet_id);
+    for (const auto a : i->_ipv4) {
+        release4(s, a);
+    }
+    for (const auto& a : i->_ipv6) {
+        release6(s, a);
+    }
+    // Routes to it stay, and read as blackhole (Requirement 11.8).
+    v._interfaces.erase(c._interface_id);
+    _interfaces.erase(c._interface_id);
+    return unchanged(v);
+}
+
+inline auto network_state_machine::apply_one(const attach_interface_command& c) -> network_result {
+    auto* i = interface_of(c._interface_id, c._account);
+    if (i == nullptr) {
+        return interface_not_found(c._interface_id);
+    }
+    auto& v = _vpcs.at(i->_vpc_id);
+    const auto& a = c._attachment;
+    if (i->_attachment) {
+        if (i->_attachment->_attachment_id == a._attachment_id) {
+            return unchanged(v, true);
+        }
+        return fail("InvalidNetworkInterface.InUse", "The network interface '" +
+                                                         id_text("eni-", c._interface_id) +
+                                                         "' is currently in use.");
+    }
+    if (a._attachment_id == 0 || a._instance_id == 0 || a._server_id == 0) {
+        return fail(aws_ec2::codes::invalid_parameter_value, "The attachment is incomplete.");
+    }
+    for (const auto id : v._interfaces) {
+        const auto& other = _interfaces.at(id);
+        if (other._attachment && other._attachment->_instance_id == a._instance_id &&
+            other._attachment->_device_index == a._device_index) {
+            return fail(aws_ec2::codes::invalid_parameter_value,
+                        "Instance '" + id_text("i-", a._instance_id) +
+                            "' already has an interface attached at device index " +
+                            std::to_string(a._device_index) + ".");
+        }
+    }
+    i->_attachment = a;
+    return map_changed(v);
+}
+
+inline auto network_state_machine::apply_one(const detach_interface_command& c) -> network_result {
+    for (auto& [_, i] : _interfaces) {
+        if (i._account != c._account || !i._attachment ||
+            i._attachment->_attachment_id != c._attachment_id) {
+            continue;
+        }
+        const auto server = i._attachment->_server_id;
+        i._attachment.reset();
+        auto& v = _vpcs.at(i._vpc_id);
+        auto r = map_changed(v, server);
+        if (!std::ranges::binary_search(members(v), server)) {
+            v._applied.erase(server);
+        }
+        return r;
+    }
+    return fail(
+        "InvalidAttachmentID.NotFound",
+        "The attachment ID '" + id_text("eni-attach-", c._attachment_id) + "' does not exist");
+}
+
+inline auto network_state_machine::apply_one(const modify_interface_command& c) -> network_result {
+    auto* i = interface_of(c._interface_id, c._account);
+    if (i == nullptr) {
+        return interface_not_found(c._interface_id);
+    }
+    auto& v = _vpcs.at(i->_vpc_id);
+    if (c._description) {
+        i->_description = *c._description;
+    }
+    if (c._source_dest_check && *c._source_dest_check != i->_source_dest_check) {
+        i->_source_dest_check = *c._source_dest_check;
+        if (i->_attachment) {
+            return map_changed(v);  // the flag is in the signed mapping
+        }
+    }
+    return unchanged(v);
+}
+
+// ---- apply: tags and reports -------------------------------------------------------
+
+inline auto network_state_machine::apply_one(const tag_resource_command& c) -> network_result {
+    tag_map* tags = nullptr;
+    const vpc_record* v = nullptr;
+    const auto parse = [&](std::string_view prefix) -> std::optional<std::uint64_t> {
+        const std::string_view text = c._resource;
+        if (!text.starts_with(prefix) || text.size() != prefix.size() + 17 ||
+            text[prefix.size()] != '0') {
+            return std::nullopt;
+        }
+        std::uint64_t id = 0;
+        for (const char ch : text.substr(prefix.size() + 1)) {
+            const auto d = ch >= '0' && ch <= '9'   ? ch - '0'
+                           : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+                                                    : -1;
+            if (d < 0) {
+                return std::nullopt;
+            }
+            id = (id << 4U) | static_cast<std::uint64_t>(d);
+        }
+        return id;
+    };
+    if (const auto id = parse("vpc-")) {
+        if (auto* r = vpc_of(*id, c._account)) {
+            tags = &r->_tags;
+            v = r;
+        }
+    } else if (const auto sid = parse("subnet-")) {
+        if (auto* r = subnet_of(*sid, c._account)) {
+            tags = &r->_tags;
+            v = &_vpcs.at(r->_vpc_id);
+        }
+    } else if (const auto tid = parse("rtb-")) {
+        if (auto* r = table_of_id(*tid, c._account)) {
+            tags = &r->_tags;
+            v = &_vpcs.at(r->_vpc_id);
+        }
+    } else if (const auto nid = parse("eni-")) {
+        if (auto* r = interface_of(*nid, c._account)) {
+            tags = &r->_tags;
+            v = &_vpcs.at(r->_vpc_id);
+        }
+    }
+    if (tags == nullptr) {
+        return fail("InvalidID", "The ID '" + c._resource + "' is not valid");
+    }
+    auto e = c._delete ? delete_tags(*tags, c._tags) : create_tags(*tags, c._tags);
+    if (e) {
+        return fail(*e);
+    }
+    return unchanged(*v);
+}
+
+inline auto network_state_machine::apply_one(const map_applied_command& c) -> network_result {
+    auto* v = find(_vpcs, c._vpc_id);
+    if (v == nullptr) {
+        return vpc_not_found(c._vpc_id);
+    }
+    if (!std::ranges::binary_search(members(*v), c._server_id)) {
+        return unchanged(*v);  // a late report from a server that left
+    }
+    auto& applied = v->_applied[c._server_id];
+    applied = std::max(applied, std::min(c._version, v->_map_version));
+    return unchanged(*v);
+}
+
+// ---- snapshots ----------------------------------------------------------------------------
+
+inline auto network_state_machine::get_state() const -> std::vector<std::byte> {
+    using namespace network_codec;
+    codec::writer w;
+    w.u8(k_snapshot_version);
+    w.u32(static_cast<std::uint32_t>(_vpcs.size()));
+    for (const auto& [_, v] : _vpcs) {
+        w.u64(v._id).str(v._account).u32(v._vni).boolean(v._default);
+        put_list(w, v._ipv4, [&w](const vpc_ipv4_block& b) {
+            w.u64(b._association_id);
+            put(w, b._cidr);
+        });
+        put(w, v._ipv6);
+        w.u64(v._main_table_id).u64(v._main_association_id);
+        put(w, v._tags);
+        w.u64(v._config_version).u64(v._map_version);
+        w.u32(static_cast<std::uint32_t>(v._applied.size()));
+        for (const auto& [s, ver] : v._applied) {
+            w.u64(s).u64(ver);
+        }
+    }
+    w.u32(static_cast<std::uint32_t>(_subnets.size()));
+    for (const auto& [_, s] : _subnets) {
+        w.u64(s._id).u64(s._vpc_id).str(s._account).str(s._zone);
+        put(w, s._cidr);
+        put(w, s._ipv6);
+        w.boolean(s._assign_ipv6_on_creation).boolean(s._default_for_az);
+        put(w, s._tags);
+        put_list(w, s._used4, [&w](std::uint64_t x) { w.u64(x); });
+        w.u32(s._free4);
+        w.u32(static_cast<std::uint32_t>(s._used6.size()));
+        for (const auto h : s._used6) {
+            w.u64(h);
+        }
+        w.u64(s._next6);
+    }
+    w.u32(static_cast<std::uint32_t>(_tables.size()));
+    for (const auto& [_, t] : _tables) {
+        w.u64(t._id).u64(t._vpc_id).str(t._account).u16(t._number).boolean(t._main);
+        put_list(w, t._routes, [&w](const route_record& r) {
+            w.u8(r._family);
+            put(w, r._prefix);
+            w.u8(r._length).u8(static_cast<std::uint8_t>(r._target)).u64(r._interface_id);
+            w.u64(r._instance_id).u8(static_cast<std::uint8_t>(r._origin));
+        });
+        put(w, t._tags);
+    }
+    w.u32(static_cast<std::uint32_t>(_associations.size()));
+    for (const auto& [_, a] : _associations) {
+        w.u64(a._id).u64(a._table_id).u64(a._subnet_id);
+    }
+    w.u32(static_cast<std::uint32_t>(_interfaces.size()));
+    for (const auto& [_, i] : _interfaces) {
+        w.u64(i._id).u64(i._vpc_id).u64(i._subnet_id).str(i._account).u64(i._mac);
+        w.str(i._description).boolean(i._source_dest_check);
+        put_list(w, i._ipv4, [&w](std::uint32_t a) { w.u32(a); });
+        put_list(w, i._ipv6, [&w](const ipv6_address& a) { put(w, a); });
+        w.boolean(i._attachment.has_value());
+        if (i._attachment) {
+            put(w, *i._attachment);
+        }
+        put(w, i._tags);
+    }
+    return w.take();
+}
+
+inline auto network_state_machine::restore_from_snapshot(const std::vector<std::byte>& data,
+                                                         std::uint64_t index) -> void {
+    using namespace network_codec;
+    codec::reader r(data);
+    if (r.u8() != k_snapshot_version) {
+        throw ec2_codec_error("ec2 codec: unknown network snapshot version");
+    }
+    std::map<std::uint64_t, vpc_record> vpcs;
+    std::map<std::uint64_t, subnet_record> subnets;
+    std::map<std::uint64_t, route_table_record> tables;
+    std::map<std::uint64_t, route_table_association> associations;
+    std::map<std::uint64_t, interface_record> interfaces;
+    for (auto n = r.count(32); n > 0; --n) {
+        vpc_record v;
+        v._id = r.u64();
+        v._account = r.str();
+        v._vni = r.u32();
+        v._default = r.boolean();
+        v._ipv4 = get_list<vpc_ipv4_block>(r, 13, [&r] {
+            vpc_ipv4_block b;
+            b._association_id = r.u64();
+            b._cidr = get4(r);
+            return b;
+        });
+        v._ipv6 = get_block6(r);
+        v._main_table_id = r.u64();
+        v._main_association_id = r.u64();
+        v._tags = get_tags(r);
+        v._config_version = r.u64();
+        v._map_version = r.u64();
+        for (auto m = r.count(16); m > 0; --m) {
+            const auto s = r.u64();
+            v._applied[s] = r.u64();
+        }
+        vpcs.emplace(v._id, std::move(v));
+    }
+    for (auto n = r.count(32); n > 0; --n) {
+        subnet_record s;
+        s._id = r.u64();
+        s._vpc_id = r.u64();
+        s._account = r.str();
+        s._zone = r.str();
+        s._cidr = get4(r);
+        s._ipv6 = get_block6(r);
+        s._assign_ipv6_on_creation = r.boolean();
+        s._default_for_az = r.boolean();
+        s._tags = get_tags(r);
+        s._used4 = get_list<std::uint64_t>(r, 8, [&r] { return r.u64(); });
+        s._free4 = r.u32();
+        for (auto m = r.count(8); m > 0; --m) {
+            s._used6.insert(r.u64());
+        }
+        s._next6 = r.u64();
+        if (s._cidr._length < k_min_ipv4_length || s._cidr._length > k_max_ipv4_length ||
+            s._used4.size() != (s.size4() + 63) / 64) {
+            throw ec2_codec_error("ec2 codec: bad subnet pool in network snapshot");
+        }
+        subnets.emplace(s._id, std::move(s));
+    }
+    for (auto n = r.count(32); n > 0; --n) {
+        route_table_record t;
+        t._id = r.u64();
+        t._vpc_id = r.u64();
+        t._account = r.str();
+        t._number = r.u16();
+        t._main = r.boolean();
+        t._routes = get_list<route_record>(r, 36, [&r] {
+            route_record x;
+            x._family = r.u8();
+            x._prefix = get6(r);
+            x._length = r.u8();
+            x._target = r.enumeration<route_target>(k_max_route_target);
+            x._interface_id = r.u64();
+            x._instance_id = r.u64();
+            x._origin = r.enumeration<route_origin>(k_max_route_origin);
+            return x;
+        });
+        t._tags = get_tags(r);
+        tables.emplace(t._id, std::move(t));
+    }
+    for (auto n = r.count(24); n > 0; --n) {
+        route_table_association a;
+        a._id = r.u64();
+        a._table_id = r.u64();
+        a._subnet_id = r.u64();
+        associations.emplace(a._id, a);
+    }
+    for (auto n = r.count(40); n > 0; --n) {
+        interface_record i;
+        i._id = r.u64();
+        i._vpc_id = r.u64();
+        i._subnet_id = r.u64();
+        i._account = r.str();
+        i._mac = r.u64();
+        i._description = r.str();
+        i._source_dest_check = r.boolean();
+        i._ipv4 = get_list<std::uint32_t>(r, 4, [&r] { return r.u32(); });
+        i._ipv6 = get_list<ipv6_address>(r, 16, [&r] { return get6(r); });
+        if (r.boolean()) {
+            i._attachment = get_attachment(r);
+        }
+        i._tags = get_tags(r);
+        interfaces.emplace(i._id, std::move(i));
+    }
+    r.expect_end("network snapshot");
+    // The per-VPC sets are derived, so a snapshot cannot disagree with itself.
+    for (const auto& [id, s] : subnets) {
+        const auto v = vpcs.find(s._vpc_id);
+        if (v == vpcs.end()) {
+            throw ec2_codec_error("ec2 codec: a network snapshot record names no VPC");
+        }
+        v->second._subnets.insert(id);
+    }
+    for (const auto& [id, t] : tables) {
+        const auto v = vpcs.find(t._vpc_id);
+        if (v == vpcs.end()) {
+            throw ec2_codec_error("ec2 codec: a network snapshot record names no VPC");
+        }
+        v->second._tables.insert(id);
+    }
+    for (const auto& [id, i] : interfaces) {
+        const auto v = vpcs.find(i._vpc_id);
+        if (v == vpcs.end()) {
+            throw ec2_codec_error("ec2 codec: a network snapshot record names no VPC");
+        }
+        v->second._interfaces.insert(id);
+    }
+    _vpcs = std::move(vpcs);
+    _subnets = std::move(subnets);
+    _tables = std::move(tables);
+    _associations = std::move(associations);
+    _interfaces = std::move(interfaces);
+    _last_applied = index;
+}
+
+}  // namespace kythira::ec2

@@ -111,6 +111,13 @@ kythira_ec2_test(ec2_ids_test ec2_ids_test.cpp)
 # antikythera types, so it runs on every toolchain.
 kythira_ec2_test(ec2_placement_test ec2_placement_test.cpp)
 
+# Task 10, Requirements 11.1-11.11: the network group (VPC blocks,
+# subnets and their address pools, route tables, routes, associations,
+# interfaces and attachments with EC2's refusals; config and map versions,
+# members and convergence) and a property test across leader changes. Needs
+# no antikythera types, so it runs on every toolchain.
+kythira_ec2_test(ec2_network_group_test ec2_network_group_test.cpp)
+
 # The tests below use antikythera's link codecs, which need std::expected:
 # only where the top level set KYTHIRA_EC2_FLEET (GCC 13+, Clang 19+).
 if(KYTHIRA_EC2_FLEET)
@@ -155,6 +162,12 @@ if(KYTHIRA_EC2_FLEET)
     # failovers, no failover from a planned fleet drain.
     kythira_ec2_test(ec2_volume_master_test ec2_volume_master_test.cpp)
     target_link_libraries(ec2_volume_master_test PRIVATE kythira_ec2_fleet)
+
+    # Task 10, Requirements 11.7, 11.9 and 11.10: VpcConfig and MapUpdate
+    # built from the network group decode through antikythera's codecs, at
+    # every bound and from every state a random sequence reaches.
+    kythira_ec2_test(ec2_network_frames_test ec2_network_frames_test.cpp)
+    target_link_libraries(ec2_network_frames_test PRIVATE kythira_ec2_fleet)
 endif()
 
 kythira_scale_test_timeouts()
