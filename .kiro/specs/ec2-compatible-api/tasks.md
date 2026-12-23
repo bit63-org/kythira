@@ -441,10 +441,14 @@ is one PR unless noted.
     key-pair group allocates `key-` IDs from its own counter, keeps one
     name per account and EC2's 5,000-per-account quota. `ec2_node` serves
     them from an in-process store. `KeyFormat=ppk` and PEM / RFC 4716
-    imports are refused with UnsupportedOperation. Still open: instance
-    metadata (the antikythera record type comes first), the identity
-    document and instance profile credentials, which need task 13's
-    instances.
+    imports are refused with UnsupportedOperation. The antikythera record
+    type exists: controller-interface Requirement 11 and task 16 define
+    the signed `InstanceMetadata` frame (`src/proto/instance_metadata.hpp`,
+    version 2 with public IPv4 associations, link record type 16), and
+    the overlay pin already carries it. Still open, all needing task 13's
+    instances: the per-NIC records and their frames, sent before each
+    `ATTACH_DEVICE`, `MetadataOptions` and `ModifyInstanceMetadataOptions`,
+    the identity document and instance profile credentials.
 
 - [ ] 15. Multicast policy, admission and metering
   - `kythira:multicast:*` tags validated against region bounds;
