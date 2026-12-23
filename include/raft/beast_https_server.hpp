@@ -105,6 +105,7 @@
 
 #include <openssl/bn.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -189,6 +190,11 @@ struct request_context {
     /// lower-case hex without leading zeros; empty when none was presented.
     std::vector<std::string> client_dns_sans;
     std::string client_serial_hex;
+    /// SHA-256 of the verified certificate's SubjectPublicKeyInfo (DER), as
+    /// lower-case hex; what `openssl x509 -pubkey -noout | openssl pkey
+    /// -pubin -outform DER | sha256sum` prints. Empty when none was
+    /// presented. A caller registered by key, not by name, is matched on it.
+    std::string client_key_sha256_hex;
 };
 
 using request = boost::beast::http::request<boost::beast::http::string_body>;
@@ -323,6 +329,39 @@ inline auto ia5_sans(X509* cert, int type) -> std::vector<std::string> {
 /// The URI SANs of `cert`.
 inline auto uri_sans(X509* cert) -> std::vector<std::string> {
     return ia5_sans(cert, GEN_URI);
+}
+
+/// SHA-256 of `cert`'s SubjectPublicKeyInfo in DER, as lower-case hex;
+/// empty when it has no readable key.
+inline auto key_sha256_hex(X509* cert) -> std::string {
+    if (cert == nullptr) {
+        return {};
+    }
+    EVP_PKEY* key = X509_get0_pubkey(cert);
+    if (key == nullptr) {
+        return {};
+    }
+    unsigned char* der = nullptr;
+    const int len = i2d_PUBKEY(key, &der);
+    if (len <= 0 || der == nullptr) {
+        return {};
+    }
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    const bool ok =
+        EVP_Digest(der, static_cast<std::size_t>(len), md, &md_len, EVP_sha256(), nullptr) == 1;
+    OPENSSL_free(der);
+    if (!ok) {
+        return {};
+    }
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(std::size_t{md_len} * 2);
+    for (unsigned int i = 0; i < md_len; ++i) {
+        out.push_back(digits[md[i] >> 4U]);
+        out.push_back(digits[md[i] & 0x0FU]);
+    }
+    return out;
 }
 
 /// The serial number of `cert` as lower-case hex, no leading zeros.
@@ -698,6 +737,7 @@ private:
                     ctx.client_uri_sans = detail::uri_sans(peer);
                     ctx.client_dns_sans = detail::ia5_sans(peer, GEN_DNS);
                     ctx.client_serial_hex = detail::serial_hex(peer);
+                    ctx.client_key_sha256_hex = detail::key_sha256_hex(peer);
                 }
                 X509_free(peer);
             }
