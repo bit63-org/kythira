@@ -63,6 +63,8 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_vpc_service.hpp` | the VPC, subnet, route-table and network-interface operations: parameters and EC2's errors, what each is authorized on, catalog allocations, one network-group command each, describes with filters and paging, ClientToken retries, the default VPC made on first use (172.31.0.0/16, a /20 default subnet per zone) | 10 |
 | `include/kythira/ec2/ec2_local_network.hpp` | the in-process `network_store` (catalog and network group behind a mutex, through their byte codecs) that `ec2_node` serves VPCs from until it hosts the groups | 10 |
 | `tests/ec2_vpc_service_test.cpp` | the VPC operations through the front end | 10 |
+| `include/kythira/ec2/ec2_network_publisher.hpp` | brings servers' outboxes in line with the network group: `CREATE_NETWORK` / `DELETE_NETWORK` as servers join and leave a VPC, each member's signed `VpcConfig` then `MapUpdate`, dropped frames for a VPC a server left, and every VTEP's `TunnelPeers` from the inventories' WireGuard keys; idempotent, so any pass can be re-run | 10 |
+| `tests/ec2_network_publisher_test.cpp` | joins, leaves, VPC deletion, tunnel peers and lost answers | 10 |
 | `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
 
 ## Upgrading the authorization reference

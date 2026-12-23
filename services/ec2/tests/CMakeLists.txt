@@ -169,6 +169,13 @@ if(KYTHIRA_EC2_FLEET)
     # every bound and from every state a random sequence reaches.
     kythira_ec2_test(ec2_network_frames_test ec2_network_frames_test.cpp)
     target_link_libraries(ec2_network_frames_test PRIVATE kythira_ec2_fleet)
+
+    # Task 10, Requirements 11.9-11.12: the network publisher. Members get
+    # CREATE_NETWORK once and their signed VpcConfig before the MapUpdate,
+    # leavers DELETE_NETWORK and no stale frames, VTEPs their TunnelPeers;
+    # lost answers converge without duplicates.
+    kythira_ec2_test(ec2_network_publisher_test ec2_network_publisher_test.cpp)
+    target_link_libraries(ec2_network_publisher_test PRIVATE kythira_ec2_fleet)
 endif()
 
 kythira_scale_test_timeouts()

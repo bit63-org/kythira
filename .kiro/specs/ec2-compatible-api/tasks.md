@@ -325,10 +325,23 @@ is one PR unless noted.
     VNI. `ec2_node` serves them from an in-process store
     (`ec2_local_network.hpp`) until it hosts the groups. Refused until
     later tasks: security groups on interfaces (17b), gateway route targets
-    and `MapPublicIpOnLaunch` (17a). Still open: sending the frames and
-    `CREATE_NETWORK` / `DELETE_NETWORK` with the attach and detach workflow
-    steps (`AttachNetworkInterface` / `DetachNetworkInterface` move to
-    task 13, which has instances), and `TunnelPeers`.
+    and `MapPublicIpOnLaunch` (17a).
+  - Part done (December 23, 2026): the network publisher
+    (`ec2_network_publisher.hpp`), the leader-side pass after a
+    network-group commit: `CREATE_NETWORK` for a server that joins a VPC
+    (recorded before its expected state changes, by an origin naming the
+    VNI and map version), its signed `VpcConfig` then `MapUpdate`, and for
+    a server that left (or a deleted VPC) its frames dropped (the server
+    group's new `drop_frames`) and `DELETE_NETWORK`. `TunnelPeers` per
+    VTEP lists the VTEPs it shares a VNI with, keyed by the WireGuard key
+    each helm reported, a new version only when the set changes and an
+    empty frame when the last peer goes. Every write is idempotent, so a
+    pass re-runs safely after a lost answer or a leader change
+    (`ec2_network_publisher_test`). Still open: calling it from the attach
+    and detach steps of the launch workflow and from
+    `AttachNetworkInterface` / `DetachNetworkInterface`, which move to
+    task 13 with instances; `ec2_node` publishes nothing until it hosts a
+    fleet.
 
 - [ ] 11. Network volumes and keys
   - `CreateVolume`, `DeleteVolume`, `AttachVolume`, `DetachVolume`
