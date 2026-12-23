@@ -57,6 +57,9 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_volume_group.hpp` | the volume master's committed state: one record per server, volume, snapshot, lineage and op, committed as batches against a version | 9 |
 | `include/kythira/ec2/ec2_volume_master.hpp` | antikythera's volume master (linked from the overlay port) on the volume group's leader: decisions committed before release, rebuilt from the log on a leader change, grants only under the leader lease, planned reconnects | 9 |
 | `tests/ec2_volume_master_test.cpp` | the group's batches; commit-before-release, lost and stale commits, the lease after a takeover; property tests on simulated holds (epochs only grow, one lease holder, no failover from a planned fleet drain) | 9 |
+| `include/kythira/ec2/ec2_network_group.hpp` | the network group's state machine: VPCs with their IPv4 blocks and IPv6 /56, subnets with their address pools (a bitmap per IPv4 prefix with the five reserved addresses, a counter per IPv6 /64), route tables with their local and interface routes, associations and the main table, interfaces with their addresses and attachments; EC2's refusals and the frames' bounds checked before the commit; config and map versions, members and convergence | 10 |
+| `include/kythira/ec2/ec2_network_frames.hpp` | `VpcConfig` (version 3, no gateways yet) and `MapUpdate` (version 4) for one member server, built from the network group and encoded with antikythera's codecs; outbox keys that sort the config before the map | 10 |
+| `tests/ec2_network_group_test.cpp`, `tests/ec2_network_frames_test.cpp` | the group's rules, limits and versions with a property test across leader changes; the frames decoding back to the group's state, at every bound and from every reachable state | 10 |
 | `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
 
 ## Upgrading the authorization reference
@@ -85,11 +88,11 @@ condition key that changed.
 The module builds wherever kythira does. antikythera's link codecs and
 helm's mailbox codec need `std::expected` (GCC 13+, Clang 19+ over
 libstdc++), so the parts that use them (the vectors test, and the signing,
-fleet and volume-master code of tasks 5, 6 and 9) build only where the top
-level sets `KYTHIRA_EC2_FLEET`; Clang 18 builds (the clang legs and
-clang-tidy) leave them out with a status line. `kythira_ec2_fleet` is the
-target those parts link. The g++-14 x64 and g++-13 arm64 legs of ci.yml run
-them.
+fleet, volume-master and network-frame code of tasks 5, 6, 9 and 10) build
+only where the top level sets `KYTHIRA_EC2_FLEET`; Clang 18 builds (the
+clang legs and clang-tidy) leave them out with a status line.
+`kythira_ec2_fleet` is the target those parts link. The g++-14 x64 and
+g++-13 arm64 legs of ci.yml run them.
 
 ## What a split into its own repository would still need
 

@@ -293,6 +293,26 @@ is one PR unless noted.
     limits, the config-before-mapping order, a NIC route going
     `blackhole` on detach and `active` again on attach
   - _Requirements: 4.1, 11.1-11.13, 14.1_
+  - Part done (December 23, 2026): the network group's state machine
+    (`ec2_network_group.hpp`): VPCs with up to five IPv4 blocks and one
+    IPv6 /56, subnets with their address pools (a bitmap per IPv4 prefix
+    with the five reserved addresses, a counter per IPv6 /64), route
+    tables with their local routes, interface routes (by
+    `NetworkInterfaceId` or an instance's one interface), associations and
+    the main association, interfaces with their addresses and attachments,
+    and tags; every EC2 refusal and every frame bound decided before the
+    commit; config and map versions, member servers and convergence on
+    `map_applied`. The catalog gained the `eni-attach-` kind (snapshot
+    version 2 reads version 1). `ec2_network_frames.hpp` builds each
+    member's `VpcConfig` (version 3, the format antikythera now speaks,
+    without gateways until task 17a) and `MapUpdate` (version 4), with
+    outbox keys that sort the config before the map. Tests:
+    `ec2_network_group_test` (the rules, limits and a property test across
+    leader changes) and `ec2_network_frames_test` (frames decode back
+    through antikythera's codecs, at every bound and from every reachable
+    state). Still open: the handlers and describes, the default VPC,
+    sending the frames and `CREATE_NETWORK` / `DELETE_NETWORK` with the
+    attach and detach workflow steps, and `TunnelPeers`.
 
 - [ ] 11. Network volumes and keys
   - `CreateVolume`, `DeleteVolume`, `AttachVolume`, `DetachVolume`
