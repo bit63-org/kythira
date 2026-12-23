@@ -24,6 +24,18 @@
 ///     to each, including to a user without `RESTORE`;
 ///   - a round trip Redis -> Kythira -> Redis by each kind of path keeps
 ///     every key's `DUMP` bytes;
+///   - function libraries on all six paths: a library loaded on the source
+///     is callable on the destination (task 11b);
+///   - the bulk copies cut over the runbook's way: a `CLIENT PAUSE WRITE`
+///     on the source holds its writer while the catch-up copy and the
+///     verification run, and Kythira's pause, sent to kv2, holds the
+///     writer on kv1 (task 11c);
+///   - layers (task 11d, Requirement 13.4): a running copy moves from a
+///     co-located front end to km4, a `migration` node, and back to another
+///     front end, as the layer membership group drains them; and the
+///     cluster's layers split (kv3's replicas evacuated to kv5, kv3 back
+///     without data) and merge again (kv3 rejoins and takes them back)
+///     while Kythira replicates Redis and Valkey replicates Kythira;
 ///   - last, an import and a copy run while kv2, the copy's worker and a
 ///     voter of both groups, is killed for good: the copy moves to
 ///     another front end from its checkpoint (the catalog holds it) and
@@ -31,17 +43,11 @@
 ///     restarted: the gateways keep Raft state in memory, and a voter
 ///     that lost it must not rejoin (txn_bank_chaos_test.cpp explains).
 ///
-/// The reference servers are driven with `exec ... redis-cli`; only kv1
-/// and kv2 publish a port (tests/test_ports.hpp), and the runtime comes from
-/// container_runtime() (CLAUDE.md). Skips unless
+/// The reference servers are driven with `exec ... redis-cli`; the Kythira
+/// nodes publish their ports (tests/test_ports.hpp), and the runtime comes
+/// from container_runtime() (CLAUDE.md). Skips unless
 /// KYTHIRA_DOCKER_INTEGRATION_TESTS is set; KYTHIRA_MIG_KEEP_UP leaves the
 /// stack running after the run.
-///
-/// Not here yet (task 9's remainder): function libraries through the
-/// gateway's jobs (they count and leave them; the stand-alone tool's unit
-/// tests carry them), and the layer cases (a job moving between a front
-/// end and a migration node, and layer split and merge during
-/// replication), which redis_catalog_test covers in process.
 
 #define BOOST_TEST_MODULE redis_migration_paths_test
 #include <boost/test/unit_test.hpp>
@@ -222,13 +228,19 @@ auto refusals(const kythira::redis_reply& job) -> std::string {
 /// The stack, up once for every case (a global fixture).
 class stack {
 public:
-    stack() : _port(kythira::testing::free_port()), _port2(kythira::testing::free_port()) {
+    stack()
+        : _port(kythira::testing::free_port()),
+          _port2(kythira::testing::free_port()),
+          _port3(kythira::testing::free_port()),
+          _port5(kythira::testing::free_port()) {
         ::setenv("KYTHIRA_MIG_PORT_KV1", std::to_string(_port).c_str(), 1);
         ::setenv("KYTHIRA_MIG_PORT_KV2", std::to_string(_port2).c_str(), 1);
+        ::setenv("KYTHIRA_MIG_PORT_KV3", std::to_string(_port3).c_str(), 1);
+        ::setenv("KYTHIRA_MIG_PORT_KV5", std::to_string(_port5).c_str(), 1);
         if (env_or("KYTHIRA_DOCKER_INTEGRATION_TESTS", "").empty()) {
             return;
         }
-        compose({"--profile", "load", "down", "-v", "--remove-orphans"});
+        down();
         os::checked_exec(os::real_exec, compose_cmd({"up", "-d", "kv1", "kv2", "kv3", "redis",
                                                      "valkey", "rc1", "rc2", "rc3"}));
         _up = true;
@@ -254,7 +266,7 @@ public:
             return;
         }
         try {
-            compose({"--profile", "load", "down", "-v", "--remove-orphans"});
+            down();
         } catch (...) {
         }
     }
@@ -265,6 +277,8 @@ public:
 
     [[nodiscard]] auto port() const -> std::uint16_t { return _port; }
     [[nodiscard]] auto port2() const -> std::uint16_t { return _port2; }
+    [[nodiscard]] auto port3() const -> std::uint16_t { return _port3; }
+    [[nodiscard]] auto port5() const -> std::uint16_t { return _port5; }
 
     /// A write lands on both shards (keys below and above the "m" cut).
     auto wait_serving(std::chrono::seconds budget) -> bool {
@@ -286,11 +300,13 @@ public:
     }
 
     /// One command through kv1, retried while a shard or kv1 settles.
-    auto call(const std::vector<std::string>& argv) -> std::string {
+    auto call(const std::vector<std::string>& argv) -> std::string { return call_on(_port, argv); }
+    /// The same through the node publishing `port`.
+    static auto call_on(std::uint16_t port, const std::vector<std::string>& argv) -> std::string {
         std::string reply;
         for (int attempt = 0; attempt < 120; ++attempt) {
             try {
-                resp_client c(_port);
+                resp_client c(port);
                 reply = c.call(argv);
                 if (!reply.starts_with("-TRYAGAIN") && !reply.starts_with("-CLUSTERDOWN") &&
                     !reply.starts_with("-UNAVAILABLE")) {
@@ -351,18 +367,29 @@ public:
                count(j, "keys-differing") == 0;
     }
 
+    /// Every key and every function library: FLUSHALL keeps libraries,
+    /// as Redis's does, and the library checks need them gone.
     auto flush_kythira() -> void {
-        const auto r = call({"FLUSHALL"});
-        if (r != "+OK\r\n") {
-            throw std::runtime_error("FLUSHALL on Kythira: " + r);
+        for (const std::vector<std::string> cmd : {std::vector<std::string>{"FLUSHALL"},
+                                                   std::vector<std::string>{"FUNCTION", "FLUSH"}}) {
+            const auto r = call(cmd);
+            if (r != "+OK\r\n") {
+                throw std::runtime_error(cmd.front() + " on Kythira: " + r);
+            }
         }
     }
 
     [[nodiscard]] auto logs() const -> std::string {
-        return compose({"logs", "--no-color", "--tail", "60", "kv1", "kv2", "kv3"}).out;
+        return compose({"--profile", "layers", "logs", "--no-color", "--tail", "60", "kv1", "kv2",
+                        "kv3"})
+            .out;
     }
 
 private:
+    static void down() {
+        compose({"--profile", "load", "--profile", "layers", "down", "-v", "--remove-orphans"});
+    }
+
     /// rc1..rc3 into one cluster, by the addresses they have this run.
     void form_redis_cluster() {
         std::string nodes;
@@ -382,6 +409,8 @@ private:
 
     std::uint16_t _port;
     std::uint16_t _port2;
+    std::uint16_t _port3;
+    std::uint16_t _port5;
     bool _up = false;
     std::string _last;
 };
@@ -396,6 +425,20 @@ struct stack_fixture {
     stack_fixture& operator=(stack_fixture&&) = delete;
     stack _s;
 };
+
+/// The function library every dataset carries (Requirement 13.1): one
+/// function that answers its first argument. Redis and Valkey 8 take the
+/// same Lua library syntax. `no-writes`, so a replica runs it too.
+void load_library(const std::string& service) {
+    sh(service,
+       "printf \"#!lua name=miglib\\nredis.register_function{function_name='mig_echo', "
+       "callback=function(keys, args) return args[1] end, flags={'no-writes'}}\" "
+       "| redis-cli -x FUNCTION LOAD REPLACE >/dev/null");
+}
+/// Whether a reference server holds the library and runs its function.
+auto ref_has_library(const std::string& service) -> bool {
+    return cli(service, "FCALL mig_echo 0 here") == "here";
+}
 
 /// The dataset, as a script piped into `redis-cli --pipe` (`-c` for a
 /// cluster): `n` strings (every fifth with a deadline six hours out),
@@ -422,7 +465,9 @@ auto seed_script(int n, bool cluster) -> std::string {
 }
 void seed(const std::string& service, int n) {
     cli(service, "FLUSHALL");
+    cli(service, "FUNCTION FLUSH");
     sh(service, seed_script(n, false));
+    load_library(service);
 }
 
 /// Writes in a reference container until stop_writer().
@@ -489,6 +534,11 @@ void seed_kythira(stack& s, int n) {
     s.flush_kythira();
     auto j = s.tree({"KYTHIRA.MIGRATE", "FROM", "redis:6379", "WAIT"});
     BOOST_REQUIRE_MESSAGE(state(j) == "done", "seeding Kythira: " << state(j) << refusals(j));
+}
+
+/// Whether Kythira holds the dataset's function library and runs it.
+auto kythira_has_library(stack& s) -> bool {
+    return s.call({"FCALL", "mig_echo", "0", "here"}) == "$4\r\nhere\r\n";
 }
 
 /// Every key of a reference server with a digest of its DUMP bytes,
@@ -573,8 +623,10 @@ BOOST_AUTO_TEST_CASE(rdb_files_into_kythira, *boost::unit_test::timeout(900)) {
         BOOST_REQUIRE_MESSAGE(state(j) == "done", ref << " import: " << state(j) << refusals(j));
         BOOST_CHECK_EQUAL(count(j, "keys-other-db"), 10);
         BOOST_CHECK_EQUAL(count(j, "keys-refused"), 0);
+        BOOST_CHECK_EQUAL(count(j, "functions-loaded"), 1);
         auto v = s.verify({ref + ":6379"});
         BOOST_CHECK_MESSAGE(stack::clean(v), ref << " import verify:" << refusals(v));
+        BOOST_CHECK_MESSAGE(kythira_has_library(s), ref << ": the library did not arrive");
     }
 }
 
@@ -598,6 +650,7 @@ BOOST_AUTO_TEST_CASE(rdb_files_out_of_kythira, *boost::unit_test::timeout(600)) 
         }
         auto v = s.verify({loader + ":6379"});
         BOOST_CHECK_MESSAGE(stack::clean(v), loader << " verify:" << refusals(v));
+        BOOST_CHECK_MESSAGE(ref_has_library(loader), loader << ": the library did not arrive");
         compose({"--profile", "load", "rm", "-s", "-f", loader});
     }
 }
@@ -633,6 +686,7 @@ BOOST_AUTO_TEST_CASE(replication_into_kythira, *boost::unit_test::timeout(900)) 
         stop_writer(ref);
         auto v = s.verify({ref + ":6379"}, 60s);
         BOOST_CHECK_MESSAGE(stack::clean(v), ref << " replica verify:" << refusals(v));
+        BOOST_CHECK_MESSAGE(kythira_has_library(s), ref << ": the library did not arrive");
         const auto info = bulk_text(s.call({"INFO", "replication"}));
         BOOST_TEST_MESSAGE(info);
         BOOST_CHECK_EQUAL(s.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
@@ -648,6 +702,7 @@ BOOST_AUTO_TEST_CASE(replication_out_of_kythira, *boost::unit_test::timeout(900)
     for (const std::string ref : {"redis", "valkey"}) {
         BOOST_TEST_MESSAGE(ref << " replicates Kythira");
         cli(ref, "FLUSHALL");
+        cli(ref, "FUNCTION FLUSH");
         cli(ref, "CONFIG SET masteruser ops");
         cli(ref, "CONFIG SET masterauth ops-secret");
         kythira_writer writer(s.port());
@@ -670,6 +725,7 @@ BOOST_AUTO_TEST_CASE(replication_out_of_kythira, *boost::unit_test::timeout(900)
         writer.stop();
         auto v = s.verify({ref + ":6379"}, 60s);
         BOOST_CHECK_MESSAGE(stack::clean(v), ref << " replica verify:" << refusals(v));
+        BOOST_CHECK_MESSAGE(ref_has_library(ref), ref << ": the library did not arrive");
         cli(ref, "REPLICAOF NO ONE");
     }
 }
@@ -699,14 +755,22 @@ BOOST_AUTO_TEST_CASE(bulk_copy_into_kythira, *boost::unit_test::timeout(1200)) {
             cli(ref, "CLIENT KILL TYPE normal SKIPME yes");
         }
         auto j = s.wait_job(id, 900s);
-        stop_writer(ref);
         BOOST_REQUIRE_MESSAGE(state(j) == "done", ref << " copy: " << state(j) << refusals(j));
-        // The writes after the final pass: a catch-up copy, then verify.
+        BOOST_CHECK_EQUAL(count(j, "functions-loaded"), 1);
+        BOOST_CHECK_MESSAGE(kythira_has_library(s), ref << ": the library did not arrive");
+        // The cut-over (doc/redis-migration.md): the source takes no writes
+        // while a catch-up copy brings what the final pass missed and the
+        // verification runs. The writer is still going, held.
+        BOOST_REQUIRE_EQUAL(cli(ref, "CLIENT PAUSE 120000 WRITE"), "OK");
+        const auto held = cli(ref, "DBSIZE");
         auto c =
             s.tree({"KYTHIRA.MIGRATE", "FROM", ref + ":6379", "ON-CONFLICT", "replace", "WAIT"});
         BOOST_REQUIRE_EQUAL(state(c), "done");
         auto v = s.verify({ref + ":6379"});
         BOOST_CHECK_MESSAGE(stack::clean(v), ref << " copy verify:" << refusals(v));
+        BOOST_CHECK_EQUAL(cli(ref, "DBSIZE"), held);
+        BOOST_REQUIRE_EQUAL(cli(ref, "CLIENT UNPAUSE"), "OK");
+        stop_writer(ref);
     }
 
     BOOST_TEST_MESSAGE("copy from a user without DUMP (type by type)");
@@ -740,15 +804,25 @@ BOOST_AUTO_TEST_CASE(bulk_copy_out_of_kythira, *boost::unit_test::timeout(900)) 
     for (const std::string ref : {"redis", "valkey"}) {
         BOOST_TEST_MESSAGE("copy to " << ref << " under writes");
         cli(ref, "FLUSHALL");
-        {
-            kythira_writer writer(s.port());
-            auto j = s.tree({"KYTHIRA.MIGRATE", "TO", ref + ":6379", "WAIT"});
-            BOOST_REQUIRE_MESSAGE(state(j) == "done", ref << " copy: " << state(j) << refusals(j));
-        }
+        cli(ref, "FUNCTION FLUSH");
+        kythira_writer writer(s.port());
+        auto j = s.tree({"KYTHIRA.MIGRATE", "TO", ref + ":6379", "WAIT"});
+        BOOST_REQUIRE_MESSAGE(state(j) == "done", ref << " copy: " << state(j) << refusals(j));
+        BOOST_CHECK_EQUAL(count(j, "functions-loaded"), 1);
+        BOOST_CHECK_MESSAGE(ref_has_library(ref), ref << ": the library did not arrive");
+        // The cut-over, with Kythira as the source: a pause sent to kv2
+        // holds the writer on kv1, since every gateway holds it before the
+        // OK; the copy's own sessions are never held.
+        BOOST_REQUIRE_EQUAL(stack::call_on(s.port2(), {"CLIENT", "PAUSE", "120000", "WRITE"}),
+                            "+OK\r\n");
+        const auto held = s.call({"DBSIZE"});
         auto c = s.tree({"KYTHIRA.MIGRATE", "TO", ref + ":6379", "ON-CONFLICT", "replace", "WAIT"});
         BOOST_REQUIRE_EQUAL(state(c), "done");
         auto v = s.verify({ref + ":6379"});
         BOOST_CHECK_MESSAGE(stack::clean(v), ref << " copy-out verify:" << refusals(v));
+        BOOST_CHECK_EQUAL(s.call({"DBSIZE"}), held);
+        BOOST_REQUIRE_EQUAL(stack::call_on(s.port2(), {"CLIENT", "UNPAUSE"}), "+OK\r\n");
+        writer.stop();
     }
 
     BOOST_TEST_MESSAGE("copy to a user without RESTORE (type by type)");
@@ -824,6 +898,289 @@ BOOST_AUTO_TEST_CASE(round_trips_keep_dump_bytes, *boost::unit_test::timeout(900
         BOOST_CHECK_MESSAGE(got == original, "DUMP bytes differ:" << listing_diff(got, original));
     }
     cli("redis", "REPLICAOF NO ONE");
+}
+
+// ── layers (task 11d, Requirement 13.4) ─────────────────────────────────────
+
+namespace {
+
+/// A bulk string's wire form, to find a line in an array reply.
+auto bulk(const std::string& s) -> std::string {
+    return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n";
+}
+
+/// Polls `pred` once a second until it holds or `budget` has passed.
+template<typename Pred> auto await(Pred pred, std::chrono::seconds budget) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(1s);
+    }
+    return pred();
+}
+
+/// The layer membership group's members, one line each, as kv1 (its one
+/// voter) lists them.
+auto members() -> std::string {
+    std::string out;
+    if (auto r = kythira::parse_resp2_reply(g_stack->call({"KYTHIRA.LAYERS", "LIST"}))) {
+        for (const auto& e : r->_elements) {
+            out += e._text + "\n";
+        }
+    }
+    return out;
+}
+/// The member line of node `id`, or "".
+auto member_line(const std::string& id) -> std::string {
+    std::istringstream in(members());
+    for (std::string line; std::getline(in, line);) {
+        if (line.starts_with(id + " ")) {
+            return line;
+        }
+    }
+    return {};
+}
+void set_drain(const std::string& sub, const std::string& id) {
+    const auto r = g_stack->call({"KYTHIRA.LAYERS", sub, id});
+    BOOST_REQUIRE_MESSAGE(r == "+OK\r\n", "KYTHIRA.LAYERS " << sub << " " << id << ": " << r);
+}
+
+/// A node's whole environment for kv3's KV3_* variables (compose.yml).
+struct kv3_layout {
+    std::string _roles = "gateway,front_end,data";
+    bool _join = false;
+    std::string _data_nodes;
+};
+void recreate_kv3(const kv3_layout& l) {
+    ::setenv("KV3_ROLES", l._roles.c_str(), 1);
+    ::setenv("KV3_JOIN", l._join ? "true" : "false", 1);
+    ::setenv("KV3_DATA_NODES", l._data_nodes.c_str(), 1);
+    // A joiner founds nothing, so it needs every data node's address.
+    if (l._join) {
+        ::setenv("KV3_PEERS",
+                 "1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000,5=http://kv5:7000", 1);
+    } else {
+        ::unsetenv("KV3_PEERS");
+    }
+    os::checked_exec(os::real_exec,
+                     compose_cmd({"up", "-d", "--force-recreate", "--no-deps", "kv3"}));
+}
+
+/// KYTHIRA.EVACUATE START `from` TO `to` through kv1, until the first line
+/// of STATUS says done. A data node that missed the job (it did not answer
+/// when START fanned out) holds STATUS short of done until START runs
+/// again, as the runbook says; so START again every 20 s.
+void evacuate(const std::string& from, const std::string& to, const std::string& to_service) {
+    auto& s = *g_stack;
+    const std::vector<std::string> start{"KYTHIRA.EVACUATE",
+                                         "START",
+                                         from,
+                                         "TO",
+                                         to,
+                                         "ADDRESS",
+                                         to,
+                                         "http://" + to_service + ":7000",
+                                         to_service + ":6379"};
+    BOOST_REQUIRE_EQUAL(s.call(start), "+OK\r\n");
+    std::string status;
+    auto next_start = std::chrono::steady_clock::now() + 20s;
+    const bool done = await(
+        [&] {
+            status = s.call({"KYTHIRA.EVACUATE", "STATUS"});
+            if (std::chrono::steady_clock::now() >= next_start &&
+                status.find(bulk("done 1")) == std::string::npos) {
+                next_start += 20s;
+                (void)s.call(start);
+            }
+            return status.find(bulk("done 1")) != std::string::npos;
+        },
+        240s);
+    BOOST_REQUIRE_MESSAGE(done, "evacuating " << from << " to " << to << ": " << status << "\n"
+                                              << s.logs());
+}
+/// RELEASE on the evacuee, asked again while a peer it must see is still
+/// short of done (or, under rootless Podman, a lookup stalls).
+void release(std::uint16_t evacuee) {
+    std::string r;
+    BOOST_REQUIRE_MESSAGE(await(
+                              [&] {
+                                  r = stack::call_on(evacuee, {"KYTHIRA.EVACUATE", "RELEASE"});
+                                  return r == "+OK\r\n";
+                              },
+                              240s),
+                          "RELEASE: " << r);
+}
+/// A read on each shard through the node at `port` answers (reads: the
+/// cluster is a replica while these cases run, so it takes no writes).
+void require_serves(std::uint16_t port, const std::string& name) {
+    std::string r;
+    BOOST_REQUIRE_MESSAGE(await(
+                              [&] {
+                                  r = stack::call_on(port, {"GET", "s:1"});
+                                  return r.starts_with('$') &&
+                                         stack::call_on(port, {"GET", "z:probe"}).starts_with('$');
+                              },
+                              120s),
+                          name << " does not serve: " << r);
+}
+
+/// Every node serving again when a case ends, passed or not, so a failed
+/// layer case leaves no drained front end to the cases after it.
+struct serve_all_at_exit {
+    serve_all_at_exit() = default;
+    serve_all_at_exit(const serve_all_at_exit&) = delete;
+    auto operator=(const serve_all_at_exit&) -> serve_all_at_exit& = delete;
+    serve_all_at_exit(serve_all_at_exit&&) = delete;
+    auto operator=(serve_all_at_exit&&) -> serve_all_at_exit& = delete;
+    ~serve_all_at_exit() {
+        for (const auto* id : {"1", "2", "3"}) {
+            try {
+                (void)g_stack->call({"KYTHIRA.LAYERS", "SERVE", id});
+            } catch (...) {
+            }
+        }
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_running_copy_moves_to_a_migration_node_and_back,
+                     *boost::unit_test::timeout(1200)) {
+    if (skipping()) {
+        return;
+    }
+    auto& s = *g_stack;
+    s.flush_kythira();
+    seed("redis", 4000);
+    os::checked_exec(os::real_exec, compose_cmd({"--profile", "layers", "up", "-d", "km4"}));
+    BOOST_REQUIRE_MESSAGE(
+        await([] { return member_line("4").find("roles=migration") != std::string::npos; }, 120s),
+        "km4 never joined the layer membership group:\n"
+            << members()
+            << compose({"--profile", "layers", "logs", "--no-color", "--tail", "60", "km4"}).out);
+
+    // kv2 and kv3 drain first, so the copy starts on kv1 and, once kv1
+    // drains too, km4 is the only worker left to claim it.
+    const serve_all_at_exit serving;
+    set_drain("DRAIN", "2");
+    set_drain("DRAIN", "3");
+    const auto id = kythira::parse_resp2_reply(s.call({"KYTHIRA.MIGRATE", "FROM", "redis:6379",
+                                                       "RATE", "150", "COUNT", "50"}))
+                        ->_text;
+    BOOST_REQUIRE_MESSAGE(id.starts_with("copy-in"), "FROM: " << id);
+    kythira::redis_reply j;
+    const auto running_on = [&](const std::string& owner) {
+        return await(
+            [&] {
+                j = s.job(id);
+                const auto o = field(j, "lease-owner");
+                return state(j) == "running" && o && o->_text == owner;
+            },
+            120s);
+    };
+    const auto position = [&] {
+        const auto p = field(j, "position");
+        return p ? p->_integer : -1;
+    };
+    BOOST_REQUIRE_MESSAGE(running_on("gateway-1"), "on kv1: " << state(j) << refusals(j));
+
+    BOOST_TEST_MESSAGE("kv1 drains: the copy moves to km4");
+    std::this_thread::sleep_for(3s);
+    set_drain("DRAIN", "1");
+    BOOST_REQUIRE_MESSAGE(running_on("migration-4"), "on km4: " << state(j) << refusals(j) << "\n"
+                                                                << members());
+    const auto moved_at = position();
+    BOOST_TEST_MESSAGE("  km4 took it at position " << moved_at);
+
+    BOOST_TEST_MESSAGE("kv3 serves again and km4 drains: the copy moves to kv3");
+    std::this_thread::sleep_for(3s);
+    set_drain("SERVE", "3");
+    set_drain("DRAIN", "4");
+    BOOST_REQUIRE_MESSAGE(running_on("gateway-3"), "on kv3: " << state(j) << refusals(j) << "\n"
+                                                              << members());
+    // From the last checkpoint km4 wrote, which may be behind where km4
+    // had got to; the position is the source's SCAN cursor, so it is not
+    // compared, only shown.
+    BOOST_TEST_MESSAGE("  kv3 took it at position " << position());
+    set_drain("SERVE", "1");
+    set_drain("SERVE", "2");
+
+    j = s.wait_job(id, 600s);
+    BOOST_REQUIRE_MESSAGE(state(j) == "done", "copy: " << state(j) << refusals(j));
+    BOOST_CHECK_GE(field(j, "lease-epoch")->_integer, 3);
+    auto v = s.verify({"redis:6379"});
+    BOOST_CHECK_MESSAGE(stack::clean(v), "after the moves:" << refusals(v));
+    compose({"--profile", "layers", "rm", "-s", "-f", "km4"});
+}
+
+BOOST_AUTO_TEST_CASE(layers_split_and_merge_under_replication_both_ways,
+                     *boost::unit_test::timeout(1800)) {
+    if (skipping()) {
+        return;
+    }
+    auto& s = *g_stack;
+    // A chain: Redis -> Kythira (inbound) -> Valkey (outbound), with the
+    // writer on Redis, so every write crosses both links.
+    s.flush_kythira();
+    seed("redis", 3000);
+    cli("valkey", "FLUSHALL");
+    cli("valkey", "FUNCTION FLUSH");
+    start_writer("redis");
+    BOOST_REQUIRE_EQUAL(s.call({"REPLICAOF", "redis", "6379"}), "+OK\r\n");
+    const auto kythira_link = [&] {
+        return await([&] { return master_link_up(bulk_text(s.call({"INFO", "replication"}))); },
+                     120s);
+    };
+    BOOST_REQUIRE_MESSAGE(kythira_link(), "Kythira's link never came up\n" << s.logs());
+    cli("valkey", "CONFIG SET masteruser ops");
+    cli("valkey", "CONFIG SET masterauth ops-secret");
+    cli("valkey", "REPLICAOF kv1 6379");
+    const auto valkey_link = [&] {
+        return await([&] { return master_link_up(cli("valkey", "INFO replication")); }, 120s);
+    };
+    BOOST_REQUIRE_MESSAGE(valkey_link(), "Valkey's link never came up\n" << s.logs());
+    const auto links_carry = [&](const char* step) {
+        BOOST_REQUIRE_MESSAGE(kythira_link(), step << ": Kythira's link is down\n" << s.logs());
+        BOOST_REQUIRE_MESSAGE(valkey_link(), step << ": Valkey's link is down\n" << s.logs());
+        // A write made now reaches the end of the chain.
+        const auto marker = std::string("mark:") + step;
+        cli("redis", "SET \"" + marker + "\" 1");
+        BOOST_REQUIRE_MESSAGE(
+            await([&] { return cli("valkey", "EXISTS \"" + marker + "\"") == "1"; }, 120s),
+            step << ": a write on Redis never reached Valkey\n"
+                 << s.logs());
+    };
+    links_carry("co-located");
+
+    BOOST_TEST_MESSAGE("split: kv3's replicas go to kv5, kv3 runs without data");
+    os::checked_exec(os::real_exec, compose_cmd({"--profile", "layers", "up", "-d", "kv5"}));
+    BOOST_REQUIRE(await([&] { return stack::call_on(s.port5(), {"PING"}) == "+PONG\r\n"; }, 90s));
+    evacuate("3", "5", "kv5");
+    release(s.port3());
+    BOOST_REQUIRE_EQUAL(s.call({"KYTHIRA.EVACUATE", "CANCEL"}), "+OK\r\n");
+    recreate_kv3(
+        kv3_layout{._roles = "gateway,front_end", ._data_nodes = "kv1:6379,kv2:6379,kv5:6379"});
+    require_serves(s.port3(), "kv3");
+    links_carry("split");
+
+    BOOST_TEST_MESSAGE("merge: kv3 joins the data layer again and takes kv5's replicas");
+    recreate_kv3(kv3_layout{._join = true});
+    BOOST_REQUIRE(await([&] { return stack::call_on(s.port3(), {"PING"}) == "+PONG\r\n"; }, 90s));
+    evacuate("5", "3", "kv3");
+    BOOST_REQUIRE_EQUAL(s.call({"KYTHIRA.EVACUATE", "CANCEL"}), "+OK\r\n");
+    require_serves(s.port3(), "kv3");
+    links_carry("merged");
+    // kv5 stays up, empty, to the end: the stack's teardown removes it.
+
+    stop_writer("redis");
+    auto in = s.verify({"redis:6379"}, 60s);
+    BOOST_CHECK_MESSAGE(stack::clean(in), "Kythira against Redis:" << refusals(in));
+    auto out = s.verify({"valkey:6379"}, 60s);
+    BOOST_CHECK_MESSAGE(stack::clean(out), "Valkey against Kythira:" << refusals(out));
+    cli("valkey", "REPLICAOF NO ONE");
+    BOOST_CHECK_EQUAL(s.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
 }
 
 // ── faults: the last case, since the killed node stays down ─────────────────
