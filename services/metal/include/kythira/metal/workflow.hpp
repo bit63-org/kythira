@@ -64,6 +64,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -267,50 +268,104 @@ private:
 
 // ---- the boot node's agent -----------------------------------------------------
 
+/// Whether `h` has a power step its boot node still has to act on.
+[[nodiscard]] inline auto wants_power(const host_record& h) -> bool {
+    return h.step.seq != 0 && h.step.state_entered == h.state_entered && h.state == h.step.state &&
+           needs_power(h.step.kind) && !h.step.powered &&
+           (h.step.status == step_status::pending || h.step.status == step_status::running);
+}
+
+/// Where a boot agent finds its power steps and reports on them: the
+/// registry itself beside the data layer, or the boot uplink on a boot
+/// node apart from it (boot_uplink_wire.hpp, task 5b).
+class power_step_link {
+public:
+    power_step_link() = default;
+    power_step_link(const power_step_link&) = delete;
+    auto operator=(const power_step_link&) -> power_step_link& = delete;
+    power_step_link(power_step_link&&) = delete;
+    auto operator=(power_step_link&&) -> power_step_link& = delete;
+    virtual ~power_step_link() = default;
+
+    /// The hosts of `boot_node` with a power step to act on
+    /// (`wants_power`); nothing when the data layer is unreachable.
+    [[nodiscard]] virtual auto power_steps(const std::string& boot_node)
+        -> std::optional<std::vector<host_record>> = 0;
+    /// Commits `report`, made by `boot_node`; nothing when it is not known
+    /// to have committed.
+    [[nodiscard]] virtual auto report_power(std::int64_t now_ms, const std::string& boot_node,
+                                            const step_power_command& report)
+        -> std::optional<registry_result> = 0;
+};
+
+/// The power steps in the registry itself.
+class registry_power_link final : public power_step_link {
+public:
+    explicit registry_power_link(registry_access& registry) : _registry(registry) {}
+
+    [[nodiscard]] auto power_steps(const std::string& boot_node)
+        -> std::optional<std::vector<host_record>> override {
+        std::vector<host_record> mine;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.boot_node == boot_node && wants_power(h)) {
+                        mine.push_back(h);
+                    }
+                }
+            })) {
+            return std::nullopt;
+        }
+        return mine;
+    }
+
+    [[nodiscard]] auto report_power(std::int64_t now_ms, const std::string& boot_node,
+                                    const step_power_command& report)
+        -> std::optional<registry_result> override {
+        return _registry.propose({.now_ms = now_ms, .actor = boot_node, .op = report});
+    }
+
+private:
+    registry_access& _registry;
+};
+
 /// Performs the power steps of the hosts assigned to one boot node.
 class boot_agent {
 public:
     /// The driver for a host, or null when the boot node has none for it.
     using driver_lookup = std::function<host_power*(const host_record&)>;
 
+    /// An agent beside the data layer, on the registry itself.
     boot_agent(std::string boot_node_id, registry_access& registry, driver_lookup drivers)
-        : _id(std::move(boot_node_id)), _registry(registry), _drivers(std::move(drivers)) {}
+        : _id(std::move(boot_node_id)),
+          _own_link(std::make_unique<registry_power_link>(registry)),
+          _link(*_own_link),
+          _drivers(std::move(drivers)) {}
+    /// An agent on `link` (the boot uplink, for a boot node apart).
+    boot_agent(std::string boot_node_id, power_step_link& link, driver_lookup drivers)
+        : _id(std::move(boot_node_id)), _link(link), _drivers(std::move(drivers)) {}
 
     /// One pass at `now_ms`; the number of steps it acted on.
     auto tick(std::int64_t now_ms) -> std::size_t {
-        std::vector<host_record> mine;
-        if (!_registry.read([&](const registry_state_machine<>& sm) {
-                for (const auto& [id, h] : sm.hosts()) {
-                    if (h.boot_node == _id && wants_power(h)) {
-                        mine.push_back(h);
-                    }
-                }
-            })) {
+        auto mine = _link.power_steps(_id);
+        if (!mine) {
             return 0;
         }
-        for (const auto& h : mine) {
+        for (const auto& h : *mine) {
             act(h, now_ms);
         }
-        return mine.size();
+        return mine->size();
     }
 
     [[nodiscard]] auto id() const -> const std::string& { return _id; }
 
 private:
-    [[nodiscard]] static auto wants_power(const host_record& h) -> bool {
-        return h.step.seq != 0 && h.step.state_entered == h.state_entered &&
-               h.state == h.step.state && needs_power(h.step.kind) && !h.step.powered &&
-               (h.step.status == step_status::pending || h.step.status == step_status::running);
-    }
-
     auto report(const host_record& h, std::int64_t now_ms, power_phase phase,
                 std::string detail = {}) -> std::optional<registry_result> {
-        return _registry.propose({.now_ms = now_ms,
-                                  .actor = _id,
-                                  .op = step_power_command{.host_id = h.host_id,
-                                                           .seq = h.step.seq,
-                                                           .phase = phase,
-                                                           .detail = std::move(detail)}});
+        return _link.report_power(now_ms, _id,
+                                  step_power_command{.host_id = h.host_id,
+                                                     .seq = h.step.seq,
+                                                     .phase = phase,
+                                                     .detail = std::move(detail)});
     }
 
     auto act(const host_record& h, std::int64_t now_ms) -> void {
@@ -371,7 +426,8 @@ private:
     }
 
     std::string _id;
-    registry_access& _registry;
+    std::unique_ptr<registry_power_link> _own_link;
+    power_step_link& _link;
     driver_lookup _drivers;
     std::set<std::pair<std::uint64_t, std::uint64_t>> _unacted;
 };

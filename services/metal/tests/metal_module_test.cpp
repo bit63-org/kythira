@@ -5,7 +5,10 @@
 // lifecycle/ task 4b, Requirements 1.5, 2.1, 5.1 and 16.3): kythira_node's
 // Beast Raft transport and host, the module stand-alone (metal_node's
 // shape), real sockets and real SigV4, and simulated hosts driven to
-// service by the leader's workflow engine.
+// service by the leader's workflow engine. Task 5b-2: a boot node apart
+// from the data layer over the mutual-TLS boot uplink, its power steps,
+// its boot surface, and its sealed last copy across a restart while the
+// data layer is down.
 
 #define BOOST_TEST_MODULE metal_module_test
 #include <boost/test/unit_test.hpp>
@@ -22,14 +25,21 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include "metal_test_pki.hpp"
 #include "test_ports.hpp"
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -428,7 +438,17 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
 
     auto boot_only = env;
     boot_only["KYTHIRA_METAL_ROLES"] = "boot";
-    BOOST_TEST(refused(boot_only).find("beside data") != std::string::npos);
+    BOOST_TEST(refused(boot_only).find("KYTHIRA_METAL_UPLINK_URLS") != std::string::npos);
+    boot_only["KYTHIRA_METAL_UPLINK_URLS"] = "https://127.0.0.1:1";
+    BOOST_TEST(refused(boot_only).find("mutual TLS") != std::string::npos);
+
+    auto gateway_apart = env;
+    gateway_apart["KYTHIRA_METAL_ROLES"] = "gateway,front_end";
+    BOOST_TEST(refused(gateway_apart).find("beside data") != std::string::npos);
+
+    auto uplink_in_the_clear = env;
+    uplink_in_the_clear["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(port);
+    BOOST_TEST(refused(uplink_in_the_clear).find("client certificates") != std::string::npos);
 
     auto no_keys = env;
     no_keys.erase("KYTHIRA_METAL_STATIC_KEYS_FILE");
@@ -442,4 +462,187 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     bad_interval["KYTHIRA_METAL_WORKFLOW_INTERVAL_MS"] = "fast";
     BOOST_TEST(refused(bad_interval).find("KYTHIRA_METAL_WORKFLOW_INTERVAL_MS") !=
                std::string::npos);
+}
+
+namespace {
+
+/// SHA-256 of a certificate's SubjectPublicKeyInfo: what PutBootNode
+/// registers and the uplink listener matches.
+auto key_fingerprint(const std::string& cert_path) -> std::string {
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(cert_path.c_str(), "rb"),
+                                                    &std::fclose);
+    BOOST_TEST_REQUIRE(f != nullptr);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(
+        PEM_read_X509(f.get(), nullptr, nullptr, nullptr), &X509_free);
+    BOOST_TEST_REQUIRE(cert != nullptr);
+    unsigned char* der = nullptr;
+    const int len = i2d_PUBKEY(X509_get0_pubkey(cert.get()), &der);
+    BOOST_TEST_REQUIRE(len > 0);
+    m::bytes md(32);
+    unsigned int n = 0;
+    EVP_Digest(der, static_cast<std::size_t>(len), md.data(), &n, EVP_sha256(), nullptr);
+    OPENSSL_free(der);
+    return m::api_detail::hex(md);
+}
+
+/// One plain GET on the boot surface.
+auto boot_get(std::uint16_t port, const std::string& target) -> std::pair<unsigned, std::string> {
+    boost::asio::io_context io;
+    boost::beast::tcp_stream stream(io);
+    stream.expires_after(std::chrono::seconds(10));
+    boost::system::error_code ec;
+    stream.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port),
+                   ec);
+    if (ec) {
+        return {0, ""};
+    }
+    http::request<http::string_body> req{http::verb::get, target, 11};
+    req.set(http::field::host, "127.0.0.1");
+    boost::beast::flat_buffer buf;
+    http::response<http::string_body> res;
+    try {
+        http::write(stream, req);
+        http::read(stream, buf, res);
+    } catch (const boost::system::system_error&) {
+        return {0, ""};
+    }
+    return {res.result_int(), res.body()};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_its_last_copy) {
+    temp_dir dir;
+    kythira::metal::test::test_pki pki;
+    const auto data_tls = pki.issue("data", "DNS:localhost,IP:127.0.0.1");
+    const auto boot_tls = pki.issue("boot", "DNS:boot.lan");
+    std::ofstream(dir.path / "cache.key") << std::string(64, '7') << "\n";
+
+    const auto ports = kythira::testing::free_port_block(5);
+    const auto uplink_port = static_cast<std::uint16_t>(ports + 2);
+    const auto boot_port = static_cast<std::uint16_t>(ports + 4);
+    // The data layer and the gateway, with no boot role: no power steps
+    // of its own, and the uplink served on a mutual-TLS listener.
+    auto data_env = base_env(dir, "1", ports, static_cast<std::uint16_t>(ports + 1));
+    data_env["KYTHIRA_METAL_ROLES"] = "gateway,front_end,data";
+    data_env.erase("KYTHIRA_METAL_SIMULATED_HOSTS");
+    data_env["KYTHIRA_METAL_UPLINK_BIND"] = "127.0.0.1";
+    data_env["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(uplink_port);
+    data_env["KYTHIRA_METAL_UPLINK_TLS_CERT"] = data_tls.cert;
+    data_env["KYTHIRA_METAL_UPLINK_TLS_KEY"] = data_tls.key;
+    data_env["KYTHIRA_METAL_UPLINK_TLS_CA"] = pki.ca_path();
+    // The boot node: roles boot alone, the simulated power driver, the
+    // uplink dialled with its own certificate.
+    auto boot_env = base_env(dir, "2", static_cast<std::uint16_t>(ports + 3), 1);
+    boot_env["KYTHIRA_METAL_ROLES"] = "boot";
+    boot_env.erase("KYTHIRA_METAL_STATIC_KEYS_FILE");
+    boot_env.erase("KYTHIRA_METAL_API_PORT");
+    boot_env["KYTHIRA_METAL_UPLINK_URLS"] = "https://127.0.0.1:" + std::to_string(uplink_port);
+    boot_env["KYTHIRA_METAL_UPLINK_TLS_CERT"] = boot_tls.cert;
+    boot_env["KYTHIRA_METAL_UPLINK_TLS_KEY"] = boot_tls.key;
+    boot_env["KYTHIRA_METAL_UPLINK_TLS_CA"] = pki.ca_path();
+    boot_env["KYTHIRA_METAL_BOOT_BIND"] = "127.0.0.1";
+    boot_env["KYTHIRA_METAL_BOOT_PORT"] = std::to_string(boot_port);
+    boot_env["KYTHIRA_METAL_BOOT_CACHE_KEY_FILE"] = (dir.path / "cache.key").string();
+    boot_env["KYTHIRA_METAL_BOOT_REFRESH_MS"] = "100";
+
+    auto data = std::make_unique<node>(data_env);
+    auto boot = std::make_unique<node>(boot_env);
+    BOOST_TEST(data->module().uplink_port() == uplink_port);
+    BOOST_TEST(boot->module().boot_port() == boot_port);
+    BOOST_TEST(!boot->module().leads());
+
+    const auto api = data->port();
+    auto r = call(api, "PutBootNode",
+                  {{"BootNodeId", "bn-1"},
+                   {"CertificateFingerprint", key_fingerprint(boot_tls.cert)},
+                   {"Address", "127.0.0.1:" + std::to_string(boot_port)}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    r = call(api, "PutImage",
+             {{"Name", "khold-1"},
+              {"Role", "khold"},
+              {"S3Bucket", "images"},
+              {"S3Key", "khold/khold-1.efi"},
+              {"Digest", std::string(64, 'b')},
+              {"Pcr11", std::string(64, 'c')}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    r = call(api, "RegisterHost",
+             {{"Class", "storage"},
+              {"Role", "khold"},
+              {"Identity", {{"Macs", json::array{"02:00:00:00:05:01"}}, {"Serial", "SIM-APART"}}},
+              {"Power", {{"Driver", "simulated"}}},
+              {"ImageId", 1},
+              {"BootNode", "bn-1"}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    r = call(api, "ProvisionHost", {{"HostId", id}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+
+    // The hosts' side: each power step the boot node finishes is a network
+    // boot of the machine, played against the data layer's registry. The
+    // boot node's own fleet is only read once it has stopped.
+    m::simulated_fleet machines;
+    m::simulated_environment hosts(machines, data->module().registry());
+    std::set<std::uint64_t> booted_seqs;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::string state;
+    while (std::chrono::steady_clock::now() < end && state != "in_service") {
+        std::optional<m::host_record> h;
+        (void)data->module().registry().read([&](const m::registry_state_machine<>& sm) {
+            if (const auto* p = sm.host(id)) {
+                h = *p;
+            }
+        });
+        if (h && m::needs_power(h->step.kind) && h->step.powered &&
+            booted_seqs.insert(h->step.seq).second) {
+            auto& mach = machines.add(id);
+            mach.power = m::power_state::on;
+            ++mach.network_boots;
+        }
+        (void)hosts.tick(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count());
+        state = h ? std::string(m::to_string(h->state)) : "";
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    BOOST_TEST_REQUIRE(state == "in_service");
+    BOOST_TEST(!booted_seqs.empty());
+
+    // The boot surface answers the host from the snapshot it took.
+    const auto end2 = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::pair<unsigned, std::string> script;
+    while (std::chrono::steady_clock::now() < end2) {
+        script = boot_get(boot_port, "/v1/boot?mac=02:00:00:00:05:01");
+        if (script.first == 200U && script.second.find("in_service") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    BOOST_TEST(script.first == 200U, script.second);
+    BOOST_TEST(script.second.starts_with("#!ipxe"), script.second);
+    // A machine no host claims is not told the host's script.
+    const auto stranger = boot_get(boot_port, "/v1/boot?mac=02:00:00:00:09:09");
+    BOOST_TEST(stranger.second != script.second);
+
+    // The boot node acted once per power step, and never twice. (The host
+    // is in service: no step is left for its agent to touch the fleet.)
+    auto* fleet = boot->module().fleet();
+    BOOST_TEST_REQUIRE(fleet != nullptr);
+    BOOST_TEST_REQUIRE(fleet->machine(id) != nullptr);
+    BOOST_TEST(fleet->machine(id)->power_actions == booted_seqs.size());
+    boot->stop();
+
+    // The data layer goes away; a boot node started now serves its last
+    // copy, sealed on disk, and changes nothing.
+    data->stop();
+    boot->start();
+    BOOST_TEST(boot->module().boot_server() != nullptr);
+    const auto copy = boot->module().boot_server()->current();
+    BOOST_TEST_REQUIRE(copy != nullptr);
+    BOOST_TEST(copy->hosts.size() == 1U);
+    BOOST_TEST(boot_get(boot_port, "/v1/boot?mac=02:00:00:00:05:01").first == 200U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_TEST(!boot->module().boot_server()->connected());
+    BOOST_TEST(boot->module().boot_server()->current()->applied == copy->applied);
+    boot->stop();
 }

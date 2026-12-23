@@ -21,7 +21,12 @@ Built when `CONFIG_METAL=y` (`services/metal/Kconfig`, off by default).
 A node runs any non-empty subset of `gateway`, `front_end`, `data` and
 `boot`, named in `KYTHIRA_METAL_ROLES` (unset: all four). The boot layer
 is stateless and runs on the hosts' LAN; the others may run anywhere it
-can reach. `include/kythira/metal/metal_roles.hpp` parses the variable and
+can reach. A node whose roles are `boot` alone holds no registry: it dials
+the data members' boot uplink (`KYTHIRA_METAL_UPLINK_URLS`, mutual TLS),
+which knows it by the SHA-256 of its certificate's public key
+(`PutBootNode`'s `CertificateFingerprint`; `openssl x509 -pubkey -noout
+-in boot.pem | openssl pkey -pubin -outform DER | sha256sum`). Gateway and
+front end run beside data. `include/kythira/metal/metal_roles.hpp` parses the variable and
 holds the start-time check.
 
 ## What is here
@@ -36,7 +41,7 @@ holds the start-time check.
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
 | `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
-| `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` | 4a |
+| `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` over a `power_step_link` (the registry, or the uplink) | 4a, 5b-2a |
 | `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults, and the environment that plays the rest of the system for them | 4a |
 | `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
@@ -48,10 +53,10 @@ holds the start-time check.
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
-| `include/kythira/metal/boot_uplink_wire.hpp` | a boot node apart from the data layer: the uplink's two calls over mutual TLS, `remote_uplink`, the sealed last-copy cache and the S3 image cache | 5b-1 |
+| `include/kythira/metal/boot_uplink_wire.hpp` | a boot node apart from the data layer: the uplink's calls over mutual TLS (snapshot, discovery, power steps and power reports), `remote_uplink`, the sealed last-copy cache and the S3 image cache | 5b-1, 5b-2a |
 | `include/kythira/metal/boot_layer.hpp` | what each host boots by state, the measured provisioning file and its PCR 15, boot snapshots, the dnsmasq proxyDHCP configuration, the uplink and image store interfaces, and the boot surface without a transport (`boot_server`) | 5a |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
-| `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b |
+| `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts; the boot uplink's mutual-TLS listener on data members; a boot node apart with no registry, its last copy and its boot surface), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b, 5b-2a |
 | `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`) | 4c |
 
 ## Core pieces used

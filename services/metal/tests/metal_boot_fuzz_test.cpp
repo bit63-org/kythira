@@ -3,8 +3,9 @@
 
 // Task 5 (Requirement 16.2): seeded mutations through every boot-layer
 // parser of host-supplied or stored bytes: discovery reports, the boot
-// surface's request targets and bodies, and boot snapshots read back from
-// the last-copy cache. Every input is answered or refused without reading
+// surface's request targets and bodies, boot snapshots read back from
+// the last-copy cache, and the boot uplink's power steps and power reports
+// (task 5b-2). Every input is answered or refused without reading
 // out of bounds (the sanitizer legs run this test), a report that decodes
 // re-encodes to one that decodes the same, and a boot script is only ever
 // served for a canonical MAC. KYTHIRA_METAL_FUZZ_ITERATIONS overrides the
@@ -15,6 +16,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/discovery.hpp>
 
 #include <cstddef>
@@ -218,4 +220,46 @@ BOOST_AUTO_TEST_CASE(boot_snapshots) {
         BOOST_TEST_REQUIRE(again.ok(), again.error());
         BOOST_TEST((*again == *d));
     }
+}
+
+BOOST_AUTO_TEST_CASE(power_steps_and_reports) {
+    std::mt19937_64 rng(14);
+    m::host_record h;
+    h.host_id = 7;
+    h.state = m::host_state::wiping;
+    h.state_entered = 9;
+    h.step = {.seq = 4,
+              .kind = m::step_kind::wipe,
+              .state = m::host_state::wiping,
+              .state_entered = 9,
+              .status = m::step_status::running};
+    h.power = {.driver = m::power_driver::ipmi,
+               .address = "10.0.0.7",
+               .credentials = m::bytes(48, 3),
+               .certificate_pin = {}};
+    h.boot_node = "bn-1";
+    const auto steps = m::encode_power_steps({h, h});
+    const auto report = m::encode_power_report(
+        {.host_id = 7, .seq = 4, .phase = m::power_phase::done, .detail = "on"});
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        const auto d = m::decode_power_steps(mutate(steps, rng));
+        if (d) {
+            ++accepted;
+            // Whatever decodes is a step the agent may act on.
+            for (const auto& g : *d) {
+                BOOST_TEST(m::wants_power(g));
+            }
+            const auto again = m::decode_power_steps(m::encode_power_steps(*d));
+            BOOST_TEST_REQUIRE(again.ok(), again.error());
+            BOOST_TEST(again->size() == d->size());
+        }
+        const auto r = m::decode_power_report(mutate(report, rng));
+        if (r) {
+            const auto again = m::decode_power_report(m::encode_power_report(*r));
+            BOOST_TEST_REQUIRE(again.ok(), again.error());
+            BOOST_TEST((*again == *r));
+        }
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated power step lists decoded");
 }

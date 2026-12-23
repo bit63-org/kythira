@@ -63,10 +63,11 @@ set_tests_properties(metal_boot_layer_test PROPERTIES
 set_tests_properties(metal_boot_fuzz_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 300)
 
-# Task 5b, Requirements 4.4, 4.5, 14.5, 15.2: the boot uplink's two calls,
+# Task 5b, Requirements 4.4, 4.5, 14.5, 15.2: the boot uplink's calls,
 # known by the caller's certificate; the remote uplink and a boot server
 # serving its sealed last copy while the data layer is away; the S3 image
-# cache; seeded mutations through the decoders.
+# cache; a boot agent apart driving power steps over the uplink (5b-2);
+# seeded mutations through the decoders.
 kythira_metal_test(metal_boot_uplink_test metal_boot_uplink_test.cpp)
 set_tests_properties(metal_boot_uplink_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
@@ -151,7 +152,8 @@ kythira_scale_test_timeouts()
 # Task 4b: the module as whole in-process nodes over kythira_node's Beast
 # Raft transport (cmd/metal_node/metal_module.hpp): a simulated host driven
 # to service and kept across a restart, a follower's redirect, a leader
-# stopped mid-workflow, and the settings a member refuses. Built where the
+# stopped mid-workflow, the settings a member refuses, and (task 5b-2) a
+# boot node apart over the mutual-TLS boot uplink. Built where the
 # daemon is (KYTHIRA_METAL_MODULE_AVAILABLE, cmd/); add_beast_test is
 # tests/'s helper, defined before this directory, and pools the compile in
 # heavy_tu.
@@ -160,6 +162,8 @@ if(KYTHIRA_METAL_MODULE_AVAILABLE)
     add_beast_test(metal_module_test metal_module_test.cpp)
     target_link_libraries(metal_module_test PRIVATE
         kythira_metal_node_common kythira_test_support Threads::Threads)
+    # Task 5b-2's boot node apart dials the uplink over mutual TLS with
+    # certificates from metal_test_pki.hpp, a throwaway PKI beside the test.
     set_target_properties(metal_module_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
     set_tests_properties(metal_module_test PROPERTIES

@@ -8,13 +8,17 @@
 // top that keeps serving its last copy when the data layer goes away; the
 // sealed last-copy cache, refused under another key, another boot node or
 // a flipped byte; the S3 image cache, which serves only bytes whose digest
-// matches; and seeded mutations through every decoder here.
+// matches; the boot agent's power steps over the uplink (task 5b-2),
+// refused for another boot node's host; and seeded mutations through
+// every decoder here.
 
 #define BOOST_TEST_MODULE metal_boot_uplink_test
 
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/metal/boot_uplink_wire.hpp>
+#include <kythira/metal/simulated_hosts.hpp>
+#include <kythira/metal/workflow.hpp>
 
 #include <openssl/evp.h>
 
@@ -342,6 +346,117 @@ BOOST_AUTO_TEST_CASE(the_image_cache_fetches_from_s3_and_checks_the_digest) {
 
 // The repository's fuzz convention: seeded mutations through every decoder
 // a boot node or the data layer runs on bytes from the other side.
+BOOST_AUTO_TEST_CASE(a_boot_agent_apart_drives_power_over_the_uplink) {
+    world w;
+    // The engine begins each host's discovery netboot once it is asked to
+    // bring them into service.
+    for (const auto id : {w.h1, w.h2}) {
+        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::in_service});
+    }
+    m::workflow_engine engine(w.registry, {.actor = "workflow"});
+    BOOST_TEST(engine.tick(++w.now) == 2U);
+    BOOST_TEST((w.host(w.h1).step.kind == m::step_kind::netboot));
+    BOOST_TEST(!w.host(w.h1).step.powered);
+
+    bool up = true;
+    m::remote_uplink uplink1(w.transport(bn1_key, up));
+    // Only the caller's own host comes back.
+    const auto steps = uplink1.power_steps("bn-1");
+    BOOST_TEST_REQUIRE(steps.has_value());
+    BOOST_TEST_REQUIRE(steps->size() == 1U);
+    BOOST_TEST(steps->front().host_id == w.h1);
+    BOOST_TEST((steps->front().power.driver == m::power_driver::simulated));
+
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers(fleet);
+    m::boot_agent agent("bn-1", static_cast<m::power_step_link&>(uplink1), drivers.lookup());
+    BOOST_TEST(agent.tick(++w.now) == 1U);
+    BOOST_TEST(w.host(w.h1).step.powered);
+    BOOST_TEST(fleet.machine(w.h1)->power_actions == 1U);
+    BOOST_TEST(fleet.machine(w.h1)->network_boots == 1U);
+    // bn-2's host was left alone, and a powered step is not acted on again.
+    BOOST_TEST(!w.host(w.h2).step.powered);
+    BOOST_TEST(agent.tick(++w.now) == 0U);
+    BOOST_TEST(fleet.machine(w.h1)->power_actions == 1U);
+
+    // bn-2 cannot report on bn-1's host, nor anyone on a host that is not.
+    const auto h2_seq = w.host(w.h2).step.seq;
+    auto r = m::serve_boot_uplink(w.registry, "POST", m::boot_power_path,
+                                  m::encode_power_report({.host_id = w.h1,
+                                                          .seq = w.host(w.h1).step.seq,
+                                                          .phase = m::power_phase::failed,
+                                                          .detail = "not mine"}),
+                                  bn2_key, ++w.now);
+    BOOST_TEST(r.status == 403U);
+    r = m::serve_boot_uplink(w.registry, "POST", m::boot_power_path,
+                             m::encode_power_report({.host_id = 999, .seq = 1}), bn2_key, ++w.now);
+    BOOST_TEST(r.status == 404U);
+    r = m::serve_boot_uplink(w.registry, "POST", m::boot_power_path, "{\"HostId\": 1}", bn2_key,
+                             ++w.now);
+    BOOST_TEST(r.status == 400U);
+    // An unknown certificate learns nothing.
+    r = m::serve_boot_uplink(w.registry, "GET", m::boot_power_steps_path, "", m::bytes(32, 9),
+                             ++w.now);
+    BOOST_TEST(r.status == 403U);
+
+    // While the data layer is away the agent acts on nothing.
+    up = false;
+    m::remote_uplink uplink2(w.transport(bn2_key, up));
+    m::boot_agent agent2("bn-2", static_cast<m::power_step_link&>(uplink2), drivers.lookup());
+    BOOST_TEST(agent2.tick(++w.now) == 0U);
+    BOOST_TEST(fleet.machine(w.h2) == nullptr);
+    up = true;
+    BOOST_TEST(agent2.tick(++w.now) == 1U);
+    BOOST_TEST(w.host(w.h2).step.seq == h2_seq);
+    BOOST_TEST(w.host(w.h2).step.powered);
+}
+
+BOOST_AUTO_TEST_CASE(power_steps_decode_strictly) {
+    m::host_record h;
+    h.host_id = 4;
+    h.state = host_state::registered;
+    h.state_entered = 2;
+    h.step = {.seq = 3,
+              .kind = m::step_kind::netboot,
+              .state = host_state::registered,
+              .state_entered = 2,
+              .status = m::step_status::pending};
+    h.power = {.driver = m::power_driver::redfish,
+               .address = "https://bmc-4",
+               .credentials = m::bytes(40, 7),
+               .certificate_pin = m::bytes(32, 8)};
+    h.boot_node = "bn-1";
+    const auto body = m::encode_power_steps({h});
+    const auto back = m::decode_power_steps(body);
+    BOOST_TEST_REQUIRE(back.ok(), back.error());
+    BOOST_TEST_REQUIRE(back.value().size() == 1U);
+    const auto& g = back.value().front();
+    BOOST_TEST(g.host_id == 4U);
+    BOOST_TEST(g.step.seq == 3U);
+    BOOST_TEST((g.power == h.power));
+    BOOST_TEST(m::wants_power(g));
+
+    // A step that no longer wants power, an unknown field, a value out of
+    // range: refused, so an answer cannot make the agent act on them.
+    auto done = h;
+    done.step.status = m::step_status::done;
+    BOOST_TEST(!m::decode_power_steps(m::encode_power_steps({done})).ok());
+    auto checks = h;
+    checks.step.kind = m::step_kind::checks;
+    BOOST_TEST(!m::decode_power_steps(m::encode_power_steps({checks})).ok());
+    auto extra = body;
+    extra.insert(extra.find("\"HostId\""), "\"Extra\":1,");
+    BOOST_TEST(!m::decode_power_steps(extra).ok());
+    BOOST_TEST(!m::decode_power_steps("{\"Steps\": [{\"HostId\": 1}]}").ok());
+    BOOST_TEST(!m::decode_power_steps("[]").ok());
+
+    const auto report = m::decode_power_report(m::encode_power_report(
+        {.host_id = 4, .seq = 3, .phase = m::power_phase::done, .detail = "ok"}));
+    BOOST_TEST_REQUIRE(report.ok(), report.error());
+    BOOST_TEST((report.value().phase == m::power_phase::done));
+    BOOST_TEST(!m::decode_power_report("{\"HostId\": 4, \"Seq\": 3, \"Phase\": 9}").ok());
+}
+
 BOOST_AUTO_TEST_CASE(seeded_mutations_never_break_the_decoders) {
     world w;
     std::optional<m::boot_snapshot> snap;
@@ -353,14 +468,32 @@ BOOST_AUTO_TEST_CASE(seeded_mutations_never_break_the_decoders) {
                                     snap_bytes.size());
     const auto answer = m::encode_discovery_answer(
         {.outcome = m::discovery_outcome::known, .host_id = 3, .detail = "x"});
+    w.put(m::set_goal_command{.host_id = w.h1, .goal = m::host_goal::in_service});
+    m::workflow_engine engine(w.registry, {.actor = "workflow"});
+    (void)engine.tick(++w.now);
+    std::vector<m::host_record> wanting;
+    BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+        for (const auto& [id, h] : sm.hosts()) {
+            wanting.push_back(h);
+        }
+    }));
+    const auto steps = m::encode_power_steps(wanting);
+    const auto power = m::encode_power_report({.host_id = w.h1, .seq = 1, .detail = "x"});
     std::mt19937_64 rng(5);
     for (int i = 0; i < 4000; ++i) {
         auto s = snapshot_body;
         auto a = answer;
+        auto st = steps;
+        auto p = power;
         for (int f = 0; f < 1 + static_cast<int>(rng() % 4); ++f) {
             s[rng() % s.size()] = static_cast<char>(rng() & 0xFFU);
             a[rng() % a.size()] = static_cast<char>(rng() & 0xFFU);
+            st[rng() % st.size()] = static_cast<char>(rng() & 0xFFU);
+            p[rng() % p.size()] = static_cast<char>(rng() & 0xFFU);
         }
+        BOOST_CHECK_NO_THROW((void)m::decode_power_steps(st));
+        BOOST_CHECK_NO_THROW(
+            (void)m::serve_boot_uplink(w.registry, "POST", m::boot_power_path, p, bn1_key, w.now));
         if (rng() % 8 == 0) {
             s.resize(rng() % s.size());
         }

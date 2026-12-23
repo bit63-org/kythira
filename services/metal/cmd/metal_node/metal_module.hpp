@@ -15,10 +15,16 @@
 /// leader runs the workflow engine, and, on a node with the boot role, the
 /// boot-node step agent for the hosts assigned to this node.
 ///
-/// Until the boot layer (task 5) gives boot nodes their own link to the
-/// data layer, the boot role runs only beside the data role, and
-/// gateway and front end only with data too; a split layout is refused at
-/// start.
+/// **A boot node apart** (task 5b-2, Requirements 4.5 and 15.2). A node
+/// whose roles are `boot` alone holds no registry: it dials the data
+/// members' boot uplink (boot_uplink_wire.hpp) over mutual TLS, takes its
+/// snapshot from there (sealed to disk as its last copy, Requirement
+/// 14.5), serves the boot surface on the LAN from it, and runs its boot
+/// agent's power steps over the same uplink. A data member serves the
+/// uplink on its own mutual-TLS listener when `KYTHIRA_METAL_UPLINK_PORT`
+/// is set; a member that does not lead answers 307 naming the leader's
+/// uplink (`UplinkEndpoint`), which the boot node follows. Gateway and
+/// front end still run only beside data.
 ///
 /// Settings (`KYTHIRA_METAL_*`; the node's `KYTHIRA_NODE_*` give the id,
 /// the members, TLS and the data directory):
@@ -47,12 +53,36 @@
 ///   KYTHIRA_METAL_WORKFLOW_INTERVAL_MS  the leader's pass interval [1000]
 ///   KYTHIRA_METAL_STEP_DEADLINE_MS  a step's deadline            [1800000]
 ///   KYTHIRA_METAL_PROPOSE_TIMEOUT_MS    how long a proposal waits [5000]
+///   KYTHIRA_METAL_UPLINK_BIND / _PORT   data: the boot uplink's mutual-TLS
+///                                   listener [0.0.0.0; off unless a port]
+///   KYTHIRA_METAL_UPLINK_TLS_CERT / _KEY / _CA  the uplink's identity, and
+///                                   the CA the other side chains to [the
+///                                   node's]
+///   KYTHIRA_METAL_PEER_UPLINK_URLS  id=https://host:port of each member's
+///                                   uplink, for the redirect [each member's
+///                                   Raft host, this node's uplink port]
+///   KYTHIRA_METAL_UPLINK_URLS       boot apart: the data members' uplinks,
+///                                   tried in turn (required apart)
+///   KYTHIRA_METAL_BOOT_BIND / _PORT the boot surface on the LAN
+///                                   [0.0.0.0:8471 apart; off beside data
+///                                   unless a port]
+///   KYTHIRA_METAL_BOOT_CACHE_KEY_FILE  32 bytes (raw, or 64 hex digits)
+///                                   that seal the last copy, kept as
+///                                   boot-snapshot.sealed in the data
+///                                   directory [none: no last copy]
+///   KYTHIRA_METAL_IMAGE_DIR         images as <sha256>.efi [<data>/images]
+///   KYTHIRA_METAL_IPXE_BINARY       the iPXE binary UEFI HTTP Boot fetches
+///                                   [none]
+///   KYTHIRA_METAL_BOOT_REFRESH_MS   how often a boot node takes its
+///                                   snapshot [2000]
 /// and the Raft tuning module_tuning() maps under KYTHIRA_METAL_ in
 /// kythira_node (the bare KYTHIRA_* names in metal_node).
 ///
 /// Data directory: the node's metal/ in kythira_node, the node's own in
 /// metal_node; the group's Raft log and snapshots are in raft/<group id>/.
 
+#include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/metal_raft.hpp>
@@ -128,8 +158,26 @@ struct metal_settings {
     std::chrono::milliseconds propose_timeout{5000};
     m::metal_raft_timing timing;
     kythira::log_level log_level = kythira::log_level::info;
+    /// The boot uplink (task 5b-2): served by data members when a port is
+    /// set; dialled by a boot node apart.
+    std::string uplink_bind = "0.0.0.0";
+    std::optional<std::uint16_t> uplink_port;
+    std::string uplink_cert;
+    std::string uplink_key;
+    std::string uplink_ca;
+    std::map<std::string, std::string> peer_uplink_urls;
+    std::vector<std::string> uplink_urls;
+    /// The boot surface on the LAN.
+    std::string boot_bind = "0.0.0.0";
+    std::optional<std::uint16_t> boot_port;
+    std::string boot_cache_key_file;
+    std::filesystem::path image_dir;
+    std::string ipxe_binary;
+    std::chrono::milliseconds boot_refresh{2000};
 
     [[nodiscard]] auto has(m::role r) const -> bool { return roles.has(r); }
+    /// A boot node with no registry of its own.
+    [[nodiscard]] auto apart() const -> bool { return has(m::boot_role) && !has(m::data_role); }
 };
 
 namespace module_detail {
@@ -177,6 +225,46 @@ namespace module_detail {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+[[nodiscard]] inline auto port(const std::string& name, const std::string& text) -> std::uint16_t {
+    const auto p = sn::node_detail::parse_port(text);
+    if (!p) {
+        throw std::invalid_argument(name + ": not a port: '" + text + "'");
+    }
+    return *p;
+}
+
+/// `id=url` pairs of a comma list.
+[[nodiscard]] inline auto id_urls(const std::string& name, const std::string& text)
+    -> std::map<std::string, std::string> {
+    std::map<std::string, std::string> out;
+    for (const auto& item : split_list(text)) {
+        const auto eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 == item.size()) {
+            throw std::invalid_argument(name + ": expected id=url, got '" + item + "'");
+        }
+        out[item.substr(0, eq)] = item.substr(eq + 1);
+    }
+    return out;
+}
+
+/// The last-copy key: 32 raw bytes, or 64 hex digits and an optional
+/// newline.
+[[nodiscard]] inline auto cache_key(const std::string& path) -> m::bytes {
+    auto text = read_file(path, "KYTHIRA_METAL_BOOT_CACHE_KEY_FILE");
+    if (text.size() == 32) {
+        return {text.begin(), text.end()};
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+    auto key = text.size() == 64 ? m::api_detail::unhex(text) : std::nullopt;
+    if (!key) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_BOOT_CACHE_KEY_FILE: expected 32 bytes or 64 hex digits");
+    }
+    return std::move(*key);
+}
+
 [[nodiscard]] inline auto parse_level(const std::string& text) -> kythira::log_level {
     using kythira::log_level;
     for (const auto& [name, level] :
@@ -219,11 +307,27 @@ namespace module_detail {
     s.plaintext = node.insecure_plaintext;
     s.api_bind = env("KYTHIRA_METAL_API_BIND").value_or(s.api_bind);
     if (auto v = env("KYTHIRA_METAL_API_PORT")) {
-        const auto p = sn::node_detail::parse_port(*v);
-        if (!p) {
-            throw std::invalid_argument("KYTHIRA_METAL_API_PORT: not a port: '" + *v + "'");
-        }
-        s.api_port = *p;
+        s.api_port = md::port("KYTHIRA_METAL_API_PORT", *v);
+    }
+    s.uplink_bind = env("KYTHIRA_METAL_UPLINK_BIND").value_or(s.uplink_bind);
+    if (auto v = env("KYTHIRA_METAL_UPLINK_PORT")) {
+        s.uplink_port = md::port("KYTHIRA_METAL_UPLINK_PORT", *v);
+    }
+    s.uplink_cert = env("KYTHIRA_METAL_UPLINK_TLS_CERT").value_or(node.tls_cert);
+    s.uplink_key = env("KYTHIRA_METAL_UPLINK_TLS_KEY").value_or(node.tls_key);
+    s.uplink_ca = env("KYTHIRA_METAL_UPLINK_TLS_CA").value_or(node.tls_ca);
+    s.uplink_urls = md::split_list(get("KYTHIRA_METAL_UPLINK_URLS"));
+    s.boot_bind = env("KYTHIRA_METAL_BOOT_BIND").value_or(s.boot_bind);
+    if (auto v = env("KYTHIRA_METAL_BOOT_PORT")) {
+        s.boot_port = md::port("KYTHIRA_METAL_BOOT_PORT", *v);
+    }
+    s.boot_cache_key_file = get("KYTHIRA_METAL_BOOT_CACHE_KEY_FILE");
+    s.image_dir = env("KYTHIRA_METAL_IMAGE_DIR")
+                      .transform([](const std::string& d) { return std::filesystem::path(d); })
+                      .value_or(s.data_dir / "images");
+    s.ipxe_binary = get("KYTHIRA_METAL_IPXE_BINARY");
+    if (auto v = env("KYTHIRA_METAL_BOOT_REFRESH_MS")) {
+        s.boot_refresh = md::millis("KYTHIRA_METAL_BOOT_REFRESH_MS", *v, 100);
     }
     if (!s.plaintext) {
         s.tls_cert = env("KYTHIRA_METAL_TLS_CERT").value_or(node.tls_cert);
@@ -282,15 +386,9 @@ namespace module_detail {
     }
 
     // The members: every node of KYTHIRA_NODE_PEERS votes; alone, this one.
-    std::map<std::string, std::string> urls;
-    for (const auto& item : md::split_list(get("KYTHIRA_METAL_PEER_URLS"))) {
-        const auto eq = item.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 == item.size()) {
-            throw std::invalid_argument("KYTHIRA_METAL_PEER_URLS: expected id=url, got '" + item +
-                                        "'");
-        }
-        urls[item.substr(0, eq)] = item.substr(eq + 1);
-    }
+    const auto urls = md::id_urls("KYTHIRA_METAL_PEER_URLS", get("KYTHIRA_METAL_PEER_URLS"));
+    const auto uplinks =
+        md::id_urls("KYTHIRA_METAL_PEER_UPLINK_URLS", get("KYTHIRA_METAL_PEER_UPLINK_URLS"));
     const std::string scheme = s.plaintext ? "http://" : "https://";
     for (const auto& p : node.peers) {
         auto pid = kythira::parse_host_peer_node_id(p.id);
@@ -300,19 +398,52 @@ namespace module_detail {
         s.voters.push_back(*pid);
         const auto url = urls.find(p.id);
         const bool v6 = p.host.find(':') != std::string::npos;
-        s.peer_urls[p.id] = url != urls.end() ? url->second
-                                              : scheme + (v6 ? "[" + p.host + "]" : p.host) + ":" +
-                                                    std::to_string(s.api_port);
+        const auto host = v6 ? "[" + p.host + "]" : p.host;
+        s.peer_urls[p.id] =
+            url != urls.end() ? url->second : scheme + host + ":" + std::to_string(s.api_port);
+        if (const auto up = uplinks.find(p.id); up != uplinks.end()) {
+            s.peer_uplink_urls[p.id] = up->second;
+        } else if (s.uplink_port) {
+            s.peer_uplink_urls[p.id] = "https://" + host + ":" + std::to_string(*s.uplink_port);
+        }
     }
     if (s.voters.empty()) {
         s.voters.push_back(s.node_id);
     }
 
-    // Until the boot layer (task 5), every layer runs beside the data layer.
-    if (!s.has(m::data_role)) {
+    // The boot layer runs apart (task 5b-2); the gateway and front end
+    // still run beside data.
+    if (!s.has(m::data_role) && s.roles != m::role_set{m::boot_role}) {
         throw std::invalid_argument(
-            "KYTHIRA_METAL_ROLES: every metal layer runs beside data until the boot layer "
-            "(.kiro/specs/metal-host-lifecycle/ task 5) splits them");
+            "KYTHIRA_METAL_ROLES: without data only the boot layer runs on its own; gateway and "
+            "front_end run beside data");
+    }
+    const bool uplink_tls = !s.uplink_cert.empty() && !s.uplink_key.empty() && !s.uplink_ca.empty();
+    if (s.apart()) {
+        if (s.uplink_urls.empty()) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_UPLINK_URLS is required: a boot node apart from data reaches the "
+                "registry through the data members' boot uplink");
+        }
+        if (!uplink_tls) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_UPLINK_TLS_CERT, _KEY and _CA (or the node's) are required: the "
+                "boot uplink is mutual TLS, and the data layer knows a boot node by its key");
+        }
+        if (!s.boot_port) {
+            s.boot_port = 8471;
+        }
+    }
+    if (s.uplink_port && !s.has(m::data_role)) {
+        throw std::invalid_argument("KYTHIRA_METAL_UPLINK_PORT: only a data member serves it");
+    }
+    if (s.uplink_port && !uplink_tls) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_UPLINK_PORT needs KYTHIRA_METAL_UPLINK_TLS_CERT, _KEY and _CA (or the "
+            "node's): the uplink knows boot nodes by their client certificates");
+    }
+    if (s.boot_port && !s.has(m::boot_role)) {
+        throw std::invalid_argument("KYTHIRA_METAL_BOOT_PORT: only a boot node serves it");
     }
     if (s.has(m::front_end_role) != s.has(m::gateway_role)) {
         throw std::invalid_argument(
@@ -386,8 +517,13 @@ public:
         return std::nullopt;
     }
 
-    /// The registry group, voted by every member.
+    /// The registry group, voted by every member; none on a boot node
+    /// apart, which reaches the registry over the uplink.
     void register_groups(Host& host, const sn::group_space& space) override {
+        if (_settings.apart()) {
+            setup_apart();
+            return;
+        }
         _group = space.to_host(m::registry_local_group);
         _raft = std::make_unique<raft_host>(m::metal_raft_config<types>(
             host.node_id(), typename types::network_client_type{host.client()},
@@ -416,6 +552,11 @@ public:
             }
             _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id, *_registry,
                                                      std::move(drivers));
+            if (_settings.boot_port) {
+                _local_uplink = std::make_unique<m::local_uplink>(
+                    *_registry, _settings.boot_node_id, [] { return now_ms(); });
+                setup_boot_surface(*_local_uplink);
+            }
         }
         // The owning services (task 11): remote links where configured,
         // simulated ones beside simulated hosts, none otherwise.
@@ -459,12 +600,23 @@ public:
             }
             _sealer = std::make_unique<m::kms_credential_sealer>(*_kms, _settings.bmc_kms_key);
         }
-        _raft->start();
-        _raft_running = true;
-        _driving = true;
-        _driver = std::thread([this] { drive(); });
+        if (_raft) {
+            _raft->start();
+            _raft_running = true;
+            _driving = true;
+            _driver = std::thread([this] { drive(); });
+        }
+        if (_boot_server) {
+            restore_last_copy();
+        }
         _working = true;
         _worker = std::thread([this] { work(); });
+        if (_settings.uplink_port) {
+            start_uplink_listener();
+        }
+        if (_boot_server) {
+            start_boot_listener();
+        }
         if (_settings.has(m::gateway_role)) {
             _api = std::make_unique<api_type>(
                 *_authorizer, *_registry, _sealer.get(),
@@ -488,16 +640,26 @@ public:
             _server->start();
         }
         _started = true;
+        const auto port_text = [](const std::unique_ptr<kythira::https::server>& srv) {
+            return srv ? std::to_string(srv->port()) : std::string("off");
+        };
         std::cout << "metal " << kythira::host_node_id_text(_settings.node_id)
                   << " ready: roles=" << m::metal_role_names(_settings.roles) << " group=" << _group
-                  << " members=" << _settings.voters.size()
-                  << " api=" << (_server ? std::to_string(_server->port()) : "off")
+                  << " members=" << _settings.voters.size() << " api=" << port_text(_server)
+                  << " uplink=" << port_text(_uplink_server)
+                  << " boot=" << port_text(_boot_listener)
                   << " simulated=" << (_settings.simulated ? "on" : "off") << std::endl;
     }
 
     void drain() override {
         if (_server) {
             _server->stop();
+        }
+        if (_uplink_server) {
+            _uplink_server->stop();
+        }
+        if (_boot_listener) {
+            _boot_listener->stop();
         }
     }
 
@@ -525,6 +687,12 @@ public:
     }
 
     [[nodiscard]] auto metrics() const -> std::vector<sn::module_metric> override {
+        if (_settings.apart()) {
+            return {{"boot_uplink_connected",
+                     _boot_server && _boot_server->connected() ? 1.0 : 0.0,
+                     {}},
+                    {"workflow_passes", double(_passes.load()), {}}};
+        }
         if (!_raft || !_registry) {
             return {};
         }
@@ -549,8 +717,259 @@ public:
     [[nodiscard]] auto fleet() -> m::simulated_fleet* { return _fleet.get(); }
     /// The simulated owning services, beside simulated hosts.
     [[nodiscard]] auto services() -> m::simulated_services* { return _simulated_services.get(); }
+    /// The boot uplink's and the boot surface's ports once started (0 when
+    /// off).
+    [[nodiscard]] auto uplink_port() const -> std::uint16_t {
+        return _uplink_server ? _uplink_server->port() : 0;
+    }
+    [[nodiscard]] auto boot_port() const -> std::uint16_t {
+        return _boot_listener ? _boot_listener->port() : 0;
+    }
+    /// The boot surface, on a boot node.
+    [[nodiscard]] auto boot_server() -> m::boot_server* { return _boot_server.get(); }
 
 private:
+    [[nodiscard]] static auto now_ms() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    /// A boot node apart: the uplink client, the last copy, the boot
+    /// surface and the agent over the uplink.
+    auto setup_apart() -> void {
+        kythira::mtls::client_config cc;
+        cc.cert_path = _settings.uplink_cert;
+        cc.key_path = _settings.uplink_key;
+        cc.ca_path = _settings.uplink_ca;
+        cc.timeout = std::chrono::milliseconds(10'000);
+        _uplink_client = std::make_unique<kythira::mtls::client>(cc);
+        _remote_uplink = std::make_unique<m::remote_uplink>(
+            [this](std::string_view method, std::string_view path, std::string body) {
+                return uplink_call(method, path, std::move(body));
+            });
+        m::boot_agent::driver_lookup drivers = [](const m::host_record&) -> m::host_power* {
+            return nullptr;  // Redfish, IPMI and helm arrive with their tasks
+        };
+        if (_settings.simulated) {
+            // The power side alone: the hosts' side of a simulated fleet
+            // plays against the registry, which this node does not hold.
+            _fleet = std::make_unique<m::simulated_fleet>();
+            _drivers = std::make_unique<m::simulated_drivers>(*_fleet);
+            drivers = _drivers->lookup();
+        }
+        _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id,
+                                                 static_cast<m::power_step_link&>(*_remote_uplink),
+                                                 std::move(drivers));
+        setup_boot_surface(*_remote_uplink);
+    }
+
+    auto setup_boot_surface(m::boot_uplink& uplink) -> void {
+        m::boot_config bc;
+        if (!_settings.ipxe_binary.empty()) {
+            bc.ipxe_binary = _settings.ipxe_binary;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(_settings.image_dir, ec);
+        _images = std::make_unique<m::directory_image_store>(_settings.image_dir);
+        _boot_server = std::make_unique<m::boot_server>(std::move(bc), uplink, *_images);
+        if (!_settings.boot_cache_key_file.empty()) {
+            _boot_cache = std::make_unique<m::boot_snapshot_cache>(
+                _settings.data_dir / "boot-snapshot.sealed",
+                module_detail::cache_key(_settings.boot_cache_key_file), _settings.boot_node_id);
+        }
+    }
+
+    /// Serves the last copy until the first snapshot arrives
+    /// (Requirement 14.5).
+    auto restore_last_copy() -> void {
+        if (!_boot_cache) {
+            return;
+        }
+        auto last = _boot_cache->load();
+        if (!last) {
+            std::cerr << "metal: boot: no last copy to serve: " << last.error() << std::endl;
+            return;
+        }
+        _saved_applied = last.value().applied;
+        _boot_server->restore(std::move(last).value());
+        std::cout << "metal: boot: serving the last copy at entry " << _saved_applied
+                  << " until the data layer answers" << std::endl;
+    }
+
+    /// One boot-node pass: a fresh snapshot (kept as the last copy when it
+    /// moved on), then the power steps.
+    auto boot_pass(std::int64_t now) -> void {
+        if (_boot_server && _boot_server->refresh() && _boot_cache) {
+            const auto snap = _boot_server->current();
+            if (snap && snap->applied != _saved_applied && _boot_cache->save(*snap)) {
+                _saved_applied = snap->applied;
+            }
+        }
+        if (_settings.apart() && _agent) {
+            (void)_agent->tick(now);
+        }
+    }
+
+    /// One uplink call, to the member that answered last, then the others;
+    /// a member that does not lead names the leader's uplink, which is
+    /// tried next.
+    auto uplink_call(std::string_view method, std::string_view path, std::string body)
+        -> std::optional<std::pair<unsigned, std::string>> {
+        const std::scoped_lock lock(_uplink_mutex);
+        const auto& urls = _settings.uplink_urls;
+        const auto content_type =
+            body.empty() ? std::string_view() : std::string_view("application/json");
+        const auto once = [&](const std::string& url) {
+            return _uplink_client->request(method, url, std::string(path), body, content_type,
+                                           "kythira-metal-boot");
+        };
+        std::optional<std::pair<unsigned, std::string>> last;
+        for (std::size_t i = 0; i < urls.size(); ++i) {
+            const auto at = (_uplink_at + i) % urls.size();
+            auto r = once(urls[at]);
+            if (r && r->first == 307) {
+                boost::system::error_code ec;
+                const auto v = boost::json::parse(r->second, ec);
+                const auto* o = ec ? nullptr : v.if_object();
+                const auto* to = o == nullptr ? nullptr : o->if_contains("UplinkEndpoint");
+                if (to != nullptr && to->is_string()) {
+                    r = once(std::string(to->as_string()));
+                }
+            }
+            if (r && r->first != 307 && r->first != 503) {
+                _uplink_at = at;
+                return r;
+            }
+            if (r) {
+                last = std::move(r);
+            }
+        }
+        return last;
+    }
+
+    auto start_uplink_listener() -> void {
+        kythira::https::server_config hc;
+        hc.bind_address = _settings.uplink_bind;
+        hc.port = *_settings.uplink_port;
+        hc.tls_cert_path = _settings.uplink_cert;
+        hc.tls_key_path = _settings.uplink_key;
+        hc.client_ca_path = _settings.uplink_ca;
+        hc.max_body_bytes = std::uint64_t{64} * 1024;
+        _uplink_server = std::make_unique<kythira::https::server>(
+            hc,
+            [this](const kythira::https::request& req, const kythira::https::request_context& ctx) {
+                return handle_uplink(req, ctx);
+            },
+            [](bool warning, std::string_view message) {
+                std::cerr << "metal: uplink listener: " << (warning ? "warning: " : "") << message
+                          << std::endl;
+            });
+        _uplink_server->start();
+    }
+
+    auto handle_uplink(const kythira::https::request& req,
+                       const kythira::https::request_context& ctx) -> kythira::https::response {
+        namespace http = boost::beast::http;
+        const auto reply = [&req](unsigned status, std::string_view type, std::string body) {
+            kythira::https::response res{static_cast<http::status>(status), req.version()};
+            res.set(http::field::content_type, std::string(type));
+            res.body() = std::move(body);
+            res.keep_alive(req.keep_alive());
+            res.prepare_payload();
+            return res;
+        };
+        const auto json = [&](unsigned status, boost::json::object o) {
+            return reply(status, "application/json", boost::json::serialize(o));
+        };
+        const auto key =
+            ctx.client_verified ? m::api_detail::unhex(ctx.client_key_sha256_hex) : std::nullopt;
+        if (!key) {
+            return json(403, {{"message", "the boot uplink needs a verified client certificate"}});
+        }
+        if (!_registry->leads()) {
+            const auto leader = _registry->leader();
+            const auto url =
+                leader ? _settings.peer_uplink_urls.find(kythira::host_node_id_text(*leader))
+                       : _settings.peer_uplink_urls.end();
+            if (url == _settings.peer_uplink_urls.end()) {
+                return json(503, {{"message", "no registry leader is known yet; retry shortly"}});
+            }
+            auto res = json(307, {{"__type", "NotLeaderException"},
+                                  {"Leader", kythira::host_node_id_text(*leader)},
+                                  {"UplinkEndpoint", url->second}});
+            res.set(http::field::location, url->second + std::string(req.target()));
+            return res;
+        }
+        const auto target = std::string_view(req.target());
+        const auto path = target.substr(0, target.find('?'));
+        const auto out =
+            m::serve_boot_uplink(*_registry, req.method_string(), path, req.body(), *key, now_ms());
+        return reply(out.status, out.content_type, out.body);
+    }
+
+    auto start_boot_listener() -> void {
+        kythira::https::server_config hc;
+        hc.bind_address = _settings.boot_bind;
+        hc.port = *_settings.boot_port;
+        hc.tls_cert_path = _settings.tls_cert;
+        hc.tls_key_path = _settings.tls_key;
+        hc.insecure_plaintext = _settings.plaintext;
+        hc.max_body_bytes = std::uint64_t{64} * 1024;
+        _boot_listener = std::make_unique<kythira::https::server>(
+            hc,
+            [](const kythira::https::request& req, const kythira::https::request_context&) {
+                // Every request is answered by the stream handler below.
+                kythira::https::response res{boost::beast::http::status::internal_server_error,
+                                             req.version()};
+                res.prepare_payload();
+                return res;
+            },
+            [](bool warning, std::string_view message) {
+                std::cerr << "metal: boot listener: " << (warning ? "warning: " : "") << message
+                          << std::endl;
+            });
+        _boot_listener->set_stream_handler(
+            [this](const kythira::https::request& req, const kythira::https::request_context&) {
+                return std::optional(handle_boot(req));
+            });
+        _boot_listener->start();
+    }
+
+    /// The boot surface: a script, a provisioning file or an answer as one
+    /// piece, an image read from the store as it is sent.
+    auto handle_boot(const kythira::https::request& req) -> kythira::https::streaming_response {
+        namespace http = boost::beast::http;
+        auto out = _boot_server->handle(m::boot_request{.method = std::string(req.method_string()),
+                                                        .target = std::string(req.target()),
+                                                        .body = req.body()});
+        kythira::https::streaming_response res;
+        res.head = kythira::https::response{static_cast<http::status>(out.status), req.version()};
+        res.head.set(http::field::content_type,
+                     out.file ? std::string("application/efi") : out.content_type);
+        res.head.keep_alive(req.keep_alive());
+        if (out.file) {
+            auto in = std::make_shared<std::ifstream>(*out.file, std::ios::binary);
+            res.next = [in](std::string& chunk) {
+                chunk.resize(std::size_t{1} << 20U);
+                in->read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                chunk.resize(static_cast<std::size_t>(in->gcount()));
+                return !chunk.empty();
+            };
+        } else {
+            auto body = std::make_shared<std::string>(std::move(out.body));
+            res.next = [body, sent = false](std::string& chunk) mutable {
+                if (sent) {
+                    return false;
+                }
+                chunk = std::move(*body);
+                sent = true;
+                return true;
+            };
+        }
+        return res;
+    }
+
     auto handle(const kythira::https::request& req) -> kythira::https::response {
         namespace http = boost::beast::http;
         const auto reply = [&req](http::status status, std::string body) {
@@ -607,10 +1026,29 @@ private:
 
     /// The leader's passes: the workflow engine, the boot agent and the
     /// simulated hosts, in that order, each reading the leader's state.
+    /// Every boot node also takes its snapshot; a boot node apart drives
+    /// its power steps over the uplink.
     auto work() -> void {
         std::unique_lock lock(_work_mutex);
-        while (!_work_cv.wait_for(lock, _settings.workflow_interval,
-                                  [this] { return !_working.load(); })) {
+        const auto interval =
+            _settings.apart() ? _settings.boot_refresh : _settings.workflow_interval;
+        std::int64_t last_refresh = 0;
+        while (!_work_cv.wait_for(lock, interval, [this] { return !_working.load(); })) {
+            if (_boot_server) {
+                const auto now = now_ms();
+                if (_settings.apart() || now - last_refresh >= _settings.boot_refresh.count()) {
+                    last_refresh = now;
+                    try {
+                        boot_pass(now);
+                        ++_passes;
+                    } catch (const std::exception& e) {
+                        std::cerr << "metal: boot pass failed: " << e.what() << std::endl;
+                    }
+                }
+            }
+            if (_settings.apart()) {
+                continue;
+            }
             if (!_registry->leads()) {
                 // Leading again later, it tells every service once more.
                 _service_agent->reset();
@@ -665,6 +1103,18 @@ private:
     std::unique_ptr<m::service_agent> _service_agent;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;
+    // The boot layer (task 5b-2).
+    std::unique_ptr<kythira::https::server> _uplink_server;
+    std::unique_ptr<kythira::mtls::client> _uplink_client;
+    std::mutex _uplink_mutex;
+    std::size_t _uplink_at = 0;
+    std::unique_ptr<m::remote_uplink> _remote_uplink;
+    std::unique_ptr<m::local_uplink> _local_uplink;
+    std::unique_ptr<m::directory_image_store> _images;
+    std::unique_ptr<m::boot_server> _boot_server;
+    std::unique_ptr<m::boot_snapshot_cache> _boot_cache;
+    std::uint64_t _saved_applied = 0;
+    std::unique_ptr<kythira::https::server> _boot_listener;
     bool _raft_running = false;
     std::atomic<bool> _driving{false};
     std::thread _driver;

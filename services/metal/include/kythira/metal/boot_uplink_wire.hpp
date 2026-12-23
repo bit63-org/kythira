@@ -19,6 +19,16 @@
 /// | `GET /kythira-metal/v1/boot/snapshot` | none | the boot snapshot's bytes
 /// (`encode_boot_snapshot`) | | `POST /kythira-metal/v1/boot/discovery` | a discovery report
 /// (discovery.hpp) | `{"Outcome", "HostId", "Detail"}`; 503 when it did not commit |
+/// | `GET /kythira-metal/v1/boot/power-steps` | none | `{"Steps": [...]}`, the
+/// caller's hosts with a power step to act on (`encode_power_steps`) |
+/// | `POST /kythira-metal/v1/boot/power` | `{"HostId", "Seq", "Phase",
+/// "Detail"}` | the registry result's bytes (`encode_result`); 503 when it
+/// did not commit |
+///
+/// The last two carry the boot agent's power steps (workflow.hpp), so a
+/// boot node apart from the data layer drives its hosts' power itself
+/// (Requirement 15.2). A power report is accepted only for a host of the
+/// caller's: one boot node cannot finish another's step.
 ///
 /// The data layer knows the caller only by its certificate: a key no boot
 /// node was registered with gets 403, and the snapshot is always the
@@ -43,6 +53,7 @@
 #include <kythira/metal/discovery.hpp>
 #include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/registry.hpp>
+#include <kythira/metal/workflow.hpp>
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -50,6 +61,7 @@
 #include <boost/json.hpp>
 
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -66,6 +78,11 @@ namespace kythira::metal {
 
 inline constexpr std::string_view boot_snapshot_path = "/kythira-metal/v1/boot/snapshot";
 inline constexpr std::string_view boot_discovery_path = "/kythira-metal/v1/boot/discovery";
+inline constexpr std::string_view boot_power_steps_path = "/kythira-metal/v1/boot/power-steps";
+inline constexpr std::string_view boot_power_path = "/kythira-metal/v1/boot/power";
+/// The most power steps, and the largest body, one answer carries.
+inline constexpr std::size_t max_power_steps = 4096;
+inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
 /// How stale a boot node's `last_seen_ms` may be before a fetch refreshes it.
 inline constexpr std::int64_t boot_seen_interval_ms = 60'000;
 
@@ -100,6 +117,138 @@ inline constexpr std::int64_t boot_seen_interval_ms = 60'000;
         }
     }
     return result::fail("Outcome is not a discovery outcome");
+}
+
+// ---- power steps -------------------------------------------------------------------
+
+/// The hosts with a power step, as a boot agent needs them: the step, the
+/// state entry it belongs to and the power settings, nothing else.
+[[nodiscard]] inline auto encode_power_steps(const std::vector<host_record>& hosts) -> std::string {
+    boost::json::array steps;
+    for (const auto& h : hosts) {
+        steps.push_back(
+            boost::json::object{{"HostId", h.host_id},
+                                {"State", static_cast<std::uint64_t>(h.state)},
+                                {"StateEntered", h.state_entered},
+                                {"Seq", h.step.seq},
+                                {"Kind", static_cast<std::uint64_t>(h.step.kind)},
+                                {"Status", static_cast<std::uint64_t>(h.step.status)},
+                                {"Driver", static_cast<std::uint64_t>(h.power.driver)},
+                                {"Address", h.power.address},
+                                {"Credentials", base64_encode(h.power.credentials)},
+                                {"CertificatePin", base64_encode(h.power.certificate_pin)},
+                                {"BootNode", h.boot_node}});
+    }
+    return boost::json::serialize(boost::json::object{{"Steps", std::move(steps)}});
+}
+
+/// The power steps of `encode_power_steps`, strictly: every one must still
+/// want power (`wants_power`), so an answer cannot make a boot node act on
+/// a step that is done.
+[[nodiscard]] inline auto decode_power_steps(std::string_view body)
+    -> tpm2::decoded<std::vector<host_record>> {
+    using result = tpm2::decoded<std::vector<host_record>>;
+    if (body.size() > max_power_steps_body) {
+        return result::fail("the power steps are too large");
+    }
+    boost::system::error_code ec;
+    auto v = boost::json::parse(body, ec);
+    if (ec || !v.is_object()) {
+        return result::fail("the power steps are not a JSON object");
+    }
+    detail::fields top(v.as_object(), "");
+    const auto* list = top.array("Steps");
+    if (auto e = top.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (list->size() > max_power_steps) {
+        return result::fail("too many power steps");
+    }
+    const auto small = [](std::uint64_t n, std::uint8_t first, std::uint8_t last) {
+        return n >= first && n <= last;
+    };
+    std::vector<host_record> out;
+    for (std::size_t i = 0; i < list->size(); ++i) {
+        const auto& item = (*list)[i];
+        if (!item.is_object()) {
+            return result::fail("Steps[" + std::to_string(i) + "] is not an object");
+        }
+        detail::fields f(item.as_object(), "Steps[" + std::to_string(i) + "].");
+        host_record h;
+        h.host_id = f.u64("HostId");
+        const auto state = f.u64("State");
+        h.state_entered = f.u64("StateEntered");
+        h.step.seq = f.u64("Seq");
+        const auto kind = f.u64("Kind");
+        const auto status = f.u64("Status");
+        const auto driver = f.u64("Driver");
+        h.power.address = f.string("Address", false);
+        h.power.credentials = f.b64("Credentials", false);
+        h.power.certificate_pin = f.b64("CertificatePin", false);
+        h.boot_node = f.string("BootNode");
+        if (auto e = f.finish(); !e.empty()) {
+            return result::fail(e);
+        }
+        if (!small(state, first_host_state, last_host_state) || !small(kind, 1, last_step_kind) ||
+            !small(status, static_cast<std::uint8_t>(step_status::pending),
+                   static_cast<std::uint8_t>(step_status::failed)) ||
+            !small(driver, static_cast<std::uint8_t>(power_driver::helm),
+                   static_cast<std::uint8_t>(power_driver::simulated))) {
+            return result::fail("Steps[" + std::to_string(i) + "] has a value out of range");
+        }
+        if (h.power.address.size() > registry_limits::text ||
+            h.power.credentials.size() > registry_limits::credentials ||
+            h.power.certificate_pin.size() > registry_limits::hash ||
+            h.boot_node.size() > registry_limits::name) {
+            return result::fail("Steps[" + std::to_string(i) + "] has a field too long");
+        }
+        h.state = static_cast<host_state>(state);
+        h.step.kind = static_cast<step_kind>(kind);
+        h.step.status = static_cast<step_status>(status);
+        h.step.state = h.state;
+        h.step.state_entered = h.state_entered;
+        h.power.driver = static_cast<power_driver>(driver);
+        if (!wants_power(h)) {
+            return result::fail("Steps[" + std::to_string(i) + "] does not want power");
+        }
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto encode_power_report(const step_power_command& c) -> std::string {
+    return boost::json::serialize(
+        boost::json::object{{"HostId", c.host_id},
+                            {"Seq", c.seq},
+                            {"Phase", static_cast<std::uint64_t>(c.phase)},
+                            {"Detail", c.detail}});
+}
+
+[[nodiscard]] inline auto decode_power_report(std::string_view body)
+    -> tpm2::decoded<step_power_command> {
+    using result = tpm2::decoded<step_power_command>;
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields f(*o, "");
+    step_power_command c;
+    c.host_id = f.u64("HostId");
+    c.seq = f.u64("Seq");
+    const auto phase = f.u64("Phase");
+    c.detail = f.string("Detail", false);
+    if (auto e = f.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (phase < static_cast<std::uint8_t>(power_phase::started) ||
+        phase > static_cast<std::uint8_t>(power_phase::failed)) {
+        return result::fail("Phase is not a power phase");
+    }
+    if (c.detail.size() > registry_limits::reason) {
+        return result::fail("Detail is too long");
+    }
+    c.phase = static_cast<power_phase>(phase);
+    return c;
 }
 
 // ---- the data layer's side ---------------------------------------------------------
@@ -169,6 +318,42 @@ struct boot_uplink_response {
                 .content_type = "application/octet-stream",
                 .body = std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size())};
     }
+    if (method == "GET" && path == boot_power_steps_path) {
+        auto steps = registry_power_link(registry).power_steps(*node);
+        if (!steps) {
+            return json_error(503, "the registry is unreachable");
+        }
+        return {
+            .status = 200, .content_type = "application/json", .body = encode_power_steps(*steps)};
+    }
+    if (method == "POST" && path == boot_power_path) {
+        auto report = decode_power_report(body);
+        if (!report) {
+            return json_error(400, report.error());
+        }
+        std::optional<std::string> owner;
+        if (!registry.read([&](const registry_state_machine<>& sm) {
+                if (const auto* h = sm.host(report.value().host_id)) {
+                    owner = h->boot_node;
+                }
+            })) {
+            return json_error(503, "the registry is unreachable");
+        }
+        if (!owner) {
+            return json_error(404, "no such host");
+        }
+        if (*owner != *node) {
+            return json_error(403, "the host is not this boot node's");
+        }
+        auto r = registry_power_link(registry).report_power(now_ms, *node, report.value());
+        if (!r) {
+            return json_error(503, "the report did not commit; send it again");
+        }
+        const auto bytes = encode_result(*r);
+        return {.status = 200,
+                .content_type = "application/octet-stream",
+                .body = std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size())};
+    }
     if (method == "POST" && path == boot_discovery_path) {
         auto report = decode_discovery_report(body);
         if (!report) {
@@ -193,8 +378,9 @@ struct boot_uplink_response {
 using boot_uplink_transport = std::function<std::optional<std::pair<unsigned, std::string>>(
     std::string_view method, std::string_view path, std::string body)>;
 
-/// The uplink of a boot node apart from the data layer.
-class remote_uplink final : public boot_uplink {
+/// The uplink of a boot node apart from the data layer, and its boot
+/// agent's power steps.
+class remote_uplink final : public boot_uplink, public power_step_link {
 public:
     explicit remote_uplink(boot_uplink_transport transport) : _transport(std::move(transport)) {}
 
@@ -222,6 +408,38 @@ public:
             return std::nullopt;
         }
         return std::move(a).value();
+    }
+
+    /// The caller's own power steps: the data layer knows the boot node by
+    /// its certificate, so `boot_node` only filters what came back.
+    [[nodiscard]] auto power_steps(const std::string& boot_node)
+        -> std::optional<std::vector<host_record>> override {
+        const auto r = _transport("GET", boot_power_steps_path, {});
+        if (!r || r->first != 200) {
+            return std::nullopt;
+        }
+        auto steps = decode_power_steps(r->second);
+        if (!steps) {
+            return std::nullopt;
+        }
+        auto out = std::move(steps).value();
+        std::erase_if(out, [&](const host_record& h) { return h.boot_node != boot_node; });
+        return out;
+    }
+
+    [[nodiscard]] auto report_power(std::int64_t /*now_ms*/, const std::string& /*boot_node*/,
+                                    const step_power_command& report)
+        -> std::optional<registry_result> override {
+        const auto r = _transport("POST", boot_power_path, encode_power_report(report));
+        if (!r || r->first != 200) {
+            return std::nullopt;
+        }
+        try {
+            return decode_result(
+                std::span(reinterpret_cast<const std::byte*>(r->second.data()), r->second.size()));
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
     }
 
 private:
