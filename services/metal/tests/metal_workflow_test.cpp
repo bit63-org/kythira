@@ -391,6 +391,38 @@ BOOST_AUTO_TEST_CASE(a_boot_node_that_crashes_mid_step_does_not_act_twice) {
     BOOST_TEST((v.host(vid).step.status == m::step_status::done));
 }
 
+BOOST_AUTO_TEST_CASE(a_member_that_takes_over_plays_a_boot_it_never_saw) {
+    // Each member keeps its simulated fleet in memory. The member that
+    // powers the host dies before its environment plays the boot; the
+    // member that leads next finds the netboot powered, plays the boot
+    // itself, and the host goes on to service.
+    world w;
+    const auto id = w.add_host(1);
+    w.goal(id, m::host_goal::in_service);
+    w.engine->tick(++w.now);
+    w.agent->tick(++w.now);
+    const auto powered = w.host(id);
+    BOOST_TEST_REQUIRE(powered.step.powered);
+    BOOST_TEST((powered.state == registered));
+    BOOST_TEST(w.fleet.machine(id)->power_actions == 1U);
+
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers{fleet};
+    m::boot_agent agent("bn-1", w.registry, drivers.lookup());
+    m::simulated_environment env{fleet, w.registry};
+    for (int i = 0; i < 200 && w.host(id).state != in_service; ++i) {
+        w.now += 1000;
+        w.engine->tick(w.now);
+        agent.tick(w.now);
+        env.tick(w.now);
+    }
+    BOOST_TEST_REQUIRE((w.host(id).state == in_service), "stuck in " << w.host(id).state);
+    // The first boot was played once, by the new member; the role image's
+    // boot is the only power action the new member took.
+    BOOST_TEST(fleet.machine(id)->network_boots == 2U);
+    BOOST_TEST(fleet.machine(id)->power_actions == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(deadlines_driver_failures_and_retries) {
     world w;
     const auto id = w.add_host(1);
