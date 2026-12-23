@@ -1612,6 +1612,28 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         std::lock_guard lock(_member_views_mutex);
         _member_views[self] = std::move(view);
     };
+    // Until plain reads find none of `keys` (true), or the export stops.
+    const auto wait_gone = [&](session& xs, const std::vector<std::string>& keys) {
+        std::vector<std::string> exists{"EXISTS"};
+        exists.insert(exists.end(), keys.begin(), keys.end());
+        const auto since = std::chrono::steady_clock::now();
+        bool warned = false;
+        for (;;) {
+            if (auto r = run(xs, exists); r._kind == redis_reply_kind::integer && r._integer == 0) {
+                return true;
+            }
+            if (st._stop.load()) {
+                return false;
+            }
+            if (!warned && std::chrono::steady_clock::now() - since > std::chrono::seconds{5}) {
+                warned = true;
+                _logger.log(log_level::warning,
+                            "redis cluster member: exported keys still visible; waiting",
+                            {{"job", job._id}, {"keys", std::to_string(keys.size())}});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+    };
     // One step: `slots` moved to `target_id` together.
     const auto export_step = [&](const std::vector<std::uint16_t>& slots,
                                  const std::string& target_id) {
@@ -1821,6 +1843,19 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
                             moved += present.size();
                             done = true;
                         }
+                    }
+                    // The batch stays in flight until plain reads see it
+                    // gone. With transactions a batch over more than one
+                    // shard commits in two phases: EXEC answers once the
+                    // commit is decided, and each shard resolves its delete
+                    // intents after, unseen by plain reads (Requirement 5.1)
+                    // until then. A command let through meanwhile found its
+                    // key still here (EXISTS), wrote it over the resolved
+                    // tombstone and left the key, with that write, in a slot
+                    // Redis then took; the walk could also find the key and
+                    // move its stale value again.
+                    if (done && !wait_gone(xs, *keys)) {
+                        return;  // stopped; the next holder carries on
                     }
                 } catch (...) {
                     release_keys();
