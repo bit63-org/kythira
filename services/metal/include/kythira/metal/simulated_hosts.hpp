@@ -51,6 +51,10 @@ struct simulated_machine {
     /// environment.
     std::uint64_t network_boots = 0;
     std::uint64_t handled_boots = 0;
+    /// The step whose network boot the environment last played, so that a
+    /// member that takes over a powered step it never saw boot plays the
+    /// boot itself (see `simulated_environment::tick`).
+    std::uint64_t booted_step = 0;
     /// Power-on and power-cycle actions, the ones a step must not repeat.
     std::uint64_t power_actions = 0;
 };
@@ -220,7 +224,20 @@ public:
             auto* m = _fleet.machine(h.host_id);
             const bool current = h.step.seq != 0 && h.step.state_entered == h.state_entered;
             const bool booted = m != nullptr && m->network_boots > m->handled_boots;
-            if (booted) {
+            // Each member keeps its own fleet in memory. When the member
+            // that powered a host dies before playing its boot, the host
+            // still booted: the member that leads now finds the step
+            // powered but never saw the boot, so it plays it here. Every
+            // command the boot proposes is safe to apply twice.
+            const bool missed = !booted && current && needs_power(h.step.kind) && h.step.powered &&
+                                h.step.status != step_status::failed &&
+                                (m == nullptr || m->booted_step != h.step.seq);
+            if (missed) {
+                m = &_fleet.add(h.host_id);
+                m->power = power_state::on;
+                ++m->network_boots;
+            }
+            if (booted || missed) {
                 proposed += on_network_boot(h, *m, now_ms);
             } else if (current && h.step.status != step_status::done &&
                        h.step.status != step_status::failed) {
@@ -252,6 +269,7 @@ private:
     auto on_network_boot(const host_record& h, simulated_machine& m, std::int64_t now_ms)
         -> std::size_t {
         ++m.handled_boots;
+        m.booted_step = h.step.seq;
         switch (h.state) {
             case host_state::registered: {
                 // The discovery image reports through the host's boot node,
