@@ -329,6 +329,28 @@ std::string workload_logs() {
     return os::real_exec(compose_cmd({"logs", "--no-color", "workload"})).out;
 }
 
+/// What the writers printed, from the files they also write it to
+/// (/tmp/py.log, /tmp/go.log, and /tmp/done.log once both have finished).
+/// The verdict is read from here, not from the container log: under
+/// rootless Podman that goes through journald, whose rate limit drops
+/// lines while the Kythira nodes log fast. It lost every error line the
+/// writers printed in a run whose redis-py writer then reported one
+/// steady error, so nothing said what the error was.
+std::string workload_report() {
+    return os::real_exec(compose_cmd({"exec", "-T", "workload", "sh", "-c",
+                                      "cat /tmp/py.log /tmp/go.log /tmp/done.log 2>/dev/null"}))
+        .out;
+}
+
+/// Names the scenario step for the log and for the writers, which tag
+/// each error they report with it, so an error outside a fault window
+/// says which step it came in.
+void step(const std::string& name) {
+    BOOST_TEST_MESSAGE(name);
+    os::try_exec(os::real_exec, compose_cmd({"exec", "-T", "workload", "sh", "-c",
+                                             "printf '%s\\n' \"$1\" > /tmp/phase", "sh", name}));
+}
+
 /// A container down: the workload counts the errors it sees meanwhile
 /// apart, since a client connected to a killed node does see them.
 class fault_window {
@@ -400,7 +422,7 @@ void kill_holder_until(const std::string& why, const std::function<bool()>& done
                        std::chrono::seconds limit) {
     const auto h = holder(members_from_any());
     BOOST_REQUIRE_MESSAGE(h >= 1 && h <= k_kythira, why << ": no holder in " << members_from_any());
-    BOOST_TEST_MESSAGE(why << ": killing " << kg(h));
+    step(why + ": killing " + kg(h));
     {
         const fault_window fault;
         os::checked_exec(os::real_exec, compose_cmd({"kill", kg(h)}));
@@ -426,6 +448,7 @@ void kill_holder_until(const std::string& why, const std::function<bool()>& done
                                   << cli(1, {"CLUSTER", "NODES"}));
         std::this_thread::sleep_for(3s);
     }
+    step(why + ": " + kg(h) + " back");
 }
 
 /// Recreates gateway `g` (kg-1..kg-3) as `roles`, with `front_ends` for a
@@ -453,7 +476,7 @@ void split_and_merge_holder() {
             front_ends += (front_ends.empty() ? "" : ",") + kg(g) + ":6379";
         }
     }
-    BOOST_TEST_MESSAGE("split: " << kg(h) << " becomes a gateway over " << front_ends);
+    step("split: " + kg(h) + " becomes a gateway over " + front_ends);
     const fault_window fault;
     recreate_gateway(h, "gateway", front_ends);
     BOOST_REQUIRE_MESSAGE(await(
@@ -475,7 +498,7 @@ void split_and_merge_holder() {
     const auto moved = kythira_call(h, {"SET", "{split}", "1"});
     BOOST_TEST((moved.starts_with("-MOVED ") || moved.starts_with("-TRYAGAIN")), moved);
     std::this_thread::sleep_for(3s);
-    BOOST_TEST_MESSAGE("merge: " << kg(h) << " takes its front end back");
+    step("merge: " + kg(h) + " takes its front end back");
     recreate_gateway(h, "gateway,front_end", "");
     BOOST_REQUIRE(await([] { return cluster_ok(); }, 60s));
     BOOST_REQUIRE(await(member_address_settled, 60s));
@@ -499,7 +522,8 @@ void run_version(const server& srv) {
                      .passed()) {
                 std::cerr << "── logs ──\n"
                           << node_logs() << "\n── workload ──\n"
-                          << workload_logs();
+                          << workload_logs() << "\n── workload report ──\n"
+                          << workload_report();
             }
             if (env_or("KYTHIRA_CM_KEEP", "").empty()) {  // set to look at a failed stack
                 os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
@@ -554,14 +578,17 @@ void run_version(const server& srv) {
     os::checked_exec(os::real_exec, compose_cmd({"up", "-d", "--no-deps", "workload"}));
     BOOST_REQUIRE_MESSAGE(await(
                               [] {
-                                  const auto l = workload_logs();
+                                  const auto l = workload_report();
                                   return l.find("py: writing") != std::string::npos &&
                                          l.find("go: writing") != std::string::npos;
                               },
                               120s),
-                          workload_logs());
+                          workload_report() << "\n"
+                                            << workload_logs());
 
     // JOIN.
+    step(srv._name + ": join");
+
     std::string joined;
     BOOST_REQUIRE_MESSAGE(await(
                               [&] {
@@ -597,6 +624,7 @@ void run_version(const server& srv) {
     const auto first_range = slots_of(cli(first, {"CLUSTER", "NODES"}), first_id);
     const int first_to = *first_range.rbegin();
     // One slot at a time (the default), so the kill lands mid-import.
+    step("import 0-" + std::to_string(first_to));
     BOOST_REQUIRE(kythira_call(1, {"KYTHIRA.CLUSTER", "IMPORT", "0-" + std::to_string(first_to),
                                    "AUTH-USER", "ops", "AUTH-PASSWORD-ENV", "KYTHIRA_MIGRATE_OPS"})
                       .starts_with("$"));
@@ -612,7 +640,7 @@ void run_version(const server& srv) {
     // A Redis primary fails; its replica is elected with the member voting.
     const auto [victim, victim_id] = primary_of(k_slots - 1);
     BOOST_REQUIRE(victim != 0);
-    BOOST_TEST_MESSAGE(srv._name << ": killing primary " << rc(victim));
+    step(srv._name + ": killing primary " + rc(victim));
     {
         const fault_window fault;
         os::checked_exec(os::real_exec, compose_cmd({"kill", rc(victim)}));
@@ -629,12 +657,14 @@ void run_version(const server& srv) {
         BOOST_REQUIRE(await([] { return cluster_ok(); }, 120s));
         std::this_thread::sleep_for(3s);
     }
+    step(srv._name + ": " + rc(victim) + " back");
 
     // The member's gateway dies while nothing moves: gossip alone.
     kill_holder_until(
         "gossip", [&] { return all_see(member, 0, first_to, true) && cluster_ok(); }, 120s);
 
     // Every other slot.
+    step("import " + std::to_string(first_to + 1) + "-16383");
     const auto started = std::chrono::steady_clock::now();
     BOOST_REQUIRE(kythira_call(1, {"KYTHIRA.CLUSTER", "IMPORT",
                                    std::to_string(first_to + 1) + "-16383", "STEP", "256",
@@ -671,6 +701,7 @@ void run_version(const server& srv) {
     // gateway's front end, and the split gateway sends cluster clients
     // there), then takes it back.
     split_and_merge_holder();
+    step(srv._name + ": split and merged");
 
     // EXPORT everything back, a third to each primary; the member's
     // gateway dies during the first third.
@@ -678,6 +709,7 @@ void run_version(const server& srv) {
     for (std::size_t t = 0; t < thirds.size(); ++t) {
         const auto [from, to] = thirds.at(t);
         const auto range = std::to_string(from) + "-" + std::to_string(to);
+        step("export " + range);
         std::string exported;
         BOOST_REQUIRE_MESSAGE(await(
                                   [&] {
@@ -709,26 +741,44 @@ void run_version(const server& srv) {
     BOOST_REQUIRE(await([] { return cluster_ok(); }, 60s));
 
     // The workload's verdict.
+    step("read-back");
     workload_file("/tmp/stop", true);
     BOOST_REQUIRE_MESSAGE(
-        await([] { return workload_logs().find("WORKLOAD DONE") != std::string::npos; }, 300s),
-        workload_logs());
-    const auto logs = workload_logs();
+        await([] { return workload_report().find("WORKLOAD DONE") != std::string::npos; }, 300s),
+        workload_report() << "\n"
+                          << workload_logs());
+    const auto logs = workload_report();
+    // Every error line the writers printed (the first of each kind, in and
+    // out of fault windows), passed or not: an error type the clients only
+    // see now and then still shows its text and step in a green run.
+    {
+        std::istringstream lines(logs);
+        for (std::string l; std::getline(lines, l);) {
+            if (l.size() > 13 && (l.starts_with("py: ") || l.starts_with("go: ")) && l[6] == ':' &&
+                l[9] == ':') {
+                BOOST_TEST_MESSAGE(srv._name << ": " << l);
+            }
+        }
+    }
     for (const std::string who : {"py", "go"}) {
         const auto at = logs.find("RESULT " + who + " ");
         BOOST_REQUIRE_MESSAGE(at != std::string::npos, who << ": no RESULT\n" << logs);
         const auto line = logs.substr(at, logs.find('\n', at) - at);
         BOOST_TEST_MESSAGE(srv._name << ": " << line);
-        BOOST_TEST(line.find(" lost=0 ") != std::string::npos, line);
-        BOOST_TEST(line.find(" over=0 ") != std::string::npos, line);
-        BOOST_TEST(line.find(" steady_errors=0 ") != std::string::npos, line);
+        // The writers' own lines name each error and the step it came in.
+        BOOST_TEST(line.find(" lost=0 ") != std::string::npos, line << "\n" << logs);
+        BOOST_TEST(line.find(" over=0 ") != std::string::npos, line << "\n" << logs);
+        BOOST_TEST(line.find(" steady_errors=0 ") != std::string::npos, line << "\n" << logs);
         BOOST_TEST(line.find(" ops=0 ") == std::string::npos, line);
     }
 
     // Every slot went back to Redis: Kythira holds nothing (a write a
     // gateway served for a slot the member no longer owned would be left
     // here, invisible to the cluster).
-    BOOST_TEST(kythira_call(0, {"DBSIZE"}) == ":0\r\n");
+    // The keys left name the slot and, with their values, how many writes
+    // stayed behind.
+    BOOST_TEST(kythira_call(0, {"DBSIZE"}) == ":0\r\n",
+               "left in Kythira: " << kythira_call(0, {"SCAN", "0", "COUNT", "1000"}));
 
     // LEAVE: every node forgets the member. A LEAVE whose forget round
     // fails has already stopped the member; asking again finishes it.
