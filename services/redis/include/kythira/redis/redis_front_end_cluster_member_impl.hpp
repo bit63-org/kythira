@@ -2153,10 +2153,14 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
     };
     // Taking over mid-export: the previous holder may already have moved
     // some keys of the step it was on to the Redis node (which still has
-    // the slots IMPORTING), so until this holder's export carries on, a
-    // key missing here is sent there with -ASK, never created here. The
-    // step is the one the export routine resumes with (the first slots
-    // left that the member owns).
+    // the slots IMPORTING), and may have finished whole steps (the slots
+    // are the node's) after its last record write, which the restored
+    // member still owns. Before any client is served, the slots the node
+    // owns are given up and the ones it may hold keys of are routed as
+    // migrating, so a key missing here is sent there with -ASK, never
+    // created here: a key written here in a slot Redis owns would stay
+    // behind, and the write with it, once the member gives the slot up
+    // (seen as one lost INCR and one key left in Kythira after EXPORT).
     if (auto slots_it = job._options.find(std::string(redis_member_option::export_slots)),
         to_it = job._options.find(std::string(redis_member_option::export_to));
         slots_it != job._options.end() && to_it != job._options.end()) {
@@ -2171,13 +2175,47 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
             if (!pending || n._id != to_it->second || n._ip.empty()) {
                 continue;
             }
-            std::lock_guard lock(_member_exports_mutex);
-            std::uint64_t marked = 0;
-            for (std::uint16_t slot = 0; slot < redis_bus_slots && marked < step; ++slot) {
-                if (redis_bus_slot_owned(*pending, slot) && redis_bus_slot_owned(owned, slot)) {
-                    _member_exports[slot]._ask = n._ip + ":" + std::to_string(n._port);
-                    ++marked;
+            // The node's own line says which slots it owns and imports;
+            // without it every slot left is routed as migrating.
+            std::optional<redis_cluster_nodes_line> target;
+            try {
+                std::string error;
+                if (auto e = migration_endpoint(job, error)) {
+                    std::shared_ptr<boost::asio::ssl::context> tls;
+                    if (e->_tls) {
+                        tls = redis_gateway_detail::replica_tls_context(*e);
+                    }
+                    redis_gateway_detail::cluster_node_client c(tls, *e, n._ip, n._port,
+                                                                _config._kythira_version);
+                    if (auto lines =
+                            redis_parse_cluster_nodes(c.call({"CLUSTER", "NODES"})._text)) {
+                        for (auto& l : *lines) {
+                            if (l.has("myself") && redis_bus_id_text(l._id) == n._id) {
+                                target = std::move(l);
+                            }
+                        }
+                    }
                 }
+            } catch (const std::exception&) {
+                // Unreachable for now: the safe plan below.
+            }
+            const auto plan = redis_member_takeover_plan_of(*pending, owned, step, target);
+            if (!plan._release.empty()) {
+                (void)svc.with_member([&](redis_cluster_member& m) {
+                    for (const auto slot : plan._release) {
+                        m.release_slot(slot, redis_bus_id(n._id));
+                    }
+                    return 0;
+                });
+                _logger.log(log_level::warning,
+                            "redis cluster member: slots already exported given up on takeover",
+                            {{"job", job._id},
+                             {"slots", redis_member_slots_text(plan._release)},
+                             {"to", n._id}});
+            }
+            std::lock_guard lock(_member_exports_mutex);
+            for (const auto slot : plan._ask) {
+                _member_exports[slot]._ask = n._ip + ":" + std::to_string(n._port);
             }
         }
     }
