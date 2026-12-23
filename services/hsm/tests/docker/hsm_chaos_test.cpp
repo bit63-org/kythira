@@ -86,6 +86,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -112,6 +113,8 @@ constexpr std::array<const char*, 6> k_services{"hsm-1", "hsm-2", "hsm-3",
                                                 "kms-4", "kms-5", "kms-6"};
 constexpr const char* k_kms_profile = "kms-layers";
 constexpr const char* k_network = "kythira_hsm_chaos_net";
+/// Every node's Raft listener (KYTHIRA_NODE_RAFT_PORT in the compose file).
+constexpr std::uint16_t k_raft_port = 7100;
 
 auto compose_file() -> std::string {
     const char* env = std::getenv("KYTHIRA_HSM_CHAOS_COMPOSE_FILE");
@@ -273,6 +276,7 @@ public:
             for (std::size_t i = 0; i < n; ++i) {
                 std::cerr << "── " << k_containers.at(i) << " ──\n" << log_digest(logs_of(i));
             }
+            dump_network(n);
         }
         try {
             os::real_exec(down_cmd());
@@ -385,6 +389,92 @@ public:
     }
 
     /// Everything node i has logged.
+    /// After a failure: where each running node is, what every node's name
+    /// resolves to inside each of them, and each node's sockets on the
+    /// Raft port. A member that peers cannot reach (every AppendEntries to
+    /// it reset, as when kms_layers_move_in_kythira_node's recreated
+    /// member 1 never heard from the catalog's leader) is either dialled
+    /// at an address it no longer has or refusing connections at its
+    /// listener's limit; the addresses and the socket counts tell which.
+    void dump_network(std::size_t n) const {
+        std::vector<std::size_t> up;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto ip = os::real_exec(os::container_ip_cmd(k_containers.at(i)));
+            if (ip.code == 0 && !ip.out.empty() && ip.out != "\n") {
+                up.push_back(i);
+                std::cerr << "── " << k_services.at(i) << " is at " << ip.out;
+            }
+        }
+        for (const auto from : up) {
+            std::cerr << "── names as " << k_services.at(from) << " resolves them ──\n";
+            for (const auto to : up) {
+                const auto r = os::real_exec(
+                    std::vector<std::string>{os::container_runtime(), "exec", k_containers.at(from),
+                                             "getent", "hosts", k_services.at(to)});
+                std::cerr << k_services.at(to) << ": " << (r.out.empty() ? "(nothing)\n" : r.out);
+            }
+        }
+        for (const auto i : up) {
+            const auto r = os::real_exec(
+                std::vector<std::string>{os::container_runtime(), "exec", k_containers.at(i), "cat",
+                                         "/proc/net/tcp", "/proc/net/tcp6"});
+            std::cerr << "── " << k_services.at(i) << " sockets on Raft port " << k_raft_port
+                      << " ──\n"
+                      << raft_socket_summary(r.out);
+        }
+    }
+
+    /// /proc/net/tcp{,6} text as counts of the sockets on the Raft port:
+    /// those it accepted (local port) and those it dialled (remote port),
+    /// by TCP state; the accepted ESTABLISHED ones by peer address; and the
+    /// dialled ones by the address they went to, which shows whether a
+    /// peer still dials a member's old address.
+    [[nodiscard]] static auto raft_socket_summary(const std::string& proc) -> std::string {
+        static constexpr std::array<const char*, 12> states{
+            "?",         "ESTABLISHED", "SYN_SENT",   "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2",
+            "TIME_WAIT", "CLOSE",       "CLOSE_WAIT", "LAST_ACK", "LISTEN",    "CLOSING"};
+        const auto port_hex = std::format("{:04X}", k_raft_port);
+        std::map<std::string, std::size_t> accepted;
+        std::map<std::string, std::size_t> dialled;
+        std::map<std::string, std::size_t> peers;
+        std::map<std::string, std::size_t> targets;
+        std::istringstream lines(proc);
+        for (std::string line; std::getline(lines, line);) {
+            std::istringstream f(line);
+            std::string sl;
+            std::string local;
+            std::string remote;
+            std::string st;
+            if (!(f >> sl >> local >> remote >> st) || sl == "sl") {
+                continue;
+            }
+            const auto lp = local.substr(local.find(':') + 1);
+            const auto rp = remote.substr(remote.find(':') + 1);
+            const auto code = static_cast<std::size_t>(std::strtoul(st.c_str(), nullptr, 16));
+            const std::string state = code < states.size() ? states.at(code) : st;
+            if (lp == port_hex) {
+                ++accepted[state];
+                if (state == "ESTABLISHED") {
+                    ++peers[remote.substr(0, remote.find(':'))];
+                }
+            } else if (rp == port_hex) {
+                ++dialled[state];
+                ++targets[remote.substr(0, remote.find(':')) + " " + state];
+            }
+        }
+        const auto line_of = [](std::string_view what,
+                                const std::map<std::string, std::size_t>& m) {
+            std::string out(what);
+            for (const auto& [k, v] : m) {
+                out += " " + k + "=" + std::to_string(v);
+            }
+            return out + "\n";
+        };
+        return line_of("accepted:", accepted) + line_of("dialled:", dialled) +
+               line_of("accepted ESTABLISHED by peer (hex, as /proc has it):", peers) +
+               line_of("dialled by address and state (hex):", targets);
+    }
+
     [[nodiscard]] auto logs_of(std::size_t i) const -> std::string {
         return os::real_exec(os::container_logs_all_cmd(k_containers.at(i))).out;
     }
