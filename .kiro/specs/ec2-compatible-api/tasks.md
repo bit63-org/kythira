@@ -310,9 +310,25 @@ is one PR unless noted.
     `ec2_network_group_test` (the rules, limits and a property test across
     leader changes) and `ec2_network_frames_test` (frames decode back
     through antikythera's codecs, at every bound and from every reachable
-    state). Still open: the handlers and describes, the default VPC,
-    sending the frames and `CREATE_NETWORK` / `DELETE_NETWORK` with the
-    attach and detach workflow steps, and `TunnelPeers`.
+    state).
+  - Part done (December 23, 2026): the 25 VPC, subnet, route-table and
+    network-interface operations (`ec2_vpc_service.hpp`, listed in
+    `implemented-operations.txt`): EC2's parameter errors, authorization
+    on each resource with its tags and tagging on create, catalog
+    allocations, one network-group command per change, the four describes
+    with filters and paging, ClientToken retries (CreateRouteTable,
+    CreateNetworkInterface), and the default VPC made on an account's
+    first call (172.31.0.0/16, a /20 default subnet per zone, claimed with
+    the catalog's compare-and-set so racing front ends agree on one;
+    CreateDefaultVpc / CreateDefaultSubnet after a delete).
+    `AmazonProvidedIpv6CidrBlock` is the region's /32 pool plus the VPC's
+    VNI. `ec2_node` serves them from an in-process store
+    (`ec2_local_network.hpp`) until it hosts the groups. Refused until
+    later tasks: security groups on interfaces (17b), gateway route targets
+    and `MapPublicIpOnLaunch` (17a). Still open: sending the frames and
+    `CREATE_NETWORK` / `DELETE_NETWORK` with the attach and detach workflow
+    steps (`AttachNetworkInterface` / `DetachNetworkInterface` move to
+    task 13, which has instances), and `TunnelPeers`.
 
 - [ ] 11. Network volumes and keys
   - `CreateVolume`, `DeleteVolume`, `AttachVolume`, `DetachVolume`
