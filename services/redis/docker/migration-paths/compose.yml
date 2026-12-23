@@ -13,10 +13,10 @@
 #   * **No static IPs.** Everything names everything else by service
 #     name; the test forms the Redis cluster with the addresses it reads
 #     from inside the containers at run time.
-#   * **No fixed host ports.** Only kv1 and kv2 publish RESP, on the
+#   * **No fixed host ports.** The Kythira nodes publish RESP on the
 #     loopback ports the test picked with tests/test_ports.hpp
-#     (KYTHIRA_MIG_PORT_KV1, _KV2). The test drives the other servers with
-#     `exec ... redis-cli`.
+#     (KYTHIRA_MIG_PORT_KV1, _KV2, _KV3, _KV5). The test drives the other
+#     servers with `exec ... redis-cli`.
 #   * **No runtime named anywhere.** The test drives this file through
 #     `container_runtime()` / `compose_prefix()`.
 #   * **No capabilities, no privileged or host networking.** Faults are
@@ -31,6 +31,15 @@
 # as KYTHIRA_MIGRATE_NODUMP, kythira.env). Images are pinned by digest as in
 # ../differential/compose.yml; KYTHIRA_MIG_REGISTRY swaps the registry
 # (mirror.gcr.io/ where Docker Hub rate-limits).
+#
+# The `layers` profile adds the layer cases' nodes (task 11d,
+# Requirement 13.4): km4, a `migration` node the test moves a running
+# job onto and off again, and kv5, a data node that joins empty and
+# takes kv3's replicas while kv3 runs without data, then hands them
+# back. kv3 reads its roles from KV3_* so the test can recreate it
+# without data and, later, as a joiner. The layer membership group has
+# one voter, kv1, which no case recreates: that group is never
+# evacuated, and kv3 rejoining it empty would break it.
 
 name: kythira-redis-migration-paths
 
@@ -43,6 +52,7 @@ x-gateway: &gateway
 x-gateway-env: &gateway-env
   KYTHIRA_PEERS: "1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000"
   KYTHIRA_REDIS_PEER_GATEWAYS: "1=kv1:6379,2=kv2:6379,3=kv3:6379"
+  KYTHIRA_REDIS_MEMBERSHIP: "1"
 
 x-gateway-volumes: &gateway-volumes
   - ./acl.txt:/etc/kythira/acl.txt:ro
@@ -91,6 +101,39 @@ services:
     environment:
       <<: *gateway-env
       KYTHIRA_NODE_ID: "3"
+      KYTHIRA_PEERS: "${KV3_PEERS:-1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000}"
+      KYTHIRA_REDIS_ROLES: "${KV3_ROLES:-gateway,front_end,data}"
+      KYTHIRA_REDIS_JOIN: "${KV3_JOIN:-false}"
+      KYTHIRA_REDIS_DATA_NODES: "${KV3_DATA_NODES:-}"
+    ports:
+      - "127.0.0.1:${KYTHIRA_MIG_PORT_KV3:?set by the test}:6379"
+
+  # The migration node: no client, no replica, only job workers.
+  km4:
+    <<: *gateway
+    hostname: km4
+    profiles: ["layers"]
+    volumes: *gateway-volumes
+    environment:
+      <<: *gateway-env
+      KYTHIRA_NODE_ID: "4"
+      KYTHIRA_REDIS_ROLES: "migration"
+      KYTHIRA_REDIS_DATA_NODES: "kv1:6379,kv2:6379,kv3:6379"
+
+  # A data node that founds nothing: the groups add it by evacuation.
+  kv5:
+    <<: *gateway
+    hostname: kv5
+    profiles: ["layers"]
+    volumes: *gateway-volumes
+    environment:
+      <<: *gateway-env
+      KYTHIRA_NODE_ID: "5"
+      KYTHIRA_PEERS: "1=http://kv1:7000,2=http://kv2:7000,3=http://kv3:7000,5=http://kv5:7000"
+      KYTHIRA_REDIS_ROLES: "data"
+      KYTHIRA_REDIS_JOIN: "true"
+    ports:
+      - "127.0.0.1:${KYTHIRA_MIG_PORT_KV5:?set by the test}:6379"
 
   redis:
     <<: *redis

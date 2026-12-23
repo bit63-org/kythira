@@ -182,8 +182,11 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     inbound and an outbound replication; Docker and rootless Podman
   - _Requirements: 13.1-13.5_
   - Functions on every path need task 11b first; the layer move and
-    split/merge cases need task 11d.
-  - Built 2026-12-17 (open until 11b and 11d add the rest):
+    split/merge cases need task 11d (built 2026-12-23, below).
+  - Still open: Requirement 13.3's worker and data-leader kills run on
+    the RDB import and the copy in only; the other four paths have their
+    connection cut, not their worker or a leader killed.
+  - Built 2026-12-17:
     `services/redis/docker/migration-paths/` and
     `migration_paths_test.cpp` cover the six paths against Redis 7.2 and
     Valkey 8 under writes where live, several databases and deadlines,
@@ -313,6 +316,28 @@ Lettered so phase B keeps its numbers. Each is one PR.
     `CLIENT PAUSE` cut-over in the bulk-copy cases (after 11c)
   - Run once under rootless Podman as well as Docker
   - _Requirements: 13.3-13.5_
+  - Built 2026-12-23 in `migration_paths_test.cpp`: every dataset carries
+    a `no-writes` library, checked callable at the end of all six paths
+    (with `functions-loaded` on the import and both copies); the copies'
+    catch-up and verification run under `CLIENT PAUSE WRITE` on the
+    source, Kythira's sent to kv2 while the writer is on kv1, with
+    `DBSIZE` unchanged through it; `a_running_copy_moves_to_a_migration_node_and_back`
+    drains kv2, kv3 and then kv1 in the layer membership group (one
+    voter, kv1) so the copy moves to km4, then serves kv3 and drains km4
+    so it comes back, from its checkpoint; and
+    `layers_split_and_merge_under_replication_both_ways` runs Redis ->
+    Kythira -> Valkey with the writer on Redis while kv3's replicas are
+    evacuated to kv5, kv3 comes back without data, and kv3 rejoins and
+    takes them back, checking a fresh write reaches Valkey after each
+    step and verifying both links at the end.
+  - Open: the split/merge case passed once alone on local Docker, then
+    failed twice after the earlier cases. Once kv3 ran without data,
+    kv2 (leader of the data groups) kept sending AppendEntries and
+    InstallSnapshot to node 3 although every group's removal of 3 had
+    committed. Inbound replication then applied about one command a
+    second, so a fresh write never reached Valkey (or, the other time,
+    the hashes and lists still differed after 60 s). Ticked once that is
+    fixed and the case passes on both CI legs.
 
 - [x] 11e. Credentials kept in the catalog under KMS
   - `KYTHIRA.MIGRATE SECRET SET|DEL|LIST <name>`: the secret is sealed
