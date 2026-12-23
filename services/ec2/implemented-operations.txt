@@ -34,7 +34,12 @@ DescribeVpcs
 DisassociateRouteTable
 DisassociateSubnetCidrBlock
 DisassociateVpcCidrBlock
+EnableEbsEncryptionByDefault
+GetEbsDefaultKmsKeyId
+GetEbsEncryptionByDefault
 ImportKeyPair
+ModifyEbsDefaultKmsKeyId
 ModifySubnetAttribute
 ReplaceRoute
 ReplaceRouteTableAssociation
+ResetEbsDefaultKmsKeyId
