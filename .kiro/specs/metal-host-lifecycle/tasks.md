@@ -190,13 +190,33 @@ is one PR unless noted.
     `metal_boot_uplink_test`
   - _Requirements: 4.4, 4.5, 14.5_
 
-- [ ] 5b-2. The boot node daemon
-  - Mount the uplink calls on the data layer's internal mTLS listener
-    and the boot surface on an HTTPS listener on the LAN; the boot
-    agent's power steps over the uplink so the boot role can run apart
-    from data; dnsmasq as a supervised child with the generated
-    configuration; a boot-only `metal_node` and its container case
-  - _Requirements: 4.5, 15.2, 15.3_
+- [x] 5b-2a. A boot node apart
+  - Done: the boot uplink's power-step calls
+    (`GET /kythira-metal/v1/boot/power-steps`, `POST
+    /kythira-metal/v1/boot/power`), so the boot agent (workflow.hpp, now
+    over a `power_step_link`) drives its hosts' power from a node with no
+    registry; a power report is refused (403) for another boot node's
+    host. The core HTTPS server gives each verified client's key
+    fingerprint (`request_context::client_key_sha256_hex`, SHA-256 of the
+    SubjectPublicKeyInfo), which `PutBootNode` registers. `metal_module`:
+    data members serve the uplink on a mutual-TLS listener
+    (`KYTHIRA_METAL_UPLINK_PORT`), followers answering 307 with the
+    leader's `UplinkEndpoint`; a `KYTHIRA_METAL_ROLES=boot` node holds no
+    Raft group, dials `KYTHIRA_METAL_UPLINK_URLS` in turn, seals each new
+    snapshot as its last copy and serves it at start, and serves the boot
+    surface on `KYTHIRA_METAL_BOOT_PORT` (images streamed from
+    `KYTHIRA_METAL_IMAGE_DIR`). In-process test: a host driven to service
+    by a boot node apart, then the boot node restarted with the data
+    layer down serving its sealed copy
+  - _Requirements: 4.5, 14.5, 15.2_
+
+- [ ] 5b-2b. The boot node's children and its container case
+  - dnsmasq as a supervised child with the generated configuration; the
+    S3 image cache (`s3_image_cache`) behind the boot surface in place of
+    the image directory; a boot-only `metal_node` in the container
+    scenario, its power steps over the uplink; boot node handover between
+    two boot nodes is task 14
+  - _Requirements: 4.4, 15.2, 15.3_
 
 - [ ] 6. iPXE build and discovery image
   - iPXE `snponly.efi` with embedded CA and script, built reproducibly;

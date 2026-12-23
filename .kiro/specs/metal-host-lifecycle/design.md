@@ -206,6 +206,19 @@ snapshot of its own hosts (with the MACs other boot nodes answer, which it
 ignores), keeps the last one while its uplink is down, and relays a
 discovery report only while connected.
 
+As built (task 5b-2a), a boot node apart from the data layer reaches it
+only through the boot uplink (`boot_uplink_wire.hpp`): mutual TLS to a
+listener data members serve, which knows the caller by the SHA-256 of its
+certificate's SubjectPublicKeyInfo (registered by `PutBootNode`) and never
+by a name in it. Besides the snapshot and discovery reports the uplink
+carries the boot agent's power steps (`GET .../boot/power-steps`) and its
+reports on them (`POST .../boot/power`), each accepted only for a host of
+the caller's, so the power drivers and their credentials stay on the
+boot node (Requirement 15.2). A member that does not lead answers 307
+naming the leader's uplink. The boot node seals each new snapshot to disk
+as its last copy and serves it from start until the uplink answers again
+(Requirement 14.5).
+
 ### Enrollment
 
 ```
