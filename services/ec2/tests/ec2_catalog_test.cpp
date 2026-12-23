@@ -90,6 +90,37 @@ BOOST_AUTO_TEST_CASE(prefixes_are_ec2s) {
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::network_interface) == "eni-");
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::route_table_association) == "rtbassoc-");
     BOOST_TEST(ec2::id_prefix(ec2::id_kind::subnet_cidr_association) == "subnet-cidr-assoc-");
+    BOOST_TEST(ec2::id_prefix(ec2::id_kind::network_interface_attachment) == "eni-attach-");
+}
+
+// A version 1 snapshot (before the attachment kind) restores with every
+// counter it had and the attachment counter at its start.
+BOOST_AUTO_TEST_CASE(version_1_snapshot_restores) {
+    ec2::catalog_state_machine sm;
+    std::vector<std::byte> v1;
+    const auto put64 = [&v1](std::uint64_t v) {
+        for (int i = 7; i >= 0; --i) {
+            v1.push_back(static_cast<std::byte>((v >> (8U * static_cast<unsigned>(i))) & 0xFFU));
+        }
+    };
+    v1.push_back(std::byte{1});
+    for (std::uint64_t k = 0; k < 11; ++k) {
+        put64(100 + k);
+    }
+    for (int i = 0; i < 4; ++i) {
+        v1.push_back(std::byte{0});  // next VNI 0
+    }
+    put64(7);  // next MAC
+    for (int i = 0; i < 4; ++i) {
+        v1.push_back(std::byte{0});  // no tokens
+    }
+    sm.restore_from_snapshot(v1, 3);
+    BOOST_TEST(sm.next_id(ec2::id_kind::instance) == 100U);
+    BOOST_TEST(sm.next_id(ec2::id_kind::subnet_cidr_association) == 110U);
+    BOOST_TEST(sm.next_id(ec2::id_kind::network_interface_attachment) == 1U);
+    ec2::catalog_state_machine again;
+    again.restore_from_snapshot(sm.get_state(), 3);
+    BOOST_TEST(again.next_id(ec2::id_kind::subnet_cidr_association) == 110U);
 }
 
 BOOST_AUTO_TEST_CASE(blocks_are_disjoint_per_kind) {

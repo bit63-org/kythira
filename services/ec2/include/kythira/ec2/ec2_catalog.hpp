@@ -76,9 +76,10 @@ enum class id_kind : std::uint8_t {
     route_table_association,
     vpc_cidr_association,
     subnet_cidr_association,
+    network_interface_attachment,
 };
 
-inline constexpr std::size_t k_id_kinds = 11;
+inline constexpr std::size_t k_id_kinds = 12;
 
 /// The EC2 prefix of each kind, with its hyphen (Requirement 4.1).
 [[nodiscard]] constexpr auto id_prefix(id_kind k) -> std::string_view {
@@ -94,6 +95,7 @@ inline constexpr std::size_t k_id_kinds = 11;
         "rtbassoc-",
         "vpc-cidr-assoc-",
         "subnet-cidr-assoc-",
+        "eni-attach-",
     };
     return prefixes.at(static_cast<std::size_t>(k));
 }
@@ -355,12 +357,17 @@ public:
 
     auto restore_from_snapshot(const std::vector<std::byte>& data, std::uint64_t index) -> void {
         codec::reader r(data);
-        if (r.u8() != k_snapshot_version) {
+        const auto version = r.u8();
+        if (version != k_snapshot_version && version != 1) {
             throw ec2_codec_error("ec2 codec: unknown catalog snapshot version");
         }
+        // Version 1 predates the attachment kind (the last one): its
+        // counter starts at 1, as it would have.
         std::array<std::uint64_t, k_id_kinds> next{};
-        for (auto& n : next) {
-            n = r.u64();
+        next.fill(1);
+        const auto kinds = version == 1 ? k_id_kinds_v1 : k_id_kinds;
+        for (std::size_t i = 0; i < kinds; ++i) {
+            next.at(i) = r.u64();
         }
         const auto vni = r.u32();
         const auto mac = r.u64();
@@ -420,7 +427,9 @@ public:
 
 private:
     using token_key = std::tuple<std::string, std::string, std::string>;
-    static constexpr std::uint8_t k_snapshot_version = 1;
+    /// Version 2 added `network_interface_attachment` (task 10).
+    static constexpr std::uint8_t k_snapshot_version = 2;
+    static constexpr std::size_t k_id_kinds_v1 = 11;
 
     catalog_config _config;
     std::array<std::uint64_t, k_id_kinds> _next_id = [] {

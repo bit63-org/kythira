@@ -63,6 +63,7 @@ namespace kythira::ec2 {
         case id_kind::route_table_association:
         case id_kind::vpc_cidr_association:
         case id_kind::subnet_cidr_association:
+        case id_kind::network_interface_attachment:
             return {};
     }
     return {};
