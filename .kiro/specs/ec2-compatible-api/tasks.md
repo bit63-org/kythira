@@ -400,6 +400,21 @@ is one PR unless noted.
     document, instance profile credentials through Kythira STS
   - Key pair operations; private keys returned once
   - _Requirements: 13.1-13.3_
+  - Part done (December 23, 2026): key pairs (`ec2_key_pairs.hpp`):
+    CreateKeyPair with RSA 2048 (PKCS#1 PEM, fingerprint the SHA-1 of the
+    PKCS#8 DER) and ED25519 (OpenSSH private key format, fingerprint the
+    base64 SHA-256 of the public blob), the private key answered once and
+    never committed; ImportKeyPair of OpenSSH public key lines (RSA
+    fingerprinted by the MD5 of its SubjectPublicKeyInfo, as EC2 does for
+    imports); DeleteKeyPair by name or ID (absent is success);
+    DescribeKeyPairs with names, IDs, filters and `IncludePublicKey`. The
+    key-pair group allocates `key-` IDs from its own counter, keeps one
+    name per account and EC2's 5,000-per-account quota. `ec2_node` serves
+    them from an in-process store. `KeyFormat=ppk` and PEM / RFC 4716
+    imports are refused with UnsupportedOperation. Still open: instance
+    metadata (the antikythera record type comes first), the identity
+    document and instance profile credentials, which need task 13's
+    instances.
 
 - [ ] 15. Multicast policy, admission and metering
   - `kythira:multicast:*` tags validated against region bounds;

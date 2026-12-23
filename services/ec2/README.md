@@ -65,6 +65,8 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `tests/ec2_vpc_service_test.cpp` | the VPC operations through the front end | 10 |
 | `include/kythira/ec2/ec2_network_publisher.hpp` | brings servers' outboxes in line with the network group: `CREATE_NETWORK` / `DELETE_NETWORK` as servers join and leave a VPC, each member's signed `VpcConfig` then `MapUpdate`, dropped frames for a VPC a server left, and every VTEP's `TunnelPeers` from the inventories' WireGuard keys; idempotent, so any pass can be re-run | 10 |
 | `tests/ec2_network_publisher_test.cpp` | joins, leaves, VPC deletion, tunnel peers and lost answers | 10 |
+| `include/kythira/ec2/ec2_key_pairs.hpp` | key pairs: CreateKeyPair (RSA 2048 in PKCS#1 PEM, ED25519 in OpenSSH's format, the private key answered once and never stored), ImportKeyPair (OpenSSH public lines), DeleteKeyPair, DescribeKeyPairs; EC2's fingerprints; the key-pair group's state machine (IDs from its own counter, one name per account, 5,000 per account) and its in-process store | 14 |
+| `tests/ec2_key_pairs_test.cpp` | the key-pair operations through the front end and the group's snapshot | 14 |
 | `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
 
 ## Upgrading the authorization reference
