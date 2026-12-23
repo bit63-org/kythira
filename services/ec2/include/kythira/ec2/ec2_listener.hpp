@@ -20,8 +20,10 @@
 
 #include <kythira/ec2/ec2_actions.hpp>
 #include <kythira/ec2/ec2_front_end.hpp>
+#include <kythira/ec2/ec2_local_network.hpp>
 #include <kythira/ec2/ec2_node_options.hpp>
 #include <kythira/ec2/ec2_region.hpp>
+#include <kythira/ec2/ec2_vpc_service.hpp>
 
 #include <raft/aws_query_protocol.hpp>
 #include <raft/beast_https_server.hpp>
@@ -92,8 +94,10 @@ private:
     FrontEnd& _front_end;
 };
 
-/// The region describes behind the full front end, as `ec2_node` serves
-/// them. `endpoint` is the host DescribeRegions reports.
+/// The region describes and the VPC operations behind the full front end,
+/// as `ec2_node` serves them. `endpoint` is the host DescribeRegions
+/// reports. VPCs live in an in-process store (`ec2_local_network.hpp`)
+/// until the node hosts the catalog and network groups.
 class ec2_region_stack {
 public:
     using clock_fn = std::function<std::chrono::system_clock::time_point()>;
@@ -111,9 +115,12 @@ public:
               region_config{
                   ._name = o._region, ._endpoint = std::move(endpoint), ._zones = o._zones},
               std::move(types), make_sealer()),
+          _vpc(_network, region_config{._name = o._region, ._endpoint = {}, ._zones = o._zones},
+               make_sealer()),
           _handler(_front_end) {
         _auth.register_service(ec2_static_roles());
         _region.register_with(_front_end);
+        _vpc.register_with(_front_end);
     }
 
     ec2_region_stack(const ec2_region_stack&) = delete;
@@ -145,6 +152,8 @@ private:
     aws_auth::static_key_authorizer _auth;
     kythira::ec2::front_end<aws_auth::static_key_authorizer> _front_end;
     region_service _region;
+    local_network_store _network;
+    vpc_service _vpc;
     ec2_http_handler<kythira::ec2::front_end<aws_auth::static_key_authorizer>> _handler;
 };
 
