@@ -11,6 +11,11 @@ a counter below its acknowledged count lost a write; one above its sent
 count was written by someone else. Errors are counted apart while
 /tmp/fault exists (the test kills a gateway inside that window) and
 outside it, where none is allowed.
+
+Everything it prints also goes to /tmp/py.log, which the test reads with
+`exec cat`: under rootless Podman the container log goes through
+journald, whose rate limit drops lines when the Kythira nodes log fast,
+and lost the first-error lines (and could lose the RESULT line).
 """
 
 import os
@@ -41,6 +46,22 @@ def _counting_send_command(self, *args, **kwargs):
 redis.connection.AbstractConnection.send_command = _counting_send_command
 
 
+def say(line):
+    """Prints `line` and appends it to /tmp/py.log (see the docstring)."""
+    print(line, flush=True)
+    with open("/tmp/py.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def phase():
+    """The scenario step the test is in (it writes /tmp/phase), for errors."""
+    try:
+        with open("/tmp/phase", encoding="utf-8") as f:
+            return f.read().strip() or "-"
+    except OSError:
+        return "-"
+
+
 def main():
     seeds = [s.rsplit(":", 1) for s in os.environ["KYTHIRA_CM_SEEDS"].split(",")]
     nodes = [ClusterNode(h, int(p)) for h, p in seeds]
@@ -67,7 +88,7 @@ def main():
                 socket_connect_timeout=5,
             )
         except Exception as e:  # noqa: BLE001 - the cluster may not be up yet
-            print(f"py: waiting for the cluster: {e}", flush=True)
+            say(f"py: waiting for the cluster: {e}")
             time.sleep(1)
     acked = [0] * COUNTERS
     steady = {}
@@ -75,7 +96,7 @@ def main():
     client_bug = {}
     ops = 0
     i = 0
-    print("py: writing", flush=True)
+    say("py: writing")
     while not os.path.exists("/tmp/stop"):
         key = f"py:{i}"
         try:
@@ -92,7 +113,7 @@ def main():
                 # Resharding into an empty Redis primary trips the same.
                 bucket = client_bug
             if name not in bucket:
-                print(f"py: {time.strftime('%H:%M:%S')} {name}: {e}", flush=True)
+                say(f"py: {time.strftime('%H:%M:%S')} [{phase()}] {name}: {e}")
             bucket[name] = bucket.get(name, 0) + 1
             time.sleep(0.05)
         i = (i + 1) % COUNTERS
@@ -104,20 +125,19 @@ def main():
                 break
             except Exception as e:  # noqa: BLE001
                 if attempt == 19:
-                    print(f"py: read-back failed: {e}", flush=True)
+                    say(f"py: read-back failed: {e}")
                     return 1
                 time.sleep(0.5)
         if v < acked[n]:
             lost += 1
-            print(f"py: py:{n} = {v} < {acked[n]} acknowledged", flush=True)
+            say(f"py: py:{n} = {v} < {acked[n]} acknowledged")
         elif v > SENT.get(f"py:{n}", 0):
             over += 1
-            print(f"py: py:{n} = {v} > {SENT.get(f'py:{n}', 0)} sent", flush=True)
-    print(
+            say(f"py: py:{n} = {v} > {SENT.get(f'py:{n}', 0)} sent")
+    say(
         f"RESULT py ops={ops} lost={lost} over={over} "
         f"steady_errors={sum(steady.values())} fault_errors={sum(faulted.values())} "
-        f"steady={steady} fault={faulted} client_bug={client_bug}",
-        flush=True,
+        f"steady={steady} fault={faulted} client_bug={client_bug}"
     )
     return 0
 
