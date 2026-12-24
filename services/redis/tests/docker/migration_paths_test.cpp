@@ -397,19 +397,33 @@ struct stack_fixture {
     stack _s;
 };
 
+/// One absolute deadline, six hours out, for every seeded expiry in this
+/// run. Two references seeded with the same names then hold the same
+/// deadlines too, not ones a second or so apart (each seed is its own
+/// docker exec), so a key reads the same whichever of them a job copied
+/// it from last.
+auto seed_deadline_ms() -> std::int64_t {
+    static const std::int64_t at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count() +
+                                   21600000;
+    return at;
+}
+
 /// The dataset, as a script piped into `redis-cli --pipe` (`-c` for a
 /// cluster): `n` strings (every fifth with a deadline six hours out),
 /// n/10 each of hashes (one over the listpack threshold), sets and
 /// lists, and, unless `cluster`, ten keys in database 3.
 auto seed_script(int n, bool cluster) -> std::string {
+    const auto at = std::to_string(seed_deadline_ms());
     std::ostringstream s;
     s << "{ i=0; while [ $i -lt " << n << " ]; do "
-      << "if [ $((i % 5)) -eq 0 ]; then echo \"SET s:$i v$i PX 21600000\"; "
+      << "if [ $((i % 5)) -eq 0 ]; then echo \"SET s:$i v$i PXAT " << at << "\"; "
       << "else echo \"SET s:$i v$i\"; fi; i=$((i+1)); done; "
       << "i=0; while [ $i -lt " << n / 10 << " ]; do "
       << "echo \"HSET h:$i a $i b x$i\"; echo \"SADD t:$i m1 m2 $i\"; "
       << "echo \"RPUSH l:$i one two $i\"; i=$((i+1)); done; "
-      << "echo \"PEXPIRE h:1 21600000\"; "
+      << "echo \"PEXPIREAT h:1 " << at << "\"; "
       << "f=0; printf 'HSET h:big'; while [ $f -lt 600 ]; do printf ' f%d %d' $f $f; "
       << "f=$((f+1)); done; echo; } ";
     if (cluster) {
@@ -862,8 +876,10 @@ BOOST_AUTO_TEST_CASE(a_worker_and_a_data_node_die_mid_job, *boost::unit_test::ti
                                                        << s.logs());
     const auto owner = field(c, "lease-owner");
     BOOST_TEST_MESSAGE("the copy finished on " << (owner ? owner->_text : "?"));
-    // Both datasets hold the same names: the copy replaced what the
-    // import wrote, so Kythira now matches Valkey.
+    // Both datasets hold the same names, values and expiry deadlines
+    // (seed_deadline_ms), so Kythira matches Valkey whichever job wrote
+    // a key last: after the kill, the import can land a key after the
+    // copy did.
     auto v = s.verify({"valkey:6379"});
     BOOST_CHECK_MESSAGE(stack::clean(v), "after the faults:" << refusals(v));
 }
