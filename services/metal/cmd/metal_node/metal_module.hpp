@@ -71,10 +71,28 @@
 ///                                   boot-snapshot.sealed in the data
 ///                                   directory [none: no last copy]
 ///   KYTHIRA_METAL_IMAGE_DIR         images as <sha256>.efi [<data>/images]
+///   KYTHIRA_METAL_IMAGE_S3_ENDPOINT S3 (https://host:port, path-style) the
+///                                   boot node fetches images from into
+///                                   the image directory, kept once their
+///                                   digest matches [none: the directory
+///                                   alone]
+///   KYTHIRA_METAL_IMAGE_S3_REGION   its SigV4 region [us-east-1]
+///   KYTHIRA_METAL_IMAGE_S3_KEY_FILE "<access key id> <secret>" of the boot
+///                                   node's S3 identity (required with S3)
+///   KYTHIRA_METAL_IMAGE_S3_CA       the CA S3's certificate chains to [the
+///                                   node's]
+///   KYTHIRA_METAL_IMAGE_S3_MAX_BYTES  the largest image fetched [1 GiB]
 ///   KYTHIRA_METAL_IPXE_BINARY       the iPXE binary UEFI HTTP Boot fetches
 ///                                   [none]
 ///   KYTHIRA_METAL_BOOT_REFRESH_MS   how often a boot node takes its
 ///                                   snapshot [2000]
+///   KYTHIRA_METAL_DNSMASQ           the dnsmasq binary the boot node runs
+///                                   for proxyDHCP and TFTP, with
+///                                   <data>/dnsmasq.conf and <data>/tftp
+///                                   [none: no dnsmasq]
+///   KYTHIRA_METAL_DNSMASQ_SUBNET    the LAN's IPv4 network address
+///                                   (required with dnsmasq)
+///   KYTHIRA_METAL_DNSMASQ_INTERFACE the LAN interface [every interface]
 /// and the Raft tuning module_tuning() maps under KYTHIRA_METAL_ in
 /// kythira_node (the bare KYTHIRA_* names in metal_node).
 ///
@@ -83,10 +101,12 @@
 
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
+#include <kythira/metal/dnsmasq_child.hpp>
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/metal_raft.hpp>
 #include <kythira/metal/metal_roles.hpp>
+#include <kythira/metal/s3_image_fetch.hpp>
 #include <kythira/metal/service_link.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/workflow.hpp>
@@ -112,6 +132,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -174,6 +195,12 @@ struct metal_settings {
     std::filesystem::path image_dir;
     std::string ipxe_binary;
     std::chrono::milliseconds boot_refresh{2000};
+    /// The boot node's dnsmasq; no binary, none.
+    m::dnsmasq_child::settings dnsmasq;
+    /// Where images come from on a miss; no endpoint, the directory alone.
+    m::s3_image_source image_s3;
+    std::string image_s3_ca;
+    std::uint64_t image_s3_max_bytes = std::uint64_t{1} << 30U;
 
     [[nodiscard]] auto has(m::role r) const -> bool { return roles.has(r); }
     /// A boot node with no registry of its own.
@@ -265,6 +292,36 @@ namespace module_detail {
     return std::move(*key);
 }
 
+/// A positive whole number.
+[[nodiscard]] inline auto count(const std::string& name, const std::string& text) -> std::uint64_t {
+    std::uint64_t n = 0;
+    std::size_t used = 0;
+    try {
+        n = std::stoull(text, &used);
+    } catch (const std::exception&) {
+        used = 0;
+    }
+    if (used == 0 || used != text.size() || n == 0 || text.front() == '-') {
+        throw std::invalid_argument(name + ": expected a positive number, got '" + text + "'");
+    }
+    return n;
+}
+
+/// The boot node's S3 identity: "<access key id> <secret>" (any
+/// whitespace between, a trailing newline allowed).
+inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> void {
+    if (path.empty()) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_IMAGE_S3_KEY_FILE is required: the boot node signs its S3 requests");
+    }
+    std::istringstream in(read_file(path, "KYTHIRA_METAL_IMAGE_S3_KEY_FILE"));
+    std::string extra;
+    if (!(in >> into.access_key_id >> into.secret_access_key) || (in >> extra)) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_IMAGE_S3_KEY_FILE: expected \"<access key id> <secret>\"");
+    }
+}
+
 [[nodiscard]] inline auto parse_level(const std::string& text) -> kythira::log_level {
     using kythira::log_level;
     for (const auto& [name, level] :
@@ -329,6 +386,21 @@ namespace module_detail {
     if (auto v = env("KYTHIRA_METAL_BOOT_REFRESH_MS")) {
         s.boot_refresh = md::millis("KYTHIRA_METAL_BOOT_REFRESH_MS", *v, 100);
     }
+    s.image_s3.endpoint = get("KYTHIRA_METAL_IMAGE_S3_ENDPOINT");
+    s.image_s3.region = env("KYTHIRA_METAL_IMAGE_S3_REGION").value_or(s.image_s3.region);
+    s.image_s3_ca = env("KYTHIRA_METAL_IMAGE_S3_CA").value_or(node.tls_ca);
+    if (auto v = env("KYTHIRA_METAL_IMAGE_S3_MAX_BYTES")) {
+        s.image_s3_max_bytes = md::count("KYTHIRA_METAL_IMAGE_S3_MAX_BYTES", *v);
+    }
+    if (!s.image_s3.endpoint.empty()) {
+        md::s3_key_file(get("KYTHIRA_METAL_IMAGE_S3_KEY_FILE"), s.image_s3);
+    }
+    s.dnsmasq.binary = get("KYTHIRA_METAL_DNSMASQ");
+    s.dnsmasq.lan.proxy_subnet = get("KYTHIRA_METAL_DNSMASQ_SUBNET");
+    s.dnsmasq.lan.interface = get("KYTHIRA_METAL_DNSMASQ_INTERFACE");
+    s.dnsmasq.lan.tftp_root = (s.data_dir / "tftp").string();
+    s.dnsmasq.conf_file = s.data_dir / "dnsmasq.conf";
+    s.dnsmasq.ipxe_binary = s.ipxe_binary;
     if (!s.plaintext) {
         s.tls_cert = env("KYTHIRA_METAL_TLS_CERT").value_or(node.tls_cert);
         s.tls_key = env("KYTHIRA_METAL_TLS_KEY").value_or(node.tls_key);
@@ -444,6 +516,34 @@ namespace module_detail {
     }
     if (s.boot_port && !s.has(m::boot_role)) {
         throw std::invalid_argument("KYTHIRA_METAL_BOOT_PORT: only a boot node serves it");
+    }
+    if (!s.image_s3.endpoint.empty()) {
+        const bool https = s.image_s3.endpoint.starts_with("https://");
+        if (!s.boot_port) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_IMAGE_S3_ENDPOINT: only a boot node serving the boot surface "
+                "fetches images");
+        }
+        if (!m::s3_endpoint_host(s.image_s3.endpoint) ||
+            (!https && !(s.plaintext && s.image_s3.endpoint.starts_with("http://")))) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_IMAGE_S3_ENDPOINT: expected https://host[:port] (http:// only "
+                "with --insecure-plaintext)");
+        }
+        if (https && s.image_s3_ca.empty()) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_IMAGE_S3_CA (or the node's CA) is required to verify S3");
+        }
+    }
+    if (!s.dnsmasq.binary.empty()) {
+        if (!s.boot_port) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_DNSMASQ: only a boot node serving the boot surface "
+                "(KYTHIRA_METAL_BOOT_PORT, or apart from data) runs dnsmasq");
+        }
+        if (auto e = m::dnsmasq_child::fault(s.dnsmasq)) {
+            throw std::invalid_argument("KYTHIRA_METAL_DNSMASQ: " + *e);
+        }
     }
     if (s.has(m::front_end_role) != s.has(m::gateway_role)) {
         throw std::invalid_argument(
@@ -667,6 +767,9 @@ public:
         _started = false;
         drain();
         stop_worker();
+        if (_dnsmasq) {
+            _dnsmasq->stop();
+        }
         _driving.store(false, std::memory_order_release);
         if (_driver.joinable()) {
             _driver.join();
@@ -726,6 +829,11 @@ public:
         return _boot_listener ? _boot_listener->port() : 0;
     }
     /// The boot surface, on a boot node.
+    /// Where the boot surface finds images (the S3 image cache, or the
+    /// directory alone).
+    [[nodiscard]] auto images() -> m::image_store* { return _images.get(); }
+    /// The boot node's dnsmasq, when it runs one.
+    [[nodiscard]] auto dnsmasq() -> m::dnsmasq_child* { return _dnsmasq.get(); }
     [[nodiscard]] auto boot_server() -> m::boot_server* { return _boot_server.get(); }
 
 private:
@@ -771,7 +879,23 @@ private:
         }
         std::error_code ec;
         std::filesystem::create_directories(_settings.image_dir, ec);
-        _images = std::make_unique<m::directory_image_store>(_settings.image_dir);
+        if (_settings.image_s3.endpoint.empty()) {
+            _images = std::make_unique<m::directory_image_store>(_settings.image_dir);
+        } else {
+            kythira::mtls::client_config cc;
+            cc.ca_path = _settings.image_s3_ca;
+            cc.client_certificate = false;
+            cc.plaintext = _settings.image_s3.endpoint.starts_with("http://");
+            cc.max_body_bytes = _settings.image_s3_max_bytes;
+            cc.timeout = std::chrono::minutes(10);
+            cc.pooled_per_endpoint = 1;
+            _image_client = std::make_unique<kythira::mtls::client>(cc);
+            _images = std::make_unique<m::s3_image_cache>(
+                _settings.image_dir, m::make_s3_fetch(_settings.image_s3, *_image_client));
+        }
+        if (!_settings.dnsmasq.binary.empty()) {
+            _dnsmasq = std::make_unique<m::dnsmasq_child>(_settings.dnsmasq, bc);
+        }
         _boot_server = std::make_unique<m::boot_server>(std::move(bc), uplink, *_images);
         if (!_settings.boot_cache_key_file.empty()) {
             _boot_cache = std::make_unique<m::boot_snapshot_cache>(
@@ -804,6 +928,18 @@ private:
             const auto snap = _boot_server->current();
             if (snap && snap->applied != _saved_applied && _boot_cache->save(*snap)) {
                 _saved_applied = snap->applied;
+            }
+        }
+        if (_dnsmasq) {
+            // The last copy counts: dnsmasq serves while the data layer is
+            // away, as the boot surface does.
+            const auto snap = _boot_server->current();
+            _dnsmasq->pass(snap.get(), now);
+            if (_dnsmasq->last_error() != _dnsmasq_error) {
+                _dnsmasq_error = _dnsmasq->last_error();
+                if (!_dnsmasq_error.empty()) {
+                    std::cerr << "metal: boot: dnsmasq: " << _dnsmasq_error << std::endl;
+                }
             }
         }
         if (_settings.apart() && _agent) {
@@ -1110,10 +1246,13 @@ private:
     std::size_t _uplink_at = 0;
     std::unique_ptr<m::remote_uplink> _remote_uplink;
     std::unique_ptr<m::local_uplink> _local_uplink;
-    std::unique_ptr<m::directory_image_store> _images;
+    std::unique_ptr<kythira::mtls::client> _image_client;
+    std::unique_ptr<m::image_store> _images;
     std::unique_ptr<m::boot_server> _boot_server;
     std::unique_ptr<m::boot_snapshot_cache> _boot_cache;
     std::uint64_t _saved_applied = 0;
+    std::unique_ptr<m::dnsmasq_child> _dnsmasq;
+    std::string _dnsmasq_error;
     std::unique_ptr<kythira::https::server> _boot_listener;
     bool _raft_running = false;
     std::atomic<bool> _driving{false};

@@ -210,13 +210,35 @@ is one PR unless noted.
     layer down serving its sealed copy
   - _Requirements: 4.5, 14.5, 15.2_
 
-- [ ] 5b-2b. The boot node's children and its container case
-  - dnsmasq as a supervised child with the generated configuration; the
-    S3 image cache (`s3_image_cache`) behind the boot surface in place of
-    the image directory; a boot-only `metal_node` in the container
-    scenario, its power steps over the uplink; boot node handover between
-    two boot nodes is task 14
+- [x] 5b-2b. The boot node's children
+  - As built: `supervised_child` (supervised_child.hpp) runs a program
+    from an argument vector (no shell), restarts it after it exits with a
+    delay that doubles to 30 s and resets once it has run a minute, stops
+    it with SIGTERM then SIGKILL, and asks the kernel to SIGTERM it if the
+    boot node dies. `dnsmasq_child` (dnsmasq_child.hpp) writes
+    `dnsmasq_config` of the current snapshot (the last copy included) to
+    `<data>/dnsmasq.conf`, copies the iPXE binary into `<data>/tftp`, and
+    restarts dnsmasq only when what it reads changes, since dnsmasq reads
+    its configuration only at start (`KYTHIRA_METAL_DNSMASQ`, `_SUBNET`,
+    `_INTERFACE`). The S3 image cache sits behind the boot surface when
+    `KYTHIRA_METAL_IMAGE_S3_ENDPOINT` is set: a path-style GET signed with
+    SigV4 as the boot node's S3 identity (`KYTHIRA_METAL_IMAGE_S3_KEY_FILE`,
+    s3_image_fetch.hpp), kept only once its digest matches the record.
+    Tests: the supervisor and dnsmasq with a stand-in binary
+    (metal_boot_children_test), the signature checked by the S3 verifier
+    (metal_boot_uplink_test), and in metal_module_test the boot node apart
+    with dnsmasq running, restarted per changed configuration and serving
+    its last copy, and a role image fetched from a stand-in S3 that checks
+    each signature. The generated configuration passes `dnsmasq --test`
+    (2.91) and runs a proxyDHCP and TFTP service
   - _Requirements: 4.4, 15.2, 15.3_
+
+- [ ] 5b-2c. The boot node in the container scenario
+  - A boot-only `metal_node` in the container scenario (Docker and
+    rootless Podman), with certificates made at the scenario's start for
+    the uplink's mutual TLS, its power steps over the uplink and its
+    dnsmasq running; boot node handover between two boot nodes is task 14
+  - _Requirements: 4.5, 15.2_
 
 - [ ] 6. iPXE build and discovery image
   - iPXE `snponly.efi` with embedded CA and script, built reproducibly;

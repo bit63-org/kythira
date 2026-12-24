@@ -36,6 +36,8 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <atomic>
+#include <csignal>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -77,6 +79,7 @@ namespace sn = kythira::service_node;
 namespace m = kythira::metal;
 namespace http = boost::beast::http;
 namespace json = boost::json;
+namespace sigv4 = kythira::sigv4;
 
 using host_type = sn::kythira_node_host;
 using module_type = kythira::metal_node::metal_module<host_type>;
@@ -234,6 +237,15 @@ private:
         };
     }
 };
+
+auto sha256_hex(std::string_view data) -> std::string {
+    return sigv4::detail::sha256_hex(data);
+}
+
+auto read_text(const std::filesystem::path& p) -> std::string {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
 
 auto base_env(const temp_dir& dir, const std::string& id, std::uint16_t raft_port,
               std::uint16_t api_port) -> env_map {
@@ -458,6 +470,43 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     simulated_without_boot["KYTHIRA_METAL_ROLES"] = "gateway,front_end,data";
     BOOST_TEST(refused(simulated_without_boot).find("boot role") != std::string::npos);
 
+    // dnsmasq runs only beside the boot surface, with a subnet and iPXE.
+    auto dnsmasq_no_surface = env;
+    dnsmasq_no_surface["KYTHIRA_METAL_DNSMASQ"] = "/usr/sbin/dnsmasq";
+    BOOST_TEST(refused(dnsmasq_no_surface).find("boot surface") != std::string::npos);
+    auto dnsmasq_no_subnet = dnsmasq_no_surface;
+    dnsmasq_no_subnet["KYTHIRA_METAL_BOOT_PORT"] = std::to_string(port);
+    BOOST_TEST(refused(dnsmasq_no_subnet).find("proxy subnet") != std::string::npos);
+    auto dnsmasq_no_ipxe = dnsmasq_no_subnet;
+    dnsmasq_no_ipxe["KYTHIRA_METAL_DNSMASQ_SUBNET"] = "10.0.0.0";
+    BOOST_TEST(refused(dnsmasq_no_ipxe).find("iPXE") != std::string::npos);
+    dnsmasq_no_ipxe["KYTHIRA_METAL_IPXE_BINARY"] = "/opt/ipxe/snponly.efi";
+    BOOST_TEST(refused(dnsmasq_no_ipxe).empty());
+
+    // S3 images: only beside the boot surface, signed, over HTTPS unless
+    // the node runs in the clear.
+    auto s3_no_surface = env;
+    s3_no_surface["KYTHIRA_METAL_IMAGE_S3_ENDPOINT"] = "https://s3.lan:9000";
+    BOOST_TEST(refused(s3_no_surface).find("KYTHIRA_METAL_IMAGE_S3_KEY_FILE") != std::string::npos);
+    {
+        std::ofstream out(dir.path / "s3.key");
+        out << "AKID secret\n";
+    }
+    s3_no_surface["KYTHIRA_METAL_IMAGE_S3_KEY_FILE"] = (dir.path / "s3.key").string();
+    BOOST_TEST(refused(s3_no_surface).find("boot surface") != std::string::npos);
+    auto s3_bad_url = s3_no_surface;
+    s3_bad_url["KYTHIRA_METAL_BOOT_PORT"] = std::to_string(port);
+    s3_bad_url["KYTHIRA_METAL_IMAGE_S3_ENDPOINT"] = "s3.lan:9000";
+    BOOST_TEST(refused(s3_bad_url).find("expected https://") != std::string::npos);
+    s3_bad_url["KYTHIRA_METAL_IMAGE_S3_ENDPOINT"] = "http://s3.lan:9000";
+    BOOST_TEST(refused(s3_bad_url).empty());  // the node runs in the clear
+    {
+        std::ofstream out(dir.path / "s3-bad.key");
+        out << "AKID-only\n";
+    }
+    s3_bad_url["KYTHIRA_METAL_IMAGE_S3_KEY_FILE"] = (dir.path / "s3-bad.key").string();
+    BOOST_TEST(refused(s3_bad_url).find("<access key id> <secret>") != std::string::npos);
+
     auto bad_interval = env;
     bad_interval["KYTHIRA_METAL_WORKFLOW_INTERVAL_MS"] = "fast";
     BOOST_TEST(refused(bad_interval).find("KYTHIRA_METAL_WORKFLOW_INTERVAL_MS") !=
@@ -545,6 +594,68 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     boot_env["KYTHIRA_METAL_BOOT_PORT"] = std::to_string(boot_port);
     boot_env["KYTHIRA_METAL_BOOT_CACHE_KEY_FILE"] = (dir.path / "cache.key").string();
     boot_env["KYTHIRA_METAL_BOOT_REFRESH_MS"] = "100";
+    // Its dnsmasq: a stand-in that records each start and waits.
+    const auto fake_dnsmasq = dir.path / "dnsmasq";
+    const auto dnsmasq_starts = dir.path / "dnsmasq-starts";
+    {
+        std::ofstream out(fake_dnsmasq);
+        out << "#!/bin/sh\necho \"$@\" >> " << dnsmasq_starts.string() << "\nexec sleep 60\n";
+    }
+    std::filesystem::permissions(fake_dnsmasq, std::filesystem::perms::owner_all);
+    {
+        std::ofstream out(dir.path / "snponly.efi", std::ios::binary);
+        out << "ipxe";
+    }
+    // Its images come from S3: a stand-in that checks each request's
+    // SigV4 signature and serves one object.
+    const std::string image_bytes = "a khold role image";
+    std::atomic<int> s3_gets{0};
+    std::atomic<int> s3_bad{0};
+    kythira::https::server_config s3c;
+    s3c.bind_address = "127.0.0.1";
+    s3c.insecure_plaintext = true;
+    kythira::https::server s3(
+        s3c,
+        [&](const kythira::https::request& req, const kythira::https::request_context&) {
+            ++s3_gets;
+            std::vector<std::pair<std::string, std::string>> headers;
+            for (const auto& f : req.base()) {
+                headers.emplace_back(std::string(f.name_string()), std::string(f.value()));
+            }
+            sigv4::service_rules rules;
+            rules.service = "s3";
+            rules.s3_path_rules = true;
+            rules.protocol = sigv4::error_protocol::s3;
+            const std::string target(req.target());
+            const auto parsed = sigv4::parse(
+                sigv4::request{"GET", target, "", headers, std::nullopt}, rules,
+                std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+            const bool ok =
+                parsed && parsed->access_key_id == "AKIDBOOT" &&
+                sigv4::verify(*parsed, sigv4::derive_signing_key("boot-secret", parsed->scope));
+            kythira::https::response res{http::status::ok, req.version()};
+            if (!ok) {
+                ++s3_bad;
+                res.result(http::status::forbidden);
+            } else if (target != "/images/khold/khold-1.efi") {
+                res.result(http::status::not_found);
+            } else {
+                res.body() = image_bytes;
+            }
+            res.prepare_payload();
+            return res;
+        },
+        [](bool, std::string_view) {});
+    s3.start();
+    {
+        std::ofstream out(dir.path / "s3.key");
+        out << "AKIDBOOT boot-secret\n";
+    }
+    boot_env["KYTHIRA_METAL_IMAGE_S3_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(s3.port());
+    boot_env["KYTHIRA_METAL_IMAGE_S3_KEY_FILE"] = (dir.path / "s3.key").string();
+    boot_env["KYTHIRA_METAL_DNSMASQ"] = fake_dnsmasq.string();
+    boot_env["KYTHIRA_METAL_DNSMASQ_SUBNET"] = "127.0.0.0";
+    boot_env["KYTHIRA_METAL_IPXE_BINARY"] = (dir.path / "snponly.efi").string();
 
     auto data = std::make_unique<node>(data_env);
     auto boot = std::make_unique<node>(boot_env);
@@ -563,7 +674,7 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
               {"Role", "khold"},
               {"S3Bucket", "images"},
               {"S3Key", "khold/khold-1.efi"},
-              {"Digest", std::string(64, 'b')},
+              {"Digest", sha256_hex(image_bytes)},
               {"Pcr11", std::string(64, 'c')}});
     BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
     r = call(api, "RegisterHost",
@@ -579,8 +690,10 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
 
     // The hosts' side: each power step the boot node finishes is a network
-    // boot of the machine, played against the data layer's registry. The
-    // boot node's own fleet is only read once it has stopped.
+    // boot of the machine, which a simulated environment with a fleet of
+    // its own plays against the data layer's registry (it plays a powered
+    // step's boot it never saw itself). The boot node's own fleet is only
+    // read once no power step is left.
     m::simulated_fleet machines;
     m::simulated_environment hosts(machines, data->module().registry());
     std::set<std::uint64_t> booted_seqs;
@@ -593,11 +706,8 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
                 h = *p;
             }
         });
-        if (h && m::needs_power(h->step.kind) && h->step.powered &&
-            booted_seqs.insert(h->step.seq).second) {
-            auto& mach = machines.add(id);
-            mach.power = m::power_state::on;
-            ++mach.network_boots;
+        if (h && m::needs_power(h->step.kind) && h->step.powered) {
+            booted_seqs.insert(h->step.seq);
         }
         (void)hosts.tick(std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch())
@@ -630,7 +740,41 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     BOOST_TEST_REQUIRE(fleet != nullptr);
     BOOST_TEST_REQUIRE(fleet->machine(id) != nullptr);
     BOOST_TEST(fleet->machine(id)->power_actions == booted_seqs.size());
+
+    // dnsmasq runs with the host's MAC tagged as this boot node's, started
+    // once per configuration that changed what it serves.
+    auto* dnsmasq = boot->module().dnsmasq();
+    BOOST_TEST_REQUIRE(dnsmasq != nullptr);
+    BOOST_TEST(dnsmasq->child().running());
+    BOOST_TEST(dnsmasq->written().find("dhcp-host=02:00:00:00:05:01,set:mine\n") !=
+               std::string::npos);
+    BOOST_TEST(dnsmasq->child().starts() == dnsmasq->writes());
+    BOOST_TEST(dnsmasq->last_error().empty(), dnsmasq->last_error());
+    const auto dnsmasq_pid = dnsmasq->child().pid();
+
+    // The role image: fetched from S3 on the first miss with a signature
+    // S3 accepts, kept by digest, and served from the cache after that.
+    auto* images = boot->module().images();
+    BOOST_TEST_REQUIRE(images != nullptr);
+    m::boot_image_ref ref{.image_id = 1,
+                          .name = "khold-1",
+                          .s3_bucket = "images",
+                          .s3_key = "khold/khold-1.efi",
+                          .digest = *m::api_detail::unhex(sha256_hex(image_bytes))};
+    const auto gets_before = s3_gets.load();
+    const auto cached = images->find(ref);
+    BOOST_TEST_REQUIRE(cached.has_value());
+    BOOST_TEST(read_text(*cached) == image_bytes);
+    BOOST_TEST(images->find(ref).has_value());
+    BOOST_TEST(s3_gets.load() - gets_before <= 1);
+    BOOST_TEST(s3_bad.load() == 0);
+    // An object whose bytes are not the record's is never kept.
+    auto wrong = ref;
+    wrong.digest = m::bytes(32, 7);
+    BOOST_TEST(!images->find(wrong).has_value());
     boot->stop();
+    BOOST_TEST(::kill(dnsmasq_pid, 0) == -1);  // stopped with the node
+    s3.stop();
 
     // The data layer goes away; a boot node started now serves its last
     // copy, sealed on disk, and changes nothing.
@@ -642,6 +786,11 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     BOOST_TEST(copy->hosts.size() == 1U);
     BOOST_TEST(boot_get(boot_port, "/v1/boot?mac=02:00:00:00:05:01").first == 200U);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // dnsmasq serves the last copy too.
+    BOOST_TEST_REQUIRE(boot->module().dnsmasq() != nullptr);
+    BOOST_TEST(boot->module().dnsmasq()->child().running());
+    BOOST_TEST(boot->module().dnsmasq()->written().find("02:00:00:00:05:01,set:mine") !=
+               std::string::npos);
     BOOST_TEST(!boot->module().boot_server()->connected());
     BOOST_TEST(boot->module().boot_server()->current()->applied == copy->applied);
     boot->stop();

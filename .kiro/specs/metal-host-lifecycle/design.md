@@ -219,6 +219,20 @@ naming the leader's uplink. The boot node seals each new snapshot to disk
 as its last copy and serves it from start until the uplink answers again
 (Requirement 14.5).
 
+As built (task 5b-2b), the boot node runs dnsmasq as a supervised child:
+the configuration is rewritten from each snapshot (the last copy too, so
+proxyDHCP keeps answering while the data layer is away), and dnsmasq is
+restarted only when the configuration's body changes, because dnsmasq
+reads it only at start; a new registry entry that changes nothing dnsmasq
+reads leaves it running. A child that exits is started again after a
+delay that doubles up to 30 seconds, and the kernel stops it if the boot
+node dies. With an S3 endpoint the boot surface's images come from the S3
+image cache: each miss is a SigV4-signed GET as the boot node's own S3
+identity, and the bytes are kept only once their SHA-256 matches the
+image record, so S3 authenticates the boot node and the digest
+authenticates the image. The fetch holds an image in memory (1 GiB at
+most by default); a streamed fetch can replace it if role images grow.
+
 ### Enrollment
 
 ```
