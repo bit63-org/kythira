@@ -233,12 +233,25 @@ is one PR unless noted.
     (2.91) and runs a proxyDHCP and TFTP service
   - _Requirements: 4.4, 15.2, 15.3_
 
-- [ ] 5b-2c. The boot node in the container scenario
-  - A boot-only `metal_node` in the container scenario (Docker and
-    rootless Podman), with certificates made at the scenario's start for
-    the uplink's mutual TLS, its power steps over the uplink and its
-    dnsmasq running; boot node handover between two boot nodes is task 14
-  - _Requirements: 4.5, 15.2_
+- [x] 5b-2c. The boot node in the container scenario
+  - As built: services/metal/tests/docker/compose-boot.yml runs three data
+    members (gateway, front end, data; the uplink on 8472) and `boot-1`
+    with `KYTHIRA_METAL_ROLES=boot`, dnsmasq and a sealed last copy. The
+    scenario makes a throwaway PKI with the openssl command line before
+    `up` (certificates named by service name) and registers the boot
+    node's key fingerprint. Simulated hosts on a data member without the
+    boot role now run the hosts' side alone, playing each powered step's
+    boot that a boot node apart powered. The case brings two hosts to
+    service through a data member killed on the way, checks dnsmasq runs
+    with both MACs tagged, then stops the whole data layer and restarts
+    the boot node, which serves its last copy and runs dnsmasq from it.
+    The node image carries dnsmasq-base; `boot-1` alone gets NET_ADMIN and
+    NET_RAW, which dnsmasq requires for any DHCP (proxy included; Podman,
+    unlike Docker, leaves NET_RAW out by default) and rootless Podman
+    grants in the container's own network namespace. The module
+    logs a dnsmasq exit it did not ask for. Boot node handover between two
+    boot nodes is task 14
+  - _Requirements: 4.4, 4.5, 14.5, 15.2_
 
 - [ ] 6. iPXE build and discovery image
   - iPXE `snponly.efi` with embedded CA and script, built reproducibly;

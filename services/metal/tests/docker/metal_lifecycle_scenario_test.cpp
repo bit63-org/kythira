@@ -21,6 +21,13 @@
 // A second case (task 20) moves a bare-metal khold host and a bare-metal
 // S3 host each to a vm_host whose service VM owns their drives and back,
 // with a member killed on each leg.
+//
+// A third case (task 5b-2c) runs compose-boot.yml beside it: a boot node
+// apart from the data layer (KYTHIRA_METAL_ROLES=boot, no Raft group)
+// drives its hosts' power steps over the mutual-TLS boot uplink, through a
+// data member killed on the way, runs dnsmasq from the configuration it
+// writes, and starts again from its sealed last copy with the whole data
+// layer stopped.
 
 #define BOOST_TEST_MODULE metal_lifecycle_scenario_test
 #include <boost/test/results_collector.hpp>
@@ -47,12 +54,21 @@ namespace json = boost::json;
 
 namespace {
 
+/// compose.yml, or a file beside it (compose-boot.yml) while a case runs
+/// one.
+std::string g_compose_name;
+
 std::string compose_file() {
     const char* env = std::getenv("KYTHIRA_METAL_COMPOSE_FILE");
-    if ((env != nullptr) && (*env != 0)) {
-        return env;
+    std::string base = ((env != nullptr) && (*env != 0))
+                           ? std::string(env)
+                           : std::string("services/metal/tests/docker/compose.yml");
+    if (g_compose_name.empty()) {
+        return base;
     }
-    return "services/metal/tests/docker/compose.yml";
+    const auto slash = base.rfind('/');
+    return (slash == std::string::npos ? std::string() : base.substr(0, slash + 1)) +
+           g_compose_name;
 }
 
 std::vector<std::string> compose_cmd(std::initializer_list<std::string> args) {
@@ -63,7 +79,7 @@ std::vector<std::string> compose_cmd(std::initializer_list<std::string> args) {
 }
 
 std::string service(int n) {
-    return "metal-" + std::to_string(n);
+    return n == 11 ? std::string("boot-1") : "metal-" + std::to_string(n);
 }
 
 std::string run_checked(const std::vector<std::string>& cmd) {
@@ -326,4 +342,150 @@ BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
         BOOST_TEST_MESSAGE(svc << ": and back");
         move(hosts[svc], svc, "linux", {}, 3);
     }
+}
+
+namespace {
+
+/// A throwaway PKI for compose-boot.yml, made with the openssl command
+/// line in a fresh directory: a CA; a certificate per service, named by
+/// its service name; the last-copy key; a stand-in iPXE binary; and the
+/// boot node's key fingerprint as PutBootNode takes it.
+struct boot_pki {
+    std::string dir;
+    boot_pki() {
+        char tmpl[] = "/tmp/kythira-metal-boot-pki-XXXXXX";
+        const char* made = ::mkdtemp(tmpl);
+        BOOST_TEST_REQUIRE(made != nullptr);
+        dir = made;
+        const std::string script =
+            "set -e; cd '" + dir +
+            "'; "
+            "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
+            "-keyout ca.key -out ca.pem -days 2 -subj /CN=metal-scenario-ca 2>/dev/null; "
+            "for n in metal-1 metal-2 metal-3 boot-1; do "
+            "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout $n.key "
+            "-out $n.csr -subj /CN=$n 2>/dev/null; "
+            "printf 'subjectAltName=DNS:%s\\nextendedKeyUsage=serverAuth,clientAuth\\n' $n "
+            "> $n.ext; "
+            "openssl x509 -req -in $n.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out $n.pem "
+            "-days 2 -extfile $n.ext 2>/dev/null; done; "
+            "openssl rand -hex 32 > cache.key; printf ipxe > snponly.efi; "
+            "openssl x509 -pubkey -noout -in boot-1.pem | openssl pkey -pubin -outform DER | "
+            "sha256sum | cut -d' ' -f1 > boot-1.fp; "
+            "chmod 755 .; chmod 644 *";
+        run_checked({"sh", "-c", script});
+        ::setenv("KYTHIRA_METAL_BOOT_PKI", dir.c_str(), 1);
+    }
+    ~boot_pki() {
+        os::try_exec(os::real_exec, {"rm", "-rf", dir});
+        ::unsetenv("KYTHIRA_METAL_BOOT_PKI");
+    }
+    boot_pki(const boot_pki&) = delete;
+    boot_pki& operator=(const boot_pki&) = delete;
+    boot_pki(boot_pki&&) = delete;
+    boot_pki& operator=(boot_pki&&) = delete;
+
+    [[nodiscard]] std::string fingerprint() const {
+        auto fp = run_checked({"cat", dir + "/boot-1.fp"});
+        while (!fp.empty() && (fp.back() == '\n' || fp.back() == '\r')) {
+            fp.pop_back();
+        }
+        return fp;
+    }
+};
+
+/// Runs compose-boot.yml for one case, then compose.yml again.
+struct boot_compose {
+    boot_compose() { g_compose_name = "compose-boot.yml"; }
+    ~boot_compose() { g_compose_name.clear(); }
+    boot_compose(const boot_compose&) = delete;
+    boot_compose& operator=(const boot_compose&) = delete;
+    boot_compose(boot_compose&&) = delete;
+    boot_compose& operator=(boot_compose&&) = delete;
+};
+
+/// A file in the boot node's container, or "" when it cannot be read.
+std::string boot_file(const std::string& path) {
+    const auto r = os::real_exec(compose_cmd({"exec", "-T", service(11), "cat", path}));
+    return r.code == 0 ? r.out : std::string();
+}
+
+/// Whether a process named `name` runs in the boot node's container.
+bool boot_runs(const std::string& name) {
+    const auto r = os::real_exec(
+        compose_cmd({"exec", "-T", service(11), "sh", "-c", "cat /proc/[0-9]*/comm"}));
+    return r.code == 0 && ("\n" + r.out).find("\n" + name + "\n") != std::string::npos;
+}
+
+}  // namespace
+
+// Task 5b-2c, Requirements 4.4, 4.5, 14.5 and 15.2.
+BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_hosts_over_the_uplink) {
+    boot_pki pki;
+    boot_compose boot_file_in_use;
+    stack_fixture stack;
+
+    call("put-boot-node", {{"BootNodeId", "bn-1"},
+                           {"CertificateFingerprint", pki.fingerprint()},
+                           {"Address", "boot-1:8471"},
+                           {"ClientToken", "apart-boot-node"}});
+    call("put-image", {{"Name", "khold-1"},
+                       {"Role", "khold"},
+                       {"S3Bucket", "images"},
+                       {"S3Key", "khold/khold-1.efi"},
+                       {"Digest", std::string(64, 'b')},
+                       {"Pcr11", std::string(64, 'c')},
+                       {"ClientToken", "apart-image"}});
+    std::vector<std::uint64_t> ids;
+    for (int machine = 7; machine <= 8; ++machine) {
+        ids.push_back(register_host(machine));
+    }
+    for (const auto id : ids) {
+        call("provision-host", {{"HostId", id}});
+    }
+    // A data member goes while the hosts boot: the boot node's uplink
+    // calls move to another member, following the leader's redirect.
+    kill_and_restart(1);
+    wait_for(ids, "in_service");
+
+    // dnsmasq runs from the configuration the boot node wrote, with both
+    // hosts' MACs tagged as its own.
+    std::string conf;
+    const auto end = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < end) {
+        conf = boot_file("/var/lib/metal/dnsmasq.conf");
+        if (conf.find("02:00:00:00:0a:08,set:mine") != std::string::npos && boot_runs("dnsmasq")) {
+            break;
+        }
+        std::this_thread::sleep_for(2s);
+    }
+    BOOST_TEST(conf.find("dhcp-host=02:00:00:00:0a:07,set:mine") != std::string::npos, conf);
+    BOOST_TEST(conf.find("dhcp-host=02:00:00:00:0a:08,set:mine") != std::string::npos, conf);
+    BOOST_TEST(conf.find("dhcp-range=192.0.2.0,proxy") != std::string::npos, conf);
+    BOOST_TEST(boot_runs("dnsmasq"));
+    // Still running a little later: started once, not restarted in a loop.
+    std::this_thread::sleep_for(5s);
+    BOOST_TEST(boot_runs("dnsmasq"));
+    const auto logs = os::real_exec(compose_cmd({"logs", "--no-color", service(11)}));
+    BOOST_TEST(logs.out.find("metal: boot: dnsmasq exited") == std::string::npos, logs.out);
+    BOOST_TEST(boot_file("/var/lib/metal/tftp/snponly.efi") == "ipxe");
+
+    // The whole data layer stops; the boot node, killed and started again,
+    // serves its sealed last copy and runs dnsmasq from it.
+    for (const int n : {1, 2, 3}) {
+        run_checked(compose_cmd({"stop", "-t", "2", service(n)}));
+    }
+    run_checked(compose_cmd({"kill", "-s", "SIGKILL", service(11)}));
+    run_checked(compose_cmd({"start", service(11)}));
+    bool restored = false;
+    const auto end2 = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < end2 && !restored) {
+        const auto logs = os::real_exec(compose_cmd({"logs", "--no-color", service(11)}));
+        restored =
+            logs.out.find("serving the last copy") != std::string::npos && boot_runs("dnsmasq");
+        if (!restored) {
+            std::this_thread::sleep_for(2s);
+        }
+    }
+    BOOST_TEST(restored, "the boot node did not serve its last copy with the data layer down");
 }

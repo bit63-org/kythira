@@ -1,0 +1,132 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# A metal boot node apart from the data layer, in containers
+# (.kiro/specs/metal-host-lifecycle/ task 5b-2c, Requirements 4.5 and
+# 15.2), driven by metal_lifecycle_scenario_test's boot-node case:
+#
+#   * metal-1..3: the host registry's members with the gateway, front end
+#     and data layers. They hold no boot role: they serve the boot uplink
+#     over mutual TLS on 8472, and their simulated hosts play only the
+#     hosts' side (each powered step's boot) against the registry.
+#   * boot-1: KYTHIRA_METAL_ROLES=boot, no Raft group. It dials the
+#     members' uplinks, drives its hosts' power steps with the simulated
+#     driver, keeps a sealed last copy, serves the boot surface on 8471,
+#     and runs dnsmasq from the configuration it writes.
+#
+# The scenario makes a throwaway PKI on the host before `up` and mounts it
+# at /pki ($KYTHIRA_METAL_BOOT_PKI): a CA, a certificate per service named
+# by its service name (DNS SAN), the last-copy key and a stand-in iPXE
+# binary.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** Raft RPC, the API, the uplink URLs and the
+#     certificates' names are service names. dnsmasq's proxy subnet names
+#     no interface here (nothing DHCPs in this network); it only has to
+#     start and keep running.
+#   * **No runtime named anywhere.** The scenario test drives this file
+#     through `container_runtime()` / `compose_prefix()`.
+#   * **No privileged or host networking.** Two capabilities, on boot-1
+#     alone: NET_ADMIN and NET_RAW, which dnsmasq refuses to start DHCP
+#     without ("process is missing required capability ..."), even for
+#     proxyDHCP. Docker grants NET_RAW by default and Podman does not, so
+#     both are named. They act only on the container's own network
+#     namespace, and rootless Podman grants them there with no
+#     configuration, which is what CLAUDE.md's rule 4 asks of a capability.
+#
+# Nothing is published on the host. Each data member keeps its Raft log in
+# a named volume, and the boot node its last copy in another.
+
+name: kythira-metal-boot-scenario
+
+x-env: &env
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7000"
+  KYTHIRA_NODE_DATA_DIR: /var/lib/metal
+  KYTHIRA_METAL_BOOT_NODE_ID: bn-1
+  KYTHIRA_METAL_SIMULATED_HOSTS: "1"
+  KYTHIRA_LOG_LEVEL: warning
+
+x-data-env: &data-env
+  <<: *env
+  KYTHIRA_NODE_PEERS: "1=metal-1:7000,2=metal-2:7000,3=metal-3:7000"
+  KYTHIRA_METAL_ROLES: gateway,front_end,data
+  KYTHIRA_METAL_PEER_URLS: "1=http://metal-1:8470,2=http://metal-2:8470,3=http://metal-3:8470"
+  KYTHIRA_METAL_STATIC_KEYS_FILE: /etc/metal/keys
+  KYTHIRA_METAL_WORKFLOW_INTERVAL_MS: "200"
+  KYTHIRA_METAL_UPLINK_PORT: "8472"
+  KYTHIRA_METAL_UPLINK_TLS_CA: /pki/ca.pem
+  # For kythira-metal, run with `exec` in a member's container
+  # (services/metal/tests/docker/keys.txt).
+  AWS_ACCESS_KEY_ID: METALSCENARIOKEY
+  AWS_SECRET_ACCESS_KEY: metal-scenario-secret
+
+services:
+  metal-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "1"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-1.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-1-data:/var/lib/metal
+  metal-2:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "2"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-2.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-2.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-2-data:/var/lib/metal
+  metal-3:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "3"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-3.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-3.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-3-data:/var/lib/metal
+  boot-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "11"
+      KYTHIRA_METAL_ROLES: boot
+      KYTHIRA_METAL_UPLINK_URLS: "https://metal-1:8472,https://metal-2:8472,https://metal-3:8472"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/boot-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/boot-1.key
+      KYTHIRA_METAL_UPLINK_TLS_CA: /pki/ca.pem
+      KYTHIRA_METAL_BOOT_PORT: "8471"
+      KYTHIRA_METAL_BOOT_CACHE_KEY_FILE: /pki/cache.key
+      KYTHIRA_METAL_BOOT_REFRESH_MS: "500"
+      KYTHIRA_METAL_IPXE_BINARY: /pki/snponly.efi
+      KYTHIRA_METAL_DNSMASQ: /usr/sbin/dnsmasq
+      KYTHIRA_METAL_DNSMASQ_SUBNET: 192.0.2.0
+    cap_add: [NET_ADMIN, NET_RAW]
+    volumes:
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - boot-1-data:/var/lib/metal
+
+networks:
+  metal_net: {}
+
+volumes:
+  metal-1-data: {}
+  metal-2-data: {}
+  metal-3-data: {}
+  boot-1-data: {}

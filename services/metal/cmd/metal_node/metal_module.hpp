@@ -42,7 +42,10 @@
 ///                                   credentials are refused]
 ///   KYTHIRA_METAL_BOOT_NODE_ID      this node's boot node id     [the node id]
 ///   KYTHIRA_METAL_SIMULATED_HOSTS   1: simulated hosts and the `simulated`
-///                                   driver, in process (simulated_hosts.hpp) [0]
+///                                   driver, in process (simulated_hosts.hpp);
+///                                   on a data member without the boot role
+///                                   the hosts' side alone, on a boot node
+///                                   apart the driver alone [0]
 ///   KYTHIRA_METAL_SERVICE_ENDPOINTS service=https://host:port of each owning
 ///                                   service's metal link (ec2, khold,
 ///                                   s3_storage; service_link.hpp), dialled
@@ -558,10 +561,10 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
         throw std::invalid_argument(
             "KYTHIRA_METAL_TLS_CERT and _TLS_KEY (or the node's) are required for the admin API");
     }
-    if (s.simulated && !s.has(m::boot_role)) {
+    if (s.simulated && !s.has(m::boot_role) && !s.has(m::data_role)) {
         throw std::invalid_argument(
-            "KYTHIRA_METAL_SIMULATED_HOSTS needs the boot role: the simulated driver runs on the "
-            "boot node");
+            "KYTHIRA_METAL_SIMULATED_HOSTS needs the boot role (the simulated driver) or the data "
+            "role (the hosts' side)");
     }
     return s;
 }
@@ -657,6 +660,12 @@ public:
                     *_registry, _settings.boot_node_id, [] { return now_ms(); });
                 setup_boot_surface(*_local_uplink);
             }
+        } else if (_settings.simulated) {
+            // The hosts' side alone: a boot node apart powers them, and the
+            // leader's simulated environment plays each powered step's boot
+            // against the registry (simulated_environment::tick).
+            _fleet = std::make_unique<m::simulated_fleet>();
+            _environment = std::make_unique<m::simulated_environment>(*_fleet, *_registry);
         }
         // The owning services (task 11): remote links where configured,
         // simulated ones beside simulated hosts, none otherwise.
@@ -935,6 +944,15 @@ private:
             // away, as the boot surface does.
             const auto snap = _boot_server->current();
             _dnsmasq->pass(snap.get(), now);
+            // An exit it was not asked for (a new configuration's restart
+            // leaves a child running): the supervisor starts it again.
+            if (_dnsmasq->child().last_exit() != _dnsmasq_exit) {
+                _dnsmasq_exit = _dnsmasq->child().last_exit();
+                if (!_dnsmasq->child().running()) {
+                    std::cerr << "metal: boot: dnsmasq " << _dnsmasq_exit
+                              << "; started again after a delay" << std::endl;
+                }
+            }
             if (_dnsmasq->last_error() != _dnsmasq_error) {
                 _dnsmasq_error = _dnsmasq->last_error();
                 if (!_dnsmasq_error.empty()) {
@@ -1253,6 +1271,7 @@ private:
     std::uint64_t _saved_applied = 0;
     std::unique_ptr<m::dnsmasq_child> _dnsmasq;
     std::string _dnsmasq_error;
+    std::string _dnsmasq_exit;
     std::unique_ptr<kythira::https::server> _boot_listener;
     bool _raft_running = false;
     std::atomic<bool> _driving{false};
