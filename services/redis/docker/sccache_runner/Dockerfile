@@ -18,6 +18,10 @@
 # tampered download fails the build instead of running. Bumping
 # SCCACHE_VERSION means updating both sums.
 #
+# The download retries on any error, including the connection resets the
+# self-hosted runners see from GitHub, and drops a connection that stalls
+# below 1 KB/s for a minute instead of waiting on it.
+#
 # The crate under test has no dependencies, so `cargo build` never touches
 # crates.io — the only network the test needs is the compose network.
 
@@ -37,7 +41,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          *) echo "no pinned sccache checksum for $arch" >&2; exit 1 ;; \
        esac \
     && asset="sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl" \
-    && curl -fsSL -o /tmp/sccache.tar.gz \
+    && curl --retry 5 --retry-all-errors --retry-delay 15 \
+         --speed-limit 1000 --speed-time 60 -fsSL -o /tmp/sccache.tar.gz \
          "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${asset}.tar.gz" \
     && echo "${sum}  /tmp/sccache.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 "${asset}/sccache" \
