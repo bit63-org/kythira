@@ -626,6 +626,17 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_member_elsewhere()
                 it == j._options.end() ? std::string{} : it->second.substr(0, it->second.find('@'));
             found = client.starts_with('?') ? std::string{} : std::move(client);
         }
+        if (!found && catalog().version() == 0 && !catalog().known_absent()) {
+            // No catalog read yet (a gateway just started, or started again
+            // after a kill, while the catalog is out of reach): "no job" is
+            // not known to mean "no member", and serving a member's slots
+            // as plain Kythira would write keys into slots a Redis node
+            // owns, left behind there. Clients wait until the catalog
+            // answers, however long that takes. A cluster shown to have no
+            // catalog at all (every data node holds no replica, or there
+            // are none) can have no member job, and is served as before.
+            found = std::string{};
+        }
         _remote_member_address = std::move(found);
         _remote_member_read_ms = now;
     } catch (const std::exception&) {

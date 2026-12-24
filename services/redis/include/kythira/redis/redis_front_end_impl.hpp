@@ -391,6 +391,19 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
         auto st = catalog().read(_config._catalog_max_age);
         if (!st) {
             _migration_no_catalog_ms.store(now);
+            // The store then lists only the jobs this node keeps in
+            // memory, none of the cluster's: no gateway here claims a
+            // member whose holder died, and MEMBERS answers an empty list,
+            // which reads like "no member" (seen as "no takeover" after a
+            // holder was killed, with nothing else in the log).
+            if (const auto warned = _migration_no_catalog_warned_ms.load();
+                warned == std::numeric_limits<std::int64_t>::min() || now - warned >= 60000) {
+                _migration_no_catalog_warned_ms.store(now);
+                _logger.log(log_level::warning,
+                            "redis migration: no catalog could be read (or the cluster has "
+                            "none yet); jobs are listed from this node's memory only",
+                            {{"catalog-version", std::to_string(catalog().version())}});
+            }
         }
         return st;
     };

@@ -2067,6 +2067,10 @@ protected:
     /// When the job store last found no catalog (steady clock, ms), so a
     /// cluster without one is asked at most once a second.
     std::atomic<std::int64_t> _migration_no_catalog_ms{std::numeric_limits<std::int64_t>::min()};
+    /// When the job store last said it lists jobs without the catalog
+    /// (a warning at most once a minute).
+    std::atomic<std::int64_t> _migration_no_catalog_warned_ms{
+        std::numeric_limits<std::int64_t>::min()};
     struct migration_worker {
         std::thread _thread;
         std::shared_ptr<std::atomic<bool>> _done;

@@ -40,6 +40,7 @@
 #include <kythira/redis/redis_migration_job.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -163,7 +164,7 @@ public:
         if (auto r = _before->get(id)) {
             return r;
         }
-        auto st = _hooks._read();
+        auto st = read();
         if (!st) {
             return std::nullopt;
         }
@@ -188,7 +189,7 @@ public:
         for (const auto& r : out) {
             seen.insert(r._job._id);
         }
-        auto st = _hooks._read();
+        auto st = read();
         if (!st) {
             return out;
         }
@@ -217,7 +218,7 @@ public:
             return _before->put(job, expected);
         }
         for (int attempt = 0; attempt < k_attempts; ++attempt) {
-            auto st = _hooks._read();
+            auto st = read();
             if (!st) {
                 return _before->put(job, expected);
             }
@@ -270,9 +271,30 @@ public:
     }
 
 private:
+    /// The catalog; nullopt only while this store has never read one.
+    /// Once it has, no catalog means it cannot be reached now, not that
+    /// the cluster has none: answering from the memory store then would
+    /// list no job (no gateway claims a member whose holder died, MEMBERS
+    /// says there is none, and a gateway told "no member elsewhere"
+    /// serves the member's slots itself) and would put a job's record
+    /// where no other node reads it.
+    ///
+    /// @throws std::runtime_error when a catalog was read before and none
+    ///         can be read now.
+    auto read() -> std::optional<redis_catalog::state> {
+        auto st = _hooks._read();
+        if (st) {
+            _seen.store(true);
+        } else if (_seen.load()) {
+            throw std::runtime_error("the catalog cannot be read now; retry");
+        }
+        return st;
+    }
+
     static constexpr int k_attempts = 32;
     hooks _hooks;
     std::shared_ptr<redis_migration_store> _before;
+    std::atomic<bool> _seen{false};
 };
 
 }  // namespace kythira
