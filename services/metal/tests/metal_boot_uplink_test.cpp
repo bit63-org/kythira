@@ -17,11 +17,13 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/metal/boot_uplink_wire.hpp>
+#include <kythira/metal/s3_image_fetch.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/workflow.hpp>
 
 #include <openssl/evp.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -507,4 +509,41 @@ BOOST_AUTO_TEST_CASE(seeded_mutations_never_break_the_decoders) {
         BOOST_CHECK_NO_THROW((void)m::serve_boot_uplink(w.registry, "POST", m::boot_discovery_path,
                                                         a, bn1_key, w.now));
     }
+}
+
+BOOST_AUTO_TEST_CASE(image_fetches_are_signed_the_way_s3_checks_them) {
+    namespace sigv4 = kythira::sigv4;
+    const m::s3_image_source src{.endpoint = "https://s3.lan:9000",
+                                 .region = "us-west-2",
+                                 .access_key_id = "AKIDBOOT",
+                                 .secret_access_key = "boot-secret"};
+    BOOST_TEST(m::s3_endpoint_host(src.endpoint).value() == "s3.lan:9000");
+    BOOST_TEST(m::s3_endpoint_host("http://[::1]:80/x").value() == "[::1]:80");
+    BOOST_TEST(!m::s3_endpoint_host("s3.lan").has_value());
+    BOOST_TEST(!m::s3_endpoint_host("https://").has_value());
+    const auto target = m::s3_object_target("images", "khold/khold 1+.efi");
+    BOOST_TEST(target == "/images/khold/khold%201%2B.efi");
+
+    const auto now = std::chrono::system_clock::now();
+    const auto headers = m::sign_s3_get(src, "s3.lan:9000", target, now);
+    BOOST_TEST_REQUIRE(headers.size() == 4U);
+    BOOST_TEST(headers.front().first == "Host");
+    sigv4::service_rules rules;
+    rules.service = "s3";
+    rules.s3_path_rules = true;
+    rules.protocol = sigv4::error_protocol::s3;
+    const auto at = std::chrono::floor<std::chrono::seconds>(now);
+    const auto parsed =
+        sigv4::parse(sigv4::request{"GET", target, "", headers, std::nullopt}, rules, at);
+    BOOST_TEST_REQUIRE(parsed.has_value());
+    BOOST_TEST(parsed->access_key_id == "AKIDBOOT");
+    BOOST_TEST(parsed->scope.region == "us-west-2");
+    BOOST_TEST(parsed->scope.service == "s3");
+    BOOST_TEST(sigv4::verify(*parsed, sigv4::derive_signing_key("boot-secret", parsed->scope)));
+    BOOST_TEST(!sigv4::verify(*parsed, sigv4::derive_signing_key("other", parsed->scope)));
+    // Another object under the same signature does not verify.
+    const auto moved = sigv4::parse(
+        sigv4::request{"GET", "/images/khold/other.efi", "", headers, std::nullopt}, rules, at);
+    BOOST_TEST_REQUIRE(moved.has_value());
+    BOOST_TEST(!sigv4::verify(*moved, sigv4::derive_signing_key("boot-secret", moved->scope)));
 }

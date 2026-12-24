@@ -66,11 +66,18 @@ set_tests_properties(metal_boot_fuzz_test PROPERTIES
 # Task 5b, Requirements 4.4, 4.5, 14.5, 15.2: the boot uplink's calls,
 # known by the caller's certificate; the remote uplink and a boot server
 # serving its sealed last copy while the data layer is away; the S3 image
-# cache; a boot agent apart driving power steps over the uplink (5b-2);
-# seeded mutations through the decoders.
+# cache and its SigV4-signed fetches; a boot agent apart driving power
+# steps over the uplink (5b-2); seeded mutations through the decoders.
 kythira_metal_test(metal_boot_uplink_test metal_boot_uplink_test.cpp)
 set_tests_properties(metal_boot_uplink_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
+
+# Task 5b-2b, Requirement 4.4: the boot node's supervised children (started
+# without a shell, restarted with a growing delay, stopped with SIGTERM then
+# SIGKILL) and dnsmasq, restarted only when its configuration changes.
+kythira_metal_test(metal_boot_children_test metal_boot_children_test.cpp)
+set_tests_properties(metal_boot_children_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
 
 # Task 11, Requirements 8.1-8.5 and 10.1-10.7: joins, refreshes and drains
 # through the service agent over simulated EC2, khold and S3, and the wire
