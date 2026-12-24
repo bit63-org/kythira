@@ -2271,6 +2271,11 @@ private:
                 }
                 s.status = step_status::running;
                 what = "power action started";
+                // A manual driver's operator task (Requirement 5.5).
+                if (!op.detail.empty()) {
+                    s.detail = op.detail;
+                    what += ": " + op.detail;
+                }
                 break;
             case power_phase::done:
                 s.powered = true;

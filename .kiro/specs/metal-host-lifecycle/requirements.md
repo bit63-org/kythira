@@ -144,8 +144,9 @@ every lifecycle step, so that scripts and people use the same path.
    `RegisterHost`, `UpdateHost`, `UpdateHostLayout`, `DescribeHosts`,
    `DescribeHostEvents`, `OpenEnrollmentWindow`, `ProvisionHost`,
    `ReprovisionHost`, `CordonHost`, `UncordonHost`, `DrainHost`,
-   `DeprovisionHost` (drain, wipe and retire), `DeclareHostLost` and
-   `RetireHost`.
+   `DeprovisionHost` (drain, wipe and retire), `DeclareHostLost`,
+   `RetireHost` and `ConfirmPowerTask` (a `manual` host's operator task
+   done, Requirement 5.5).
 3. Every mutating call SHALL take a client token and return the same
    result when retried with it.
 4. A `kythira-metal` CLI SHALL wrap every call.

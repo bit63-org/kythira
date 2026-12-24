@@ -5,6 +5,12 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 24, 2026)
 
+- **A metal host with no BMC waits for its operator.** For a `manual`
+  host, each power step is an operator task ("power on host 7, or power
+  cycle it if it is on, and choose network boot"), shown by
+  `DescribeHosts` as `PowerTask` and finished by the new
+  `ConfirmPowerTask` call, with no deadline unless one is configured
+  (metal-host-lifecycle task 10c).
 - **A metal host's self-check report travels signed by the host.** The
   host posts its report to its boot node's `POST /v1/checks`, signed with
   its TPM-held TLS key, and the boot node relays it unchanged to the data
