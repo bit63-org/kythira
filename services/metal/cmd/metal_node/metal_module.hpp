@@ -166,6 +166,9 @@ struct metal_settings {
     std::string tls_cert;
     std::string tls_key;
     std::string tls_ca;
+    /// The CA that issues host certificates, which signed self-check
+    /// reports are verified against (task 9b); none refuses them.
+    std::string host_ca;
     bool plaintext = false;
     /// Each owning service's metal link (task 11).
     std::map<m::owning_service, std::string> service_endpoints;
@@ -414,6 +417,7 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
     s.bmc_kms_key = get("KYTHIRA_METAL_BMC_KMS_KEY");
     s.boot_node_id = env("KYTHIRA_METAL_BOOT_NODE_ID").value_or(node.node_id);
     s.tls_ca = node.tls_ca;
+    s.host_ca = env("KYTHIRA_METAL_HOST_CA").value_or(node.tls_ca);
     for (const auto& item : md::split_list(get("KYTHIRA_METAL_SERVICE_ENDPOINTS"))) {
         const auto eq = item.find('=');
         const auto which =
@@ -639,6 +643,9 @@ public:
             throw std::runtime_error("metal: the registry group did not open on this node");
         }
         _registry = std::make_unique<registry_type>(*node, _settings.propose_timeout);
+        if (!_settings.host_ca.empty()) {
+            _checks = std::make_unique<m::checks_verifier>(_settings.host_ca);
+        }
         m::workflow_config wc;
         wc.step_deadline_ms = _settings.step_deadline.count();
         wc.actor = "workflow@" + kythira::host_node_id_text(_settings.node_id);
@@ -658,6 +665,7 @@ public:
             if (_settings.boot_port) {
                 _local_uplink = std::make_unique<m::local_uplink>(
                     *_registry, _settings.boot_node_id, [] { return now_ms(); });
+                _local_uplink->take_checks(_checks.get());
                 setup_boot_surface(*_local_uplink);
             }
         } else if (_settings.simulated) {
@@ -1057,8 +1065,8 @@ private:
         }
         const auto target = std::string_view(req.target());
         const auto path = target.substr(0, target.find('?'));
-        const auto out =
-            m::serve_boot_uplink(*_registry, req.method_string(), path, req.body(), *key, now_ms());
+        const auto out = m::serve_boot_uplink(*_registry, req.method_string(), path, req.body(),
+                                              *key, now_ms(), _checks.get());
         return reply(out.status, out.content_type, out.body);
     }
 
@@ -1263,6 +1271,7 @@ private:
     std::mutex _uplink_mutex;
     std::size_t _uplink_at = 0;
     std::unique_ptr<m::remote_uplink> _remote_uplink;
+    std::unique_ptr<m::checks_verifier> _checks;
     std::unique_ptr<m::local_uplink> _local_uplink;
     std::unique_ptr<kythira::mtls::client> _image_client;
     std::unique_ptr<m::image_store> _images;
