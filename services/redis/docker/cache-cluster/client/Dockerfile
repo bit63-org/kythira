@@ -46,7 +46,8 @@ RUN arch="$(uname -m)" \
          *) echo "no pinned sccache checksum for $arch" >&2; exit 1 ;; \
        esac \
     && asset="sccache-v${SCCACHE_VERSION}-${arch}-unknown-linux-musl" \
-    && curl --retry 3 -fsSL -o /tmp/sccache.tar.gz \
+    && curl --retry 5 --retry-all-errors --retry-delay 15 \
+         --speed-limit 1000 --speed-time 60 -fsSL -o /tmp/sccache.tar.gz \
          "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${asset}.tar.gz" \
     && echo "${sum}  /tmp/sccache.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 "${asset}/sccache" \
@@ -55,14 +56,41 @@ RUN arch="$(uname -m)" \
     && sccache --version
 
 # A shallow fetch of one commit: the whole vcpkg history is over 1 GB.
+#
+# Every step here talks to GitHub, and the self-hosted runners see GitHub
+# reset connections often enough ("curl: (35) Recv failure: Connection
+# reset by peer") that a single try fails the job every few runs. So the
+# fetch, the tool bootstrap and the source download each retry up to 5
+# times, 15-60 s apart.
+#
+# The zlib download needs one more thing: `vcpkg install --only-downloads`
+# exits 0 even when the download failed (it reports the port as
+# "DOWNLOADED" either way). An image built that way has no tarball, so the
+# test's first install has to fetch it from GitHub after all, and when
+# that fetch is reset the test fails on the very thing this image exists
+# to rule out. So success here means the tarball is in downloads/, where
+# vcpkg only renames a file once its SHA-512 matches the port's.
 ENV VCPKG_ROOT=/opt/vcpkg \
     VCPKG_DISABLE_METRICS=1 \
     VCPKG_FORCE_SYSTEM_BINARIES=1
-RUN git init -q "$VCPKG_ROOT" \
-    && git -C "$VCPKG_ROOT" fetch -q --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_COMMIT" \
+RUN retry() { \
+        for attempt in 1 2 3 4 5; do \
+            "$@" && return 0; \
+            [ "$attempt" -eq 5 ] && return 1; \
+            echo "'$*' failed (attempt $attempt/5), retrying in $((attempt * 15))s" >&2; \
+            sleep $((attempt * 15)); \
+        done; \
+    } \
+    && zlib_downloaded() { \
+        VCPKG_BINARY_SOURCES=clear "$VCPKG_ROOT/vcpkg" install zlib --only-downloads \
+        && find "$VCPKG_ROOT/downloads" -maxdepth 1 -name '*zlib*.tar.gz' | grep -q .; \
+    } \
+    && git init -q "$VCPKG_ROOT" \
+    && retry git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+         -C "$VCPKG_ROOT" fetch -q --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_COMMIT" \
     && git -C "$VCPKG_ROOT" checkout -q FETCH_HEAD \
-    && "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics \
-    && VCPKG_BINARY_SOURCES=clear "$VCPKG_ROOT/vcpkg" install zlib --only-downloads \
+    && retry "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics \
+    && retry zlib_downloaded \
     && rm -rf "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages" "$VCPKG_ROOT/installed"
 
 COPY scripts/oci-build-cache/start-sccache.sh /usr/local/bin/start-sccache.sh
