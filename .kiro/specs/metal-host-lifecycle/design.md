@@ -514,7 +514,19 @@ did not complete is listed for physical destruction and the host still
 retires; a report without the TPM cleared fails the step, and a retry
 draws a new token. `RetireHost` on a lost host records that its media
 were not wiped, and `DescribeHosts` shows `MediaWiped` for every retired
-host. The boot surface and uplink route for the report is task 12b.
+host.
+
+As built (task 12b, `wipe_wire.hpp`): the wipe image posts its report
+as JSON to its boot node's `POST /v1/wipe` (`HostId`, `Seq`, `Token` as
+64 hex digits, `TpmCleared`, and per drive `Serial`, `KeyDestroyed`,
+`Method`, `Sanitized` and an optional `Detail`; at most 256 KiB, no
+unknown fields). The boot node relays it unchanged, to the registry
+beside the data layer or over the uplink's `/kythira-metal/v1/boot/wipe`,
+where the data layer takes it only for the calling boot node's hosts.
+The report is not signed, since the certificate is already revoked; the
+token is what makes it the host's. A wrong or spent token is 403, a step
+the host is not on 409, and an unreachable data layer 503, which the
+wipe image retries.
 
 ### State and layout
 

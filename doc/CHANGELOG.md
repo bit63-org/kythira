@@ -14,6 +14,10 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 24, 2026)
 
+- **A metal boot node takes the wipe image's report.** `POST /v1/wipe`
+  on the boot surface carries the per-drive results and the one-use
+  token to the data layer, directly or over the uplink, which takes it
+  only for the boot node's own hosts (metal-host-lifecycle task 12b).
 - **Metal revokes before it wipes, and keeps the wipe's results.** The
   move into `wiping` or `lost` revokes the host's certificate first. The
   wipe image reports per drive with a one-use token from its
