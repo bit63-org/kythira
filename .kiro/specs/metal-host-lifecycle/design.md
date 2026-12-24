@@ -384,6 +384,17 @@ as the operator. It is refused for a host whose driver powers it, for a
 task the boot node has not posted, and for a stale step. The step has no
 deadline unless `manual_deadline_ms` is set.
 
+As built (task 10b, `ipmi_driver.hpp`): each call runs `ipmitool -I
+lanplus -C 17 -H <host> [-p <port>] -U <user> -E -N 2 -R 1` once, with no
+shell, the password only in the child's `IPMI_PASSWORD` and an
+environment holding nothing else of the boot node's. Cipher suite 17 is
+always asked for, so suite 0 is never used. Power state is `chassis
+power status`; the actions are `chassis power on|off|cycle` and
+`chassis bootdev pxe|disk options=efiboot`, judged by the exit status. A
+child still running at the 20-second deadline is killed and the step
+fails. An address that is not a host name or address with an optional
+port is refused before anything runs.
+
 ### Drains ask the owning service
 
 Metal never moves data. It cordons, asks, and polls:
