@@ -623,6 +623,10 @@ struct host_record {
     /// The host's last self-check report (task 9, Requirement 7.1), kept
     /// so an operator sees what a failed check saw.
     std::optional<self_check_report> checks;
+    /// The operator's storage link minimum for this host's checks, in
+    /// place of its role's and its service VMs' (Requirement 7.2: a
+    /// `khold` host's 25 GbE, down to the 1 GbE floor); 0 for none.
+    std::uint32_t storage_link_mbps = 0;
 
     /// The layout the host runs from its next boot on.
     [[nodiscard]] auto next_layout() const -> const service_layout& {
@@ -631,6 +635,20 @@ struct host_record {
 
     friend auto operator==(const host_record&, const host_record&) -> bool = default;
 };
+
+/// What `h`'s checks are judged against: its role's minimums, with the
+/// operator's storage link override in place of the role's and its
+/// service VMs' link minimums (Requirement 7.2).
+[[nodiscard]] inline auto host_minimums(const host_record& h) -> check_minimums {
+    auto m = role_minimums(h.role);
+    if (h.storage_link_mbps != 0) {
+        m.link_override_mbps = h.storage_link_mbps;
+        if (m.storage_link_mbps != 0) {
+            m.storage_link_mbps = h.storage_link_mbps;
+        }
+    }
+    return m;
+}
 
 /// Requirement 1.7: a rack and the failure domains above the host it
 /// stands for. Every field but the id is optional and operator-set.
@@ -756,6 +774,9 @@ struct update_host_command {
     /// UpdateHostLayout (task 18); an empty layout removes it. Appended
     /// after the rack.
     std::optional<service_layout> layout;
+    /// The storage link minimum override (task 9b-2); 0 removes it.
+    /// Appended after the layout.
+    std::optional<std::uint32_t> storage_link_mbps;
 
     friend auto operator==(const update_host_command&, const update_host_command&)
         -> bool = default;
@@ -1095,6 +1116,10 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 if (c.layout) {
                     put(w, *c.layout);
                 }
+                w.boolean(c.storage_link_mbps.has_value());
+                if (c.storage_link_mbps) {
+                    w.u32(*c.storage_link_mbps);
+                }
             } else if constexpr (std::is_same_v<T, transition_command>) {
                 w.u64(c.host_id);
                 put_state(w, c.from);
@@ -1210,6 +1235,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             }
             if (!r.rest().empty() && r.boolean()) {
                 c.layout = get_layout(r);
+            }
+            if (!r.rest().empty() && r.boolean()) {
+                c.storage_link_mbps = r.u32();
             }
             return c;
         }
@@ -1615,7 +1643,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 6;
+    static constexpr std::uint8_t snapshot_version = 7;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -1936,6 +1964,16 @@ private:
                     }
                 }
             }
+        }
+        if (op.storage_link_mbps && *op.storage_link_mbps != cur.storage_link_mbps) {
+            const auto v = *op.storage_link_mbps;
+            if (v != 0 && (v < check_limits::link_floor_mbps || v > check_limits::max_mbps)) {
+                return fail(registry_status::invalid_parameter,
+                            "a storage link minimum is 1 Gb/s to 1.6 Tb/s, or 0 for the role's");
+            }
+            next.storage_link_mbps = v;
+            changed.emplace_back(v == 0 ? std::string("storage link minimum the role's")
+                                        : "storage link minimum " + std::to_string(v) + " Mb/s");
         }
         if (changed.empty()) {
             auto r = host_result(cur);
@@ -2367,7 +2405,7 @@ private:
         if (!report.topology && h.topology && h.topology_entered == h.state_entered) {
             report.topology = h.topology;
         }
-        const auto failures = check_failures(report, role_minimums(h.role), h.layout);
+        const auto failures = check_failures(report, host_minimums(h), h.layout);
         h.checks = op.report;
         std::string detail;
         for (const auto& f : failures) {
@@ -2729,6 +2767,7 @@ private:
         if (h.checks) {
             put(w, *h.checks);
         }
+        w.u32(h.storage_link_mbps);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2797,6 +2836,9 @@ private:
         }
         if (version >= 6 && r.boolean()) {
             h.checks = get_check_report(r);
+        }
+        if (version >= 7) {
+            h.storage_link_mbps = r.u32();
         }
         return h;
     }

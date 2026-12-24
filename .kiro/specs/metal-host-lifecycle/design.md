@@ -416,9 +416,14 @@ is a client certificate in its validity period, is exactly
 `CN=kythira-metal-host-<id>` for the host the report names, carries the
 serial on the host's record, and the signature verifies. A boot node can
 relay only its own hosts' reports, and can neither make nor change one.
-The answer is the step's outcome (`done` or `failed`, with the list). The
-override of Requirement 7.2 that lowers a `khold` host's storage link
-minimum to the 1 GbE floor is task 9b-2.
+The answer is the step's outcome (`done` or `failed`, with the list).
+
+As built (task 9b-2): `UpdateHost`'s `StorageLinkMbps` is the override
+of Requirement 7.2, a storage link minimum for one host from the 1 GbE
+floor up, in place of its role's and its service VMs' (0 returns to
+them); it applies from the host's next checks. `DescribeHosts` shows it
+and the host's last report under `Checks`. Registry snapshot version 7
+keeps the override.
 
 ### Wipe order
 

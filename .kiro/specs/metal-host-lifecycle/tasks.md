@@ -283,7 +283,7 @@ is one PR unless noted.
     mutation tests like the other modules'.
   - _Requirements: 6.1-6.6, 9.1-9.2, 16.2_
 
-- [ ] 9. Checks before service
+- [x] 9. Checks before service
   - [x] 9a. Self-check report, per-role minimums, `failed` with the list;
     service layout minimums: named drives present, healthy and alone in
     their IOMMU groups; storage network function at the link minimum;
@@ -293,8 +293,9 @@ is one PR unless noted.
     key and verified by the data layer against the certificate serial on
     the record; relayed by the boot node (`POST /v1/checks` on the boot
     surface, over the uplink) (`host_checks_wire.hpp`)
-  - [ ] 9b-2. The operator's `khold` storage link override down to the
-    1 GbE floor (`UpdateHost`, CLI); the report in `DescribeHosts`
+  - [x] 9b-2. The operator's `khold` storage link override down to the
+    1 GbE floor (`UpdateHost` `StorageLinkMbps`, snapshot v7); the report
+    in `DescribeHosts`
   - _Requirements: 7.1-7.3_
 
 - [ ] 10. Redfish, IPMI and manual drivers
