@@ -372,8 +372,24 @@ a one-time `Boot` override (UEFI `Pxe`, or `Hdd`). The inventory is
 `SerialNumber`, an enabled `TPM2_*` trusted module and the SecureBoot
 resource's `SecureBootEnable`, each only where the BMC shows it. A
 refusal is the step's error with the BMC's own message. The boot node
-unseals the login with KMS `Decrypt` under the BMC context. The HTTPS
-transport that checks the certificate pin is task 10d.
+unseals the login with KMS `Decrypt` under the BMC context.
+
+As built (task 10d, `bmc_drivers.hpp` and `cmd/metal_node/bmc_https.hpp`):
+the boot node builds a host's `redfish` or `ipmi` driver the first time
+the boot agent asks for it, unsealing the login then as the principal
+`KYTHIRA_METAL_BMC_UNSEAL_ARN` names (the KMS key policy grants it
+`Decrypt`), and keeps it until the host's power settings change, so a
+login is unsealed once per setting. A login that does not unseal, a boot
+node with no KMS, or an address that is not a BMC's is a driver whose
+every call fails with that reason, built again on the next pass so a KMS
+that was briefly away does not stick. The Redfish transport opens one
+TLS connection per exchange, trusts no CA and checks no name, and after
+the handshake compares the SHA-256 of the leaf's DER with the pin in
+constant time; another certificate gets no request at all, the login
+least of all, and the step fails saying the certificate is not the
+pinned one. A renewed or replaced BMC certificate is pinned again with
+`UpdateHost`. Requests carry HTTP Basic; the whole exchange runs under a
+20-second deadline.
 
 As built (task 10c): for a `manual` host the boot node acts on nothing.
 It marks the power step started with the operator's task ("power on host

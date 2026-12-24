@@ -21,6 +21,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
   physical destruction and the host still retires, and a TPM left
   uncleared fails the wipe. `DescribeHosts` shows the wipe, the revoked
   serials and `MediaWiped` (metal-host-lifecycle task 12a).
+- **Metal boot nodes drive Redfish and IPMI hosts.** A boot node builds
+  each host's driver from its power settings, unsealing the BMC login with
+  KMS as `KYTHIRA_METAL_BMC_UNSEAL_ARN` once per setting, and speaks to a
+  Redfish BMC only when its certificate's SHA-256 is the host's pin; any
+  other certificate gets no request and the step fails saying so.
+  `KYTHIRA_METAL_IPMITOOL` names the ipmitool binary
+  (metal-host-lifecycle task 10d).
 - **Metal has an IPMI power driver.** It runs `ipmitool` over IPMI 2.0
   LAN with cipher suite 17, never 0, with the BMC password passed only in
   the child's environment, and kills a call that runs past its deadline
