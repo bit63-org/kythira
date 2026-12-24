@@ -49,6 +49,7 @@ it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
 | `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
 | `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` over a `power_step_link` (the registry, or the uplink) | 4a, 5b-2a |
+| `include/kythira/metal/wipe_report.hpp` | the wipe image's per-drive report (sanitize method and status, the TPM cleared), its rules and codec, and the drives it lists for destruction | 12a |
 | `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults, and the environment that plays the rest of the system for them | 4a |
 | `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |

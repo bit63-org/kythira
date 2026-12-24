@@ -115,11 +115,14 @@ struct harness {
     }
 
     /// One transition with whatever it needs: a reason for `failed`, a
-    /// certificate for `enrolling → checking`.
+    /// certificate for `enrolling → checking`, a wipe token into `wiping`.
     auto move(std::uint64_t id, m::host_state from, m::host_state to) -> m::registry_result {
         m::transition_command c{.host_id = id, .from = from, .to = to};
         if (to == failed) {
             c.reason = "step deadline passed";
+        }
+        if (to == wiping) {
+            c.wipe_token = m::bytes(32, static_cast<std::uint8_t>(id));
         }
         if (from == enrolling && to == checking) {
             c.certificate_serial = "0a1b";
@@ -850,37 +853,46 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     BOOST_TEST((m::decode_command(bytes) == u));
     bytes.resize(bytes.size() - 1);  // the absent rack's flag
     BOOST_TEST((m::decode_command(bytes) == u));
+    const m::registry_command t{
+        .now_ms = 5,
+        .actor = "me",
+        .op = m::transition_command{.host_id = 1, .from = cordoned, .to = in_service}};
+    bytes = m::encode_command(t);
+    bytes.resize(bytes.size() - 1);  // the absent wipe token's flag (task 12)
+    BOOST_TEST((m::decode_command(bytes) == t));
 
     // One host, no token, image, boot node, unclaimed report, rack or
     // layout: the current snapshot ends with the host's empty rack (4),
     // empty layout (5), drain options (9), no staged layout or topology
-    // (10), no self-check report (1), no storage link override (4) and
-    // five empty counts (20), all zero bytes. Version 6 has no override,
+    // (10), no self-check report (1), no storage link override (4), no
+    // revoked serials, wipe token or wipe report (9) and five empty
+    // counts (20), all zero bytes. Version 7 has no revocations or wipe,
+    // version 6 no override,
     // version 5 no report, version 4 no staged layout or topology,
     // version 3 no drain options, version 2 no layout, and version 1
     // neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v7 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v7.size() > 53U);
+    const auto v8 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v8.size() > 62U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v7.end() - 53, v7.end(), [](std::byte b) { return b == std::byte{0}; }));
+        std::all_of(v8.end() - 62, v8.end(), [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v7.begin(), v7.end() - 53);
+        std::vector<std::byte> out(v8.begin(), v8.end() - 62);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
     for (const auto& old_bytes :
-         {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49)}) {
+         {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v7));
+        BOOST_TEST((old.get_state() == v8));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{8};
+    v1[0] = std::byte{9};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -984,6 +996,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                            .reason = "r",
                                            .certificate_serial = "ab",
                                            .pinned_pcrs = {{0, hash_of(0)}, {7, hash_of(7)}}});
+    ops.emplace_back(m::transition_command{
+        .host_id = 3, .from = drained, .to = wiping, .wipe_token = hash_of(9)});
     ops.emplace_back(m::set_certificate_command{.host_id = 3, .certificate_serial = "cd"});
     ops.emplace_back(m::put_image_command{.name = "i",
                                           .role = m::host_role::vm_host,
@@ -1040,7 +1054,17 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                    .iommu = true,
                    .secure_boot = false,
                    .topology = std::nullopt}});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 2);
+    ops.emplace_back(
+        m::report_wipe_command{.host_id = 3,
+                               .seq = 2,
+                               .token = hash_of(9),
+                               .report = {.drives = {{.serial = "S1",
+                                                      .key_destroyed = true,
+                                                      .method = m::sanitize_method::block_erase,
+                                                      .sanitized = false,
+                                                      .detail = "sanitize log: failed"}},
+                                          .tpm_cleared = true}});
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 3);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1072,6 +1096,9 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                      before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
         } else if (std::holds_alternative<m::set_goal_command>(op)) {
             older = {bytes.size() - 9};  // before task 11's force and window
+        } else if (const auto* t = std::get_if<m::transition_command>(&op)) {
+            // Before task 12's wipe token flag.
+            older = {bytes.size() - 1 - (t->wipe_token.empty() ? 0 : 4 + t->wipe_token.size())};
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
             std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));
@@ -1266,6 +1293,9 @@ private:
         if (h.state == enrolling && to == checking) {
             c.certificate_serial = std::to_string(1000 + pick(1000));
             c.pinned_pcrs = {{0, hash_of(h.host_id)}, {7, hash_of(h.host_id + 7)}};
+        }
+        if (to == wiping) {
+            c.wipe_token = hash_of(h.host_id + 50);
         }
         if (pick(10) == 0) {
             c.from = static_cast<m::host_state>(1 + pick(m::last_host_state));  // stale

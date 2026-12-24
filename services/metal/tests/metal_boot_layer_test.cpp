@@ -97,7 +97,11 @@ struct world {
     }
 
     auto move(std::uint64_t id, host_state from, host_state to) -> void {
-        put(m::transition_command{.host_id = id, .from = from, .to = to, .reason = "test"});
+        m::transition_command t{.host_id = id, .from = from, .to = to, .reason = "test"};
+        if (to == host_state::wiping) {
+            t.wipe_token = m::bytes(32, 0xee);  // task 12
+        }
+        put(t);
     }
 
     auto host(std::uint64_t id) -> m::host_record {
@@ -399,7 +403,10 @@ BOOST_AUTO_TEST_CASE(wiping_and_retired_hosts) {
     auto x = m::boot_script(s, cfg, "02:00:00:00:0d:01");
     BOOST_TEST_REQUIRE(x.has_value());
     BOOST_TEST(x->find(m::image_path(sha256("wipe"))) != std::string::npos);
-    BOOST_TEST(m::provisioning_for(s, cfg, "02:00:00:00:0d:01").has_value());
+    BOOST_TEST_REQUIRE(m::provisioning_for(s, cfg, "02:00:00:00:0d:01").has_value());
+    // The wipe image's one-use token (task 12, Requirement 11.4).
+    BOOST_TEST(m::provisioning_for(s, cfg, "02:00:00:00:0d:01")->find("\nwipe_token eeee") !=
+               std::string::npos);
     BOOST_TEST(!m::boot_script(s, {}, "02:00:00:00:0d:01")->contains("chain"));
 
     w.move(id, wiping, retired);

@@ -438,6 +438,24 @@ and reports per drive. Then it clears the TPM owner hierarchy and powers
 off. On an antikythera host helm does the equivalent for its secure
 element and its storage roles (`server-provisioning`).
 
+As built (task 12a, `wipe_report.hpp` and the registry): the move into
+`wiping` (and into `lost`) moves the host's certificate serial onto its
+`revoked_serials` in the same entry, so nothing after it sees a current
+certificate: renewal, the self-check's serial match and every mutual-TLS
+call name the current serial, which is now none. The tombstone keeps the
+list, so the CA's revocation list is the union over hosts. The move into
+`wiping` must carry a 32-byte token, which the leader draws from
+OpenSSL's CSPRNG because applying draws nothing; the registry keeps it
+until a report uses it or the host leaves `wiping`, and the wipe boot's
+provisioning file carries it as `wipe_token`. The report is matched in
+constant time; a missing, wrong or spent token is refused (403), and a
+boot node cannot finish a wipe step without one. A drive whose sanitize
+did not complete is listed for physical destruction and the host still
+retires; a report without the TPM cleared fails the step, and a retry
+draws a new token. `RetireHost` on a lost host records that its media
+were not wiped, and `DescribeHosts` shows `MediaWiped` for every retired
+host. The boot surface and uplink route for the report is task 12b.
+
 ### State and layout
 
 | Prefix | Contents | Group |

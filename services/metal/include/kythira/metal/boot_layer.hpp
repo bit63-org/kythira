@@ -53,6 +53,10 @@
 /// boot_url https://boot.lan:8471
 /// ```
 ///
+/// A host in `wiping` also gets `wipe_token <64 hex digits>`, the one-use
+/// token its wipe image reports with in place of the certificate revoked
+/// on the way in (task 12, Requirement 11.4).
+///
 /// `boot` is the event that moved the host into `booting` (or `wiping`),
 /// which it keeps through enrollment and service, so every reprovision
 /// gets a fresh measurement and a reboot in service the same one. An
@@ -203,6 +207,9 @@ inline constexpr std::string_view discovery_provisioning_header = "kythira-metal
     out += "\nboot " + std::to_string(boot_entry(h));
     out += "\nboot_node " + boot_node.id;
     out += "\nboot_url " + boot_url(boot_node.address);
+    if (h.state == host_state::wiping && !h.wipe_token.empty()) {
+        out += "\nwipe_token " + api_detail::hex(h.wipe_token);
+    }
     out += "\n";
     // A storage vm_host's service VMs, for hull (task 18): measured with
     // the rest of the file into PCR 15.

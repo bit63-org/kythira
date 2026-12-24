@@ -106,6 +106,12 @@ kythira_metal_test(metal_host_checks_wire_test metal_host_checks_wire_test.cpp)
 set_tests_properties(metal_host_checks_wire_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 12a, Requirements 11.1-11.7, 13.1: revoke before the wipe, the
+# one-use wipe token, the per-drive report, and lost hosts retired unwiped.
+kythira_metal_test(metal_wipe_test metal_wipe_test.cpp)
+set_tests_properties(metal_wipe_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

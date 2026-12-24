@@ -421,6 +421,40 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
                                    {"Drives", std::move(drives)},
                                    {"Links", std::move(links)}};
     }
+    if (!h.revoked_serials.empty()) {
+        // Every certificate revoked for the host (task 12): the CA's
+        // revocation list is the union over hosts.
+        json::array revoked;
+        for (const auto& serial : h.revoked_serials) {
+            revoked.emplace_back(serial);
+        }
+        o["RevokedCertificateSerials"] = std::move(revoked);
+    }
+    if (h.wipe) {
+        // What the wipe image did (task 12, Requirement 11.2); never the
+        // token. A drive that did not sanitize is listed for physical
+        // destruction (11.5).
+        json::array drives;
+        for (const auto& d : h.wipe->drives) {
+            drives.push_back(json::object{{"Serial", d.serial},
+                                          {"KeyDestroyed", d.key_destroyed},
+                                          {"Method", to_string(d.method)},
+                                          {"Sanitized", d.sanitized},
+                                          {"Detail", d.detail}});
+        }
+        json::array destroy;
+        for (auto& serial : drives_to_destroy(*h.wipe)) {
+            destroy.emplace_back(std::move(serial));
+        }
+        o["Wipe"] = json::object{{"TpmCleared", h.wipe->tpm_cleared},
+                                 {"Drives", std::move(drives)},
+                                 {"NeedsPhysicalDestruction", std::move(destroy)}};
+    }
+    if (h.state == host_state::retired) {
+        // Requirement 11.6: a host retired without a wipe (from `lost`)
+        // says its media were not wiped.
+        o["MediaWiped"] = h.wipe.has_value() && h.wipe->tpm_cleared;
+    }
     if (h.drain_force) {
         o["DrainForce"] = true;
     }
@@ -610,6 +644,8 @@ private:
                 return error(429, "LimitExceededException", r.detail);
             case registry_status::exists:
                 return error(409, "ResourceExistsException", r.detail);
+            case registry_status::forbidden:
+                return error(403, "AccessDeniedException", r.detail);
             case registry_status::invalid:
                 break;
         }

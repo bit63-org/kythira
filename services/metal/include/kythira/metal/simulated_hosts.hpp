@@ -222,6 +222,24 @@ public:
     /// where a test sends signed reports through the boot surface instead
     /// (task 9b).
     bool play_checks = true;
+    /// Send each wiped host's wipe report straight to the registry, with
+    /// its token (task 12). Off where a test sends it through the boot
+    /// surface instead.
+    bool play_wipe = true;
+    /// What a host's wipe image reports: by default every drive its
+    /// self-check would report destroyed and crypto-erased, and the TPM
+    /// cleared.
+    std::function<wipe_report(const host_record&)> wipe_for = [this](const host_record& h) {
+        wipe_report w{.drives = {}, .tpm_cleared = true};
+        for (const auto& d : report_for(h).drives) {
+            w.drives.push_back({.serial = d.serial,
+                                .key_destroyed = true,
+                                .method = sanitize_method::crypto_erase,
+                                .sanitized = true,
+                                .detail = {}});
+        }
+        return w;
+    };
     /// Finish sanitize steps at once, as hull's sanitize mode would. Off
     /// where a `sanitize_agent` finishes them (task 19).
     bool play_sanitize = true;
@@ -334,12 +352,16 @@ private:
                                     std::to_string(m.network_boots));
             }
             case host_state::wiping:
-                if (h.step.kind == step_kind::wipe && h.step.state_entered == h.state_entered) {
+                if (play_wipe && h.step.kind == step_kind::wipe &&
+                    h.step.state_entered == h.state_entered) {
+                    // The wipe image reports with the token from its
+                    // provisioning file (task 12), then powers off.
+                    m.power = power_state::off;
                     return propose(now_ms, "wipe-image",
-                                   report_step_command{.host_id = h.host_id,
+                                   report_wipe_command{.host_id = h.host_id,
                                                        .seq = h.step.seq,
-                                                       .ok = true,
-                                                       .detail = "2 drives sanitized"});
+                                                       .token = h.wipe_token,
+                                                       .report = wipe_for(h)});
                 }
                 return 0;
             default:
