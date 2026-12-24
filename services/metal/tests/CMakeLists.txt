@@ -125,6 +125,12 @@ kythira_metal_test(metal_redfish_test metal_redfish_test.cpp)
 set_tests_properties(metal_redfish_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 10b, Requirements 5.1, 5.3, 5.7: the ipmi driver's command lines
+# and recorded answers, and run_command against real children.
+kythira_metal_test(metal_ipmi_test metal_ipmi_test.cpp)
+set_tests_properties(metal_ipmi_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

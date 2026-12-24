@@ -306,7 +306,9 @@ is one PR unless noted.
     allows, one-time UEFI PXE or disk override, serial, TPM and Secure
     Boot inventory; BMC credentials unsealed with KMS `Decrypt`;
     recorded-exchange tests
-  - [ ] 10b. The `ipmi` driver (PR #1308)
+  - [x] 10b. The `ipmi` driver: `ipmitool -I lanplus -C 17` as a child,
+    the password through the environment, cipher suite 0 refused
+    (`ipmi_driver.hpp`, `run_command`)
   - [x] 10c. The `manual` driver: the boot node posts the operator task
     on the step, `DescribeHosts` shows it as `PowerTask`, and
     `ConfirmPowerTask` finishes it; no deadline unless configured

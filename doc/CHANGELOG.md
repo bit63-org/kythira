@@ -21,6 +21,10 @@ current list of outstanding work, see [TODO.md](TODO.md).
   physical destruction and the host still retires, and a TPM left
   uncleared fails the wipe. `DescribeHosts` shows the wipe, the revoked
   serials and `MediaWiped` (metal-host-lifecycle task 12a).
+- **Metal has an IPMI power driver.** It runs `ipmitool` over IPMI 2.0
+  LAN with cipher suite 17, never 0, with the BMC password passed only in
+  the child's environment, and kills a call that runs past its deadline
+  (metal-host-lifecycle task 10b).
 - **Metal has a Redfish power driver.** It finds the BMC's one system,
   reads and sets power through the BMC's own reset action using only the
   reset types the BMC allows, sets a one-time UEFI network or disk boot,
