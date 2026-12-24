@@ -2362,6 +2362,9 @@ private:
     /// The topology `CLUSTER SLOTS|SHARDS|NODES` describe, and this
     /// gateway's node id.
     auto cluster_topology() -> std::pair<std::vector<redis_cluster::shard>, std::string>;
+    /// Whether `cmd` is a shipped command with keys and a Kythira member
+    /// runs here, so its client is a cluster client of that member.
+    [[nodiscard]] auto member_keyed(std::string_view upper, const resp_command& cmd) const -> bool;
     /// `-MOVED slot host:port` for a command whose slot another gateway's
     /// node leads (`KYTHIRA_REDIS_CLUSTER_REDIRECTS=on`, slot keyspace,
     /// Requirement 34.4); nothing when this gateway should serve it.

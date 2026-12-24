@@ -7,6 +7,7 @@
 ///        layer. The front end it extends is in redis_front_end_impl.hpp.
 
 #include <raft/asio_listeners.hpp>
+#include <kythira/redis/redis_cluster_member_view.hpp>
 #include <kythira/redis/redis_front_end_impl.hpp>
 #include <kythira/redis/redis_gateway.hpp>
 
@@ -1328,6 +1329,14 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
     if (auto moved = cluster_redirect(s, upper, cmd, hold)) {
         return finish(std::move(*moved));
     }
+    // A keyed command a cluster client sends to the member served here
+    // gets Kythira's retry error as `-CLUSTERDOWN`, which cluster clients
+    // retry (redis_member_client_reply says why).
+    const bool member_client = !s._internal && !s._in_multi && member_keyed(upper, cmd);
+    auto served = [&](std::string reply) {
+        return finish(member_client ? redis_member_client_reply(std::move(reply))
+                                    : std::move(reply));
+    };
     // A command on keys of a slot being exported holds them until it has
     // run, so the export moves none of them under it.
     struct release_hold {
@@ -1352,9 +1361,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         if (const auto* info = find_redis_command(upper);
             info != nullptr && !s._in_multi &&
             redis_blocking::is_blocking(static_cast<redis_command_id>(info->id))) {
-            return finish(this->handle_blocking(s, static_cast<redis_command_id>(info->id), cmd));
+            return served(this->handle_blocking(s, static_cast<redis_command_id>(info->id), cmd));
         }
-        return finish(call_front_end(s, upper, cmd));
+        return served(call_front_end(s, upper, cmd));
     }
     // A client's command runs on one serving host from start to end
     // (task 33): a keyspace switch waits for it. KYTHIRA.KEYSPACE itself
@@ -1371,9 +1380,9 @@ auto redis_gateway<Host, Logger, Metrics>::execute(session& s, const resp_comman
         serving = std::shared_lock(this->_serving_mu);
     }
     if (auto refused = this->promote_keys(s, upper, cmd)) {
-        return finish(std::move(*refused));
+        return served(std::move(*refused));
     }
-    return finish(this->execute_command(s, upper, cmd));
+    return served(this->execute_command(s, upper, cmd));
 }
 
 template<typename Host, typename Logger, typename Metrics>
@@ -2586,6 +2595,19 @@ auto redis_gateway<Host, Logger, Metrics>::gateway_address_of(const node_id_type
         }
     }
     return this->forward_endpoint(node);
+}
+
+/// A shipped command with keys, while a Kythira member runs here: one
+/// `member_redirect` routes by slot (task 13c).
+template<typename Host, typename Logger, typename Metrics>
+auto redis_gateway<Host, Logger, Metrics>::member_keyed(std::string_view upper,
+                                                        const resp_command& cmd) const -> bool {
+    if (this->cluster_member_view() == nullptr) {
+        return false;
+    }
+    const auto* info = find_redis_command(upper);
+    return info != nullptr && info->status == redis_command_status::shipped &&
+           !redis_cluster::command_keys(*info, cmd._argv).empty();
 }
 
 /// Requirement 34.4: with redirects on, a single-slot command whose group
