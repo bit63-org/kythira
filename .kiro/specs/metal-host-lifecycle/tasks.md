@@ -370,8 +370,12 @@ is one PR unless noted.
     (`wipe_report.hpp`, `report_wipe_command`), drives listed for
     destruction, a TPM left uncleared failing the step, `RetireHost` on
     a lost host recording unwiped media; snapshot v8
-  - [ ] 12b. The wipe report over the boot surface and the uplink, and
-    the wipe image's side (NVMe and ATA sanitize, TPM clear)
+  - [x] 12b. The wipe report over the boot surface (`POST /v1/wipe`) and
+    the uplink (`/kythira-metal/v1/boot/wipe`), strict JSON with the
+    token as hex, fuzzed (`wipe_wire.hpp`)
+  - [ ] 12c. The wipe image itself: NVMe Sanitize and ATA Secure Erase,
+    the sanitize log read back, the TPM cleared, the report posted, power
+    off (with the image builds of tasks 6 and 7)
 
 - [ ] 13. Reprovisioning and role changes
   - Includes `linux` `khold`/`s3_storage` to a `vm_host` running the same

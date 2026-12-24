@@ -137,6 +137,12 @@ kythira_metal_test(metal_bmc_drivers_test metal_bmc_drivers_test.cpp)
 set_tests_properties(metal_bmc_drivers_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 12b, Requirements 11.2, 11.4: the wipe report's JSON, through the
+# boot surface beside the data layer and over the uplink from apart.
+kythira_metal_test(metal_wipe_wire_test metal_wipe_wire_test.cpp)
+set_tests_properties(metal_wipe_wire_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

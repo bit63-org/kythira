@@ -57,6 +57,7 @@ it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
 | `include/kythira/metal/redfish_driver.hpp` | the `redfish` power driver over a pinned-certificate transport, its inventory, and BMC logins unsealed with KMS | 10a |
 | `include/kythira/metal/ipmi_driver.hpp` | the `ipmi` power driver over `ipmitool` (cipher suite 17, the password in the environment), and `run_command` (a child without a shell, with a deadline) | 10b |
 | `include/kythira/metal/bmc_drivers.hpp` | the boot node's per-host `redfish` and `ipmi` drivers, built from the host's power settings with the login unsealed once per setting | 10d |
+| `include/kythira/metal/wipe_wire.hpp` | the wipe image's report as JSON, and the data layer taking it from a boot node (`accept_wipe`) | 12b |
 | `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults, and the environment that plays the rest of the system for them | 4a |
 | `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |

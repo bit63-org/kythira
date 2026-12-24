@@ -78,6 +78,7 @@
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
 #include <kythira/metal/registry_codec.hpp>
+#include <kythira/metal/wipe_wire.hpp>
 
 #include <openssl/evp.h>
 
@@ -749,6 +750,13 @@ public:
         (void)body;
         return std::nullopt;
     }
+    /// Relays a wipe image's report (wipe_wire.hpp) unchanged, the same
+    /// way (task 12b).
+    [[nodiscard]] virtual auto wipe(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> {
+        (void)body;
+        return std::nullopt;
+    }
 };
 
 /// The uplink of a boot layer beside the data layer: the registry itself.
@@ -783,6 +791,14 @@ public:
                                                                    "CA for host certificates"})};
         }
         const auto a = accept_checks(_registry, *_checks, body, _id, _now());
+        if (a.status == 503) {
+            return std::nullopt;
+        }
+        return std::pair{a.status, encode_checks_answer(a)};
+    }
+    [[nodiscard]] auto wipe(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        const auto a = accept_wipe(_registry, body, _id, _now());
         if (a.status == 503) {
             return std::nullopt;
         }
@@ -1049,6 +1065,23 @@ public:
                 return bd::error(413, "the report is larger than 512 KiB");
             }
             auto r = _uplink.checks(req.body);
+            if (!r) {
+                return bd::error(503, "the data layer is unreachable; send the report again");
+            }
+            return {.status = r->first,
+                    .content_type = "application/json",
+                    .body = std::move(r->second)};
+        }
+        if (path == "/v1/wipe") {
+            // The wipe image's report (task 12b): its token, not a
+            // certificate, says whose it is.
+            if (req.method != "POST") {
+                return bd::error(405, "use POST");
+            }
+            if (req.body.size() > max_wipe_body) {
+                return bd::error(413, "the report is larger than 256 KiB");
+            }
+            auto r = _uplink.wipe(req.body);
             if (!r) {
                 return bd::error(503, "the data layer is unreachable; send the report again");
             }

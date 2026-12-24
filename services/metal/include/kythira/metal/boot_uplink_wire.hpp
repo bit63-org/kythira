@@ -84,6 +84,8 @@ inline constexpr std::string_view boot_discovery_path = "/kythira-metal/v1/boot/
 inline constexpr std::string_view boot_power_steps_path = "/kythira-metal/v1/boot/power-steps";
 inline constexpr std::string_view boot_power_path = "/kythira-metal/v1/boot/power";
 inline constexpr std::string_view boot_checks_path = "/kythira-metal/v1/boot/checks";
+/// A wipe image's report, relayed (task 12b).
+inline constexpr std::string_view boot_wipe_path = "/kythira-metal/v1/boot/wipe";
 /// The most power steps, and the largest body, one answer carries.
 inline constexpr std::size_t max_power_steps = 4096;
 inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
@@ -381,6 +383,12 @@ struct boot_uplink_response {
                 .content_type = "application/json",
                 .body = encode_checks_answer(a)};
     }
+    if (method == "POST" && path == boot_wipe_path) {
+        const auto a = accept_wipe(registry, body, node, now_ms);
+        return {.status = a.status,
+                .content_type = "application/json",
+                .body = encode_checks_answer(a)};
+    }
     return json_error(404, "no such boot uplink call");
 }
 
@@ -427,6 +435,15 @@ public:
     [[nodiscard]] auto checks(std::string_view body)
         -> std::optional<std::pair<unsigned, std::string>> override {
         auto r = _transport("POST", boot_checks_path, std::string(body));
+        if (!r || r->first == 503) {
+            return std::nullopt;
+        }
+        return r;
+    }
+
+    [[nodiscard]] auto wipe(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        auto r = _transport("POST", boot_wipe_path, std::string(body));
         if (!r || r->first == 503) {
             return std::nullopt;
         }

@@ -4,12 +4,12 @@
 // Task 5 (Requirement 16.2): seeded mutations through every boot-layer
 // parser of host-supplied or stored bytes: discovery reports, the boot
 // surface's request targets and bodies, boot snapshots read back from
-// the last-copy cache, and the boot uplink's power steps and power reports
-// (task 5b-2). Every input is answered or refused without reading
-// out of bounds (the sanitizer legs run this test), a report that decodes
-// re-encodes to one that decodes the same, and a boot script is only ever
-// served for a canonical MAC. KYTHIRA_METAL_FUZZ_ITERATIONS overrides the
-// count.
+// the last-copy cache, the boot uplink's power steps and power reports
+// (task 5b-2), and wipe reports (task 12b). Every input is answered or
+// refused without reading out of bounds (the sanitizer legs run this
+// test), a report that decodes re-encodes to one that decodes the same,
+// and a boot script is only ever served for a canonical MAC.
+// KYTHIRA_METAL_FUZZ_ITERATIONS overrides the count.
 
 #define BOOST_TEST_MODULE metal_boot_fuzz_test
 
@@ -262,4 +262,39 @@ BOOST_AUTO_TEST_CASE(power_steps_and_reports) {
         }
     }
     BOOST_TEST_MESSAGE(accepted << " mutated power step lists decoded");
+}
+
+// Task 12b: the wipe image's report, posted to the boot surface by a host
+// whose certificate is revoked.
+BOOST_AUTO_TEST_CASE(wipe_reports) {
+    std::mt19937_64 rng(15);
+    m::wipe_submission s{.host_id = 7,
+                         .seq = 4,
+                         .token = m::bytes(32, 0xab),
+                         .report = {.drives = {{.serial = "S1",
+                                                .key_destroyed = true,
+                                                .method = m::sanitize_method::crypto_erase,
+                                                .sanitized = true,
+                                                .detail = "sanitize log: done"},
+                                               {.serial = "S2",
+                                                .key_destroyed = false,
+                                                .method = m::sanitize_method::none,
+                                                .sanitized = false,
+                                                .detail = {}}},
+                                    .tpm_cleared = true}};
+    const auto body = m::encode_wipe_json(s);
+    BOOST_TEST_REQUIRE((m::decode_wipe_json(body).value() == s));
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        const auto d = m::decode_wipe_json(mutate(body, rng));
+        if (d) {
+            ++accepted;
+            BOOST_TEST(!m::wipe_report_fault(d->report).has_value());
+            BOOST_TEST(d->token.size() == 32U);
+            const auto again = m::decode_wipe_json(m::encode_wipe_json(*d));
+            BOOST_TEST_REQUIRE(again.ok(), again.error());
+            BOOST_TEST((*again == *d));
+        }
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated wipe reports decoded");
 }
