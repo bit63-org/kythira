@@ -266,8 +266,11 @@ if [[ "$mode" == controller ]]; then
     victim=${members%%,*}
     log "step 2: ${prefix}-$victim lost for good under load (members $members)"
     "$runtime" rm -f "${prefix}-$victim" >/dev/null
+    # The controller only reads the name and removes the file, which the
+    # world-writable directory allows. Nothing may touch the file after
+    # it appears: the controller can remove it at once, so a chmod here
+    # failed with "No such file or directory" and set -e ended the run.
     touch "$work/commands/lost-$victim"
-    chmod a+rw "$work/commands/lost-$victim"
     # Every group that held it gets the server it did not use; the old
     # member leaves once the new one is in sync.
     for ((i = 0; i < 3000; i++)); do
