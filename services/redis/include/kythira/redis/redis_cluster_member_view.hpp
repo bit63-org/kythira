@@ -44,6 +44,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -392,6 +393,36 @@ struct redis_member_view_slot_row {
 [[nodiscard]] inline auto redis_member_view_health(const redis_member_view_node& n) -> std::string {
     return n.is(redis_bus_node_flag::fail) || n.is(redis_bus_node_flag::pfail) ? "failed"
                                                                                : "online";
+}
+
+/// A keyed command's reply, as a member's cluster client gets it.
+///
+/// Kythira answers a command that could not reach its shard for a moment
+/// (no leader elected yet, a data node that did not answer in time, a
+/// route that changed under it) with `-ERR <why>, retry`. A Redis Cluster
+/// client knows no such convention: redis-py raises a plain
+/// `ResponseError` and go-redis returns it, so the application sees the
+/// failure. A Redis node in the same state (its slot's primary failed and
+/// no replica took over yet) answers `-CLUSTERDOWN`, which every cluster
+/// client retries after refreshing its slot map: redis-py up to its
+/// retry count with a pause each time, go-redis up to its redirect limit
+/// with back-off. So a member's client gets the retry error as
+/// `-CLUSTERDOWN <why>, retry`, with the same text after the code.
+///
+/// As with a socket timeout, which these clients also retry, a write that
+/// timed out on its way to the shard may still commit, so a retried
+/// command may apply twice; the retry error has always carried that.
+///
+/// Only a whole reply that is one `-ERR ..., retry` error changes: an
+/// array (EXEC's, say) or any other error passes through.
+[[nodiscard]] inline auto redis_member_client_reply(std::string reply) -> std::string {
+    constexpr std::string_view err = "-ERR ";
+    constexpr std::string_view retry = ", retry\r\n";
+    if (!reply.starts_with(err) || !reply.ends_with(retry) ||
+        reply.find("\r\n") != reply.size() - 2) {
+        return reply;
+    }
+    return "-CLUSTERDOWN " + reply.substr(err.size());
 }
 
 }  // namespace kythira

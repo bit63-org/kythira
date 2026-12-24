@@ -195,3 +195,22 @@ BOOST_AUTO_TEST_CASE(an_importing_slot_is_served_only_after_asking) {
     BOOST_TEST(!after.redirect(100).has_value());
     BOOST_TEST(after._importing.empty());
 }
+
+BOOST_AUTO_TEST_CASE(a_member_client_gets_the_retry_error_as_clusterdown) {
+    // A cluster client retries -CLUSTERDOWN; Kythira's -ERR ..., retry is
+    // a plain error to it.
+    BOOST_TEST(redis_member_client_reply("-ERR shard has no reachable leader, retry\r\n") ==
+               "-CLUSTERDOWN shard has no reachable leader, retry\r\n");
+    BOOST_TEST(redis_member_client_reply("-ERR timeout submitting to shard, retry\r\n") ==
+               "-CLUSTERDOWN timeout submitting to shard, retry\r\n");
+    // Anything else passes through: a value, a final error, another
+    // code, a retry that is not the reply's end, an array holding one.
+    for (const std::string r :
+         {"+OK\r\n", ":7\r\n", "$5\r\n, retry\r\n", "-ERR no shard owns this key\r\n",
+          "-TRYAGAIN Multiple keys request during rehashing of slot\r\n",
+          "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+          "-ERR too many authentication failures from this address, retry later\r\n",
+          "*2\r\n:1\r\n-ERR shard has no reachable leader, retry\r\n"}) {
+        BOOST_TEST(redis_member_client_reply(r) == r);
+    }
+}
