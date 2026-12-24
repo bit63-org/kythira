@@ -13,6 +13,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/metal/metal_api.hpp>
+#include <kythira/metal/workflow.hpp>
 #include <kythira/metal/metal_signer.hpp>
 
 #include <raft/static_key_authorizer.hpp>
@@ -452,6 +453,75 @@ BOOST_AUTO_TEST_CASE(service_layouts_through_the_api) {
     BOOST_TEST(h.at("Layout").as_object().at("ServiceVms").as_array().size() == 1U);
 }
 
+// Task 10c, Requirement 5.5: a manual host's power step is an operator
+// task, shown by DescribeHosts and finished by ConfirmPowerTask.
+BOOST_AUTO_TEST_CASE(a_manual_hosts_power_task_is_confirmed_by_the_operator) {
+    fixture f;
+    auto r = f.send("RegisterHost", {{"Class", "storage"},
+                                     {"Role", "khold"},
+                                     {"Identity",
+                                      {{"EkHash", std::string(63, '0') + "5"},
+                                       {"Macs", json::array{"02:00:00:00:00:05"}},
+                                       {"Serial", "SN-5"}}},
+                                     {"Power", {{"Driver", "manual"}}}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    const auto ipmi = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+
+    // No task before the boot node posts one.
+    r = f.send("ConfirmPowerTask", {{"HostId", id}});
+    BOOST_TEST(r.status == 409, r.raw);
+    BOOST_TEST(!f.host(id).contains("PowerTask"));
+
+    // The engine begins a netboot step and the boot node posts the task,
+    // as boot_agent does for a manual host.
+    std::uint64_t entered = 0;
+    BOOST_TEST_REQUIRE(f.registry.read(
+        [&](const m::registry_state_machine<>& sm) { entered = sm.host(id)->state_entered; }));
+    auto b = f.registry.propose({.now_ms = 2,
+                                 .actor = "workflow",
+                                 .op = m::begin_step_command{.host_id = id,
+                                                             .state = m::host_state::registered,
+                                                             .state_entered = entered,
+                                                             .kind = m::step_kind::netboot,
+                                                             .deadline_ms = 0}});
+    BOOST_TEST_REQUIRE(b->ok(), b->detail);
+    m::host_record rec;
+    BOOST_TEST_REQUIRE(
+        f.registry.read([&](const m::registry_state_machine<>& sm) { rec = *sm.host(id); }));
+    b = f.registry.propose({.now_ms = 3,
+                            .actor = "bn-1",
+                            .op = m::step_power_command{.host_id = id,
+                                                        .seq = rec.step.seq,
+                                                        .phase = m::power_phase::started,
+                                                        .detail = m::manual_power_task(rec)}});
+    BOOST_TEST_REQUIRE(b->ok(), b->detail);
+    const auto h = f.host(id);
+    const auto& task = h.at("PowerTask").as_object();
+    BOOST_TEST(task.at("Seq").to_number<std::uint64_t>() == rec.step.seq);
+    BOOST_TEST(task.at("Task").as_string().starts_with("power on host " + std::to_string(id)));
+
+    // A read-only key cannot confirm; a stale step is refused; then the
+    // operator confirms once.
+    BOOST_TEST(f.send("ConfirmPowerTask", {{"HostId", id}}, "AKIAREAD", "read-secret").status ==
+               403);
+    r = f.send("ConfirmPowerTask", {{"HostId", id}, {"Seq", rec.step.seq + 1}});
+    BOOST_TEST(r.status == 409, r.raw);
+    r = f.send("ConfirmPowerTask", {{"HostId", id}, {"Seq", rec.step.seq}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!f.host(id).contains("PowerTask"));
+    BOOST_TEST_REQUIRE(
+        f.registry.read([&](const m::registry_state_machine<>& sm) { rec = *sm.host(id); }));
+    BOOST_TEST((rec.step.status == m::step_status::done));
+    BOOST_TEST(rec.events.back().actor == "arn:aws:iam::111111111111:user/admin");
+    BOOST_TEST(f.send("ConfirmPowerTask", {{"HostId", id}}).status == 409);
+
+    // A host with a BMC is powered by its driver, never by an operator.
+    r = f.send("ConfirmPowerTask", {{"HostId", ipmi}});
+    BOOST_TEST(r.status == 409, r.raw);
+    BOOST_TEST(r.body.at("message").as_string().find("ipmi driver") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();
@@ -661,7 +731,7 @@ BOOST_AUTO_TEST_CASE(the_action_table_names_every_operation) {
     for (const auto* name :
          {"RegisterHost", "UpdateHost", "DescribeHosts", "DescribeHostEvents",
           "OpenEnrollmentWindow", "ProvisionHost", "ReprovisionHost", "CordonHost", "UncordonHost",
-          "DrainHost", "DeprovisionHost", "DeclareHostLost", "RetireHost"}) {
+          "DrainHost", "DeprovisionHost", "DeclareHostLost", "RetireHost", "ConfirmPowerTask"}) {
         BOOST_TEST(m::find_operation(name).has_value(), name);
     }
 }

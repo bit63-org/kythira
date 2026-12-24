@@ -484,11 +484,42 @@ BOOST_AUTO_TEST_CASE(a_manual_driver_waits_without_a_deadline) {
     w.goal(id, m::host_goal::in_service);
     w.round();
     BOOST_TEST(w.host(id).step.deadline_ms == 0);
-    // The simulated boot node has no manual driver: the step fails with
-    // that, rather than hanging.
-    w.round();
-    BOOST_TEST_REQUIRE(w.until(w.in(id, failed), 5));
-    BOOST_TEST(w.host(id).failure_reason.find("no manual driver") != std::string::npos);
+    // Requirement 5.5: the boot node posts the operator task and waits,
+    // with no deadline, however long the operator takes.
+    for (int i = 0; i < 50; ++i) {
+        w.round();
+    }
+    auto h = w.host(id);
+    BOOST_TEST((h.state == registered));
+    BOOST_TEST((h.step.status == m::step_status::running));
+    BOOST_TEST(h.step.detail ==
+               "power on host " + std::to_string(id) +
+                   ", or power cycle it if it is on, and choose network boot; then run "
+                   "ConfirmPowerTask");
+    BOOST_TEST(h.events.back().detail.find("power action started: power on host") !=
+               std::string::npos);
+    // The operator confirms each task (ConfirmPowerTask): the discovery
+    // boot, then the role image's, and the host goes into service.
+    int confirmed = 0;
+    BOOST_TEST_REQUIRE(w.until(
+        [&] {
+            h = w.host(id);
+            if (h.step.status == m::step_status::running && !h.step.powered &&
+                m::needs_power(h.step.kind)) {
+                const auto r =
+                    w.registry.propose({.now_ms = w.now,
+                                        .actor = "operator",
+                                        .op = m::step_power_command{.host_id = id,
+                                                                    .seq = h.step.seq,
+                                                                    .phase = m::power_phase::done,
+                                                                    .detail = {}}});
+                BOOST_TEST_REQUIRE(r->ok(), r->detail);
+                ++confirmed;
+            }
+            return h.state == in_service;
+        },
+        200));
+    BOOST_TEST(confirmed == 2);
 }
 
 BOOST_AUTO_TEST_CASE(random_faults_then_every_host_reaches_service) {

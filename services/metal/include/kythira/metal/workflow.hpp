@@ -328,6 +328,17 @@ private:
     registry_access& _registry;
 };
 
+/// What the operator is asked to do for a manual host's power step
+/// (Requirement 5.5). Only the host id and the step: a boot node apart
+/// sees no more of the host than its power step, and DescribeHosts shows
+/// the serial and rack beside the task.
+[[nodiscard]] inline auto manual_power_task(const host_record& h) -> std::string {
+    const std::string who = "host " + std::to_string(h.host_id);
+    const std::string why = h.step.kind == step_kind::wipe ? " to wipe it" : "";
+    return "power on " + who + ", or power cycle it if it is on, and choose network boot" + why +
+           "; then run ConfirmPowerTask";
+}
+
 /// Performs the power steps of the hosts assigned to one boot node.
 class boot_agent {
 public:
@@ -369,6 +380,14 @@ private:
     }
 
     auto act(const host_record& h, std::int64_t now_ms) -> void {
+        if (h.power.driver == power_driver::manual) {
+            // Requirement 5.5: the step becomes an operator task, and the
+            // operator's ConfirmPowerTask finishes it; nothing here acts.
+            if (h.step.status == step_status::pending) {
+                (void)report(h, now_ms, power_phase::started, manual_power_task(h));
+            }
+            return;
+        }
         auto* d = _drivers(h);
         const auto key = std::make_pair(h.host_id, h.step.seq);
         if (d == nullptr) {

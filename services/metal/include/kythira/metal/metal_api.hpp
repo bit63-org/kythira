@@ -317,6 +317,13 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
 /// A host as the API shows it: never its BMC credentials. `rack` is the
 /// record its rack names, when it names one: the host then shows its
 /// failure domains (Requirement 1.7), which EC2, khold and S3 place by.
+/// Whether a manual host's power step waits on the operator: the boot
+/// node posted the task and nobody has confirmed it (Requirement 5.5).
+[[nodiscard]] inline auto manual_task_open(const host_record& h) -> bool {
+    return h.power.driver == power_driver::manual && needs_power(h.step.kind) &&
+           h.step.status == step_status::running && !h.step.powered;
+}
+
 [[nodiscard]] inline auto host_json(const host_record& h, std::string_view arn,
                                     const rack_record* rack = nullptr) -> json::object {
     json::array macs;
@@ -383,6 +390,11 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (h.topology) {
         o["Topology"] = json::object{{"NumaNodes", h.topology->nodes.size()},
                                      {"IommuStrict", h.topology->iommu_strict}};
+    }
+    if (manual_task_open(h)) {
+        // Requirement 5.5: what the operator is asked to do, and the step
+        // ConfirmPowerTask names.
+        o["PowerTask"] = json::object{{"Seq", h.step.seq}, {"Task", h.step.detail}};
     }
     if (h.drain_force) {
         o["DrainForce"] = true;
@@ -785,6 +797,8 @@ private:
                 return describe_racks(c);
             case api_operation::update_host_layout:
                 return update_host_layout(c);
+            case api_operation::confirm_power_task:
+                return confirm_power_task(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -1075,6 +1089,46 @@ private:
         }
         return commit(c,
                       transition_command{.host_id = id, .from = from, .to = to, .reason = reason},
+                      "", host_answer);
+    }
+
+    /// Requirement 5.5: the operator did what a manual host's power step
+    /// asked. Only for the task the host shows now (`Seq`, when given,
+    /// must be its step), and only once the boot node has posted it.
+    [[nodiscard]] auto confirm_power_task(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        const auto seq = c.in.has("Seq") ? std::optional(c.in.u64("Seq")) : std::nullopt;
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        api_response missing;
+        const auto cur = current(id, missing);
+        if (!cur) {
+            return missing;
+        }
+        if (cur->power.driver != power_driver::manual) {
+            return error(409, "IncorrectStateException",
+                         "host " + std::to_string(id) + " has a " +
+                             std::string(to_string(cur->power.driver)) +
+                             " driver, which powers it without an operator");
+        }
+        if (!api_detail::manual_task_open(*cur)) {
+            return error(409, "IncorrectStateException",
+                         "host " + std::to_string(id) + " has no power task waiting");
+        }
+        if (seq && *seq != cur->step.seq) {
+            return error(409, "IncorrectStateException",
+                         "the host's power task is step " + std::to_string(cur->step.seq));
+        }
+        return commit(c,
+                      step_power_command{.host_id = id,
+                                         .seq = cur->step.seq,
+                                         .phase = power_phase::done,
+                                         .detail = "confirmed by " + c.who.arn},
                       "", host_answer);
     }
 

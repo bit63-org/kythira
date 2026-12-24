@@ -342,6 +342,15 @@ registration (most BMCs ship self-signed ones); `ipmi` runs `ipmitool
 host's own management link (the boot node asks the EC2 fleet layer to
 send it); `manual` turns the step into an operator task.
 
+As built (task 10c): for a `manual` host the boot node acts on nothing.
+It marks the power step started with the operator's task ("power on host
+7, or power cycle it if it is on, and choose network boot; then run
+ConfirmPowerTask"), which `DescribeHosts` shows as `PowerTask` with the
+step's `Seq`. `ConfirmPowerTask` (`HostId`, optional `Seq`) finishes it
+as the operator. It is refused for a host whose driver powers it, for a
+task the boot node has not posted, and for a stale step. The step has no
+deadline unless `manual_deadline_ms` is set.
+
 ### Drains ask the owning service
 
 Metal never moves data. It cordons, asks, and polls:

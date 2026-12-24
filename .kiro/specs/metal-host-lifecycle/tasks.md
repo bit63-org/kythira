@@ -300,6 +300,13 @@ is one PR unless noted.
 - [ ] 10. Redfish, IPMI and manual drivers
   - Redfish with a pinned BMC certificate; `ipmitool -I lanplus -C 17`;
     manual operator tasks; recorded-exchange tests
+  - [ ] 10a. The `redfish` driver (PR #1307)
+  - [ ] 10b. The `ipmi` driver (PR #1308)
+  - [x] 10c. The `manual` driver: the boot node posts the operator task
+    on the step, `DescribeHosts` shows it as `PowerTask`, and
+    `ConfirmPowerTask` finishes it; no deadline unless configured
+  - [ ] 10d. The drivers on the boot node: built per host from the
+    snapshot, credentials unsealed there, the BMC certificate pinned
   - _Requirements: 5.1-5.3, 5.5, 5.7, 16.5_
 
 - [x] 11. Joining services and drains

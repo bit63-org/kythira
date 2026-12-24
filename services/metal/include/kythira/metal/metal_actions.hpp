@@ -66,6 +66,8 @@ enum class api_operation : std::uint8_t {
     describe_racks,
     // Requirement 17.7, task 18.
     update_host_layout,
+    // Requirement 5.5, task 10c: a manual driver's operator task done.
+    confirm_power_task,
 };
 
 struct api_operation_info {
@@ -77,7 +79,7 @@ struct api_operation_info {
     bool on_host;
 };
 
-inline constexpr std::array<api_operation_info, 25> api_operations = {{
+inline constexpr std::array<api_operation_info, 26> api_operations = {{
     {api_operation::register_host, "RegisterHost", true, false},
     {api_operation::update_host, "UpdateHost", true, true},
     {api_operation::describe_hosts, "DescribeHosts", false, false},
@@ -103,6 +105,7 @@ inline constexpr std::array<api_operation_info, 25> api_operations = {{
     {api_operation::update_rack, "UpdateRack", true, false},
     {api_operation::describe_racks, "DescribeRacks", false, false},
     {api_operation::update_host_layout, "UpdateHostLayout", true, true},
+    {api_operation::confirm_power_task, "ConfirmPowerTask", true, true},
 }};
 
 // `info` indexes the table by the enum: every entry sits at its own value.
@@ -156,11 +159,11 @@ inline constexpr std::string_view host_arn_template =
     aws_auth::static_role_table t;
     t.service_prefix = std::string(api_service);
     t.read_only = {"Describe*"};
-    t.read_write = {"RegisterHost",    "UpdateHost",      "OpenEnrollmentWindow",
-                    "ProvisionHost",   "ReprovisionHost", "CordonHost",
-                    "UncordonHost",    "DrainHost",       "DeprovisionHost",
-                    "DeclareHostLost", "RetireHost",      "DiscardUnclaimedHost",
-                    "UpdateHostLayout"};
+    t.read_write = {"RegisterHost",     "UpdateHost",      "OpenEnrollmentWindow",
+                    "ProvisionHost",    "ReprovisionHost", "CordonHost",
+                    "UncordonHost",     "DrainHost",       "DeprovisionHost",
+                    "DeclareHostLost",  "RetireHost",      "DiscardUnclaimedHost",
+                    "UpdateHostLayout", "ConfirmPowerTask"};
     return t;
 }
 
