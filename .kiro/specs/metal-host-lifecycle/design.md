@@ -342,6 +342,20 @@ registration (most BMCs ship self-signed ones); `ipmi` runs `ipmitool
 host's own management link (the boot node asks the EC2 fleet layer to
 send it); `manual` turns the step into an operator task.
 
+As built (task 10a, `redfish_driver.hpp`): the driver finds the BMC's one
+system in `/redfish/v1/Systems` (a collection of several is a chassis
+manager a host record cannot name, and is refused), reads `PowerState`
+(`PoweringOn` counts as on and `PoweringOff` as off, since the engine
+reads again before it acts), resets through the system's own
+`#ComputerSystem.Reset` target with only the types the BMC lists (a
+cycle is `PowerCycle`, else `ForceRestart`), and sets the next boot with
+a one-time `Boot` override (UEFI `Pxe`, or `Hdd`). The inventory is
+`SerialNumber`, an enabled `TPM2_*` trusted module and the SecureBoot
+resource's `SecureBootEnable`, each only where the BMC shows it. A
+refusal is the step's error with the BMC's own message. The boot node
+unseals the login with KMS `Decrypt` under the BMC context. The HTTPS
+transport that checks the certificate pin is task 10d.
+
 As built (task 10c): for a `manual` host the boot node acts on nothing.
 It marks the power step started with the operator's task ("power on host
 7, or power cycle it if it is on, and choose network boot; then run

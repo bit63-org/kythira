@@ -12,6 +12,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
   physical destruction and the host still retires, and a TPM left
   uncleared fails the wipe. `DescribeHosts` shows the wipe, the revoked
   serials and `MediaWiped` (metal-host-lifecycle task 12a).
+- **Metal has a Redfish power driver.** It finds the BMC's one system,
+  reads and sets power through the BMC's own reset action using only the
+  reset types the BMC allows, sets a one-time UEFI network or disk boot,
+  and reads the serial number, TPM and Secure Boot state where the BMC
+  shows them. A BMC's refusal is the step's error, with the BMC's own
+  message. The boot node unseals BMC logins with KMS (metal-host-lifecycle
+  task 10a; the boot node wiring is task 10d).
 - **An operator can lower one metal host's storage link minimum to the
   1 GbE floor.** `UpdateHost` takes `StorageLinkMbps`, which replaces the
   host's role and service VM link minimums at its next checks (0 returns
