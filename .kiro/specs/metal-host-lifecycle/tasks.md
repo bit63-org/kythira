@@ -298,7 +298,7 @@ is one PR unless noted.
     in `DescribeHosts`
   - _Requirements: 7.1-7.3_
 
-- [ ] 10. Redfish, IPMI and manual drivers
+- [x] 10. Redfish, IPMI and manual drivers
   - Redfish with a pinned BMC certificate; `ipmitool -I lanplus -C 17`;
     manual operator tasks; recorded-exchange tests
   - [x] 10a. The `redfish` driver over a transport that carries the pin
@@ -312,8 +312,10 @@ is one PR unless noted.
   - [x] 10c. The `manual` driver: the boot node posts the operator task
     on the step, `DescribeHosts` shows it as `PowerTask`, and
     `ConfirmPowerTask` finishes it; no deadline unless configured
-  - [ ] 10d. The drivers on the boot node: built per host from the
+  - [x] 10d. The drivers on the boot node: built per host from the
     snapshot, credentials unsealed there, the BMC certificate pinned
+    (`bmc_drivers.hpp`, `cmd/metal_node/bmc_https.hpp`,
+    `KYTHIRA_METAL_BMC_UNSEAL_ARN`, `KYTHIRA_METAL_IPMITOOL`)
   - _Requirements: 5.1-5.3, 5.5, 5.7, 16.5_
 
 - [x] 11. Joining services and drains

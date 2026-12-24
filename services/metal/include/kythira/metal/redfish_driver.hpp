@@ -147,6 +147,8 @@ private:
 /// One HTTPS exchange with the BMC, the certificate pin checked by the
 /// transport: method, path, a JSON body (empty for none) and the login;
 /// the status and body, or nothing when the BMC did not answer in time.
+/// Status 0 is the transport's own refusal (a certificate that is not the
+/// pinned one), its reason in the body.
 using redfish_transport = std::function<std::optional<std::pair<unsigned, std::string>>(
     std::string_view method, std::string_view path, std::string_view body, const bmc_login& login)>;
 
@@ -166,6 +168,9 @@ namespace json = boost::json;
 
 /// The Redfish error's message, or the status alone.
 inline auto error_of(std::string_view what, unsigned status, std::string_view body) -> std::string {
+    if (status == 0) {
+        return "Redfish " + std::string(what) + ": " + std::string(body);
+    }
     std::string out = "Redfish " + std::string(what) + ": HTTP " + std::to_string(status);
     boost::system::error_code ec;
     auto v = json::parse(body, ec);

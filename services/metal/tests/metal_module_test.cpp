@@ -522,6 +522,16 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     bad_interval["KYTHIRA_METAL_WORKFLOW_INTERVAL_MS"] = "fast";
     BOOST_TEST(refused(bad_interval).find("KYTHIRA_METAL_WORKFLOW_INTERVAL_MS") !=
                std::string::npos);
+
+    // Task 10d: the principal a boot node unseals BMC logins as is an IAM
+    // ARN with its account.
+    for (const auto* bad : {"root", "arn:aws:iam::12345:user/boot", "arn:aws:s3:::bucket",
+                            "arn:aws:iam::123456789012:", "arn:aws:iam:us-east-1:123456789012:x"}) {
+        auto bad_unseal = env;
+        bad_unseal["KYTHIRA_METAL_BMC_UNSEAL_ARN"] = bad;
+        BOOST_TEST(refused(bad_unseal).find("KYTHIRA_METAL_BMC_UNSEAL_ARN") != std::string::npos,
+                   bad);
+    }
 }
 
 namespace {

@@ -46,6 +46,13 @@
 ///   KYTHIRA_METAL_BMC_KMS_KEY       the KMS key BMC credentials are sealed with,
 ///                                   through the co-located KMS module [none:
 ///                                   credentials are refused]
+///   KYTHIRA_METAL_BMC_UNSEAL_ARN    boot: the IAM principal the boot node
+///                                   unseals BMC credentials as, through
+///                                   the co-located KMS module (its key
+///                                   policy must grant it Decrypt) [none:
+///                                   Redfish and IPMI steps fail saying so]
+///   KYTHIRA_METAL_IPMITOOL          boot: the ipmitool binary
+///                                   [/usr/bin/ipmitool]
 ///   KYTHIRA_METAL_BOOT_NODE_ID      this node's boot node id     [the node id]
 ///   KYTHIRA_METAL_SIMULATED_HOSTS   1: simulated hosts and the `simulated`
 ///                                   driver, in process (simulated_hosts.hpp);
@@ -111,6 +118,9 @@
 /// Data directory: the node's metal/ in kythira_node, the node's own in
 /// metal_node; the group's Raft log and snapshots are in raft/<group id>/.
 
+#include "bmc_https.hpp"
+
+#include <kythira/metal/bmc_drivers.hpp>
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/registry_link.hpp>
@@ -188,6 +198,9 @@ struct metal_settings {
     /// Each member's API URL, by node id text.
     std::map<std::string, std::string> peer_urls;
     std::string bmc_kms_key;
+    /// The principal the boot node unseals BMC logins as (task 10d).
+    std::string bmc_unseal_arn;
+    std::string ipmitool = "/usr/bin/ipmitool";
     std::string boot_node_id;
     bool simulated = false;
     std::chrono::milliseconds workflow_interval{1000};
@@ -230,6 +243,28 @@ struct metal_settings {
 };
 
 namespace module_detail {
+
+/// The account of an IAM ARN `arn:<partition>:iam::<12 digits>:<resource>`,
+/// or nothing when it is not one.
+[[nodiscard]] inline auto unseal_account(std::string_view arn) -> std::optional<std::string> {
+    std::vector<std::string_view> parts;
+    std::size_t at = 0;
+    for (int i = 0; i < 5; ++i) {
+        const auto colon = arn.find(':', at);
+        if (colon == std::string_view::npos) {
+            return std::nullopt;
+        }
+        parts.push_back(arn.substr(at, colon - at));
+        at = colon + 1;
+    }
+    const auto account = parts[4];
+    if (parts[0] != "arn" || parts[1].empty() || parts[2] != "iam" || !parts[3].empty() ||
+        account.size() != 12 || account.find_first_not_of("0123456789") != std::string::npos ||
+        at >= arn.size()) {
+        return std::nullopt;
+    }
+    return std::string(account);
+}
 
 [[nodiscard]] inline auto split_list(const std::string& text) -> std::vector<std::string> {
     std::vector<std::string> out;
@@ -440,6 +475,12 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
     s.partition = env("KYTHIRA_METAL_PARTITION").value_or(s.partition);
     s.region = env("KYTHIRA_METAL_REGION").value_or(s.region);
     s.bmc_kms_key = get("KYTHIRA_METAL_BMC_KMS_KEY");
+    s.bmc_unseal_arn = get("KYTHIRA_METAL_BMC_UNSEAL_ARN");
+    if (!s.bmc_unseal_arn.empty() && !md::unseal_account(s.bmc_unseal_arn)) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_BMC_UNSEAL_ARN: expected arn:<partition>:iam::<account>:<resource>");
+    }
+    s.ipmitool = env("KYTHIRA_METAL_IPMITOOL").value_or(s.ipmitool);
     s.boot_node_id = env("KYTHIRA_METAL_BOOT_NODE_ID").value_or(node.node_id);
     s.tls_ca = node.tls_ca;
     s.host_ca = env("KYTHIRA_METAL_HOST_CA").value_or(node.tls_ca);
@@ -631,10 +672,12 @@ public:
     [[nodiscard]] auto data_subdir() const -> std::string override {
         return _standalone ? std::string() : std::string("metal");
     }
-    /// The KMS seals BMC credentials when a key is named.
+    /// The KMS seals BMC credentials when a key is named, and unseals
+    /// them on a boot node that names its principal.
     [[nodiscard]] auto starts_after() const -> std::vector<std::string> override {
-        return _settings.bmc_kms_key.empty() ? std::vector<std::string>{}
-                                             : std::vector<std::string>{"kms"};
+        return _settings.bmc_kms_key.empty() && _settings.bmc_unseal_arn.empty()
+                   ? std::vector<std::string>{}
+                   : std::vector<std::string>{"kms"};
     }
 
     [[nodiscard]] auto configure(const sn::env_lookup& raw) -> std::optional<std::string> override {
@@ -681,17 +724,13 @@ public:
         wc.actor = "workflow@" + kythira::host_node_id_text(_settings.node_id);
         _engine = std::make_unique<m::workflow_engine>(*_registry, wc);
         if (_settings.has(m::boot_role)) {
-            m::boot_agent::driver_lookup drivers = [](const m::host_record&) -> m::host_power* {
-                return nullptr;  // Redfish, IPMI and helm arrive with their tasks
-            };
             if (_settings.simulated) {
                 _fleet = std::make_unique<m::simulated_fleet>();
                 _drivers = std::make_unique<m::simulated_drivers>(*_fleet);
                 _environment = std::make_unique<m::simulated_environment>(*_fleet, *_registry);
-                drivers = _drivers->lookup();
             }
             _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id, *_registry,
-                                                     std::move(drivers));
+                                                     power_drivers());
             if (_settings.boot_port) {
                 _local_uplink = std::make_unique<m::local_uplink>(
                     *_registry, _settings.boot_node_id, [] { return now_ms(); });
@@ -739,13 +778,22 @@ public:
     }
 
     void start(sn::module_registry& registry) override {
-        if (!_settings.bmc_kms_key.empty()) {
+        if (!_settings.bmc_kms_key.empty() || !_settings.bmc_unseal_arn.empty()) {
             _kms = registry.lookup<sn::kms_endpoint>(std::string(sn::interface_names::kms_client));
             if (!_kms) {
                 throw std::invalid_argument(
-                    "KYTHIRA_METAL_BMC_KMS_KEY: no KMS module on this node publishes a client");
+                    "KYTHIRA_METAL_BMC_KMS_KEY / _BMC_UNSEAL_ARN: no KMS module on this node "
+                    "publishes a client");
             }
+        }
+        if (!_settings.bmc_kms_key.empty()) {
             _sealer = std::make_unique<m::kms_credential_sealer>(*_kms, _settings.bmc_kms_key);
+        }
+        if (!_settings.bmc_unseal_arn.empty()) {
+            aws_auth::principal_context who;
+            who.arn = _settings.bmc_unseal_arn;
+            who.account = *module_detail::unseal_account(_settings.bmc_unseal_arn);
+            _unsealer = std::make_unique<m::kms_credential_unsealer>(*_kms, std::move(who));
         }
         if (_raft) {
             _raft->start();
@@ -921,20 +969,46 @@ private:
     /// over the uplink.
     auto setup_apart(const m::boot_uplink_transport& transport) -> void {
         _remote_uplink = std::make_unique<m::remote_uplink>(transport);
-        m::boot_agent::driver_lookup drivers = [](const m::host_record&) -> m::host_power* {
-            return nullptr;  // Redfish, IPMI and helm arrive with their tasks
-        };
         if (_settings.simulated) {
             // The power side alone: the hosts' side of a simulated fleet
             // plays against the registry, which this node does not hold.
             _fleet = std::make_unique<m::simulated_fleet>();
             _drivers = std::make_unique<m::simulated_drivers>(*_fleet);
-            drivers = _drivers->lookup();
         }
         _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id,
                                                  static_cast<m::power_step_link&>(*_remote_uplink),
-                                                 std::move(drivers));
+                                                 power_drivers());
         setup_boot_surface(*_remote_uplink);
+    }
+
+    /// Each host's power driver on this boot node: simulated hosts' from
+    /// the simulated fleet, Redfish and IPMI hosts' built from their power
+    /// settings with the login unsealed here (task 10d); `manual` needs
+    /// none, and `helm` none yet (it arrives with the EC2 fleet layer).
+    auto power_drivers() -> m::boot_agent::driver_lookup {
+        m::ipmi_settings ipmi;
+        ipmi.ipmitool = _settings.ipmitool;
+        _bmc = std::make_unique<m::bmc_drivers>(
+            [this]() -> m::credential_unsealer* { return _unsealer.get(); },
+            [](const m::power_settings& p) -> m::tpm2::decoded<m::redfish_transport> {
+                auto ep = m::parse_bmc_url(p.address);
+                if (!ep) {
+                    return m::tpm2::decoded<m::redfish_transport>::fail(ep.error());
+                }
+                if (p.certificate_pin.size() != 32) {
+                    return m::tpm2::decoded<m::redfish_transport>::fail(
+                        "the host has no BMC certificate pin");
+                }
+                return m::pinned_bmc_transport(std::move(ep).value(), p.certificate_pin);
+            },
+            std::move(ipmi));
+        auto simulated = _drivers ? _drivers->lookup() : m::boot_agent::driver_lookup{};
+        return [this, simulated = std::move(simulated)](const m::host_record& h) -> m::host_power* {
+            if (h.power.driver == m::power_driver::simulated) {
+                return simulated ? simulated(h) : nullptr;
+            }
+            return _bmc->lookup(h);
+        };
     }
 
     auto setup_boot_surface(m::boot_uplink& uplink) -> void {
@@ -1311,6 +1385,8 @@ private:
     std::unique_ptr<authorizer_type> _authorizer;
     std::shared_ptr<sn::kms_endpoint> _kms;
     std::unique_ptr<m::credential_sealer> _sealer;
+    std::unique_ptr<m::credential_unsealer> _unsealer;
+    std::unique_ptr<m::bmc_drivers> _bmc;
     std::uint64_t _group = 0;
     std::unique_ptr<raft_host> _raft;
     std::unique_ptr<registry_type> _registry;

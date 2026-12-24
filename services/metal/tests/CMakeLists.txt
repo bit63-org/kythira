@@ -131,6 +131,12 @@ kythira_metal_test(metal_ipmi_test metal_ipmi_test.cpp)
 set_tests_properties(metal_ipmi_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 10d, Requirements 5.1-5.3, 16.5: the boot node's per-host BMC
+# drivers, built once per power setting with the login unsealed then.
+kythira_metal_test(metal_bmc_drivers_test metal_bmc_drivers_test.cpp)
+set_tests_properties(metal_bmc_drivers_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)
@@ -205,6 +211,13 @@ kythira_scale_test_timeouts()
 if(KYTHIRA_METAL_MODULE_AVAILABLE)
     find_package(Threads REQUIRED)
     add_beast_test(metal_module_test metal_module_test.cpp)
+    # Task 10d, Requirements 5.1, 16.5: the Redfish HTTPS that speaks only
+    # to the pinned BMC certificate, against a local HTTPS server.
+    add_beast_test(metal_bmc_https_test metal_bmc_https_test.cpp)
+    target_link_libraries(metal_bmc_https_test PRIVATE
+        kythira_metal_node_common kythira_test_support Threads::Threads)
+    set_tests_properties(metal_bmc_https_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 120)
     target_link_libraries(metal_module_test PRIVATE
         kythira_metal_node_common kythira_test_support Threads::Threads)
     # Task 5b-2's boot node apart dials the uplink over mutual TLS with
