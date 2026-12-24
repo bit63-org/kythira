@@ -52,6 +52,7 @@
 
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/host_checks.hpp>
+#include <kythira/metal/wipe_report.hpp>
 #include <kythira/metal/registry_codec.hpp>
 #include <kythira/metal/service_layout.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
@@ -627,6 +628,18 @@ struct host_record {
     /// place of its role's and its service VMs' (Requirement 7.2: a
     /// `khold` host's 25 GbE, down to the 1 GbE floor); 0 for none.
     std::uint32_t storage_link_mbps = 0;
+    /// Every certificate serial revoked for this host (task 12,
+    /// Requirements 11.1 and 13.1), oldest first: kept on the tombstone,
+    /// so the CA's revocation list is the union over every host.
+    std::vector<std::string> revoked_serials;
+    /// The one-use token the wipe image presents instead of the revoked
+    /// certificate (Requirement 11.4): set on entering `wiping`, carried
+    /// in that boot's provisioning file, and cleared once a report uses it
+    /// or the host leaves `wiping`.
+    bytes wipe_token;
+    /// The wipe image's last report (Requirement 11.2), kept on the
+    /// tombstone: the drives that need physical destruction (11.5).
+    std::optional<wipe_report> wipe;
 
     /// The layout the host runs from its next boot on.
     [[nodiscard]] auto next_layout() const -> const service_layout& {
@@ -793,6 +806,11 @@ struct transition_command {
     /// at the first attested boot, the firmware PCRs to pin.
     std::string certificate_serial;
     std::map<std::uint32_t, bytes> pinned_pcrs;
+    /// Into `wiping` only, and required there: the one-use token for the
+    /// wipe image (task 12, Requirement 11.4), 32 random bytes the
+    /// proposer drew, since applying draws nothing. Appended after the
+    /// PCRs.
+    bytes wipe_token;
 
     friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
 };
@@ -963,6 +981,20 @@ struct report_topology_command {
         -> bool = default;
 };
 
+/// The wipe image's report (task 12, Requirement 11.2), which finishes the
+/// wipe step: done once the TPM is cleared, with any drive that would not
+/// sanitize listed for physical destruction (11.5); failed when the TPM
+/// was not cleared (11.3). It must carry the host's wipe token (11.4).
+struct report_wipe_command {
+    std::uint64_t host_id = 0;
+    std::uint64_t seq = 0;
+    bytes token;
+    wipe_report report;
+
+    friend auto operator==(const report_wipe_command&, const report_wipe_command&)
+        -> bool = default;
+};
+
 /// A host's self-check report (task 9, Requirement 7.1), which finishes
 /// its checks step: done when it meets its role's and its layout's
 /// minimums, failed with every check it misses otherwise (7.2).
@@ -975,12 +1007,14 @@ struct report_checks_command {
         -> bool = default;
 };
 
-using registry_operation = std::variant<
-    register_host_command, update_host_command, transition_command, set_certificate_command,
-    put_image_command, delete_image_command, put_boot_node_command, boot_node_seen_command,
-    remove_boot_node_command, report_unclaimed_command, discard_unclaimed_command, set_goal_command,
-    open_window_command, begin_step_command, step_power_command, report_step_command,
-    register_rack_command, update_rack_command, report_topology_command, report_checks_command>;
+using registry_operation =
+    std::variant<register_host_command, update_host_command, transition_command,
+                 set_certificate_command, put_image_command, delete_image_command,
+                 put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
+                 report_unclaimed_command, discard_unclaimed_command, set_goal_command,
+                 open_window_command, begin_step_command, step_power_command, report_step_command,
+                 register_rack_command, update_rack_command, report_topology_command,
+                 report_checks_command, report_wipe_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -995,6 +1029,19 @@ struct registry_command {
 };
 
 namespace detail {
+
+/// Whether `held` is a token and `presented` is the same one, in time
+/// that does not depend on where they differ.
+[[nodiscard]] inline auto same_token(const bytes& held, const bytes& presented) noexcept -> bool {
+    if (held.empty() || held.size() != presented.size()) {
+        return false;
+    }
+    std::uint8_t diff = 0;
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        diff = static_cast<std::uint8_t>(diff | (held[i] ^ presented[i]));
+    }
+    return diff == 0;
+}
 
 namespace rc = registry_codec;
 
@@ -1126,6 +1173,10 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 put_state(w, c.to);
                 w.u64(c.expected_version).str(c.reason).str(c.certificate_serial);
                 put(w, c.pinned_pcrs);
+                w.boolean(!c.wipe_token.empty());
+                if (!c.wipe_token.empty()) {
+                    w.octets(c.wipe_token);
+                }
             } else if constexpr (std::is_same_v<T, set_certificate_command>) {
                 w.u64(c.host_id).str(c.certificate_serial);
             } else if constexpr (std::is_same_v<T, put_image_command>) {
@@ -1177,6 +1228,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 put(w, c.topology);
             } else if constexpr (std::is_same_v<T, report_checks_command>) {
                 w.u64(c.host_id).u64(c.seq);
+                put(w, c.report);
+            } else if constexpr (std::is_same_v<T, report_wipe_command>) {
+                w.u64(c.host_id).u64(c.seq).octets(c.token);
                 put(w, c.report);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
@@ -1250,6 +1304,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.reason = r.str(registry_limits::reason);
             c.certificate_serial = r.str(registry_limits::certificate_serial);
             c.pinned_pcrs = get_pcrs(r);
+            if (!r.rest().empty() && r.boolean()) {
+                c.wipe_token = r.octets(wipe_limits::token);
+            }
             return c;
         }
         case 4: {
@@ -1370,6 +1427,14 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.report = get_check_report(r);
             return c;
         }
+        case 21: {
+            report_wipe_command c;
+            c.host_id = r.u64();
+            c.seq = r.u64();
+            c.token = r.octets(wipe_limits::token);
+            c.report = get_wipe_report(r);
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -1427,9 +1492,11 @@ enum class registry_status : std::uint8_t {
     full,
     /// A rack of that id exists with different fields.
     exists,
+    /// A wipe report without the host's one-use token (task 12).
+    forbidden,
 };
 inline constexpr std::uint8_t last_registry_status =
-    static_cast<std::uint8_t>(registry_status::exists);
+    static_cast<std::uint8_t>(registry_status::forbidden);
 
 struct registry_result {
     registry_status status = registry_status::ok;
@@ -1643,7 +1710,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 7;
+    static constexpr std::uint8_t snapshot_version = 8;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2039,6 +2106,14 @@ private:
             return fail(registry_status::invalid_parameter,
                         "a certificate and pinned PCRs come only with enrolling to checking");
         }
+        if (op.to == host_state::wiping && op.wipe_token.size() != wipe_limits::token) {
+            return fail(registry_status::invalid_parameter,
+                        "into wiping needs a 32-byte wipe token (Requirement 11.4)");
+        }
+        if (op.to != host_state::wiping && !op.wipe_token.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "a wipe token comes only with a move into wiping");
+        }
         if (enrolled && op.certificate_serial.empty()) {
             return fail(registry_status::invalid_parameter,
                         "enrolling to checking needs the issued certificate's serial");
@@ -2073,6 +2148,25 @@ private:
         } else if (op.to == host_state::wiping || op.to == host_state::retired) {
             h.pending_layout.reset();
         }
+        // Credentials go first (Requirements 11.1, 13.1): into `wiping` or
+        // `lost` revokes the certificate before anything else runs, so a
+        // host that stops halfway never rejoins with it; renewal, the
+        // checks and every mutual-TLS call name the current serial, which
+        // is now none.
+        std::string revoked;
+        if ((op.to == host_state::wiping || op.to == host_state::lost) &&
+            !h.certificate_serial.empty()) {
+            revoked = "revoked certificate " + h.certificate_serial;
+            h.revoked_serials.push_back(std::move(h.certificate_serial));
+            h.certificate_serial.clear();
+        }
+        h.wipe_token = op.wipe_token;  // empty unless into wiping
+        if (op.to == host_state::wiping) {
+            h.wipe.reset();
+        }
+        if (from == host_state::lost && op.to == host_state::retired) {
+            applied = "its media were not wiped (Requirement 11.6)";
+        }
         h.state = op.to;
         if ((from == host_state::ready && op.to == host_state::in_service &&
              (h.goal == host_goal::in_service || h.goal == host_goal::reprovision ||
@@ -2095,6 +2189,9 @@ private:
         }
         if (!applied.empty()) {
             detail += (detail.empty() ? "" : "; ") + applied;
+        }
+        if (!revoked.empty()) {
+            detail += (detail.empty() ? "" : "; ") + revoked;
         }
         append_event(h, c, event_kind::transition, from, op.to, std::move(detail));
         h.state_entered = h.events.size();
@@ -2354,6 +2451,12 @@ private:
             return fail(registry_status::invalid_parameter,
                         "a checks step ends with the host's self-check report");
         }
+        if (s.kind == step_kind::wipe && op.ok) {
+            // A boot node may fail it (the power action); only the wipe
+            // image's report, with its token, finishes it.
+            return fail(registry_status::invalid_parameter,
+                        "a wipe step ends with the wipe image's report");
+        }
         if (s.status == step_status::done || s.status == step_status::failed) {
             auto r = host_result(h);
             r.existing = true;
@@ -2412,6 +2515,39 @@ private:
             detail += (detail.empty() ? "" : "; ") + f;
         }
         finish_step(h, c, failures.empty(), std::move(detail));
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const report_wipe_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto stale = current_step(h, op.seq)) {
+            return *stale;
+        }
+        auto& s = h.step;
+        if (s.kind != step_kind::wipe) {
+            return fail(registry_status::invalid_parameter,
+                        "step " + std::string(to_string(s.kind)) + " takes no wipe report");
+        }
+        if (s.status == step_status::done || s.status == step_status::failed) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        // One use (Requirement 11.4): the token is gone once a report used
+        // it, so a replay finds none and is refused.
+        if (!detail::same_token(h.wipe_token, op.token)) {
+            return fail(registry_status::forbidden, "the wipe token is not this host's");
+        }
+        if (auto f = wipe_report_fault(op.report)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        h.wipe = op.report;
+        h.wipe_token.clear();
+        finish_step(h, c, op.report.tpm_cleared, wipe_summary(op.report));
         return host_result(h);
     }
 
@@ -2768,6 +2904,15 @@ private:
             put(w, *h.checks);
         }
         w.u32(h.storage_link_mbps);
+        w.u32(static_cast<std::uint32_t>(h.revoked_serials.size()));
+        for (const auto& serial : h.revoked_serials) {
+            w.str(serial);
+        }
+        w.octets(h.wipe_token);
+        w.boolean(h.wipe.has_value());
+        if (h.wipe) {
+            put(w, *h.wipe);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2839,6 +2984,16 @@ private:
         }
         if (version >= 7) {
             h.storage_link_mbps = r.u32();
+        }
+        if (version >= 8) {
+            const auto revoked = r.count(4, any);
+            for (std::uint32_t i = 0; i < revoked; ++i) {
+                h.revoked_serials.push_back(r.str(registry_limits::certificate_serial));
+            }
+            h.wipe_token = r.octets(wipe_limits::token);
+            if (r.boolean()) {
+                h.wipe = get_wipe_report(r);
+            }
         }
         return h;
     }

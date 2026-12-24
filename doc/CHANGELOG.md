@@ -5,6 +5,13 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 24, 2026)
 
+- **Metal revokes before it wipes, and keeps the wipe's results.** The
+  move into `wiping` or `lost` revokes the host's certificate first. The
+  wipe image reports per drive with a one-use token from its
+  provisioning file; a drive that would not sanitize is listed for
+  physical destruction and the host still retires, and a TPM left
+  uncleared fails the wipe. `DescribeHosts` shows the wipe, the revoked
+  serials and `MediaWiped` (metal-host-lifecycle task 12a).
 - **An operator can lower one metal host's storage link minimum to the
   1 GbE floor.** `UpdateHost` takes `StorageLinkMbps`, which replaces the
   host's role and service VM link minimums at its next checks (0 returns

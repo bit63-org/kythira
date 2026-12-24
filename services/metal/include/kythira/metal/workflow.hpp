@@ -60,6 +60,8 @@
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
 
+#include <openssl/rand.h>
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -119,7 +121,21 @@ struct workflow_config {
     std::optional<std::int64_t> drain_deadline_ms;
     /// The actor the engine's commands name in host history.
     std::string actor = "workflow";
+    /// Draws a host's one-use wipe token (task 12, Requirement 11.4); by
+    /// default 32 bytes from OpenSSL's CSPRNG. The registry applies what
+    /// the leader drew, so every member holds the same token.
+    std::function<bytes()> wipe_token;
 };
+
+/// 32 bytes from OpenSSL's CSPRNG, or nothing when it has none to give
+/// (the move into `wiping` is then refused and tried on the next pass).
+[[nodiscard]] inline auto random_wipe_token() -> bytes {
+    bytes out(wipe_limits::token);
+    if (RAND_bytes(out.data(), static_cast<int>(out.size())) != 1) {
+        return {};
+    }
+    return out;
+}
 
 /// The deadline a step begun at `now_ms` gets; 0 for none.
 [[nodiscard]] inline auto step_deadline(const host_record& h, step_kind kind, std::int64_t now_ms,
@@ -140,11 +156,15 @@ struct workflow_config {
                                const workflow_config& cfg) -> std::optional<registry_operation> {
     using enum host_state;
     auto move = [&](host_state to, std::string reason = {}) -> registry_operation {
-        return transition_command{.host_id = h.host_id,
-                                  .from = h.state,
-                                  .to = to,
-                                  .expected_version = h.version,
-                                  .reason = std::move(reason)};
+        transition_command t{.host_id = h.host_id,
+                             .from = h.state,
+                             .to = to,
+                             .expected_version = h.version,
+                             .reason = std::move(reason)};
+        if (to == wiping) {
+            t.wipe_token = cfg.wipe_token ? cfg.wipe_token() : random_wipe_token();
+        }
+        return t;
     };
     if (h.state == retired || h.state == lost) {
         return std::nullopt;

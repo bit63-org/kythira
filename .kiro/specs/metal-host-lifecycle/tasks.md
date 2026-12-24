@@ -355,6 +355,15 @@ is one PR unless noted.
     Sanitize / ATA Secure Erase, sanitize log read-back; TPM clear;
     retirement and power off; lost-host retirement
   - _Requirements: 11.1-11.7, 13.1-13.2_
+  - [x] 12a. The registry and the workflow: the certificate revoked on
+    the way into `wiping` or `lost` (`revoked_serials`), a one-use wipe
+    token drawn by the leader and carried in the wipe boot's
+    provisioning file, the wipe image's per-drive report
+    (`wipe_report.hpp`, `report_wipe_command`), drives listed for
+    destruction, a TPM left uncleared failing the step, `RetireHost` on
+    a lost host recording unwiped media; snapshot v8
+  - [ ] 12b. The wipe report over the boot surface and the uplink, and
+    the wipe image's side (NVMe and ATA sanitize, TPM clear)
 
 - [ ] 13. Reprovisioning and role changes
   - Includes `linux` `khold`/`s3_storage` to a `vm_host` running the same
