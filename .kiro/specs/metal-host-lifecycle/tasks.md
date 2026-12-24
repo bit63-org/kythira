@@ -301,7 +301,11 @@ is one PR unless noted.
 - [ ] 10. Redfish, IPMI and manual drivers
   - Redfish with a pinned BMC certificate; `ipmitool -I lanplus -C 17`;
     manual operator tasks; recorded-exchange tests
-  - [ ] 10a. The `redfish` driver (PR #1307)
+  - [x] 10a. The `redfish` driver over a transport that carries the pin
+    (`redfish_driver.hpp`): system discovery, reset types the BMC
+    allows, one-time UEFI PXE or disk override, serial, TPM and Secure
+    Boot inventory; BMC credentials unsealed with KMS `Decrypt`;
+    recorded-exchange tests
   - [ ] 10b. The `ipmi` driver (PR #1308)
   - [x] 10c. The `manual` driver: the boot node posts the operator task
     on the step, `DescribeHosts` shows it as `PowerTask`, and

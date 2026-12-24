@@ -119,6 +119,12 @@ kythira_metal_test(metal_wipe_test metal_wipe_test.cpp)
 set_tests_properties(metal_wipe_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 10a, Requirements 5.1, 5.2, 5.7: the redfish driver against
+# recorded BMC exchanges, and the BMC credentials unsealed with KMS.
+kythira_metal_test(metal_redfish_test metal_redfish_test.cpp)
+set_tests_properties(metal_redfish_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)
