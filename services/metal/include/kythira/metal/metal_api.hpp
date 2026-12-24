@@ -396,6 +396,31 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
         // ConfirmPowerTask names.
         o["PowerTask"] = json::object{{"Seq", h.step.seq}, {"Task", h.step.detail}};
     }
+    if (h.storage_link_mbps != 0) {
+        o["StorageLinkMbps"] = h.storage_link_mbps;
+    }
+    if (h.checks) {
+        // The last self-check report (task 9), so an operator sees what a
+        // failed check saw.
+        json::array drives;
+        for (const auto& d : h.checks->drives) {
+            drives.push_back(json::object{{"Serial", d.serial},
+                                          {"Healthy", d.healthy},
+                                          {"IommuGroup", d.iommu_group},
+                                          {"Alone", d.alone}});
+        }
+        json::array links;
+        for (const auto& l : h.checks->links) {
+            links.push_back(
+                json::object{{"Name", l.name}, {"Mbps", l.mbps}, {"Storage", l.storage}});
+        }
+        o["Checks"] = json::object{{"MemoryBytes", h.checks->memory_bytes},
+                                   {"Cpus", h.checks->cpus},
+                                   {"Iommu", h.checks->iommu},
+                                   {"SecureBoot", h.checks->secure_boot},
+                                   {"Drives", std::move(drives)},
+                                   {"Links", std::move(links)}};
+    }
     if (h.drain_force) {
         o["DrainForce"] = true;
     }
@@ -905,6 +930,13 @@ private:
         }
         if (c.in.has("Rack")) {
             op.rack = c.in.string("Rack");
+        }
+        if (c.in.has("StorageLinkMbps")) {
+            const auto v = c.in.u64("StorageLinkMbps");
+            if (v > check_limits::max_mbps) {
+                return invalid("StorageLinkMbps is past 1.6 Tb/s");
+            }
+            op.storage_link_mbps = static_cast<std::uint32_t>(v);
         }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);

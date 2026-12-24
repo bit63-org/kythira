@@ -522,6 +522,70 @@ BOOST_AUTO_TEST_CASE(a_manual_hosts_power_task_is_confirmed_by_the_operator) {
     BOOST_TEST(r.body.at("message").as_string().find("ipmi driver") != std::string::npos);
 }
 
+// Task 9b-2, Requirement 7.2: the operator lowers a khold host's storage
+// link minimum to the floor with UpdateHost, and DescribeHosts shows it
+// and the host's last self-check report.
+BOOST_AUTO_TEST_CASE(the_storage_link_override_and_the_last_report) {
+    fixture f;
+    const auto id = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST(!f.host(id).contains("StorageLinkMbps"));
+    BOOST_TEST(!f.host(id).contains("Checks"));
+    auto r = f.send("UpdateHost", {{"HostId", id}, {"StorageLinkMbps", 100}});
+    BOOST_TEST(r.status == 400, r.raw);
+    r = f.send("UpdateHost", {{"HostId", id}, {"StorageLinkMbps", 2'000'000}});
+    BOOST_TEST(r.status == 400, r.raw);
+    r = f.send("UpdateHost", {{"HostId", id}, {"StorageLinkMbps", 1000}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(id).at("StorageLinkMbps").to_number<std::uint32_t>() == 1000U);
+
+    // A 1 GbE storage link now passes this host's checks.
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking});
+    std::uint64_t entered = 0;
+    BOOST_TEST_REQUIRE(f.registry.read(
+        [&](const m::registry_state_machine<>& sm) { entered = sm.host(id)->state_entered; }));
+    auto b = f.registry.propose({.now_ms = 2,
+                                 .actor = "workflow",
+                                 .op = m::begin_step_command{.host_id = id,
+                                                             .state = m::host_state::checking,
+                                                             .state_entered = entered,
+                                                             .kind = m::step_kind::checks,
+                                                             .deadline_ms = 1'000'000}});
+    BOOST_TEST_REQUIRE(b->ok(), b->detail);
+    std::uint64_t seq = 0;
+    BOOST_TEST_REQUIRE(f.registry.read(
+        [&](const m::registry_state_machine<>& sm) { seq = sm.host(id)->step.seq; }));
+    const m::self_check_report report{
+        .memory_bytes = std::uint64_t{64} << 30U,
+        .cpus = 16,
+        .drives = {{.serial = "D1", .healthy = true, .iommu_group = 4, .alone = true}},
+        .links = {{.name = "eth0", .mbps = 1000, .storage = true}},
+        .iommu = false,
+        .secure_boot = false,
+        .topology = std::nullopt};
+    b = f.registry.propose(
+        {.now_ms = 3,
+         .actor = "host",
+         .op = m::report_checks_command{.host_id = id, .seq = seq, .report = report}});
+    BOOST_TEST_REQUIRE(b->ok(), b->detail);
+    bool done = false;
+    BOOST_TEST_REQUIRE(f.registry.read([&](const m::registry_state_machine<>& sm) {
+        done = sm.host(id)->step.status == m::step_status::done;
+    }));
+    BOOST_TEST(done);
+    const auto h = f.host(id);
+    const auto& checks = h.at("Checks").as_object();
+    BOOST_TEST(checks.at("Cpus").to_number<std::uint32_t>() == 16U);
+    BOOST_TEST(!checks.at("SecureBoot").as_bool());
+    BOOST_TEST(checks.at("Links").as_array().at(0).as_object().at("Mbps").to_number<int>() == 1000);
+    BOOST_TEST(checks.at("Drives").as_array().at(0).as_object().at("Serial").as_string() == "D1");
+
+    // 0 returns the host to its role's minimum.
+    r = f.send("UpdateHost", {{"HostId", id}, {"StorageLinkMbps", 0}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!f.host(id).contains("StorageLinkMbps"));
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();

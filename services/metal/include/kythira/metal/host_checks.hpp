@@ -97,6 +97,9 @@ struct check_minimums {
     /// before any service VM is placed.
     std::uint32_t reserved_cpus = 0;
     std::uint64_t reserved_memory_mib = 0;
+    /// The operator's storage link minimum for the service VMs' network
+    /// functions, in place of each service's; 0 for none.
+    std::uint32_t link_override_mbps = 0;
 };
 
 /// Why `r` cannot be a host's report, from the report alone, or nothing.
@@ -199,7 +202,8 @@ namespace check_detail {
             }
         }
         const auto net = std::ranges::find(r.links, vm.net, &checked_link::name);
-        const auto want = service_link_minimum(vm.service);
+        const auto want =
+            min.link_override_mbps != 0 ? min.link_override_mbps : service_link_minimum(vm.service);
         if (net == r.links.end()) {
             out.push_back(who + ": network function " + vm.net + " is missing");
         } else if (net->mbps < want) {

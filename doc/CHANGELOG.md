@@ -5,6 +5,11 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 24, 2026)
 
+- **An operator can lower one metal host's storage link minimum to the
+  1 GbE floor.** `UpdateHost` takes `StorageLinkMbps`, which replaces the
+  host's role and service VM link minimums at its next checks (0 returns
+  to them), and `DescribeHosts` now shows it and the host's last
+  self-check report under `Checks` (metal-host-lifecycle task 9b-2).
 - **A metal host with no BMC waits for its operator.** For a `manual`
   host, each power step is an operator task ("power on host 7, or power
   cycle it if it is on, and choose network boot"), shown by

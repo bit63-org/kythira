@@ -120,6 +120,28 @@ BOOST_AUTO_TEST_CASE(each_role_has_its_minimums) {
     BOOST_TEST(has(f, "32 CPUs are below 64"));
 }
 
+// Requirement 7.2: the operator's override lowers a khold host's storage
+// link minimum, and a storage vm_host's service VMs', down to the floor.
+BOOST_AUTO_TEST_CASE(the_operator_lowers_the_link_minimum_to_the_floor) {
+    m::host_record h;
+    h.role = m::host_role::khold;
+    auto r = good();
+    r.links = {{.name = "eth1", .mbps = 1000, .storage = true}};
+    BOOST_TEST(m::check_failures(r, m::host_minimums(h), {}).size() == 1U);
+    h.storage_link_mbps = 1000;
+    BOOST_TEST(m::check_failures(r, m::host_minimums(h), {}).empty());
+
+    h.role = m::host_role::vm_host;
+    h.storage_link_mbps = 0;
+    r = good();
+    r.links[1].mbps = 10'000;  // khold's VF
+    BOOST_TEST(m::check_failures(r, m::host_minimums(h), layout()).size() == 1U);
+    h.storage_link_mbps = 10'000;
+    BOOST_TEST(m::check_failures(r, m::host_minimums(h), layout()).empty());
+    // A vm_host's own minimums do not gain a storage link from it.
+    BOOST_TEST(m::host_minimums(h).storage_link_mbps == 0U);
+}
+
 // Requirement 7.2: each service VM's drives present, healthy and alone in
 // their IOMMU groups, its network function at the service's link minimum,
 // and its cores and memory free after helm and the boards.

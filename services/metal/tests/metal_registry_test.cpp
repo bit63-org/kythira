@@ -844,6 +844,8 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     upd.boot_node = "bn";
     const m::registry_command u{.now_ms = 5, .actor = "me", .op = upd};
     bytes = m::encode_command(u);
+    bytes.resize(bytes.size() - 1);  // the absent storage link override's flag
+    BOOST_TEST((m::decode_command(bytes) == u));
     bytes.resize(bytes.size() - 1);  // the absent layout's flag
     BOOST_TEST((m::decode_command(bytes) == u));
     bytes.resize(bytes.size() - 1);  // the absent rack's flag
@@ -852,31 +854,33 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // One host, no token, image, boot node, unclaimed report, rack or
     // layout: the current snapshot ends with the host's empty rack (4),
     // empty layout (5), drain options (9), no staged layout or topology
-    // (10), no self-check report (1) and five empty counts (20), all zero
-    // bytes. Version 5 has no report, version 4 no staged layout or
-    // topology, version 3 no drain options, version 2 no layout, and
-    // version 1 neither rack nor the last count.
+    // (10), no self-check report (1), no storage link override (4) and
+    // five empty counts (20), all zero bytes. Version 6 has no override,
+    // version 5 no report, version 4 no staged layout or topology,
+    // version 3 no drain options, version 2 no layout, and version 1
+    // neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v6 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v6.size() > 49U);
+    const auto v7 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v7.size() > 53U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v6.end() - 49, v6.end(), [](std::byte b) { return b == std::byte{0}; }));
+        std::all_of(v7.end() - 53, v7.end(), [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v6.begin(), v6.end() - 49);
+        std::vector<std::byte> out(v7.begin(), v7.end() - 53);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
-    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48)}) {
+    for (const auto& old_bytes :
+         {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v6));
+        BOOST_TEST((old.get_state() == v7));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{7};
+    v1[0] = std::byte{8};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -970,6 +974,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     upd.boot_node = "";
     upd.rack = "r2";
     upd.layout = m::service_layout{};
+    upd.storage_link_mbps = 1000;
     ops.emplace_back(upd);
     ops.emplace_back(m::update_host_command{.host_id = 1});
     ops.emplace_back(m::transition_command{.host_id = 3,
@@ -1049,8 +1054,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         // Every truncation, and seeded mutations, decode to `invalid` or
         // apply; nothing throws, and two replicas agree.
         // The exceptions: a register or update cut just before the fields
-        // task 2b (rack) or task 18 (layout) appended is an entry from
-        // before them, and valid.
+        // task 2b (rack), task 18 (layout) or task 9b-2 (storage link
+        // override) appended is an entry from before them, and valid.
         std::set<std::size_t> older;
         auto layout_bytes = [](const m::service_layout& l) {
             m::registry_codec::writer w;
@@ -1061,9 +1066,10 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             const auto before_layout = bytes.size() - layout_bytes(g->layout);
             older = {before_layout, before_layout - 4 - g->rack.size()};
         } else if (const auto* u = std::get_if<m::update_host_command>(&op)) {
-            const auto before_layout =
-                bytes.size() - 1 - (u->layout ? layout_bytes(*u->layout) : 0);
-            older = {before_layout, before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
+            const auto before_link = bytes.size() - 1 - (u->storage_link_mbps ? 4 : 0);
+            const auto before_layout = before_link - 1 - (u->layout ? layout_bytes(*u->layout) : 0);
+            older = {before_link, before_layout,
+                     before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
         } else if (std::holds_alternative<m::set_goal_command>(op)) {
             older = {bytes.size() - 9};  // before task 11's force and window
         }
