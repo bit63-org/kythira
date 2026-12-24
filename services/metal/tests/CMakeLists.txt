@@ -100,6 +100,12 @@ kythira_metal_test(metal_host_checks_test metal_host_checks_test.cpp)
 set_tests_properties(metal_host_checks_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 9b: the self-check report on the wire, signed by the host and
+# verified by the data layer, through the boot surface and the uplink.
+kythira_metal_test(metal_host_checks_wire_test metal_host_checks_wire_test.cpp)
+set_tests_properties(metal_host_checks_wire_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

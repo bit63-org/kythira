@@ -70,6 +70,7 @@
 
 #include <kythira/metal/discovery.hpp>
 #include <kythira/metal/enrollment.hpp>
+#include <kythira/metal/host_checks_wire.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
 #include <kythira/metal/registry_codec.hpp>
@@ -733,6 +734,14 @@ public:
     /// it (unreachable, or it did not commit in time).
     [[nodiscard]] virtual auto discovery(const discovery_report& report)
         -> std::optional<discovery_answer> = 0;
+    /// Relays a host's signed self-check report (host_checks_wire.hpp)
+    /// unchanged: the data layer's status and answer, or nothing when it
+    /// was unreachable.
+    [[nodiscard]] virtual auto checks(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> {
+        (void)body;
+        return std::nullopt;
+    }
 };
 
 /// The uplink of a boot layer beside the data layer: the registry itself.
@@ -756,11 +765,28 @@ public:
         -> std::optional<discovery_answer> override {
         return accept_discovery(_registry, _id, report, _now());
     }
+    /// Takes self-check reports, verified with `v` (which must outlive
+    /// this); without one they are refused.
+    auto take_checks(const checks_verifier* v) -> void { _checks = v; }
+    [[nodiscard]] auto checks(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        if (_checks == nullptr) {
+            return std::pair{501U, encode_checks_answer({.status = 501,
+                                                         .detail = "this data layer has no "
+                                                                   "CA for host certificates"})};
+        }
+        const auto a = accept_checks(_registry, *_checks, body, _id, _now());
+        if (a.status == 503) {
+            return std::nullopt;
+        }
+        return std::pair{a.status, encode_checks_answer(a)};
+    }
 
 private:
     registry_access& _registry;
     std::string _id;
     clock _now;
+    const checks_verifier* _checks = nullptr;
 };
 
 /// Where image bytes come from: a file whose SHA-256 is `digest`, or
@@ -941,6 +967,9 @@ namespace boot_detail {
 /// - `GET /v1/ipxe/<file>`: the iPXE binary, for UEFI HTTP Boot.
 /// - `POST /v1/discovery`: a discovery report, relayed to the data layer;
 ///   503 while the uplink is down, so nothing changes until it is back.
+/// - `POST /v1/checks`: a host's signed self-check report
+///   (host_checks_wire.hpp), relayed unchanged; the data layer's answer,
+///   or 503 while the uplink is down.
 ///
 /// Before the first snapshot every route answers 503. A MAC this node must
 /// not answer gets 404, as does anything else unknown. Thread-safe:
@@ -1004,6 +1033,21 @@ public:
                 return bd::error(405, "use POST");
             }
             return discovery(req.body);
+        }
+        if (path == "/v1/checks") {
+            if (req.method != "POST") {
+                return bd::error(405, "use POST");
+            }
+            if (req.body.size() > max_checks_body) {
+                return bd::error(413, "the report is larger than 512 KiB");
+            }
+            auto r = _uplink.checks(req.body);
+            if (!r) {
+                return bd::error(503, "the data layer is unreachable; send the report again");
+            }
+            return {.status = r->first,
+                    .content_type = "application/json",
+                    .body = std::move(r->second)};
         }
         if (path == "/v1/boot" || path == "/v1/provisioning") {
             if (!get) {

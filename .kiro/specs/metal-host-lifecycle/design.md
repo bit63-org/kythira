@@ -393,11 +393,23 @@ the last report on the host record.
 
 As built (task 9a, `host_checks.hpp`): the report, the minimums and the
 evaluation, `report_checks_command`, registry snapshot version 6, and the
-simulated hosts' reports. The host signs its report with its enrolled
-TPM key and the data layer verifies the signature and the certificate
-serial on the record, so a boot node relays the report but cannot forge
-or alter one (task 9b). The override of Requirement 7.2 that lowers a
-`khold` host's storage link minimum to the 1 GbE floor is also task 9b.
+simulated hosts' reports.
+
+As built (task 9b-1, `host_checks_wire.hpp`): the host posts
+`{"Report", "Certificate", "Signature"}` to its boot node's
+`POST /v1/checks`: the report's JSON as base64, its certificate, and a
+SHA-256 signature by its TLS key (the TPM key enrollment certified) over
+the report's exact bytes, so there is no canonical form to agree on. The
+boot node relays the body unchanged (over the uplink as
+`POST /kythira-metal/v1/boot/checks`), and the data layer takes it only
+when the certificate chains to the hosts' CA (`KYTHIRA_METAL_HOST_CA`),
+is a client certificate in its validity period, is exactly
+`CN=kythira-metal-host-<id>` for the host the report names, carries the
+serial on the host's record, and the signature verifies. A boot node can
+relay only its own hosts' reports, and can neither make nor change one.
+The answer is the step's outcome (`done` or `failed`, with the list). The
+override of Requirement 7.2 that lowers a `khold` host's storage link
+minimum to the 1 GbE floor is task 9b-2.
 
 ### Wipe order
 

@@ -218,6 +218,10 @@ public:
     /// were instant. Off where a `service_agent` over `simulated_services`
     /// (or real ones) finishes them (task 11).
     bool play_services = true;
+    /// Send each host's self-check report straight to the registry. Off
+    /// where a test sends signed reports through the boot surface instead
+    /// (task 9b).
+    bool play_checks = true;
     /// Finish sanitize steps at once, as hull's sanitize mode would. Off
     /// where a `sanitize_agent` finishes them (task 19).
     bool play_sanitize = true;
@@ -357,6 +361,9 @@ private:
                 }
                 return 0;
             case step_kind::checks: {
+                if (!play_checks) {
+                    return 0;
+                }
                 auto report = report_for(h);
                 report.topology = topology_for(h);
                 if (!checks_pass(h.host_id) && !report.drives.empty()) {

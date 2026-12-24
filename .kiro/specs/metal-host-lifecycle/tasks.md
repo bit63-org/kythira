@@ -289,12 +289,12 @@ is one PR unless noted.
     their IOMMU groups; storage network function at the link minimum;
     cores and memory left after helm and boards (`host_checks.hpp`,
     `report_checks_command`, snapshot v6, simulated reports)
-  - [ ] 9b. The report's JSON form, signed by the host's enrolled TPM key
-    and verified by the data layer against the certificate serial on the
-    record; relayed by the boot node (`POST /v1/checks` on the boot
-    surface, over the uplink); the operator's `khold` storage link
-    override down to the 1 GbE floor (`UpdateHost`, CLI); the report in
-    `DescribeHosts`
+  - [x] 9b-1. The report's JSON form, signed by the host's enrolled TPM
+    key and verified by the data layer against the certificate serial on
+    the record; relayed by the boot node (`POST /v1/checks` on the boot
+    surface, over the uplink) (`host_checks_wire.hpp`)
+  - [ ] 9b-2. The operator's `khold` storage link override down to the
+    1 GbE floor (`UpdateHost`, CLI); the report in `DescribeHosts`
   - _Requirements: 7.1-7.3_
 
 - [ ] 10. Redfish, IPMI and manual drivers

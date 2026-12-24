@@ -29,6 +29,11 @@ which knows it by the SHA-256 of its certificate's public key
 front end run beside data. `include/kythira/metal/metal_roles.hpp` parses the variable and
 holds the start-time check.
 
+A host's self-check report reaches the data layer through its boot node
+(`POST /v1/checks`), signed with the host's TPM key. Data members verify
+it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
+(default: the node's own CA); a boot node only relays it.
+
 ## What is here
 
 | Path | What | Task |
@@ -38,6 +43,7 @@ holds the start-time check.
 | `include/kythira/metal/service_layout.hpp` | a storage `vm_host`'s service layout: its rules, codec and the provisioning file's `service-vm` lines; what a layout change drains and releases, and the socket split against a reported topology | 18, 19a |
 | `include/kythira/metal/service_link.hpp` | joins, refreshes, drains and reboot checks (`absence`) with the owning services (EC2, khold, S3): `host_service`, the leader's `service_agent`, the JSON wire with its strict decoders, and the `sanitize_agent` for drives a layout change released | 11, 19a |
 | `include/kythira/metal/host_checks.hpp` | checks before service: the self-check report, its codec and validity, the role minimums, and every check a report misses against its role and service layout | 9a |
+| `include/kythira/metal/host_checks_wire.hpp` | the self-check report's JSON, signed by the host and verified by the data layer (`checks_verifier`, `accept_checks`) | 9b-1 |
 | `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |

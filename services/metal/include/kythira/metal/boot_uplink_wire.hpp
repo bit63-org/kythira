@@ -24,6 +24,9 @@
 /// | `POST /kythira-metal/v1/boot/power` | `{"HostId", "Seq", "Phase",
 /// "Detail"}` | the registry result's bytes (`encode_result`); 503 when it
 /// did not commit |
+/// | `POST /kythira-metal/v1/boot/checks` | a host's signed self-check
+/// report (host_checks_wire.hpp) | `{"Outcome", "Detail"}`; 403 for a
+/// report that does not verify or a host not the caller's |
 ///
 /// The last two carry the boot agent's power steps (workflow.hpp), so a
 /// boot node apart from the data layer drives its hosts' power itself
@@ -80,6 +83,7 @@ inline constexpr std::string_view boot_snapshot_path = "/kythira-metal/v1/boot/s
 inline constexpr std::string_view boot_discovery_path = "/kythira-metal/v1/boot/discovery";
 inline constexpr std::string_view boot_power_steps_path = "/kythira-metal/v1/boot/power-steps";
 inline constexpr std::string_view boot_power_path = "/kythira-metal/v1/boot/power";
+inline constexpr std::string_view boot_checks_path = "/kythira-metal/v1/boot/checks";
 /// The most power steps, and the largest body, one answer carries.
 inline constexpr std::size_t max_power_steps = 4096;
 inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
@@ -278,7 +282,8 @@ struct boot_uplink_response {
 /// public key hashes to `peer_fingerprint`.
 [[nodiscard]] inline auto serve_boot_uplink(registry_access& registry, std::string_view method,
                                             std::string_view path, std::string_view body,
-                                            const bytes& peer_fingerprint, std::int64_t now_ms)
+                                            const bytes& peer_fingerprint, std::int64_t now_ms,
+                                            const checks_verifier* checks = nullptr)
     -> boot_uplink_response {
     const auto json_error = [](unsigned status, std::string_view message) {
         return boot_uplink_response{
@@ -367,6 +372,15 @@ struct boot_uplink_response {
                 .content_type = "application/json",
                 .body = encode_discovery_answer(*answer)};
     }
+    if (method == "POST" && path == boot_checks_path) {
+        if (checks == nullptr) {
+            return json_error(501, "this data layer has no CA for host certificates");
+        }
+        const auto a = accept_checks(registry, *checks, body, node, now_ms);
+        return {.status = a.status,
+                .content_type = "application/json",
+                .body = encode_checks_answer(a)};
+    }
     return json_error(404, "no such boot uplink call");
 }
 
@@ -408,6 +422,15 @@ public:
             return std::nullopt;
         }
         return std::move(a).value();
+    }
+
+    [[nodiscard]] auto checks(std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        auto r = _transport("POST", boot_checks_path, std::string(body));
+        if (!r || r->first == 503) {
+            return std::nullopt;
+        }
+        return r;
     }
 
     /// The caller's own power steps: the data layer knows the boot node by
