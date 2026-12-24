@@ -5,6 +5,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 24, 2026)
 
+- **A metal host passes its checks only with a self-check report that
+  meets its minimums.** The report lists memory, CPUs, every drive's
+  health and IOMMU group, every link's speed, and the IOMMU and Secure
+  Boot states. A `khold` host needs a 25 GbE storage link, a `vm_host`
+  the IOMMU and Secure Boot on, and a storage `vm_host` each service VM's
+  drives present, healthy and alone in their IOMMU groups, its network
+  function at the service's link speed, and its CPUs and memory free
+  after helm. A host that misses any fails from `checking` with every
+  miss listed, and the registry keeps the report (registry snapshot
+  version 6; metal-host-lifecycle task 9a).
 - **A metal boot node runs dnsmasq and fetches its images from S3.** With
   `KYTHIRA_METAL_DNSMASQ` (and `_SUBNET`), the boot node writes the
   proxyDHCP and TFTP configuration from what it serves, puts the iPXE

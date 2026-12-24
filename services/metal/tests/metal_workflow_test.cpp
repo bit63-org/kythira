@@ -470,7 +470,8 @@ BOOST_AUTO_TEST_CASE(deadlines_driver_failures_and_retries) {
     c.goal(cid, m::host_goal::in_service);
     BOOST_TEST_REQUIRE(c.until(c.in(cid, failed)));
     BOOST_TEST((c.host(cid).failed_from == checking));
-    BOOST_TEST(c.host(cid).failure_reason == "checks failed: drive SMART failure");
+    BOOST_TEST(c.host(cid).failure_reason ==
+               "checks failed: drive sim-" + std::to_string(cid) + "-boot is unhealthy");
 }
 
 BOOST_AUTO_TEST_CASE(a_manual_driver_waits_without_a_deadline) {

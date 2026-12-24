@@ -852,30 +852,31 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // One host, no token, image, boot node, unclaimed report, rack or
     // layout: the current snapshot ends with the host's empty rack (4),
     // empty layout (5), drain options (9), no staged layout or topology
-    // (10) and five empty counts (20), all zero bytes. Version 4 has no
-    // staged layout or topology, version 3 no drain options, version 2 no
-    // layout, and version 1 neither rack nor the last count.
+    // (10), no self-check report (1) and five empty counts (20), all zero
+    // bytes. Version 5 has no report, version 4 no staged layout or
+    // topology, version 3 no drain options, version 2 no layout, and
+    // version 1 neither rack nor the last count.
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v5 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v5.size() > 48U);
+    const auto v6 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v6.size() > 49U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v5.end() - 48, v5.end(), [](std::byte b) { return b == std::byte{0}; }));
+        std::all_of(v6.end() - 49, v6.end(), [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v5.begin(), v5.end() - 48);
+        std::vector<std::byte> out(v6.begin(), v6.end() - 49);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
-    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38)}) {
+    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v5));
+        BOOST_TEST((old.get_state() == v6));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{6};
+    v1[0] = std::byte{7};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1024,6 +1025,16 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                      .cores = {"0,8"},
                      .drive_nodes = {{"S1", 0}},
                      .iommu_strict = true}});
+    ops.emplace_back(m::report_checks_command{
+        .host_id = 3,
+        .seq = 2,
+        .report = {.memory_bytes = 1U << 30U,
+                   .cpus = 8,
+                   .drives = {{.serial = "S1", .healthy = true, .iommu_group = 4, .alone = true}},
+                   .links = {{.name = "eth0", .mbps = 25'000, .storage = true}},
+                   .iommu = true,
+                   .secure_boot = false,
+                   .topology = std::nullopt}});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 2);
 
     std::mt19937_64 rng(42);

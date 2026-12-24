@@ -368,6 +368,37 @@ service VMs, `mixed`, certificate serial) and, for a drain, `Force` and
 EC2's deadline. A drain step has no deadline of its own: the data decides
 how long it takes, and a refusal fails it at once.
 
+### Checks before service
+
+A host in `checking` finishes its checks step with one self-check report
+(Requirement 7.1): memory, CPUs, every drive's serial, health and IOMMU
+group (and whether it is alone there), every link's speed and whether it
+carries storage traffic (ports by interface name, a service layout's
+network functions by the name the layout gives them), the IOMMU and
+Secure Boot states, and the topology a storage `vm_host` reports for the
+socket split. Every registry member judges it with the same pure function
+of the report, the role and the layout, and the step fails with every
+check missed, one per line, so the operator fixes them all at once.
+
+| Role | Minimums |
+|---|---|
+| `khold` | a 25 GbE storage link |
+| `s3_storage` | a storage link at the 1 GbE floor |
+| `vm_host` | IOMMU on, Secure Boot on; two CPUs and 4 GiB kept for helm and the boards |
+| each service VM | its drives present, healthy and alone in their IOMMU groups; its network function present at its service's link minimum (khold 25 GbE, S3 1 GbE); its CPUs and memory within what helm leaves |
+
+Every role also needs every drive it reports healthy. A checks step takes
+no bare pass or fail: only a report finishes it, and the registry keeps
+the last report on the host record.
+
+As built (task 9a, `host_checks.hpp`): the report, the minimums and the
+evaluation, `report_checks_command`, registry snapshot version 6, and the
+simulated hosts' reports. The host signs its report with its enrolled
+TPM key and the data layer verifies the signature and the certificate
+serial on the record, so a boot node relays the report but cannot forge
+or alter one (task 9b). The override of Requirement 7.2 that lowers a
+`khold` host's storage link minimum to the 1 GbE floor is also task 9b.
+
 ### Wipe order
 
 Credentials go first: the certificate is revoked before the wipe image

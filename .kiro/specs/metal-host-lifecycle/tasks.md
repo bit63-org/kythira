@@ -284,10 +284,17 @@ is one PR unless noted.
   - _Requirements: 6.1-6.6, 9.1-9.2, 16.2_
 
 - [ ] 9. Checks before service
-  - Self-check report, per-role minimums, `failed` with the list
-  - Service layout minimums: named drives present, healthy and alone in
+  - [x] 9a. Self-check report, per-role minimums, `failed` with the list;
+    service layout minimums: named drives present, healthy and alone in
     their IOMMU groups; storage network function at the link minimum;
-    cores and memory left after helm and boards
+    cores and memory left after helm and boards (`host_checks.hpp`,
+    `report_checks_command`, snapshot v6, simulated reports)
+  - [ ] 9b. The report's JSON form, signed by the host's enrolled TPM key
+    and verified by the data layer against the certificate serial on the
+    record; relayed by the boot node (`POST /v1/checks` on the boot
+    surface, over the uplink); the operator's `khold` storage link
+    override down to the 1 GbE floor (`UpdateHost`, CLI); the report in
+    `DescribeHosts`
   - _Requirements: 7.1-7.3_
 
 - [ ] 10. Redfish, IPMI and manual drivers

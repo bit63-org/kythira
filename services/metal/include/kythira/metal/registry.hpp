@@ -51,6 +51,7 @@
 /// answer `invalid` and change nothing.
 
 #include <kythira/metal/enrollment.hpp>
+#include <kythira/metal/host_checks.hpp>
 #include <kythira/metal/registry_codec.hpp>
 #include <kythira/metal/service_layout.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
@@ -224,6 +225,26 @@ enum class host_role : std::uint8_t {
     s3_storage,
     vm_host,
 };
+
+/// What a role asks of a host before `ready` (Requirement 7.2). A `khold`
+/// host needs a 25 GbE storage link (the test hardware's); an `s3_storage`
+/// host the 1 GbE floor; a `vm_host` the IOMMU and Secure Boot on, and
+/// two CPUs and 4 GiB kept for helm and the host's boards before any
+/// service VM is placed.
+[[nodiscard]] constexpr auto role_minimums(host_role r) noexcept -> check_minimums {
+    switch (r) {
+        case host_role::khold:
+            return {.storage_link_mbps = service_link_minimum(service_kind::khold)};
+        case host_role::s3_storage:
+            return {.storage_link_mbps = service_link_minimum(service_kind::s3_storage)};
+        case host_role::vm_host:
+            return {.iommu = true,
+                    .secure_boot = true,
+                    .reserved_cpus = 2,
+                    .reserved_memory_mib = 4096};
+    }
+    return {};
+}
 
 enum class power_driver : std::uint8_t {
     helm = 1,
@@ -599,6 +620,9 @@ struct host_record {
     /// the current boot.
     std::optional<host_topology> topology;
     std::uint64_t topology_entered = 0;
+    /// The host's last self-check report (task 9, Requirement 7.1), kept
+    /// so an operator sees what a failed check saw.
+    std::optional<self_check_report> checks;
 
     /// The layout the host runs from its next boot on.
     [[nodiscard]] auto next_layout() const -> const service_layout& {
@@ -918,13 +942,24 @@ struct report_topology_command {
         -> bool = default;
 };
 
-using registry_operation =
-    std::variant<register_host_command, update_host_command, transition_command,
-                 set_certificate_command, put_image_command, delete_image_command,
-                 put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
-                 report_unclaimed_command, discard_unclaimed_command, set_goal_command,
-                 open_window_command, begin_step_command, step_power_command, report_step_command,
-                 register_rack_command, update_rack_command, report_topology_command>;
+/// A host's self-check report (task 9, Requirement 7.1), which finishes
+/// its checks step: done when it meets its role's and its layout's
+/// minimums, failed with every check it misses otherwise (7.2).
+struct report_checks_command {
+    std::uint64_t host_id = 0;
+    std::uint64_t seq = 0;
+    self_check_report report;
+
+    friend auto operator==(const report_checks_command&, const report_checks_command&)
+        -> bool = default;
+};
+
+using registry_operation = std::variant<
+    register_host_command, update_host_command, transition_command, set_certificate_command,
+    put_image_command, delete_image_command, put_boot_node_command, boot_node_seen_command,
+    remove_boot_node_command, report_unclaimed_command, discard_unclaimed_command, set_goal_command,
+    open_window_command, begin_step_command, step_power_command, report_step_command,
+    register_rack_command, update_rack_command, report_topology_command, report_checks_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1115,6 +1150,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
             } else if constexpr (std::is_same_v<T, report_topology_command>) {
                 w.u64(c.host_id);
                 put(w, c.topology);
+            } else if constexpr (std::is_same_v<T, report_checks_command>) {
+                w.u64(c.host_id).u64(c.seq);
+                put(w, c.report);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -1295,6 +1333,13 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             report_topology_command c;
             c.host_id = r.u64();
             c.topology = get_topology(r);
+            return c;
+        }
+        case 20: {
+            report_checks_command c;
+            c.host_id = r.u64();
+            c.seq = r.u64();
+            c.report = get_check_report(r);
             return c;
         }
         default:
@@ -1570,7 +1615,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 5;
+    static constexpr std::uint8_t snapshot_version = 6;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2262,31 +2307,80 @@ private:
             return fail(registry_status::invalid_parameter,
                         "step " + std::string(to_string(s.kind)) + " ends without a report");
         }
+        if (s.kind == step_kind::checks) {
+            return fail(registry_status::invalid_parameter,
+                        "a checks step ends with the host's self-check report");
+        }
         if (s.status == step_status::done || s.status == step_status::failed) {
             auto r = host_result(h);
             r.existing = true;
             return r;
         }
-        bool ok = op.ok;
-        std::string detail = op.detail;
-        if (ok && s.kind == step_kind::checks && h.layout.mixed) {
-            // Requirement 17.11: a mixed host passes its checks only with
-            // a topology from this boot that meets the socket split.
-            if (!h.topology || h.topology_entered != h.state_entered) {
-                ok = false;
-                detail = "a mixed host reported no topology with its checks";
-            } else if (auto f = socket_split_fault(h.layout, *h.topology)) {
-                ok = false;
-                detail = "the socket split is not met: " + *f;
-            }
-        }
+        finish_step(h, c, op.ok, op.detail);
+        return host_result(h);
+    }
+
+    auto finish_step(host_record& h, const registry_command& c, bool ok, std::string detail)
+        -> void {
+        auto& s = h.step;
         s.status = ok ? step_status::done : step_status::failed;
         s.detail = std::move(detail);
         append_event(h, c, event_kind::step, h.state, h.state,
                      "step " + std::to_string(s.seq) + " " + std::string(to_string(s.kind)) +
                          (ok ? " done" : " failed") +
                          (s.detail.empty() ? std::string() : ": " + s.detail));
+    }
+
+    auto apply_one(const registry_command& c, const report_checks_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto stale = current_step(h, op.seq)) {
+            return *stale;
+        }
+        auto& s = h.step;
+        if (s.kind != step_kind::checks) {
+            return fail(registry_status::invalid_parameter,
+                        "step " + std::string(to_string(s.kind)) + " takes no self-check report");
+        }
+        if (s.status == step_status::done || s.status == step_status::failed) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        if (auto f = check_report_fault(op.report)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (op.report.topology) {
+            note_topology(h, c, *op.report.topology);
+        }
+        // A mixed host's split is judged against a topology from this boot
+        // (Requirement 17.11), with the report or just before it.
+        auto report = op.report;
+        if (!report.topology && h.topology && h.topology_entered == h.state_entered) {
+            report.topology = h.topology;
+        }
+        const auto failures = check_failures(report, role_minimums(h.role), h.layout);
+        h.checks = op.report;
+        std::string detail;
+        for (const auto& f : failures) {
+            detail += (detail.empty() ? "" : "; ") + f;
+        }
+        finish_step(h, c, failures.empty(), std::move(detail));
         return host_result(h);
+    }
+
+    auto note_topology(host_record& h, const registry_command& c, const host_topology& t) -> void {
+        h.topology = t;
+        h.topology_entered = h.state_entered;
+        std::string detail = "topology: " + std::to_string(t.nodes.size()) + " NUMA nodes, IOMMU " +
+                             (t.iommu_strict ? "strict" : "not strict");
+        if (auto f = socket_split_fault(h.layout, t)) {
+            detail += "; the socket split is not met: " + *f;
+        }
+        append_event(h, c, event_kind::updated, h.state, h.state, std::move(detail));
     }
 
     auto apply_one(const registry_command& c, const report_topology_command& op)
@@ -2307,15 +2401,7 @@ private:
             r.existing = true;
             return r;
         }
-        h.topology = op.topology;
-        h.topology_entered = h.state_entered;
-        std::string detail = "topology: " + std::to_string(op.topology.nodes.size()) +
-                             " NUMA nodes, IOMMU " +
-                             (op.topology.iommu_strict ? "strict" : "not strict");
-        if (auto f = socket_split_fault(h.layout, op.topology)) {
-            detail += "; the socket split is not met: " + *f;
-        }
-        append_event(h, c, event_kind::updated, h.state, h.state, std::move(detail));
+        note_topology(h, c, op.topology);
         return host_result(h);
     }
 
@@ -2634,6 +2720,10 @@ private:
             put(w, *h.topology);
         }
         w.u64(h.topology_entered);
+        w.boolean(h.checks.has_value());
+        if (h.checks) {
+            put(w, *h.checks);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2699,6 +2789,9 @@ private:
                 h.topology = get_topology(r);
             }
             h.topology_entered = r.u64();
+        }
+        if (version >= 6 && r.boolean()) {
+            h.checks = get_check_report(r);
         }
         return h;
     }
