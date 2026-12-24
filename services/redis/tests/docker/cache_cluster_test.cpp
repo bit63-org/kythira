@@ -483,21 +483,36 @@ os::CmdResult in_container(const char* name, const std::string& script) {
 /// Change one byte, at `offset`, of the stored chunk file of exactly `size`
 /// bytes under the node's data directory. The chunk is found by size, so
 /// the caller picks a size no other chunk has. Returns the file's path.
+///
+/// Only a chunk at its final name counts. A chunk applied with deferred
+/// durability sits in `chunks/tmp/` until the store's syncer has fsynced it,
+/// and is then hard-linked to `chunks/ab/cd/<sha>` and the temporary name
+/// unlinked (include/raft/chunk_store.hpp). A `find` over the whole tree
+/// that walks while the syncer moves the chunk sees it at neither name, or
+/// at both, so the search skips `chunks/tmp/`, wants exactly one match, and
+/// is retried until the syncer has linked the chunk. The byte is flipped
+/// only once exactly one file matched, so a retry never flips it twice.
 std::string flip_chunk_byte(const char* name, std::size_t size, std::size_t offset) {
     const auto script =
-        "set -e; f=$(find \"${KYTHIRA_CACHE_DATA_DIR:-/data}/chunks\" -type f -size " +
+        "set -e; d=\"${KYTHIRA_CACHE_DATA_DIR:-/data}/chunks\"; "
+        "f=$(find \"$d\" -path \"$d/tmp\" -prune -o -type f -size " +
         std::to_string(size) +
-        "c); [ -n \"$f\" ]; chmod u+w \"$f\"; "
+        "c -print); [ -n \"$f\" ]; [ \"$(printf '%s\\n' \"$f\" | wc -l)\" -eq 1 ]; "
+        "chmod u+w \"$f\"; "
         "b=$(od -An -tu1 -j" +
         std::to_string(offset) +
         " -N1 \"$f\"); "
         "printf \"$(printf '\\\\%03o' $(( (b + 1) % 256 )))\" | "
         "dd of=\"$f\" bs=1 seek=" +
         std::to_string(offset) + " conv=notrunc 2>/dev/null; echo \"$f\"";
-    auto r = in_container(name, script);
+    os::CmdResult r;
+    const bool found = eventually([&] {
+        r = in_container(name, script);
+        return r.code == 0;
+    });
     BOOST_TEST_MESSAGE("flip " << size << "-byte chunk on " << name << ": exit " << r.code << " "
                                << r.out);
-    BOOST_REQUIRE_MESSAGE(r.code == 0, "no " << size << "-byte chunk on " << name);
+    BOOST_REQUIRE_MESSAGE(found, "no " << size << "-byte chunk at its final name on " << name);
     return r.out;
 }
 
