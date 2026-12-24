@@ -231,6 +231,19 @@ public:
         return _cache ? _cache->_version : 0;
     }
 
+    /// Whether the last refresh showed that the cluster has no catalog:
+    /// this node holds no replica and has none cached, every data node
+    /// answered that it holds none (true at once with no data nodes), and
+    /// no other node answered with one. False while any data node is out
+    /// of reach, since it may hold the catalog.
+    [[nodiscard]] auto known_absent() -> bool {
+        if (holds_replica()) {
+            return false;
+        }
+        const std::scoped_lock lock(_mu);
+        return _absent;
+    }
+
     /// Brings this node to at least `want` (0: just ask once), waiting up to
     /// `wait` for a replica that lags. Returns the version held after.
     auto refresh(std::uint64_t want, std::chrono::milliseconds wait) -> std::uint64_t {
@@ -243,6 +256,15 @@ public:
             return s ? s->_version : version();
         }
         do {
+            // Whether this round shows there is no catalog at all: every
+            // data node answered that it holds no replica (an unreachable
+            // one may hold it) and no other node answered with one.
+            std::vector<std::string> data;
+            if (_hooks._data_nodes) {
+                data = _hooks._data_nodes();
+            }
+            std::size_t data_absent = 0;
+            bool other_holds = false;
             for (const auto& node : candidates()) {
                 const auto have = cached_version();
                 if (want != 0 && have >= want) {
@@ -255,6 +277,13 @@ public:
                 if (!a) {
                     continue;
                 }
+                if (a->_status == answer_status::no_replica) {
+                    if (std::find(data.begin(), data.end(), node) != data.end()) {
+                        ++data_absent;
+                    }
+                    continue;
+                }
+                other_holds = true;
                 if (a->_status == answer_status::state && a->_state) {
                     remember(*a->_state, a->_leader);
                     return cached_version();
@@ -265,6 +294,10 @@ public:
                         return have;
                     }
                 }
+            }
+            {
+                const std::scoped_lock lock(_mu);
+                _absent = !_cache && !other_holds && data_absent == data.size();
             }
         } while (want != 0 && std::chrono::steady_clock::now() < deadline);
         return cached_version();
@@ -562,6 +595,7 @@ private:
     hooks _hooks;
     std::mutex _mu;
     std::optional<state> _cache;
+    bool _absent = false;
     std::chrono::steady_clock::time_point _fetched{};
     std::string _leader;
 };

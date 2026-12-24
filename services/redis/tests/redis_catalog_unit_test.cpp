@@ -8,9 +8,12 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/redis/redis_catalog.hpp>
+#include <kythira/redis/redis_catalog_access.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -247,3 +250,60 @@ BOOST_AUTO_TEST_CASE(wait_newer_wakes_on_a_change_and_times_out_otherwise) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+
+/// An access whose data nodes answer from `answers` (a missing node is
+/// out of reach).
+auto access_over(std::vector<std::string> data,
+                 std::map<std::string, std::optional<cat::answer>> answers) -> cat::access {
+    cat::access::hooks h;
+    h._data_nodes = [data] { return data; };
+    h._call = [answers](const std::string& node,
+                        const std::vector<std::string>&) -> std::optional<std::string> {
+        auto it = answers.find(node);
+        if (it == answers.end() || !it->second) {
+            return std::nullopt;
+        }
+        const auto body = cat::encode(*it->second);
+        return "$" + std::to_string(body.size()) + "\r\n" + body + "\r\n";
+    };
+    return cat::access(std::move(h));
+}
+
+auto no_replica() -> std::optional<cat::answer> {
+    return cat::answer{cat::answer_status::no_replica, {}, {}, {}, {}};
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(no_catalog_is_known_only_once_every_data_node_says_so) {
+    {
+        auto a = access_over({}, {});
+        BOOST_TEST(!a.read(0ms).has_value());
+        BOOST_TEST(a.known_absent());  // no data node can hold one
+    }
+    {
+        auto a = access_over({"kd-1:6379", "kd-2:6379"},
+                             {{"kd-1:6379", no_replica()}, {"kd-2:6379", no_replica()}});
+        BOOST_TEST(!a.read(0ms).has_value());
+        BOOST_TEST(a.known_absent());
+    }
+    {
+        // kd-2 is out of reach and may hold the catalog.
+        auto a = access_over({"kd-1:6379", "kd-2:6379"}, {{"kd-1:6379", no_replica()}});
+        BOOST_TEST(!a.read(0ms).has_value());
+        BOOST_TEST(!a.known_absent());
+    }
+    {
+        cat::state s;
+        s._version = 7;
+        auto a =
+            access_over({"kd-1:6379", "kd-2:6379"},
+                        {{"kd-1:6379", no_replica()},
+                         {"kd-2:6379", cat::answer{cat::answer_status::state, "kd-2", s, {}, {}}}});
+        BOOST_TEST(a.read(0ms).has_value());
+        BOOST_TEST(a.version() == 7U);
+        BOOST_TEST(!a.known_absent());
+    }
+}

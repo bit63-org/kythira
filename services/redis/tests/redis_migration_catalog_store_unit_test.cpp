@@ -212,6 +212,31 @@ BOOST_AUTO_TEST_CASE(memory_before_the_catalog_and_after_it_for_old_jobs) {
     BOOST_CHECK_EQUAL(store.list().size(), 2U);
 }
 
+// Regression: a gateway whose catalog copy could not be refreshed listed
+// no job at all, so after a member's holder was killed no gateway claimed
+// it and MEMBERS answered an empty list (cluster_member_chaos_test,
+// "import 0-5460: no takeover").
+BOOST_AUTO_TEST_CASE(a_catalog_read_before_and_unreachable_now_is_an_error_not_no_jobs) {
+    auto cat = std::make_shared<fake_catalog>();
+    fake_node node{cat};
+    redis_migration_catalog_store store(node.hooks());
+    BOOST_REQUIRE(redis_migration_create(store, make_job("member"), 1000));
+    BOOST_REQUIRE_EQUAL(store.list().size(), 1U);
+    auto read = store.get("member");
+    BOOST_REQUIRE(read);
+
+    cat->_exists = false;  // unreachable from this node now
+    BOOST_CHECK_THROW((void)store.list(), std::runtime_error);
+    BOOST_CHECK_THROW((void)store.get("member"), std::runtime_error);
+    auto job = read->_job;
+    job._position = 1;
+    BOOST_CHECK_THROW((void)store.put(job, read->_version), std::runtime_error);
+
+    cat->_exists = true;  // back: the job is there, unchanged
+    BOOST_REQUIRE_EQUAL(store.list().size(), 1U);
+    BOOST_CHECK_EQUAL(store.get("member")->_job._position, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(an_entry_this_build_cannot_read_is_never_overwritten) {
     auto cat = std::make_shared<fake_catalog>();
     redis_catalog::batch b;

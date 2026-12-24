@@ -369,6 +369,39 @@ std::string node_logs() {
     return os::real_exec(compose_cmd({"logs", "--no-color", "--tail", "120"})).out;
 }
 
+/// What each gateway still up knows of the member's job: its catalog
+/// copy (`KYTHIRA.CATALOG STATUS`), the members it lists, and its whole
+/// log's member and migration lines (the tail in node_logs() is too short
+/// to reach back to the kill). A gateway that cannot read the catalog
+/// lists no member and claims none.
+std::string gateway_report(const std::set<int>& down) {
+    std::ostringstream out;
+    for (int i = 1; i <= k_kythira; ++i) {
+        if (down.contains(i)) {
+            continue;
+        }
+        out << "── " << kg(i) << " ──\n";
+        for (const auto& c : std::vector<std::vector<std::string>>{
+                 {"KYTHIRA.CATALOG", "STATUS"}, {"KYTHIRA.CLUSTER", "MEMBERS"}}) {
+            try {
+                out << kythira_call(i, c) << "\n";
+            } catch (const std::exception& e) {
+                out << c.front() << ": " << e.what() << "\n";
+            }
+        }
+        std::istringstream log(os::real_exec(compose_cmd({"logs", "--no-color", kg(i)})).out);
+        for (std::string l; std::getline(log, l);) {
+            if ((l.find("redis migration") != std::string::npos ||
+                 l.find("redis cluster member: ") != std::string::npos) &&
+                l.find("slots imported") == std::string::npos &&
+                l.find("slots exported") == std::string::npos) {
+                out << l << "\n";
+            }
+        }
+    }
+    return out.str();
+}
+
 /// The gateway (kg-1..kg-3: Kythira nodes 4-6) holding the member now
 /// ("gateway-<node id>"), 0 if none.
 int holder(const std::string& members) {
@@ -434,7 +467,7 @@ void kill_holder_until(const std::string& why, const std::function<bool()>& done
                                   limit),
                               why << ": no takeover\n"
                                   << members_from_any({h}) << "\n"
-                                  << node_logs());
+                                  << gateway_report({h}) << node_logs());
         os::checked_exec(os::real_exec, compose_cmd({"start", kg(h)}));
         BOOST_REQUIRE_MESSAGE(await([&] { return kythira_call(h, {"PING"}) == "+PONG\r\n"; }, 120s),
                               why << ": " << kg(h) << " did not come back");
