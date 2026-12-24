@@ -93,6 +93,13 @@ kythira_metal_test(metal_layout_change_test metal_layout_change_test.cpp)
 set_tests_properties(metal_layout_change_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 9, Requirements 7.1-7.3: checks before service. The role and service
+# VM minimums, the failing checks listed, the report's codec, and a host
+# below its minimums failing from checking.
+kythira_metal_test(metal_host_checks_test metal_host_checks_test.cpp)
+set_tests_properties(metal_host_checks_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 3, Requirements 2.1-2.5: the admin API over a local registry, with
 # requests signed as the CLI signs them; and the CLI itself.
 kythira_metal_test(metal_api_test metal_api_test.cpp)

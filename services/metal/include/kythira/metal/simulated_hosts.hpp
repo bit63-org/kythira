@@ -181,8 +181,39 @@ public:
     simulated_environment(simulated_fleet& fleet, registry_access& registry)
         : _fleet(fleet), _registry(registry) {}
 
-    /// Whether checks pass (a test may fail them); by default they do.
+    /// Whether checks pass (a test may fail them); by default they do. A
+    /// host whose checks fail reports its first drive unhealthy.
     std::function<bool(std::uint64_t host_id)> checks_pass = [](std::uint64_t) { return true; };
+    /// What a host's self-check reports (task 9), the topology aside: by
+    /// default 64 CPUs, 256 GiB, the IOMMU and Secure Boot on, a 25 GbE
+    /// storage port, and every service VM's drive and network function
+    /// present, healthy, alone in its IOMMU group and at 25 GbE.
+    std::function<self_check_report(const host_record&)> report_for = [](const host_record& h) {
+        self_check_report r{.memory_bytes = std::uint64_t{256} << 30U,
+                            .cpus = 64,
+                            .drives = {},
+                            .links = {{.name = "eth0", .mbps = 25'000, .storage = true}},
+                            .iommu = true,
+                            .secure_boot = true,
+                            .topology = std::nullopt};
+        std::uint32_t group = 10;
+        for (const auto& vm : h.layout.vms) {
+            for (const auto& d : vm.drives) {
+                r.drives.push_back(
+                    {.serial = d, .healthy = true, .iommu_group = group++, .alone = true});
+            }
+            if (!std::ranges::contains(r.links, vm.net, &checked_link::name)) {
+                r.links.push_back({.name = vm.net, .mbps = 25'000, .storage = true});
+            }
+        }
+        if (r.drives.empty()) {
+            r.drives.push_back({.serial = "sim-" + std::to_string(h.host_id) + "-boot",
+                                .healthy = true,
+                                .iommu_group = group,
+                                .alone = true});
+        }
+        return r;
+    };
     /// Finish join and drain steps at once, as if every owning service
     /// were instant. Off where a `service_agent` over `simulated_services`
     /// (or real ones) finishes them (task 11).
@@ -326,19 +357,15 @@ private:
                 }
                 return 0;
             case step_kind::checks: {
-                std::size_t n = 0;
-                if (auto t = topology_for(h)) {
-                    n += propose(
-                        now_ms, "checks",
-                        report_topology_command{.host_id = h.host_id, .topology = std::move(*t)});
+                auto report = report_for(h);
+                report.topology = topology_for(h);
+                if (!checks_pass(h.host_id) && !report.drives.empty()) {
+                    report.drives.front().healthy = false;
                 }
-                const bool pass = checks_pass(h.host_id);
-                return n +
-                       propose(now_ms, "checks",
-                               report_step_command{.host_id = h.host_id,
-                                                   .seq = h.step.seq,
-                                                   .ok = pass,
-                                                   .detail = pass ? "" : "drive SMART failure"});
+                return propose(
+                    now_ms, "checks",
+                    report_checks_command{
+                        .host_id = h.host_id, .seq = h.step.seq, .report = std::move(report)});
             }
             case step_kind::sanitize: {
                 if (!play_sanitize) {

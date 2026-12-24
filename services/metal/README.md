@@ -37,6 +37,7 @@ holds the start-time check.
 | `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node, rack and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens | 2, 2b |
 | `include/kythira/metal/service_layout.hpp` | a storage `vm_host`'s service layout: its rules, codec and the provisioning file's `service-vm` lines; what a layout change drains and releases, and the socket split against a reported topology | 18, 19a |
 | `include/kythira/metal/service_link.hpp` | joins, refreshes, drains and reboot checks (`absence`) with the owning services (EC2, khold, S3): `host_service`, the leader's `service_agent`, the JSON wire with its strict decoders, and the `sanitize_agent` for drives a layout change released | 11, 19a |
+| `include/kythira/metal/host_checks.hpp` | checks before service: the self-check report, its codec and validity, the role minimums, and every check a report misses against its role and service layout | 9a |
 | `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
 | `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
