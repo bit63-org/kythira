@@ -466,9 +466,11 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     no_keys.erase("KYTHIRA_METAL_STATIC_KEYS_FILE");
     BOOST_TEST(refused(no_keys).find("KYTHIRA_METAL_STATIC_KEYS_FILE") != std::string::npos);
 
+    // Simulated hosts on a data member without the boot role: the hosts'
+    // side alone, for a boot node apart that powers them.
     auto simulated_without_boot = env;
     simulated_without_boot["KYTHIRA_METAL_ROLES"] = "gateway,front_end,data";
-    BOOST_TEST(refused(simulated_without_boot).find("boot role") != std::string::npos);
+    BOOST_TEST(refused(simulated_without_boot).empty());
 
     // dnsmasq runs only beside the boot surface, with a subnet and iPXE.
     auto dnsmasq_no_surface = env;
@@ -574,7 +576,6 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     // of its own, and the uplink served on a mutual-TLS listener.
     auto data_env = base_env(dir, "1", ports, static_cast<std::uint16_t>(ports + 1));
     data_env["KYTHIRA_METAL_ROLES"] = "gateway,front_end,data";
-    data_env.erase("KYTHIRA_METAL_SIMULATED_HOSTS");
     data_env["KYTHIRA_METAL_UPLINK_BIND"] = "127.0.0.1";
     data_env["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(uplink_port);
     data_env["KYTHIRA_METAL_UPLINK_TLS_CERT"] = data_tls.cert;
@@ -689,34 +690,34 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     r = call(api, "ProvisionHost", {{"HostId", id}});
     BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
 
-    // The hosts' side: each power step the boot node finishes is a network
-    // boot of the machine, which a simulated environment with a fleet of
-    // its own plays against the data layer's registry (it plays a powered
-    // step's boot it never saw itself). The boot node's own fleet is only
-    // read once no power step is left.
-    m::simulated_fleet machines;
-    m::simulated_environment hosts(machines, data->module().registry());
-    std::set<std::uint64_t> booted_seqs;
+    // The hosts' side: the data member's simulated hosts (no boot role, so
+    // no driver of its own) play the boot of each power step the boot node
+    // finishes, which they never saw (simulated_environment::tick). The
+    // boot node's own fleet is only read once no power step is left.
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    std::string state;
-    while (std::chrono::steady_clock::now() < end && state != "in_service") {
-        std::optional<m::host_record> h;
+    std::optional<m::host_record> h;
+    while (std::chrono::steady_clock::now() < end) {
+        h.reset();
         (void)data->module().registry().read([&](const m::registry_state_machine<>& sm) {
             if (const auto* p = sm.host(id)) {
                 h = *p;
             }
         });
-        if (h && m::needs_power(h->step.kind) && h->step.powered) {
-            booted_seqs.insert(h->step.seq);
+        if (h && h->state == m::host_state::in_service) {
+            break;
         }
-        (void)hosts.tick(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::system_clock::now().time_since_epoch())
-                             .count());
-        state = h ? std::string(m::to_string(h->state)) : "";
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    BOOST_TEST_REQUIRE(state == "in_service");
-    BOOST_TEST(!booted_seqs.empty());
+    BOOST_TEST_REQUIRE(h.has_value());
+    BOOST_TEST_REQUIRE((h->state == m::host_state::in_service), m::to_string(h->state));
+    BOOST_TEST(data->module().fleet() != nullptr);
+    std::size_t powered_steps = 0;
+    for (const auto& e : h->events) {
+        if (e.kind == m::event_kind::step && e.detail.ends_with("powered on for network boot")) {
+            ++powered_steps;
+        }
+    }
+    BOOST_TEST(powered_steps >= 1U);
 
     // The boot surface answers the host from the snapshot it took.
     const auto end2 = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -739,7 +740,7 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     auto* fleet = boot->module().fleet();
     BOOST_TEST_REQUIRE(fleet != nullptr);
     BOOST_TEST_REQUIRE(fleet->machine(id) != nullptr);
-    BOOST_TEST(fleet->machine(id)->power_actions == booted_seqs.size());
+    BOOST_TEST(fleet->machine(id)->power_actions == powered_steps);
 
     // dnsmasq runs with the host's MAC tagged as this boot node's, started
     // once per configuration that changed what it serves.

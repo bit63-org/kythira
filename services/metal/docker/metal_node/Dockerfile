@@ -17,10 +17,13 @@
 FROM ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 
 # libatomic1: a clang build links network_simulator's consumers against
-# libatomic, which the base image lacks.
+# libatomic, which the base image lacks. dnsmasq-base: the boot node's
+# proxyDHCP and TFTP child (task 5b-2b), without the dnsmasq package's
+# service and /etc/dnsmasq.conf.
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        dnsmasq-base \
         libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -35,7 +38,8 @@ RUN for b in metal_node kythira-metal; do \
         if [ -n "$missing" ]; then echo "$b: $missing" >&2; exit 1; fi; \
     done
 
-# Raft RPC and the admin API. See `metal_node --help`.
-EXPOSE 7000 8470
+# Raft RPC, the admin API, the boot surface and the boot uplink. See
+# `metal_node --help`.
+EXPOSE 7000 8470 8471 8472
 
 ENTRYPOINT ["/usr/local/bin/metal_node"]

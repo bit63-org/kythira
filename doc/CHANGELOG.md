@@ -15,6 +15,14 @@ current list of outstanding work, see [TODO.md](TODO.md).
   the image directory are fetched from S3 with a SigV4-signed GET and kept
   only once their SHA-256 matches the image record (metal-host-lifecycle
   task 5b-2b).
+- **The metal container scenario runs a boot node apart.** A new case
+  (compose-boot.yml) runs three data members and a boot-only node under
+  Docker and rootless Podman. The boot node drives two hosts to service
+  over the mutual-TLS boot uplink through a data member killed on the
+  way, runs dnsmasq, and with the whole data layer stopped starts again
+  from its sealed last copy. Simulated hosts on a data member without the
+  boot role now play the hosts' side for a boot node elsewhere
+  (metal-host-lifecycle task 5b-2c).
 
 ### What Changed (December 23, 2026)
 

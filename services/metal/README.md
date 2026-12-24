@@ -59,7 +59,7 @@ holds the start-time check.
 | `include/kythira/metal/boot_layer.hpp` | what each host boots by state, the measured provisioning file and its PCR 15, boot snapshots, the dnsmasq proxyDHCP configuration, the uplink and image store interfaces, and the boot surface without a transport (`boot_server`) | 5a |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
 | `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts; the boot uplink's mutual-TLS listener on data members; a boot node apart with no registry, its last copy and its boot surface; the boot node's dnsmasq and S3 image cache), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b, 5b-2a, 5b-2b |
-| `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`) | 4c |
+| `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`), and a boot node apart driving hosts over the uplink with dnsmasq and its last copy (`compose-boot.yml`) | 4c, 5b-2c |
 
 ## Core pieces used
 
