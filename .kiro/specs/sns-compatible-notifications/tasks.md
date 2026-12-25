@@ -527,6 +527,20 @@ first builds it to that design). Each task is one PR unless noted.
     each pointed at the node's host, accept every confirmation and
     notification (SignatureVersion 1 and 2), refuse a tampered copy, and
     refuse the host with their default pattern.
+  - Done (December 25, 2026): the real-cloud bundle,
+    `services/sns/tests/real_cloud/run_real_cloud.sh`: `differential`
+    (records seeds 1-3), `sqs` (a Kythira topic to real SQS, standard
+    and FIFO, raw and wrapped), `http` (a real SNS topic and a Kythira
+    topic to one Lambda function URL, requests compared field by field)
+    and `bridge` (the SQS bundle's part). `sns-module.yml`'s
+    `interop-on-aws` job runs the first three on a dispatch with
+    `REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED`, under the `sns-interop`
+    role bundle. The comparison also runs in CI against real SNS's
+    recorded deliveries (`run_offline.sh`); its first run found that
+    Kythira did not send SNS's `Accept-Encoding` (fixed).
+    Still to do: the first run against AWS, which needs Clark's go (and,
+    for CI, the role bundle and variables), and checking in its
+    recordings. The task stays open until then.
   - _Requirements: 12.4_
 
 - [ ] 13. Measurement and documentation

@@ -327,6 +327,50 @@ the account into the condition above and then use it, or with
 `ScheduleKeyDeletion` delete it. A standing key costs $1 a month; a key
 per run would cost less but needs exactly those grants.
 
+## The `sns-interop` bundle
+
+Grants what `services/sns/tests/real_cloud/run_real_cloud.sh` needs
+(`.kiro/specs/sns-compatible-notifications/` task 12): the differential's
+topics on real SNS, the queues a Kythira topic delivers to on real SQS,
+and the Lambda function URL that real SNS and Kythira both deliver to for
+the field-by-field comparison. Like `dynamodb-layers` it is a managed
+bundle (`MANAGED_BUNDLES`), in its own policy
+`kythira-ci-real-cloud-tests-sns-interop`, because the inline policy has
+no room left.
+
+The capture function runs under a standing execution role an
+administrator makes once, so CI needs `iam:PassRole` on that one role and
+never `iam:CreateRole`. `provision-sns-interop.sh` does the whole setup
+(safe to re-run, `--dry-run` prints the calls): it makes the role, creates
+or updates the bundle's managed policy and attaches it to the CI role
+without touching its inline policy or other bundles, and sets both
+repository variables. By hand, it is:
+
+```sh
+aws iam create-role --role-name kythira-sns-capture     --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'     --query Role.Arn --output text
+aws iam attach-role-policy --role-name kythira-sns-capture     --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+scripts/ci-cloud-credentials/aws/provision-oidc-role.sh     --github-org <org> --github-repo <repo>     --bundles <every bundle the role already has>,sns-interop
+gh variable set AWS_SNS_CAPTURE_ROLE_ARN --body <the role ARN above>
+gh variable set REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED --body true
+```
+
+The bundle runs only from a `workflow_dispatch` of `sns-module.yml` with
+that variable `true` (its `interop-on-aws` job), never on a pull request,
+a push or a schedule, and each run needs Clark's go.
+
+| `Sid` | Resource | Why |
+|---|---|---|
+| `SnsInteropTopics` | topics (and their subscriptions) named `kythira-sns-rc-*`, `kythira-diff-*` and `kythira-sqs-bridge-*` | The bundle's, the differential's and the SQS bridge part's own topics. Nothing else in the account is reachable. |
+| `SnsInteropList` | `*` | `ListTopics` and `ListQueues` have no resource; the run lists them to report anything left behind. Read-only. |
+| `SnsInteropQueues` | queues named `kythira-sns-rc-*` | The four queues a Kythira topic delivers to. |
+| `SnsInteropCaptureFunction` | functions named `kythira-sns-rc-*` | The capture function, its URL and the permission that makes the URL public, made and deleted per run. |
+| `SnsInteropCaptureLogs` | the log groups of those functions | Reading the captured requests back, and deleting the group. |
+| `SnsInteropPassCaptureRole` | the role `kythira-sns-capture`, passed to Lambda only | The function's execution role. |
+
+The differential subscribes queue ARNs that never exist, which SNS
+accepts without any SQS permission, so its subscriptions need nothing
+beyond `SnsInteropTopics`.
+
 ## The `cloudhsm-interop` bundle
 
 Grants what `.github/workflows/hsm-cloudhsm-interop.yml` and
@@ -507,6 +551,7 @@ prefers spot pricing where available):
 | `cloudhsm-interop` (one HSM for about an hour, billed per started HSM-hour, plus a `t3.large` for the same time; dispatch only) | ≈ $2 - $4; teardown prints the HSM-hours |
 | `kms-layers` (a few dozen AWS KMS requests at $0.03 per 10,000; plus the standing key's $1 a month) | ≈ under a cent per run; the job's summary counts the Encryption SDK's requests |
 | `dynamodb-layers` (one Kinesis shard for the run, a second for the destination check, a few hundred on-demand DynamoDB calls; plus the standing KMS key's $1 a month) | ≈ cents per run; not yet measured |
+| `sns-interop` (a few hundred SNS requests, a few dozen SNS deliveries and SQS requests, a handful of Lambda invocations, kilobytes of logs) | ≈ under a cent per run; not yet measured |
 | `aws-ec2-launch-options` job, on `ec2-quorum-manager` (6 cases, a few instances each for minutes; `c5.large`/`c6g.medium` for the cluster placement group, else `t3.micro`/`t4g.micro`) | ≈ cents; not yet measured |
 
 IAM itself (roles, policies, instance profiles, the OIDC provider) carries
