@@ -1259,6 +1259,23 @@ private:
         }
         const auto target = std::string_view(req.target());
         const auto path = target.substr(0, target.find('?'));
+        if (path.starts_with("/kythira-metal/v1/host/renew/")) {
+            // An enrolled host renewing under its current certificate
+            // (task 8b-3); the leader answers, as for a boot node.
+#if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
+            if (_enrollment) {
+                const auto a = m::serve_host_renewal(*_registry, _issuer, req.method_string(), path,
+                                                     req.body(), ctx.client_uri_sans,
+                                                     ctx.client_serial_hex, now_ms());
+                if (a) {
+                    return reply(a->status, "application/json", a->body);
+                }
+            }
+#endif
+            return json(501, {{"message",
+                               "this data layer has no CA to renew host certificates "
+                               "with"}});
+        }
         if (m::is_registry_link_path(path)) {
             // Only a front end the operator listed (task 14).
             if (std::ranges::find(_settings.front_end_keys, *key) ==

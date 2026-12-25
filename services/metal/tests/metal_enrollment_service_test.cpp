@@ -30,6 +30,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace m = kythira::metal;
 
@@ -480,4 +481,61 @@ BOOST_AUTO_TEST_CASE(enrollment_goes_through_the_boot_surface_and_the_uplink) {
     const auto h = w2.host(id2);
     BOOST_TEST(h.state == checking);
     BOOST_TEST(h.certificate_serial == world::serial_in(r.body));
+}
+
+// Renewal on the uplink listener (task 8b-3): the caller is the one host
+// its verified certificate names, under the serial on the record however
+// the listener prints it; a service VM's or a boot node's certificate
+// renews nothing.
+BOOST_AUTO_TEST_CASE(a_host_renews_on_the_uplink_under_its_own_certificate) {
+    using names = std::vector<std::string>;
+    BOOST_TEST(m::same_serial("00ab", "ab"));
+    BOOST_TEST(m::same_serial("0AB", "00ab"));
+    BOOST_TEST(!m::same_serial("ab", "abc"));
+    BOOST_TEST(!m::same_serial("", ""));
+    auto c = m::renewal_caller_from(names{"urn:kythira:metal:host:7", "urn:other"}, "ab");
+    BOOST_TEST_REQUIRE(c.has_value());
+    BOOST_TEST(c->host_id == 7U);
+    BOOST_TEST(c->serial_hex == "ab");
+    BOOST_TEST(!m::renewal_caller_from(names{"urn:kythira:metal:host:7:service:s3_storage"}, "ab"));
+    BOOST_TEST(!m::renewal_caller_from(names{"urn:kythira:metal:host:07"}, "ab"));
+    BOOST_TEST(!m::renewal_caller_from(names{"urn:kythira:metal:host:0"}, "ab"));
+    BOOST_TEST(!m::renewal_caller_from(
+        names{"urn:kythira:metal:host:7", "urn:kythira:metal:host:8"}, "ab"));
+    BOOST_TEST(!m::renewal_caller_from(names{"urn:kythira:metal:host:7"}, ""));
+    BOOST_TEST(!m::renewal_caller_from(names{}, "ab"));
+
+    world w;
+    w.env.play_checks = false;
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+    const auto serial = w.enroll(id);
+    // The listener prints the serial without leading zeros.
+    auto printed = serial;
+    while (printed.size() > 1 && printed.front() == '0') {
+        printed.erase(0, 1);
+    }
+    const names mine{"urn:kythira:metal:host:" + std::to_string(id)};
+    const std::string begin = R"({"host_id":)" + std::to_string(id) + "}";
+    auto serve = [&](std::string_view method, std::string_view path, const std::string& body,
+                     const names& sans, const std::string& serial_hex) {
+        return m::serve_host_renewal(w.registry, w.issuer, method, path, body, sans, serial_hex,
+                                     ++w.now);
+    };
+    BOOST_TEST(!serve("POST", "/kythira-metal/v1/boot/checks", begin, mine, printed));
+    BOOST_TEST(serve("GET", m::host_renew_begin_path, begin, mine, printed)->status == 405U);
+    BOOST_TEST(serve("POST", m::host_renew_begin_path, begin,
+                     names{"urn:kythira:metal:host:" + std::to_string(id) + ":service:s3_storage"},
+                     printed)
+                   ->status == 403U);
+    BOOST_TEST(serve("POST", m::host_renew_begin_path, std::string(70 * 1024, ' '), mine, printed)
+                   ->status == 413U);
+
+    const auto challenge = serve("POST", m::host_renew_begin_path, begin, mine, printed);
+    BOOST_TEST_REQUIRE(challenge->status == 200U, challenge->body);
+    const auto done =
+        serve("POST", m::host_renew_finish_path, w.finish_body(id, *challenge), mine, printed);
+    BOOST_TEST_REQUIRE(done->status == 200U, done->body);
+    BOOST_TEST(w.host(id).certificate_serial == world::serial_in(done->body));
+    BOOST_TEST(w.host(id).certificate_serial != serial);
 }

@@ -17,8 +17,9 @@ current list of outstanding work, see [TODO.md](TODO.md).
   metal-host-lifecycle task 8b-1). Hosts reach it through their boot
   node's `POST /v1/enroll/begin` and `/finish`, relayed over the uplink
   from a boot node apart, and a data member issues the certificates with
-  the hosts' CA key in `KYTHIRA_METAL_HOST_CA_KEY` (task 8b-2).
-  metal-host-lifecycle task 8b-1; served on the wire in 8b-2).
+  the hosts' CA key in `KYTHIRA_METAL_HOST_CA_KEY` (task 8b-2). An
+  enrolled host renews on the data members' uplink listener under its
+  current certificate (task 8b-3).
 - **The metal boot node's iPXE binary is built reproducibly.**
   `services/metal/images/ipxe/build.sh` builds `snponly.efi` from a
   pinned iPXE commit trusting only Kythira's CA, with an embedded script
@@ -27,7 +28,6 @@ current list of outstanding work, see [TODO.md](TODO.md).
   it twice for the same bytes and network-boots it in QEMU with OVMF,
   against a boot node of Kythira's CA and one of another CA
   (metal-host-lifecycle task 6a).
-
 - **The metal admin API can run apart from the data layer.** A node with
   roles `gateway,front_end` and no `data` dials the data members' uplink
   with its own certificate and proposes and reads the registry over it,
