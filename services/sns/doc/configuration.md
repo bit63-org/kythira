@@ -436,3 +436,43 @@ partition.
 | `SNS_KMS_REGION` | `SNS_REGION` | The KMS's region. |
 | `SNS_KMS_CA` | system store | The CA the KMS's certificate chains to. |
 | `SNS_KMS_ACCESS_KEY_ID`, `SNS_KMS_SECRET_KEY_FILE`, `SNS_KMS_SESSION_TOKEN_FILE` | | `aws` and `kythira`: this node's KMS credentials, separate from the delivery credentials so a front end holds none of those. |
+
+## Archives in object storage
+
+A FIFO topic with an `ArchivePolicy` keeps its publish log for up to 365
+days after every subscription has passed it, so a `ReplayPolicy` can send
+it again. Those segments are read again only by a replay, so a data node
+with `SNS_TIER_BUCKET` moves them to an S3-compatible object store
+(`sns_tiering.hpp`, task 8). While a data node leads the topic group, its
+tiering pass seals an idle archive's active segment once its newest message
+is `SNS_TIER_AFTER_HOURS` old, uploads every sealed segment that old that
+every subscription has passed, and commits that it is tiered; every replica
+then drops its local copy. A replay reading a tiered segment fetches it back
+(checked against its size and SHA-256) and stops at the next segment it
+lacks until that one is fetched too, so a store that does not answer delays
+a replay but never skips a message. A copy fetched back is dropped again
+`SNS_TIER_KEEP_FETCHED_MS` after the last read wanted it. When the
+archive's retention runs out, or the topic is deleted, the leader deletes
+the objects.
+
+An object's key is `<prefix>sns/segments/<stream hex>/<first sequence>-<SHA-256>`,
+a function of the segment alone, so an upload repeated after a leader change
+writes the same bytes. The requests are signed with SigV4 by the node
+itself, so any S3-compatible store works: AWS S3, Kythira S3, MinIO. Give
+every data node the same settings; the bucket must exist.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `SNS_TIER_BUCKET` | | The bucket; unset keeps archives on the nodes. Data nodes only. |
+| `SNS_TIER_ENDPOINT` | AWS S3 in the region | `http(s)://host[:port]`, path-style requests. |
+| `SNS_TIER_REGION` | `SNS_REGION` | The region requests are signed for. |
+| `SNS_TIER_CA` | system store | The CA the store's certificate chains to. |
+| `SNS_TIER_PREFIX` | | Prepended to every object key. |
+| `SNS_TIER_ACCESS_KEY_ID`, `SNS_TIER_SECRET_KEY_FILE`, `SNS_TIER_SESSION_TOKEN_FILE` | | This node's credentials for the store; the key and its secret are required. |
+| `SNS_TIER_AFTER_HOURS` (or `SNS_TIER_AFTER_MS`) | 24 | How old an archive segment's newest message must be to be tiered; 0 never tiers (objects of expired segments are still deleted). |
+| `SNS_TIER_KEEP_FETCHED_MS` | 600000 | How long a copy a replay fetched back stays after its last read. |
+| `SNS_TIER_INTERVAL_MS` | 60000 | How often the tiering pass runs. |
+
+The metrics `tier_segments_sealed`, `tier_segments_tiered`,
+`tier_objects_deleted`, `tier_copies_evicted` and `tier_failures` count the
+pass's work on each data node.

@@ -195,6 +195,9 @@ BOOST_AUTO_TEST_CASE(every_command_round_trips) {
         s::layer_membership_command{._command = bytes_of(R"({"op":"leave","id":"7"})")},
         s::add_signing_key_command{
             ._expect_adds = 2, ._key = {._id = "k", ._added_ms = 4, ._sealed = bytes_of("sealed")}},
+        s::tier_segment_command{._topic_id = 7, ._partition = 1, ._first_seq = 9, ._sha256 = {}},
+        s::forget_tiered_command{._stream = "sns/7/1", ._first_seq = 9, ._sha256 = {}},
+        s::seal_log_command{._topic_id = 7, ._partition = 1, ._first_seq = 9, ._last_seq = 12},
     };
     BOOST_TEST(all.size() == std::variant_size_v<s::topic_command>);
     for (const auto& c : all) {
@@ -1286,15 +1289,15 @@ BOOST_AUTO_TEST_CASE(the_delivery_layers_member_list_is_replicated_and_snapshott
     restored.restore_from_snapshot(r._sm->get_state(), r._index);
     BOOST_TEST_REQUIRE(restored.layer_members().size() == 1U);
     BOOST_TEST((restored.layer_members()[0] == r._sm->layer_members()[0]));
-    BOOST_TEST((r._sm->get_state()[0] == std::byte{4}));
+    BOOST_TEST((r._sm->get_state()[0] == std::byte{5}));
 
-    // A version 2 snapshot (no list, no signing keys) still restores: drop
-    // the list's bytes and the empty key list's 12, and the version byte
-    // says 2.
+    // A version 2 snapshot (no list, no signing keys, no tiered segments)
+    // still restores: drop the list's bytes, the empty key list's 12 and
+    // the empty tier lists' 8, and the version byte says 2.
     auto v2 = sm_type{}.get_state();
     const auto empty_list =
         L::layer_membership_core::to_bytes(L::layer_membership_core{}.to_json());
-    v2.resize(v2.size() - empty_list.size() - 4 - 12);
+    v2.resize(v2.size() - empty_list.size() - 4 - 12 - 8);
     v2[0] = std::byte{2};
     sm_type old;
     old.restore_from_snapshot(v2, 1);

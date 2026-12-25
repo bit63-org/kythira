@@ -200,6 +200,14 @@ struct partition_state {
     std::int64_t _last_timestamp_ms = 0;
     /// Segments the store sealed by rolling, oldest first.
     std::vector<record_segment_descriptor> _sealed{};
+    /// The first sequences of the sealed segments in object storage
+    /// (`tier_segment_command`), ascending; no replica keeps them locally
+    /// unless a read fetched one back.
+    std::vector<std::uint64_t> _tiered{};
+
+    [[nodiscard]] auto is_tiered(std::uint64_t first_seq) const -> bool {
+        return std::binary_search(_tiered.begin(), _tiered.end(), first_seq);
+    }
 
     friend auto operator==(const partition_state&, const partition_state&) -> bool = default;
 };
@@ -488,6 +496,39 @@ struct finish_replay_command {
     std::uint64_t _subscription_id = 0;
 };
 
+/// A sealed segment of a publish log is in object storage
+/// (`sns_tiering.hpp`): proposed by the topic group's leader after it
+/// uploaded the segment under its object key. Every replica marks it tiered
+/// and drops its local copy. `_sha256` must match the descriptor, so an
+/// entry about another segment with the same first sequence does nothing.
+struct tier_segment_command {
+    std::uint64_t _topic_id = 0;
+    std::uint32_t _partition = 0;
+    std::uint64_t _first_seq = 0;
+    segment_sha256 _sha256{};
+};
+
+/// Seals a log partition's active segment, so an archive that takes few
+/// messages still reaches the tier (a segment rolls only when full).
+/// Proposed by the tiering pass once the segment is old enough and every
+/// subscription has passed it; applies only if the active segment still
+/// runs from `_first_seq` to `_last_seq`, so a publish in between turns it
+/// into a no-op on every replica alike.
+struct seal_log_command {
+    std::uint64_t _topic_id = 0;
+    std::uint32_t _partition = 0;
+    std::uint64_t _first_seq = 0;
+    std::uint64_t _last_seq = 0;
+};
+
+/// The object of a tiered segment that a trim or a topic deletion dropped
+/// is gone from object storage: forget it (`untiered()`).
+struct forget_tiered_command {
+    std::string _stream{};
+    std::uint64_t _first_seq = 0;
+    segment_sha256 _sha256{};
+};
+
 /// One command of the layer membership group (`layer_membership_core`'s
 /// encoders: announce, leave, drain, load), applied to the member list
 /// here. Refused (`invalid_parameter`) when the core refuses it.
@@ -514,7 +555,8 @@ using topic_command =
                  unsubscribe_command, set_subscription_attribute_command, publish_command,
                  acquire_lease_command, renew_lease_command, release_lease_command,
                  commit_delivery_command, trim_log_command, start_replay_command,
-                 finish_replay_command, layer_membership_command, add_signing_key_command>;
+                 finish_replay_command, layer_membership_command, add_signing_key_command,
+                 tier_segment_command, forget_tiered_command, seal_log_command>;
 
 namespace detail {
 
@@ -618,6 +660,22 @@ inline auto put(codec::writer& w, const layer_membership_command& c) -> void {
 }
 inline auto put(codec::writer& w, const add_signing_key_command& c) -> void {
     w.u64(c._expect_adds).str(c._key._id).i64(c._key._added_ms).bytes(c._key._sealed);
+}
+inline auto put(codec::writer& w, const tier_segment_command& c) -> void {
+    w.u64(c._topic_id).u32(c._partition).u64(c._first_seq).raw(c._sha256);
+}
+inline auto put(codec::writer& w, const forget_tiered_command& c) -> void {
+    w.str(c._stream).u64(c._first_seq).raw(c._sha256);
+}
+inline auto put(codec::writer& w, const seal_log_command& c) -> void {
+    w.u64(c._topic_id).u32(c._partition).u64(c._first_seq).u64(c._last_seq);
+}
+
+inline auto get_sha256(codec::reader& r) -> segment_sha256 {
+    segment_sha256 out{};
+    const auto b = r.take(out.size());
+    std::copy(b.begin(), b.end(), out.begin());
+    return out;
 }
 
 }  // namespace detail
@@ -843,6 +901,32 @@ inline constexpr std::uint8_t k_command_version = 1;
             out = std::move(c);
             break;
         }
+        case 18: {
+            tier_segment_command c;
+            c._topic_id = r.u64();
+            c._partition = r.u32();
+            c._first_seq = r.u64();
+            c._sha256 = detail::get_sha256(r);
+            out = c;
+            break;
+        }
+        case 19: {
+            forget_tiered_command c;
+            c._stream = r.str();
+            c._first_seq = r.u64();
+            c._sha256 = detail::get_sha256(r);
+            out = std::move(c);
+            break;
+        }
+        case 20: {
+            seal_log_command c;
+            c._topic_id = r.u64();
+            c._partition = r.u32();
+            c._first_seq = r.u64();
+            c._last_seq = r.u64();
+            out = c;
+            break;
+        }
         default:
             throw sns_codec_error("sns codec: unknown command kind");
     }
@@ -946,6 +1030,18 @@ struct apply_result {
 /// from the group's peers), or throw. Restore cannot finish without it.
 using segment_fetcher = std::function<void(const record_segment_descriptor&)>;
 
+/// Called by `read_publish_log` for a tiered segment the local store lacks:
+/// fetch it from object storage and install it; false when it could not.
+using tier_fetcher = std::function<bool(const record_segment_descriptor&)>;
+
+/// A sealed segment the tiering pass may upload
+/// (`topic_state_machine::tier_candidates`).
+struct tier_candidate {
+    std::uint64_t _topic_id = 0;
+    std::uint32_t _partition = 0;
+    record_segment_descriptor _segment{};
+};
+
 template<typename LogIndex = std::uint64_t>
 requires log_index<LogIndex>
 class topic_state_machine {
@@ -993,8 +1089,13 @@ public:
             // Sealed segments the replica lacks are fetched too: delivery
             // reads the log here, and a missing segment would read as
             // absent records (messages skipped), not as an error.
+            // A tiered one stays in object storage until a read wants it.
             for (const auto& [key, p] : incoming._partitions) {
-                active.insert(active.end(), p._sealed.begin(), p._sealed.end());
+                for (const auto& d : p._sealed) {
+                    if (!p.is_tiered(d._first_seq)) {
+                        active.push_back(d);
+                    }
+                }
             }
             for (const auto& d : active) {
                 if (!_store->has_segment(d)) {
@@ -1022,6 +1123,7 @@ public:
         _replays = std::move(incoming._replays);
         _members = std::move(incoming._members);
         _signing_keys = std::move(incoming._signing_keys);
+        _untier = std::move(incoming._untier);
         _last_applied_index = index;
         // A publish log the snapshot does not know (a topic first published
         // to after it, written before a crash) goes; the log replays it.
@@ -1182,12 +1284,103 @@ public:
     [[nodiscard]] auto next_topic_id() const noexcept -> std::uint64_t { return _next_topic_id; }
     [[nodiscard]] auto store() const noexcept -> segment_store* { return _store; }
 
+    // ---- tiering (sns_tiering.hpp) ------------------------------------------
+
+    /// Installs what `fetch_tiered` calls.
+    auto set_tier_fetcher(tier_fetcher fetch) -> void { _tier_fetch = std::move(fetch); }
+
+    /// The sealed segment of a log partition holding `seq`; nullptr when
+    /// `seq` is in the active segment, trimmed, or past the end.
+    [[nodiscard]] auto sealed_segment_at(std::uint64_t topic_id, std::uint32_t part,
+                                         std::uint64_t seq) const
+        -> const record_segment_descriptor* {
+        const auto* p = partition(topic_id, part);
+        if (p == nullptr) {
+            return nullptr;
+        }
+        const auto it = std::lower_bound(
+            p->_sealed.begin(), p->_sealed.end(), seq,
+            [](const record_segment_descriptor& d, std::uint64_t s) { return d._last_seq < s; });
+        return it == p->_sealed.end() || it->_first_seq > seq ? nullptr : &*it;
+    }
+
+    [[nodiscard]] auto is_tiered(const record_segment_descriptor& d) const -> bool {
+        for (const auto& [key, p] : _partitions) {
+            if (publish_log_stream(key.first, key.second) == d._stream) {
+                return p.is_tiered(d._first_seq);
+            }
+        }
+        return false;
+    }
+
+    /// Fetches a tiered segment back into the store; false without a
+    /// fetcher or when the fetch failed.
+    [[nodiscard]] auto fetch_tiered(const record_segment_descriptor& d) const -> bool {
+        return _tier_fetch && _tier_fetch(d);
+    }
+
+    /// Sealed segments to tier: not tiered yet, passed by every
+    /// subscription (so only a replay reads them again), and whose newest
+    /// record is older than `sealed_before_ms`. Oldest first per partition.
+    [[nodiscard]] auto tier_candidates(std::int64_t sealed_before_ms) const
+        -> std::vector<tier_candidate> {
+        std::vector<tier_candidate> out;
+        for (const auto& [key, p] : _partitions) {
+            const auto safe = delivered_through(key.first, key.second, p._last_seq);
+            for (const auto& d : p._sealed) {
+                if (d._last_seq > safe || d._last_timestamp_ms >= sealed_before_ms) {
+                    break;
+                }
+                if (!p.is_tiered(d._first_seq)) {
+                    out.push_back({key.first, key.second, d});
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Active segments to seal for the tier (`seal_log_command`): holding
+    /// records, passed by every subscription, and whose newest record is
+    /// older than `sealed_before_ms`.
+    [[nodiscard]] auto seal_candidates(std::int64_t sealed_before_ms) const
+        -> std::vector<seal_log_command> {
+        std::vector<seal_log_command> out;
+        for (const auto& [key, p] : _partitions) {
+            const auto act = active_descriptor(publish_log_stream(key.first, key.second));
+            if (!act || act->_records == 0 || act->_last_timestamp_ms >= sealed_before_ms ||
+                act->_last_seq > delivered_through(key.first, key.second, p._last_seq)) {
+                continue;
+            }
+            out.push_back({key.first, key.second, act->_first_seq, act->_last_seq});
+        }
+        return out;
+    }
+
+    /// Every tiered segment still in a log.
+    [[nodiscard]] auto tiered_segments() const -> std::vector<record_segment_descriptor> {
+        std::vector<record_segment_descriptor> out;
+        for (const auto& [key, p] : _partitions) {
+            for (const auto& d : p._sealed) {
+                if (p.is_tiered(d._first_seq)) {
+                    out.push_back(d);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Tiered segments gone from their logs whose objects are still to be
+    /// deleted.
+    [[nodiscard]] auto untiered() const noexcept -> const std::vector<record_segment_descriptor>& {
+        return _untier;
+    }
+
     // ---- snapshot codec ---------------------------------------------------
 
     /// 2 adds replays, 3 the delivery layer's member list, 4 the shared
-    /// signing keys and `AuthenticateOnUnsubscribe`; older snapshots
-    /// (without them) still restore.
-    static constexpr std::uint8_t snapshot_version = 4;
+    /// signing keys and `AuthenticateOnUnsubscribe`, 5 tiered segments;
+    /// older snapshots (without them) still restore.
+    static constexpr std::uint8_t snapshot_version = 5;
 
     [[nodiscard]] auto serialize() const -> std::vector<std::byte> {
         codec::writer w;
@@ -1248,6 +1441,20 @@ public:
         w.u64(_signing_keys._adds).u32(static_cast<std::uint32_t>(_signing_keys._keys.size()));
         for (const auto& k : _signing_keys._keys) {
             w.str(k._id).i64(k._added_ms).bytes(k._sealed);
+        }
+        std::uint32_t tiered = 0;
+        for (const auto& [key, p] : _partitions) {
+            tiered += static_cast<std::uint32_t>(p._tiered.size());
+        }
+        w.u32(tiered);
+        for (const auto& [key, p] : _partitions) {
+            for (const auto first : p._tiered) {
+                w.u64(key.first).u32(key.second).u64(first);
+            }
+        }
+        w.u32(static_cast<std::uint32_t>(_untier.size()));
+        for (const auto& d : _untier) {
+            w.raw(encode_segment_descriptor(d));
         }
         return w.take();
     }
@@ -1385,6 +1592,24 @@ private:
                 _signing_keys._keys.push_back(std::move(k));
             }
         }
+        if (version >= 5) {
+            n = r.count(20);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto topic = r.u64();
+                const auto part = r.u32();
+                const auto first = r.u64();
+                const auto it = _partitions.find(std::pair{topic, part});
+                if (it == _partitions.end()) {
+                    throw sns_codec_error("sns codec: tiered segment of no partition");
+                }
+                auto& t = it->second._tiered;
+                t.insert(std::upper_bound(t.begin(), t.end(), first), first);
+            }
+            n = r.count(1);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                _untier.push_back(descriptor(r));
+            }
+        }
         r.expect_end("snapshot");
     }
 
@@ -1469,6 +1694,9 @@ private:
             it = _subscriptions.erase(it);
         }
         for (std::uint32_t p = 0; p < partitions; ++p) {
+            if (const auto it = _partitions.find(std::pair{id, p}); it != _partitions.end()) {
+                untier_all(it->second);
+            }
             _partitions.erase(std::pair{id, p});
             if (_store != nullptr) {
                 _store->drop_stream(publish_log_stream(id, p));
@@ -1876,8 +2104,80 @@ private:
             static_cast<void>(
                 _store->trim_before(publish_log_stream(c._topic_id, c._partition), before));
         }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (p.is_tiered(p._sealed[i]._first_seq)) {
+                _untier.push_back(p._sealed[i]);
+            }
+        }
+        std::erase_if(p._tiered, [before](std::uint64_t first) { return first < before; });
         p._sealed.erase(p._sealed.begin(), p._sealed.begin() + static_cast<std::ptrdiff_t>(n));
         return {._id = before};
+    }
+
+    // ---- tiering ------------------------------------------------------------
+
+    auto apply_one(const tier_segment_command& c) -> apply_result {
+        auto it = _partitions.find(std::pair{c._topic_id, c._partition});
+        if (it == _partitions.end()) {
+            return refuse(apply_status::topic_not_found);
+        }
+        auto& p = it->second;
+        const auto d = std::find_if(
+            p._sealed.begin(), p._sealed.end(),
+            [&c](const record_segment_descriptor& s) { return s._first_seq == c._first_seq; });
+        if (d == p._sealed.end() || d->_sha256 != c._sha256) {
+            return refuse(apply_status::invalid_parameter, "no such sealed segment");
+        }
+        if (!p.is_tiered(c._first_seq)) {
+            p._tiered.insert(std::upper_bound(p._tiered.begin(), p._tiered.end(), c._first_seq),
+                             c._first_seq);
+            if (_store != nullptr) {
+                static_cast<void>(_store->remove_segment(d->_stream, c._first_seq));
+            }
+        }
+        return {._id = c._first_seq};
+    }
+
+    auto apply_one(const seal_log_command& c) -> apply_result {
+        auto it = _partitions.find(std::pair{c._topic_id, c._partition});
+        if (it == _partitions.end()) {
+            return refuse(apply_status::topic_not_found);
+        }
+        const auto stream = publish_log_stream(c._topic_id, c._partition);
+        const auto act = active_descriptor(stream);
+        if (!act || act->_first_seq != c._first_seq || act->_last_seq != c._last_seq ||
+            act->_records == 0) {
+            return {._id = 0};
+        }
+        std::optional<record_segment_descriptor> d;
+        try {
+            d = _store->seal(stream);
+        } catch (const std::exception& e) {
+            // As a failed append: nothing changed, apply it again later.
+            throw kythira::apply_deferred(std::string("sns: publish log seal: ") + e.what());
+        }
+        if (d) {
+            it->second._sealed.push_back(std::move(*d));
+        }
+        return {._id = c._first_seq};
+    }
+
+    auto apply_one(const forget_tiered_command& c) -> apply_result {
+        std::erase_if(_untier, [&c](const record_segment_descriptor& d) {
+            return d._stream == c._stream && d._first_seq == c._first_seq && d._sha256 == c._sha256;
+        });
+        return {._id = c._first_seq};
+    }
+
+    /// A partition's tiered segments, about to go with it, wait for their
+    /// objects to be deleted.
+    auto untier_all(partition_state& p) -> void {
+        for (const auto& d : p._sealed) {
+            if (p.is_tiered(d._first_seq)) {
+                _untier.push_back(d);
+            }
+        }
+        p._tiered.clear();
     }
 
     auto apply_one(const start_replay_command& c) -> apply_result {
@@ -1960,6 +2260,10 @@ private:
 
     segment_store* _store = nullptr;
     segment_fetcher _fetch;
+    tier_fetcher _tier_fetch;
+    /// Tiered segments a trim or a topic deletion dropped, whose objects
+    /// the leader's tiering pass deletes (`forget_tiered_command`).
+    std::vector<record_segment_descriptor> _untier{};
     /// Whether the store has been brought in line with this state: by a
     /// restore, or by the first apply (which drops what no state names).
     bool _store_reconciled = false;

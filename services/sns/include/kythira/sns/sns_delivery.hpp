@@ -179,21 +179,48 @@ public:
 /// Up to `max_records` records of a log partition from `from_seq` on, from
 /// the store `sm` appends to; what `delivery_state::read` answers on a node
 /// that holds the replica.
+///
+/// A tiered segment holding `from_seq` is fetched back from object storage
+/// first (`sns_tiering.hpp`). The store reads on past a segment it lacks,
+/// so the answer stops at the first gap in the sequence, and the next read
+/// starts there and fetches that segment: a missing segment reads as "not
+/// yet", never as messages skipped. When a sealed segment holding
+/// `from_seq` cannot be read now (its fetch failed), the answer is empty
+/// and `unavailable` is set.
 template<typename LogIndex>
 [[nodiscard]] auto read_publish_log(const topic_state_machine<LogIndex>& sm, std::uint64_t topic_id,
                                     std::uint32_t partition, std::uint64_t from_seq,
-                                    std::size_t max_records) -> std::vector<segment_record> {
+                                    std::size_t max_records, bool* unavailable = nullptr)
+    -> std::vector<segment_record> {
     auto* store = sm.store();
     if (store == nullptr) {
         return {};
     }
+    const auto* sealed = sm.sealed_segment_at(topic_id, partition, from_seq);
+    if (sealed != nullptr && !store->has_segment(*sealed) && sm.is_tiered(*sealed)) {
+        static_cast<void>(sm.fetch_tiered(*sealed));
+    }
     segment_read_limits limits;
     limits._max_records = max_records;
-    return store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
+    auto recs = store->read(publish_log_stream(topic_id, partition), from_seq, limits)._records;
+    if (sealed != nullptr && (recs.empty() || recs.front()._seq != from_seq)) {
+        if (unavailable != nullptr) {
+            *unavailable = true;
+        }
+        return {};
+    }
+    for (std::size_t i = 1; i < recs.size(); ++i) {
+        if (recs[i]._seq != recs[i - 1]._seq + 1) {
+            recs.resize(i);
+            break;
+        }
+    }
+    return recs;
 }
 
 /// `delivery_state::first_seq_at` from a replica: the first retained
-/// sequence published at or after `timestamp_ms`.
+/// sequence published at or after `timestamp_ms`; 0 when a segment it must
+/// scan cannot be read now (a tiered one whose fetch failed).
 template<typename LogIndex>
 [[nodiscard]] auto first_publish_seq_at(const topic_state_machine<LogIndex>& sm,
                                         std::uint64_t topic_id, std::uint32_t partition,
@@ -213,7 +240,11 @@ template<typename LogIndex>
         from = d._last_seq + 1;
     }
     while (from <= p->_last_seq) {
-        const auto recs = read_publish_log(sm, topic_id, partition, from, 256);
+        bool unavailable = false;
+        const auto recs = read_publish_log(sm, topic_id, partition, from, 256, &unavailable);
+        if (unavailable) {
+            return 0;
+        }
         if (recs.empty()) {
             break;
         }
@@ -509,6 +540,9 @@ struct delivery_stats {
     std::uint64_t _trims = 0;
     std::uint64_t _replays_started = 0;
     std::uint64_t _replays_finished = 0;
+    /// Replays held back a pass because a tiered segment they start in
+    /// could not be fetched.
+    std::uint64_t _replays_waiting = 0;
     /// Publish-to-delivery time of the messages delivered, summed, and how
     /// many: the delivery layer's latency signal (Requirement 10.4).
     std::uint64_t _latency_ms_sum = 0;
@@ -526,6 +560,7 @@ struct delivery_stats {
         _trims += o._trims;
         _replays_started += o._replays_started;
         _replays_finished += o._replays_finished;
+        _replays_waiting += o._replays_waiting;
         _commits += o._commits;
         _leases_acquired += o._leases_acquired;
         _leases_lost += o._leases_lost;
@@ -859,10 +894,17 @@ private:
             const auto policy = parse_replay_policy(text);
             if (policy && (!rp || rp->_policy_id != id)) {
                 const auto start = _state.first_seq_at(t._id, dp._partition, policy->_start_ms);
-                auto end = policy->_end_ms
-                               ? _state.first_seq_at(t._id, dp._partition, *policy->_end_ms + 1) - 1
-                               : last;
-                end = std::max(std::min(end, last), start - 1);
+                const auto after = policy->_end_ms ? _state.first_seq_at(t._id, dp._partition,
+                                                                         *policy->_end_ms + 1)
+                                                   : last + 1;
+                if (start == 0 || after == 0) {
+                    // Part of the archive is in object storage and could
+                    // not be fetched: hold this subscription where it is
+                    // and start the replay on a later pass.
+                    ++stats._replays_waiting;
+                    return _state.cursor(s._id, dp._partition);
+                }
+                auto end = std::max(std::min(after - 1, last), start - 1);
                 const auto r = _state.submit(start_replay_command{._partition = dp,
                                                                   ._owner = _config._owner,
                                                                   ._token = _held.at(dp),

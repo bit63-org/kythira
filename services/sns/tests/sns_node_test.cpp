@@ -579,6 +579,54 @@ BOOST_AUTO_TEST_CASE(the_sse_key_provider_is_read_and_refused_by_name) {
                    .starts_with("SNS_KMS is set on a node without front_end or delivery"));
 }
 
+BOOST_AUTO_TEST_CASE(the_archive_tier_is_read_and_refused_by_name) {
+    // Task 8, Requirement 8.1: where a FIFO topic's archive is tiered.
+    auto o = std::get<sns::sns_node_options>(options(base()));
+    BOOST_TEST(!o._tier.enabled());
+    o = std::get<sns::sns_node_options>(options(with({{"SNS_TIER_BUCKET", "archive"},
+                                                      {"SNS_TIER_ACCESS_KEY_ID", "AKIATIER"},
+                                                      {"SNS_TIER_SECRET_KEY_FILE", "/t"},
+                                                      {"SNS_TIER_ENDPOINT", "http://s3:9000"},
+                                                      {"SNS_TIER_AFTER_HOURS", "48"},
+                                                      {"SNS_REGION", "eu-west-1"}})));
+    BOOST_TEST(o._tier.enabled());
+    BOOST_TEST(o._tier._region == "eu-west-1");
+    BOOST_TEST(o._tier._endpoint == "http://s3:9000");
+    BOOST_TEST(o._tier._after_ms == std::int64_t{48} * 3600 * 1000);
+    BOOST_TEST(o._tier._keep_fetched_ms == 600'000);
+    o = std::get<sns::sns_node_options>(options(with({{"SNS_TIER_BUCKET", "archive"},
+                                                      {"SNS_TIER_ACCESS_KEY_ID", "AKIATIER"},
+                                                      {"SNS_TIER_SECRET_KEY_FILE", "/t"},
+                                                      {"SNS_TIER_AFTER_MS", "5000"},
+                                                      {"SNS_TIER_INTERVAL_MS", "500"}})));
+    BOOST_TEST(o._tier._after_ms == 5000);
+    BOOST_TEST(o._tier._interval_ms == 500);
+
+    const std::pair<const std::string, std::string> bucket{"SNS_TIER_BUCKET", "archive"};
+    const std::pair<const std::string, std::string> key{"SNS_TIER_ACCESS_KEY_ID", "AKIATIER"};
+    const std::pair<const std::string, std::string> secret{"SNS_TIER_SECRET_KEY_FILE", "/t"};
+    BOOST_TEST(refusal(with({bucket})).starts_with("SNS_TIER_BUCKET needs"));
+    BOOST_TEST(refusal(with({{"SNS_TIER_ENDPOINT", "http://s3:9000"}}))
+                   .starts_with("SNS_TIER_ENDPOINT needs SNS_TIER_BUCKET"));
+    BOOST_TEST(refusal(with({bucket, key, secret, {"SNS_TIER_ENDPOINT", "s3:9000"}}))
+                   .starts_with("SNS_TIER_ENDPOINT must be"));
+    BOOST_TEST(refusal(with({bucket, key, secret, {"SNS_TIER_AFTER_HOURS", "9000"}}))
+                   .starts_with("SNS_TIER_AFTER_HOURS must be"));
+    BOOST_TEST(
+        refusal(
+            with({bucket, key, secret, {"SNS_TIER_AFTER_HOURS", "1"}, {"SNS_TIER_AFTER_MS", "1"}}))
+            .starts_with("SNS_TIER_AFTER_HOURS and SNS_TIER_AFTER_MS"));
+    BOOST_TEST(refusal(with({bucket, key, secret, {"SNS_TIER_INTERVAL_MS", "10"}}))
+                   .starts_with("SNS_TIER_INTERVAL_MS must be at least"));
+    BOOST_TEST(refusal(with({bucket,
+                             key,
+                             secret,
+                             {"KYTHIRA_SNS_ROLES", "front_end,delivery"},
+                             {"SNS_DATA_ENDPOINTS", "http://d:9911"},
+                             {"SNS_FORWARD_SECRET", "forwarding-secret-0123"}}))
+                   .starts_with("SNS_TIER_BUCKET is set on a node without the data role"));
+}
+
 BOOST_AUTO_TEST_CASE(a_local_provider_seals_on_one_node_and_opens_on_another) {
     // Two nodes reading the same passphrase: what a front end seals, a
     // delivery node opens (Requirement 9.1).

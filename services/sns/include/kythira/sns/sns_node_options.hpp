@@ -52,6 +52,12 @@
 /// | `SNS_KMS_PASSPHRASE_FILE` | | `local`: the passphrase, shared by every front end and delivery node |
 /// | `SNS_KMS_ENDPOINT`, `SNS_KMS_REGION`, `SNS_KMS_CA` | AWS's, `SNS_REGION`, system store | `aws` and `kythira`: where the KMS answers (`host:port`, required for `kythira`), its region and CA |
 /// | `SNS_KMS_ACCESS_KEY_ID`, `SNS_KMS_SECRET_KEY_FILE`, `SNS_KMS_SESSION_TOKEN_FILE` | | `aws` and `kythira`: this node's credentials for the KMS |
+/// | `SNS_TIER_BUCKET` | | data nodes: the bucket a FIFO topic's archive is tiered to (`sns_tiering.hpp`); unset keeps it on the nodes |
+/// | `SNS_TIER_ENDPOINT`, `SNS_TIER_REGION`, `SNS_TIER_CA` | AWS S3's, `SNS_REGION`, system store | the S3-compatible object store, `http(s)://host[:port]`, its region and CA |
+/// | `SNS_TIER_PREFIX` | | prepended to every object key |
+/// | `SNS_TIER_ACCESS_KEY_ID`, `SNS_TIER_SECRET_KEY_FILE`, `SNS_TIER_SESSION_TOKEN_FILE` | | this node's credentials for the object store; required with `SNS_TIER_BUCKET` |
+/// | `SNS_TIER_AFTER_HOURS` (or `_MS`) | 24 | tier sealed archive segments whose newest message is this old; 0 never tiers |
+/// | `SNS_TIER_KEEP_FETCHED_MS`, `SNS_TIER_INTERVAL_MS` | 600000, 60000 | how long a copy a replay fetched back stays after its last read; how often the tiering pass runs |
 /// | `SNS_IDENTITY_CLUSTER` | `default` | the cluster part of the layer identities this node accepts over TLS (`sns_layers.hpp`) |
 // clang-format on
 ///
@@ -133,6 +139,26 @@ struct sns_kms_options {
     [[nodiscard]] auto enabled() const -> bool { return _provider != "off"; }
 };
 
+/// Where a FIFO topic's archive is tiered (`SNS_TIER_*`, data nodes).
+struct sns_tier_options {
+    /// Empty: no tiering.
+    std::string _bucket;
+    /// `http(s)://host[:port]`; empty is AWS S3 in `_region`.
+    std::string _endpoint;
+    /// Empty: `SNS_REGION`.
+    std::string _region;
+    std::string _ca;
+    std::string _prefix;
+    std::string _access_key_id;
+    std::string _secret_key_file;
+    std::string _session_token_file;
+    std::int64_t _after_ms = std::int64_t{24} * 3600 * 1000;
+    std::int64_t _keep_fetched_ms = std::int64_t{10} * 60 * 1000;
+    std::int64_t _interval_ms = std::int64_t{60} * 1000;
+
+    [[nodiscard]] auto enabled() const -> bool { return !_bucket.empty(); }
+};
+
 struct sns_node_options {
     std::string _listen_host = "0.0.0.0";
     std::uint16_t _listen_port = 9911;
@@ -180,6 +206,7 @@ struct sns_node_options {
     std::string _identity_cluster = "default";
     delivery_capacity_options _capacity;
     sns_kms_options _kms;
+    sns_tier_options _tier;
 
     [[nodiscard]] auto has(layers::role r) const -> bool { return _roles.has(r); }
 };
@@ -301,6 +328,70 @@ template<typename Get>
         return std::string(
             "SNS_KMS is set on a node without front_end or delivery: only they seal and open "
             "messages");
+    }
+    return std::nullopt;
+}
+
+/// `SNS_TIER_*` into `o._tier`; the refusal, if any.
+template<typename Get>
+[[nodiscard]] auto parse_tier(const Get& get, sns_node_options& o) -> std::optional<std::string> {
+    auto& t = o._tier;
+    t._bucket = get("SNS_TIER_BUCKET").value_or("");
+    t._endpoint = get("SNS_TIER_ENDPOINT").value_or("");
+    t._region = get("SNS_TIER_REGION").value_or(o._region);
+    t._ca = get("SNS_TIER_CA").value_or("");
+    t._prefix = get("SNS_TIER_PREFIX").value_or("");
+    t._access_key_id = get("SNS_TIER_ACCESS_KEY_ID").value_or("");
+    t._secret_key_file = get("SNS_TIER_SECRET_KEY_FILE").value_or("");
+    t._session_token_file = get("SNS_TIER_SESSION_TOKEN_FILE").value_or("");
+    const auto hours = get("SNS_TIER_AFTER_HOURS");
+    const auto ms = get("SNS_TIER_AFTER_MS");
+    if (hours && ms) {
+        return std::string("SNS_TIER_AFTER_HOURS and SNS_TIER_AFTER_MS are both set");
+    }
+    if (hours) {
+        const auto n = parse_u64(*hours);
+        if (!n || *n > 365 * 24) {
+            return std::string("SNS_TIER_AFTER_HOURS must be a number of hours up to 8760");
+        }
+        t._after_ms = static_cast<std::int64_t>(*n) * 3600 * 1000;
+    }
+    for (const auto& [name, into] : {std::pair{"SNS_TIER_AFTER_MS", &t._after_ms},
+                                     std::pair{"SNS_TIER_KEEP_FETCHED_MS", &t._keep_fetched_ms},
+                                     std::pair{"SNS_TIER_INTERVAL_MS", &t._interval_ms}}) {
+        if (const auto v = get(name)) {
+            const auto n = parse_u64(*v);
+            if (!n || *n > std::uint64_t{366} * 24 * 3600 * 1000) {
+                return std::string(name) + " must be a number of milliseconds up to a year";
+            }
+            *into = static_cast<std::int64_t>(*n);
+        }
+    }
+    if (t._interval_ms < 100) {
+        return std::string("SNS_TIER_INTERVAL_MS must be at least 100");
+    }
+    if (!t.enabled()) {
+        for (const auto* name : {"SNS_TIER_ENDPOINT", "SNS_TIER_PREFIX", "SNS_TIER_ACCESS_KEY_ID",
+                                 "SNS_TIER_SECRET_KEY_FILE", "SNS_TIER_SESSION_TOKEN_FILE",
+                                 "SNS_TIER_AFTER_HOURS", "SNS_TIER_AFTER_MS"}) {
+            if (const auto v = get(name); v && !v->empty()) {
+                return std::string(name) + " needs SNS_TIER_BUCKET";
+            }
+        }
+        return std::nullopt;
+    }
+    if (!o.has(layers::role::data)) {
+        return std::string(
+            "SNS_TIER_BUCKET is set on a node without the data role: data nodes tier their "
+            "publish logs and hold the object store's credentials");
+    }
+    if (t._access_key_id.empty() || t._secret_key_file.empty()) {
+        return std::string(
+            "SNS_TIER_BUCKET needs SNS_TIER_ACCESS_KEY_ID and SNS_TIER_SECRET_KEY_FILE");
+    }
+    if (!t._endpoint.empty() && !is_base_url(t._endpoint)) {
+        return std::string(
+            "SNS_TIER_ENDPOINT must be http(s)://host[:port] with no trailing slash");
     }
     return std::nullopt;
 }
@@ -691,6 +782,9 @@ template<typename Get>
         return std::move(*refused);
     }
     if (auto refused = parse_kms(get, o)) {
+        return std::move(*refused);
+    }
+    if (auto refused = parse_tier(get, o)) {
         return std::move(*refused);
     }
     o._identity_cluster = get_or("SNS_IDENTITY_CLUSTER", o._identity_cluster);
