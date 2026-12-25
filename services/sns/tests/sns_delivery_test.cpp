@@ -30,10 +30,12 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace sns = kythira::sns;
@@ -605,6 +607,106 @@ BOOST_FIXTURE_TEST_CASE(one_worker_per_partition_and_a_stale_one_is_fenced, fixt
     BOOST_TEST(stale._leases_lost == 1U);
     BOOST_TEST(stale._delivered == 0U);
     BOOST_TEST(rec._seen.size() == 1U);
+}
+
+/// The worker's view of the group, with commits that can go unanswered, as
+/// they do while the group elects a leader or its leader is still applying.
+class unanswered_commits final : public sns::delivery_state {
+public:
+    explicit unanswered_commits(sns::delivery_state& inner) : _inner(inner) {}
+    bool _down = false;
+    int _commits_tried = 0;
+
+    auto submit(const sns::topic_command& c) -> std::optional<sns::apply_result> override {
+        if (std::holds_alternative<sns::commit_delivery_command>(c)) {
+            ++_commits_tried;
+            if (_down) {
+                return std::nullopt;
+            }
+        }
+        return _inner.submit(c);
+    }
+    [[nodiscard]] auto topic_ids() const -> std::vector<std::uint64_t> override {
+        return _inner.topic_ids();
+    }
+    [[nodiscard]] auto topic_by_id(std::uint64_t id) const
+        -> std::optional<sns::topic_record> override {
+        return _inner.topic_by_id(id);
+    }
+    [[nodiscard]] auto subscriptions_in(const sns::delivery_partition& p) const
+        -> std::vector<sns::subscription_record> override {
+        return _inner.subscriptions_in(p);
+    }
+    [[nodiscard]] auto cursor(std::uint64_t sub, std::uint32_t part) const
+        -> std::uint64_t override {
+        return _inner.cursor(sub, part);
+    }
+    [[nodiscard]] auto retries_of(std::uint64_t sub, std::uint32_t part) const
+        -> std::vector<std::pair<std::uint64_t, sns::retry_record>> override {
+        return _inner.retries_of(sub, part);
+    }
+    [[nodiscard]] auto last_seq(std::uint64_t topic, std::uint32_t part) const
+        -> std::uint64_t override {
+        return _inner.last_seq(topic, part);
+    }
+    [[nodiscard]] auto read(std::uint64_t topic, std::uint32_t part, std::uint64_t from,
+                            std::size_t max) const
+        -> std::vector<kythira::segment_record> override {
+        return _inner.read(topic, part, from, max);
+    }
+    [[nodiscard]] auto replay(std::uint64_t sub, std::uint32_t part) const
+        -> std::optional<sns::replay_record> override {
+        return _inner.replay(sub, part);
+    }
+    [[nodiscard]] auto first_seq_at(std::uint64_t topic, std::uint32_t part, std::int64_t ts) const
+        -> std::uint64_t override {
+        return _inner.first_seq_at(topic, part, ts);
+    }
+    [[nodiscard]] auto lease_of(const sns::delivery_partition& p) const
+        -> std::optional<sns::lease_record> override {
+        return _inner.lease_of(p);
+    }
+
+private:
+    sns::delivery_state& _inner;
+};
+
+BOOST_FIXTURE_TEST_CASE(an_unanswered_commit_is_held_not_delivered_again, fixture) {
+    // While the group does not answer, the worker keeps what it delivered
+    // and commits it before delivering anything more, rather than
+    // delivering the same messages again on every pass.
+    const auto arn = create("orders");
+    subscribe(arn, "sqs", k_queue);
+    unanswered_commits flaky(state);
+    sns::delivery_worker w{flaky, targets, config("node-a")};
+    publish(arn, "m1");
+    flaky._down = true;
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    publish(arn, "m2");
+    for (int i = 0; i < 5; ++i) {
+        const auto held = w.run_once();
+        BOOST_TEST(held._delivered == 0U);
+        BOOST_TEST(held._commits_held == 1U);
+    }
+    BOOST_TEST(rec._seen.size() == 1U);
+    flaky._down = false;
+    // The held commit goes in, then m2 goes out: each message once.
+    const auto back = w.run_once();
+    BOOST_TEST(back._commits == 2U);
+    BOOST_TEST(back._delivered == 1U);
+    BOOST_REQUIRE_EQUAL(rec._seen.size(), 2U);
+    BOOST_TEST(json(rec.sqs(1)._body).at("Message").as_string() == "m2");
+
+    // Unanswered, then released on a clean stop: the next owner delivers
+    // nothing again.
+    publish(arn, "m3");
+    flaky._down = true;
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    flaky._down = false;
+    w.release_all();
+    sns::delivery_worker b{state, targets, config("node-b")};
+    BOOST_TEST(b.run_once()._delivered == 0U);
+    BOOST_TEST(rec._seen.size() == 3U);
 }
 
 BOOST_FIXTURE_TEST_CASE(a_drain_hands_partitions_over_at_once, fixture) {
