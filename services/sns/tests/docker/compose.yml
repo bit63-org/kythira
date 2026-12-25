@@ -1,0 +1,336 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The SNS migration path in containers
+# (.kiro/specs/sns-compatible-notifications/ task 10, Requirements
+# 11.1-11.3), driven by sns_path_scenario_test: three co-located nodes
+# split five ways (gateway, front end, delivery, data and segments) and
+# folded back onto three new co-located nodes, under standard and FIFO
+# publish load with SQS and HTTP subscribers, with one node of every layer
+# killed on the way.
+#
+#   sns-1..3    every role, the topic group's founders (SNS_DATA_VOTERS)
+#   seg-1..3    segment nodes (profile `split`)
+#   sns-4..6    data only, their publish logs on seg-1..3, joining
+#               (profile `split`)
+#   fe-1, fe-2  front ends (profile `split`)
+#   dl-1, dl-2  delivery nodes (profile `split`)
+#   gw-1, gw-2  gateways (profile `split`)
+#   sns-7..9    every role, joining on the way back (profile `back`)
+#   sqs         a Kythira SQS node holding the subscriber queues
+#   load        the load and its HTTP subscriber (profile `clients`)
+#   clients     one-off admin calls (profile `clients`)
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** No `ipam`, no `ipv4_address`; rootless Podman drops
+#     them silently. Raft RPC, the internal routes, the subscriber and every
+#     client address nodes by **service name**.
+#   * **No runtime named anywhere.** The scenario test drives this file
+#     through `container_runtime()` / `compose_prefix()`
+#     (tests/docker_chaos/os_faults.hpp), honouring
+#     $KYTHIRA_CONTAINER_RUNTIME and $KYTHIRA_COMPOSE_COMMAND.
+#   * **No capabilities, no privileged or host networking.**
+#
+# Everything is plaintext inside this private network: what the scenario
+# checks is the path, and the layers' TLS and identities have their own
+# tests. Nothing is published on the host. Each node keeps its state in a
+# named volume, so a killed node starts again where it stopped and `down -v`
+# is a clean slate. Every data node lists every data node from the start
+# (KYTHIRA_NODE_PEERS); the ones outside SNS_DATA_VOTERS wait with no
+# replica until an evacuation adds them. The nodes share their signing key
+# through the topic state (SNS_FORWARD_SECRET), so no key file is mounted.
+
+name: kythira-sns-scenario
+
+x-env: &env
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  SNS_ALLOW_PLAINTEXT: "1"
+  SNS_STATIC_KEYS_FILE: /etc/sns/keys
+  SNS_FORWARD_SECRET: sns-scenario-forward-secret
+  KYTHIRA_LOG_LEVEL: warning
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7000"
+  KYTHIRA_NODE_DATA_DIR: /var/lib/sns
+  SNS_LISTEN: 0.0.0.0:9911
+  SNS_DELIVERY_IDLE_MS: "50"
+# A data node's view of the group, its peers and the segment nodes.
+x-data-env: &data-env
+  <<: *env
+  KYTHIRA_NODE_PEERS: "1=sns-1:7000,2=sns-2:7000,3=sns-3:7000,4=sns-4:7000,5=sns-5:7000,6=sns-6:7000,7=sns-7:7000,8=sns-8:7000,9=sns-9:7000"
+  SNS_PEER_ENDPOINTS: "1=http://sns-1:9911,2=http://sns-2:9911,3=http://sns-3:9911,4=http://sns-4:9911,5=http://sns-5:9911,6=http://sns-6:9911,7=http://sns-7:9911,8=http://sns-8:9911,9=http://sns-9:9911"
+  SNS_DATA_VOTERS: "1,2,3"
+  SNS_SEGMENT_NODES: "21=seg-1:9911@zone-a,22=seg-2:9911@zone-b,23=seg-3:9911@zone-c"
+
+# A segment node apart: no Raft group of its own, so no peers.
+x-seg-env: &seg-env
+  <<: *env
+  SNS_SEGMENT_NODES: "21=seg-1:9911@zone-a,22=seg-2:9911@zone-b,23=seg-3:9911@zone-c"
+
+# What a node without the data role reaches the data layer by.
+x-remote-env: &remote-env
+  <<: *env
+  SNS_DATA_ENDPOINTS: "http://sns-1:9911,http://sns-2:9911,http://sns-3:9911,http://sns-4:9911,http://sns-5:9911,http://sns-6:9911,http://sns-7:9911,http://sns-8:9911,http://sns-9:9911"
+  SNS_DELIVERY_ENDPOINTS: "http://dl-1:9911,http://dl-2:9911"
+
+# The delivery credentials: only nodes with the delivery role read them
+# (Requirement 10.5).
+x-delivery-env: &delivery-env
+  SNS_SQS_ENDPOINT: http://sqs:9324
+  SNS_SQS_ACCESS_KEY_ID: AKIDEXAMPLE
+  SNS_SQS_SECRET_KEY_FILE: /etc/sns/sqs-secret
+
+x-node: &node
+  image: kythira-sns-node:dev
+  networks: [sns_net]
+
+services:
+  sns-1:
+    <<: *node
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "1"
+      SNS_ENDPOINT: http://sns-1:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-1-data:/var/lib/sns
+  sns-2:
+    <<: *node
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "2"
+      SNS_ENDPOINT: http://sns-2:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-2-data:/var/lib/sns
+  sns-3:
+    <<: *node
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "3"
+      SNS_ENDPOINT: http://sns-3:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-3-data:/var/lib/sns
+  seg-1:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *seg-env
+      KYTHIRA_NODE_ID: "21"
+      KYTHIRA_SNS_ROLES: segments
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - seg-1-data:/var/lib/sns
+  seg-2:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *seg-env
+      KYTHIRA_NODE_ID: "22"
+      KYTHIRA_SNS_ROLES: segments
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - seg-2-data:/var/lib/sns
+  seg-3:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *seg-env
+      KYTHIRA_NODE_ID: "23"
+      KYTHIRA_SNS_ROLES: segments
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - seg-3-data:/var/lib/sns
+  sns-4:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "4"
+      KYTHIRA_SNS_ROLES: data
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - sns-4-data:/var/lib/sns
+  sns-5:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "5"
+      KYTHIRA_SNS_ROLES: data
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - sns-5-data:/var/lib/sns
+  sns-6:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *data-env
+      KYTHIRA_NODE_ID: "6"
+      KYTHIRA_SNS_ROLES: data
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - sns-6-data:/var/lib/sns
+  fe-1:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *remote-env
+      KYTHIRA_NODE_ID: "31"
+      KYTHIRA_SNS_ROLES: front_end
+      SNS_ENDPOINT: http://gw-1:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - fe-1-data:/var/lib/sns
+  fe-2:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *remote-env
+      KYTHIRA_NODE_ID: "32"
+      KYTHIRA_SNS_ROLES: front_end
+      SNS_ENDPOINT: http://gw-2:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - fe-2-data:/var/lib/sns
+  dl-1:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: [*remote-env, *delivery-env]
+      KYTHIRA_NODE_ID: "51"
+      KYTHIRA_SNS_ROLES: delivery
+      SNS_ENDPOINT: http://gw-1:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - dl-1-data:/var/lib/sns
+  dl-2:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: [*remote-env, *delivery-env]
+      KYTHIRA_NODE_ID: "52"
+      KYTHIRA_SNS_ROLES: delivery
+      SNS_ENDPOINT: http://gw-2:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - dl-2-data:/var/lib/sns
+  gw-1:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "41"
+      KYTHIRA_SNS_ROLES: gateway
+      SNS_FRONT_END_ENDPOINTS: "http://fe-1:9911,http://fe-2:9911"
+      SNS_ENDPOINT: http://gw-1:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - gw-1-data:/var/lib/sns
+  gw-2:
+    <<: *node
+    profiles: [split]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "42"
+      KYTHIRA_SNS_ROLES: gateway
+      SNS_FRONT_END_ENDPOINTS: "http://fe-1:9911,http://fe-2:9911"
+      SNS_ENDPOINT: http://gw-2:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - gw-2-data:/var/lib/sns
+  sns-7:
+    <<: *node
+    profiles: [back]
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "7"
+      SNS_ENDPOINT: http://sns-7:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-7-data:/var/lib/sns
+  sns-8:
+    <<: *node
+    profiles: [back]
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "8"
+      SNS_ENDPOINT: http://sns-8:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-8-data:/var/lib/sns
+  sns-9:
+    <<: *node
+    profiles: [back]
+    environment:
+      <<: [*data-env, *delivery-env]
+      KYTHIRA_NODE_ID: "9"
+      SNS_ENDPOINT: http://sns-9:9911
+    volumes:
+      - ./keys.txt:/etc/sns/keys:ro
+      - ./sqs-secret.txt:/etc/sns/sqs-secret:ro
+      - sns-9-data:/var/lib/sns
+  sqs:
+    image: kythira-sns-node:dev
+    networks: [sns_net]
+    entrypoint: ["/usr/local/bin/sqs_node"]
+    environment:
+      SQS_LISTEN: 0.0.0.0:9324
+      SQS_ALLOW_PLAINTEXT: "1"
+      SQS_STATIC_KEYS_FILE: /etc/sqs/keys
+      KYTHIRA_LOG_LEVEL: warning
+    volumes:
+      - ./keys.txt:/etc/sqs/keys:ro
+
+  load:
+    image: kythira-sns-clients:dev
+    profiles: [clients]
+    container_name: kythira-sns-scenario-load
+    networks: [sns_net]
+    command: ["/usr/local/bin/sns_path_load.py", "run"]
+    environment: &client-env
+      # keys.txt
+      AWS_ACCESS_KEY_ID: AKIDEXAMPLE
+      AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY
+      AWS_EC2_METADATA_DISABLED: "true"
+      SNS_FORWARD_SECRET: sns-scenario-forward-secret
+      SQS_ENDPOINT: http://sqs:9324
+      # Every node the path serves clients from, in the order it does.
+      SNS_ENDPOINTS: "http://sns-1:9911,http://sns-2:9911,http://sns-3:9911,http://gw-1:9911,http://gw-2:9911,http://sns-7:9911,http://sns-8:9911,http://sns-9:9911"
+
+  clients:
+    image: kythira-sns-clients:dev
+    profiles: [clients]
+    networks: [sns_net]
+    environment: *client-env
+
+networks:
+  sns_net: {}
+
+volumes:
+  sns-1-data: {}
+  sns-2-data: {}
+  sns-3-data: {}
+  seg-1-data: {}
+  seg-2-data: {}
+  seg-3-data: {}
+  sns-4-data: {}
+  sns-5-data: {}
+  sns-6-data: {}
+  fe-1-data: {}
+  fe-2-data: {}
+  dl-1-data: {}
+  dl-2-data: {}
+  gw-1-data: {}
+  gw-2-data: {}
+  sns-7-data: {}
+  sns-8-data: {}
+  sns-9-data: {}

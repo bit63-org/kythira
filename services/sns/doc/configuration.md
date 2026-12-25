@@ -303,6 +303,30 @@ The membership calls are internal routes: open to the data role, signed
 with `SNS_FORWARD_SECRET` like the others, but over the path and the body,
 so a signed call to one cannot be replayed on another.
 
+A data node without `segments` keeps its publish log in a volume on a
+segment node of `SNS_SEGMENT_NODES`, placed from the settings alone so
+every node agrees: each founding voter (`SNS_DATA_VOTERS`) on a segment
+node of its own, and the data nodes that join later among themselves, in
+rounds of as many as there are segment nodes, in `KYTHIRA_NODE_PEERS`
+order. Three nodes that take over from three founders therefore land on
+three segment nodes. A segment node apart lists no peers: it holds volumes
+and is in no group.
+
+### The whole path in containers
+
+`services/sns/tests/docker/` walks the path end to end under Docker and
+rootless Podman (`docker-sns-node-tests`, and the SNS Module workflow's
+container job). Three co-located nodes start; three segment nodes, three
+data nodes, two front ends, two delivery nodes and two gateways join; the
+data role is evacuated onto the data nodes one node at a time and each
+founder is released and stopped; then three new co-located nodes take the
+data role back and the split layers stop. Standard and FIFO publishers run
+throughout through whichever node answers, with an SQS queue (a Kythira
+`sqs_node`) and an HTTP endpoint subscribed to each topic, and one node of
+every layer is killed with SIGKILL and restarted on the way. The case
+passes when every acknowledged publish reached each subscriber, each FIFO
+group in order.
+
 ## The listener
 
 | Variable | Default | Notes |

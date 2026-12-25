@@ -59,6 +59,7 @@ docker/chaos_node/dist/
 docker/poco_discovery_node/dist/
 docker/dns_discovery_node/dist/
 docker/dns_sd_discovery_node/dist/
+services/sns/docker/sns_node/dist/
 services/redis/docker/redis_gateway_node/dist/
 services/redis/docker/cache-cluster/dist/
 services/redis/docker/cache-cluster/dist-old/

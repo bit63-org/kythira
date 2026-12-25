@@ -180,6 +180,11 @@ if(KYTHIRA_SNS_MODULE_AVAILABLE)
     set_tests_properties(sns_module_test PROPERTIES
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         LABELS "integration;sns;sns-module" TIMEOUT 300)
+
+    # Task 10: the whole path again, in containers under Docker and rootless
+    # Podman, with a node of every layer killed on the way (docker/; its
+    # targets are docker-sns-node-image and docker-sns-node-tests).
+    add_subdirectory(docker)
 endif()
 
 # Task 10, Requirement 11.1: the data role's membership calls. The evacuate

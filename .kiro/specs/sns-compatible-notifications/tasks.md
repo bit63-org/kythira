@@ -426,9 +426,30 @@ first builds it to that design). Each task is one PR unless noted.
     `sns_module_test` moves a node's log onto a segment node and back under
     publishing, restarting in between, with every notification delivered
     once.
+  - Part done (December 25, 2026): the docker-chaos scenario.
+    `services/sns/tests/docker/` (compose, `sns_path_load.py`,
+    `sns_path_scenario_test`) walks three co-located nodes to gateway,
+    front end, delivery, data and segment layers and back under standard
+    and FIFO publishing, with an SQS queue (a Kythira `sqs_node`) and an
+    HTTP endpoint subscribed to each topic, killing one node of every layer
+    on the way; it passes when every acknowledged publish reached each
+    subscriber, FIFO groups in order. The SNS Module workflow runs it under
+    Docker and rootless Podman. It found that a joining data node's volume
+    was placed over every peer at once, which asks for one segment node per
+    peer; founders and joiners are now placed apart. It also found three
+    delivery faults, fixed with unit tests: a publish the store failed
+    (a segment node restarting) took its sequence number again when Raft
+    re-applied it, putting that replica one record off its peers so a
+    worker reading across replicas skipped a message; a released replica
+    went on answering reads at the index it left at, so workers delivered
+    from its cursors on every pass; and a worker whose commit went
+    unanswered delivered the same batch on every pass until the group
+    answered. Known cost, not fixed: a data node restarting without a
+    snapshot replays its whole Raft log into its publish log, over the
+    network when that is a volume, and if it wins the election meanwhile
+    publishing waits for the replay (about 40 seconds in the scenario).
     Still to do: the per-path tests under FIFO load with SQS subscribers,
-    the whole-path test with a stop and reversal midway, and the
-    docker-chaos scenario.
+    and the whole-path test with a stop and reversal midway.
 
 - [ ] 11. Client suites in CI
   - CLI and SDKs with SNS to SQS fan-out on co-located and split layouts
