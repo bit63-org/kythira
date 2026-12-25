@@ -1,0 +1,11 @@
+{
+  "name": "sns-suite-js",
+  "private": true,
+  "type": "module",
+  "description": "The aws-sdk-js-v3 SNS fan-out suite of services/sns/tests/clients/run_suite.sh",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@aws-sdk/client-sns": "3.1166.0",
+    "@aws-sdk/client-sqs": "3.1166.0"
+  }
+}

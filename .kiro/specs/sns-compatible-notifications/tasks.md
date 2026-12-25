@@ -461,9 +461,22 @@ first builds it to that design). Each task is one PR unless noted.
     place both ways. The per-layer paths are steps of the two cases, not
     one case each.
 
-- [ ] 11. Client suites in CI
+- [x] 11. Client suites in CI
   - CLI and SDKs with SNS to SQS fan-out on co-located and split layouts
   - _Requirements: 12.1, 12.2_
+  - Done (December 25, 2026): `services/sns/tests/clients/`. The AWS CLI
+    v2, boto3, aws-sdk-go-v2, aws-sdk-js-v3 and aws-sdk-java-v2, at the
+    evidence recordings' SNS versions, each run one fan-out scenario:
+    standard and FIFO topics delivering to queues on a Kythira `sqs_node`,
+    raw and enveloped, with a filter policy, message attributes, a batch,
+    FIFO order and deduplication, and an unsubscribe, every check made on
+    what the queues receive. `run_suite.sh` runs them on one in-memory node
+    and on five durable nodes, one per layer (gateway, front end,
+    delivery, data, and a segment node holding the publish log); the SNS
+    Module workflow's `clients` job runs both. Each queue is given the
+    policy real SQS needs, so task 12's real-cloud bundle can run the same
+    clients against AWS. Requirement 12.1's unit, property and in-process
+    cluster tests were already in place (tasks 2-10).
 
 - [ ] 12. Interoperability with real AWS
   - CI (no spend): recorded SNS responses replayed as differential fixtures
