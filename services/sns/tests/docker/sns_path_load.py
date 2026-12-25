@@ -17,6 +17,9 @@ Runs in the scenario's clients image (services/sns/docker/sns_clients/):
       Evacuate data node FROM onto TO through the data node at VIA, then
       wait until the group's leader, among the data nodes at URL..., says
       the move is done (TO votes, FROM holds no seat).
+  sns_path_load.py store URL local|volume [SEGMENT_NODE]
+      Move the publish log of the data node at URL in place, to its own
+      disk or to a volume on a segment node, and wait until it is done.
   sns_path_load.py run
       The load. A standard topic fans out to a Kythira SQS queue and to an
       HTTP endpoint this process serves on :8080 (the compose service
@@ -172,6 +175,33 @@ def cmd_move(via, src, dst, urls):
                     return 0
         time.sleep(1)
     log("the move of", src, "onto", dst, "did not finish")
+    return 1
+
+
+def cmd_store(url, to, node=None):
+    body = {"to": to}
+    if node:
+        body["segment_node"] = node
+    deadline = time.time() + 300
+    while True:
+        code, out = admin_call(url, "/_kythira/sns/v1/membership/store", json.dumps(body))
+        if code == 202:
+            break
+        if time.time() > deadline:
+            log("store move refused:", code, out)
+            return 1
+        time.sleep(2)
+    while time.time() < deadline:
+        code, st = admin_call(url, "/_kythira/sns/v1/membership/store-status")
+        state = st.get("state") if code == 200 and st else None
+        if state == "done":
+            log("publish log of", url, "moved to", to, node or "", json.dumps(st))
+            return 0
+        if state == "refused":
+            log("store move refused:", json.dumps(st))
+            return 1
+        time.sleep(1)
+    log("the store move of", url, "did not finish")
     return 1
 
 
@@ -417,6 +447,8 @@ def main(argv):
         return cmd_admin(*argv[2:])
     if len(argv) >= 6 and argv[1] == "move":
         return cmd_move(argv[2], argv[3], argv[4], argv[5:])
+    if len(argv) in (4, 5) and argv[1] == "store":
+        return cmd_store(*argv[2:])
     if len(argv) == 2 and argv[1] == "run":
         return cmd_run()
     sys.stderr.write(__doc__)

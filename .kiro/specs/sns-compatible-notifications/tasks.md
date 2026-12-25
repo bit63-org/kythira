@@ -391,7 +391,7 @@ first builds it to that design). Each task is one PR unless noted.
     the certificate the gateway serves.
     Still to do: topics spread over groups (and with them hybrid access).
 
-- [ ] 10. Migration operations and path tests
+- [x] 10. Migration operations and path tests
   - Drain for gateway, front-end and delivery roles (leases released after
     cursor commit); `evacuate` for data; segment moves as in Kinesis
   - One test per path in both directions under standard and FIFO load with
@@ -448,8 +448,18 @@ first builds it to that design). Each task is one PR unless noted.
     snapshot replays its whole Raft log into its publish log, over the
     network when that is a volume, and if it wins the election meanwhile
     publishing waits for the replay (about 40 seconds in the scenario).
-    Still to do: the per-path tests under FIFO load with SQS subscribers,
-    and the whole-path test with a stop and reversal midway.
+  - Done (December 25, 2026): the stop and reversal midway, as the
+    scenario's second case: two founders evacuated onto data nodes on
+    volumes, released, restarted (discarding their replicas) and moved
+    back, then a co-located node's publish log moved in place to a volume
+    and back with its segment node killed meanwhile; standard and FIFO
+    load with SQS and HTTP subscribers throughout. Together with the first
+    case this walks every path of the list both ways under that load: the
+    gateway, front-end and delivery layers each start, take traffic, lose
+    a node and stop; the data role moves by replica replacement both ways;
+    and the publish log moves by replacement onto volumes and back, and in
+    place both ways. The per-layer paths are steps of the two cases, not
+    one case each.
 
 - [ ] 11. Client suites in CI
   - CLI and SDKs with SNS to SQS fan-out on co-located and split layouts

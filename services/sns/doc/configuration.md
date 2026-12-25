@@ -325,7 +325,11 @@ throughout through whichever node answers, with an SQS queue (a Kythira
 `sqs_node`) and an HTTP endpoint subscribed to each topic, and one node of
 every layer is killed with SIGKILL and restarted on the way. The case
 passes when every acknowledged publish reached each subscriber, each FIFO
-group in order.
+group in order, with few delivered twice. A second case stops the path
+halfway and turns it round: two founders hand their seats to data nodes on
+volumes, are released and restarted, and take their seats back; then a
+co-located node's publish log moves in place to a volume and back, its
+segment node killed while the log is there.
 
 ## The listener
 
