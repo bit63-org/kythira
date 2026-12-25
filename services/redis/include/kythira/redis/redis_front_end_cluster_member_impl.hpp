@@ -1273,6 +1273,65 @@ auto redis_front_end<Host, Logger, Metrics>::member_export_release(
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::member_keys_present(
+    const session& s, const std::set<std::string_view>& keys) -> std::optional<std::size_t> {
+    if constexpr (k_transactional && !k_string_only_store) {
+        // An export batch deletes its keys in one transaction, and a
+        // batch over more than one shard commits in two phases: the delete
+        // is decided before each shard applies it, and plain reads see the
+        // old value until then. The exporting gateway waits that out
+        // before it lets commands on the keys through, but a gateway
+        // killed in between leaves the intents behind until a reader
+        // resolves them, and the gateway that takes the member over
+        // routes those keys as present. A command served here then found
+        // the key gone, created it again, and the export had already
+        // walked the slot: the write stayed in Kythira in a slot Redis
+        // owned (one INCR lost, one key left behind). Read through a
+        // transaction that waits for (and past its lease, resolves) any
+        // intent, so a moved key reads as moved.
+        try {
+            txn_client client(*this);
+            coordinator_type coordinator(client);
+            auto options = make_options(s);
+            options.isolation = txn_isolation::read_committed_wait;
+            options.start_ts = 0;
+            coordinator.begin(options);
+            std::size_t present = 0;
+            const auto now = now_ms();
+            for (const auto& k : keys) {
+                const std::string key(k);
+                if (!coordinator.get(key)) {
+                    continue;
+                }
+                // Expired but not yet swept reads as gone, as EXISTS has it.
+                const auto e = client.entry_of(key);
+                if (!e || e->_expire_at_ms == 0 || e->_expire_at_ms > now) {
+                    ++present;
+                }
+            }
+            coordinator.rollback();
+            return present;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    } else {
+        session probe;
+        probe._identity = s._identity;
+        probe._source = s._source;
+        resp_command exists;
+        exists._argv.emplace_back("EXISTS");
+        for (const auto& k : keys) {
+            exists._argv.emplace_back(k);
+        }
+        const auto reply = parse_resp2_reply(execute_command(probe, "EXISTS", exists));
+        if (!reply || reply->_kind != redis_reply_kind::integer || reply->_integer < 0) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(reply->_integer);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::member_export_redirect(
     session& s, std::uint16_t slot, const std::vector<std::string_view>& keys,
     std::optional<redis_member_export_hold>& hold) -> std::optional<std::string> {
@@ -1323,29 +1382,23 @@ auto redis_front_end<Host, Logger, Metrics>::member_export_redirect(
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
-    // Which keys are still here: an EXISTS as the client, which reaches
-    // each key's leader wherever it is.
-    session probe;
-    probe._identity = s._identity;
-    probe._source = s._source;
-    resp_command exists;
-    exists._argv.emplace_back("EXISTS");
+    // Which keys are still here, wherever each key's leader is.
     const std::set<std::string_view> distinct(keys.begin(), keys.end());
-    for (const auto& k : distinct) {
-        exists._argv.emplace_back(k);
-    }
-    const auto reply = parse_resp2_reply(execute_command(probe, "EXISTS", exists));
-    if (!reply || reply->_kind != redis_reply_kind::integer) {
-        return std::nullopt;  // the command's own path reports the failure
-    }
-    if (std::cmp_greater_equal(reply->_integer, distinct.size())) {
+    const auto present = member_keys_present(s, distinct);
+    if (present && *present >= distinct.size()) {
         return std::nullopt;
     }
     if (hold) {
         member_export_release(*hold);
         hold.reset();
     }
-    if (reply->_integer == 0) {
+    if (!present) {
+        // Unknown is not "here": served here, a key already moved would be
+        // created again in a slot about to be Redis's. Cluster clients
+        // retry -CLUSTERDOWN (redis_member_client_reply says why).
+        return std::string("CLUSTERDOWN the slot's keys could not be read, retry");
+    }
+    if (*present == 0) {
         return "ASK " + std::to_string(slot) + " " + ask;
     }
     return std::string("TRYAGAIN Multiple keys request during rehashing of slot");
@@ -1738,6 +1791,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         // finds none: a key created after the first walk (by a command that
         // passed the routing check before the slots were marked) is found
         // by the next.
+        const auto settle_until = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         for (;;) {
             std::string err;
             auto found = keys_in_slots(xs, slots, err);
@@ -1745,7 +1799,28 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
                 throw std::runtime_error("the slots' keys: " + err);
             }
             if (found->empty()) {
-                break;
+                // A command still running here on a key of these slots
+                // found it present and may write it after this walk: the
+                // slots go to Redis only once none is, and a walk after
+                // it finds what it wrote.
+                bool serving = false;
+                {
+                    std::lock_guard lock(_member_exports_mutex);
+                    for (const auto slot : slots) {
+                        if (auto it = _member_exports.find(slot);
+                            it != _member_exports.end() && !it->second._serving.empty()) {
+                            serving = true;
+                        }
+                    }
+                }
+                if (!serving) {
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= settle_until || st._stop.load()) {
+                    throw std::runtime_error("commands on the slots kept running; trying again");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                continue;
             }
             for (std::size_t at = 0; at < found->size(); at += batch) {
                 if (st._stop.load()) {

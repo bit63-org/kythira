@@ -1427,6 +1427,12 @@ protected:
                                 const std::vector<std::string_view>& keys,
                                 std::optional<redis_member_export_hold>& hold)
         -> std::optional<std::string>;
+    /// How many of `keys` hold a value, as `s` (none when that could not be
+    /// read). With transactions the keys are read through one, so a key a
+    /// committed transaction deleted counts as gone even while that delete
+    /// still waits as an intent on its shard, invisible to plain reads.
+    auto member_keys_present(const session& s, const std::set<std::string_view>& keys)
+        -> std::optional<std::size_t>;
     /// The command `hold` let through has finished.
     auto member_export_release(const redis_member_export_hold& hold) -> void;
     /// Every key of `slots`: a range per slot in the slot keyspace, one
