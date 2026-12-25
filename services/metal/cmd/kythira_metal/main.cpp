@@ -18,6 +18,7 @@
 
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_signer.hpp>
+#include <kythira/metal/simulated_tpm.hpp>
 
 #include <raft/mtls_https_client.hpp>
 
@@ -86,6 +87,10 @@ auto usage(std::FILE* to) -> void {
         std::fprintf(to, "  %-26s %s%s\n", kebab(o.name).c_str(), std::string(o.name).c_str(),
                      o.mutating ? "" : " (read only)");
     }
+    std::fputs(
+        "  simulated-ek-hash SERIAL    the EkHash to register for a simulated host\n"
+        "                             (no call; the TPM its serial seeds)\n",
+        to);
 }
 
 auto env(const char* name) -> std::string {
@@ -147,6 +152,21 @@ struct options {
 };
 
 auto run(const options& o) -> int {
+    if (o.command == "simulated-ek-hash") {
+        // Not an API call: the EK hash to register for a simulated host
+        // whose TPM its serial seeds (task 8b-4). The seeded keys never
+        // leave this process.
+        if (o.body == "{}") {
+            std::fprintf(stderr, "kythira-metal: simulated-ek-hash needs the host's serial\n");
+            return 2;
+        }
+        const auto h = m::simulated_ek_hash(o.body);
+        for (const auto b : h) {
+            std::printf("%02x", static_cast<unsigned>(b));
+        }
+        std::printf("\n");
+        return 0;
+    }
     std::optional<m::api_operation_info> op;
     for (const auto& info : m::api_operations) {
         if (kebab(info.name) == o.command) {

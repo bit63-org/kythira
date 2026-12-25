@@ -24,6 +24,7 @@
 #include <boost/json.hpp>
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -538,4 +539,41 @@ BOOST_AUTO_TEST_CASE(a_host_renews_on_the_uplink_under_its_own_certificate) {
     BOOST_TEST_REQUIRE(done->status == 200U, done->body);
     BOOST_TEST(w.host(id).certificate_serial == world::serial_in(done->body));
     BOOST_TEST(w.host(id).certificate_serial != serial);
+}
+
+// The simulated hosts enroll through the handler (task 8b-4): a TPM
+// seeded from the host's serial, so the operator registers its EK hash
+// up front, measuring the boot the registry expects. A host registered
+// with another EK never gets past enrolling.
+BOOST_AUTO_TEST_CASE(simulated_hosts_enroll_through_the_data_layer) {
+    BOOST_TEST((m::simulated_ek_hash("SN-7") == m::simulated_ek_hash("SN-7")));
+    BOOST_TEST((m::simulated_ek_hash("SN-7") != m::simulated_ek_hash("SN-8")));
+    BOOST_TEST(m::simulated_ek_hash("SN-7").size() == 32U);
+
+    world w;
+    const auto handler = m::make_enrollment_handler(w.registry, w.issuer);
+    w.env.play_enrollment = true;
+    w.env.enroll_through = &handler;
+    auto add = [&](const std::string& serial, m::bytes ek_hash, std::uint8_t mac) {
+        m::register_host_command c;
+        c.role = m::host_role::khold;
+        char text[18];
+        std::snprintf(text, sizeof(text), "02:00:00:00:0d:%02x", static_cast<unsigned>(mac));
+        c.identity = {.ek_hash = std::move(ek_hash), .macs = {text}, .serial = serial};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = w.image;
+        c.boot_node = "bn-1";
+        const auto id = w.put(c).id;
+        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::in_service});
+        return id;
+    };
+    const auto good = add("SN-7", m::simulated_ek_hash("SN-7"), 7);
+    const auto stranger = add("SN-8", m::simulated_ek_hash("someone else"), 8);
+    BOOST_TEST_REQUIRE(w.until([&] { return w.host(good).state == in_service; }));
+    const auto h = w.host(good);
+    BOOST_TEST(!h.certificate_serial.empty());
+    BOOST_TEST(!h.ak_public.empty());
+    BOOST_TEST(h.pinned_pcrs.size() == 3U);
+    BOOST_TEST(w.host(stranger).state == enrolling);
+    BOOST_TEST(w.host(stranger).certificate_serial.empty());
 }

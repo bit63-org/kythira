@@ -52,7 +52,10 @@ CA's private key in `KYTHIRA_METAL_HOST_CA_KEY` (and its issuers in
 certificates with it; without the key they answer 501. An enrolled host
 renews on the data members' uplink listener
 (`/kythira-metal/v1/host/renew/*`) with its current certificate, so
-`KYTHIRA_METAL_UPLINK_TLS_CA` must also hold the hosts' CA.
+`KYTHIRA_METAL_UPLINK_TLS_CA` must also hold the hosts' CA. With a CA key,
+simulated hosts enroll through it too, each with a TPM its serial seeds:
+register one with `"EkHash"` from `kythira-metal simulated-ek-hash
+<serial>`.
 
 The boot node's iPXE binary comes from `images/ipxe/build.sh --boot-url
 https://<boot node>:<port> --ca <CA> --out <dir>`: `snponly.efi` from a
@@ -92,7 +95,7 @@ file (task 6a).
 | `include/kythira/metal/service_vm_enrollment.hpp` | when an S3 service VM may enroll (after its host, in this boot) and its PCR policy from the host's record | 19b |
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
 | `include/kythira/metal/enrollment_service.hpp` | the data layer answering enrollment and renewal from the registry: the policy from the host's image, pinned PCRs and provisioning file, the committed session, the CA, and the host's move to `checking`, `failed` or `cordoned`; `make_enrollment_handler`, which the boot surface and the uplink serve; `serve_host_renewal` on the uplink listener | 8b-1, 8b-2, 8b-3 |
-| `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
+| `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests; seeded from a serial (`simulated_ek_hash`) for simulated hosts enrolling through the daemon | 8, 8b-4 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
 | `include/kythira/metal/boot_uplink_wire.hpp` | a boot node apart from the data layer: the uplink's calls over mutual TLS (snapshot, discovery, power steps and power reports), `remote_uplink`, the sealed last-copy cache and the S3 image cache | 5b-1, 5b-2a |

@@ -289,7 +289,7 @@ is one PR unless noted.
     mutation tests like the other modules'.
   - _Requirements: 6.1-6.6, 9.1-9.2, 16.2_
 
-- [ ] 8b. Enrollment served
+- [x] 8b. Enrollment served
   - Task 8 built the checks; nothing answered them: the simulated hosts
     moved themselves through `enrolling`, and the registry kept no
     attestation key or session. Task 14a (every host renewing against the
@@ -320,8 +320,14 @@ is one PR unless noted.
     `urn:kythira:metal:host:<id>` its verified certificate names, under
     the serial on its record; the listener's client bundle
     (`KYTHIRA_METAL_UPLINK_TLS_CA`) must then hold the hosts' CA too
-  - [ ] 8b-4. The simulated hosts enrolling and renewing through the
-    daemon with simulated TPMs, in the module and container tests
+  - [x] 8b-4. The simulated hosts enrolling through the daemon: with a
+    CA key, a data member's simulated environment enrolls each booted
+    host through its handler (`simulated_environment::enroll_through`)
+    with a TPM seeded from the host's serial, measuring the boot the
+    registry expects (`simulated_tpm::set_pcr`); the operator registers
+    its EK hash from `kythira-metal simulated-ek-hash <serial>`
+    (`metal_module_test`). The container scenario enrolls this way with
+    task 14a-2, which renews every host against a region's own CA
   - _Requirements: 6.1, 6.4, 6.6, 9.2_
 
 - [x] 9. Checks before service

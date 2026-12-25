@@ -55,6 +55,17 @@ public:
     auto operator=(test_pki&&) -> test_pki& = delete;
 
     [[nodiscard]] auto ca_path() const -> const std::string& { return _ca_path; }
+    /// The CA's private key as a PEM file (`ca.key`), for a data member
+    /// that issues host certificates with it (task 8b).
+    [[nodiscard]] auto ca_key_path() const -> std::string {
+        const auto path = (_dir / "ca.key").string();
+        const std::unique_ptr<FILE, file_close> f(std::fopen(path.c_str(), "wb"));
+        if (!f || PEM_write_PrivateKey(f.get(), _ca_key.get(), nullptr, nullptr, 0, nullptr,
+                                       nullptr) != 1) {
+            throw std::runtime_error("test_pki: cannot write " + path);
+        }
+        return path;
+    }
     /// Where the PEM files are: `ca.pem`, and `<name>.pem` / `<name>.key`
     /// for each leaf issued.
     [[nodiscard]] auto dir() const -> const std::filesystem::path& { return _dir; }
