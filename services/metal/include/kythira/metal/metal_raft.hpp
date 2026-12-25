@@ -36,6 +36,7 @@
 #include <raft/multi_raft.hpp>
 #include <raft/multi_raft_transport_handles.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -142,15 +144,16 @@ template<typename Types>
 }
 
 /// The registry group's descriptor: every key, voted by `voters`.
-[[nodiscard]] inline auto registry_group_descriptor(std::uint64_t group,
-                                                    std::vector<kythira::host_node_id> voters)
+[[nodiscard]] inline auto registry_group_descriptor(
+    std::uint64_t group, std::vector<kythira::host_node_id> voters,
+    std::vector<kythira::host_node_id> learners = {})
     -> kythira::shard_descriptor<std::uint64_t, std::string, kythira::host_node_id> {
     return {
         ._group_id = group,
         ._range = kythira::shard_range<std::string>{._start = std::nullopt, ._end = std::nullopt},
         ._epoch = kythira::shard_epoch{},
         ._voters = std::move(voters),
-        ._learners = {}};
+        ._learners = std::move(learners)};
 }
 
 /// `registry_access` over this member's node of the registry group.
@@ -192,6 +195,163 @@ public:
 private:
     GroupNode& _node;
     std::chrono::milliseconds _timeout;
+};
+
+/// `registry_membership` over this member's node of the registry group
+/// (task 14a): learner first, promoted once caught up, and a leader that
+/// is asked to remove itself hands leadership to a caught-up voter first.
+/// Each call waits at most `wait` for the change to commit and otherwise
+/// answers 503, so a client retries with the same request; every call is
+/// idempotent because it is judged against the current configuration.
+template<typename GroupNode> class raft_membership final : public registry_membership {
+public:
+    explicit raft_membership(GroupNode& node,
+                             std::chrono::milliseconds wait = std::chrono::seconds(20))
+        : _node(node), _wait(wait) {}
+
+    [[nodiscard]] auto describe() -> std::optional<view> override {
+        if (!_node.is_leader()) {
+            return std::nullopt;
+        }
+        const auto cfg = _node.current_configuration();
+        view v;
+        v.leader = kythira::host_node_id_text(_node.get_node_id());
+        v.commit_index = static_cast<std::uint64_t>(_node.last_applied_index());
+        v.changing = cfg.is_joint_consensus();
+        const auto add = [&](const auto& id, bool voter) {
+            registry_member_view m{.node_id = kythira::host_node_id_text(id), .voter = voter};
+            if (id != _node.get_node_id()) {
+                if (const auto at = _node.match_index_of(id)) {
+                    m.match_index = static_cast<std::uint64_t>(*at);
+                }
+            }
+            v.members.push_back(std::move(m));
+        };
+        for (const auto& id : cfg.nodes()) {
+            add(id, true);
+        }
+        for (const auto& id : cfg.learners()) {
+            add(id, false);
+        }
+        return v;
+    }
+
+    [[nodiscard]] auto add_voter(std::string_view text) -> std::optional<failure> override {
+        const auto id = kythira::parse_host_peer_node_id(text);
+        if (!id) {
+            return failure{.status = 409, .message = "NodeId: " + id.error()};
+        }
+        if (auto f = leading()) {
+            return f;
+        }
+        const auto cfg = _node.current_configuration();
+        if (contains(cfg.nodes(), *id)) {
+            return std::nullopt;  // already a voter
+        }
+        if (cfg.is_joint_consensus()) {
+            return failure{.message = "a configuration change is still committing; retry"};
+        }
+        if (!contains(cfg.learners(), *id)) {
+            if (auto f = settle(_node.add_learner(*id), "adding " + std::string(text))) {
+                return f;
+            }
+        }
+        // Promoted only once it holds everything applied so far, so the
+        // quorum never counts a voter that cannot answer yet.
+        const auto end = std::chrono::steady_clock::now() + _wait;
+        const auto target = _node.last_applied_index();
+        while (true) {
+            const auto at = _node.match_index_of(*id);
+            if (at && *at >= target) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= end) {
+                return failure{.message = std::string(text) +
+                                          " is a learner still catching up (at entry " +
+                                          std::to_string(at ? static_cast<std::uint64_t>(*at) : 0) +
+                                          " of " + std::to_string(target) + "); retry"};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return settle(_node.promote_to_voter(*id), "promoting " + std::string(text));
+    }
+
+    [[nodiscard]] auto remove_voter(std::string_view text) -> std::optional<failure> override {
+        const auto id = kythira::parse_host_peer_node_id(text);
+        if (!id) {
+            return failure{.status = 409, .message = "NodeId: " + id.error()};
+        }
+        if (auto f = leading()) {
+            return f;
+        }
+        const auto cfg = _node.current_configuration();
+        const bool voter = contains(cfg.nodes(), *id);
+        if (!voter && !contains(cfg.learners(), *id)) {
+            return std::nullopt;  // not a member
+        }
+        if (cfg.is_joint_consensus()) {
+            return failure{.message = "a configuration change is still committing; retry"};
+        }
+        if (voter && cfg.nodes().size() == 1) {
+            return failure{.status = 409, .message = "the registry's last voter stays"};
+        }
+        if (*id == _node.get_node_id()) {
+            // Hand leadership to the most caught-up other voter; the caller
+            // retries, and the new leader removes this member.
+            std::optional<kythira::host_node_id> to;
+            std::uint64_t best = 0;
+            for (const auto& n : cfg.nodes()) {
+                const auto at = n == *id ? std::nullopt : _node.match_index_of(n);
+                if (at && (!to || static_cast<std::uint64_t>(*at) > best)) {
+                    to = n;
+                    best = static_cast<std::uint64_t>(*at);
+                }
+            }
+            if (!to) {
+                return failure{.message = "no other voter has caught up to take the lead; retry"};
+            }
+            (void)settle(_node.transfer_leadership(*to, _wait), "handing over");
+            return failure{.message = "leadership moved to " + kythira::host_node_id_text(*to) +
+                                      " so that this member can leave; retry"};
+        }
+        return settle(voter ? _node.remove_server(*id) : _node.remove_learner(*id),
+                      "removing " + std::string(text));
+    }
+
+private:
+    template<typename Ids, typename Id>
+    [[nodiscard]] static auto contains(const Ids& ids, const Id& id) -> bool {
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    }
+
+    [[nodiscard]] auto leading() const -> std::optional<failure> {
+        if (!_node.is_leader()) {
+            return failure{.message = "this member no longer leads the registry; retry"};
+        }
+        return std::nullopt;
+    }
+
+    template<typename Future>
+    [[nodiscard]] auto settle(Future f, const std::string& what) -> std::optional<failure> {
+        // Polled rather than `wait`ed: a timed wait pulls Boost.Chrono into
+        // every metal_node build for this one call.
+        const auto end = std::chrono::steady_clock::now() + _wait;
+        while (!f.isReady()) {
+            if (std::chrono::steady_clock::now() >= end) {
+                return failure{.message = what + " has not committed yet; retry"};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        try {
+            std::move(f).get();
+        } catch (const std::exception& e) {
+            return failure{.message = what + " failed: " + e.what() + "; retry"};
+        }
+        return std::nullopt;
+    }
+
+    GroupNode& _node;
+    std::chrono::milliseconds _wait;
 };
 
 }  // namespace kythira::metal

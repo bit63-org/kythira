@@ -848,3 +848,92 @@ BOOST_AUTO_TEST_CASE(the_action_table_names_every_operation) {
         BOOST_TEST(m::find_operation(name).has_value(), name);
     }
 }
+
+namespace {
+
+/// A registry group's members as a test sets them, recording each change.
+class fake_membership final : public m::registry_membership {
+public:
+    std::vector<std::string> voters{"1", "2", "3"};
+    std::vector<std::string> asked;
+    std::optional<failure> next_failure;
+    bool leads = true;
+
+    auto describe() -> std::optional<view> override {
+        if (!leads) {
+            return std::nullopt;
+        }
+        view v{.leader = voters.front(), .commit_index = 42};
+        for (const auto& id : voters) {
+            v.members.push_back(
+                {.node_id = id,
+                 .voter = true,
+                 .match_index = id == v.leader ? std::nullopt : std::optional<std::uint64_t>(42)});
+        }
+        return v;
+    }
+    auto add_voter(std::string_view id) -> std::optional<failure> override {
+        asked.push_back("add " + std::string(id));
+        if (auto f = std::exchange(next_failure, std::nullopt)) {
+            return f;
+        }
+        if (std::ranges::find(voters, id) == voters.end()) {
+            voters.emplace_back(id);
+        }
+        return std::nullopt;
+    }
+    auto remove_voter(std::string_view id) -> std::optional<failure> override {
+        asked.push_back("remove " + std::string(id));
+        if (auto f = std::exchange(next_failure, std::nullopt)) {
+            return f;
+        }
+        std::erase(voters, std::string(id));
+        return std::nullopt;
+    }
+};
+
+}  // namespace
+
+// Task 14a: the registry's members through the API, admin keys only; a
+// front end apart, which has no group of its own, refuses them.
+BOOST_AUTO_TEST_CASE(registry_members_change_through_the_api) {
+    fixture f;
+    auto r = f.send("DescribeRegistryMembers", {});
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(r.raw.find("front end apart") != std::string::npos, r.raw);
+
+    fake_membership members;
+    f.api.set_membership(&members);
+    r = f.send("DescribeRegistryMembers", {}, "AKIAREAD", "read-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Members").as_array().size() == 3U);
+    BOOST_TEST(r.body.at("Leader").as_string() == "1");
+    BOOST_TEST(r.body.at("CommitIndex").to_number<std::uint64_t>() == 42U);
+    BOOST_TEST(!r.body.at("Members").as_array().front().as_object().contains("MatchIndex"));
+
+    // An operator key cannot move the data layer; an admin key can.
+    BOOST_TEST(f.send("AddRegistryMember", {{"NodeId", "4"}}, "AKIAOPS", "ops-secret").status ==
+               403);
+    r = f.send("AddRegistryMember", {{"NodeId", "4"}, {"ClientToken", "add-4"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Members").as_array().size() == 4U);
+    r = f.send("RemoveRegistryMember", {{"NodeId", "1"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Leader").as_string() == "2");
+
+    // A change still committing asks for a retry; a refused one says why.
+    members.next_failure = m::registry_membership::failure{.status = 503, .message = "retry"};
+    r = f.send("AddRegistryMember", {{"NodeId", "5"}});
+    BOOST_TEST(r.status == 503, r.raw);
+    members.next_failure =
+        m::registry_membership::failure{.status = 409, .message = "the last voter stays"};
+    r = f.send("RemoveRegistryMember", {{"NodeId", "2"}});
+    BOOST_TEST(r.status == 409, r.raw);
+    BOOST_TEST(r.raw.find("the last voter stays") != std::string::npos, r.raw);
+    BOOST_TEST(f.send("AddRegistryMember", {}).status == 400);
+    BOOST_TEST(f.send("AddRegistryMember", {{"NodeId", std::string(65, '7')}}).status == 400);
+    members.leads = false;
+    BOOST_TEST(f.send("DescribeRegistryMembers", {}).status == 503);
+    BOOST_TEST(
+        (members.asked == std::vector<std::string>{"add 4", "remove 1", "add 5", "remove 2"}));
+}

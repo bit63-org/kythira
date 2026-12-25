@@ -188,6 +188,52 @@ struct api_response {
     std::string body;
 };
 
+/// One member of the registry group as DescribeRegistryMembers shows it.
+struct registry_member_view {
+    std::string node_id;
+    bool voter = true;
+    /// The leader's match index for it; nothing for the leader itself.
+    std::optional<std::uint64_t> match_index;
+};
+
+/// The registry group's members (Requirement 14, task 14a): the data
+/// layer moves from a seed's members onto an AZ's own, and back, one
+/// member at a time. Only a data member has one; it acts only while it
+/// leads (a follower's API redirects to the leader first).
+class registry_membership {
+public:
+    struct view {
+        std::vector<registry_member_view> members;
+        std::string leader;
+        std::uint64_t commit_index = 0;
+        /// A configuration change is still committing.
+        bool changing = false;
+    };
+    /// Why a change did not finish: the HTTP status (409 for a request
+    /// the group refuses, 503 for one to retry) and a message.
+    struct failure {
+        unsigned status = 503;
+        std::string message;
+    };
+
+    registry_membership() = default;
+    registry_membership(const registry_membership&) = delete;
+    registry_membership& operator=(const registry_membership&) = delete;
+    registry_membership(registry_membership&&) = delete;
+    registry_membership& operator=(registry_membership&&) = delete;
+    virtual ~registry_membership() = default;
+
+    /// Nothing when this member does not lead.
+    [[nodiscard]] virtual auto describe() -> std::optional<view> = 0;
+    /// Makes `node_id` a voter: a learner first, promoted once it has
+    /// caught up. Done when it already votes.
+    [[nodiscard]] virtual auto add_voter(std::string_view node_id) -> std::optional<failure> = 0;
+    /// Takes `node_id` out of the group. Done when it is not a member; a
+    /// leader asked to remove itself hands leadership on first, and the
+    /// caller retries against the new leader.
+    [[nodiscard]] virtual auto remove_voter(std::string_view node_id) -> std::optional<failure> = 0;
+};
+
 struct metal_api_config {
     std::string partition = "aws";
     std::string region = "us-east-1";
@@ -498,6 +544,10 @@ public:
     metal_api(Authorizer& auth, registry_access& registry, credential_sealer* sealer,
               metal_api_config config = {})
         : _auth(auth), _registry(registry), _sealer(sealer), _config(std::move(config)) {}
+
+    /// The registry group's members on a data member; without them the
+    /// membership calls are refused (a front end apart has none).
+    auto set_membership(registry_membership* membership) -> void { _membership = membership; }
 
     [[nodiscard]] auto handle(const api_request& req) -> api_response {
         if (req.path != "/") {
@@ -866,6 +916,11 @@ private:
                 return update_rack(c);
             case api_operation::describe_racks:
                 return describe_racks(c);
+            case api_operation::add_registry_member:
+            case api_operation::remove_registry_member:
+                return change_member(c, c.info.op == api_operation::add_registry_member);
+            case api_operation::describe_registry_members:
+                return describe_members(c);
             case api_operation::update_host_layout:
                 return update_host_layout(c);
             case api_operation::confirm_power_task:
@@ -1587,10 +1642,65 @@ private:
         return ok({{"Racks", std::move(out)}});
     }
 
+    // ---- the registry group's members (task 14a) ---------------------------
+
+    [[nodiscard]] auto no_membership() -> api_response {
+        return error(400, "ValidationException",
+                     "the registry's members change only through a data member's API, not a "
+                     "front end apart from data");
+    }
+
+    [[nodiscard]] auto change_member(call& c, bool add) -> api_response {
+        const auto id = c.in.string("NodeId");
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (id.empty() || id.size() > 64) {
+            return invalid("NodeId is a member's KYTHIRA_NODE_ID");
+        }
+        if (_membership == nullptr) {
+            return no_membership();
+        }
+        const auto f = add ? _membership->add_voter(id) : _membership->remove_voter(id);
+        if (f) {
+            return error(f->status,
+                         f->status == 409 ? "ConflictException" : "ServiceUnavailableException",
+                         f->message);
+        }
+        return describe_members(c);
+    }
+
+    [[nodiscard]] auto describe_members(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (_membership == nullptr) {
+            return no_membership();
+        }
+        const auto v = _membership->describe();
+        if (!v) {
+            return error(503, "ServiceUnavailableException",
+                         "this member no longer leads the registry; retry");
+        }
+        boost::json::array members;
+        for (const auto& m : v->members) {
+            boost::json::object o{{"NodeId", m.node_id}, {"Voter", m.voter}};
+            if (m.match_index) {
+                o["MatchIndex"] = *m.match_index;
+            }
+            members.push_back(std::move(o));
+        }
+        return ok({{"Members", std::move(members)},
+                   {"Leader", v->leader},
+                   {"CommitIndex", v->commit_index},
+                   {"Changing", v->changing}});
+    }
+
     Authorizer& _auth;
     registry_access& _registry;
     credential_sealer* _sealer;
     metal_api_config _config;
+    registry_membership* _membership = nullptr;
 };
 
 }  // namespace kythira::metal

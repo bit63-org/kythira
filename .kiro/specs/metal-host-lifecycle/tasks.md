@@ -423,6 +423,14 @@ is one PR unless noted.
   - _Requirements: 14.4, 15.3_
 
 - [ ] 14a. Seeding a new AZ or region from an existing AZ
+  - [x] 14a-1. The registry's members move: `KYTHIRA_METAL_VOTERS` names
+    the first voters, other data members wait as learners, and
+    `AddRegistryMember` / `RemoveRegistryMember` /
+    `DescribeRegistryMembers` move the data layer from a seed's members
+    onto an AZ's own one member at a time (in-process module test)
+  - [ ] 14a-2. The region cut-over check (every host enrolled and
+    renewing against the region's own CA chain) and the two-AZ container
+    scenario, cutting the link at every step
   - An existing AZ's control plane runs a new AZ's metal data layer while
     only the boot layer runs locally; the new AZ's control plane is then
     built on its own hosts and the data layer migrated onto it

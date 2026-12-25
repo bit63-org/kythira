@@ -43,6 +43,12 @@
 ///   KYTHIRA_METAL_PEER_URLS         id=scheme://host:port of each member's API,
 ///                                   for the redirect [each member's Raft host,
 ///                                   this node's API port]
+///   KYTHIRA_METAL_VOTERS            the ids that vote when the registry is
+///                                   first made [every KYTHIRA_NODE_PEERS id].
+///                                   A data member not named waits as a
+///                                   learner until AddRegistryMember adds it
+///                                   (task 14a: an AZ's own members joining a
+///                                   registry its seed runs).
 ///   KYTHIRA_METAL_BMC_KMS_KEY       the KMS key BMC credentials are sealed with,
 ///                                   through the co-located KMS module [none:
 ///                                   credentials are refused]
@@ -180,6 +186,9 @@ struct metal_settings {
     m::role_set roles = m::all_metal_roles();
     kythira::host_node_id node_id{};
     std::vector<kythira::host_node_id> voters;
+    /// This data member is not one of `voters`: it joins the registry as a
+    /// learner once the leader adds it.
+    bool joining = false;
     std::filesystem::path data_dir;
     std::string api_bind = "0.0.0.0";
     std::uint16_t api_port = 8470;
@@ -552,6 +561,23 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
             s.peer_uplink_urls[p.id] = "https://" + host + ":" + std::to_string(*s.uplink_port);
         }
     }
+    if (const auto named = md::split_list(get("KYTHIRA_METAL_VOTERS")); !named.empty()) {
+        std::vector<kythira::host_node_id> voters;
+        for (const auto& text : named) {
+            auto id = kythira::parse_host_peer_node_id(text);
+            if (!id) {
+                throw std::invalid_argument("KYTHIRA_METAL_VOTERS: " + id.error());
+            }
+            if (std::ranges::find(s.voters, *id) == s.voters.end() && *id != s.node_id) {
+                throw std::invalid_argument("KYTHIRA_METAL_VOTERS: " + text +
+                                            " is not in KYTHIRA_NODE_PEERS, so no member could "
+                                            "reach it");
+            }
+            voters.push_back(std::move(*id));
+        }
+        s.joining = std::ranges::find(voters, s.node_id) == voters.end();
+        s.voters = std::move(voters);
+    }
     if (s.voters.empty()) {
         s.voters.push_back(s.node_id);
     }
@@ -709,13 +735,20 @@ public:
             host.node_id(), typename types::network_client_type{host.client()},
             host.server_for(space), _settings.data_dir, _settings.timing, _settings.log_level));
         if (!_raft->has_group(_group)) {
-            _raft->create_group(m::registry_group_descriptor(_group, _settings.voters));
+            // A member joining a running registry (task 14a) opens its
+            // replica as a learner, empty, and waits for the leader's
+            // snapshot; it never campaigns until it is promoted.
+            _raft->create_group(m::registry_group_descriptor(
+                _group, _settings.voters,
+                _settings.joining ? std::vector{_settings.node_id}
+                                  : std::vector<kythira::host_node_id>{}));
         }
         auto* node = _raft->group_node(_group);
         if (node == nullptr) {
             throw std::runtime_error("metal: the registry group did not open on this node");
         }
         _registry = std::make_unique<registry_type>(*node, _settings.propose_timeout);
+        _membership = std::make_unique<m::raft_membership<group_node_type>>(*node);
         if (!_settings.host_ca.empty()) {
             _checks = std::make_unique<m::checks_verifier>(_settings.host_ca);
         }
@@ -817,6 +850,7 @@ public:
             _api = std::make_unique<api_type>(
                 *_authorizer, this->registry(), _sealer.get(),
                 m::metal_api_config{.partition = _settings.partition, .region = _settings.region});
+            _api->set_membership(_membership.get());
             kythira::https::server_config hc;
             hc.bind_address = _settings.api_bind;
             hc.port = _settings.api_port;
@@ -1402,6 +1436,7 @@ private:
     std::uint64_t _group = 0;
     std::unique_ptr<raft_host> _raft;
     std::unique_ptr<registry_type> _registry;
+    std::unique_ptr<m::raft_membership<group_node_type>> _membership;
     std::unique_ptr<m::workflow_engine> _engine;
     std::unique_ptr<m::simulated_fleet> _fleet;
     std::unique_ptr<m::simulated_drivers> _drivers;
