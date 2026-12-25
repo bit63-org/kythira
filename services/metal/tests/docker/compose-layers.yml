@@ -1,0 +1,179 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The metal layers moving between co-located and independent placements,
+# in containers (.kiro/specs/metal-host-lifecycle/ task 14-2,
+# Requirements 14.4 and 15.3), driven by metal_lifecycle_scenario_test's
+# layer-migration case:
+#
+#   * metal-1..3: the host registry's members. Each always holds the data
+#     layer and serves the uplink over mutual TLS on 8472; whether it also
+#     runs the gateway and front end, the boot layer, or both, is read at
+#     every start from /pki/layers/<service>.env, which the scenario
+#     rewrites before it restarts a member.
+#   * fe-1: the gateway and front end apart from data (roles
+#     gateway,front_end), reaching the registry over the uplink. The data
+#     members list its key in KYTHIRA_METAL_FRONT_END_KEYS.
+#   * boot-1, boot-2: boot nodes apart (roles boot), bn-1 and bn-2, each
+#     driving its own hosts' power steps over the uplink. Started by the
+#     scenario only when the boot layer moves to them, so that a boot node
+#     never runs in two places at once.
+#   * client: an idle container with kythira-metal, from which the
+#     scenario makes every API call, so that no call depends on the
+#     container it is moving.
+#
+# The scenario makes a throwaway PKI on the host before `up` and mounts it
+# at /pki ($KYTHIRA_METAL_BOOT_PKI), with a certificate per service named
+# by its service name, the last-copy key and the layer files. It exports
+# fe-1's key fingerprint as $KYTHIRA_METAL_FRONT_END_KEYS.
+#
+# CLAUDE.md's container rules, as they apply here:
+#
+#   * **No static IPs.** Raft RPC, the API, the uplink URLs and the
+#     certificates' names are service names.
+#   * **No runtime named anywhere.** The scenario test drives this file
+#     through `container_runtime()` / `compose_prefix()`.
+#   * **No privileged or host networking, no capabilities.** The boot
+#     nodes run no dnsmasq here (compose-boot.yml covers it), so none needs
+#     NET_ADMIN.
+#
+# Nothing is published on the host. Each member keeps its Raft log in a
+# named volume, and each boot node its last copy in another.
+
+name: kythira-metal-layers-scenario
+
+x-env: &env
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7000"
+  KYTHIRA_NODE_DATA_DIR: /var/lib/metal
+  KYTHIRA_METAL_STATIC_KEYS_FILE: /etc/metal/keys
+  KYTHIRA_METAL_SIMULATED_HOSTS: "1"
+  KYTHIRA_METAL_UPLINK_TLS_CA: /pki/ca.pem
+  KYTHIRA_LOG_LEVEL: warning
+
+x-data-env: &data-env
+  <<: *env
+  KYTHIRA_NODE_PEERS: "1=metal-1:7000,2=metal-2:7000,3=metal-3:7000"
+  KYTHIRA_METAL_PEER_URLS: "1=http://metal-1:8470,2=http://metal-2:8470,3=http://metal-3:8470"
+  KYTHIRA_METAL_ROLES: gateway,front_end,data,boot
+  KYTHIRA_METAL_BOOT_NODE_ID: bn-1
+  KYTHIRA_METAL_WORKFLOW_INTERVAL_MS: "200"
+  KYTHIRA_METAL_UPLINK_PORT: "8472"
+  KYTHIRA_METAL_FRONT_END_KEYS: ${KYTHIRA_METAL_FRONT_END_KEYS:?the scenario exports fe-1's key}
+
+x-apart-env: &apart-env
+  <<: *env
+  KYTHIRA_METAL_UPLINK_URLS: "https://metal-1:8472,https://metal-2:8472,https://metal-3:8472"
+
+# The member's layers for this start: the scenario's file for the service,
+# when it has written one, over the environment above.
+x-layers: &layers
+  entrypoint:
+    - /bin/sh
+    - -c
+    - "set -a; f=/pki/layers/$$KYTHIRA_SERVICE.env; if [ -f $$f ]; then . $$f; fi; exec /usr/local/bin/metal_node"
+
+services:
+  metal-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    <<: *layers
+    environment:
+      <<: *data-env
+      KYTHIRA_SERVICE: metal-1
+      KYTHIRA_NODE_ID: "1"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-1.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-1-data:/var/lib/metal
+  metal-2:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    <<: *layers
+    environment:
+      <<: *data-env
+      KYTHIRA_SERVICE: metal-2
+      KYTHIRA_NODE_ID: "2"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-2.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-2.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-2-data:/var/lib/metal
+  metal-3:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    <<: *layers
+    environment:
+      <<: *data-env
+      KYTHIRA_SERVICE: metal-3
+      KYTHIRA_NODE_ID: "3"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/metal-3.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/metal-3.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - metal-3-data:/var/lib/metal
+  fe-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *apart-env
+      KYTHIRA_NODE_ID: "21"
+      KYTHIRA_METAL_ROLES: gateway,front_end
+      KYTHIRA_METAL_SIMULATED_HOSTS: "0"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/fe-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/fe-1.key
+    volumes:
+      - ./keys.txt:/etc/metal/keys:ro
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+  boot-1:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *apart-env
+      KYTHIRA_NODE_ID: "11"
+      KYTHIRA_METAL_ROLES: boot
+      KYTHIRA_METAL_BOOT_NODE_ID: bn-1
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/boot-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/boot-1.key
+      KYTHIRA_METAL_BOOT_CACHE_KEY_FILE: /pki/cache.key
+      KYTHIRA_METAL_BOOT_REFRESH_MS: "500"
+    volumes:
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - boot-1-data:/var/lib/metal
+  boot-2:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    environment:
+      <<: *apart-env
+      KYTHIRA_NODE_ID: "12"
+      KYTHIRA_METAL_ROLES: boot
+      KYTHIRA_METAL_BOOT_NODE_ID: bn-2
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/boot-2.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/boot-2.key
+      KYTHIRA_METAL_BOOT_CACHE_KEY_FILE: /pki/cache.key
+      KYTHIRA_METAL_BOOT_REFRESH_MS: "500"
+    volumes:
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+      - boot-2-data:/var/lib/metal
+  client:
+    image: kythira-metal-node:dev
+    networks: [metal_net]
+    entrypoint: ["/bin/sh", "-c", "exec sleep infinity"]
+    environment:
+      AWS_ACCESS_KEY_ID: METALSCENARIOKEY
+      AWS_SECRET_ACCESS_KEY: metal-scenario-secret
+
+networks:
+  metal_net: {}
+
+volumes:
+  metal-1-data: {}
+  metal-2-data: {}
+  metal-3-data: {}
+  boot-1-data: {}
+  boot-2-data: {}

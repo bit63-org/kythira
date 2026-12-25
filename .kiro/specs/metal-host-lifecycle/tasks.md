@@ -411,14 +411,15 @@ is one PR unless noted.
     longer changes an enrolled host's role (`metal_reprovision_test`)
   - _Requirements: 12.1-12.4_
 
-- [ ] 14. Layer migrations
+- [x] 14. Layer migrations
   - [x] 14-1. The gateway and front end apart from data: a registry link
     over the uplink (propose one command, read with the held index),
     served only to `KYTHIRA_METAL_FRONT_END_KEYS`; unit, fuzz and
     in-process module tests
-  - [ ] 14-2. Each layer co-located to independent and back under load in
+  - [x] 14-2. Each layer co-located to independent and back under load in
     Docker and rootless Podman, checking no lost acknowledged change and
     no repeated power action; boot node handover between two boot nodes
+    (`compose-layers.yml`, the scenario's layer-migration case)
   - _Requirements: 14.4, 15.3_
 
 - [ ] 14a. Seeding a new AZ or region from an existing AZ

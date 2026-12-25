@@ -266,6 +266,10 @@ BOOST_AUTO_TEST_CASE(plan_from_each_state) {
 
 BOOST_AUTO_TEST_CASE(a_host_goes_from_registered_to_service_and_back_out) {
     world w;
+    std::vector<std::string> acted;
+    w.fleet.on_power_action([&](std::uint64_t host, std::string_view action) {
+        acted.push_back(std::to_string(host) + " " + std::string(action));
+    });
     const auto id = w.add_host(1);
     BOOST_TEST(w.goal(id, m::host_goal::in_service).ok());
     BOOST_TEST_REQUIRE(w.until(w.in(id, in_service)), "stuck in " << w.host(id).state);
@@ -277,6 +281,10 @@ BOOST_AUTO_TEST_CASE(a_host_goes_from_registered_to_service_and_back_out) {
     // power on, then a cycle of the running host.
     BOOST_TEST(w.fleet.machine(id)->network_boots == 2U);
     BOOST_TEST(w.fleet.machine(id)->power_actions == 2U);
+    // Each is told to the fleet's observer, as the daemon logs it.
+    const auto tag = std::to_string(id);
+    const std::vector<std::string> told{tag + " power_on", tag + " power_cycle"};
+    BOOST_TEST(acted == told, boost::test_tools::per_element());
 
     // Reprovision: drained and booted again, new certificate.
     BOOST_TEST(w.goal(id, m::host_goal::reprovision).ok());
