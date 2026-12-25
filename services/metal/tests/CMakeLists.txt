@@ -218,6 +218,38 @@ else()
     message(STATUS "metal_swtpm_enrollment off (swtpm or tpm2-tools not found)")
 endif()
 
+# Task 6a, Requirements 3.1-3.4 and 4.2: the boot node's iPXE binary.
+# The embedded script and the URLs build.sh refuses, offline; and, where
+# QEMU and OVMF are, two builds of the same inputs giving the same bytes
+# and the binary network-booted in QEMU, chaining a boot node Kythira's
+# CA signed for and refusing one another CA did. That check fetches the
+# pinned iPXE commit unless KYTHIRA_METAL_IPXE_SRC names a checkout.
+set(_ipxe_build "${CMAKE_CURRENT_SOURCE_DIR}/../images/ipxe/build.sh")
+add_test(NAME metal_ipxe_script
+    COMMAND "${_ipxe_build}" --boot-url https://boot-1.az1.test:8480 --print-script)
+set_tests_properties(metal_ipxe_script PROPERTIES
+    PASS_REGULAR_EXPRESSION "chain --autofree https://boot-1\\.az1\\.test:8480/v1/boot\\?mac=\\$\\{net0/mac\\}")
+add_test(NAME metal_ipxe_refuses_a_path
+    COMMAND "${_ipxe_build}" --boot-url "https://boot-1.az1.test:8480/x" --print-script)
+add_test(NAME metal_ipxe_refuses_plain_http
+    COMMAND "${_ipxe_build}" --boot-url "http://boot-1.az1.test" --print-script)
+add_test(NAME metal_ipxe_refuses_expansions
+    COMMAND "${_ipxe_build}" --boot-url "https://\${ip}" --print-script)
+set_tests_properties(metal_ipxe_refuses_a_path metal_ipxe_refuses_plain_http
+    metal_ipxe_refuses_expansions PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(metal_ipxe_script metal_ipxe_refuses_a_path metal_ipxe_refuses_plain_http
+    metal_ipxe_refuses_expansions PROPERTIES LABELS "unit;metal;metal-module" TIMEOUT 30)
+find_program(KYTHIRA_METAL_QEMU qemu-system-x86_64)
+if(KYTHIRA_METAL_QEMU AND EXISTS /usr/share/OVMF/OVMF_CODE_4M.fd)
+    add_test(NAME metal_ipxe_boot
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/ipxe_boot_check.py"
+                "${_ipxe_build}")
+    set_tests_properties(metal_ipxe_boot PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 900 SKIP_RETURN_CODE 77)
+else()
+    message(STATUS "metal_ipxe_boot off (qemu-system-x86_64 or OVMF not found)")
+endif()
+
 kythira_scale_test_timeouts()
 
 # Task 4b: the module as whole in-process nodes over kythira_node's Beast

@@ -45,6 +45,15 @@ CA's private key in `KYTHIRA_METAL_HOST_CA_KEY` (and its issuers in
 `KYTHIRA_METAL_HOST_CA_CHAIN` when it is an intermediate), and issue host
 certificates with it; without the key they answer 501.
 
+The boot node's iPXE binary comes from `images/ipxe/build.sh --boot-url
+https://<boot node>:<port> --ca <CA> --out <dir>`: `snponly.efi` from a
+pinned iPXE commit, trusting only that CA, with a script that chains
+`/v1/boot?mac=` and otherwise exits to firmware (no shell, no Ctrl-B
+prompt, no TFTP after the first fetch). The same inputs give the same
+bytes; `--sign-key` and `--sign-cert` sign it for Secure Boot. Point
+`KYTHIRA_METAL_IPXE_BINARY` at it, and dnsmasq's TFTP root holds the same
+file (task 6a).
+
 ## What is here
 
 | Path | What | Task |
@@ -81,6 +90,7 @@ certificates with it; without the key they answer 501.
 | `include/kythira/metal/registry_link.hpp` | the gateway and front end apart from data: the registry link's propose and read calls a data member serves its listed front ends, and `remote_registry` over them | 14-1 |
 | `include/kythira/metal/supervised_child.hpp`, `dnsmasq_child.hpp` | the boot node's children: a supervised child (no shell, restarted with a growing delay, stopped with SIGTERM then SIGKILL, never outliving the boot node) and dnsmasq run from `dnsmasq_config`, restarted only when its configuration changes | 5b-2b |
 | `include/kythira/metal/s3_image_fetch.hpp` | the S3 image cache's fetch: a path-style GET signed with SigV4 as the boot node's S3 identity | 5b-2b |
+| `images/ipxe/build.sh`, `tests/tools/ipxe_boot_check.py` | the boot node's iPXE binary, built reproducibly from a pinned commit with Kythira's CA and the chain script; the check builds it twice and boots it in QEMU against a boot node of that CA and one of another | 6a |
 | `include/kythira/metal/boot_layer.hpp` | what each host boots by state, the measured provisioning file and its PCR 15, boot snapshots, the dnsmasq proxyDHCP configuration, the uplink and image store interfaces, and the boot surface without a transport (`boot_server`) | 5a |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
 | `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts; the boot uplink's mutual-TLS listener on data members; a boot node apart with no registry, its last copy and its boot surface; the boot node's dnsmasq and S3 image cache; its BMC drivers, with `bmc_https.hpp`, the Redfish HTTPS that accepts only the pinned certificate; the admin API apart over the registry link), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b, 5b-2a, 5b-2b, 10d, 14-1 |

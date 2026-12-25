@@ -254,8 +254,14 @@ is one PR unless noted.
   - _Requirements: 4.4, 4.5, 14.5, 15.2_
 
 - [ ] 6. iPXE build and discovery image
-  - iPXE `snponly.efi` with embedded CA and script, built reproducibly;
-    a signed discovery UKI that reports hardware and powers off
+  - [x] 6a. iPXE `snponly.efi` with embedded CA and script, built
+    reproducibly (`images/ipxe/build.sh`, pinned v2.0.0), optionally
+    signed with `sbsign`; checked by two builds giving the same bytes and
+    a QEMU/OVMF network boot that chains a boot node of Kythira's CA and
+    refuses another CA's (`metal_ipxe_boot`)
+  - [ ] 6b. A signed discovery UKI that reports hardware and powers off
+    (with the image pipeline of task 7, which follows hull's UKI build,
+    antikythera hull task 10)
   - _Requirements: 3.1-3.4, 4.2_
 
 - [ ] 7. Kythira host image
