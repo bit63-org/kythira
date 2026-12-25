@@ -10,8 +10,9 @@
 // confirmed by its link on another, and a notification published on any
 // node is delivered once; every layer apart (KYTHIRA_SNS_ROLES): a
 // gateway, an API node with no replica and a delivery node over three data
-// nodes; the data role moved to a node that joins and back (task 10); and
-// the settings a cluster refuses.
+// nodes; the publish log moved to a segment node and back in place and the
+// data role moved to a node that joins and back (task 10); and the settings
+// a cluster refuses.
 
 #define BOOST_TEST_MODULE sns_module_test
 #include <boost/test/unit_test.hpp>
@@ -787,6 +788,107 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     BOOST_TEST(api_node.metric("remote_commits") >= 6);
     BOOST_TEST(front.metric("gateway_calls") >= 7);
     BOOST_TEST(front.metric("gateway_failures") == 0);
+}
+
+BOOST_AUTO_TEST_CASE(the_publish_log_moves_to_a_segment_node_and_back_in_place) {
+    // Task 10, Requirement 11.2: the in-place store move. A data node's
+    // publish log goes from its own disk to a volume on a segment node
+    // while publishing goes on, without replacing the replica; a restart
+    // reopens it where the move put it; and it moves back the same way.
+    // Every notification reaches the subscriber once.
+    namespace ms = kythira::sns::membership;
+    temp_dir dir;
+    const auto raft = kythira::testing::free_port_block(2);
+    const auto api = kythira::testing::free_port_block(2);
+    const auto segment_nodes = "9=127.0.0.1:" + std::to_string(api + 1);
+    auto seg_env = base_env(dir, "9", static_cast<std::uint16_t>(raft + 1),
+                            static_cast<std::uint16_t>(api + 1));
+    seg_env["KYTHIRA_SNS_ROLES"] = "segments";
+    seg_env["SNS_SEGMENT_NODES"] = segment_nodes;
+    node segment_node(seg_env);
+
+    auto env =
+        base_env(dir, "1", static_cast<std::uint16_t>(raft), static_cast<std::uint16_t>(api));
+    env["SNS_SEGMENT_NODES"] = segment_nodes;
+    env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api);
+    auto n = std::make_unique<node>(env);
+    BOOST_TEST(n->metric("publish_log_on_volume") == 0);
+
+    subscriber hook;
+    auto r = n->call_until_ok("CreateTopic", {{"Name", "orders"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto arn = element(r.body(), "TopicArn");
+    r = n->call_until_ok("Subscribe",
+                         {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto confirmation = hook.wait(1);
+    BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+    r = n->open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+
+    std::vector<std::string> sent;
+    const auto publish = [&](const std::string& message) {
+        const auto out = n->call_until_ok("Publish", {{"TopicArn", arn}, {"Message", message}});
+        BOOST_TEST_REQUIRE(out.result_int() == 200U, out.body());
+        sent.push_back(message);
+    };
+    // Starts a move and publishes until it is done.
+    const auto move = [&](const std::string& body, std::string_view tag) {
+        const auto started = n->membership(ms::k_store_path, body);
+        BOOST_TEST_REQUIRE(started.result_int() == 202U, started.body());
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (int i = 0;; ++i) {
+            publish(std::string(tag) + " " + std::to_string(i));
+            const auto st = n->membership(ms::k_store_status_path);
+            BOOST_TEST_REQUIRE(st.result_int() == 200U, st.body());
+            const auto state = json::parse(st.body()).as_object().at("state").as_string();
+            BOOST_TEST_REQUIRE(state != "refused", st.body());
+            if (state == "done") {
+                break;
+            }
+            BOOST_TEST_REQUIRE((std::chrono::steady_clock::now() < end), st.body());
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    };
+    const auto delivered_once = [&] {
+        const auto got = hook.wait(sent.size() + 1);
+        std::vector<std::string> messages;
+        for (std::size_t i = 1; i < got.size(); ++i) {
+            messages.emplace_back(got[i].at("Message").as_string());
+        }
+        auto expected = sent;
+        std::sort(messages.begin(), messages.end());
+        std::sort(expected.begin(), expected.end());
+        BOOST_TEST(messages == expected, boost::test_tools::per_element());
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        publish("before " + std::to_string(i));
+    }
+    // A bad body is refused before anything starts.
+    BOOST_TEST(n->membership(ms::k_store_path, R"({"to":"elsewhere"})").result_int() == 400U);
+    move(R"({"to":"volume","segment_node":"9"})", "moving out");
+    BOOST_TEST(n->metric("publish_log_on_volume") == 1);
+    BOOST_TEST(segment_node.metric("segment_volumes") == 1);
+    publish("on the volume");
+    delivered_once();
+
+    // A restart reopens the volume the move chose, not the node's disk.
+    n.reset();
+    n = std::make_unique<node>(env);
+    BOOST_TEST(n->metric("publish_log_on_volume") == 1);
+    publish("after a restart");
+    delivered_once();
+
+    move(R"({"to":"local"})", "moving back");
+    BOOST_TEST(n->metric("publish_log_on_volume") == 0);
+    n.reset();
+    n = std::make_unique<node>(env);
+    BOOST_TEST(n->metric("publish_log_on_volume") == 0);
+    publish("home");
+    delivered_once();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_TEST(hook.wait(sent.size() + 1).size() == sent.size() + 1);
 }
 
 BOOST_AUTO_TEST_CASE(the_data_role_moves_to_a_joining_node_and_back) {

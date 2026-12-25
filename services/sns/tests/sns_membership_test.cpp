@@ -4,8 +4,8 @@
 // The data role's membership calls (`.kiro/specs/sns-compatible-
 // notifications/` task 10, Requirement 11.1): the evacuate and status
 // bodies and their refusals, random bytes answered without a throw, the
-// routes, the left marker's life, and that a membership call is signed
-// over its path and open to data nodes alone.
+// routes (the in-place store move's included), the left marker's life, and that a membership call
+// is signed over its path and open to data nodes alone.
 
 #define BOOST_TEST_MODULE sns_membership_test
 #include <boost/test/unit_test.hpp>
@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <string_view>
@@ -186,6 +187,16 @@ BOOST_AUTO_TEST_CASE(the_routes_reach_their_handlers) {
                 calls.emplace_back("release");
                 return ms::answer{409, "{}"};
             },
+        .store_move =
+            [&](const kythira::replica_migration::store_move_request& r) {
+                calls.push_back("store " + r._segment_node);
+                return ms::answer{202, "{}"};
+            },
+        .store_status =
+            [&] {
+                calls.emplace_back("store status");
+                return ms::answer{200, "{}"};
+            },
     };
     BOOST_TEST(ms::serve(h, ms::k_evacuate_path, R"({"node":"1","targets":["4"]})").status == 200U);
     BOOST_TEST(ms::serve(h, ms::k_evacuate_path, R"({"node":"1"})").status == 400U);
@@ -194,9 +205,15 @@ BOOST_AUTO_TEST_CASE(the_routes_reach_their_handlers) {
     BOOST_TEST(ms::serve(h, ms::k_cancel_path, R"({"fan_out":false})").status == 200U);
     BOOST_TEST(ms::serve(h, ms::k_cancel_path, R"({"fan_out":"no"})").status == 400U);
     BOOST_TEST(ms::serve(h, ms::k_release_path, "{}").status == 409U);
+    BOOST_TEST(ms::serve(h, ms::k_store_path, R"({"to":"volume","segment_node":"s1"})").status ==
+               202U);
+    BOOST_TEST(ms::serve(h, ms::k_store_path, R"({"to":"local","segment_node":"s1"})").status ==
+               400U);
+    BOOST_TEST(ms::serve(h, ms::k_store_status_path, "{}").status == 200U);
     BOOST_TEST(ms::serve(h, "/_kythira/sns/v1/membership/other", "{}").status == 404U);
-    BOOST_TEST((calls == std::vector<std::string>{"evacuate 1", "status", "cancel spread",
-                                                  "cancel here", "release"}));
+    BOOST_TEST(
+        (calls == std::vector<std::string>{"evacuate 1", "status", "cancel spread", "cancel here",
+                                           "release", "store s1", "store status"}));
 }
 
 BOOST_AUTO_TEST_CASE(the_left_marker_goes_from_released_to_left) {
@@ -208,7 +225,9 @@ BOOST_AUTO_TEST_CASE(the_left_marker_goes_from_released_to_left) {
     BOOST_TEST(ms::holds_replica(dir.path));
     ms::write_marker(dir.path, ms::k_marker_released);
     BOOST_TEST(ms::read_marker(dir.path).value_or("") == ms::k_marker_released);
+    std::ofstream(ms::store_record(dir.path)) << "record\n";
     ms::discard_replica(dir.path);
+    BOOST_TEST(!std::filesystem::exists(ms::store_record(dir.path)));
     BOOST_TEST(!ms::holds_replica(dir.path));
     BOOST_TEST(!std::filesystem::exists(dir.path / "segments"));
     BOOST_TEST(ms::read_marker(dir.path).value_or("") == ms::k_marker_left);

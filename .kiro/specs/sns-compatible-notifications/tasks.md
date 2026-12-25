@@ -417,9 +417,18 @@ first builds it to that design). Each task is one PR unless noted.
     marker. Drain for gateway, front end and delivery was already there
     (a clean stop releases the leases after the cursor commits; delivery
     also through the member list).
-    Still to do: segment moves (in-place store move), the per-path tests
-    under FIFO load with SQS subscribers, the whole-path test with a stop
-    and reversal midway, and the docker-chaos scenario.
+  - Part done (December 25, 2026): the in-place store move. A data
+    node's publish log moves between its disk and a volume on a segment
+    node through core's `movable_segment_store` (`.../membership/store`,
+    status at `.../store-status`); the record of where it is
+    (`store-assignment.json`) is saved under the fence, so a restart
+    reopens it there, and each move raises the volume's writer epoch.
+    `sns_module_test` moves a node's log onto a segment node and back under
+    publishing, restarting in between, with every notification delivered
+    once.
+    Still to do: the per-path tests under FIFO load with SQS subscribers,
+    the whole-path test with a stop and reversal midway, and the
+    docker-chaos scenario.
 
 - [ ] 11. Client suites in CI
   - CLI and SDKs with SNS to SQS fan-out on co-located and split layouts

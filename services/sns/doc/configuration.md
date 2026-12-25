@@ -284,6 +284,21 @@ A released node that runs the data role again, even one named in
 stale membership; the same move made the other way brings it back. A node
 that still holds a replica refuses to start without the data role.
 
+The publish log also moves on its own, without replacing the replica:
+`POST .../membership/store` on the data node with
+`{"to":"volume","segment_node":"s1"}` (a segment node of
+`SNS_SEGMENT_NODES`; left out, placement chooses) or `{"to":"local"}`, and
+an optional `"max_fence_bytes"`. It answers 202 and the move runs on the
+node: sealed segments and the written part of active ones are copied while
+publishing goes on, then store calls pause while the last few records are
+copied (the pause, in microseconds, is in the status), and the node
+switches over. `POST .../membership/store-status` answers `running`, `done`
+or `refused` with the reason; a refused move leaves the old store serving.
+The node records where its publish log is (`store-assignment.json` in its
+data directory), so a restart reopens it there whatever its roles say, and
+a volume's writer epoch rises with each move so an old writer is fenced
+out.
+
 The membership calls are internal routes: open to the data role, signed
 with `SNS_FORWARD_SECRET` like the others, but over the path and the body,
 so a signed call to one cannot be replayed on another.
