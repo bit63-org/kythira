@@ -21,9 +21,16 @@ name: Cancel stale runs
 # Triggers: every PR event that can make runs stale (a push, opening a
 # stacked PR, closing, a base change) so it acts within a minute, plus a
 # sweep every 15 minutes for whatever slips past (GitHub delays scheduled
-# runs under load, so this is a backstop, not the main path). It runs on
-# the self-hosted set: on the hosted queue it would wait hours behind the
-# very runs it exists to cancel.
+# runs under load, so this is a backstop, not the main path).
+#
+# It runs on a GitHub-hosted runner, never on bit63. The first version ran
+# on bit63 (through KYTHIRA_X64_RUNNER) on the theory that the hosted queue
+# was the long one, but bit63 is where the backlog builds: when it ran a
+# day behind in December 2026 every sweep waited behind the very runs it
+# exists to cancel and none finished from 12-24 16:36Z to 12-25. The
+# repository is public and the Team plan allows 60 hosted jobs at once
+# (doc/ci_runner_pools.md), so a hosted job starts in seconds, as
+# AntiKythera's copy does. The job needs only Python's standard library.
 
 on:
   pull_request:
@@ -43,32 +50,37 @@ permissions:
   contents: read
   pull-requests: read     # open PRs' heads and bases
 
-# Each sweep reads the whole queue, so a newer one supersedes an older one.
+# Each sweep reads the whole queue, so one at a time is enough. A sweep
+# that has started is left to finish (it takes seconds and is capped at
+# 10 minutes): with cancel-in-progress a burst of PR events cancelled each
+# sweep before it got through the queue, and while the job waited for a
+# runner every run in the group was replaced by the next before it
+# started. GitHub still keeps only the newest pending run in the group,
+# which is harmless here because any sweep covers the whole queue.
+#
+# The group is named for the hosted runner on purpose. A pull_request run
+# uses the workflow file on the PR's branch, so open PRs cut before this
+# change still queue the old bit63 job with cancel-in-progress. Sharing
+# their group would let those runs cancel a hosted sweep or hold it
+# pending behind a bit63 job that never starts.
 concurrency:
-  group: cancel-stale-runs
-  cancel-in-progress: true
+  group: cancel-stale-runs-hosted
+  cancel-in-progress: false
 
 jobs:
   cancel:
     name: Cancel stale runs
     # A fork PR's token is read-only and could cancel nothing.
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
-    runs-on: ${{ vars.KYTHIRA_X64_RUNNER || 'bit63' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Not self-hosted-baseline: that installs compilers and CLIs on a
-      # fresh ARC pod, minutes of work for a job that needs only Python's
-      # standard library and runs every few minutes.
-      - name: Python
-        run: |
-          command -v python3 >/dev/null || {
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq python3
-          }
+      # ubuntu-24.04 ships python3; the job needs only its standard
+      # library, so there is no setup step.
       - name: Decision logic passes its tests
         run: python3 scripts/tests/test_cancel_stale_runs.py
       - name: Cancel
