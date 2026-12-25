@@ -166,6 +166,7 @@ BOOST_AUTO_TEST_CASE(posts_the_body_with_sns_headers) {
     BOOST_TEST(head.find("user-agent: amazon simple notification service agent\r\n") !=
                std::string::npos);
     BOOST_TEST(head.find("x-amz-sns-message-type: notification\r\n") != std::string::npos);
+    BOOST_TEST(head.find("accept-encoding: gzip,deflate\r\n") != std::string::npos);
     BOOST_TEST(head.find("host: 127.0.0.1:" + std::to_string(server.port()) + "\r\n") !=
                std::string::npos);
     BOOST_TEST(seen._body == d._body);
