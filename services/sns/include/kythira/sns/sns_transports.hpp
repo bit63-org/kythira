@@ -161,6 +161,9 @@ public:
             }
         }
         extra.emplace_back("host", url->_host_header);
+        // What SNS's own HTTP client sends (evidence/deliveries/); the
+        // answer's body is never read, so its encoding does not matter.
+        extra.emplace_back("accept-encoding", "gzip,deflate");
         const auto res = client.request(url->_host_port, boost::beast::http::verb::post,
                                         url->_target, extra, d._body);
         return http_status_result(res ? static_cast<int>(res->_status) : 0);
