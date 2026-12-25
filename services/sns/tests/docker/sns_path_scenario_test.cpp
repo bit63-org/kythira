@@ -160,26 +160,32 @@ void release(int node) {
 /// Moves data node `node`'s publish log in place: to its disk ("local") or
 /// to a volume on segment node `segment_node`.
 ///
-/// Tried three times, as an evacuation is: the data node may never have
-/// dialled the segment node, and under rootless Podman aardvark-dns can
-/// answer no lookup for 40 s or more after one of a name that is gone
-/// (bounded_resolver.hpp), so the first attempt can spend its 30 s volume
-/// wait without resolving the name. A refused move changes nothing, the
-/// lookup goes on in the background, and the next attempt dials what it
-/// found.
+/// Tried again for up to two minutes: the data node may never have dialled
+/// the segment node, or the segment node was just restarted, and under
+/// rootless Podman aardvark-dns can answer no lookup for 40 s or more
+/// after one of a name that is gone (bounded_resolver.hpp). While the
+/// lookup runs, every volume call fails at once and the move is refused
+/// with "volume ... is unreachable"; three tries 5 s apart (15 s) were
+/// not enough once seg-3 had just been killed and started again. A
+/// refused move changes nothing, the lookup goes on in the background,
+/// and the next attempt dials what it found.
 void move_store(int node, const std::string& to, const std::string& segment_node = {}) {
     std::vector<std::string> args{"store", url(node), to};
     if (!segment_node.empty()) {
         args.push_back(segment_node);
     }
+    const auto deadline = std::chrono::steady_clock::now() + 120s;
     os::CmdResult r;
-    for (int i = 0; i < 3; ++i) {
+    while (true) {
         r = client(args);
         if (r.code == 0) {
             BOOST_TEST_MESSAGE(now() << " publish log of " << node << " moved to " << to);
             return;
         }
         BOOST_TEST_MESSAGE(now() << " moving " << node << "'s publish log: " << r.out);
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
         std::this_thread::sleep_for(5s);
     }
     BOOST_TEST_REQUIRE(r.code == 0, "moving " << node << "'s publish log: " << r.out);
