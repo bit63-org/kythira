@@ -1,0 +1,36 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The fan-out scenario (../README.md) through aws-sdk-java-v2's
+// synchronous SNS and SQS clients, at the evidence recordings' SDK version.
+
+plugins {
+    id 'application'
+}
+
+repositories {
+    // repo1 is the same Maven Central; the CI proxy rate-limits the other name less.
+    maven { url = 'https://repo1.maven.org/maven2' }
+}
+
+dependencies {
+    implementation platform('software.amazon.awssdk:bom:2.57.11')
+    implementation 'software.amazon.awssdk:sns'
+    implementation 'software.amazon.awssdk:sqs'
+    implementation 'software.amazon.awssdk:url-connection-client'
+    // The SNS notification is JSON; the SDK shades its own Jackson core,
+    // so the suite brings a parser of its own.
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.20.1'
+    runtimeOnly 'org.slf4j:slf4j-nop:2.0.17'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+application {
+    mainClass = 'kythira.suite.SnsSuite'
+    applicationName = 'sns-suite-java'
+}

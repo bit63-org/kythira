@@ -1,0 +1,8 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The suite's one static key, for SNS and the subscriber SQS node alike:
+# AWS's documentation example pair, which services/sqs/tests/clients/ uses
+# too.
+# access-key-id  secret  account  name  role
+AKIDEXAMPLE wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY 111122223333 suite admin

@@ -113,3 +113,8 @@ aliyun-cli-*.tgz
 
 # Gradle user home of the Kinesis module's containerised Java builds
 /.gradle-home/
+
+# What local runs of the client suites leave beside their sources: npm
+# installs and Gradle's per-project caches
+node_modules/
+.gradle/

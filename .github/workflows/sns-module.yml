@@ -27,7 +27,10 @@
 #   - the container job: the migration path (task 10, Requirement 11) as
 #     compose scenario under rootful Docker and rootless Podman (CLAUDE.md,
 #     "Container runtime compatibility"; Requirement 1.3), on this build's
-#     sns_node and sqs_node.
+#     sns_node and sqs_node;
+#   - the clients job: the client suites (task 11, Requirement 12.2), the
+#     AWS CLI and four SDKs fanning out through SNS to SQS, on one node
+#     and on the five layers apart.
 
 name: SNS Module
 
@@ -473,3 +476,83 @@ jobs:
       - name: Leftover containers
         if: always()
         run: ${{ matrix.runtime }} ps -a
+
+  clients:
+    # Task 11 (Requirement 12.2): real SNS and SQS clients run
+    # services/sns/tests/clients/README.md's fan-out scenario against the
+    # sns_node and sqs_node this run built, on one in-memory node and on
+    # the five layers apart. Every client is pinned: boto3 by the evidence
+    # requirements file, the AWS CLI by version, Go by go.sum, JavaScript
+    # by package-lock.json, Java by its Gradle build, which runs in the
+    # digest-pinned Gradle image the SQS and Kinesis modules use.
+    name: SNS client suites
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch sns_node and sqs_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sns-node
+          path: ${{ runner.temp }}/nodes
+
+      - name: Python clients
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r services/sns/tests/evidence/requirements.txt
+
+      - name: AWS CLI v2 (2.31.0, the evidence pin)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/awscli.zip" \
+            https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.31.0.zip
+          unzip -q "$RUNNER_TEMP/awscli.zip" -d "$RUNNER_TEMP/awscli-src"
+          "$RUNNER_TEMP/awscli-src/aws/install" -i "$RUNNER_TEMP/awscli" -b "$RUNNER_TEMP/awsbin"
+          "$RUNNER_TEMP/awsbin/aws" --version
+
+      - name: Java client
+        env:
+          GRADLE_IMAGE: gradle:8.14.3-jdk21@sha256:21bd311ed01360c189b8870c6b6e988199ff10f72d445d02fb39d3cff9da91d7
+        run: |
+          # One worker: Maven Central answers bursts of parallel downloads
+          # with 429s.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e GRADLE_USER_HOME=/work/.gradle-home \
+            -v "$PWD:/work" -w /work/services/sns/tests/clients/java \
+            "$GRADLE_IMAGE" gradle --no-daemon --max-workers=1 installDist
+
+      - name: Go and JavaScript clients
+        env:
+          GO_IMAGE: golang:1.24.7-bookworm@sha256:b8bae5bd9ba9b1f89b635c91c24cc75cea335a16fb5076310f38566fc674b1ec
+          NODE_IMAGE: node:22.21.1-bookworm-slim@sha256:25b3eb23a00590b7499f2a2ce939322727fcce1b15fdd69754fcd09536a3ae2c
+        run: |
+          # Built in pinned images, run on the runner: a static Go binary,
+          # and the lockfile's node_modules for the runner's Node.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e GOCACHE=/work/.go-cache -e GOMODCACHE=/work/.go-mod -e CGO_ENABLED=0 \
+            -v "$PWD:/work" -v "$RUNNER_TEMP:/out" -w /work/services/sns/tests/clients/go \
+            "$GO_IMAGE" go build -o /out/sns-suite-go .
+          docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/work/.npm-cache \
+            -v "$PWD:/work" -w /work/services/sns/tests/clients/js \
+            "$NODE_IMAGE" npm ci --no-audit --no-fund
+
+      - name: Run the client suites
+        env:
+          SNS_NODE: ${{ runner.temp }}/nodes/sns_node
+          SQS_NODE: ${{ runner.temp }}/nodes/sqs_node
+          SUITE_GO: ${{ runner.temp }}/sns-suite-go
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+          AWS_CLI: ${{ runner.temp }}/awsbin/aws
+        run: |
+          chmod +x "$SNS_NODE" "$SQS_NODE"
+          # The start script was built for the image's JDK 21; run it on
+          # the runner's.
+          export JAVA_HOME=$JAVA_HOME_21_X64
+          for layout in single split; do
+            echo "### $layout"
+            SNS_SUITE_LAYOUT=$layout services/sns/tests/clients/run_suite.sh
+          done
