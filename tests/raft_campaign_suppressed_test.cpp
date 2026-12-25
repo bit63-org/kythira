@@ -4,8 +4,9 @@
 // node::set_campaign_suppressed (.kiro/specs/khold-block-service/ task 10,
 // Requirement 9.3): a member whose state machine can no longer serve keeps
 // voting and replicating but never leads. A suppressed leader steps down at
-// once and another data member takes over; a suppressed follower never
-// campaigns, refuses TimeoutNow, and campaigns again once released.
+// once when the other data member holds every entry, and otherwise leads on
+// only to catch it up and hand over; a suppressed follower never campaigns,
+// refuses TimeoutNow, and campaigns again once released.
 #define BOOST_TEST_MODULE raft_campaign_suppressed_test
 #include <boost/test/unit_test.hpp>
 
@@ -52,6 +53,14 @@ BOOST_AUTO_TEST_CASE(a_suppressed_leader_steps_down_and_the_other_data_member_le
     BOOST_REQUIRE(submit(c, *l, 1));
     const auto old_id = l->get_node_id();
     const auto old_term = l->get_current_term();
+    // The write commits on the leader and the witness; let the other data
+    // member hold it too, or the leader must hand over first (the case
+    // below).
+    auto& other = *c.nodes[other_data(old_id) - 1];
+    BOOST_REQUIRE(wait_until([&] {
+        c.tick();
+        return other.last_log_index() >= l->last_log_index();
+    }));
 
     l->set_campaign_suppressed(true);
     BOOST_CHECK(l->campaign_suppressed());
@@ -69,6 +78,58 @@ BOOST_AUTO_TEST_CASE(a_suppressed_leader_steps_down_and_the_other_data_member_le
     BOOST_REQUIRE(submit(c, *nl, 2));
     c.run(500ms);
     BOOST_CHECK(!c.nodes[old_id - 1]->is_leader());
+}
+
+// The other data member misses a write that the leader and the witness
+// commit. The witness will not vote for it until it has that write, so a
+// leader that simply stepped down would leave nobody able to lead: it
+// leads on, refusing commands, until it has caught that member up and
+// handed leadership to it.
+BOOST_AUTO_TEST_CASE(a_suppressed_leader_hands_over_to_a_data_member_behind_it,
+                     *boost::unit_test::timeout(60)) {
+    cluster c{cluster::default_config()};
+    c.sim.set_multi_hop(false);  // a cut link is cut, not routed via the witness
+    auto* l = c.elect();
+    BOOST_REQUIRE(l != nullptr);
+    BOOST_REQUIRE(submit(c, *l, 1));
+    const auto old_id = l->get_node_id();
+    const auto behind_id = other_data(old_id);
+    // Slow timers on the member left behind, so it waits for the leader
+    // through the cut rather than campaigning in it. The cut outlasts the
+    // transport's retries of the write, so only a leader can bring it over.
+    c.tweak_node = [&](std::uint64_t id, kythira::raft_configuration& cfg) {
+        if (id == behind_id) {
+            cfg._election_timeout_min = 3000ms;
+            cfg._election_timeout_max = 3500ms;
+        }
+    };
+    c.restart(behind_id);
+    c.run(300ms);
+    BOOST_REQUIRE(c.leader() == l);
+
+    c.link(old_id, behind_id, false);
+    BOOST_REQUIRE(submit(c, *l, 2));
+    auto& behind = *c.nodes[behind_id - 1];
+    BOOST_REQUIRE_LT(behind.last_log_index(), l->last_log_index());
+    const auto needed = l->last_log_index();
+
+    l->set_campaign_suppressed(true);
+    BOOST_CHECK(l->is_leader());
+    BOOST_CHECK(!submit(c, *l, 3, 300ms));  // only handing over
+    c.run(2000ms);
+    BOOST_CHECK(l->is_leader());
+    BOOST_CHECK(c.leader() == l);
+
+    c.link(old_id, behind_id, true);
+    BOOST_REQUIRE(wait_until([&] {
+        c.tick();
+        return behind.is_leader();
+    }));
+    BOOST_CHECK_GE(behind.last_log_index(), needed);
+    BOOST_REQUIRE(submit(c, behind, 4));
+    c.run(500ms);
+    BOOST_CHECK(!c.nodes[old_id - 1]->is_leader());
+    BOOST_CHECK(behind.is_leader());
 }
 
 BOOST_AUTO_TEST_CASE(a_suppressed_follower_never_campaigns_until_released,
