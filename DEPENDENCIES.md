@@ -480,6 +480,23 @@ This document lists the dependencies required to build and use the network simul
   `build-and-test` vcpkg step in `.github/workflows/ci.yml`. With GCC, the
   default vcpkg tree links fine.
 
+### iPXE (GPL-2.0-or-later, with UEFI exceptions) — the metal boot node's network boot binary
+- **Status**: Optional build input, fetched by a script and never linked
+  into Kythira. Only needed to build `snponly.efi` for a metal boot node
+  (`KYTHIRA_METAL_IPXE_BINARY`); the C++ build never touches it.
+- **Version**: v2.0.0, pinned by commit
+  (`12798ec29aa8a64d8675c4378b99f5fe28447afb`) in
+  [`services/metal/images/ipxe/build.sh`](services/metal/images/ipxe/build.sh),
+  which fetches it from https://github.com/ipxe/ipxe unless `--src` names
+  a checkout. Bump it there deliberately: the binary's digest changes.
+- **Host tools**: `gcc`, `make`, `perl`, `liblzma-dev`, `git`, `openssl`;
+  `sbsigntool` to sign for Secure Boot. The QEMU boot check
+  (`metal_ipxe_boot`) also needs `qemu-system-x86` and `ovmf`, and is off
+  without them.
+  ```bash
+  sudo apt install build-essential liblzma-dev sbsigntool qemu-system-x86 ovmf
+  ```
+
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every
   dependency above. Only needed to run `menuconfig`/`guiconfig`/`savedefconfig`

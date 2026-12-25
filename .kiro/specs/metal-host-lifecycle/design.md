@@ -183,6 +183,20 @@ a script that fetches `https://<boot>/v1/boot?mac=${net0/mac}`. From
 there everything is HTTPS. UEFI HTTP Boot clients get the same URL from
 the proxyDHCP answer and skip TFTP.
 
+As built (task 6a, `images/ipxe/build.sh`): one binary per boot node,
+since dnsmasq's proxyDHCP ignores iPXE's own DHCP request (so iPXE never
+learns the boot node from it) and the URL is baked in. iPXE is pinned by
+commit; `TRUST` replaces its roots with Kythira's CA and `CERT` embeds the
+CA certificate, which iPXE needs when the boot node sends only its own
+certificate. The local configuration drops TFTP, the shell, the Ctrl-B
+prompt and every command the script does not use, so a failure can only
+exit to firmware. The build pins the three things that otherwise vary
+(timestamp, git suffix, and the build id iPXE takes from a checksum of
+its objects, which embed build paths), so the boot node can publish the
+binary's digest. It is unsigned unless `--sign-key` is given: a host with
+Secure Boot on needs it signed with a key its db holds, the same one the
+images are signed with.
+
 ### Per-host settings in a measured provisioning file
 
 The image is the same for every host of a role; the host's identity is
