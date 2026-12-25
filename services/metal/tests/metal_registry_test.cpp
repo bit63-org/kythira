@@ -196,7 +196,7 @@ auto spec_allows(m::host_state from, m::host_state to, m::host_state failed_from
         {enrolling, checking},    {checking, ready},      {ready, in_service},
         {in_service, cordoned},   {cordoned, in_service}, {cordoned, draining},
         {draining, drained},      {drained, booting},     {drained, wiping},
-        {wiping, retired},        {lost, retired},
+        {wiping, retired},        {wiping, booting},      {lost, retired},
     };
     static const std::set<m::host_state> after_enrolling = {checking, ready,   in_service, cordoned,
                                                             draining, drained, wiping};
@@ -234,8 +234,8 @@ BOOST_AUTO_TEST_CASE(the_table_is_requirement_1_3) {
             allowed += a ? 1 : 0;
         }
     }
-    // 14 edges, 12 states into failed, 7 into lost.
-    BOOST_TEST(allowed == 14U + 12U + 7U);
+    // 15 edges, 12 states into failed, 7 into lost.
+    BOOST_TEST(allowed == 15U + 12U + 7U);
 }
 
 BOOST_AUTO_TEST_CASE(every_transition_applies_from_every_state_iff_allowed) {
@@ -249,7 +249,10 @@ BOOST_AUTO_TEST_CASE(every_transition_applies_from_every_state_iff_allowed) {
                 harness h = base;
                 const auto events = h.sm.host(id)->events.size();
                 const auto r = h.move(id, from, to);
-                const bool want = m::allowed_transition(from, to, ff);
+                // `wiping -> booting` is a role change's (task 13): the
+                // registry takes it only with one staged, tested apart.
+                const bool role_change_boot = from == wiping && to == booting;
+                const bool want = m::allowed_transition(from, to, ff) && !role_change_boot;
                 BOOST_TEST(r.ok() == want, r.detail);
                 const auto* rec = h.sm.host(id);
                 if (want) {
@@ -264,7 +267,9 @@ BOOST_AUTO_TEST_CASE(every_transition_applies_from_every_state_iff_allowed) {
                     BOOST_TEST(!again.ok());
                     BOOST_TEST(h.sm.host(id)->events.size() == events + 1);
                 } else {
-                    BOOST_TEST(r.status == m::registry_status::transition_not_allowed);
+                    BOOST_TEST(r.status == (role_change_boot
+                                                ? m::registry_status::wrong_state
+                                                : m::registry_status::transition_not_allowed));
                     BOOST_TEST(rec->state == from);
                     // A refusal changes nothing but the clock.
                     harness unchanged = base;
@@ -461,19 +466,31 @@ BOOST_AUTO_TEST_CASE(updates_follow_the_state_and_keep_credentials_out_of_histor
     ident.identity = identity_of(6);
     BOOST_TEST((h.run(ident).status == m::registry_status::wrong_state));
 
-    // A role change waits for drained.
+    // After enrollment a role change is never an update, not even while
+    // drained: it is the reprovision goal's, which wipes the drives first
+    // (task 13).
     m::update_host_command role{.host_id = id};
     role.placement = m::host_placement{.cls = m::host_class::storage,
                                        .role = m::host_role::s3_storage,
                                        .kind = m::host_kind::linux_host};
     BOOST_TEST((h.run(role).status == m::registry_status::wrong_state));
     h.walk(id, {checking, ready, in_service, cordoned, draining, drained});
-    r = h.run(role);
+    BOOST_TEST((h.run(role).status == m::registry_status::wrong_state));
+    r = h.run(m::set_goal_command{.host_id = id,
+                                  .goal = m::host_goal::reprovision,
+                                  .role = m::role_change{.role = m::host_role::s3_storage,
+                                                         .kind = m::host_kind::linux_host,
+                                                         .image_id = 0,
+                                                         .layout = {}}});
     BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    BOOST_TEST((h.sm.host(id)->role == m::host_role::khold));
+    h.walk(id, {wiping, booting});
     BOOST_TEST((h.sm.host(id)->role == m::host_role::s3_storage));
+    BOOST_TEST(!h.sm.host(id)->pending_role.has_value());
 
     // Retired hosts do not change.
-    h.walk(id, {wiping, retired});
+    h.walk(id,
+           {enrolling, checking, ready, in_service, cordoned, draining, drained, wiping, retired});
     m::update_host_command late{.host_id = id};
     late.boot_node = "";
     BOOST_TEST((h.run(late).status == m::registry_status::wrong_state));
@@ -808,21 +825,26 @@ BOOST_AUTO_TEST_CASE(service_layouts_follow_their_rules) {
     u.layout = layout;
     BOOST_TEST_REQUIRE(h.run(u).ok());
     BOOST_TEST((h.sm.host(id)->goal == m::host_goal::none));
-    // A role change away from vm_host must drop the layout too; the staged
-    // layout is what is judged against the new role.
-    m::update_host_command role{.host_id = id};
-    role.placement = m::host_placement{
-        .cls = storage, .role = m::host_role::khold, .kind = m::host_kind::linux_host};
+    // A role change away from vm_host (task 13) carries no layout: one is
+    // judged against the new role and refused. The role change's layout
+    // replaces the staged one, and no other may be staged beside it.
+    m::role_change away{.role = m::host_role::khold,
+                        .kind = m::host_kind::linux_host,
+                        .image_id = 0,
+                        .layout = layout};
+    m::set_goal_command role{.host_id = id, .goal = m::host_goal::reprovision, .role = away};
     BOOST_TEST((h.run(role).status == m::registry_status::invalid_parameter));
-    role.layout = m::service_layout{};
+    role.role->layout = {};
     BOOST_TEST_REQUIRE(h.run(role).ok());
     BOOST_TEST((h.sm.host(id)->layout == khold_only));
     BOOST_TEST(h.sm.host(id)->next_layout().empty());
-    // The next boot applies it, and the event says so.
-    h.walk(id, {booting});
+    BOOST_TEST((h.run(u).status == m::registry_status::wrong_state));
+    // The boot after the wipe applies it, and the event says so.
+    h.walk(id, {wiping, booting});
     BOOST_TEST(h.sm.host(id)->layout.empty());
     BOOST_TEST(!h.sm.host(id)->pending_layout.has_value());
-    BOOST_TEST(h.sm.host(id)->events.back().detail.ends_with("applied layout none"));
+    BOOST_TEST((h.sm.host(id)->role == m::host_role::khold));
+    BOOST_TEST(h.sm.host(id)->events.back().detail.ends_with("applied role khold/linux, image 0"));
 
     sm_type restored;
     restored.restore_from_snapshot(h.sm.get_state(), h.index);
@@ -865,8 +887,9 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // layout: the current snapshot ends with the host's empty rack (4),
     // empty layout (5), drain options (9), no staged layout or topology
     // (10), no self-check report (1), no storage link override (4), no
-    // revoked serials, wipe token or wipe report (9) and five empty
-    // counts (20), all zero bytes. Version 7 has no revocations or wipe,
+    // revoked serials, wipe token or wipe report (9), no role change (1)
+    // and five empty counts (20), all zero bytes. Version 8 has no role
+    // change, version 7 no revocations or wipe,
     // version 6 no override,
     // version 5 no report, version 4 no staged layout or topology,
     // version 3 no drain options, version 2 no layout, and version 1
@@ -874,25 +897,25 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v8 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v8.size() > 62U);
+    const auto v9 = h.sm.get_state();
+    BOOST_TEST_REQUIRE(v9.size() > 63U);
     BOOST_TEST_REQUIRE(
-        std::all_of(v8.end() - 62, v8.end(), [](std::byte b) { return b == std::byte{0}; }));
+        std::all_of(v9.end() - 63, v9.end(), [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v8.begin(), v8.end() - 62);
+        std::vector<std::byte> out(v9.begin(), v9.end() - 63);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
-    for (const auto& old_bytes :
-         {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53)}) {
+    for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48),
+                                  older(6, 49), older(7, 53), older(8, 62)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v8));
+        BOOST_TEST((old.get_state() == v9));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{9};
+    v1[0] = std::byte{10};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1184,6 +1207,25 @@ public:
         if (roll < 80) {
             return transition(h);
         }
+        if (roll < 93 && h.cls == m::host_class::storage && h.role == m::host_role::vm_host &&
+            (h.state == in_service || h.state == cordoned) && pick(3) == 0) {
+            // A layout change after enrollment (task 19), staged for the
+            // next boot.
+            m::update_host_command u{.host_id = id};
+            u.layout = random_layout();
+            return u;
+        }
+        if (roll < 93 && (h.state == draining || h.state == drained) && pick(3) == 0) {
+            // A role change (task 13): staged with the goal, it takes the
+            // host through wiping and boots it from there.
+            const auto role =
+                h.role == m::host_role::khold ? m::host_role::s3_storage : m::host_role::khold;
+            return m::set_goal_command{
+                .host_id = id,
+                .goal = m::host_goal::reprovision,
+                .role = m::role_change{
+                    .role = role, .kind = m::host_kind::linux_host, .image_id = 0, .layout = {}}};
+        }
         if (roll < 84) {
             m::update_host_command u{.host_id = id};
             if (pick(2) == 0) {
@@ -1273,6 +1315,10 @@ private:
             to = static_cast<m::host_state>(1 + pick(m::last_host_state));  // anything
         } else if (r < 13 && h.state != failed) {
             to = failed;
+        } else if (h.state == wiping && h.pending_role && pick(2) == 0) {
+            to = booting;  // the role change's boot
+        } else if (h.state == drained && pick(8) == 0) {
+            to = lost;  // rare on a walk, so taken on purpose
         } else if (h.state == drained && pick(2) == 0) {
             // Toward retirement as often as back to booting, so the wipe
             // path is walked as much as reprovisioning.
@@ -1483,6 +1529,9 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
                         BOOST_TEST_REQUIRE(std::equal(old.begin(), old.end(), h.events.begin()),
                                            "host " << id << " history was rewritten");
                         old = h.events;
+                        // A staged layout seen at any point, not only at
+                        // the end, which a walk rarely leaves one in.
+                        staged_total += h.pending_layout ? 1 : 0;
                     }
                 }
             }

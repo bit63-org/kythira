@@ -53,7 +53,15 @@
 /// A layout change on a host in service (`relayout`, task 19) takes the
 /// reprovision path: cordon, drain (only the service VMs the change takes
 /// from; the others and EC2 are asked to tolerate the reboot), sanitize
-/// the released drives in `drained`, then boot into the staged layout. The boot layer (task 5)
+/// the released drives in `drained`, then boot into the staged layout.
+///
+/// `ReprovisionHost` (task 13, Requirement 12) takes the same path. With
+/// the role kept it upgrades the image and keeps the data drives: EC2
+/// drains, and khold and S3 (bare metal or in a service VM) are asked
+/// `absence`, refusing the reboot when they cannot do without the host.
+/// With a new role every owning service drains, the host goes through
+/// `wiping` (revoked first, as for a retirement), and boots its new role
+/// from there, keeping its id and identity. The boot layer (task 5)
 /// moves a host from `registered` to `discovered` on its discovery report, and enrollment (task 8)
 /// from `booting` to `enrolling` to `checking`.
 
@@ -229,6 +237,12 @@ struct workflow_config {
         case draining:
             return done ? std::optional(move(drained)) : step(step_kind::drain);
         case drained:
+            if (rebooting && h.pending_role) {
+                // A role change wipes the data drives before the new role
+                // boots (task 13, Requirement 12.2): the same wipe as a
+                // retirement, revoking the certificate first.
+                return move(wiping);
+            }
             if (rebooting) {
                 // Drives a staged layout takes from a service VM are
                 // sanitized before the boot that hands them on (task 19,
@@ -245,7 +259,10 @@ struct workflow_config {
             }
             return std::nullopt;
         case wiping:
-            return done ? std::optional(move(retired)) : step(step_kind::wipe);
+            if (!done) {
+                return step(step_kind::wipe);
+            }
+            return move(h.pending_role ? booting : retired);
         default:
             return std::nullopt;
     }
