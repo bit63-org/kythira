@@ -49,7 +49,10 @@ Enrollment reaches it the same way (`POST /v1/enroll/begin` and
 `/kythira-metal/v1/boot/enroll/*`). Data members serve it only with that
 CA's private key in `KYTHIRA_METAL_HOST_CA_KEY` (and its issuers in
 `KYTHIRA_METAL_HOST_CA_CHAIN` when it is an intermediate), and issue host
-certificates with it; without the key they answer 501.
+certificates with it; without the key they answer 501. An enrolled host
+renews on the data members' uplink listener
+(`/kythira-metal/v1/host/renew/*`) with its current certificate, so
+`KYTHIRA_METAL_UPLINK_TLS_CA` must also hold the hosts' CA.
 
 The boot node's iPXE binary comes from `images/ipxe/build.sh --boot-url
 https://<boot node>:<port> --ca <CA> --out <dir>`: `snponly.efi` from a
@@ -88,7 +91,7 @@ file (task 6a).
 | `include/kythira/metal/enrollment_issuer.hpp` | signs the host's CSR with core's CA, naming the host (and the antikythera server), or an S3 service VM's naming the host and the service | 8, 19b |
 | `include/kythira/metal/service_vm_enrollment.hpp` | when an S3 service VM may enroll (after its host, in this boot) and its PCR policy from the host's record | 19b |
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
-| `include/kythira/metal/enrollment_service.hpp` | the data layer answering enrollment and renewal from the registry: the policy from the host's image, pinned PCRs and provisioning file, the committed session, the CA, and the host's move to `checking`, `failed` or `cordoned`; `make_enrollment_handler`, which the boot surface and the uplink serve | 8b-1, 8b-2 |
+| `include/kythira/metal/enrollment_service.hpp` | the data layer answering enrollment and renewal from the registry: the policy from the host's image, pinned PCRs and provisioning file, the committed session, the CA, and the host's move to `checking`, `failed` or `cordoned`; `make_enrollment_handler`, which the boot surface and the uplink serve; `serve_host_renewal` on the uplink listener | 8b-1, 8b-2, 8b-3 |
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |

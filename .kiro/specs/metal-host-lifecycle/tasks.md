@@ -314,10 +314,14 @@ is one PR unless noted.
     `KYTHIRA_METAL_HOST_CA` with `KYTHIRA_METAL_HOST_CA_KEY` (and
     `_CHAIN` for an intermediate), 501 without a key
     (`metal_enrollment_service_test`)
-  - [ ] 8b-3. Renewal over mutual TLS on the data members' uplink
-    listener, the caller named by its certificate's URI and serial; the
-    simulated hosts enrolling and renewing through it with simulated
-    TPMs, in the module and container tests
+  - [x] 8b-3. Renewal over mutual TLS on the data members' uplink
+    listener (`POST /kythira-metal/v1/host/renew/begin` and `/finish`,
+    `serve_host_renewal`), the caller the one
+    `urn:kythira:metal:host:<id>` its verified certificate names, under
+    the serial on its record; the listener's client bundle
+    (`KYTHIRA_METAL_UPLINK_TLS_CA`) must then hold the hosts' CA too
+  - [ ] 8b-4. The simulated hosts enrolling and renewing through the
+    daemon with simulated TPMs, in the module and container tests
   - _Requirements: 6.1, 6.4, 6.6, 9.2_
 
 - [x] 9. Checks before service

@@ -57,6 +57,9 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +71,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace kythira::metal {
 
@@ -235,6 +239,27 @@ struct renewal_caller {
     std::uint64_t host_id = 0;
     std::string serial_hex;
 };
+
+/// Whether two certificate serials in hex are the same number: the
+/// registry records `certificate_serial::to_hex` (whole octets) and a TLS
+/// listener reports the serial without leading zeros.
+[[nodiscard]] inline auto same_serial(std::string_view a, std::string_view b) -> bool {
+    const auto trim = [](std::string_view s) {
+        while (s.size() > 1 && s.front() == '0') {
+            s.remove_prefix(1);
+        }
+        return s;
+    };
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    a = trim(a);
+    b = trim(b);
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) ==
+                      std::tolower(static_cast<unsigned char>(y));
+           });
+}
 
 namespace detail {
 
@@ -455,7 +480,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
         return detail::refuse(404, "unknown_host", "no such host");
     }
     const auto& h = v->host;
-    if (h.certificate_serial.empty() || h.certificate_serial != caller.serial_hex) {
+    if (!same_serial(h.certificate_serial, caller.serial_hex)) {
         return detail::refuse(403, "not_allowed",
                               "the certificate presented is not the host's current one");
     }
@@ -511,7 +536,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
         return detail::refuse(404, "unknown_host", "no such host");
     }
     const auto& h = v->host;
-    if (h.certificate_serial.empty() || h.certificate_serial != caller.serial_hex) {
+    if (!same_serial(h.certificate_serial, caller.serial_hex)) {
         return detail::refuse(403, "not_allowed",
                               "the certificate presented is not the host's current one");
     }
@@ -562,6 +587,68 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     return {.status = 200,
             .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
                                              issued->not_after)};
+}
+
+/// Where an enrolled host renews: the data members' uplink listener, over
+/// mutual TLS with its current certificate (task 8b-3).
+inline constexpr std::string_view host_renew_begin_path = "/kythira-metal/v1/host/renew/begin";
+inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/host/renew/finish";
+
+/// The host a mutual-TLS client certificate names: exactly one
+/// `urn:kythira:metal:host:<id>` URI SAN (a service VM's
+/// `...:service:<name>` is not a host), with its serial. Nothing for any
+/// other certificate.
+[[nodiscard]] inline auto renewal_caller_from(const std::vector<std::string>& uri_sans,
+                                              std::string_view serial_hex)
+    -> std::optional<renewal_caller> {
+    std::optional<renewal_caller> out;
+    for (const auto& uri : uri_sans) {
+        if (!uri.starts_with(host_uri_prefix)) {
+            continue;
+        }
+        const std::string_view digits = std::string_view(uri).substr(host_uri_prefix.size());
+        std::uint64_t id = 0;
+        const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
+        if (ec != std::errc{} || end != digits.data() + digits.size() || id == 0 ||
+            digits.front() == '0') {
+            continue;  // a service VM's, or not a host id
+        }
+        if (out) {
+            return std::nullopt;  // two hosts: neither
+        }
+        out = renewal_caller{.host_id = id, .serial_hex = std::string(serial_hex)};
+    }
+    if (out && serial_hex.empty()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+/// Serves a renewal call on the uplink listener from a client whose
+/// verified certificate carries `uri_sans` and `serial_hex`; nothing when
+/// `path` is not one. A certificate naming no host is refused (403).
+[[nodiscard]] inline auto serve_host_renewal(
+    registry_access& registry, const host_certificate_issuer& issuer, std::string_view method,
+    std::string_view path, std::string_view body, const std::vector<std::string>& uri_sans,
+    std::string_view serial_hex, std::int64_t now_ms) -> std::optional<enrollment_answer> {
+    if (path != host_renew_begin_path && path != host_renew_finish_path) {
+        return std::nullopt;
+    }
+    if (method != "POST") {
+        return detail::refuse(405, "bad_request", "use POST");
+    }
+    if (body.size() > max_enrollment_body) {
+        return detail::refuse(413, "bad_request", "the request is larger than 64 KiB");
+    }
+    const auto caller = renewal_caller_from(uri_sans, serial_hex);
+    if (!caller) {
+        return detail::refuse(403, "not_allowed",
+                              "renewal needs the host's own certificate (one "
+                              "urn:kythira:metal:host:<id> name)");
+    }
+    return path == host_renew_begin_path
+               ? accept_renew_begin(registry, body, *caller, now_ms)
+               : accept_renew_finish(registry, issuer, body, *caller, now_ms);
 }
 
 /// The data layer's enrollment handler for the boot surface beside it
