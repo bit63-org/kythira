@@ -702,6 +702,7 @@ public:
             {"dropped", static_cast<double>(t._dropped), {}},
             {"leases_acquired", static_cast<double>(t._leases_acquired), {}},
             {"leases_lost", static_cast<double>(t._leases_lost), {}},
+            {"commits_held", static_cast<double>(t._commits_held), {}},
             {"delivery_latency_samples", static_cast<double>(t._latency_samples), {}},
         };
         if (_membership) {

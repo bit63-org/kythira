@@ -500,6 +500,9 @@ struct delivery_stats {
     /// Messages whose key could not be had; tried again next pass.
     std::uint64_t _unavailable = 0;
     std::uint64_t _commits = 0;
+    /// Passes that delivered nothing because an earlier commit still had
+    /// no answer.
+    std::uint64_t _commits_held = 0;
     std::uint64_t _leases_acquired = 0;
     std::uint64_t _leases_lost = 0;
     /// Trims that dropped at least one sealed segment.
@@ -526,6 +529,7 @@ struct delivery_stats {
         _commits += o._commits;
         _leases_acquired += o._leases_acquired;
         _leases_lost += o._leases_lost;
+        _commits_held += o._commits_held;
         _latency_ms_sum += o._latency_ms_sum;
         _latency_samples += o._latency_samples;
         return *this;
@@ -575,6 +579,14 @@ public:
     /// takes the partitions without waiting for them to expire. Everything
     /// delivered was committed by the pass that delivered it.
     auto release_all() -> void {
+        // What went unanswered goes in first, or the next owner delivers
+        // it again.
+        for (const auto& [dp, c] : _unsent) {
+            if (const auto h = _held.find(dp); h != _held.end() && h->second == c._token) {
+                static_cast<void>(_state.submit(c));
+            }
+        }
+        _unsent.clear();
         for (const auto& [dp, l] : _held) {
             static_cast<void>(_state.submit(
                 release_lease_command{._partition = dp, ._owner = _config._owner, ._token = l}));
@@ -681,6 +693,9 @@ private:
                  delivery_stats& stats) -> void {
         commit_delivery_command c{
             ._partition = dp, ._owner = _config._owner, ._token = _held.at(dp)};
+        if (!resubmit(dp, c._token, stats)) {
+            return;
+        }
         trim(t, dp, now, stats);
         const auto last = _state.last_seq(t._id, dp._partition);
         std::vector<sub_view> subs;
@@ -740,9 +755,16 @@ private:
                 if (r && r->_status == apply_status::lease_lost) {
                     ++stats._leases_lost;
                     _held.erase(dp);
+                } else if (!r) {
+                    // No answer (the group is electing, or its leader is
+                    // still applying): what this pass delivered is kept and
+                    // committed first next time, rather than delivered
+                    // again on every pass until the group answers.
+                    _unsent.insert_or_assign(dp, std::move(c));
                 }
-                // Not committed: the cursors stay, and the next pass
-                // delivers these messages again (at least once).
+                // Not committed: the cursors stay. Another worker that
+                // takes the partition delivers these messages again (at
+                // least once).
                 return;
             }
         }
@@ -764,6 +786,38 @@ private:
                 return;
             }
         }
+    }
+
+    /// A commit this worker made under the lease it still holds and that
+    /// went unanswered, tried again before anything is delivered: true when
+    /// there is none or it went through, so the pass goes on. While the
+    /// group does not answer, nothing is delivered again. A commit the
+    /// group refused (a subscription gone meanwhile) or fenced is dropped,
+    /// and the next pass delivers from the committed cursors as usual.
+    auto resubmit(const delivery_partition& dp, std::uint64_t token, delivery_stats& stats)
+        -> bool {
+        const auto it = _unsent.find(dp);
+        if (it == _unsent.end()) {
+            return true;
+        }
+        if (it->second._token != token) {
+            _unsent.erase(it);
+            return true;
+        }
+        const auto r = _state.submit(it->second);
+        if (!r) {
+            ++stats._commits_held;
+            return false;
+        }
+        _unsent.erase(it);
+        if (r->_status == apply_status::ok) {
+            ++stats._commits;
+        } else if (r->_status == apply_status::lease_lost) {
+            ++stats._leases_lost;
+            _held.erase(dp);
+            return false;
+        }
+        return true;
     }
 
     // ---- archive and replay (task 8) ----------------------------------------
@@ -1102,6 +1156,8 @@ private:
     delivery_config _config;
     /// Partition -> lease token.
     std::map<delivery_partition, std::uint64_t> _held;
+    /// Commits that went unanswered, by partition (resubmit).
+    std::map<delivery_partition, commit_delivery_command> _unsent;
     std::map<delivery_partition, std::int64_t> _renew_at;
     /// Per held partition, how far behind its last pass found it.
     std::map<delivery_partition, std::uint64_t> _backlog;
