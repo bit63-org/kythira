@@ -5,6 +5,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 25, 2026)
 
+- **The metal data layer answers TPM enrollment and renewal.** Begin
+  builds a booted host's PCR policy from the registry (its image's
+  PCR 11, its pinned firmware PCRs, the provisioning file served this
+  boot), commits the credential session and answers the challenge;
+  finish checks the evidence against that session, has the CA sign and
+  moves the host to `checking` with the serial, the firmware PCRs and
+  the attestation key, which the record now keeps for renewals. A quote
+  of an unexpected boot fails the host with every mismatched PCR named,
+  and at renewal cordons a host in service (registry snapshot v10;
+  metal-host-lifecycle task 8b-1; served on the wire in 8b-2).
 - **The metal admin API can run apart from the data layer.** A node with
   roles `gateway,front_end` and no `data` dials the data members' uplink
   with its own certificate and proposes and reads the registry over it,

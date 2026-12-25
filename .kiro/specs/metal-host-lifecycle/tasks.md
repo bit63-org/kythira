@@ -283,6 +283,31 @@ is one PR unless noted.
     mutation tests like the other modules'.
   - _Requirements: 6.1-6.6, 9.1-9.2, 16.2_
 
+- [ ] 8b. Enrollment served
+  - Task 8 built the checks; nothing answered them: the simulated hosts
+    moved themselves through `enrolling`, and the registry kept no
+    attestation key or session. Task 14a (every host renewing against the
+    region's own CA) and task 15 (a QEMU host enrolling) need it served
+  - [x] 8b-1. The data layer's side (`enrollment_service.hpp`): begin
+    takes a `booting` host to `enrolling`, builds its policy from the
+    registry (PCR 11 from its image, its pinned firmware PCRs, PCR 15
+    from the provisioning file served this boot) and commits the session
+    (`begin_enrollment_command`, registry snapshot v10) before answering;
+    finish checks the evidence against the committed session, has the CA
+    sign and moves the host to `checking` with the serial, the PCRs to pin
+    and the attestation key, now kept on the record. A genuine quote of
+    an unexpected boot fails the host with every mismatched PCR named
+    (6.6); renewal under the current certificate replaces the serial, and
+    its mismatch cordons a host in service (9.2). Service VMs are refused
+    until the image catalog records PCR 13 (task 7)
+    (`metal_enrollment_service_test`)
+  - [ ] 8b-2. On the wire: the boot surface's `POST /v1/enroll/begin` and
+    `/finish` beside the data layer and relayed over the uplink from a
+    boot node apart; renewal over mutual TLS on the data members' uplink
+    listener, the caller named by its certificate; the daemon's CA from
+    files; the simulated hosts enrolling through it with simulated TPMs
+  - _Requirements: 6.1, 6.4, 6.6, 9.2_
+
 - [x] 9. Checks before service
   - [x] 9a. Self-check report, per-role minimums, `failed` with the list;
     service layout minimums: named drives present, healthy and alone in

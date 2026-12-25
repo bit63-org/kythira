@@ -887,9 +887,10 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // layout: the current snapshot ends with the host's empty rack (4),
     // empty layout (5), drain options (9), no staged layout or topology
     // (10), no self-check report (1), no storage link override (4), no
-    // revoked serials, wipe token or wipe report (9), no role change (1)
-    // and five empty counts (20), all zero bytes. Version 8 has no role
-    // change, version 7 no revocations or wipe,
+    // revoked serials, wipe token or wipe report (9), no role change (1),
+    // no attestation key or enrollment session (5) and five empty counts
+    // (20), all zero bytes. Version 9 has no attestation key or session,
+    // version 8 no role change, version 7 no revocations or wipe,
     // version 6 no override,
     // version 5 no report, version 4 no staged layout or topology,
     // version 3 no drain options, version 2 no layout, and version 1
@@ -897,25 +898,25 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     harness h;
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
-    const auto v9 = h.sm.get_state();
-    BOOST_TEST_REQUIRE(v9.size() > 63U);
-    BOOST_TEST_REQUIRE(
-        std::all_of(v9.end() - 63, v9.end(), [](std::byte b) { return b == std::byte{0}; }));
+    const auto current = h.sm.get_state();
+    BOOST_TEST_REQUIRE(current.size() > 68U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 68, current.end(),
+                                   [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(v9.begin(), v9.end() - 63);
+        std::vector<std::byte> out(current.begin(), current.end() - 68);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
     };
     auto v1 = older(1, 16);
     for (const auto& old_bytes : {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48),
-                                  older(6, 49), older(7, 53), older(8, 62)}) {
+                                  older(6, 49), older(7, 53), older(8, 62), older(9, 63)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
-        BOOST_TEST((old.get_state() == v9));
+        BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{10};
+    v1[0] = std::byte{11};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1018,7 +1019,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                            .expected_version = 2,
                                            .reason = "r",
                                            .certificate_serial = "ab",
-                                           .pinned_pcrs = {{0, hash_of(0)}, {7, hash_of(7)}}});
+                                           .pinned_pcrs = {{0, hash_of(0)}, {7, hash_of(7)}},
+                                           .ak_public = hash_of(4)});
     ops.emplace_back(m::transition_command{
         .host_id = 3, .from = drained, .to = wiping, .wipe_token = hash_of(9)});
     ops.emplace_back(m::set_certificate_command{.host_id = 3, .certificate_serial = "cd"});
@@ -1087,6 +1089,14 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                       .sanitized = false,
                                                       .detail = "sanitize log: failed"}},
                                           .tpm_cleared = true}});
+    ops.emplace_back(m::begin_enrollment_command{.host_id = 3,
+                                                 .session = {.ek_public = hash_of(2),
+                                                             .ak_public = hash_of(3),
+                                                             .credential_digest = hash_of(4),
+                                                             .nonce = hash_of(5),
+                                                             .pcrs = {0, 2, 7, 11, 15},
+                                                             .expires_ms = 600'000,
+                                                             .renewal = false}});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 3);
 
     std::mt19937_64 rng(42);
@@ -1102,7 +1112,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         // apply; nothing throws, and two replicas agree.
         // The exceptions: a register or update cut just before the fields
         // task 2b (rack), task 18 (layout) or task 9b-2 (storage link
-        // override) appended is an entry from before them, and valid.
+        // override) appended is an entry from before them, and valid, and
+        // so is a transition cut before task 12's or task 8b's fields.
         std::set<std::size_t> older;
         auto layout_bytes = [](const m::service_layout& l) {
             m::registry_codec::writer w;
@@ -1120,8 +1131,14 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         } else if (std::holds_alternative<m::set_goal_command>(op)) {
             older = {bytes.size() - 9};  // before task 11's force and window
         } else if (const auto* t = std::get_if<m::transition_command>(&op)) {
-            // Before task 12's wipe token flag.
-            older = {bytes.size() - 1 - (t->wipe_token.empty() ? 0 : 4 + t->wipe_token.size())};
+            // Before task 12's wipe token flag, and before task 8b's
+            // attestation key.
+            const auto before_ak =
+                bytes.size() - (t->ak_public.empty() ? 0 : 4 + t->ak_public.size());
+            older = {before_ak - 1 - (t->wipe_token.empty() ? 0 : 4 + t->wipe_token.size())};
+            if (!t->ak_public.empty()) {
+                older.insert(before_ak);
+            }
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {
             std::vector<std::byte> t(bytes.begin(), bytes.begin() + static_cast<long>(cut));

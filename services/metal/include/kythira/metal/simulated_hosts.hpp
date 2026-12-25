@@ -222,6 +222,10 @@ public:
     /// where a test sends signed reports through the boot surface instead
     /// (task 9b).
     bool play_checks = true;
+    /// Whether a booted role image enrolls by moving its host itself; off
+    /// when a test enrolls it through the data layer's enrollment service
+    /// (task 8b) with a simulated TPM.
+    bool play_enrollment = true;
     /// Send each wiped host's wipe report straight to the registry, with
     /// its token (task 12). Off where a test sends it through the boot
     /// surface instead.
@@ -343,6 +347,9 @@ private:
                 return 1;
             }
             case host_state::booting: {
+                if (!play_enrollment) {
+                    return 0;
+                }
                 // The role image enrolls: begin, then finish.
                 auto n = move(h, now_ms, "enrollment", host_state::enrolling);
                 host_record next = h;
@@ -376,7 +383,7 @@ private:
             case step_kind::enroll:
                 // A running role image keeps trying to finish enrollment,
                 // so a lost finish is retried, as the real host does.
-                if (m != nullptr && m->power == power_state::on) {
+                if (play_enrollment && m != nullptr && m->power == power_state::on) {
                     return move(h, now_ms, "enrollment", host_state::checking,
                                 "sim-" + std::to_string(h.host_id) + "-" +
                                     std::to_string(m->network_boots));

@@ -185,8 +185,14 @@ if(TARGET certificate_authority)
     target_link_libraries(metal_enrollment_test PRIVATE certificate_authority)
     set_tests_properties(metal_enrollment_test PROPERTIES
         LABELS "unit;metal;metal-module" TIMEOUT 120)
+    # Task 8b, Requirements 6.1, 6.4, 6.6, 9.2: the data layer serving
+    # enrollment and renewal from the registry, with a simulated TPM.
+    kythira_metal_test(metal_enrollment_service_test metal_enrollment_service_test.cpp)
+    target_link_libraries(metal_enrollment_service_test PRIVATE certificate_authority)
+    set_tests_properties(metal_enrollment_service_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 120)
 else()
-    message(STATUS "metal_enrollment_test: skipped (needs certificate_authority)")
+    message(STATUS "metal_enrollment_test, metal_enrollment_service_test: skipped (needs certificate_authority)")
 endif()
 
 # Task 8: an enrollment against a real TPM: metal_tpm_tool is the data
