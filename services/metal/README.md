@@ -26,7 +26,11 @@ the data members' boot uplink (`KYTHIRA_METAL_UPLINK_URLS`, mutual TLS),
 which knows it by the SHA-256 of its certificate's public key
 (`PutBootNode`'s `CertificateFingerprint`; `openssl x509 -pubkey -noout
 -in boot.pem | openssl pkey -pubin -outform DER | sha256sum`). Gateway and
-front end run beside data. `include/kythira/metal/metal_roles.hpp` parses the variable and
+front end may run apart from data the same way: a node with neither `data`
+nor a Raft group dials the uplink with its own certificate and proposes
+and reads the registry over it, and data members serve those calls only to
+the keys in `KYTHIRA_METAL_FRONT_END_KEYS` (the same fingerprint, comma
+separated). `include/kythira/metal/metal_roles.hpp` parses the variable and
 holds the start-time check.
 
 A host's self-check report reaches the data layer through its boot node
@@ -62,11 +66,12 @@ it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
 | `include/kythira/metal/boot_uplink_wire.hpp` | a boot node apart from the data layer: the uplink's calls over mutual TLS (snapshot, discovery, power steps and power reports), `remote_uplink`, the sealed last-copy cache and the S3 image cache | 5b-1, 5b-2a |
+| `include/kythira/metal/registry_link.hpp` | the gateway and front end apart from data: the registry link's propose and read calls a data member serves its listed front ends, and `remote_registry` over them | 14-1 |
 | `include/kythira/metal/supervised_child.hpp`, `dnsmasq_child.hpp` | the boot node's children: a supervised child (no shell, restarted with a growing delay, stopped with SIGTERM then SIGKILL, never outliving the boot node) and dnsmasq run from `dnsmasq_config`, restarted only when its configuration changes | 5b-2b |
 | `include/kythira/metal/s3_image_fetch.hpp` | the S3 image cache's fetch: a path-style GET signed with SigV4 as the boot node's S3 identity | 5b-2b |
 | `include/kythira/metal/boot_layer.hpp` | what each host boots by state, the measured provisioning file and its PCR 15, boot snapshots, the dnsmasq proxyDHCP configuration, the uplink and image store interfaces, and the boot surface without a transport (`boot_server`) | 5a |
 | `include/kythira/metal/metal_raft.hpp` | the registry as a Raft group on a multi-raft host, and `raft_registry` | 4b |
-| `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts; the boot uplink's mutual-TLS listener on data members; a boot node apart with no registry, its last copy and its boot surface; the boot node's dnsmasq and S3 image cache), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b, 5b-2a, 5b-2b |
+| `cmd/metal_node/` | the daemon: `metal_module.hpp` (service module 13: the registry group, the admin API listener with leader redirects, the leader's workflow passes, simulated hosts; the boot uplink's mutual-TLS listener on data members; a boot node apart with no registry, its last copy and its boot surface; the boot node's dnsmasq and S3 image cache; the admin API apart over the registry link), its kythira_node registrar, and `main.cpp`; `--self-test` and `--roles` still work where the daemon is not built | 1, 4b, 5b-2a, 5b-2b, 14-1 |
 | `docker/metal_node/`, `tests/docker/` | the node image and the container scenario: every workflow under Docker and rootless Podman (`docker-metal-node-tests`), and a boot node apart driving hosts over the uplink with dnsmasq and its last copy (`compose-boot.yml`) | 4c, 5b-2c |
 
 ## Core pieces used

@@ -233,6 +233,25 @@ image record, so S3 authenticates the boot node and the digest
 authenticates the image. The fetch holds an image in memory (1 GiB at
 most by default); a streamed fetch can replace it if role images grow.
 
+As built (task 14-1), the gateway and front end also run apart from data
+(Requirement 15.3). A node whose roles include neither `data` nor a Raft
+group dials the same uplink as a boot node apart, with its own
+certificate, and its admin API reads and proposes through a remote
+registry (`registry_link.hpp`): `POST .../registry/propose` carries one
+encoded registry command and answers its encoded result, so client tokens,
+refusals and ids are exactly those beside data; `POST .../registry/read`
+carries the applied index the caller holds and answers 204 when the
+leader has applied nothing since, or the index and a snapshot. Each read
+asks the leader, so a front end apart reads its own writes, and with no
+data member reachable it answers nothing rather than a stale copy. A data
+member serves these calls only to keys listed in
+`KYTHIRA_METAL_FRONT_END_KEYS` (SHA-256 of each front end's
+SubjectPublicKeyInfo), a static list because a front end may propose any
+command; boot nodes keep their narrower calls. The snapshot per changed
+read is the whole registry, which is small (hosts, images, boot nodes and
+racks); a delta read can replace it if fleets grow past a few thousand
+hosts.
+
 ### Enrollment
 
 ```

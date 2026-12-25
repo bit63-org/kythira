@@ -72,6 +72,13 @@ kythira_metal_test(metal_boot_uplink_test metal_boot_uplink_test.cpp)
 set_tests_properties(metal_boot_uplink_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 14, Requirement 15.3: the registry link a data member serves its
+# front ends apart, and the remote registry they read and propose through;
+# seeded mutations of its bodies.
+kythira_metal_test(metal_registry_link_test metal_registry_link_test.cpp)
+set_tests_properties(metal_registry_link_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+
 # Task 5b-2b, Requirement 4.4: the boot node's supervised children (started
 # without a shell, restarted with a growing delay, stopped with SIGTERM then
 # SIGKILL) and dnsmasq, restarted only when its configuration changes.
