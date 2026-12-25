@@ -15,6 +15,7 @@
 
 #include <kythira/sns/sns_topic_state_machine.hpp>
 
+#include <raft/apply_deferred.hpp>
 #include <raft/record_segment_store.hpp>
 #include <raft/types.hpp>
 
@@ -25,6 +26,8 @@
 #include <filesystem>
 #include <memory>
 #include <random>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -743,7 +746,159 @@ auto same_logs(const replica& x, const replica& y) -> bool {
     return true;
 }
 
+/// A store in front of a record segment store whose appends and barriers
+/// fail now and then, as a publish log on a segment node's volume does while
+/// that node restarts: before the records go in, or after (the answer lost).
+class flaky_store final : public kythira::segment_store {
+public:
+    explicit flaky_store(kythira::segment_store& inner, std::uint64_t seed)
+        : _inner(inner), _rng(seed) {}
+
+    std::size_t _failures = 0;
+    std::size_t _landed = 0;  // failures after the records went in
+
+    [[nodiscard]] auto max_record_bytes() const noexcept -> std::uint32_t override {
+        return _inner.max_record_bytes();
+    }
+    auto append(const std::string& stream, std::span<const kythira::segment_record_view> records)
+        -> kythira::record_segment_append_result override {
+        if (fail()) {
+            throw kythira::record_segment_error("volume is unreachable");
+        }
+        auto r = _inner.append(stream, records);
+        if (fail()) {
+            ++_landed;
+            throw kythira::record_segment_error("volume answer lost");
+        }
+        return r;
+    }
+    void barrier() override {
+        if (fail()) {
+            throw kythira::record_segment_error("barrier: volume is unreachable");
+        }
+        _inner.barrier();
+    }
+    auto seal(const std::string& stream)
+        -> std::optional<kythira::record_segment_descriptor> override {
+        return _inner.seal(stream);
+    }
+    void truncate_after(const std::string& stream, std::optional<std::uint64_t> seq) override {
+        _inner.truncate_after(stream, seq);
+    }
+    auto trim_before(const std::string& stream, std::uint64_t seq)
+        -> std::vector<std::uint64_t> override {
+        return _inner.trim_before(stream, seq);
+    }
+    auto remove_segment(const std::string& stream, std::uint64_t first_seq) -> bool override {
+        return _inner.remove_segment(stream, first_seq);
+    }
+    void drop_stream(const std::string& stream) override { _inner.drop_stream(stream); }
+    auto install_segment(const kythira::record_segment_descriptor& d,
+                         std::span<const std::byte> bytes) -> bool override {
+        return _inner.install_segment(d, bytes);
+    }
+    auto fetch_segment(const kythira::record_segment_descriptor& d,
+                       std::span<const std::string> peers, const fetch_transport& transport)
+        -> bool override {
+        return _inner.fetch_segment(d, peers, transport);
+    }
+    [[nodiscard]] auto read_segment_bytes(const std::string& stream, std::uint64_t first_seq,
+                                          std::uint64_t length) const
+        -> std::optional<std::vector<std::byte>> override {
+        return _inner.read_segment_bytes(stream, first_seq, length);
+    }
+    [[nodiscard]] auto read_segment(const std::string& stream, std::uint64_t first_seq,
+                                    std::uint64_t from_seq,
+                                    const kythira::segment_read_limits& limits) const
+        -> std::optional<kythira::segment_read_result> override {
+        return _inner.read_segment(stream, first_seq, from_seq, limits);
+    }
+    [[nodiscard]] auto read(const std::string& stream, std::uint64_t from_seq,
+                            const kythira::segment_read_limits& limits) const
+        -> kythira::segment_read_result override {
+        return _inner.read(stream, from_seq, limits);
+    }
+    [[nodiscard]] auto describe(const std::string& stream, std::uint64_t first_seq) const
+        -> std::optional<kythira::record_segment_descriptor> override {
+        return _inner.describe(stream, first_seq);
+    }
+    [[nodiscard]] auto local_segments(const std::string& stream) const
+        -> std::vector<kythira::record_segment_descriptor> override {
+        return _inner.local_segments(stream);
+    }
+    [[nodiscard]] auto has_segment(const kythira::record_segment_descriptor& d) const
+        -> bool override {
+        return _inner.has_segment(d);
+    }
+    [[nodiscard]] auto last_seq(const std::string& stream) const
+        -> std::optional<std::uint64_t> override {
+        return _inner.last_seq(stream);
+    }
+    [[nodiscard]] auto streams() const -> std::vector<std::string> override {
+        return _inner.streams();
+    }
+    [[nodiscard]] auto stats() const -> kythira::record_segment_store_stats override {
+        return _inner.stats();
+    }
+
+private:
+    auto fail() -> bool {
+        if (_rng() % 6 != 0) {
+            return false;
+        }
+        ++_failures;
+        return true;
+    }
+    kythira::segment_store& _inner;
+    std::mt19937_64 _rng;
+};
+
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(a_publish_the_store_fails_applies_again_without_a_trace) {
+    // A replica whose store fails appends (before or after the records go
+    // in) and barriers applies each failed entry again, as the Raft host
+    // does after halting on it, and ends where a replica whose store never
+    // failed does: the same state and every log record for record, so no
+    // sequence number was taken twice and no FIFO deduplication id stayed
+    // behind from a failed try. Each failure is apply_deferred, so a client
+    // waits for the retry instead of being told the publish failed.
+    std::size_t failures = 0;
+    std::size_t landed = 0;
+    for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+        BOOST_TEST_CONTEXT("seed " << seed) {
+            replica x;
+            replica y;
+            flaky_store flaky(*y._store, seed);
+            y._sm = std::make_unique<sm_type>(&flaky);
+            command_generator gen(seed);
+            for (int i = 0; i < 300; ++i) {
+                const auto cmd = gen.next();
+                const auto bytes = s::encode_command(cmd);
+                const auto rx = x._sm->apply(bytes, ++x._index);
+                ++y._index;
+                std::vector<std::byte> ry;
+                for (int tries = 0;; ++tries) {
+                    BOOST_TEST_REQUIRE(tries < 50);
+                    try {
+                        ry = y._sm->apply(bytes, y._index);
+                        break;
+                    } catch (const kythira::apply_deferred&) {
+                    }
+                }
+                BOOST_TEST_REQUIRE(rx == ry);
+                gen.observe(cmd, s::decode_result(rx));
+            }
+            BOOST_TEST(x._sm->get_state() == y._sm->get_state());
+            BOOST_TEST(same_logs(x, y));
+            failures += flaky._failures;
+            landed += flaky._landed;
+        }
+    }
+    BOOST_TEST_MESSAGE("store failures " << failures << ", after the records went in " << landed);
+    BOOST_TEST(failures > 50U);
+    BOOST_TEST(landed > 10U);
+}
 
 BOOST_AUTO_TEST_CASE(replicas_agree_byte_for_byte) {
     // What the random mix reached, so a generator that drifts into refusing

@@ -86,6 +86,7 @@
 /// but writes nothing.
 
 #include <kythira/sns/sns_codec.hpp>
+#include <raft/apply_deferred.hpp>
 #include <raft/layer_membership.hpp>
 #include <raft/record_segment_store.hpp>
 #include <raft/types.hpp>
@@ -1618,6 +1619,12 @@ private:
         std::map<std::uint32_t, std::vector<std::pair<std::uint64_t, std::vector<std::byte>>>>
             appends;
         std::map<std::uint32_t, std::int64_t> stamps;
+        // What this command changes before its records are in the store, so
+        // a store that fails the append leaves no trace of the entry (see
+        // below): each partition's counters as they were, and the FIFO
+        // deduplication ids it adds.
+        std::map<std::uint32_t, std::pair<std::uint64_t, std::int64_t>> before;
+        std::vector<std::string> added_dedup;
         for (const auto& e : c._entries) {
             publish_entry_result r{._partition = e._partition, ._message_id = e._message_id};
             if (e._partition >= t->_partitions || e._message_id.empty() ||
@@ -1637,6 +1644,7 @@ private:
                 }
             }
             auto& p = _partitions[std::pair{topic_id, e._partition}];
+            before.try_emplace(e._partition, p._last_seq, p._last_timestamp_ms);
             r._seq = ++p._last_seq;
             p._last_timestamp_ms = std::max(p._last_timestamp_ms, c._now_ms);
             stamps[e._partition] = p._last_timestamp_ms;
@@ -1646,6 +1654,7 @@ private:
                                                      ._partition = e._partition,
                                                      ._seq = r._seq,
                                                      ._expires_ms = c._now_ms + k_dedup_window_ms});
+                added_dedup.push_back(e._dedup_id);
             }
             appends[e._partition].emplace_back(
                 r._seq, encode_stored_message(e._message_id, t->_fifo ? e._group_id : "",
@@ -1653,18 +1662,67 @@ private:
             out._entries.push_back(std::move(r));
         }
         if (_store != nullptr && !appends.empty()) {
-            for (const auto& [part, records] : appends) {
-                std::vector<segment_record_view> views;
-                views.reserve(records.size());
-                for (const auto& [seq, bytes] : records) {
-                    views.push_back({._seq = seq, ._timestamp_ms = stamps[part], ._data = bytes});
+            // A store can fail an append: a publish log on a segment node's
+            // volume is unreachable while that node restarts. The Raft host
+            // then halts this replica's apply at the entry and applies it
+            // again on every heartbeat until it goes through, so the entry
+            // must leave nothing behind: a sequence number taken twice puts
+            // this replica's log one record off its peers', and a delivery
+            // worker that reads a cursor from one and records from the
+            // other skips a message. The counters and deduplication ids go
+            // back, and the next try skips what an earlier one did get into
+            // the store (an append whose answer was lost, or one partition
+            // of several). The failure is apply_deferred: the entry is
+            // committed, so the client waits for its answer.
+            try {
+                for (const auto& [part, records] : appends) {
+                    const auto stream = publish_log_stream(topic_id, part);
+                    const auto have = _append_failed
+                                          ? std::optional(_store->last_seq(stream).value_or(0))
+                                          : std::nullopt;
+                    std::vector<segment_record_view> views;
+                    views.reserve(records.size());
+                    for (const auto& [seq, bytes] : records) {
+                        if (!have || seq > *have) {
+                            views.push_back(
+                                {._seq = seq, ._timestamp_ms = stamps[part], ._data = bytes});
+                        }
+                    }
+                    auto& sealed = _partitions[std::pair{topic_id, part}]._sealed;
+                    if (have) {
+                        // Segments an earlier try sealed, whose descriptors
+                        // went with its lost answer.
+                        std::set<std::uint64_t> known;
+                        for (const auto& d : sealed) {
+                            known.insert(d._first_seq);
+                        }
+                        for (auto& d : _store->local_segments(stream)) {
+                            if (d._sealed && !known.contains(d._first_seq)) {
+                                sealed.push_back(std::move(d));
+                            }
+                        }
+                    }
+                    if (views.empty()) {
+                        continue;
+                    }
+                    auto res = _store->append(stream, views);
+                    sealed.insert(sealed.end(), std::make_move_iterator(res._sealed.begin()),
+                                  std::make_move_iterator(res._sealed.end()));
                 }
-                auto res = _store->append(publish_log_stream(topic_id, part), views);
-                auto& sealed = _partitions[std::pair{topic_id, part}]._sealed;
-                sealed.insert(sealed.end(), std::make_move_iterator(res._sealed.begin()),
-                              std::make_move_iterator(res._sealed.end()));
+                _store->barrier();
+            } catch (const std::exception& e) {
+                for (const auto& [part, was] : before) {
+                    auto& p = _partitions[std::pair{topic_id, part}];
+                    p._last_seq = was.first;
+                    p._last_timestamp_ms = was.second;
+                }
+                for (const auto& id : added_dedup) {
+                    _dedup.erase(std::pair{topic_id, id});
+                }
+                _append_failed = true;
+                throw kythira::apply_deferred(std::string("sns: publish log: ") + e.what());
             }
-            _store->barrier();
+            _append_failed = false;
         }
         return out;
     }
@@ -1905,6 +1963,9 @@ private:
     /// Whether the store has been brought in line with this state: by a
     /// restore, or by the first apply (which drops what no state names).
     bool _store_reconciled = false;
+    /// The last publish failed in the store, so the next one may find some
+    /// of its records already there (apply_one(publish_command)).
+    bool _append_failed = false;
 
     /// Every publish log stream this state has written to.
     [[nodiscard]] auto publish_log_streams() const -> std::set<std::string> {
