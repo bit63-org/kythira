@@ -799,15 +799,23 @@ public:
     auto set_campaign_requires_log_entries(bool required) -> void;
 
     /// @brief Keep this node from ever leading while set: it votes, but never
-    ///        starts an election and refuses TimeoutNow, and a leader steps
-    ///        down at once, in its current term (its followers elect after
-    ///        their election timeout).
+    ///        starts an election and refuses TimeoutNow. A leader steps down
+    ///        at once, in its current term (its followers elect after their
+    ///        election timeout), when another voter that can campaign holds
+    ///        every entry it has, or when there is no such voter at all.
+    ///        Otherwise it refuses new commands and leads on only to hand
+    ///        over: it catches the most up-to-date such voter up and sends it
+    ///        TimeoutNow, retrying from the tick until it is deposed.
     ///
     /// For a replica whose state machine can no longer serve: a khold
     /// member whose block store failed (.kiro/specs/khold-block-service/
     /// Requirement 9.3) still has a log the others may need, so it keeps
-    /// voting and replicating, but must not lead. Not persisted: the owner
-    /// sets it again after a restart if the reason still holds.
+    /// voting and replicating, but must not lead. The hand-over is why: an
+    /// entry committed by this leader and the witness alone is on no other
+    /// data member, the witness refuses to vote for one that lacks it
+    /// (§5.4.1), and a leader that simply stepped down would leave the
+    /// group without anyone able to win. Not persisted: the owner sets it
+    /// again after a restart if the reason still holds.
     auto set_campaign_suppressed(bool suppressed) -> void;
     [[nodiscard]] auto campaign_suppressed() const -> bool;
 
@@ -1664,6 +1672,16 @@ private:
     // itself and from every check_heartbeat_timeout(), because the tick is the
     // only clock this library has.
     auto drive_leader_transfer() -> void;
+    // A leader with campaigning suppressed (set_campaign_suppressed()):
+    // the voter that can campaign and is furthest along, when none holds
+    // every entry this leader has, so it must be caught up and handed
+    // leadership; nothing when the leader can simply step down. Under
+    // _mutex.
+    [[nodiscard]] auto suppressed_handover_target_locked() const -> std::optional<node_id_type>;
+    // From every check_heartbeat_timeout(): a suppressed leader steps down
+    // once it may, and otherwise starts a transfer to the target above
+    // whenever none is in flight (the last one timed out or was refused).
+    auto drive_suppressed_handover() -> void;
     // Clears the transfer state and settles the caller's future. Must be called
     // with _mutex held; the promise is settled after the lock is released by
     // the returned closure, because a continuation attached to that future may
@@ -3741,6 +3759,24 @@ auto node<Types>::submit_command(const std::vector<std::byte>& command,
         return future;
     }
 
+    // A leader whose campaigning is suppressed is only handing over
+    // (set_campaign_suppressed()); each command would move the target's goal.
+    if (_campaign_suppressed) {
+        _logger.debug("Rejected command submission: campaigning is suppressed",
+                      {{"node_id", node_id_to_string(_node_id)}});
+        _metrics.set_metric_name("command_rejected");
+        _metrics.add_dimension("node_id", node_id_to_string(_node_id));
+        _metrics.add_dimension("reason", "campaign_suppressed");
+        _metrics.add_one();
+        _metrics.emit();
+
+        promise_type promise;
+        auto future = promise.getFuture();
+        promise.setException(std::make_exception_ptr(kythira::leader_transfer_exception(
+            "campaigning is suppressed; retry against the new leader")));
+        return future;
+    }
+
     // Ongaro §3.10: a leader transferring leadership stops accepting new client
     // commands. Not politeness — necessity. The transfer waits for the target's
     // match index to reach this leader's last log index, and every command
@@ -4047,12 +4083,72 @@ template<raft_types Types> auto node<Types>::set_campaign_suppressed(bool suppre
         return;
     }
     _timeout_now_pending = false;
-    if (_state == kythira::server_state::leader) {
-        _logger.info(
-            "Stepping down: campaigning is suppressed",
-            {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
-        become_follower(_current_term);
+    if (_state != kythira::server_state::leader) {
+        return;
     }
+    if (const auto target = suppressed_handover_target_locked()) {
+        // Stepping down now would strand entries only this node and the
+        // witness hold; drive_suppressed_handover() hands over instead.
+        _logger.info("Campaigning is suppressed: leading on until a data member has every entry",
+                     {{"node_id", node_id_to_string(_node_id)},
+                      {"term", std::to_string(_current_term)},
+                      {"target", node_id_to_string(*target)}});
+        return;
+    }
+    _logger.info(
+        "Stepping down: campaigning is suppressed",
+        {{"node_id", node_id_to_string(_node_id)}, {"term", std::to_string(_current_term)}});
+    become_follower(_current_term);
+}
+
+template<raft_types Types>
+auto node<Types>::suppressed_handover_target_locked() const -> std::optional<node_id_type> {
+    const auto last = get_last_log_index();
+    std::optional<node_id_type> best;
+    log_index_type best_match{0};
+    for (const auto& id : voters_of(_configuration)) {
+        if (id == _node_id || is_witness_locked(id)) {
+            continue;
+        }
+        if (holds_index(id, last)) {
+            return std::nullopt;  // it can win on its own timer
+        }
+        const auto it = _match_index.find(id);
+        const auto matched = it == _match_index.end() ? log_index_type{0} : it->second;
+        if (!best || matched > best_match) {
+            best = id;
+            best_match = matched;
+        }
+    }
+    return best;  // nothing when no voter can campaign: no one to wait for
+}
+
+template<raft_types Types> auto node<Types>::drive_suppressed_handover() -> void {
+    node_id_type target{};
+    std::chrono::milliseconds timeout{};
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_campaign_suppressed || _state != kythira::server_state::leader ||
+            _transfer_target.has_value()) {
+            return;
+        }
+        const auto chosen = suppressed_handover_target_locked();
+        if (!chosen) {
+            _logger.info("Stepping down: campaigning is suppressed and a data member has caught up",
+                         {{"node_id", node_id_to_string(_node_id)},
+                          {"term", std::to_string(_current_term)}});
+            become_follower(_current_term);
+            return;
+        }
+        target = *chosen;
+        // Long enough to catch up a few heartbeats' worth and for the
+        // target's election; a transfer that runs out is simply restarted
+        // on a later tick.
+        timeout = 2 * _config.election_timeout_max();
+    }
+    transfer_leadership(target, timeout)
+        .thenTry([](auto&&) { return std::vector<std::byte>{}; })
+        .detach();
 }
 
 template<raft_types Types> auto node<Types>::hold_lagging(node_id_type id, bool held) -> void {
@@ -6350,6 +6446,9 @@ auto node<Types>::check_heartbeat_timeout() -> void {
     // future when the target won, and giving up when the deadline elapsed.
     // Behind the leader check, a transfer whose leader stepped down would never
     // settle and its caller would wait forever.
+    // A suppressed leader's hand-over is started from here too, before the
+    // transfer it starts is driven.
+    drive_suppressed_handover();
     drive_leader_transfer();
     // Same reason: a pending add_server() must be failed when this node stops
     // leading, and only the tick notices that.
