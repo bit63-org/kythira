@@ -67,7 +67,7 @@ MANAGED_POLICY_LIMIT = 6144
 # them shares a statement with another bundle, so splitting them out costs
 # no duplicate grants. --bundles leaves them out of the inline document and
 # --detect-bundles never sees them (it reads the inline policy only).
-MANAGED_BUNDLES = frozenset({"dynamodb-layers"})
+MANAGED_BUNDLES = frozenset({"dynamodb-layers", "sns-interop"})
 
 # Actions that change an existing instance's state or its tags. Tags matter
 # as much as state: every instance condition in policies/ is a tag condition.
