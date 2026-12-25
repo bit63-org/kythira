@@ -104,6 +104,8 @@
 #include <raft/record_segment_store.hpp>
 #include <raft/remote_segment_store.hpp>
 #include <raft/replica_evacuation.hpp>
+#include <raft/replica_migration_wire.hpp>
+#include <raft/segment_store_move.hpp>
 #include <raft/segment_volume_placement.hpp>
 #include <raft/segment_volume_service.hpp>
 #include <raft/service_module.hpp>
@@ -119,6 +121,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -366,6 +369,8 @@ public:
 
     /// The local id of the bootstrap group.
     static constexpr std::uint64_t k_first_group = 1;
+    /// A store record's segment node and volume for this node's own disk.
+    static constexpr std::string_view k_local_store = "local";
 
     /// @param standalone sns_node's module: the data directory is the
     ///        node's own and the Raft tuning is read under its bare names.
@@ -541,15 +546,30 @@ public:
         for (const auto* sub : {"raft", "snapshots"}) {
             std::filesystem::create_directories(_cluster_opt._data_dir / sub);
         }
-        if (_opt.has(layers::role::segments)) {
-            std::filesystem::create_directories(_cluster_opt._data_dir / "segments");
-            kythira::record_segment_store_options so;
-            so._data_dir = _cluster_opt._data_dir / "segments";
-            so._max_segment_bytes = k_max_segment_body;
-            _segments = std::make_unique<kythira::record_segment_store>(so);
+        // Where the publish log is: where the last in-place move put it
+        // (task 10), else on this node's disk with `segments` and on its
+        // placed volume without.
+        const auto self = kythira::host_node_id_text(_self);
+        auto saved = saved_store();
+        std::unique_ptr<kythira::segment_store> inner;
+        if (saved ? saved->_segment_node == k_local_store : _opt.has(layers::role::segments)) {
+            inner = open_local_store();
+            _store_epoch = saved ? saved->_epoch : 0;
         } else {
-            _segments = open_volume_store();
+            auto placed = saved ? saved : kythira::assignment_of(volume_assignments(), self);
+            if (!placed) {
+                throw std::invalid_argument("sns: no segment volume is placed for node " + self);
+            }
+            inner = open_volume_store(*placed);
+            const std::scoped_lock lock(_store_mu);
+            _volume = placed;
+            _store_epoch = placed->_epoch;
         }
+        // Every store call goes through the movable store, so an in-place
+        // move can swap what is underneath.
+        auto movable = std::make_unique<kythira::movable_segment_store>(std::move(inner));
+        _movable = movable.get();
+        _segments = std::move(movable);
         // A restore needs the segments its snapshot names: from any peer
         // that has them, checked by size and digest.
         _fetch = [this](const kythira::record_segment_descriptor& d) {
@@ -621,6 +641,9 @@ public:
     void stop() override {
         drain();
         stop_moving();
+        if (_store_move_thread.joinable()) {
+            _store_move_thread.join();
+        }
         _driving.store(false, std::memory_order_release);
         if (_driver.joinable()) {
             _driver.join();
@@ -696,7 +719,10 @@ public:
         if (_volumes) {
             out.push_back({"segment_volumes", static_cast<double>(_volumes->volumes().size()), {}});
         }
-        out.push_back({"publish_log_on_volume", _volume ? 1.0 : 0.0, {}});
+        {
+            const std::scoped_lock lock(_store_mu);
+            out.push_back({"publish_log_on_volume", _volume ? 1.0 : 0.0, {}});
+        }
         if (_store) {
             out.push_back(
                 {"proposals_forwarded", static_cast<double>(_store->forwarded_count()), {}});
@@ -1088,6 +1114,16 @@ private:
     std::unique_ptr<kythira::segment_volume_service> _volumes;
     /// Where this replica's volume is, without `segments`.
     std::optional<kythira::volume_assignment> _volume;
+    /// `_segments` as the movable store it is, for an in-place move.
+    kythira::movable_segment_store* _movable = nullptr;
+    /// The publish log record's epoch: the volume's writer epoch, or the
+    /// last move's on this node's disk.
+    std::uint64_t _store_epoch = 0;
+    /// Guards `_volume`, `_store_epoch` and the move's status.
+    mutable std::mutex _store_mu;
+    std::atomic<bool> _store_moving{false};
+    std::thread _store_move_thread;
+    std::string _store_move_status = R"({"state":"idle"})";
     sns::segment_fetcher _fetch;
     std::unique_ptr<kythira::mtls::client> _peers;
     std::unique_ptr<raft_host> _raft;
@@ -1427,6 +1463,16 @@ private:
             }
             return ok(ms::to_json(membership_status()));
         };
+        h.store_move = [this](const kythira::replica_migration::store_move_request& r) {
+            if (!start_store_move(r)) {
+                return ms::answer{409, R"({"error":"a publish log move is running"})"};
+            }
+            return ms::answer{202, R"({"started":true})"};
+        };
+        h.store_status = [this, ok] {
+            const std::scoped_lock lock(_store_mu);
+            return ok(_store_move_status);
+        };
         h.release = [this, ok] {
             if (membership_status().leader) {
                 return ms::answer{409, R"({"error":"this node leads the topic group; it is )"
@@ -1499,13 +1545,14 @@ private:
     /// the voters, so every replica of the group has its own segment node).
     /// A segment node that is not up yet, or has not created the volume
     /// yet, is waited for; one that stays away fails the start.
-    [[nodiscard]] auto open_volume_store() -> std::unique_ptr<kythira::segment_store> {
+    [[nodiscard]] auto open_volume_store(const kythira::volume_assignment& a) const
+        -> std::unique_ptr<kythira::segment_store> {
         const auto self = kythira::host_node_id_text(_self);
-        _volume = kythira::assignment_of(volume_assignments(), self);
-        if (!_volume) {
-            throw std::invalid_argument("sns: no segment volume is placed for node " + self);
+        const auto node = kythira::segment_node_of(_opt._segment_nodes, a._segment_node);
+        if (!node) {
+            throw std::invalid_argument("sns: segment node " + a._segment_node +
+                                        " is not in SNS_SEGMENT_NODES");
         }
-        const auto node = kythira::segment_node_of(_opt._segment_nodes, _volume->_segment_node);
         const auto url =
             std::string(_opt._allow_plaintext ? "http://" : "https://") + node->_endpoint;
         kythira::segment_volume_transport transport =
@@ -1520,21 +1567,149 @@ private:
         const auto deadline = std::chrono::steady_clock::now() + k_volume_wait;
         for (;;) {
             try {
-                kythira::remote_segment_store::assign(transport, _volume->_volume, _volume->_epoch);
-                std::cout << "sns " << self << ": publish log on volume " << _volume->_volume
-                          << " epoch " << _volume->_epoch << " at segment node " << node->_id
-                          << " (" << node->_endpoint << ")" << std::endl;
-                return std::make_unique<kythira::remote_segment_store>(transport, _volume->_volume,
-                                                                       _volume->_epoch);
+                kythira::remote_segment_store::assign(transport, a._volume, a._epoch);
+                std::cout << "sns " << self << ": publish log on volume " << a._volume << " epoch "
+                          << a._epoch << " at segment node " << node->_id << " (" << node->_endpoint
+                          << ")" << std::endl;
+                return std::make_unique<kythira::remote_segment_store>(transport, a._volume,
+                                                                       a._epoch);
             } catch (const kythira::record_segment_error& e) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     throw kythira::record_segment_error("sns: segment node " + node->_id + " (" +
                                                         node->_endpoint + ") did not open volume " +
-                                                        _volume->_volume + ": " + e.what());
+                                                        a._volume + ": " + e.what());
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
         }
+    }
+
+    [[nodiscard]] auto open_local_store() const -> std::unique_ptr<kythira::segment_store> {
+        std::filesystem::create_directories(_cluster_opt._data_dir / "segments");
+        kythira::record_segment_store_options so;
+        so._data_dir = _cluster_opt._data_dir / "segments";
+        so._max_segment_bytes = k_max_segment_body;
+        return std::make_unique<kythira::record_segment_store>(so);
+    }
+
+    // ---- the in-place store move (task 10) ------------------------------
+
+    /// Where the last move put this replica's publish log; nullopt before
+    /// the first. `_segment_node` is `k_local_store` for this node's disk.
+    [[nodiscard]] auto saved_store() const -> std::optional<kythira::volume_assignment> {
+        std::ifstream in(sns::membership::store_record(_cluster_opt._data_dir));
+        if (!in) {
+            return std::nullopt;
+        }
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        auto a = kythira::decode_volume_assignment(text);
+        if (!a || a->_replica != kythira::host_node_id_text(_self)) {
+            return std::nullopt;
+        }
+        return a;
+    }
+
+    /// Writes `a` through a temporary file and a rename, so a crash leaves
+    /// the old record or the new one.
+    void save_store(const kythira::volume_assignment& a) const {
+        const auto path = sns::membership::store_record(_cluster_opt._data_dir);
+        auto tmp = path;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::trunc);
+            out << kythira::encode_volume_assignment(a) << "\n";
+            out.flush();
+            if (!out) {
+                throw std::runtime_error("sns: cannot write " + tmp.string());
+            }
+        }
+        std::filesystem::rename(tmp, path);
+    }
+
+    /// Starts a move on its own thread; false while one runs.
+    auto start_store_move(const kythira::replica_migration::store_move_request& r) -> bool {
+        if (_store_moving.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        if (_store_move_thread.joinable()) {
+            _store_move_thread.join();
+        }
+        {
+            const std::scoped_lock lock(_store_mu);
+            _store_move_status = R"({"state":"running"})";
+        }
+        _store_move_thread = std::thread([this, r] {
+            run_store_move(r);
+            _store_moving.store(false, std::memory_order_release);
+        });
+        return true;
+    }
+
+    /// Copy, fence, switch (`movable_segment_store::move_to`). The record
+    /// is saved under the fence, so a crash after the switch reopens the
+    /// new store; the volume's higher epoch fences the old writer out.
+    void run_store_move(const kythira::replica_migration::store_move_request& r) {
+        using dest = kythira::replica_migration::store_move_request::destination;
+        const auto self = kythira::host_node_id_text(_self);
+        boost::json::object status;
+        try {
+            std::uint64_t epoch = 0;
+            {
+                const std::scoped_lock lock(_store_mu);
+                epoch = _store_epoch;
+            }
+            kythira::volume_assignment next{._replica = self, ._epoch = epoch + 1};
+            std::unique_ptr<kythira::segment_store> target;
+            if (r._to == dest::local) {
+                next._segment_node = std::string(k_local_store);
+                next._volume = std::string(k_local_store);
+                target = open_local_store();
+            } else {
+                next._segment_node = r._segment_node;
+                if (next._segment_node.empty()) {
+                    const auto placed = kythira::assignment_of(volume_assignments(), self);
+                    if (!placed) {
+                        throw std::invalid_argument("no segment node is placed for this node");
+                    }
+                    next._segment_node = placed->_segment_node;
+                }
+                next._volume = kythira::volume_id_for("sns", self);
+                target = open_volume_store(next);
+            }
+            kythira::segment_store_move_options options;
+            if (r._max_fence_bytes != 0) {
+                options._max_fence_bytes = r._max_fence_bytes;
+            }
+            auto [report, old] = _movable->move_to(
+                std::move(target), options,
+                [&](kythira::segment_store&, kythira::segment_store&) { save_store(next); });
+            {
+                const std::scoped_lock lock(_store_mu);
+                _store_epoch = next._epoch;
+                _volume = r._to == dest::local ? std::nullopt : std::optional(next);
+            }
+            // Nothing reads the old copy any more.
+            for (const auto& stream : old->streams()) {
+                old->drop_stream(stream);
+            }
+            status["state"] = "done";
+            status["to"] = next._segment_node;
+            status["epoch"] = next._epoch;
+            status["rounds"] = report._rounds;
+            status["fence_retries"] = report._fence_retries;
+            status["sealed_segments"] = report._sealed_segments;
+            status["fence_bytes"] = report._fence_bytes;
+            status["pause_us"] = report._pause.count();
+            std::cout << "sns " << self << ": publish log moved to " << next._segment_node
+                      << " at epoch " << next._epoch << ", pause " << report._pause.count() << " us"
+                      << std::endl;
+        } catch (const std::exception& e) {
+            status["state"] = "refused";
+            status["message"] = e.what();
+            std::cerr << "sns " << self << ": publish log move refused: " << e.what() << std::endl;
+        }
+        const std::scoped_lock lock(_store_mu);
+        _store_move_status = boost::json::serialize(status);
     }
 
     /// Where each voter's volume goes: the same answer on every node with

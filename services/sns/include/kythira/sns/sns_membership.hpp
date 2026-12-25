@@ -36,12 +36,19 @@
 ///   voters (SNS_DATA_VOTERS), it joins as a learner instead of re-forming
 ///   the group from its stale membership.
 ///
+/// - `.../store` `{"to":"volume","segment_node":"s1"}` or
+///   `{"to":"local"}`: the in-place store move. This node's publish log
+///   goes from its disk to a volume on a segment node, or back, without
+///   replacing the replica (`include/raft/segment_store_move.hpp`); 202
+///   once started. `.../store-status` `{}` answers how it went.
+///
 /// Bodies come from an authenticated peer; the parsers still answer an
 /// error rather than throw on any input.
 
 #include <kythira/sns/sns_forward.hpp>
 
 #include <raft/host_node_id.hpp>
+#include <raft/replica_migration_wire.hpp>
 
 #include <boost/json.hpp>
 
@@ -65,6 +72,8 @@ inline constexpr std::string_view k_evacuate_path = "/_kythira/sns/v1/membership
 inline constexpr std::string_view k_status_path = "/_kythira/sns/v1/membership/status";
 inline constexpr std::string_view k_cancel_path = "/_kythira/sns/v1/membership/cancel";
 inline constexpr std::string_view k_release_path = "/_kythira/sns/v1/membership/release";
+inline constexpr std::string_view k_store_path = "/_kythira/sns/v1/membership/store";
+inline constexpr std::string_view k_store_status_path = "/_kythira/sns/v1/membership/store-status";
 
 /// The most targets one call may name, the replica count's range, and the
 /// largest body read.
@@ -129,14 +138,21 @@ inline void write_marker(const std::filesystem::path& data_dir, std::string_view
     return std::filesystem::is_directory(dir, ec) && !std::filesystem::is_empty(dir, ec);
 }
 
-/// Removes the replica's files (its log, snapshots and local publish log
-/// segments) and marks the node as having left; what a released node does
-/// at start.
+/// Where the last in-place store move put this node's publish log.
+[[nodiscard]] inline auto store_record(const std::filesystem::path& data_dir)
+    -> std::filesystem::path {
+    return data_dir / "store-assignment.json";
+}
+
+/// Removes the replica's files (its log, snapshots, local publish log
+/// segments and store record) and marks the node as having left; what a
+/// released node does at start.
 inline void discard_replica(const std::filesystem::path& data_dir) {
     std::error_code ec;
     for (const auto* sub : {"raft", "snapshots", "segments"}) {
         std::filesystem::remove_all(data_dir / sub, ec);
     }
+    std::filesystem::remove(store_record(data_dir), ec);
     write_marker(data_dir, k_marker_left);
 }
 
@@ -382,6 +398,8 @@ struct handlers {
     std::function<answer()> status;
     std::function<answer(bool fan_out)> cancel;
     std::function<answer()> release;
+    std::function<answer(const kythira::replica_migration::store_move_request&)> store_move;
+    std::function<answer()> store_status;
 };
 
 /// Answers one membership request (the listener has checked the caller).
@@ -413,6 +431,17 @@ struct handlers {
     }
     if (path == k_release_path) {
         return h.release();
+    }
+    if (path == k_store_path) {
+        std::string why;
+        const auto r = kythira::replica_migration::parse_store_move_request(body, why);
+        if (!r) {
+            return error(400, why);
+        }
+        return h.store_move(*r);
+    }
+    if (path == k_store_status_path) {
+        return h.store_status();
     }
     return error(404, "no such membership route");
 }
