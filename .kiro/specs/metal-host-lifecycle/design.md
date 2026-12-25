@@ -315,6 +315,28 @@ is the TPM on the control slot, backplane Requirement 3.2) and hull
 takes its server ID from the provisioning file; the antikythera
 `server-provisioning` spec covers that side.
 
+An antikythera host with no supported helm card runs helm in KVM guests
+on the host (antikythera `helm-kvm-guests`), so the host is inside
+helm's trusted computing base and a card host's guarantee, that a
+compromised host cannot reach helm's keys, does not hold. Requirement
+6.7-6.9 make that visible instead of refusing such hosts:
+
+| Custody reported | How it enrolls | `trust` | Eligible by default |
+| --- | --- | --- | --- |
+| card or backplane (no `key_custody`) | TPM quote | `tpm` | everything |
+| `tpm` (host TPM through hull's proxy) | TPM quote | `hosted_tpm` | `vm_host`, `khold`, `s3_storage` |
+| `software` | enrollment window | `hosted_software` | only where the operator allows it per host |
+
+The `hosted_tpm` quote covers PCRs 0-7 (firmware), 11 (the hull UKI), 13
+(the helm guest image) and 15 (the provisioning file); the data layer
+learns 0-7 at first boot as for any host and pins 11 and 13 from the
+image catalog. A `hosted_software` host enrolls through
+`POST /v1/enroll/window` (`{host_id, csr}` from the window's MAC, answered
+as `/v1/enroll/finish` is) and renews with
+`POST /v1/enroll/renew/window` over mTLS; neither takes a quote. A
+placement requirement `trust: tpm` on an instance type, tenant or volume
+class keeps work off both hosted levels (Requirement 6.9).
+
 ### Enrollment wire format
 
 Task 8 fixed the formats so that a Kythira host image, a real TPM driven by
