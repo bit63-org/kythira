@@ -51,6 +51,11 @@ add_test(NAME sns_real_deliveries_checker
     COMMAND "${Python3_EXECUTABLE}" "${_sns_dir}tests/evidence/deliveries/check_deliveries.py"
             --self-test)
 
+# Task 12: the differential tool's normaliser and comparison, offline (the
+# replay against sns_node runs in sns-module.yml's client job).
+add_test(NAME sns_differential_tool
+    COMMAND "${Python3_EXECUTABLE}" "${_sns_dir}tests/differential/test_sns_differential.py")
+
 # Task 1: sns_node links and runs.
 add_test(NAME sns_node_self_test COMMAND sns_node --self-test)
 
@@ -61,6 +66,7 @@ set_tests_properties(
     sns_wire_evidence
     sns_real_deliveries
     sns_real_deliveries_checker
+    sns_differential_tool
     sns_node_self_test
     PROPERTIES LABELS "unit;sns;sns-module" TIMEOUT 60)
 

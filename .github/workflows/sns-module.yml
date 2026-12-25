@@ -556,3 +556,14 @@ jobs:
             echo "### $layout"
             SNS_SUITE_LAYOUT=$layout services/sns/tests/clients/run_suite.sh
           done
+
+      # Task 12 (Requirement 12.4), the CI part: the differential mix
+      # against a fresh node, twice (it must answer alike), then against
+      # every recording of real SNS
+      # (services/sns/tests/differential/recordings/).
+      - name: Replay the SNS differential
+        env:
+          SNS_NODE: ${{ runner.temp }}/nodes/sns_node
+          SQS_NODE: ${{ runner.temp }}/nodes/sqs_node
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: services/sns/tests/differential/run_replay.sh
