@@ -748,8 +748,12 @@ private:
     /// (`signing_share_config::_activation_ms`), well after every node read
     /// it.
     static constexpr std::chrono::milliseconds k_key_sync_interval{10'000};
-    /// How often a node without a key tries again.
+    /// How often a node without a key tries again, and the least time
+    /// between two reads a certificate lookup asks for.
     static constexpr std::chrono::milliseconds k_key_retry_interval{200};
+    /// How long a request for a certificate the keyring lacks waits for
+    /// the shared keys to be read again.
+    static constexpr std::chrono::milliseconds k_key_lookup_wait{2000};
     /// How long a data node lets a remote read wait for its replica to
     /// reach the index the caller has seen.
     static constexpr std::chrono::milliseconds k_read_wait{2000};
@@ -940,9 +944,51 @@ private:
         _service = std::make_unique<sns::sns_service>(topics(), sc);
         _service->attach(*_front_end);
         _front_end->set_public_route(sns::chain_routes(
-            {sns::certificate_route(*_keyring),
+            {certificate_route(),
              sns::subscription_link_route(*_service, _opt._region, _opt._partition),
              sns::unsubscribe_link_route(*_service, _opt._region, _opt._partition)}));
+    }
+
+    /// The certificates of the keyring, and with a shared key one more
+    /// read of the topic state when a certificate is asked for that the
+    /// keyring lacks. The first shared key signs at once, so a delivery
+    /// node can name a certificate before this front end's sync has read
+    /// it: a subscriber that fetched it then was refused, and validators
+    /// fetch it on the first message they see.
+    auto certificate_route()
+        -> std::function<std::optional<sns::front_end_response>(const sns::front_end_request&)> {
+        auto serve = sns::certificate_route(*_keyring);
+        return [this, serve](
+                   const sns::front_end_request& req) -> std::optional<sns::front_end_response> {
+            if (auto r = serve(req)) {
+                return r;
+            }
+            if (!_key_sync || !sns::signing_keyring::names_certificate(req._path)) {
+                return std::nullopt;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + k_key_lookup_wait;
+            while (sync_keys_now(deadline)) {
+                if (auto r = serve(req)) {
+                    return r;
+                }
+            }
+            return std::nullopt;
+        };
+    }
+
+    /// Has the key thread run one more step, started after this call, and
+    /// waits for it; false at the deadline or when the thread stops.
+    /// Requests coalesce: callers waiting together share the step.
+    auto sync_keys_now(std::chrono::steady_clock::time_point deadline) -> bool {
+        std::unique_lock lock(_key_mutex);
+        // A step already running may have read before the caller's key
+        // went in: wait for the one after it.
+        const auto target = _key_steps_done + (_key_step_running ? 2 : 1);
+        _key_wanted = true;
+        _key_cv.notify_all();
+        return _key_cv.wait_until(lock, deadline, [&] {
+            return _key_steps_done >= target || !_key_syncing.load(std::memory_order_acquire);
+        }) && _key_syncing.load(std::memory_order_acquire);
     }
 
     void send_confirmation(const sns::topic_record& t, const sns::subscription_record& s) {
@@ -1048,6 +1094,12 @@ private:
         _key_thread = std::thread([this] {
             bool started = false;
             while (_key_syncing.load(std::memory_order_acquire)) {
+                const auto step_started = std::chrono::steady_clock::now();
+                {
+                    const std::scoped_lock lock(_key_mutex);
+                    _key_step_running = true;
+                    _key_wanted = false;
+                }
                 bool have = false;
                 try {
                     have = _key_sync->step();
@@ -1064,16 +1116,31 @@ private:
                 }
                 const auto wait = have ? k_key_sync_interval : k_key_retry_interval;
                 const auto until = std::chrono::steady_clock::now() + wait;
-                while (_key_syncing.load(std::memory_order_acquire) &&
-                       std::chrono::steady_clock::now() < until) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::unique_lock lock(_key_mutex);
+                _key_step_running = false;
+                ++_key_steps_done;
+                _key_cv.notify_all();
+                // A certificate lookup that missed asks for the next step
+                // early, but no sooner than the retry interval, so requests
+                // for unknown certificates cannot drive reads any faster.
+                _key_cv.wait_until(lock, until, [&] {
+                    return !_key_syncing.load(std::memory_order_acquire) || _key_wanted;
+                });
+                if (_key_wanted) {
+                    _key_cv.wait_until(lock, step_started + k_key_retry_interval, [&] {
+                        return !_key_syncing.load(std::memory_order_acquire);
+                    });
                 }
             }
         });
     }
 
     void stop_key_sync() {
-        _key_syncing.store(false, std::memory_order_release);
+        {
+            const std::scoped_lock lock(_key_mutex);
+            _key_syncing.store(false, std::memory_order_release);
+            _key_cv.notify_all();
+        }
         if (_key_thread.joinable()) {
             _key_thread.join();
         }
@@ -1148,6 +1215,12 @@ private:
     std::unique_ptr<sns::signing_key_sync> _key_sync;
     std::atomic<bool> _key_syncing{false};
     std::thread _key_thread;
+    /// Lets a certificate lookup wake the key thread and wait for its step.
+    std::mutex _key_mutex;
+    std::condition_variable _key_cv;
+    std::uint64_t _key_steps_done = 0;
+    bool _key_step_running = false;
+    bool _key_wanted = false;
     std::atomic<std::uint64_t> _keys_committed{0};
     std::atomic<std::uint64_t> _keys_unopened{0};
     std::unique_ptr<sns::delivery_worker> _worker;

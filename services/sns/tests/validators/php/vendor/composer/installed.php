@@ -1,0 +1,41 @@
+<?php return array(
+    'root' => array(
+        'name' => 'kythira/sns-validator-check',
+        'pretty_version' => 'dev-main',
+        'version' => 'dev-main',
+        'reference' => '295e08d233541991f27cba9055638d3daf315661',
+        'type' => 'library',
+        'install_path' => __DIR__ . '/../../',
+        'aliases' => array(),
+        'dev' => true,
+    ),
+    'versions' => array(
+        'aws/aws-php-sns-message-validator' => array(
+            'pretty_version' => '1.10.3',
+            'version' => '1.10.3.0',
+            'reference' => '427ed077b9d718824da49505e63ad4c0818f0569',
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../aws/aws-php-sns-message-validator',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'kythira/sns-validator-check' => array(
+            'pretty_version' => 'dev-main',
+            'version' => 'dev-main',
+            'reference' => '295e08d233541991f27cba9055638d3daf315661',
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../../',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+        'psr/http-message' => array(
+            'pretty_version' => '2.0',
+            'version' => '2.0.0.0',
+            'reference' => '402d35bcb92c70c026d1a6a9883f06b2ead23d71',
+            'type' => 'library',
+            'install_path' => __DIR__ . '/../psr/http-message',
+            'aliases' => array(),
+            'dev_requirement' => false,
+        ),
+    ),
+);

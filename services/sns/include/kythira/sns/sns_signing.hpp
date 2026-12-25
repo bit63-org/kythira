@@ -329,6 +329,9 @@ struct keyring_config {
 
 class signing_keyring {
 public:
+    static constexpr std::string_view k_cert_prefix = "/SimpleNotificationService-";
+    static constexpr std::string_view k_cert_suffix = ".pem";
+
     explicit signing_keyring(keyring_config config) : _config(std::move(config)) {}
 
     /// Makes `key` current. The key it replaces keeps being served until
@@ -376,16 +379,23 @@ public:
         return _config._cert_base_url + "SimpleNotificationService-" + std::string(id) + ".pem";
     }
 
+    /// Whether a request path has the shape of a certificate's
+    /// (`/SimpleNotificationService-<id>.pem`), whether or not this
+    /// keyring holds it.
+    [[nodiscard]] static auto names_certificate(std::string_view path) -> bool {
+        return path.starts_with(k_cert_prefix) && path.ends_with(k_cert_suffix) &&
+               path.size() > k_cert_prefix.size() + k_cert_suffix.size();
+    }
+
     /// The certificate a request path names (`/SimpleNotificationService-
     /// <id>.pem`), for the front end's public route.
     [[nodiscard]] auto certificate_for_path(std::string_view path) const
         -> std::optional<std::string> {
-        constexpr std::string_view prefix = "/SimpleNotificationService-";
-        constexpr std::string_view suffix = ".pem";
-        if (!path.starts_with(prefix) || !path.ends_with(suffix)) {
+        if (!names_certificate(path)) {
             return std::nullopt;
         }
-        const auto id = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
+        const auto id = path.substr(k_cert_prefix.size(),
+                                    path.size() - k_cert_prefix.size() - k_cert_suffix.size());
         const std::scoped_lock lock(_mutex);
         for (const auto& e : _keys) {
             if (e._key.id() == id) {
