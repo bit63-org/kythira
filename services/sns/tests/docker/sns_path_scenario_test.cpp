@@ -157,6 +157,34 @@ void release(int node) {
     BOOST_TEST_REQUIRE(r.code == 0, "releasing " << node << ": " << r.out);
 }
 
+/// Moves data node `node`'s publish log in place: to its disk ("local") or
+/// to a volume on segment node `segment_node`.
+///
+/// Tried three times, as an evacuation is: the data node may never have
+/// dialled the segment node, and under rootless Podman aardvark-dns can
+/// answer no lookup for 40 s or more after one of a name that is gone
+/// (bounded_resolver.hpp), so the first attempt can spend its 30 s volume
+/// wait without resolving the name. A refused move changes nothing, the
+/// lookup goes on in the background, and the next attempt dials what it
+/// found.
+void move_store(int node, const std::string& to, const std::string& segment_node = {}) {
+    std::vector<std::string> args{"store", url(node), to};
+    if (!segment_node.empty()) {
+        args.push_back(segment_node);
+    }
+    os::CmdResult r;
+    for (int i = 0; i < 3; ++i) {
+        r = client(args);
+        if (r.code == 0) {
+            BOOST_TEST_MESSAGE(now() << " publish log of " << node << " moved to " << to);
+            return;
+        }
+        BOOST_TEST_MESSAGE(now() << " moving " << node << "'s publish log: " << r.out);
+        std::this_thread::sleep_for(5s);
+    }
+    BOOST_TEST_REQUIRE(r.code == 0, "moving " << node << "'s publish log: " << r.out);
+}
+
 void let_run(std::chrono::seconds s) {
     std::this_thread::sleep_for(s);
 }
@@ -209,14 +237,8 @@ boost::json::object stop_load() {
     return v.as_object();
 }
 
-}  // namespace
-
-BOOST_AUTO_TEST_CASE(the_whole_path_survives_a_node_kill_in_every_layer) {
-    stack_fixture stack;
-    wait_for({url(1), url(2), url(3), "http://sqs:9324"});
-
-    // The load runs from here to the end, on whichever nodes answer. It
-    // creates the topics, queues and subscriptions, then says "ready".
+/// Starts the load and waits until it has its topics and subscriptions.
+void start_load() {
     up({"load"});
     for (int i = 0;; ++i) {
         const auto l = os::real_exec({os::container_runtime(), "logs", k_load});
@@ -226,6 +248,34 @@ BOOST_AUTO_TEST_CASE(the_whole_path_survives_a_node_kill_in_every_layer) {
         BOOST_TEST_REQUIRE(i < 120, "the load did not start: " << l.out);
         std::this_thread::sleep_for(1s);
     }
+}
+
+/// Every acknowledged publish arrived, FIFO groups in order, under load
+/// all along, and few delivered twice.
+void check_summary(const boost::json::object& summary) {
+    BOOST_TEST_MESSAGE("summary: " << boost::json::serialize(summary));
+    BOOST_TEST(summary.at("problems").as_array().empty());
+    // Enough traffic that every step ran under load.
+    BOOST_TEST(summary.at("sent_standard").to_number<std::int64_t>() > 300);
+    BOOST_TEST(summary.at("sent_fifo").to_number<std::int64_t>() > 300);
+    // At least once, but not over and over: a kill delivers a pass or two
+    // again, never the log. A worker that delivers again on every pass
+    // while its commits go unanswered, or that reads its cursors from a
+    // replica left behind, shows as thousands here.
+    const auto sent = summary.at("sent_standard").to_number<std::int64_t>();
+    BOOST_TEST(summary.at("duplicates_sqs").to_number<std::int64_t>() < sent / 10);
+    BOOST_TEST(summary.at("duplicates_http").to_number<std::int64_t>() < sent / 10);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_whole_path_survives_a_node_kill_in_every_layer) {
+    stack_fixture stack;
+    wait_for({url(1), url(2), url(3), "http://sqs:9324"});
+
+    // The load runs from here to the end, on whichever nodes answer. It
+    // creates the topics, queues and subscriptions, then says "ready".
+    start_load();
     let_run(10s);
 
     // ---- Co-located to split -------------------------------------------
@@ -279,17 +329,63 @@ BOOST_AUTO_TEST_CASE(the_whole_path_survives_a_node_kill_in_every_layer) {
     stop({"seg-1", "seg-2", "seg-3"});
     let_run(15s);
 
-    const auto summary = stop_load();
-    BOOST_TEST_MESSAGE("summary: " << boost::json::serialize(summary));
-    BOOST_TEST(summary.at("problems").as_array().empty());
-    // Enough traffic that every step ran under load.
-    BOOST_TEST(summary.at("sent_standard").to_number<std::int64_t>() > 300);
-    BOOST_TEST(summary.at("sent_fifo").to_number<std::int64_t>() > 300);
-    // At least once, but not over and over: a kill delivers a pass or two
-    // again, never the log. A worker that delivers again on every pass
-    // while its commits go unanswered, or that reads its cursors from a
-    // replica left behind, shows as thousands here.
-    const auto sent = summary.at("sent_standard").to_number<std::int64_t>();
-    BOOST_TEST(summary.at("duplicates_sqs").to_number<std::int64_t>() < sent / 10);
-    BOOST_TEST(summary.at("duplicates_http").to_number<std::int64_t>() < sent / 10);
+    check_summary(stop_load());
+}
+
+BOOST_AUTO_TEST_CASE(the_path_stops_and_reverses_midway) {
+    // Halfway from co-located to split, the move turns round: two of the
+    // three founders have handed their seats to data nodes on volumes when
+    // the path goes back, the released founders rejoining and taking their
+    // seats again. On the way, a co-located node's publish log moves in
+    // place to a volume and back (the other way of moving the log), with
+    // its segment node killed while the log is there.
+    stack_fixture stack;
+    wait_for({url(1), url(2), url(3), "http://sqs:9324"});
+    start_load();
+    let_run(10s);
+
+    const std::vector<int> data{1, 2, 3, 4, 5, 6};
+    up({"seg-1", "seg-2", "seg-3"});
+    up({"sns-4", "sns-5"});
+    up({"dl-1", "dl-2", "fe-1", "fe-2", "gw-1", "gw-2"});
+    wait_for({url("gw-1"), url("gw-2")});
+
+    evacuate(2, 1, 4, data);
+    release(1);
+    kill_and_restart("dl-2");
+    let_run(10s);
+    evacuate(3, 2, 5, data);
+    release(2);
+    kill_and_restart("fe-2");
+    let_run(10s);
+
+    // ---- Stop, and back --------------------------------------------------
+    // A released founder discards its replica at its next start and waits
+    // to be added again, as a joining node does.
+    for (const auto* svc : {"sns-1", "sns-2"}) {
+        BOOST_TEST_MESSAGE(now() << " restarting " << svc);
+        run_checked(compose_cmd({"restart", "-t", "40", svc}));
+    }
+    wait_for({url(1), url(2)});
+    evacuate(3, 5, 2, data);
+    release(5);
+    kill_and_restart(service(2));
+    let_run(10s);
+    evacuate(3, 4, 1, data);
+    release(4);
+
+    // ---- The publish log in place ----------------------------------------
+    move_store(3, "volume", "23");
+    kill_and_restart("seg-3");
+    let_run(15s);
+    move_store(3, "local");
+    let_run(10s);
+
+    stop({"gw-1", "gw-2"});
+    let_run(10s);
+    stop({"fe-1", "fe-2", "dl-1", "dl-2", "sns-4", "sns-5"});
+    stop({"seg-1", "seg-2", "seg-3"});
+    let_run(15s);
+
+    check_summary(stop_load());
 }
