@@ -509,6 +509,16 @@ first builds it to that design). Each task is one PR unless noted.
   - Spend planned (Clark, December 1, 2026): a cheap run, mostly API
     calls, expected once the rest of this spec is done. Each run still
     needs Clark's go
+  - Done (December 25, 2026): the CI part's tool.
+    `services/sns/tests/differential/sns_differential.py` runs a seeded
+    mix of API calls only (no delivery leaves the account: its SQS
+    subscriptions name queues that never exist), normalises ARNs,
+    subscription ids, account and region, and compares step by step;
+    `run_replay.sh` runs it twice against `sns_node` in the client job
+    and then against every recording. Its first self-check found
+    TagResource answering without the result wrapper botocore requires
+    (fixed). The recordings themselves need a real-SNS run, so each waits
+    for Clark's go (`recordings/README.md`).
   - _Requirements: 12.4_
 
 - [ ] 13. Measurement and documentation
