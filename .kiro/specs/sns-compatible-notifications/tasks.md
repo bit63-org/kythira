@@ -519,6 +519,14 @@ first builds it to that design). Each task is one PR unless noted.
     TagResource answering without the result wrapper botocore requires
     (fixed). The recordings themselves need a real-SNS run, so each waits
     for Clark's go (`recordings/README.md`).
+  - Done (December 25, 2026): the SDK validators, in CI rather than the
+    real-cloud bundle, since checking Kythira's signatures needs no AWS
+    account. `services/sns/tests/validators/run_validators.sh` runs
+    `sns_node` with TLS under a throwaway CA and has
+    `aws/aws-php-sns-message-validator` 1.10.3 and `sns-validator` 0.3.6,
+    each pointed at the node's host, accept every confirmation and
+    notification (SignatureVersion 1 and 2), refuse a tampered copy, and
+    refuse the host with their default pattern.
   - _Requirements: 12.4_
 
 - [ ] 13. Measurement and documentation

@@ -1,0 +1,10 @@
+{
+  "name": "kythira-sns-validator-check",
+  "private": true,
+  "description": "Runs the sns-validator package over Kythira's deliveries",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "sns-validator": "0.3.6"
+  }
+}

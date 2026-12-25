@@ -1,0 +1,12 @@
+{
+    "name": "kythira/sns-validator-check",
+    "description": "Runs AWS's PHP SNS message validator over Kythira's deliveries",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.1",
+        "aws/aws-php-sns-message-validator": "1.10.3"
+    },
+    "config": {
+        "allow-plugins": false
+    }
+}
