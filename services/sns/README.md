@@ -51,6 +51,9 @@ Built when `CONFIG_SNS=y` (`services/sns/Kconfig`, off by default).
 | `include/kythira/sns/sns_gateway.hpp` | a gateway apart from front ends: the authenticated call it hands a front end after checking the client's signature, and the forwarder that takes front ends in turn | 9 |
 | `cmd/sns_node/sns_module.hpp` | the SNS service module (number 10) for `kythira_node` and durable `sns_node`: one Raft group, the publish log in the node's record segment store, a delivery worker per data node under leases, and the layers of `KYTHIRA_SNS_ROLES` | 9 |
 | `cmd/sns_node/` | the daemon: in memory on one node, or the durable module when `KYTHIRA_NODE_DATA_DIR` is set; delivering to SQS, HTTP/HTTPS and SMTP with signed documents; `--self-test` checks the operation table | 1, 9 |
+| `doc/layers.md`, `doc/delivery.md`, `doc/encryption.md`, `doc/migration.md` | choosing a layout and sizing each layer; what publishers and subscribers can count on; SSE; moving a running cluster between layouts | 13 |
+| `tools/sns_admin.py` | the migration runbook's membership calls: evacuate, status, cancel, release and in-place publish log moves | 13 |
+| `tools/sns_load.py`, `tools/sns_measure.sh`, `doc/measurements.md` | publish and delivery latency and throughput by fan-out, and the rows taken with them | 13 |
 
 ## Upgrading the model
 

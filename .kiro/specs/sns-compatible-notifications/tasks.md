@@ -543,5 +543,24 @@ first builds it to that design). Each task is one PR unless noted.
     recordings. The task stays open until then.
   - _Requirements: 12.4_
 
-- [ ] 13. Measurement and documentation
+- [x] 13. Measurement and documentation
+  - Done (December 25, 2026): `services/sns/tools/sns_load.py` (publish
+    latency and throughput, delivery latency and throughput by fan-out,
+    SQS and HTTP subscribers, standard and FIFO) and `sns_measure.sh`,
+    which starts the in-memory, co-located and split layouts on one host
+    and takes the standard rows; `doc/measurements.md` holds them from a
+    4-vCPU development container. `doc/` now covers configuration, the
+    five layers and sizing (`layers.md`), delivery semantics
+    (`delivery.md`), signatures and validators (`signatures.md`),
+    encryption (`encryption.md`), unsupported operations
+    (`unsupported.md`) and the migration runbook (`migration.md`), with
+    `services/sns/tools/sns_admin.py` making the runbook's membership
+    calls.
+  - Found by the measurements, not fixed here: a durable node's delivery
+    worker is not woken by a publish, so an unloaded cluster takes up to
+    `SNS_DELIVERY_IDLE_MS` (200 ms) to start a delivery; and `sns_node`
+    gives every topic one log partition and one subscription bucket, so
+    one worker delivers a topic (600 to 650 deliveries a second on the
+    development container). Waking workers on apply and settings for the
+    partition and bucket counts are follow-ups.
   - _Requirements: 12.5, 13.1_
