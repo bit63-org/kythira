@@ -271,13 +271,17 @@ def setup(sns, sqs):
     raw = {"RawMessageDelivery": "true"}
     sns.call("subscribe", TopicArn=std_t, Protocol="sqs", Endpoint=arn(std_q), Attributes=raw)
     sns.call("subscribe", TopicArn=fifo_t, Protocol="sqs", Endpoint=arn(fifo_q), Attributes=raw)
+    subscribe_http(sns, std_t)
+    return std_q, fifo_q, std_t, fifo_t
+
+
+def subscribe_http(sns, topic):
     sns.call(
         "subscribe",
-        TopicArn=std_t,
+        TopicArn=topic,
         Protocol="http",
         Endpoint="http://load:%d/hook" % HOOK_PORT,
     )
-    return std_q, fifo_q, std_t, fifo_t
 
 
 def publish_std(sns, topic, stop):
@@ -404,7 +408,18 @@ def cmd_run():
         except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError) as e:
             log("setup:", e)
             time.sleep(1)
-    if not STATE.confirmed.wait(120):
+    # The confirmation is sent once. A restarted load container can be
+    # unreachable by name for a while under rootless Podman (aardvark-dns
+    # still answers the old address), so subscribe again, as a real
+    # subscriber would, which sends a new confirmation.
+    deadline = time.monotonic() + 120
+    while not STATE.confirmed.wait(15) and time.monotonic() < deadline:
+        log("no confirmation yet; subscribing again")
+        try:
+            subscribe_http(sns, std_t)
+        except (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError) as e:
+            log("subscribe:", e)
+    if not STATE.confirmed.is_set():
         log("the HTTP subscription was never confirmed")
         return 1
 
