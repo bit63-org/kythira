@@ -240,7 +240,10 @@ metric() {
 # no leader (put_no_leader and put_commit_refused in the refusal line).
 # Each pause gets up to a quarter more at random, so writers refused
 # together do not all come back in the same instant. The cell still
-# reports every first answer, so refusals stay visible.
+# reports every first answer, so refusals stay visible. Each attempt gets
+# KYTHIRA_PUT_MAX_SECONDS (default 600) before curl gives it up as 000,
+# so one stalled transfer fails its cell instead of holding the matrix
+# until the test's alarm, which reports no cell at all.
 matrix_put() {
     # Past the cell's time budget (see matrix_cell), a PUT not yet started
     # is skipped rather than sent.
@@ -248,6 +251,9 @@ matrix_put() {
         echo skip
         return
     fi
+    # Recorded before the first attempt, so the cell deletes every object
+    # that may have been stored and none it never sent.
+    [[ -n "${cell_sent:-}" ]] && echo "$1 $3" >> "$cell_sent"
     local attempt code codes="" delay_ms=250
     for ((attempt = 1; attempt <= ${KYTHIRA_PUT_ATTEMPTS:-6}; attempt++)); do
         if ((attempt > 1)); then
@@ -255,8 +261,8 @@ matrix_put() {
             ((delay_ms = delay_ms * 2 > 4000 ? 4000 : delay_ms * 2))
         fi
         code=$(head -c "$2" /dev/urandom |
-            curl -sS -o /dev/null -w '%{http_code}' -u "${user}:${password}" -T - "$1/$3" \
-                2>/dev/null) || code=000
+            curl -sS -o /dev/null -w '%{http_code}' -m "${KYTHIRA_PUT_MAX_SECONDS:-600}" \
+                -u "${user}:${password}" -T - "$1/$3" 2>/dev/null) || code=000
         codes="${codes:+${codes} }${code}"
         [[ "$code" == 503 ]] || break
     done
@@ -309,7 +315,9 @@ matrix_cell() {
     before=$(refusal_counters)
     begin=$(date +%s.%N)
     cell_deadline=$(( $(date +%s) + ${KYTHIRA_CELL_SECONDS:-120} ))
-    export cell_deadline
+    cell_sent="${scratch}/matrix-sent"
+    : > "$cell_sent"
+    export cell_deadline cell_sent
     attempts=$(xargs -P "$writers" -L 1 bash -c 'matrix_put "$@"' _ < "$jobs")
     end=$(date +%s.%N)
     # One line per PUT, its attempts' statuses first to last, or "skip" for
@@ -351,10 +359,15 @@ matrix_cell() {
         done
         echo "KYTHIRA_MATRIX_REFUSALS writers=${writers} size=${size} ${delta}"
     fi
-    while read -r node _ key; do
-        curl -sS -o /dev/null -u "${user}:${password}" -X DELETE "${node}/${key}" 2>/dev/null || true
-    done < "$jobs"
-    rm -f "$jobs"
+    # Only the PUTs sent, as many at once as the cell wrote with (at least
+    # 16): one DELETE at a time, each a commit that waits on its fsyncs,
+    # took as long as the cell itself on the bit63 pool's slow disks, and
+    # the 64 KiB cells' thousands of them alone ran the matrix past the
+    # test's 30-minute limit with every cell inside its budget.
+    xargs -P "$(( writers > 16 ? writers : 16 ))" -L 1 bash -c \
+        'curl -sS -o /dev/null -m 60 -u "${user}:${password}" -X DELETE "$1/$2" 2>/dev/null || true' \
+        _ < "$cell_sent"
+    rm -f "$jobs" "$cell_sent"
     [[ "$ok" == "$count" ]]
 }
 
