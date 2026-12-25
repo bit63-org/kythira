@@ -411,18 +411,10 @@ public:
                 return refused;
             }
             if (_opt.has(layers::role::data) && !_opt.has(layers::role::segments)) {
-                // Every voter's volume on its own segment node, settled
-                // now rather than at start.
-                std::vector<std::string> replicas;
-                for (const auto& v : _cluster_opt._voters) {
-                    replicas.push_back(kythira::host_node_id_text(v));
-                }
-                if (replicas.empty()) {
-                    replicas.emplace_back("1");
-                }
+                // Every founding voter's volume on its own segment node,
+                // settled now rather than at start (volume_assignments).
                 try {
-                    static_cast<void>(
-                        kythira::initial_volume_assignments("sns", replicas, _opt._segment_nodes));
+                    static_cast<void>(volume_assignments());
                 } catch (const std::invalid_argument& e) {
                     return std::string("SNS_SEGMENT_NODES: ") + e.what();
                 }
@@ -1735,18 +1727,45 @@ private:
         _store_move_status = boost::json::serialize(status);
     }
 
-    /// Where each voter's volume goes: the same answer on every node with
-    /// the same settings.
+    /// Where each data node's volume goes: the same answer on every node
+    /// with the same settings. The founding voters (`SNS_DATA_VOTERS`) take
+    /// one segment node each, as the group they form needs. A data node
+    /// that joins later is placed among the other joiners, in rounds of as
+    /// many as there are segment nodes in `KYTHIRA_NODE_PEERS` order, so
+    /// the three that replace three founders land on three segment nodes
+    /// rather than all on the first. Placing every peer at once would ask
+    /// for one segment node per peer, which a cluster that lists the nodes
+    /// of both ends of a move never has.
     [[nodiscard]] auto volume_assignments() const -> std::vector<kythira::volume_assignment> {
-        std::vector<std::string> replicas;
-        auto voters = _cluster_opt._voters;
-        if (voters.empty()) {
-            voters.push_back(_self);
+        auto founding = _cluster_opt._founding;
+        if (founding.empty()) {
+            // Not _self: the settings are checked before the host names it.
+            founding.push_back(_cluster_opt._self);
         }
-        for (const auto& v : voters) {
-            replicas.push_back(kythira::host_node_id_text(v));
+        std::vector<std::string> founders;
+        for (const auto& v : founding) {
+            founders.push_back(kythira::host_node_id_text(v));
         }
-        return kythira::initial_volume_assignments("sns", replicas, _opt._segment_nodes);
+        auto out = kythira::initial_volume_assignments("sns", founders, _opt._segment_nodes);
+        std::vector<std::string> round;
+        const auto place_round = [&] {
+            auto placed = kythira::initial_volume_assignments("sns", round, _opt._segment_nodes);
+            out.insert(out.end(), placed.begin(), placed.end());
+            round.clear();
+        };
+        for (const auto& v : _cluster_opt._voters) {
+            if (is_founding(v)) {
+                continue;
+            }
+            round.push_back(kythira::host_node_id_text(v));
+            if (round.size() == _opt._segment_nodes.size()) {
+                place_round();
+            }
+        }
+        if (!round.empty()) {
+            place_round();
+        }
+        return out;
     }
 
     /// The record segment store's fetch transport over the peers'
