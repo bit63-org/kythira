@@ -23,8 +23,14 @@
 /// agent's power steps over the same uplink. A data member serves the
 /// uplink on its own mutual-TLS listener when `KYTHIRA_METAL_UPLINK_PORT`
 /// is set; a member that does not lead answers 307 naming the leader's
-/// uplink (`UplinkEndpoint`), which the boot node follows. Gateway and
-/// front end still run only beside data.
+/// uplink (`UplinkEndpoint`), which the boot node follows.
+///
+/// **The gateway and front end apart** (task 14, Requirement 15.3). A node
+/// with those two roles and no data role holds no registry either: its
+/// admin API proposes and reads over the same uplink (registry_link.hpp),
+/// which a data member answers only for a front end whose certificate key
+/// it lists in `KYTHIRA_METAL_FRONT_END_KEYS`. Every such front end serves
+/// the API itself; only a member beside data redirects to the leader.
 ///
 /// Settings (`KYTHIRA_METAL_*`; the node's `KYTHIRA_NODE_*` give the id,
 /// the members, TLS and the data directory):
@@ -64,8 +70,11 @@
 ///   KYTHIRA_METAL_PEER_UPLINK_URLS  id=https://host:port of each member's
 ///                                   uplink, for the redirect [each member's
 ///                                   Raft host, this node's uplink port]
-///   KYTHIRA_METAL_UPLINK_URLS       boot apart: the data members' uplinks,
-///                                   tried in turn (required apart)
+///   KYTHIRA_METAL_UPLINK_URLS       apart from data: the data members'
+///                                   uplinks, tried in turn (required apart)
+///   KYTHIRA_METAL_FRONT_END_KEYS    data: the SHA-256 (hex) of each front
+///                                   end apart's certificate public key, the
+///                                   callers the registry link answers [none]
 ///   KYTHIRA_METAL_BOOT_BIND / _PORT the boot surface on the LAN
 ///                                   [0.0.0.0:8471 apart; off beside data
 ///                                   unless a port]
@@ -104,6 +113,7 @@
 
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
+#include <kythira/metal/registry_link.hpp>
 #include <kythira/metal/dnsmasq_child.hpp>
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_api.hpp>
@@ -194,6 +204,9 @@ struct metal_settings {
     std::string uplink_ca;
     std::map<std::string, std::string> peer_uplink_urls;
     std::vector<std::string> uplink_urls;
+    /// The front ends apart from data (task 14), by their certificates'
+    /// public keys' SHA-256: the only callers the registry link answers.
+    std::vector<m::bytes> front_end_keys;
     /// The boot surface on the LAN.
     std::string boot_bind = "0.0.0.0";
     std::optional<std::uint16_t> boot_port;
@@ -211,6 +224,9 @@ struct metal_settings {
     [[nodiscard]] auto has(m::role r) const -> bool { return roles.has(r); }
     /// A boot node with no registry of its own.
     [[nodiscard]] auto apart() const -> bool { return has(m::boot_role) && !has(m::data_role); }
+    /// No registry here: the boot layer, the API layers or both reach the
+    /// data members' over the uplink (tasks 5b-2 and 14).
+    [[nodiscard]] auto without_data() const -> bool { return !has(m::data_role); }
 };
 
 namespace module_detail {
@@ -380,6 +396,15 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
     s.uplink_key = env("KYTHIRA_METAL_UPLINK_TLS_KEY").value_or(node.tls_key);
     s.uplink_ca = env("KYTHIRA_METAL_UPLINK_TLS_CA").value_or(node.tls_ca);
     s.uplink_urls = md::split_list(get("KYTHIRA_METAL_UPLINK_URLS"));
+    for (const auto& item : md::split_list(get("KYTHIRA_METAL_FRONT_END_KEYS"))) {
+        auto key = item.size() == 64 ? m::api_detail::unhex(item) : std::nullopt;
+        if (!key) {
+            throw std::invalid_argument(
+                "KYTHIRA_METAL_FRONT_END_KEYS: each is 64 hex digits, the SHA-256 of a front "
+                "end's certificate public key");
+        }
+        s.front_end_keys.push_back(std::move(*key));
+    }
     s.boot_bind = env("KYTHIRA_METAL_BOOT_BIND").value_or(s.boot_bind);
     if (auto v = env("KYTHIRA_METAL_BOOT_PORT")) {
         s.boot_port = md::port("KYTHIRA_METAL_BOOT_PORT", *v);
@@ -490,28 +515,33 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
         s.voters.push_back(s.node_id);
     }
 
-    // The boot layer runs apart (task 5b-2); the gateway and front end
-    // still run beside data.
-    if (!s.has(m::data_role) && s.roles != m::role_set{m::boot_role}) {
+    // The boot layer (task 5b-2) and the gateway with the front end (task
+    // 14) each run apart from data, alone or together.
+    if (s.without_data() && !s.has(m::boot_role) && !s.has(m::gateway_role)) {
         throw std::invalid_argument(
-            "KYTHIRA_METAL_ROLES: without data only the boot layer runs on its own; gateway and "
-            "front_end run beside data");
+            "KYTHIRA_METAL_ROLES: a node without data runs the boot layer, the gateway and front "
+            "end, or both");
     }
     const bool uplink_tls = !s.uplink_cert.empty() && !s.uplink_key.empty() && !s.uplink_ca.empty();
-    if (s.apart()) {
+    if (s.without_data()) {
         if (s.uplink_urls.empty()) {
             throw std::invalid_argument(
-                "KYTHIRA_METAL_UPLINK_URLS is required: a boot node apart from data reaches the "
-                "registry through the data members' boot uplink");
+                "KYTHIRA_METAL_UPLINK_URLS is required: a node apart from data reaches the "
+                "registry through the data members' uplink");
         }
         if (!uplink_tls) {
             throw std::invalid_argument(
                 "KYTHIRA_METAL_UPLINK_TLS_CERT, _KEY and _CA (or the node's) are required: the "
-                "boot uplink is mutual TLS, and the data layer knows a boot node by its key");
+                "uplink is mutual TLS, and the data layer knows its callers by their keys");
         }
-        if (!s.boot_port) {
-            s.boot_port = 8471;
-        }
+    }
+    if (s.apart() && !s.boot_port) {
+        s.boot_port = 8471;
+    }
+    if (!s.front_end_keys.empty() && !s.uplink_port) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_FRONT_END_KEYS: front ends reach the registry over the uplink, so a "
+            "data member that lists them serves one (KYTHIRA_METAL_UPLINK_PORT)");
     }
     if (s.uplink_port && !s.has(m::data_role)) {
         throw std::invalid_argument("KYTHIRA_METAL_UPLINK_PORT: only a data member serves it");
@@ -627,8 +657,8 @@ public:
     /// The registry group, voted by every member; none on a boot node
     /// apart, which reaches the registry over the uplink.
     void register_groups(Host& host, const sn::group_space& space) override {
-        if (_settings.apart()) {
-            setup_apart();
+        if (_settings.without_data()) {
+            setup_without_data();
             return;
         }
         _group = space.to_host(m::registry_local_group);
@@ -736,7 +766,7 @@ public:
         }
         if (_settings.has(m::gateway_role)) {
             _api = std::make_unique<api_type>(
-                *_authorizer, *_registry, _sealer.get(),
+                *_authorizer, this->registry(), _sealer.get(),
                 m::metal_api_config{.partition = _settings.partition, .region = _settings.region});
             kythira::https::server_config hc;
             hc.bind_address = _settings.api_bind;
@@ -813,6 +843,9 @@ public:
                      {}},
                     {"workflow_passes", double(_passes.load()), {}}};
         }
+        if (_remote_registry) {
+            return {{"registry_index", double(_remote_registry->held_index()), {}}};
+        }
         if (!_raft || !_registry) {
             return {};
         }
@@ -831,7 +864,9 @@ public:
         return _registry && _registry->leader().has_value();
     }
     /// The registry, for tests.
-    [[nodiscard]] auto registry() -> m::registry_access& { return *_registry; }
+    [[nodiscard]] auto registry() -> m::registry_access& {
+        return _registry ? static_cast<m::registry_access&>(*_registry) : *_remote_registry;
+    }
     /// The simulated hosts, when on (tests make them fail).
     [[nodiscard]] auto environment() -> m::simulated_environment* { return _environment.get(); }
     [[nodiscard]] auto fleet() -> m::simulated_fleet* { return _fleet.get(); }
@@ -860,19 +895,32 @@ private:
             .count();
     }
 
-    /// A boot node apart: the uplink client, the last copy, the boot
-    /// surface and the agent over the uplink.
-    auto setup_apart() -> void {
+    /// A node apart from data: the uplink client, then a boot node's last
+    /// copy, boot surface and agent over the uplink, and the API layers'
+    /// registry over the same uplink (task 14, registry_link.hpp).
+    auto setup_without_data() -> void {
         kythira::mtls::client_config cc;
         cc.cert_path = _settings.uplink_cert;
         cc.key_path = _settings.uplink_key;
         cc.ca_path = _settings.uplink_ca;
         cc.timeout = std::chrono::milliseconds(10'000);
         _uplink_client = std::make_unique<kythira::mtls::client>(cc);
-        _remote_uplink = std::make_unique<m::remote_uplink>(
-            [this](std::string_view method, std::string_view path, std::string body) {
-                return uplink_call(method, path, std::move(body));
-            });
+        const auto transport = [this](std::string_view method, std::string_view path,
+                                      std::string body) {
+            return uplink_call(method, path, std::move(body));
+        };
+        if (_settings.has(m::gateway_role)) {
+            _remote_registry = std::make_unique<m::remote_registry>(transport);
+        }
+        if (_settings.has(m::boot_role)) {
+            setup_apart(transport);
+        }
+    }
+
+    /// A boot node apart: the last copy, the boot surface and the agent
+    /// over the uplink.
+    auto setup_apart(const m::boot_uplink_transport& transport) -> void {
+        _remote_uplink = std::make_unique<m::remote_uplink>(transport);
         m::boot_agent::driver_lookup drivers = [](const m::host_record&) -> m::host_power* {
             return nullptr;  // Redfish, IPMI and helm arrive with their tasks
         };
@@ -1065,6 +1113,16 @@ private:
         }
         const auto target = std::string_view(req.target());
         const auto path = target.substr(0, target.find('?'));
+        if (m::is_registry_link_path(path)) {
+            // Only a front end the operator listed (task 14).
+            if (std::ranges::find(_settings.front_end_keys, *key) ==
+                _settings.front_end_keys.end()) {
+                return json(403, {{"message", "no front end is listed with this certificate"}});
+            }
+            const auto out =
+                m::serve_registry_link(*_registry, req.method_string(), path, req.body());
+            return reply(out->status, out->content_type, out->body);
+        }
         const auto out = m::serve_boot_uplink(*_registry, req.method_string(), path, req.body(),
                                               *key, now_ms(), _checks.get());
         return reply(out.status, out.content_type, out.body);
@@ -1142,7 +1200,9 @@ private:
             res.prepare_payload();
             return res;
         };
-        if (!_registry->leads()) {
+        // Apart from data (task 14) every front end serves: the registry
+        // link finds the leader.
+        if (_registry && !_registry->leads()) {
             const auto leader = _registry->leader();
             const auto url = leader ? _settings.peer_urls.find(kythira::host_node_id_text(*leader))
                                     : _settings.peer_urls.end();
@@ -1208,7 +1268,7 @@ private:
                     }
                 }
             }
-            if (_settings.apart()) {
+            if (!_registry) {
                 continue;
             }
             if (!_registry->leads()) {
@@ -1271,6 +1331,7 @@ private:
     std::mutex _uplink_mutex;
     std::size_t _uplink_at = 0;
     std::unique_ptr<m::remote_uplink> _remote_uplink;
+    std::unique_ptr<m::remote_registry> _remote_registry;
     std::unique_ptr<m::checks_verifier> _checks;
     std::unique_ptr<m::local_uplink> _local_uplink;
     std::unique_ptr<kythira::mtls::client> _image_client;

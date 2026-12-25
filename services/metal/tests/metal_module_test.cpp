@@ -454,9 +454,18 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     boot_only["KYTHIRA_METAL_UPLINK_URLS"] = "https://127.0.0.1:1";
     BOOST_TEST(refused(boot_only).find("mutual TLS") != std::string::npos);
 
+    // The gateway and front end apart (task 14) need the uplink too.
     auto gateway_apart = env;
     gateway_apart["KYTHIRA_METAL_ROLES"] = "gateway,front_end";
-    BOOST_TEST(refused(gateway_apart).find("beside data") != std::string::npos);
+    BOOST_TEST(refused(gateway_apart).find("KYTHIRA_METAL_UPLINK_URLS") != std::string::npos);
+    auto front_end_alone = env;
+    front_end_alone["KYTHIRA_METAL_ROLES"] = "front_end";
+    BOOST_TEST(!refused(front_end_alone).empty());
+    auto keys_without_uplink = env;
+    keys_without_uplink["KYTHIRA_METAL_FRONT_END_KEYS"] = std::string(64, 'a');
+    BOOST_TEST(refused(keys_without_uplink).find("KYTHIRA_METAL_UPLINK_PORT") != std::string::npos);
+    keys_without_uplink["KYTHIRA_METAL_FRONT_END_KEYS"] = "abc";
+    BOOST_TEST(refused(keys_without_uplink).find("64 hex digits") != std::string::npos);
 
     auto uplink_in_the_clear = env;
     uplink_in_the_clear["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(port);
@@ -561,6 +570,81 @@ auto boot_get(std::uint16_t port, const std::string& target) -> std::pair<unsign
 }
 
 }  // namespace
+
+// Task 14, Requirement 15.3: the gateway and front end apart from data.
+// The admin API on a node with no registry proposes and reads over the
+// data member's uplink, and drives a host to service exactly as beside
+// data, reading its own writes; a front end whose key the data member does
+// not list is refused, and the data member's own API still answers.
+BOOST_AUTO_TEST_CASE(the_api_apart_from_data_drives_a_host_over_the_uplink) {
+    temp_dir dir;
+    kythira::metal::test::test_pki pki;
+    const auto data_tls = pki.issue("data", "DNS:localhost,IP:127.0.0.1");
+    const auto fe_tls = pki.issue("front-end", "DNS:fe.lan");
+    const auto stranger_tls = pki.issue("stranger", "DNS:other.lan");
+
+    const auto ports = kythira::testing::free_port_block(6);
+    const auto uplink_port = static_cast<std::uint16_t>(ports + 2);
+    auto data_env = base_env(dir, "1", ports, static_cast<std::uint16_t>(ports + 1));
+    data_env["KYTHIRA_METAL_UPLINK_BIND"] = "127.0.0.1";
+    data_env["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(uplink_port);
+    data_env["KYTHIRA_METAL_UPLINK_TLS_CERT"] = data_tls.cert;
+    data_env["KYTHIRA_METAL_UPLINK_TLS_KEY"] = data_tls.key;
+    data_env["KYTHIRA_METAL_UPLINK_TLS_CA"] = pki.ca_path();
+    data_env["KYTHIRA_METAL_FRONT_END_KEYS"] = key_fingerprint(fe_tls.cert);
+    const auto apart_env = [&](const std::string& id, std::uint16_t raft, std::uint16_t api,
+                               const auto& tls) {
+        auto e = base_env(dir, id, raft, api);
+        e["KYTHIRA_METAL_ROLES"] = "gateway,front_end";
+        e.erase("KYTHIRA_METAL_SIMULATED_HOSTS");
+        e["KYTHIRA_METAL_UPLINK_URLS"] = "https://127.0.0.1:" + std::to_string(uplink_port);
+        e["KYTHIRA_METAL_UPLINK_TLS_CERT"] = tls.cert;
+        e["KYTHIRA_METAL_UPLINK_TLS_KEY"] = tls.key;
+        e["KYTHIRA_METAL_UPLINK_TLS_CA"] = pki.ca_path();
+        return e;
+    };
+    auto data = std::make_unique<node>(data_env);
+    auto fe = std::make_unique<node>(apart_env("2", static_cast<std::uint16_t>(ports + 3),
+                                               static_cast<std::uint16_t>(ports + 4), fe_tls));
+    auto stranger =
+        std::make_unique<node>(apart_env("3", static_cast<std::uint16_t>(ports + 5),
+                                         static_cast<std::uint16_t>(ports + 6), stranger_tls));
+    BOOST_TEST(!fe->module().leads());
+
+    // Everything through the front end apart.
+    const auto id = provision_host(fe->port(), 1);
+    BOOST_TEST(wait_for([&] { return fe->port(); }, id, "in_service") == "in_service");
+    // The same registry beside data, and its own writes read back at once.
+    BOOST_TEST(state_of(data->port(), id) == "in_service");
+    auto r = call(fe->port(), "UpdateHost", {{"HostId", id}, {"Rack", ""}});
+    BOOST_TEST(r.status == 200U, r.raw);
+    r = call(fe->port(), "CordonHost", {{"HostId", id}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    BOOST_TEST(state_of(fe->port(), id) == "cordoned");
+    // A retried registration with its token answers the first result over
+    // the link as well.
+    r = call(fe->port(), "RegisterHost",
+             {{"Class", "storage"},
+              {"Role", "khold"},
+              {"Identity", {{"Macs", json::array{"02:00:00:00:01:09"}}, {"Serial", "SIM-9"}}},
+              {"Power", {{"Driver", "simulated"}}},
+              {"BootNode", "bn-1"},
+              {"ClientToken", "apart-9"}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    const auto again =
+        call(fe->port(), "RegisterHost",
+             {{"Class", "storage"},
+              {"Role", "khold"},
+              {"Identity", {{"Macs", json::array{"02:00:00:00:01:09"}}, {"Serial", "SIM-9"}}},
+              {"Power", {{"Driver", "simulated"}}},
+              {"BootNode", "bn-1"},
+              {"ClientToken", "apart-9"}});
+    BOOST_TEST(again.body.at("HostId") == r.body.at("HostId"));
+
+    // A front end the data member does not list gets nothing.
+    const auto refused = call_once(stranger->port(), "DescribeHosts", {});
+    BOOST_TEST(refused.status != 200U, refused.raw);
+}
 
 BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_its_last_copy) {
     temp_dir dir;

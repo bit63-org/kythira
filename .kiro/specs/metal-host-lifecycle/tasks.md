@@ -371,9 +371,13 @@ is one PR unless noted.
   - _Requirements: 12.1-12.4_
 
 - [ ] 14. Layer migrations
-  - Each layer co-located to independent and back under load in Docker
-    and rootless Podman, checking no lost acknowledged change and no
-    repeated power action; boot node handover between two boot nodes
+  - [x] 14-1. The gateway and front end apart from data: a registry link
+    over the uplink (propose one command, read with the held index),
+    served only to `KYTHIRA_METAL_FRONT_END_KEYS`; unit, fuzz and
+    in-process module tests
+  - [ ] 14-2. Each layer co-located to independent and back under load in
+    Docker and rootless Podman, checking no lost acknowledged change and
+    no repeated power action; boot node handover between two boot nodes
   - _Requirements: 14.4, 15.3_
 
 - [ ] 14a. Seeding a new AZ or region from an existing AZ
