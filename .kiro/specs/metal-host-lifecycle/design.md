@@ -252,6 +252,21 @@ read is the whole registry, which is small (hosts, images, boot nodes and
 racks); a delta read can replace it if fleets grow past a few thousand
 hosts.
 
+As built (task 14-2), the layer migrations are moves of the roles, not of
+state: the data layer holds the registry and never moves, and a member
+restarted with a different `KYTHIRA_METAL_ROLES` keeps its Raft log. The
+container scenario (`compose-layers.yml`) moves the gateway and front end
+to a node apart and back by pointing clients at it before the members
+restart without the API, and again before they stop it; it moves the boot
+layer apart by restarting every member without the boot role before the
+boot node apart starts, so that one boot node never runs in two places,
+and hands hosts from one boot node to another with `UpdateHost
+BootNode` before the first stops. A boot layer move happens while no
+power step is in flight. Each simulated power action is logged, and the
+scenario checks that across every process the count per host equals the
+power steps the registry recorded as done, and that every rack a client
+was answered for survives every move.
+
 ### Enrollment
 
 ```

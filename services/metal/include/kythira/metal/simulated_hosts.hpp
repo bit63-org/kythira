@@ -79,10 +79,23 @@ public:
         -> std::optional<std::string> {
         return _fault ? _fault(host_id, op) : std::nullopt;
     }
+    /// Called with "power_on" or "power_cycle" for each power action, the
+    /// ones a step must not repeat: a daemon logs them so a container
+    /// scenario can count them across processes (task 14-2).
+    auto on_power_action(std::function<void(std::uint64_t host_id, std::string_view action)> f)
+        -> void {
+        _on_power_action = std::move(f);
+    }
+    auto power_acted(std::uint64_t host_id, std::string_view action) -> void {
+        if (_on_power_action) {
+            _on_power_action(host_id, action);
+        }
+    }
 
 private:
     std::map<std::uint64_t, simulated_machine> _machines;
     simulated_fault _fault;
+    std::function<void(std::uint64_t, std::string_view)> _on_power_action;
 };
 
 /// The `simulated` power driver over one machine of a fleet.
@@ -107,7 +120,7 @@ public:
             return std::nullopt;  // as a BMC: already on
         }
         m.power = power_state::on;
-        boot(m);
+        boot(m, "power_on");
         return std::nullopt;
     }
     [[nodiscard]] auto power_off() -> std::optional<std::string> override {
@@ -125,7 +138,7 @@ public:
         if (m.power == power_state::off) {
             return "power cycle refused: the host is off";
         }
-        boot(m);
+        boot(m, "power_cycle");
         return std::nullopt;
     }
     [[nodiscard]] auto set_next_boot(boot_source source) -> std::optional<std::string> override {
@@ -138,8 +151,9 @@ public:
 
 private:
     auto machine() -> simulated_machine& { return _fleet.add(_host_id); }
-    static auto boot(simulated_machine& m) -> void {
+    auto boot(simulated_machine& m, std::string_view action) -> void {
         ++m.power_actions;
+        _fleet.power_acted(_host_id, action);
         if (m.next_boot == boot_source::network_once) {
             ++m.network_boots;
             m.next_boot = boot_source::local;

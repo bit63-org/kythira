@@ -29,6 +29,12 @@
 // data member killed on the way, runs dnsmasq from the configuration it
 // writes, and starts again from its sealed last copy with the whole data
 // layer stopped.
+//
+// A fourth case (task 14-2) runs compose-layers.yml: under a stream of
+// API writes, the gateway with the front end and the boot layer each move
+// from co-located to independent and back, and one boot node hands its
+// hosts to another, with no acknowledged write lost and no power step
+// acted on twice.
 
 #define BOOST_TEST_MODULE metal_lifecycle_scenario_test
 #include <boost/test/results_collector.hpp>
@@ -38,13 +44,17 @@
 
 #include <boost/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -341,13 +351,15 @@ BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
 
 namespace {
 
-/// A throwaway PKI for compose-boot.yml, made with the openssl command
-/// line in a fresh directory: a CA; a certificate per service, named by
-/// its service name; the last-copy key; a stand-in iPXE binary; and the
-/// boot node's key fingerprint as PutBootNode takes it.
+/// A throwaway PKI for compose-boot.yml and compose-layers.yml, made with
+/// the openssl command line in a fresh directory: a CA; a certificate per
+/// service, named by its service name; the last-copy key; a stand-in iPXE
+/// binary; each service's key fingerprint as PutBootNode and
+/// KYTHIRA_METAL_FRONT_END_KEYS take it; and an empty `layers` directory
+/// for compose-layers.yml's per-start layer files.
 struct boot_pki {
     std::string dir;
-    boot_pki() {
+    explicit boot_pki(const std::string& names = "metal-1 metal-2 metal-3 boot-1") {
         char tmpl[] = "/tmp/kythira-metal-boot-pki-XXXXXX";
         const char* made = ::mkdtemp(tmpl);
         BOOST_TEST_REQUIRE(made != nullptr);
@@ -357,17 +369,19 @@ struct boot_pki {
             "'; "
             "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
             "-keyout ca.key -out ca.pem -days 2 -subj /CN=metal-scenario-ca 2>/dev/null; "
-            "for n in metal-1 metal-2 metal-3 boot-1; do "
+            "for n in " +
+            names +
+            "; do "
             "openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout $n.key "
             "-out $n.csr -subj /CN=$n 2>/dev/null; "
             "printf 'subjectAltName=DNS:%s\\nextendedKeyUsage=serverAuth,clientAuth\\n' $n "
             "> $n.ext; "
             "openssl x509 -req -in $n.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out $n.pem "
-            "-days 2 -extfile $n.ext 2>/dev/null; done; "
+            "-days 2 -extfile $n.ext 2>/dev/null; "
+            "openssl x509 -pubkey -noout -in $n.pem | openssl pkey -pubin -outform DER | "
+            "sha256sum | cut -d' ' -f1 > $n.fp; done; "
             "openssl rand -hex 32 > cache.key; printf ipxe > snponly.efi; "
-            "openssl x509 -pubkey -noout -in boot-1.pem | openssl pkey -pubin -outform DER | "
-            "sha256sum | cut -d' ' -f1 > boot-1.fp; "
-            "chmod 755 .; chmod 644 *";
+            "chmod 644 *; mkdir layers; chmod 755 . layers";
         run_checked({"sh", "-c", script});
         ::setenv("KYTHIRA_METAL_BOOT_PKI", dir.c_str(), 1);
     }
@@ -380,8 +394,8 @@ struct boot_pki {
     boot_pki(boot_pki&&) = delete;
     boot_pki& operator=(boot_pki&&) = delete;
 
-    [[nodiscard]] std::string fingerprint() const {
-        auto fp = run_checked({"cat", dir + "/boot-1.fp"});
+    [[nodiscard]] std::string fingerprint(const std::string& name = "boot-1") const {
+        auto fp = run_checked({"cat", dir + "/" + name + ".fp"});
         while (!fp.empty() && (fp.back() == '\n' || fp.back() == '\r')) {
             fp.pop_back();
         }
@@ -483,4 +497,349 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_hosts_over_the_uplink) {
         }
     }
     BOOST_TEST(restored, "the boot node did not serve its last copy with the data layer down");
+}
+
+namespace {
+
+/// Runs compose-layers.yml for one case, then compose.yml again.
+struct layers_compose {
+    layers_compose() { g_compose_name = "compose-layers.yml"; }
+    ~layers_compose() { g_compose_name.clear(); }
+    layers_compose(const layers_compose&) = delete;
+    layers_compose& operator=(const layers_compose&) = delete;
+    layers_compose(layers_compose&&) = delete;
+    layers_compose& operator=(layers_compose&&) = delete;
+};
+
+/// Where the API is served now: the members, fe-1, or both while the
+/// layer moves. Read by the load writer's thread.
+std::mutex g_api_mutex;
+std::vector<std::string> g_api{"metal-1", "metal-2", "metal-3"};
+
+auto api_endpoints() -> std::vector<std::string> {
+    const std::scoped_lock lock(g_api_mutex);
+    return g_api;
+}
+
+void serve_api_from(std::vector<std::string> endpoints) {
+    BOOST_TEST_MESSAGE("API calls now go to " << endpoints.front()
+                                              << (endpoints.size() > 1 ? " and others" : ""));
+    const std::scoped_lock lock(g_api_mutex);
+    g_api = std::move(endpoints);
+}
+
+/// One kythira-metal call from the client container against `endpoint`.
+/// No Boost.Test here: the load writer's thread calls it too.
+std::optional<json::object> client_cli(const std::string& endpoint, const std::string& op,
+                                       const json::object& body) {
+    const auto r = os::real_exec(
+        compose_cmd({"exec", "-T", "client", "/usr/local/bin/kythira-metal", "--endpoint",
+                     "http://" + endpoint + ":8470", op, json::serialize(body)}));
+    if (r.code != 0) {
+        return std::nullopt;
+    }
+    const auto at = r.out.rfind("\n{");
+    const auto text = at == std::string::npos ? r.out : r.out.substr(at + 1);
+    boost::system::error_code ec;
+    auto v = json::parse(text, ec);
+    if (ec || !v.is_object()) {
+        return std::nullopt;
+    }
+    return v.as_object();
+}
+
+/// `client_cli` against each endpoint in turn until one answers or three
+/// minutes pass.
+json::object layer_call(const std::string& op, const json::object& body) {
+    const auto end = std::chrono::steady_clock::now() + 180s;
+    for (std::size_t i = 0;; ++i) {
+        const auto endpoints = api_endpoints();
+        if (auto r = client_cli(endpoints[i % endpoints.size()], op, body)) {
+            return *r;
+        }
+        BOOST_TEST_REQUIRE((std::chrono::steady_clock::now() < end), op << " never answered");
+        std::this_thread::sleep_for(1s);
+    }
+}
+
+json::object layer_host(std::uint64_t id) {
+    const auto r = layer_call("describe-hosts", {{"HostIds", json::array{id}}});
+    return r.at("Hosts").as_array().front().as_object();
+}
+
+/// Waits for each of `ids` to reach `want` with no goal left, which is
+/// also when no power step of theirs is in flight.
+void layer_wait(const std::vector<std::uint64_t>& ids, const std::string& want,
+                std::chrono::seconds deadline = 300s) {
+    const auto end = std::chrono::steady_clock::now() + deadline;
+    for (const auto id : ids) {
+        std::string last;
+        while (std::chrono::steady_clock::now() < end) {
+            const auto h = layer_host(id);
+            last = std::string(h.at("State").as_string());
+            const auto goal = h.contains("Goal") ? std::string(h.at("Goal").as_string()) : "";
+            if (last == want && (goal.empty() || goal == "none")) {
+                break;
+            }
+            std::this_thread::sleep_for(2s);
+        }
+        BOOST_TEST_REQUIRE(last == want, "host " << id << " is " << last << ", not " << want);
+    }
+}
+
+/// API writes all through the case: one new rack a time, each retried
+/// with its client token until an answer, so that every rack answered is
+/// an acknowledged change that must survive every move.
+class load_writer {
+public:
+    load_writer() : _thread([this] { run(); }) {}
+    ~load_writer() { stop(); }
+    load_writer(const load_writer&) = delete;
+    load_writer& operator=(const load_writer&) = delete;
+    load_writer(load_writer&&) = delete;
+    load_writer& operator=(load_writer&&) = delete;
+
+    void stop() {
+        _stop = true;
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+    }
+    [[nodiscard]] std::set<std::string> acknowledged() {
+        const std::scoped_lock lock(_mutex);
+        return _acked;
+    }
+    [[nodiscard]] std::size_t tried() const { return _tried; }
+
+private:
+    void run() {
+        for (std::size_t n = 0, turn = 0; !_stop; ++n) {
+            const auto id = "load-" + std::to_string(n);
+            for (int attempt = 0; attempt < 60 && !_stop; ++attempt) {
+                const auto endpoints = api_endpoints();
+                ++_tried;
+                if (client_cli(endpoints[turn++ % endpoints.size()], "register-rack",
+                               {{"RackId", id}, {"ClientToken", id}})) {
+                    const std::scoped_lock lock(_mutex);
+                    _acked.insert(id);
+                    break;
+                }
+                std::this_thread::sleep_for(1s);
+            }
+            std::this_thread::sleep_for(300ms);
+        }
+    }
+
+    std::atomic<bool> _stop{false};
+    std::atomic<std::size_t> _tried{0};
+    std::mutex _mutex;
+    std::set<std::string> _acked;
+    std::thread _thread;
+};
+
+/// Restarts each member in turn with `layers` as its layer file, waiting
+/// for the registry to answer between members so that two are never
+/// down at once.
+void restart_members_with(const boot_pki& pki, const std::string& layers) {
+    for (const int n : {1, 2, 3}) {
+        {
+            std::ofstream out(pki.dir + "/layers/" + service(n) + ".env");
+            out << layers;
+        }
+        BOOST_TEST_MESSAGE("restarting " << service(n) << " with " << layers);
+        run_checked(compose_cmd({"stop", "-t", "5", service(n)}));
+        run_checked(compose_cmd({"start", service(n)}));
+        std::this_thread::sleep_for(5s);
+        (void)layer_call("describe-hosts", {});
+    }
+}
+
+/// The simulated power actions every container ever logged, by host:
+/// how many, and how many by a data member's own boot agent.
+struct power_actions {
+    std::map<std::uint64_t, int> all;
+    std::map<std::uint64_t, int> by_members;
+};
+
+power_actions logged_power_actions() {
+    const auto r = os::real_exec(compose_cmd({"logs", "--no-color"}));
+    power_actions out;
+    const std::string mark = "metal: simulated host ";
+    std::size_t at = 0;
+    while ((at = r.out.find(mark, at)) != std::string::npos) {
+        const auto line_start = r.out.rfind('\n', at);
+        const auto prefix =
+            r.out.substr(line_start == std::string::npos ? 0 : line_start + 1,
+                         at - (line_start == std::string::npos ? 0 : line_start + 1));
+        at += mark.size();
+        const auto id = std::stoull(r.out.substr(at, r.out.find(' ', at) - at));
+        ++out.all[id];
+        if (prefix.find("metal-") != std::string::npos) {
+            ++out.by_members[id];
+        }
+    }
+    return out;
+}
+
+/// The power steps the registry recorded as done for host `id`, and the
+/// boot node that did the last one.
+std::pair<int, std::string> powered_steps(std::uint64_t id) {
+    const auto r = layer_call("describe-host-events", {{"HostId", id}});
+    int n = 0;
+    std::string last;
+    for (const auto& e : r.at("Events").as_array()) {
+        const auto& o = e.as_object();
+        if (std::string_view(o.at("Detail").as_string()).find("powered on for network boot") !=
+            std::string_view::npos) {
+            ++n;
+            last = std::string(o.at("Actor").as_string());
+        }
+    }
+    return {n, last};
+}
+
+std::uint64_t layer_register(int machine, const std::string& boot_node) {
+    const auto m = std::to_string(machine);
+    const auto r = layer_call(
+        "register-host",
+        {{"Class", "storage"},
+         {"Role", "khold"},
+         {"Identity", {{"Macs", json::array{"02:00:00:00:0c:" + m}}, {"Serial", "SIM-L" + m}}},
+         {"Power", {{"Driver", "simulated"}}},
+         {"ImageId", 1},
+         {"BootNode", boot_node},
+         {"ClientToken", "layers-register-" + m}});
+    return r.at("HostId").to_number<std::uint64_t>();
+}
+
+}  // namespace
+
+// Task 14-2, Requirements 14.4 and 15.3: under a steady stream of API
+// writes, the gateway with the front end and the boot layer each move
+// from co-located to independent and back, and the boot layer hands its
+// hosts from one boot node to another; hosts are provisioned while the
+// API layers move. No acknowledged write is lost, every host ends in
+// service, and no power step was acted on twice, counted across every
+// process that ever drove a host. (The boot layer moves only while no
+// power step is in flight: a simulated machine's power lives in the
+// process that drives it, so a boot agent that took over a running step
+// would read a machine it never saw as off. The resumed-step rule itself,
+// read first and power on only a host that is off, is unit-tested in
+// metal_workflow_test.)
+BOOST_AUTO_TEST_CASE(every_layer_moves_apart_and_back_under_load) {
+    boot_pki pki("metal-1 metal-2 metal-3 fe-1 boot-1 boot-2");
+    ::setenv("KYTHIRA_METAL_FRONT_END_KEYS", pki.fingerprint("fe-1").c_str(), 1);
+    layers_compose layers_file_in_use;
+    serve_api_from({"metal-1", "metal-2", "metal-3"});
+    // Every layer co-located; the boot nodes apart wait for their turn.
+    os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
+    run_checked(compose_cmd({"up", "-d", "metal-1", "metal-2", "metal-3", "fe-1", "client"}));
+    struct teardown {
+        ~teardown() {
+            const auto& results = boost::unit_test::results_collector.results(
+                boost::unit_test::framework::current_test_case().p_id);
+            if (!results.passed() || std::getenv("KYTHIRA_METAL_KEEP_LOGS") != nullptr) {
+                dump_logs();
+            }
+            os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
+            ::unsetenv("KYTHIRA_METAL_FRONT_END_KEYS");
+        }
+    } down;
+
+    for (const auto& [bn, svc] : {std::pair{"bn-1", "boot-1"}, std::pair{"bn-2", "boot-2"}}) {
+        layer_call("put-boot-node", {{"BootNodeId", bn},
+                                     {"CertificateFingerprint", pki.fingerprint(svc)},
+                                     {"Address", std::string(svc) + ":8471"},
+                                     {"ClientToken", std::string("layers-") + bn}});
+    }
+    layer_call("put-image", {{"Name", "khold-1"},
+                             {"Role", "khold"},
+                             {"S3Bucket", "images"},
+                             {"S3Key", "khold/khold-1.efi"},
+                             {"Digest", std::string(64, 'b')},
+                             {"Pcr11", std::string(64, 'c')},
+                             {"ClientToken", "layers-image"}});
+    load_writer load;
+
+    // 1. All co-located: two hosts to service through bn-1 on the leader.
+    std::vector<std::uint64_t> hosts{layer_register(11, "bn-1"), layer_register(12, "bn-1")};
+    for (const auto id : hosts) {
+        layer_call("provision-host", {{"HostId", id}});
+    }
+    layer_wait(hosts, "in_service");
+
+    // 2. The boot layer apart: every member drops it, then boot-1 (bn-1)
+    // starts, so bn-1 never runs in two places.
+    restart_members_with(pki, "KYTHIRA_METAL_ROLES=gateway,front_end,data\n");
+    run_checked(compose_cmd({"up", "-d", "boot-1"}));
+
+    // 3. The API layers apart, with two hosts booting through boot-1
+    // while every member restarts without them.
+    for (const int m : {13, 14}) {
+        hosts.push_back(layer_register(m, "bn-1"));
+        layer_call("provision-host", {{"HostId", hosts.back()}});
+    }
+    serve_api_from({"fe-1"});
+    restart_members_with(pki, "KYTHIRA_METAL_ROLES=data\n");
+    layer_wait(hosts, "in_service");
+    for (const auto id : hosts) {
+        BOOST_TEST(powered_steps(id).first > 0);
+    }
+    BOOST_TEST(powered_steps(hosts[2]).second == "bn-1");
+
+    // 4. The boot node hands over: boot-2 (bn-2) takes every host, then
+    // boot-1 stops; a reprovision is powered by bn-2.
+    run_checked(compose_cmd({"up", "-d", "boot-2"}));
+    for (const auto id : hosts) {
+        layer_call("update-host", {{"HostId", id}, {"BootNode", "bn-2"}});
+    }
+    run_checked(compose_cmd({"stop", "-t", "5", "boot-1"}));
+    const auto before_handover = powered_steps(hosts[0]).first;
+    layer_call("reprovision-host", {{"HostId", hosts[0]}});
+    layer_wait({hosts[0]}, "in_service");
+    BOOST_TEST(powered_steps(hosts[0]).first == before_handover + 1);
+    BOOST_TEST(powered_steps(hosts[0]).second == "bn-2");
+
+    // 5. The API layers back beside data, with two hosts booting through
+    // boot-2 while the members restart with them; fe-1 then stops.
+    for (const int m : {15, 16}) {
+        hosts.push_back(layer_register(m, "bn-2"));
+        layer_call("provision-host", {{"HostId", hosts.back()}});
+    }
+    restart_members_with(pki, "KYTHIRA_METAL_ROLES=gateway,front_end,data\n");
+    serve_api_from({"metal-1", "metal-2", "metal-3"});
+    run_checked(compose_cmd({"stop", "-t", "5", "fe-1"}));
+    layer_wait(hosts, "in_service");
+
+    // 6. The boot layer back beside data, as bn-2: boot-2 stops, then the
+    // members take the boot role; a reprovision is powered by a member.
+    run_checked(compose_cmd({"stop", "-t", "5", "boot-2"}));
+    restart_members_with(pki,
+                         "KYTHIRA_METAL_ROLES=gateway,front_end,data,boot\n"
+                         "KYTHIRA_METAL_BOOT_NODE_ID=bn-2\n");
+    const auto by_members = logged_power_actions().by_members[hosts[4]];
+    layer_call("reprovision-host", {{"HostId", hosts[4]}});
+    layer_wait({hosts[4]}, "in_service");
+    BOOST_TEST(logged_power_actions().by_members[hosts[4]] == by_members + 1);
+    BOOST_TEST(powered_steps(hosts[4]).second == "bn-2");
+
+    // No acknowledged write lost, and every power step acted on once.
+    load.stop();
+    const auto acked = load.acknowledged();
+    BOOST_TEST_MESSAGE(acked.size() << " racks acknowledged of " << load.tried() << " calls");
+    BOOST_TEST(acked.size() > 20U);
+    std::set<std::string> racks;
+    const auto listed = layer_call("describe-racks", {});
+    for (const auto& rk : listed.at("Racks").as_array()) {
+        racks.insert(std::string(rk.as_object().at("RackId").as_string()));
+    }
+    for (const auto& id : acked) {
+        BOOST_TEST(racks.contains(id), "acknowledged rack " << id << " is gone");
+    }
+    const auto actions = logged_power_actions();
+    for (const auto id : hosts) {
+        const auto it = actions.all.find(id);
+        BOOST_TEST((it == actions.all.end() ? 0 : it->second) == powered_steps(id).first,
+                   "host " << id << ": power actions against powered steps");
+    }
 }

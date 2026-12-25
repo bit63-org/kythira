@@ -726,6 +726,7 @@ public:
         if (_settings.has(m::boot_role)) {
             if (_settings.simulated) {
                 _fleet = std::make_unique<m::simulated_fleet>();
+                log_power_actions(*_fleet);
                 _drivers = std::make_unique<m::simulated_drivers>(*_fleet);
                 _environment = std::make_unique<m::simulated_environment>(*_fleet, *_registry);
             }
@@ -943,6 +944,16 @@ private:
             .count();
     }
 
+    /// One line per simulated power action, which the container scenario
+    /// counts across every process that ever drove a host (task 14-2).
+    auto log_power_actions(m::simulated_fleet& fleet) -> void {
+        fleet.on_power_action(
+            [id = _settings.boot_node_id](std::uint64_t host, std::string_view action) {
+                std::cout << "metal: simulated host " << host << " " << action << " by " << id
+                          << std::endl;
+            });
+    }
+
     /// A node apart from data: the uplink client, then a boot node's last
     /// copy, boot surface and agent over the uplink, and the API layers'
     /// registry over the same uplink (task 14, registry_link.hpp).
@@ -973,6 +984,7 @@ private:
             // The power side alone: the hosts' side of a simulated fleet
             // plays against the registry, which this node does not hold.
             _fleet = std::make_unique<m::simulated_fleet>();
+            log_power_actions(*_fleet);
             _drivers = std::make_unique<m::simulated_drivers>(*_fleet);
         }
         _agent = std::make_unique<m::boot_agent>(_settings.boot_node_id,
