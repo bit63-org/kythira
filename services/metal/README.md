@@ -33,6 +33,12 @@ the keys in `KYTHIRA_METAL_FRONT_END_KEYS` (the same fingerprint, comma
 separated). `include/kythira/metal/metal_roles.hpp` parses the variable and
 holds the start-time check.
 
+A new AZ's registry can start on a seed AZ's members and move onto its
+own: the seed's members name themselves in `KYTHIRA_METAL_VOTERS`, the
+new members wait as learners, and an admin moves the voters across one
+at a time with `kythira-metal add-registry-member` and
+`remove-registry-member`, watching `describe-registry-members`.
+
 A host's self-check report reaches the data layer through its boot node
 (`POST /v1/checks`), signed with the host's TPM key. Data members verify
 it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`

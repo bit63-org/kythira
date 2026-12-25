@@ -275,7 +275,7 @@ struct cluster {
     temp_dir dir;
     std::vector<std::unique_ptr<node>> nodes;
 
-    explicit cluster(std::size_t n) {
+    explicit cluster(std::size_t n, const std::function<void(std::size_t, env_map&)>& tweak = {}) {
         const auto raft = kythira::testing::free_port_block(static_cast<std::uint16_t>(n));
         const auto api = kythira::testing::free_port_block(static_cast<std::uint16_t>(n));
         std::string peers;
@@ -291,6 +291,9 @@ struct cluster {
             if (n > 1) {
                 env["KYTHIRA_NODE_PEERS"] = peers;
                 env["KYTHIRA_METAL_PEER_URLS"] = urls;
+            }
+            if (tweak) {
+                tweak(i, env);
             }
             nodes.push_back(std::make_unique<node>(std::move(env)));
         }
@@ -434,6 +437,65 @@ BOOST_AUTO_TEST_CASE(a_follower_redirects_and_a_new_leader_finishes_the_workflow
     BOOST_TEST(state_of(c.leader().port(), first) == "in_service");
 }
 
+// Task 14a, Requirement 14.2: the data layer moves from a seed's members
+// onto an AZ's own. Three of six members vote when the registry is made;
+// the other three wait as learners until AddRegistryMember promotes them,
+// RemoveRegistryMember then takes the seed out (its leader handing the
+// lead on first), and with the seed stopped the registry is whole and
+// takes new work on its own members.
+BOOST_AUTO_TEST_CASE(the_data_layer_moves_from_a_seed_onto_its_own_members) {
+    cluster c(6, [](std::size_t, env_map& env) { env["KYTHIRA_METAL_VOTERS"] = "1,2,3"; });
+    const auto seed = c.nodes[0]->port();
+    const auto members = [&](std::uint16_t port) {
+        const auto r = call(port, "DescribeRegistryMembers", {});
+        BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+        std::set<std::string> voters;
+        for (const auto& m : r.body.at("Members").as_array()) {
+            if (m.at("Voter").as_bool()) {
+                voters.insert(std::string(m.at("NodeId").as_string()));
+            }
+        }
+        return std::pair{voters, std::string(r.body.at("Leader").as_string())};
+    };
+    BOOST_TEST((members(seed).first == std::set<std::string>{"1", "2", "3"}));
+    for (std::size_t i = 3; i < 6; ++i) {
+        BOOST_TEST(!c.nodes[i]->module().leads());
+    }
+    const auto first = provision_host(seed, 1);
+    BOOST_TEST(wait_for([&] { return seed; }, first, "in_service") == "in_service");
+
+    for (const std::string id : {"4", "5", "6"}) {
+        const auto r = call(seed, "AddRegistryMember", {{"NodeId", id}}, std::chrono::seconds(90));
+        BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    }
+    // Done twice is done.
+    BOOST_TEST(call(seed, "AddRegistryMember", {{"NodeId", "4"}}).status == 200U);
+    BOOST_TEST(members(seed).first.size() == 6U);
+
+    const auto own = c.nodes[3]->port();
+    for (const std::string id : {"1", "2", "3"}) {
+        const auto r =
+            call(own, "RemoveRegistryMember", {{"NodeId", id}}, std::chrono::seconds(90));
+        BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    }
+    BOOST_TEST(call(own, "RemoveRegistryMember", {{"NodeId", "1"}}).status == 200U);
+    const auto [voters, leader] = members(own);
+    BOOST_TEST((voters == std::set<std::string>{"4", "5", "6"}));
+    BOOST_TEST(voters.contains(leader), leader);
+
+    // The seed goes; its registry stays, and new work runs on the AZ's own
+    // members (the new leader is boot node bn-1 too).
+    for (std::size_t i = 0; i < 3; ++i) {
+        c.nodes[i]->stop();
+    }
+    BOOST_TEST(state_of(own, first) == "in_service");
+    const auto second = provision_host(own, 2);
+    BOOST_TEST(wait_for([&] { return own; }, second, "in_service") == "in_service");
+
+    // A name that is no node id is refused.
+    BOOST_TEST(call(own, "RemoveRegistryMember", {{"NodeId", "not a node"}}).status == 409U);
+}
+
 BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     temp_dir dir;
     const auto port = kythira::testing::free_port();
@@ -521,6 +583,10 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     }
     s3_bad_url["KYTHIRA_METAL_IMAGE_S3_KEY_FILE"] = (dir.path / "s3-bad.key").string();
     BOOST_TEST(refused(s3_bad_url).find("<access key id> <secret>") != std::string::npos);
+
+    auto bad_voters = env;
+    bad_voters["KYTHIRA_METAL_VOTERS"] = "1,7";
+    BOOST_TEST(refused(bad_voters).find("not in KYTHIRA_NODE_PEERS") != std::string::npos);
 
     auto bad_interval = env;
     bad_interval["KYTHIRA_METAL_WORKFLOW_INTERVAL_MS"] = "fast";

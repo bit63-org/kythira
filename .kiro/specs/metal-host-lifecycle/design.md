@@ -267,6 +267,22 @@ scenario checks that across every process the count per host equals the
 power steps the registry recorded as done, and that every rack a client
 was answered for survives every move.
 
+As built (task 14a-1), seeding an AZ from another is a move of the
+registry group's members (Requirement 14.2). The seed's members create
+the registry with `KYTHIRA_METAL_VOTERS` naming only themselves; the new
+AZ's data members start with every member in `KYTHIRA_NODE_PEERS` and
+open their replica as learners, empty, so they never campaign.
+`AddRegistryMember` adds one as a learner and promotes it once it holds
+every entry the leader has applied; `RemoveRegistryMember` takes a seed
+member out, and a leader asked to remove itself first hands the lead to
+the most caught-up other voter and answers 503, so the client's retry
+reaches the new leader. Each call is judged against the current
+configuration, so a retry after a timeout is safe, and each waits at most
+20 seconds before asking for a retry. Changes are one member at a time
+through Raft's own configuration changes, never a rewrite of the voter
+list, so the quorum is never lost on the way. These calls are admin-only
+and only a data member serves them; a front end apart refuses them.
+
 ### Enrollment
 
 ```
