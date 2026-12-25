@@ -236,6 +236,10 @@ BOOST_AUTO_TEST_CASE(a_host_enrolls_through_the_data_layer_and_renews) {
     BOOST_TEST((h.pinned_pcrs.at(0) == w.tpm.pcr(0)));
     BOOST_TEST((h.ak_public == m::tpm2b_public(w.tpm.ak_public())));
     BOOST_TEST(!h.enrollment.has_value());
+    // The issuer recorded is the CA's own key (task 14a-2).
+    const auto ca_key = m::detail::key_sha256_of(w.ca.root_certificate_pem());
+    BOOST_TEST_REQUIRE(ca_key.has_value());
+    BOOST_TEST((h.certificate_issuer == *ca_key));
     const auto o = boost::json::parse(a.body).as_object();
     BOOST_TEST(has(std::string(o.at("chain").as_string()), "BEGIN CERTIFICATE"));
     BOOST_TEST(std::string(o.at("not_after").as_string()).size() == 20U);
@@ -265,6 +269,7 @@ BOOST_AUTO_TEST_CASE(a_host_enrolls_through_the_data_layer_and_renews) {
     BOOST_TEST(renewed != serial);
     h = w.host(id);
     BOOST_TEST(h.certificate_serial == renewed);
+    BOOST_TEST((h.certificate_issuer == *ca_key));
     BOOST_TEST(h.state == checking);
     BOOST_TEST(!h.enrollment.has_value());
 

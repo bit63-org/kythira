@@ -726,6 +726,15 @@ namespace boot_detail {
 
 // ---- the uplink and the image store ----------------------------------------------
 
+/// One renewal step (`begin` or `finish`, task 8b-3) from host `host_id`
+/// under its certificate of serial `serial_hex`, at `now_ms`: the status
+/// and JSON answer, or nothing when the registry was unreachable.
+/// `make_renewal_handler` (enrollment_service.hpp) builds the data
+/// layer's; the simulated hosts renew through it (task 14a-2).
+using host_renewal_handler = std::function<std::optional<std::pair<unsigned, std::string>>(
+    std::string_view step, std::string_view body, std::uint64_t host_id,
+    std::string_view serial_hex, std::int64_t now_ms)>;
+
 /// One enrollment step (`begin` or `finish`, task 8b) for a host the boot
 /// node `boot_node` relays for (none beside the data layer), at `now_ms`:
 /// the status and JSON answer, or nothing when the registry was

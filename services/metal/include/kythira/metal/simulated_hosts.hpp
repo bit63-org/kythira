@@ -248,6 +248,12 @@ public:
     /// serial (`simulated_ek_hash` is what to register), instead of moving
     /// its host itself. Must outlive the environment.
     const enrollment_handler* enroll_through = nullptr;
+    /// With `renew_through`, a powered host enrolled through
+    /// `enroll_through` renews every `renew_every_ms` (task 14a-2), as a
+    /// real host does once a third of its certificate's life is left; 0
+    /// never renews.
+    const host_renewal_handler* renew_through = nullptr;
+    std::int64_t renew_every_ms = 0;
     /// Send each wiped host's wipe report straight to the registry, with
     /// its token (task 12). Off where a test sends it through the boot
     /// surface instead.
@@ -322,6 +328,7 @@ public:
                        h.step.status != step_status::failed) {
                 proposed += on_step(h, m, now_ms);
             }
+            proposed += maybe_renew(h, m, now_ms);
         }
         return proposed;
     }
@@ -460,15 +467,60 @@ private:
 
     /// The simulated TPM a host's serial seeds (its first MAC, or its id,
     /// without one).
+    static auto seed_of(const host_record& h) -> std::string {
+        if (!h.identity.serial.empty()) {
+            return h.identity.serial;
+        }
+        return !h.identity.macs.empty() ? h.identity.macs.front() : std::to_string(h.host_id);
+    }
+
     auto tpm_for(const host_record& h) -> simulated_tpm& {
         auto& t = _tpms[h.host_id];
         if (!t) {
-            const auto seed = !h.identity.serial.empty() ? h.identity.serial
-                              : !h.identity.macs.empty() ? h.identity.macs.front()
-                                                         : std::to_string(h.host_id);
-            t = std::make_unique<simulated_tpm>(seed);
+            t = std::make_unique<simulated_tpm>(seed_of(h));
         }
         return *t;
+    }
+
+    /// A powered, enrolled host renews once `renew_every_ms` has passed
+    /// since it enrolled or last renewed (on this member: one that takes
+    /// over renews at once, which is harmless).
+    auto maybe_renew(const host_record& h, const simulated_machine* m, std::int64_t now_ms)
+        -> std::size_t {
+        if (renew_through == nullptr || renew_every_ms <= 0 || m == nullptr ||
+            m->power != power_state::on || h.certificate_serial.empty() || h.ak_public.empty()) {
+            return 0;
+        }
+        switch (h.state) {
+            case host_state::checking:
+            case host_state::ready:
+            case host_state::in_service:
+            case host_state::cordoned:
+            case host_state::draining:
+            case host_state::drained:
+                break;
+            default:
+                return 0;
+        }
+        const auto last = _renewed_ms.find(h.host_id);
+        if (last != _renewed_ms.end() && now_ms - last->second < renew_every_ms) {
+            return 0;
+        }
+        _renewed_ms[h.host_id] = now_ms;
+        auto& tpm = measured(h);
+        const std::string body = R"({"host_id":)" + std::to_string(h.host_id) + "}";
+        const auto begun = (*renew_through)("begin", body, h.host_id, h.certificate_serial, now_ms);
+        if (!begun || begun->first != 200) {
+            return 0;
+        }
+        auto challenge = decode_challenge(begun->second);
+        if (!challenge) {
+            return 1;
+        }
+        (void)(*renew_through)(
+            "finish", encode_finish_request(h.host_id, tpm.evidence(challenge.value(), h.host_id)),
+            h.host_id, h.certificate_serial, now_ms);
+        return 2;
     }
 
     /// The role image enrolls through `enroll_through` (task 8b-4): its
@@ -476,6 +528,33 @@ private:
     /// image's PCR 11, this boot's provisioning file), then begin and
     /// finish with a fresh attestation key, as a host does at each boot.
     auto enroll(const host_record& h, std::int64_t now_ms) -> std::size_t {
+        auto& tpm = measured(h);
+        _renewed_ms[h.host_id] = now_ms;
+        const auto begun =
+            (*enroll_through)("begin",
+                              encode_begin_request({.host_id = h.host_id,
+                                                    .ek_public = tpm2b_public(tpm.ek_public()),
+                                                    .ak_public = tpm2b_public(tpm.ak_public()),
+                                                    .service = {}}),
+                              h.boot_node, now_ms);
+        if (!begun || begun->first != 200) {
+            return 0;
+        }
+        auto challenge = decode_challenge(begun->second);
+        if (!challenge) {
+            return 1;
+        }
+        (void)(*enroll_through)(
+            "finish", encode_finish_request(h.host_id, tpm.evidence(challenge.value(), h.host_id)),
+            h.boot_node, now_ms);
+        return 2;
+    }
+
+    /// `h`'s TPM as its current boot left it: the PCRs that boot measured
+    /// and the boot's attestation key, the same on whichever member asks,
+    /// so a member that takes over plays the host's renewals with the key
+    /// and PCRs it enrolled with.
+    auto measured(const host_record& h) -> simulated_tpm& {
         auto& tpm = tpm_for(h);
         std::optional<std::string> file;
         bytes pcr11;
@@ -502,30 +581,14 @@ private:
             tpm.set_pcr(provisioning_pcr,
                         provisioning_pcr_value(bytes(file->begin(), file->end())));
         }
-        tpm.new_attestation_key();
-        const auto begun =
-            (*enroll_through)("begin",
-                              encode_begin_request({.host_id = h.host_id,
-                                                    .ek_public = tpm2b_public(tpm.ek_public()),
-                                                    .ak_public = tpm2b_public(tpm.ak_public()),
-                                                    .service = {}}),
-                              h.boot_node, now_ms);
-        if (!begun || begun->first != 200) {
-            return 0;
-        }
-        auto challenge = decode_challenge(begun->second);
-        if (!challenge) {
-            return 1;
-        }
-        (void)(*enroll_through)(
-            "finish", encode_finish_request(h.host_id, tpm.evidence(challenge.value(), h.host_id)),
-            h.boot_node, now_ms);
-        return 2;
+        tpm.seeded_attestation_key(seed_of(h), "attestation " + std::to_string(boot_entry(h)));
+        return tpm;
     }
 
     simulated_fleet& _fleet;
     registry_access& _registry;
     std::map<std::uint64_t, std::unique_ptr<simulated_tpm>> _tpms;
+    std::map<std::uint64_t, std::int64_t> _renewed_ms;
 };
 
 /// The owning services for simulated hosts (task 11): EC2, khold and S3,

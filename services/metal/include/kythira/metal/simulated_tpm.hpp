@@ -128,6 +128,13 @@ public:
     [[nodiscard]] auto tls_public() const -> const tpm2::public_area& { return _tls_public; }
     [[nodiscard]] auto tls_key() const -> EVP_PKEY* { return _tls.get(); }
 
+    /// The attestation key `seed` and `label` derive, the same every time:
+    /// a simulated host makes its boot's AK this way, so whichever member
+    /// plays its renewal later holds the key it enrolled with.
+    void seeded_attestation_key(std::string_view seed, std::string_view label) {
+        _ak = seeded_p256(seed, label);
+        _ak_public = ecc_public_area(_ak.get(), ak_attributes);
+    }
     /// A fresh attestation key, as a host makes at each enrollment.
     void new_attestation_key() {
         _ak = new_p256();

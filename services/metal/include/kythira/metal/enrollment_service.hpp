@@ -54,6 +54,7 @@
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
@@ -83,6 +84,9 @@ struct issued_host_certificate {
     std::string serial_hex;
     /// RFC 3339, as the reply carries it.
     std::string not_after;
+    /// SHA-256 of the issuing CA's public key (SubjectPublicKeyInfo DER),
+    /// which the registry records with the serial (task 14a-2).
+    bytes issuer_key_sha256;
 };
 
 /// Signs a checked request; fails with why it could not.
@@ -112,6 +116,28 @@ inline auto not_after_of(const std::string& certificate_pem) -> std::optional<st
         return std::nullopt;
     }
     return std::string(out);
+}
+
+/// SHA-256 of the SubjectPublicKeyInfo of the first certificate in `pem`.
+inline auto key_sha256_of(const std::string& pem) -> std::optional<bytes> {
+    const std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    if (!bio) {
+        return std::nullopt;
+    }
+    const std::unique_ptr<X509, decltype(&X509_free)> cert(
+        PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), &X509_free);
+    if (!cert) {
+        return std::nullopt;
+    }
+    unsigned char* der = nullptr;
+    const int n = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert.get()), &der);
+    if (n <= 0) {
+        return std::nullopt;
+    }
+    auto out = tpm2::digest(tpm2::alg::sha256, tpm2::byte_view(der, static_cast<std::size_t>(n)));
+    OPENSSL_free(der);
+    return out;
 }
 
 inline auto at_ms(std::int64_t ms) -> clock_type::time_point {
@@ -183,10 +209,15 @@ inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment
             if (!not_after) {
                 return result::fail("the CA's certificate has no readable expiry");
             }
+            auto issuer = detail::key_sha256_of(ca.root_certificate_pem());
+            if (!issuer) {
+                return result::fail("the CA's own certificate does not parse");
+            }
             return result(issued_host_certificate{.certificate_pem = pem.certificate_pem,
                                                   .chain_pem = pem.chain_pem,
                                                   .serial_hex = pem.serial.to_hex(),
-                                                  .not_after = *not_after});
+                                                  .not_after = *not_after,
+                                                  .issuer_key_sha256 = std::move(*issuer)});
         } catch (const std::exception& e) {
             return result::fail(e.what());
         }
@@ -448,6 +479,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
         t.pinned_pcrs[pcr] = value;
     }
     t.ak_public = verdict.ak_public;
+    t.certificate_issuer = issued->issuer_key_sha256;
     const auto r = registry.propose({.now_ms = now_ms, .actor = actor, .op = std::move(t)});
     if (!r) {
         return detail::unavailable();
@@ -573,11 +605,12 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     if (!issued) {
         return detail::refuse(500, "unavailable", "the CA did not issue: " + issued.error());
     }
-    const auto r =
-        registry.propose({.now_ms = now_ms,
-                          .actor = actor,
-                          .op = set_certificate_command{.host_id = h.host_id,
-                                                        .certificate_serial = issued->serial_hex}});
+    const auto r = registry.propose(
+        {.now_ms = now_ms,
+         .actor = actor,
+         .op = set_certificate_command{.host_id = h.host_id,
+                                       .certificate_serial = issued->serial_hex,
+                                       .certificate_issuer = issued->issuer_key_sha256}});
     if (!r) {
         return detail::unavailable();
     }
@@ -670,6 +703,25 @@ inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/ho
         } else {
             a = detail::refuse(404, "bad_request", "no such enrollment step");
         }
+        if (a.status == 503) {
+            return std::nullopt;
+        }
+        return std::pair{a.status, std::move(a.body)};
+    };
+}
+
+/// The data layer's renewal handler, for the simulated hosts (task 14a-2):
+/// as the uplink listener's renewal, with the caller already named.
+[[nodiscard]] inline auto make_renewal_handler(registry_access& registry,
+                                               const host_certificate_issuer& issuer)
+    -> host_renewal_handler {
+    return [&registry, &issuer](
+               std::string_view step, std::string_view body, std::uint64_t host_id,
+               std::string_view serial_hex,
+               std::int64_t now_ms) -> std::optional<std::pair<unsigned, std::string>> {
+        const renewal_caller caller{.host_id = host_id, .serial_hex = std::string(serial_hex)};
+        auto a = step == "begin" ? accept_renew_begin(registry, body, caller, now_ms)
+                                 : accept_renew_finish(registry, issuer, body, caller, now_ms);
         if (a.status == 503) {
             return std::nullopt;
         }

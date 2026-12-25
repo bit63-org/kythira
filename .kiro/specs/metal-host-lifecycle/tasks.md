@@ -450,9 +450,14 @@ is one PR unless noted.
     `AddRegistryMember` / `RemoveRegistryMember` /
     `DescribeRegistryMembers` move the data layer from a seed's members
     onto an AZ's own one member at a time (in-process module test)
-  - [ ] 14a-2. The region cut-over check (every host enrolled and
-    renewing against the region's own CA chain) and the two-AZ container
-    scenario, cutting the link at every step
+  - [x] 14a-2a. The region cut-over check: each host record keeps its
+    certificate's issuer (SHA-256 of the CA's public key; snapshot v11),
+    `VerifyRegionCutover` lists the hosts not yet on a region's CA, the
+    daemon issues with `KYTHIRA_METAL_HOST_CA_CERT` while
+    `KYTHIRA_METAL_HOST_CA` holds both CAs, and simulated hosts renew on
+    a schedule (`KYTHIRA_METAL_SIMULATED_RENEW_MS`; module test)
+  - [ ] 14a-2b. The two-AZ container scenario, cutting the link at every
+    step
   - An existing AZ's control plane runs a new AZ's metal data layer while
     only the boot layer runs locally; the new AZ's control plane is then
     built on its own hosts and the data layer migrated onto it

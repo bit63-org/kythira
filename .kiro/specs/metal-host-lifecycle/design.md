@@ -412,6 +412,14 @@ As served (task 8b-1, `enrollment_service.hpp`):
 - The attestation key proven at enrollment is kept on the host record
   and cleared with the certificate on `wiping` or `lost`; renewal is
   signed by it, under the host's current certificate only.
+- So is the issuer of the certificate (task 14a-2a): the SHA-256 of the
+  issuing CA's `SubjectPublicKeyInfo`, the same digest a listener pins a
+  key by. `VerifyRegionCutover` (admin only) compares every host that is
+  not retired or lost against a region CA's digest: a host not enrolled,
+  one enrolled before issuers were recorded, and one holding another
+  CA's certificate are listed with the reason, and `Ready` is true only
+  when none is. A host moves to the region's CA by renewing once the
+  region's data members issue with its key; nothing else changes.
 
 ### Admin API framing
 
