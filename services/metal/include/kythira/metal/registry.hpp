@@ -682,6 +682,10 @@ struct host_record {
     /// signs its renewals' quotes (Requirement 6.4); empty before an
     /// enrollment the data layer served, and cleared with the certificate.
     bytes ak_public;
+    /// SHA-256 of the public key of the CA that issued the current
+    /// certificate (task 14a-2, Requirement 14.3): what a region's cut-over
+    /// check compares with the region's own CA. Empty when not known.
+    bytes certificate_issuer;
     /// The enrollment or renewal begun and not finished; cleared by every
     /// transition and by a renewal's new certificate.
     std::optional<enrollment_session_record> enrollment;
@@ -871,6 +875,10 @@ struct transition_command {
     /// proved (task 8b), recorded for renewals. Appended after the token;
     /// a host enrolled without one (the simulated hosts) cannot renew.
     bytes ak_public;
+    /// `enrolling → checking` only: SHA-256 of the issuing CA's public key
+    /// (task 14a-2), appended after the key (which is then written even
+    /// when empty).
+    bytes certificate_issuer;
 
     friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
 };
@@ -879,6 +887,9 @@ struct transition_command {
 struct set_certificate_command {
     std::uint64_t host_id = 0;
     std::string certificate_serial;
+    /// SHA-256 of the issuing CA's public key (task 14a-2); appended, and
+    /// empty from a caller that does not know it.
+    bytes certificate_issuer;
 
     friend auto operator==(const set_certificate_command&, const set_certificate_command&)
         -> bool = default;
@@ -1279,11 +1290,17 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 if (!c.wipe_token.empty()) {
                     w.octets(c.wipe_token);
                 }
-                if (!c.ak_public.empty()) {
+                if (!c.ak_public.empty() || !c.certificate_issuer.empty()) {
                     w.octets(c.ak_public);
+                }
+                if (!c.certificate_issuer.empty()) {
+                    w.octets(c.certificate_issuer);
                 }
             } else if constexpr (std::is_same_v<T, set_certificate_command>) {
                 w.u64(c.host_id).str(c.certificate_serial);
+                if (!c.certificate_issuer.empty()) {
+                    w.octets(c.certificate_issuer);
+                }
             } else if constexpr (std::is_same_v<T, put_image_command>) {
                 w.str(c.name)
                     .u8(static_cast<std::uint8_t>(c.role))
@@ -1427,12 +1444,18 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.ak_public = r.octets(registry_limits::tpm_object);
             }
+            if (!r.rest().empty()) {
+                c.certificate_issuer = r.octets(registry_limits::hash);
+            }
             return c;
         }
         case 4: {
             set_certificate_command c;
             c.host_id = r.u64();
             c.certificate_serial = r.str(registry_limits::certificate_serial);
+            if (!r.rest().empty()) {
+                c.certificate_issuer = r.octets(registry_limits::hash);
+            }
             return c;
         }
         case 5: {
@@ -1844,7 +1867,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 10;
+    static constexpr std::uint8_t snapshot_version = 11;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2251,8 +2274,8 @@ private:
             return fail(registry_status::invalid_parameter, "a failure needs a reason");
         }
         const bool enrolled = h.state == host_state::enrolling && op.to == host_state::checking;
-        if (!enrolled &&
-            (!op.certificate_serial.empty() || !op.pinned_pcrs.empty() || !op.ak_public.empty())) {
+        if (!enrolled && (!op.certificate_serial.empty() || !op.pinned_pcrs.empty() ||
+                          !op.ak_public.empty() || !op.certificate_issuer.empty())) {
             return fail(registry_status::invalid_parameter,
                         "a certificate, pinned PCRs and an attestation key come only with "
                         "enrolling to checking");
@@ -2298,6 +2321,7 @@ private:
                 h.pinned_pcrs = op.pinned_pcrs;
             }
             h.ak_public = op.ak_public;
+            h.certificate_issuer = op.certificate_issuer;
         }
         // A session belongs to the state it was begun in: whatever moved
         // the host on, its finish is no longer wanted.
@@ -2346,6 +2370,7 @@ private:
         if (op.to == host_state::wiping || op.to == host_state::lost) {
             // The next boot enrolls again with a fresh key (Requirement 12.2).
             h.ak_public.clear();
+            h.certificate_issuer.clear();
         }
         h.wipe_token = op.wipe_token;  // empty unless into wiping
         if (op.to == host_state::wiping) {
@@ -2424,6 +2449,7 @@ private:
             return r;
         }
         h.certificate_serial = op.certificate_serial;
+        h.certificate_issuer = op.certificate_issuer;
         h.enrollment.reset();
         append_event(h, c, event_kind::certificate, h.state, h.state,
                      "certificate " + op.certificate_serial);
@@ -3229,6 +3255,7 @@ private:
         if (h.enrollment) {
             detail::put(w, *h.enrollment);
         }
+        w.octets(h.certificate_issuer);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3324,6 +3351,9 @@ private:
             if (r.boolean()) {
                 h.enrollment = detail::get_session(r);
             }
+        }
+        if (version >= 11) {
+            h.certificate_issuer = r.octets(registry_limits::hash);
         }
         return h;
     }

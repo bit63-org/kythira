@@ -415,6 +415,9 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (!h.certificate_serial.empty()) {
         o["CertificateSerial"] = h.certificate_serial;
     }
+    if (!h.certificate_issuer.empty()) {
+        o["CertificateIssuer"] = hex(h.certificate_issuer);
+    }
     if (!h.pinned_pcrs.empty()) {
         json::object pcrs;
         for (const auto& [i, v] : h.pinned_pcrs) {
@@ -921,6 +924,8 @@ private:
                 return change_member(c, c.info.op == api_operation::add_registry_member);
             case api_operation::describe_registry_members:
                 return describe_members(c);
+            case api_operation::verify_region_cutover:
+                return verify_region_cutover(c);
             case api_operation::update_host_layout:
                 return update_host_layout(c);
             case api_operation::confirm_power_task:
@@ -1607,6 +1612,54 @@ private:
         return commit(c, std::move(op), "", [&](const registry_result& r) {
             return boost::json::object{{"RackId", id}, {"Version", r.version}};
         });
+    }
+
+    /// VerifyRegionCutover (task 14a-2, Requirement 14.3): before a
+    /// region's link is cut, every host it keeps must be enrolled and
+    /// renewing against the region's own CA, whose public key's SHA-256 is
+    /// `IssuerKeySha256`. Answers `Ready` and each host that is not: one
+    /// with no certificate, or one from another CA (or none recorded).
+    /// Retired and lost hosts are not counted.
+    [[nodiscard]] auto verify_region_cutover(call& c) -> api_response {
+        const auto want_hex = c.in.string("IssuerKeySha256");
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        const auto want = api_detail::unhex(want_hex);
+        if (!want || want->size() != 32) {
+            return invalid("IssuerKeySha256 is not 64 hex digits");
+        }
+        boost::json::array hosts;
+        std::size_t counted = 0;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.state == host_state::retired || h.state == host_state::lost) {
+                        continue;
+                    }
+                    ++counted;
+                    std::string why;
+                    if (h.certificate_serial.empty()) {
+                        why = "not enrolled";
+                    } else if (h.certificate_issuer != *want) {
+                        why = h.certificate_issuer.empty()
+                                  ? "certificate issuer not recorded; renew first"
+                                  : "certificate from another CA";
+                    } else {
+                        continue;
+                    }
+                    boost::json::object o{
+                        {"HostId", id}, {"State", to_string(h.state)}, {"Reason", why}};
+                    if (!h.certificate_issuer.empty()) {
+                        o["CertificateIssuer"] = api_detail::hex(h.certificate_issuer);
+                    }
+                    hosts.emplace_back(std::move(o));
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        const bool ready = hosts.empty();
+        return ok(
+            {{"Ready", ready}, {"HostsCounted", counted}, {"HostsNotReady", std::move(hosts)}});
     }
 
     [[nodiscard]] auto describe_racks(call& c) -> api_response {

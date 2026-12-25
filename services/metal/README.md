@@ -55,7 +55,16 @@ renews on the data members' uplink listener
 `KYTHIRA_METAL_UPLINK_TLS_CA` must also hold the hosts' CA. With a CA key,
 simulated hosts enroll through it too, each with a TPM its serial seeds:
 register one with `"EkHash"` from `kythira-metal simulated-ek-hash
-<serial>`.
+<serial>`. `KYTHIRA_METAL_SIMULATED_RENEW_MS` has them renew on a
+schedule.
+
+Each host record keeps the SHA-256 of the issuing CA's public key with
+its certificate. Before a region's link is cut, `VerifyRegionCutover`
+with the region CA's `IssuerKeySha256` lists every host it keeps that is
+not yet on that CA (not enrolled, issuer not recorded, or another CA's
+certificate) and answers `Ready` only when there are none (task 14a-2a).
+During the cut-over `KYTHIRA_METAL_HOST_CA` is a bundle of both CAs and
+`KYTHIRA_METAL_HOST_CA_CERT` names the one the key belongs to.
 
 The boot node's iPXE binary comes from `images/ipxe/build.sh --boot-url
 https://<boot node>:<port> --ca <CA> --out <dir>`: `snponly.efi` from a

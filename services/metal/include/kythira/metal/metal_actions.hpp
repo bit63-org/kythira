@@ -73,6 +73,9 @@ enum class api_operation : std::uint8_t {
     add_registry_member,
     remove_registry_member,
     describe_registry_members,
+    // Requirement 14.3, task 14a-2: whether every host holds a
+    // certificate from a region's own CA, before its link is cut.
+    verify_region_cutover,
 };
 
 struct api_operation_info {
@@ -84,7 +87,7 @@ struct api_operation_info {
     bool on_host;
 };
 
-inline constexpr std::array<api_operation_info, 29> api_operations = {{
+inline constexpr std::array<api_operation_info, 30> api_operations = {{
     {api_operation::register_host, "RegisterHost", true, false},
     {api_operation::update_host, "UpdateHost", true, true},
     {api_operation::describe_hosts, "DescribeHosts", false, false},
@@ -114,6 +117,7 @@ inline constexpr std::array<api_operation_info, 29> api_operations = {{
     {api_operation::add_registry_member, "AddRegistryMember", true, false},
     {api_operation::remove_registry_member, "RemoveRegistryMember", true, false},
     {api_operation::describe_registry_members, "DescribeRegistryMembers", false, false},
+    {api_operation::verify_region_cutover, "VerifyRegionCutover", false, false},
 }};
 
 // `info` indexes the table by the enum: every entry sits at its own value.

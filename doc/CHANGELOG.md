@@ -39,6 +39,12 @@ current list of outstanding work, see [TODO.md](TODO.md).
   it twice for the same bytes and network-boots it in QEMU with OVMF,
   against a boot node of Kythira's CA and one of another CA
   (metal-host-lifecycle task 6a).
+- **The metal registry says which CA issued each host's certificate,**
+  and `VerifyRegionCutover` lists the hosts a region would keep that do
+  not yet hold its own CA's certificates, so its link is cut only once
+  every one has renewed against it (registry snapshot v11;
+  metal-host-lifecycle task 14a-2a). Simulated hosts renew on a schedule
+  (`KYTHIRA_METAL_SIMULATED_RENEW_MS`).
 - **The metal admin API can run apart from the data layer.** A node with
   roles `gateway,front_end` and no `data` dials the data members' uplink
   with its own certificate and proposes and reads the registry over it,

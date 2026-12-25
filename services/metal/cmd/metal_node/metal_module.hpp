@@ -65,6 +65,9 @@
 ///                                   on a data member without the boot role
 ///                                   the hosts' side alone, on a boot node
 ///                                   apart the driver alone [0]
+///   KYTHIRA_METAL_SIMULATED_RENEW_MS with a host CA key, each simulated
+///                                   host renews its certificate this often
+///                                   (task 14a-2) [0: never]
 ///   KYTHIRA_METAL_SERVICE_ENDPOINTS service=https://host:port of each owning
 ///                                   service's metal link (ec2, khold,
 ///                                   s3_storage; service_link.hpp), dialled
@@ -207,6 +210,12 @@ struct metal_settings {
     /// refuses enrollment.
     std::string host_ca_key;
     std::string host_ca_chain;
+    /// The certificate of the CA that key belongs to (PEM file) [host_ca].
+    /// Set it during a CA cut-over (task 14a-2), when `host_ca` is a
+    /// bundle of the old CA and the region's own.
+    std::string host_ca_cert;
+    /// How often each simulated host renews (task 14a-2); 0 never.
+    std::chrono::milliseconds simulated_renew{0};
     bool plaintext = false;
     /// Each owning service's metal link (task 11).
     std::map<m::owning_service, std::string> service_endpoints;
@@ -504,9 +513,17 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
     s.host_ca = env("KYTHIRA_METAL_HOST_CA").value_or(node.tls_ca);
     s.host_ca_key = get("KYTHIRA_METAL_HOST_CA_KEY");
     s.host_ca_chain = get("KYTHIRA_METAL_HOST_CA_CHAIN");
+    s.host_ca_cert = get("KYTHIRA_METAL_HOST_CA_CERT");
     if (!s.host_ca_chain.empty() && s.host_ca_key.empty()) {
         throw std::invalid_argument(
             "KYTHIRA_METAL_HOST_CA_CHAIN: set only with KYTHIRA_METAL_HOST_CA_KEY");
+    }
+    if (!s.host_ca_cert.empty() && s.host_ca_key.empty()) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_HOST_CA_CERT: set only with KYTHIRA_METAL_HOST_CA_KEY");
+    }
+    if (auto v = env("KYTHIRA_METAL_SIMULATED_RENEW_MS")) {
+        s.simulated_renew = md::millis("KYTHIRA_METAL_SIMULATED_RENEW_MS", *v, 0);
     }
 #if !defined(KYTHIRA_METAL_HAS_HOST_CA) || !KYTHIRA_METAL_HAS_HOST_CA
     if (!s.host_ca_key.empty()) {
@@ -829,6 +846,8 @@ public:
                 // with a TPM seeded from its serial (task 8b-4): register
                 // them with `kythira-metal simulated-ek-hash <serial>`.
                 _environment->enroll_through = &_enrollment;
+                _environment->renew_through = &_renewal;
+                _environment->renew_every_ms = _settings.simulated_renew.count();
             }
         }
         _service_agent = std::make_unique<m::service_agent>(
@@ -1304,7 +1323,10 @@ private:
         if (_settings.host_ca_key.empty()) {
             return;
         }
-        auto cert = module_detail::read_file(_settings.host_ca, "KYTHIRA_METAL_HOST_CA");
+        auto cert =
+            _settings.host_ca_cert.empty()
+                ? module_detail::read_file(_settings.host_ca, "KYTHIRA_METAL_HOST_CA")
+                : module_detail::read_file(_settings.host_ca_cert, "KYTHIRA_METAL_HOST_CA_CERT");
         auto key = module_detail::read_file(_settings.host_ca_key, "KYTHIRA_METAL_HOST_CA_KEY");
         if (_settings.host_ca_chain.empty()) {
             _host_ca.emplace(raft::testing::certificate_authority::from_existing(std::move(cert),
@@ -1316,6 +1338,7 @@ private:
         }
         _issuer = m::ca_issuer(*_host_ca);
         _enrollment = m::make_enrollment_handler(*_registry, _issuer);
+        _renewal = m::make_renewal_handler(*_registry, _issuer);
 #endif
     }
 
@@ -1534,6 +1557,8 @@ private:
     /// Serves enrollment once a CA key is configured (task 8b); empty
     /// refuses it with 501.
     m::enrollment_handler _enrollment;
+    /// Renewal for the simulated hosts, beside `_enrollment` (task 14a-2).
+    m::host_renewal_handler _renewal;
     std::unique_ptr<m::local_uplink> _local_uplink;
     std::unique_ptr<kythira::mtls::client> _image_client;
     std::unique_ptr<m::image_store> _images;

@@ -40,6 +40,7 @@
 #include <csignal>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <memory>
@@ -430,6 +431,7 @@ BOOST_AUTO_TEST_CASE(a_member_with_the_hosts_ca_enrolls_its_simulated_hosts) {
     auto env = base_env(dir, "1", raft, api);
     env["KYTHIRA_METAL_HOST_CA"] = pki.ca_path();
     env["KYTHIRA_METAL_HOST_CA_KEY"] = pki.ca_key_path();
+    env["KYTHIRA_METAL_SIMULATED_RENEW_MS"] = "300";
     node n(std::move(env));
     const auto without_ek = provision_host(n.port(), 1);
     auto r = call(n.port(), "RegisterHost",
@@ -459,6 +461,33 @@ BOOST_AUTO_TEST_CASE(a_member_with_the_hosts_ca_enrolls_its_simulated_hosts) {
             BOOST_TEST(serial.empty());
         }
     }
+
+    // The host renews on its schedule (task 14a-2): a new serial, still
+    // from this CA, which VerifyRegionCutover counts as on it.
+    const auto serial_of = [&] {
+        const auto d = call(n.port(), "DescribeHosts", {{"HostIds", json::array{id}}});
+        const auto& h = d.body.at("Hosts").as_array().at(0).as_object();
+        const auto* cs = h.if_contains("CertificateSerial");
+        return cs != nullptr ? std::string(cs->as_string()) : std::string();
+    };
+    const auto first = serial_of();
+    std::string renewed = first;
+    for (int i = 0; i < 100 && renewed == first; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        renewed = serial_of();
+    }
+    BOOST_TEST(renewed != first);
+    BOOST_TEST(state_of(n.port(), id) == "in_service");
+    std::ifstream in(pki.ca_path());
+    const std::string ca_pem((std::istreambuf_iterator<char>(in)), {});
+    const auto ca_key = m::detail::key_sha256_of(ca_pem);
+    BOOST_TEST_REQUIRE(ca_key.has_value());
+    r = call(n.port(), "VerifyRegionCutover", {{"IssuerKeySha256", m::api_detail::hex(*ca_key)}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    BOOST_TEST(!r.body.at("Ready").as_bool());
+    const auto& not_ready = r.body.at("HostsNotReady").as_array();
+    BOOST_TEST_REQUIRE(not_ready.size() == 1U, r.raw);
+    BOOST_TEST(not_ready.at(0).at("HostId").to_number<std::uint64_t>() == without_ek);
 }
 #endif
 

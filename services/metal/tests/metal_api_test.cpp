@@ -590,6 +590,60 @@ BOOST_AUTO_TEST_CASE(the_storage_link_override_and_the_last_report) {
 // role change with its image, which DescribeHosts shows as PendingRole
 // until the host boots it. Class is never changed; Kind and Layout come
 // only with a Role; a host with an image needs one for its new role.
+// Before a region's link is cut (task 14a-2, Requirement 14.3): ready
+// only once every host it keeps holds a certificate from the region's own
+// CA; retired and lost hosts do not count.
+BOOST_AUTO_TEST_CASE(verify_region_cutover_lists_the_hosts_not_on_the_regions_ca) {
+    fixture f;
+    const std::string region(64, 'e');
+    const auto old_ca = m::bytes(32, 0xd0);
+    const auto region_ca = m::bytes(32, 0xee);
+    const auto a = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    const auto b = f.register_host(2).body.at("HostId").to_number<std::uint64_t>();
+    const auto c = f.register_host(3).body.at("HostId").to_number<std::uint64_t>();
+    f.workflow(a, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                   m::host_state::checking});
+    f.workflow(b, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                   m::host_state::checking});
+    auto set = [&](std::uint64_t id, const m::bytes& issuer, const std::string& serial) {
+        const auto r = f.registry.propose(
+            {.now_ms = 3,
+             .actor = "host",
+             .op = m::set_certificate_command{
+                 .host_id = id, .certificate_serial = serial, .certificate_issuer = issuer}});
+        BOOST_TEST_REQUIRE(r->ok(), r->detail);
+    };
+    set(a, region_ca, "0a");
+    set(b, old_ca, "0b");
+
+    auto r = f.send("VerifyRegionCutover", {{"IssuerKeySha256", region}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!r.body.at("Ready").as_bool());
+    BOOST_TEST(r.body.at("HostsCounted").to_number<std::size_t>() == 3U);
+    std::map<std::uint64_t, std::string> why;
+    for (const auto& v : r.body.at("HostsNotReady").as_array()) {
+        why[v.at("HostId").to_number<std::uint64_t>()] = std::string(v.at("Reason").as_string());
+    }
+    BOOST_TEST(why.size() == 2U);
+    BOOST_TEST(why[b] == "certificate from another CA");
+    BOOST_TEST(why[c] == "not enrolled");
+    BOOST_TEST(f.host(a).at("CertificateIssuer").as_string() == region);
+
+    // b renews against the region's CA, and c is declared lost.
+    set(b, region_ca, "0c");
+    f.workflow(c, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                   m::host_state::checking});
+    const auto lost = f.send("DeclareHostLost", {{"HostId", c}, {"Reason", "stolen"}});
+    BOOST_TEST_REQUIRE(lost.status == 200, lost.raw);
+    r = f.send("VerifyRegionCutover", {{"IssuerKeySha256", region}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(r.body.at("Ready").as_bool(), r.raw);
+    BOOST_TEST(r.body.at("HostsCounted").to_number<std::size_t>() == 2U);
+
+    BOOST_TEST(f.send("VerifyRegionCutover", {{"IssuerKeySha256", "ee"}}).status == 400);
+    BOOST_TEST(f.send("VerifyRegionCutover", {}).status == 400);
+}
+
 BOOST_AUTO_TEST_CASE(reprovision_host_takes_a_new_role) {
     fixture f;
     const auto khold = f.put_image();
