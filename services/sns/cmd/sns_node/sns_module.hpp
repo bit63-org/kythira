@@ -991,7 +991,7 @@ private:
                 ++_peer_requests;
                 const auto* p = reinterpret_cast<const std::byte*>(body.data());
                 const auto q = sns::decode_read(std::span<const std::byte>(p, body.size()));
-                if (!_store->wait_applied(q._min_index, k_read_wait)) {
+                if (!serves_reads() || !_store->wait_applied(q._min_index, k_read_wait)) {
                     return std::nullopt;
                 }
                 const auto out = sns::answer_read(*_store, *_store, q);
@@ -1122,6 +1122,8 @@ private:
     /// Guards `_volume`, `_store_epoch` and the move's status.
     mutable std::mutex _store_mu;
     std::atomic<bool> _store_moving{false};
+    /// Set by the release call: this replica answers no more reads.
+    std::atomic<bool> _released{false};
     std::thread _store_move_thread;
     std::string _store_move_status = R"({"state":"idle"})";
     sns::segment_fetcher _fetch;
@@ -1407,6 +1409,25 @@ private:
         }
     }
 
+    /// Whether this replica answers the other layers' reads: it holds a
+    /// voter's seat in its group and was not released. A node waiting to
+    /// join has no state to read, a learner is still catching up, and a
+    /// released or removed replica stops at the index it left at: a
+    /// delivery worker that read its cursors there would deliver the same
+    /// records again on every pass, and one that read cursors from one
+    /// replica and records from another could skip some.
+    [[nodiscard]] auto serves_reads() const -> bool {
+        if (_released.load(std::memory_order_acquire)) {
+            return false;
+        }
+        auto* n = _raft ? _raft->group_node(_group) : nullptr;
+        if (n == nullptr) {
+            return false;
+        }
+        const auto m = n->current_membership();
+        return std::find(m.voters.begin(), m.voters.end(), _self) != m.voters.end();
+    }
+
     [[nodiscard]] auto membership_status() const -> sns::membership::status {
         namespace ms = sns::membership;
         ms::status st;
@@ -1479,6 +1500,7 @@ private:
                                        R"(still a member, so evacuate it first"})"};
             }
             ms::write_marker(_cluster_opt._data_dir, ms::k_marker_released);
+            _released.store(true, std::memory_order_release);
             std::cout << "sns " << kythira::host_node_id_text(_self)
                       << ": data replica released; it is discarded at the next start" << std::endl;
             return ok(R"({"released":true})");
