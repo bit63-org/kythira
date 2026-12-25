@@ -159,7 +159,8 @@ kythira_sns_test(sns_gateway_test sns_gateway_test.cpp)
 # Task 9: the module on multi_raft as whole in-process nodes over the Beast
 # Raft transport: restarts that replay the Raft log over the publish log,
 # three nodes answering and forwarding with one delivery per notification,
-# every layer apart (a gateway, a front end and three data nodes), and the
+# every layer apart (a gateway, a front end and three data nodes), the data
+# role moved to a joining node and back under publishing (task 10), and the
 # settings a cluster refuses. Built where the module is
 # (KYTHIRA_SNS_MODULE_AVAILABLE, services/sns/cmd); add_beast_test is
 # tests/'s helper. In the heavy_tu pool, like the module and sns_node: it
@@ -180,6 +181,11 @@ if(KYTHIRA_SNS_MODULE_AVAILABLE)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         LABELS "integration;sns;sns-module" TIMEOUT 300)
 endif()
+
+# Task 10, Requirement 11.1: the data role's membership calls. The evacuate
+# and status bodies, their refusals and random bytes, the routes, the left
+# marker, and the signature over the path.
+kythira_sns_test(sns_membership_test sns_membership_test.cpp)
 
 # Task 9, Requirement 10.4: the delivery layer's capacity loop on the topic
 # group's leader, against the scripted quorum manager (a sustained backlog

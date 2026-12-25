@@ -113,6 +113,11 @@ using confirm_fn = std::function<bool(const confirm_request&)>;
 /// Handles one volume API request (`segment_volume_service::handle`).
 using volume_fn = std::function<std::vector<std::byte>(const std::vector<std::byte>&)>;
 
+/// Answers one data-role membership call (`membership::serve`): the
+/// status and the JSON body.
+using membership_fn =
+    std::function<std::pair<unsigned, std::string>(std::string_view path, std::string_view body)>;
+
 /// Why the caller of an internal path is refused; empty when it may call.
 using peer_check_fn =
     std::function<std::string(const https::request&, const https::request_context&)>;
@@ -167,9 +172,19 @@ public:
         _volumes = std::move(volumes);
     }
 
+    /// Serves the data role's membership calls, signed with `secret` (set
+    /// before serving; a data node).
+    void set_membership(std::string secret, membership_fn membership) {
+        _secret = std::move(secret);
+        _membership = std::move(membership);
+    }
+
     auto operator()(const https::request& req, const https::request_context& ctx)
         -> https::response {
         const std::string_view target = req.target();
+        if (target.starts_with(forward::k_membership_prefix)) {
+            return internal(req, ctx, route::membership);
+        }
         if (target == forward::k_volume_path) {
             return internal(req, ctx, route::volume);
         }
@@ -207,6 +222,7 @@ private:
     gateway_fn _gateway;
     confirm_fn _confirm;
     volume_fn _volumes;
+    membership_fn _membership;
     bool _client_api = true;
     bool _calls = false;
 
@@ -216,8 +232,13 @@ private:
         query,
         call,
         confirm,
-        volume
+        volume,
+        membership
     };
+
+    [[nodiscard]] static auto target_of(const https::request& req) -> std::string_view {
+        return {req.target().data(), req.target().size()};
+    }
 
     [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
         -> https::response {
@@ -230,12 +251,13 @@ private:
 
     auto internal(const https::request& req, const https::request_context& ctx, route which)
         -> https::response {
-        const bool served = which == route::propose   ? static_cast<bool>(_propose)
-                            : which == route::segment ? static_cast<bool>(_segments)
-                            : which == route::query   ? static_cast<bool>(_query)
-                            : which == route::confirm ? static_cast<bool>(_confirm)
-                            : which == route::volume  ? static_cast<bool>(_volumes)
-                                                      : _calls;
+        const bool served = which == route::propose      ? static_cast<bool>(_propose)
+                            : which == route::segment    ? static_cast<bool>(_segments)
+                            : which == route::query      ? static_cast<bool>(_query)
+                            : which == route::confirm    ? static_cast<bool>(_confirm)
+                            : which == route::volume     ? static_cast<bool>(_volumes)
+                            : which == route::membership ? static_cast<bool>(_membership)
+                                                         : _calls;
         if (_secret.empty() || !served) {
             return plain(404, "", req.version());
         }
@@ -252,6 +274,14 @@ private:
                                  forward::signed_text(req.target(), req.body()), _clock())) {
                 return plain(403, "", req.version());
             }
+        }
+        if (which == route::membership) {
+            auto [status, body] = _membership(target_of(req), req.body());
+            https::response out{static_cast<boost::beast::http::status>(status), req.version()};
+            out.set(boost::beast::http::field::content_type, "application/json");
+            out.body() = std::move(body);
+            out.prepare_payload();
+            return out;
         }
         if (which == route::volume) {
             // The service answers every request, a refusal included, in its

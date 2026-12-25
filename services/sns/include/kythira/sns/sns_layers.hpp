@@ -64,6 +64,10 @@ inline constexpr std::string_view k_identity_service = "sns";
         // volume on a segment node.
         {.path_prefix = std::string(forward::k_volume_path),
          .allowed = layers::role_set{role::data}},
+        // Data nodes pass an evacuation on to each other (task 10); an
+        // operator calls with the forwarding secret.
+        {.path_prefix = std::string(forward::k_membership_prefix),
+         .allowed = layers::role_set{role::data}},
     };
 }
 

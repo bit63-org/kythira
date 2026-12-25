@@ -402,6 +402,24 @@ first builds it to that design). Each task is one PR unless noted.
   - docker-chaos scenario of the full path killing one node per layer,
     Docker and rootless Podman
   - _Requirements: 11.1-11.3, 12.3_
+  - Part done (December 25, 2026): `evacuate` for data.
+    `sns_membership.hpp` serves evacuate, status, cancel and release on a
+    data node's listener (internal routes, data role only, signed over the
+    path and the body). Every data node runs core's `replica_evacuator` on
+    the topic group while a job is set; the leader adds the target as a
+    learner, promotes it, hands leadership off and removes the evacuee.
+    `SNS_DATA_VOTERS` names the founding voters; any other data node in
+    `KYTHIRA_NODE_PEERS` joins through lazy replica creation once it is
+    added. A released replica (`data-left`) is discarded at the next start
+    and the node only ever rejoins. `sns_module_test` moves node 1's replica
+    onto a fourth node and back under publishing, with every notification
+    delivered once; `sns_membership_test` covers the bodies, routes and
+    marker. Drain for gateway, front end and delivery was already there
+    (a clean stop releases the leases after the cursor commits; delivery
+    also through the member list).
+    Still to do: segment moves (in-place store move), the per-path tests
+    under FIFO load with SQS subscribers, the whole-path test with a stop
+    and reversal midway, and the docker-chaos scenario.
 
 - [ ] 11. Client suites in CI
   - CLI and SDKs with SNS to SQS fan-out on co-located and split layouts
