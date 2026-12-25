@@ -301,11 +301,17 @@ is one PR unless noted.
     its mismatch cordons a host in service (9.2). Service VMs are refused
     until the image catalog records PCR 13 (task 7)
     (`metal_enrollment_service_test`)
-  - [ ] 8b-2. On the wire: the boot surface's `POST /v1/enroll/begin` and
-    `/finish` beside the data layer and relayed over the uplink from a
-    boot node apart; renewal over mutual TLS on the data members' uplink
-    listener, the caller named by its certificate; the daemon's CA from
-    files; the simulated hosts enrolling through it with simulated TPMs
+  - [x] 8b-2. On the wire: the boot surface's `POST /v1/enroll/begin` and
+    `/finish` beside the data layer, relayed unchanged over the uplink
+    (`/kythira-metal/v1/boot/enroll/*`) from a boot node apart for its own
+    hosts only (`make_enrollment_handler`); the daemon's CA from
+    `KYTHIRA_METAL_HOST_CA` with `KYTHIRA_METAL_HOST_CA_KEY` (and
+    `_CHAIN` for an intermediate), 501 without a key
+    (`metal_enrollment_service_test`)
+  - [ ] 8b-3. Renewal over mutual TLS on the data members' uplink
+    listener, the caller named by its certificate's URI and serial; the
+    simulated hosts enrolling and renewing through it with simulated
+    TPMs, in the module and container tests
   - _Requirements: 6.1, 6.4, 6.6, 9.2_
 
 - [x] 9. Checks before service

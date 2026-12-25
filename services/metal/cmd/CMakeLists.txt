@@ -33,6 +33,14 @@ if(TARGET network_simulator AND TARGET kythira_host_node_id AND TARGET OpenSSL::
         boost_json
         OpenSSL::SSL            # the admin API listener
         Threads::Threads)
+    # Task 8b: with core's CA the data layer serves enrollment, issuing host
+    # certificates with KYTHIRA_METAL_HOST_CA and its key; without it the
+    # daemon refuses that key and enrollment.
+    if(TARGET certificate_authority)
+        target_link_libraries(kythira_metal_node_common INTERFACE certificate_authority)
+        target_compile_definitions(kythira_metal_node_common INTERFACE
+            KYTHIRA_METAL_HAS_HOST_CA=1)
+    endif()
 
     # metal_module<kythira_node_host>, compiled once for metal_node and
     # kythira_node (metal_node/metal_module_factory.hpp;

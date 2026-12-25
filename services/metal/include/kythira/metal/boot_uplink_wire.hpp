@@ -27,6 +27,10 @@
 /// | `POST /kythira-metal/v1/boot/checks` | a host's signed self-check
 /// report (host_checks_wire.hpp) | `{"Outcome", "Detail"}`; 403 for a
 /// report that does not verify or a host not the caller's |
+/// | `POST /kythira-metal/v1/boot/enroll/begin`, `/finish` | a host's
+/// enrollment step (enrollment_json.hpp, task 8b) | the challenge or the
+/// certificate, or `{"error", "message"}`; 403 for a host not the caller's,
+/// 501 where the data layer has no CA |
 ///
 /// The last two carry the boot agent's power steps (workflow.hpp), so a
 /// boot node apart from the data layer drives its hosts' power itself
@@ -86,6 +90,9 @@ inline constexpr std::string_view boot_power_path = "/kythira-metal/v1/boot/powe
 inline constexpr std::string_view boot_checks_path = "/kythira-metal/v1/boot/checks";
 /// A wipe image's report, relayed (task 12b).
 inline constexpr std::string_view boot_wipe_path = "/kythira-metal/v1/boot/wipe";
+/// A host's enrollment steps, relayed (task 8b).
+inline constexpr std::string_view boot_enroll_begin_path = "/kythira-metal/v1/boot/enroll/begin";
+inline constexpr std::string_view boot_enroll_finish_path = "/kythira-metal/v1/boot/enroll/finish";
 /// The most power steps, and the largest body, one answer carries.
 inline constexpr std::size_t max_power_steps = 4096;
 inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
@@ -285,7 +292,8 @@ struct boot_uplink_response {
 [[nodiscard]] inline auto serve_boot_uplink(registry_access& registry, std::string_view method,
                                             std::string_view path, std::string_view body,
                                             const bytes& peer_fingerprint, std::int64_t now_ms,
-                                            const checks_verifier* checks = nullptr)
+                                            const checks_verifier* checks = nullptr,
+                                            const enrollment_handler* enroll = nullptr)
     -> boot_uplink_response {
     const auto json_error = [](unsigned status, std::string_view message) {
         return boot_uplink_response{
@@ -389,6 +397,20 @@ struct boot_uplink_response {
                 .content_type = "application/json",
                 .body = encode_checks_answer(a)};
     }
+    if (method == "POST" && (path == boot_enroll_begin_path || path == boot_enroll_finish_path)) {
+        if (enroll == nullptr || !*enroll) {
+            return json_error(501, "this data layer has no CA to issue host certificates with");
+        }
+        if (body.size() > max_enrollment_body) {
+            return json_error(413, "the request is larger than 64 KiB");
+        }
+        auto a = (*enroll)(path == boot_enroll_begin_path ? "begin" : "finish", body, node, now_ms);
+        if (!a) {
+            return json_error(503, "the registry is unreachable; send the request again");
+        }
+        return {
+            .status = a->first, .content_type = "application/json", .body = std::move(a->second)};
+    }
     return json_error(404, "no such boot uplink call");
 }
 
@@ -444,6 +466,20 @@ public:
     [[nodiscard]] auto wipe(std::string_view body)
         -> std::optional<std::pair<unsigned, std::string>> override {
         auto r = _transport("POST", boot_wipe_path, std::string(body));
+        if (!r || r->first == 503) {
+            return std::nullopt;
+        }
+        return r;
+    }
+
+    [[nodiscard]] auto enroll(std::string_view step, std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        if (step != "begin" && step != "finish") {
+            return std::pair{404U, encode_error_reply("bad_request", "no such enrollment step")};
+        }
+        auto r = _transport(
+            "POST", std::string(step == "begin" ? boot_enroll_begin_path : boot_enroll_finish_path),
+            std::string(body));
         if (!r || r->first == 503) {
             return std::nullopt;
         }

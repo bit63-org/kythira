@@ -74,6 +74,7 @@
 
 #include <kythira/metal/discovery.hpp>
 #include <kythira/metal/enrollment.hpp>
+#include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/host_checks_wire.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
@@ -725,6 +726,15 @@ namespace boot_detail {
 
 // ---- the uplink and the image store ----------------------------------------------
 
+/// One enrollment step (`begin` or `finish`, task 8b) for a host the boot
+/// node `boot_node` relays for (none beside the data layer), at `now_ms`:
+/// the status and JSON answer, or nothing when the registry was
+/// unreachable. `make_enrollment_handler` (enrollment_service.hpp) builds
+/// the data layer's.
+using enrollment_handler = std::function<std::optional<std::pair<unsigned, std::string>>(
+    std::string_view step, std::string_view body, const std::optional<std::string>& boot_node,
+    std::int64_t now_ms)>;
+
 /// How a boot node reaches the data layer (Requirement 4.5).
 class boot_uplink {
 public:
@@ -754,6 +764,14 @@ public:
     /// way (task 12b).
     [[nodiscard]] virtual auto wipe(std::string_view body)
         -> std::optional<std::pair<unsigned, std::string>> {
+        (void)body;
+        return std::nullopt;
+    }
+    /// Relays a host's enrollment step (`begin` or `finish`, task 8b)
+    /// unchanged, the same way.
+    [[nodiscard]] virtual auto enroll(std::string_view step, std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> {
+        (void)step;
         (void)body;
         return std::nullopt;
     }
@@ -804,12 +822,25 @@ public:
         }
         return std::pair{a.status, encode_checks_answer(a)};
     }
+    /// Serves enrollment with `h`; without one (no CA configured) it is
+    /// refused.
+    auto take_enrollment(enrollment_handler h) -> void { _enroll = std::move(h); }
+    [[nodiscard]] auto enroll(std::string_view step, std::string_view body)
+        -> std::optional<std::pair<unsigned, std::string>> override {
+        if (!_enroll) {
+            return std::pair{501U, encode_error_reply("not_allowed",
+                                                      "this data layer has no CA to issue host "
+                                                      "certificates with")};
+        }
+        return _enroll(step, body, _id, _now());
+    }
 
 private:
     registry_access& _registry;
     std::string _id;
     clock _now;
     const checks_verifier* _checks = nullptr;
+    enrollment_handler _enroll;
 };
 
 /// Where image bytes come from: a file whose SHA-256 is `digest`, or
@@ -993,6 +1024,8 @@ namespace boot_detail {
 /// - `POST /v1/checks`: a host's signed self-check report
 ///   (host_checks_wire.hpp), relayed unchanged; the data layer's answer,
 ///   or 503 while the uplink is down.
+/// - `POST /v1/enroll/begin`, `POST /v1/enroll/finish`: a host's TPM
+///   enrollment (enrollment_json.hpp, task 8b), relayed the same way.
 ///
 /// Before the first snapshot every route answers 503. A MAC this node must
 /// not answer gets 404, as does anything else unknown. Thread-safe:
@@ -1067,6 +1100,23 @@ public:
             auto r = _uplink.checks(req.body);
             if (!r) {
                 return bd::error(503, "the data layer is unreachable; send the report again");
+            }
+            return {.status = r->first,
+                    .content_type = "application/json",
+                    .body = std::move(r->second)};
+        }
+        if (path == "/v1/enroll/begin" || path == "/v1/enroll/finish") {
+            // A host's enrollment (task 8b), relayed unchanged: the data
+            // layer answers it from the registry.
+            if (req.method != "POST") {
+                return bd::error(405, "use POST");
+            }
+            if (req.body.size() > max_enrollment_body) {
+                return bd::error(413, "the request is larger than 64 KiB");
+            }
+            auto r = _uplink.enroll(path.substr(path.rfind('/') + 1), req.body);
+            if (!r) {
+                return bd::error(503, "the data layer is unreachable; send the request again");
             }
             return {.status = r->first,
                     .content_type = "application/json",

@@ -12,6 +12,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/enrollment_service.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/simulated_tpm.hpp>
@@ -23,6 +24,7 @@
 #include <boost/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -388,4 +390,94 @@ BOOST_AUTO_TEST_CASE(refusals_move_nothing_and_the_host_may_begin_again) {
     BOOST_TEST_REQUIRE(r.has_value());
     BOOST_TEST(!r->ok());  // not the attestation key recorded at enrollment
     BOOST_TEST(has(r->detail, "recorded at enrollment"), r->detail);
+}
+
+// On the wire: the boot surface beside the data layer hands the steps to
+// the enrollment handler, and a boot node apart relays them over the
+// uplink unchanged, for its own hosts only. Without a CA both refuse with
+// 501; the data layer unreachable is a 503 the host retries.
+BOOST_AUTO_TEST_CASE(enrollment_goes_through_the_boot_surface_and_the_uplink) {
+    world w;
+    w.env.play_checks = false;
+    const auto handler = m::make_enrollment_handler(w.registry, w.issuer);
+    m::directory_image_store images(std::filesystem::temp_directory_path());
+
+    // Beside the data layer.
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+    m::local_uplink local(w.registry, "bn-1", [&] { return ++w.now; });
+    m::boot_server beside({}, local, images);
+    auto post = [](m::boot_server& server, std::string_view step, const std::string& body) {
+        return server.handle(
+            {.method = "POST", .target = "/v1/enroll/" + std::string(step), .body = body});
+    };
+    const auto begin_body =
+        m::encode_begin_request({.host_id = id,
+                                 .ek_public = m::tpm2b_public(w.tpm.ek_public()),
+                                 .ak_public = m::tpm2b_public(w.tpm.ak_public()),
+                                 .service = {}});
+    BOOST_TEST(post(beside, "begin", begin_body).status == 501U);  // no CA yet
+    BOOST_TEST(w.host(id).state == booting);
+    local.take_enrollment(handler);
+    BOOST_TEST(beside.handle({.method = "GET", .target = "/v1/enroll/begin"}).status == 405U);
+    BOOST_TEST(post(beside, "begin", std::string(70 * 1024, ' ')).status == 413U);
+    auto r = post(beside, "begin", begin_body);
+    BOOST_TEST_REQUIRE(r.status == 200U, r.body);
+    BOOST_TEST(r.content_type == "application/json");
+    r = post(beside, "finish", w.finish_body(id, {.status = r.status, .body = r.body}));
+    BOOST_TEST_REQUIRE(r.status == 200U, r.body);
+    BOOST_TEST(w.host(id).state == checking);
+    BOOST_TEST(w.host(id).events.back().actor ==
+               "host/" + std::to_string(id) + " via boot-node/bn-1");
+
+    // A boot node apart, for a second host with its own TPM.
+    world w2;
+    w2.env.play_checks = false;
+    w2.put(m::put_boot_node_command{
+        .id = "bn-2", .certificate_fingerprint = m::bytes(32, 2), .address = "bn-2.lan:8471"});
+    const auto handler2 = m::make_enrollment_handler(w2.registry, w2.issuer);
+    const auto id2 = w2.add_host();
+    w2.boot_role_image(id2);
+    bool up = true;
+    const m::enrollment_handler* served = &handler2;
+    auto uplink_for = [&](std::uint8_t fingerprint) {
+        return m::remote_uplink(
+            [&, fingerprint](std::string_view method, std::string_view path,
+                             std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+                if (!up) {
+                    return std::nullopt;
+                }
+                const auto out =
+                    m::serve_boot_uplink(w2.registry, method, path, body, m::bytes(32, fingerprint),
+                                         ++w2.now, nullptr, served);
+                return std::pair{out.status, out.body};
+            });
+    };
+    auto bn1 = uplink_for(1);
+    auto bn2 = uplink_for(2);
+    const auto begin2 = m::encode_begin_request({.host_id = id2,
+                                                 .ek_public = m::tpm2b_public(w2.tpm.ek_public()),
+                                                 .ak_public = m::tpm2b_public(w2.tpm.ak_public()),
+                                                 .service = {}});
+    auto a = bn2.enroll("begin", begin2);  // not bn-2's host
+    BOOST_TEST_REQUIRE(a.has_value());
+    BOOST_TEST(a->first == 403U, a->second);
+    served = nullptr;
+    a = bn1.enroll("begin", begin2);
+    BOOST_TEST_REQUIRE(a.has_value());
+    BOOST_TEST(a->first == 501U, a->second);
+    served = &handler2;
+
+    m::boot_server apart({}, bn1, images);
+    up = false;
+    BOOST_TEST(post(apart, "begin", begin2).status == 503U);
+    BOOST_TEST(w2.host(id2).state == booting);
+    up = true;
+    r = post(apart, "begin", begin2);
+    BOOST_TEST_REQUIRE(r.status == 200U, r.body);
+    r = post(apart, "finish", w2.finish_body(id2, {.status = r.status, .body = r.body}));
+    BOOST_TEST_REQUIRE(r.status == 200U, r.body);
+    const auto h = w2.host(id2);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST(h.certificate_serial == world::serial_in(r.body));
 }

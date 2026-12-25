@@ -14,7 +14,10 @@ current list of outstanding work, see [TODO.md](TODO.md).
   the attestation key, which the record now keeps for renewals. A quote
   of an unexpected boot fails the host with every mismatched PCR named,
   and at renewal cordons a host in service (registry snapshot v10;
-  metal-host-lifecycle task 8b-1; served on the wire in 8b-2).
+  metal-host-lifecycle task 8b-1). Hosts reach it through their boot
+  node's `POST /v1/enroll/begin` and `/finish`, relayed over the uplink
+  from a boot node apart, and a data member issues the certificates with
+  the hosts' CA key in `KYTHIRA_METAL_HOST_CA_KEY` (task 8b-2).
 - **The metal admin API can run apart from the data layer.** A node with
   roles `gateway,front_end` and no `data` dials the data members' uplink
   with its own certificate and proposes and reads the registry over it,

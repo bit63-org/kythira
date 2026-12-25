@@ -564,4 +564,30 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
                                              issued->not_after)};
 }
 
+/// The data layer's enrollment handler for the boot surface beside it
+/// (`local_uplink::take_enrollment`) and the uplink from boot nodes apart
+/// (`serve_boot_uplink`): `begin` and `finish` against `registry`, signed
+/// by `issuer`. Both must outlive it.
+[[nodiscard]] inline auto make_enrollment_handler(registry_access& registry,
+                                                  const host_certificate_issuer& issuer)
+    -> enrollment_handler {
+    return [&registry, &issuer](
+               std::string_view step, std::string_view body,
+               const std::optional<std::string>& boot_node,
+               std::int64_t now_ms) -> std::optional<std::pair<unsigned, std::string>> {
+        enrollment_answer a;
+        if (step == "begin") {
+            a = accept_enroll_begin(registry, body, boot_node, now_ms);
+        } else if (step == "finish") {
+            a = accept_enroll_finish(registry, issuer, body, boot_node, now_ms);
+        } else {
+            a = detail::refuse(404, "bad_request", "no such enrollment step");
+        }
+        if (a.status == 503) {
+            return std::nullopt;
+        }
+        return std::pair{a.status, std::move(a.body)};
+    };
+}
+
 }  // namespace kythira::metal

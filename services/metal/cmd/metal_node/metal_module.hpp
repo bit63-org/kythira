@@ -125,6 +125,9 @@
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/registry_link.hpp>
 #include <kythira/metal/dnsmasq_child.hpp>
+#if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
+#include <kythira/metal/enrollment_service.hpp>
+#endif
 #include <kythira/metal/metal_actions.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/metal_raft.hpp>
@@ -189,6 +192,12 @@ struct metal_settings {
     /// The CA that issues host certificates, which signed self-check
     /// reports are verified against (task 9b); none refuses them.
     std::string host_ca;
+    /// That CA's private key (PEM file), and its issuers up to the root
+    /// when it is an intermediate (task 8b): with a key the data layer
+    /// serves enrollment, issuing host certificates itself; without one it
+    /// refuses enrollment.
+    std::string host_ca_key;
+    std::string host_ca_chain;
     bool plaintext = false;
     /// Each owning service's metal link (task 11).
     std::map<m::owning_service, std::string> service_endpoints;
@@ -484,6 +493,19 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
     s.boot_node_id = env("KYTHIRA_METAL_BOOT_NODE_ID").value_or(node.node_id);
     s.tls_ca = node.tls_ca;
     s.host_ca = env("KYTHIRA_METAL_HOST_CA").value_or(node.tls_ca);
+    s.host_ca_key = get("KYTHIRA_METAL_HOST_CA_KEY");
+    s.host_ca_chain = get("KYTHIRA_METAL_HOST_CA_CHAIN");
+    if (!s.host_ca_chain.empty() && s.host_ca_key.empty()) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_HOST_CA_CHAIN: set only with KYTHIRA_METAL_HOST_CA_KEY");
+    }
+#if !defined(KYTHIRA_METAL_HAS_HOST_CA) || !KYTHIRA_METAL_HAS_HOST_CA
+    if (!s.host_ca_key.empty()) {
+        throw std::invalid_argument(
+            "KYTHIRA_METAL_HOST_CA_KEY: this build has no certificate authority to serve "
+            "enrollment with");
+    }
+#endif
     for (const auto& item : md::split_list(get("KYTHIRA_METAL_SERVICE_ENDPOINTS"))) {
         const auto eq = item.find('=');
         const auto which =
@@ -719,6 +741,7 @@ public:
         if (!_settings.host_ca.empty()) {
             _checks = std::make_unique<m::checks_verifier>(_settings.host_ca);
         }
+        setup_enrollment();
         m::workflow_config wc;
         wc.step_deadline_ms = _settings.step_deadline.count();
         wc.actor = "workflow@" + kythira::host_node_id_text(_settings.node_id);
@@ -735,6 +758,9 @@ public:
                 _local_uplink = std::make_unique<m::local_uplink>(
                     *_registry, _settings.boot_node_id, [] { return now_ms(); });
                 _local_uplink->take_checks(_checks.get());
+                if (_enrollment) {
+                    _local_uplink->take_enrollment(_enrollment);
+                }
                 setup_boot_surface(*_local_uplink);
             }
         } else if (_settings.simulated) {
@@ -1198,8 +1224,30 @@ private:
             return reply(out->status, out->content_type, out->body);
         }
         const auto out = m::serve_boot_uplink(*_registry, req.method_string(), path, req.body(),
-                                              *key, now_ms(), _checks.get());
+                                              *key, now_ms(), _checks.get(), &_enrollment);
         return reply(out.status, out.content_type, out.body);
+    }
+
+    /// The hosts' CA, when its key is configured, and the enrollment the
+    /// boot surface and the uplink serve with it (task 8b).
+    auto setup_enrollment() -> void {
+#if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
+        if (_settings.host_ca_key.empty()) {
+            return;
+        }
+        auto cert = module_detail::read_file(_settings.host_ca, "KYTHIRA_METAL_HOST_CA");
+        auto key = module_detail::read_file(_settings.host_ca_key, "KYTHIRA_METAL_HOST_CA_KEY");
+        if (_settings.host_ca_chain.empty()) {
+            _host_ca.emplace(raft::testing::certificate_authority::from_existing(std::move(cert),
+                                                                                 std::move(key)));
+        } else {
+            _host_ca.emplace(raft::testing::certificate_authority::from_existing(
+                std::move(cert), std::move(key),
+                module_detail::read_file(_settings.host_ca_chain, "KYTHIRA_METAL_HOST_CA_CHAIN")));
+        }
+        _issuer = m::ca_issuer(*_host_ca);
+        _enrollment = m::make_enrollment_handler(*_registry, _issuer);
+#endif
     }
 
     auto start_boot_listener() -> void {
@@ -1409,6 +1457,13 @@ private:
     std::unique_ptr<m::remote_uplink> _remote_uplink;
     std::unique_ptr<m::remote_registry> _remote_registry;
     std::unique_ptr<m::checks_verifier> _checks;
+#if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
+    std::optional<raft::testing::certificate_authority> _host_ca;
+    m::host_certificate_issuer _issuer;
+#endif
+    /// Serves enrollment once a CA key is configured (task 8b); empty
+    /// refuses it with 501.
+    m::enrollment_handler _enrollment;
     std::unique_ptr<m::local_uplink> _local_uplink;
     std::unique_ptr<kythira::mtls::client> _image_client;
     std::unique_ptr<m::image_store> _images;
