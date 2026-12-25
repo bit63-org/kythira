@@ -467,6 +467,10 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     keys_without_uplink["KYTHIRA_METAL_FRONT_END_KEYS"] = "abc";
     BOOST_TEST(refused(keys_without_uplink).find("64 hex digits") != std::string::npos);
 
+    auto chain_without_key = env;
+    chain_without_key["KYTHIRA_METAL_HOST_CA_CHAIN"] = "/nonexistent/chain.pem";
+    BOOST_TEST(refused(chain_without_key).find("KYTHIRA_METAL_HOST_CA_KEY") != std::string::npos);
+
     auto uplink_in_the_clear = env;
     uplink_in_the_clear["KYTHIRA_METAL_UPLINK_PORT"] = std::to_string(port);
     BOOST_TEST(refused(uplink_in_the_clear).find("client certificates") != std::string::npos);
