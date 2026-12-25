@@ -373,9 +373,13 @@ is one PR unless noted.
   - [ ] 12b. The wipe report over the boot surface and the uplink, and
     the wipe image's side (NVMe and ATA sanitize, TPM clear)
 
-- [ ] 13. Reprovisioning and role changes
+- [x] 13. Reprovisioning and role changes
   - Includes `linux` `khold`/`s3_storage` to a `vm_host` running the same
     service in a service VM and back
+  - An image upgrade asks khold and S3 `absence` and keeps the data
+    drives; a role change rides on the goal, drains every owner, goes
+    through `wiping` and boots the new role from there; `UpdateHost` no
+    longer changes an enrolled host's role (`metal_reprovision_test`)
   - _Requirements: 12.1-12.4_
 
 - [ ] 14. Layer migrations
@@ -532,9 +536,9 @@ Clark 2026-12-08). The merged registry already allows a storage
   - Done: `metal_layout_change_test` moves a bare-metal khold host and a
     bare-metal S3 host each to a `vm_host` whose service VM owns its
     drives and back, over simulated services: drained before each move,
-    taken on again after as the same host and rack, the service VM's
-    drives sanitized on the way back, and EC2 told the host is gone once
-    it is no longer a `vm_host`. The container scenario
+    wiped (a role change since task 13), taken on again after as the same
+    host and rack, and EC2 told the host is gone once it is no longer a
+    `vm_host`. The container scenario
     (`metal_lifecycle_scenario_test`, Docker and rootless Podman) runs
     the same moves through the admin API with a member killed on each
     leg. The service agent now tells every service that owned a host as

@@ -164,6 +164,8 @@ inline constexpr std::uint8_t last_host_state = static_cast<std::uint8_t>(host_s
 ///   checking → ready → in_service`;
 /// - `in_service ⇄ cordoned`; `cordoned → draining → drained`;
 /// - `drained → booting` (reprovision) and `drained → wiping → retired`;
+///   `wiping → booting` for a role change (task 13), which wipes the data
+///   drives before the host boots its new role;
 /// - any state but `retired` and `failed` to `failed`, and `failed` back to
 ///   `failed_from` on retry;
 /// - a state after `enrolling` to `lost` (also a `failed` host that failed
@@ -203,6 +205,7 @@ inline constexpr std::uint8_t last_host_state = static_cast<std::uint8_t>(host_s
         case drained:
             return to == booting || to == wiping;
         case wiping:
+            return to == retired || to == booting;
         case lost:
             return to == retired;
         case retired:
@@ -460,8 +463,9 @@ enum class host_goal : std::uint8_t {
             return state == registered || state == discovered || state == booting ||
                    state == enrolling || state == checking || state == ready;
         case host_goal::reprovision:
+            // `wiping` for the retry of a role change's wipe (task 13).
             return state == in_service || state == cordoned || state == draining ||
-                   state == drained;
+                   state == drained || state == wiping;
         case host_goal::drained:
             return state == in_service || state == cordoned || state == draining;
         case host_goal::retired:
@@ -566,6 +570,20 @@ struct host_step {
     friend auto operator==(const host_step&, const host_step&) -> bool = default;
 };
 
+/// A role change ReprovisionHost stages (task 13, Requirement 12): the
+/// role and kind the host boots with after its drain and the wipe of its
+/// data drives, the image for that role, and the layout a `vm_host` runs
+/// (empty for none and for any other role). The class is the hardware's
+/// and never changes here.
+struct role_change {
+    host_role role = host_role::khold;
+    host_kind kind = host_kind::linux_host;
+    std::uint64_t image_id = 0;
+    service_layout layout;
+
+    friend auto operator==(const role_change&, const role_change&) -> bool = default;
+};
+
 /// Requirement 1.1. A `retired` record is a tombstone: kept with its
 /// history, its identity free for a new registration.
 struct host_record {
@@ -640,9 +658,17 @@ struct host_record {
     /// The wipe image's last report (Requirement 11.2), kept on the
     /// tombstone: the drives that need physical destruction (11.5).
     std::optional<wipe_report> wipe;
+    /// A role change under way (task 13, Requirement 12.2): set with the
+    /// `reprovision` goal, kept through the drain and the wipe, and applied
+    /// when the host enters `booting` from `wiping`.
+    std::optional<role_change> pending_role;
 
-    /// The layout the host runs from its next boot on.
+    /// The layout the host runs from its next boot on: a role change's,
+    /// else a staged one, else its own.
     [[nodiscard]] auto next_layout() const -> const service_layout& {
+        if (pending_role) {
+            return pending_role->layout;
+        }
         return pending_layout ? *pending_layout : layout;
     }
 
@@ -774,7 +800,8 @@ struct update_host_command {
     std::uint64_t host_id = 0;
     /// The version the caller read; 0 for any.
     std::uint64_t expected_version = 0;
-    /// Before enrollment only, or while drained (a role change).
+    /// Before enrollment only: after it a role change is the reprovision
+    /// goal's (task 13).
     std::optional<host_placement> placement;
     /// Before enrollment only: what a machine presents changes only by
     /// swapping the machine.
@@ -834,6 +861,10 @@ struct set_goal_command {
     /// default of 24 hours).
     bool force = false;
     std::int64_t drain_window_ms = 0;
+    /// Appended after the drain options (task 13): with goal `reprovision`
+    /// only, the role the host comes back with. Nothing keeps the role and
+    /// upgrades only the image.
+    std::optional<role_change> role;
 
     friend auto operator==(const set_goal_command&, const set_goal_command&) -> bool = default;
 };
@@ -1202,6 +1233,15 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
             } else if constexpr (std::is_same_v<T, set_goal_command>) {
                 w.u64(c.host_id).u8(static_cast<std::uint8_t>(c.goal)).u64(c.expected_version);
                 w.boolean(c.force).i64(c.drain_window_ms);
+                // Only when there is one, so a command without it encodes
+                // as it did before task 13 and its digest is unchanged.
+                if (c.role) {
+                    w.boolean(true)
+                        .u8(static_cast<std::uint8_t>(c.role->role))
+                        .u8(static_cast<std::uint8_t>(c.role->kind))
+                        .u64(c.role->image_id);
+                    put(w, c.role->layout);
+                }
             } else if constexpr (std::is_same_v<T, open_window_command>) {
                 w.u64(c.host_id).i64(c.duration_ms);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
@@ -1361,6 +1401,14 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.force = r.boolean();
                 c.drain_window_ms = r.i64();
+            }
+            if (!r.rest().empty() && r.boolean()) {
+                role_change rc;
+                rc.role = get_role(r);
+                rc.kind = get_kind(r);
+                rc.image_id = r.u64();
+                rc.layout = get_layout(r);
+                c.role = std::move(rc);
             }
             return c;
         }
@@ -1710,7 +1758,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 8;
+    static constexpr std::uint8_t snapshot_version = 9;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -1837,7 +1885,13 @@ private:
         }
         // The layout it runs from its next boot on: a staged change is
         // judged against the class and role the host will boot with.
-        if (auto f = layout_host_fault(h, h.next_layout())) {
+        if (h.pending_role) {
+            host_record next = h;
+            next.role = h.pending_role->role;
+            if (auto f = layout_host_fault(next, h.next_layout())) {
+                return f;
+            }
+        } else if (auto f = layout_host_fault(h, h.next_layout())) {
             return f;
         }
         return std::nullopt;
@@ -1958,9 +2012,14 @@ private:
         std::vector<std::string> changed;
         if (op.placement && (op.placement->cls != cur.cls || op.placement->role != cur.role ||
                              op.placement->kind != cur.kind)) {
-            if (!before_enrollment && cur.state != host_state::drained) {
+            // After enrollment a role change drains the host and wipes its
+            // data drives first (task 13, Requirement 12.2): it is the
+            // reprovision goal's, never an update's.
+            if (!before_enrollment) {
                 return fail(registry_status::wrong_state,
-                            "class, role and kind change only before enrollment or while drained");
+                            "class, role and kind change here only before enrollment; after it, "
+                            "ReprovisionHost with a Role drains the host and wipes its data "
+                            "drives (Requirement 12.2)");
             }
             next.cls = op.placement->cls;
             next.role = op.placement->role;
@@ -2002,6 +2061,10 @@ private:
         // relayout goal's, which drains what the change takes from first.
         // Asking for the layout the host runs drops a staged change.
         if (op.layout && *op.layout != cur.next_layout()) {
+            if (cur.pending_role) {
+                return fail(registry_status::wrong_state,
+                            "the host's next layout comes with its role change");
+            }
             if (before_enrollment) {
                 next.layout = *op.layout;
                 changed.emplace_back(layout_summary(next.layout));
@@ -2114,6 +2177,15 @@ private:
             return fail(registry_status::invalid_parameter,
                         "a wipe token comes only with a move into wiping");
         }
+        // A role change boots only from a finished wipe, and a host with
+        // one boots only that way (Requirement 12.2).
+        if (h.state == host_state::wiping && op.to == host_state::booting && !h.pending_role) {
+            return wrong_state_result(h, "only a role change boots a host from wiping");
+        }
+        if (h.state == host_state::drained && op.to == host_state::booting && h.pending_role) {
+            return wrong_state_result(
+                h, "a role change wipes the data drives before the host boots (Requirement 12.2)");
+        }
         if (enrolled && op.certificate_serial.empty()) {
             return fail(registry_status::invalid_parameter,
                         "enrolling to checking needs the issued certificate's serial");
@@ -2139,7 +2211,23 @@ private:
             }
         }
         std::string applied;
-        if (op.to == host_state::booting && h.pending_layout) {
+        if (op.to == host_state::booting && h.pending_role) {
+            // The boot that carries the new role: the provisioning file
+            // served for this state entry renders it, and the image is the
+            // role's. The host keeps its id and its identity (12.1).
+            auto& rc = *h.pending_role;
+            h.role = rc.role;
+            h.kind = rc.kind;
+            h.image_id = rc.image_id;
+            h.layout = std::move(rc.layout);
+            h.pending_layout.reset();
+            h.pending_role.reset();
+            applied = "applied role " + std::string(to_string(h.role)) + "/" +
+                      std::string(to_string(h.kind)) + ", image " + std::to_string(h.image_id);
+            if (!h.layout.empty()) {
+                applied += ", " + layout_summary(h.layout);
+            }
+        } else if (op.to == host_state::booting && h.pending_layout) {
             // The boot that carries the staged layout (Requirement 17.7):
             // the provisioning file served for this state entry renders it.
             h.layout = *h.pending_layout;
@@ -2147,6 +2235,9 @@ private:
             applied = "applied " + layout_summary(h.layout);
         } else if (op.to == host_state::wiping || op.to == host_state::retired) {
             h.pending_layout.reset();
+        }
+        if (op.to == host_state::retired || op.to == host_state::lost) {
+            h.pending_role.reset();
         }
         // Credentials go first (Requirements 11.1, 13.1): into `wiping` or
         // `lost` revokes the certificate before anything else runs, so a
@@ -2281,13 +2372,23 @@ private:
             return fail(registry_status::invalid_parameter,
                         "a drain deadline is at most 30 days after the drain begins");
         }
+        if (auto refusal = role_change_fault(h, effective, op)) {
+            return *refusal;
+        }
         // The options change with the goal, or with the same goal asked
         // again (DrainHost with Force after a refusal).
-        const bool options = h.drain_force != op.force || h.drain_window_ms != op.drain_window_ms;
+        const bool options = h.drain_force != op.force || h.drain_window_ms != op.drain_window_ms ||
+                             h.pending_role != op.role;
         auto set_options = [&]() -> std::string {
             h.drain_force = op.force;
             h.drain_window_ms = op.drain_window_ms;
+            h.pending_role = op.role;
             std::string d;
+            if (op.role) {
+                d += ", role " + std::string(to_string(op.role->role)) + "/" +
+                     std::string(to_string(op.role->kind)) + " image " +
+                     std::to_string(op.role->image_id);
+            }
             if (op.force) {
                 d += ", forced";
             }
@@ -2324,6 +2425,62 @@ private:
         append_event(h, c, event_kind::goal, h.state, h.state,
                      "goal " + std::string(to_string(op.goal)) + d);
         return host_result(h);
+    }
+
+    /// Why `op` may not set or keep `h`'s role change (task 13,
+    /// Requirement 12), or nothing. `effective` is the state `h` is in, or
+    /// failed from.
+    [[nodiscard]] auto role_change_fault(const host_record& h, host_state effective,
+                                         const set_goal_command& op) const
+        -> std::optional<registry_result> {
+        if (op.role && op.goal != host_goal::reprovision) {
+            return fail(registry_status::invalid_parameter,
+                        "a new role comes only with the reprovision goal");
+        }
+        // Once the drives are being wiped for the new role there is no way
+        // back to the old one: the host goes on, or retires.
+        if (effective == host_state::wiping) {
+            if (op.goal == host_goal::retired) {
+                return std::nullopt;
+            }
+            if (!h.pending_role) {
+                return wrong_state_result(h, "a host wiping to retire cannot be reprovisioned");
+            }
+            if (op.goal != host_goal::reprovision || op.role != h.pending_role) {
+                return wrong_state_result(h,
+                                          "the host's drives are being wiped for its new role: it "
+                                          "goes on to that role or retires");
+            }
+            return std::nullopt;
+        }
+        if (!op.role) {
+            return std::nullopt;
+        }
+        const auto& rc = *op.role;
+        if (rc.role == h.role && rc.kind == h.kind) {
+            return fail(registry_status::invalid_parameter,
+                        "that is the host's role: reprovision it without a role to upgrade its "
+                        "image and keep its data drives");
+        }
+        if (auto f = placement_fault(h.cls, rc.role, rc.kind)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (rc.image_id == 0 && h.image_id != 0) {
+            return fail(registry_status::invalid_parameter,
+                        "a role change needs an image for the new role");
+        }
+        // Judged as the record the host boots with.
+        host_record probe = h;
+        probe.role = rc.role;
+        probe.kind = rc.kind;
+        probe.image_id = rc.image_id;
+        probe.layout = rc.layout;
+        probe.pending_layout.reset();
+        probe.pending_role.reset();
+        if (auto f = record_fault(probe)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        return std::nullopt;
     }
 
     /// The host's current step `seq`, or the refusal for a stale one.
@@ -2547,7 +2704,16 @@ private:
         }
         h.wipe = op.report;
         h.wipe_token.clear();
-        finish_step(h, c, op.report.tpm_cleared, wipe_summary(op.report));
+        // A retiring host's unsanitized drives are listed for destruction
+        // (11.5); a host changing role boots its new role on them, so each
+        // must be sanitized first (12.2): replace the drive, then retry.
+        const auto left = drives_to_destroy(op.report);
+        auto detail = wipe_summary(op.report);
+        const bool kept = !h.pending_role || left.empty();
+        if (!kept) {
+            detail += "; a role change needs every drive sanitized: replace them, then retry";
+        }
+        finish_step(h, c, op.report.tpm_cleared && kept, std::move(detail));
         return host_result(h);
     }
 
@@ -2913,6 +3079,13 @@ private:
         if (h.wipe) {
             put(w, *h.wipe);
         }
+        w.boolean(h.pending_role.has_value());
+        if (h.pending_role) {
+            w.u8(static_cast<std::uint8_t>(h.pending_role->role))
+                .u8(static_cast<std::uint8_t>(h.pending_role->kind))
+                .u64(h.pending_role->image_id);
+            put(w, h.pending_role->layout);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -2994,6 +3167,14 @@ private:
             if (r.boolean()) {
                 h.wipe = get_wipe_report(r);
             }
+        }
+        if (version >= 9 && r.boolean()) {
+            role_change rc;
+            rc.role = detail::get_role(r);
+            rc.kind = detail::get_kind(r);
+            rc.image_id = r.u64();
+            rc.layout = get_layout(r);
+            h.pending_role = std::move(rc);
         }
         return h;
     }

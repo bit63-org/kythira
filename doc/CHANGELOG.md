@@ -11,6 +11,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
   with the same client tokens, refusals and ids as beside data, and reads
   its own writes. Data members serve the registry calls only to the keys
   in `KYTHIRA_METAL_FRONT_END_KEYS` (metal-host-lifecycle task 14-1).
+- **A metal host changes role through a wipe, and an image upgrade keeps
+  its data.** `ReprovisionHost` without a role asks khold and S3 whether
+  they can do without the host for one reboot and keeps its data drives
+  (EC2 still drains). With `Role` (and `ImageId` for the new role) every
+  owning service drains, the host's certificate is revoked and its data
+  drives wiped, and it boots the new role as the same host, shown until
+  then as `PendingRole`; a drive the wipe could not sanitize stops it.
+  `UpdateHost` no longer changes an enrolled host's role (registry
+  snapshot v9; metal-host-lifecycle task 13).
 
 ### What Changed (December 24, 2026)
 

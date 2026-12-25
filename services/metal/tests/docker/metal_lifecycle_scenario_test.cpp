@@ -20,7 +20,8 @@
 //
 // A second case (task 20) moves a bare-metal khold host and a bare-metal
 // S3 host each to a vm_host whose service VM owns their drives and back,
-// with a member killed on each leg.
+// each way a role change that wipes the drives, with a member killed on
+// each leg.
 //
 // A third case (task 5b-2c) runs compose-boot.yml beside it: a boot node
 // apart from the data layer (KYTHIRA_METAL_ROLES=boot, no Raft group)
@@ -255,8 +256,9 @@ BOOST_AUTO_TEST_CASE(every_workflow_survives_member_kills) {
 // Task 20, Requirements 17.9 and 12.4: through the admin API, with a
 // member killed on each leg, a bare-metal khold host and a bare-metal S3
 // host each become a vm_host whose service VM owns their drives, and go
-// back; the owning services (simulated in the members) drain and take
-// them on again each way.
+// back; each way is one ReprovisionHost with the new role (task 13), and
+// the owning services (simulated in the members) drain them, the host is
+// wiped, and the services take them on again.
 BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
     stack_fixture stack;
 
@@ -301,24 +303,16 @@ BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
     }
     wait_for({hosts["khold"], hosts["s3_storage"]}, "in_service");
 
-    // Drain, change the placement and stage the layout, reprovision.
+    // One ReprovisionHost with the new role, its image and its layout
+    // (task 13): the host drains, is wiped, and boots the new role.
     const auto move = [&](std::uint64_t id, const std::string& role, const std::string& kind,
                           const json::array& vms, int kill) {
-        call("drain-host", {{"HostId", id}});
-        wait_for({id}, "drained");
-        // The layout first when it is dropped (the vm_host role still holds
-        // it), the placement first when it is added.
-        const json::object layout{{"HostId", id}, {"Layout", {{"ServiceVms", vms}}}};
-        const json::object placement{
+        json::object change{
             {"HostId", id}, {"Role", role}, {"Kind", kind}, {"ImageId", images.at(role)}};
-        if (vms.empty()) {
-            call("update-host-layout", layout);
-            call("update-host", placement);
-        } else {
-            call("update-host", placement);
-            call("update-host-layout", layout);
+        if (!vms.empty()) {
+            change["Layout"] = json::object{{"ServiceVms", vms}};
         }
-        call("reprovision-host", {{"HostId", id}});
+        call("reprovision-host", change);
         kill_and_restart(kill);
         wait_for({id}, "in_service");
         const auto h = call("describe-hosts", {{"HostIds", json::array{id}}})
@@ -327,6 +321,7 @@ BOOST_AUTO_TEST_CASE(storage_hosts_move_between_bare_metal_and_service_vms) {
                            .front()
                            .as_object();
         BOOST_TEST(h.at("Role").as_string() == role);
+        BOOST_TEST(!h.contains("PendingRole"));
         BOOST_TEST((h.contains("Layout")
                         ? h.at("Layout").as_object().at("ServiceVms").as_array().size()
                         : 0U) == vms.size());

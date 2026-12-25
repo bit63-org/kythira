@@ -163,6 +163,15 @@ struct world {
         pass();  // the refresh that says in_service
     }
 
+    /// How many wipe steps finished on `id`.
+    auto wipes(std::uint64_t id) -> std::size_t {
+        std::size_t n = 0;
+        for (const auto& e : host(id).events) {
+            n += e.detail.find(" wipe done") != std::string::npos ? 1 : 0;
+        }
+        return n;
+    }
+
     auto history_has(std::uint64_t id, const std::string& text) -> bool {
         for (const auto& e : host(id).events) {
             if (e.detail.find(text) != std::string::npos) {
@@ -487,21 +496,18 @@ BOOST_AUTO_TEST_CASE(absence_goes_over_the_wire) {
 
 namespace {
 
-/// The steps an operator takes to move a drained storage host between a
-/// bare-metal role and a service VM on a vm_host (Requirement 17.9): stage
-/// the layout and the placement together, then reprovision.
+/// The step an operator takes to move a storage host between a
+/// bare-metal role and a service VM on a vm_host (Requirements 17.9,
+/// 12.4): reprovision it with the new role and layout (task 13), which
+/// drains it, wipes its data drives and boots it in the new role.
 auto move_to(world& w, std::uint64_t id, m::host_role role, m::host_kind kind,
              m::service_layout layout) -> void {
-    BOOST_TEST_REQUIRE(
-        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::drained}).ok());
-    BOOST_TEST_REQUIRE(w.until(w.in(id, drained)), "stuck in " << w.host(id).state);
-    m::update_host_command u{.host_id = id};
-    u.placement = m::host_placement{.cls = m::host_class::storage, .role = role, .kind = kind};
-    u.layout = std::move(layout);
-    const auto r = w.put(u);
+    const auto r = w.put(m::set_goal_command{
+        .host_id = id,
+        .goal = m::host_goal::reprovision,
+        .role = m::role_change{
+            .role = role, .kind = kind, .image_id = 0, .layout = std::move(layout)}});
     BOOST_TEST_REQUIRE(r.ok(), r.detail);
-    BOOST_TEST_REQUIRE(
-        w.put(m::set_goal_command{.host_id = id, .goal = m::host_goal::reprovision}).ok());
     BOOST_TEST_REQUIRE(w.until([&] {
         const auto h = w.host(id);
         return h.state == in_service && h.goal == m::host_goal::none;
@@ -514,9 +520,9 @@ auto move_to(world& w, std::uint64_t id, m::host_role role, m::host_kind kind,
 
 // Task 20, Requirements 17.9 and 12.4: a bare-metal khold host becomes a
 // vm_host whose khold service VM owns its drives, and goes back; the same
-// for S3. Each way the service drains the node before the move and takes
-// it on again after, as the same server (one host id, one rack), and the
-// drives a service VM gives up are sanitized on the way back.
+// for S3. Each way is a role change (task 13): the service drains the node
+// before the move, the data drives are wiped, and the service takes it on
+// again after, as the same server (one host id, one rack).
 BOOST_AUTO_TEST_CASE(a_storage_host_moves_between_bare_metal_and_a_service_vm) {
     for (const auto kind : {service_kind::khold, service_kind::s3_storage}) {
         world w;
@@ -548,14 +554,22 @@ BOOST_AUTO_TEST_CASE(a_storage_host_moves_between_bare_metal_and_a_service_vm) {
         BOOST_TEST((svc.hosts.at(id).view.service_vms == std::vector{kind}));
         BOOST_TEST(svc.hosts.at(id).view.rack == "r1");  // the same server
         BOOST_TEST(w.services.ec2.hosts.at(id).view.dedicated());
-        BOOST_TEST(!w.history_has(id, "sanitize"));  // nothing was released
+        // A role change wipes every data drive before the new role boots
+        // (task 13, Requirement 12.2), revoking the certificate first; the
+        // host keeps its id and identity and enrolls again.
+        BOOST_TEST(w.wipes(id) == 1U);
+        BOOST_TEST(h.revoked_serials.size() == 1U);
+        BOOST_TEST(!h.certificate_serial.empty());
+        BOOST_TEST((h.identity.ek_hash == m::bytes(32, 6)));
+        BOOST_TEST(!w.history_has(id, " sanitize done"));  // the wipe covers it
 
-        // And back: the service VM's drives are released and sanitized.
+        // And back, wiped again.
         move_to(w, id, bare, m::host_kind::linux_host, {});
         h = w.host(id);
         BOOST_TEST((h.role == bare));
         BOOST_TEST(h.layout.empty());
-        BOOST_TEST(w.history_has(id, "sanitize done: 2 drives sanitized"));
+        BOOST_TEST(w.wipes(id) == 2U);
+        BOOST_TEST(h.revoked_serials.size() == 2U);
         BOOST_TEST(svc.hosts.at(id).placeable);
         BOOST_TEST((svc.hosts.at(id).view.role == bare));
         BOOST_TEST(svc.hosts.at(id).view.service_vms.empty());

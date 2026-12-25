@@ -56,6 +56,8 @@
 /// at once (10.7), so the step waits for all of them. A layout change's
 /// drain (goal `relayout`) drains only the service VMs the change takes
 /// drives from or removes, and asks every other owning service `absence`.
+/// An image upgrade (goal `reprovision`, role kept, task 13) drains EC2
+/// and asks khold and S3 `absence`; a role change drains every owner.
 /// When a layout or role change takes the host from a service, that
 /// service is told the host is `retired` for it at the next refresh.
 ///
@@ -402,8 +404,12 @@ private:
         // asked too, so a retry finds them under way.
         std::optional<std::string> refusal;
         // A layout change drains only what it takes drives from; the rest
-        // must tolerate one reboot (Requirements 17.7, 12.3).
+        // must tolerate one reboot (Requirements 17.7, 12.3). So does an
+        // image upgrade that keeps the role, except that EC2 drains (12.1,
+        // 12.3); a role change drains everything (12.2, 12.4).
         const bool relayout = h.goal == host_goal::relayout;
+        const bool upgrade = h.goal == host_goal::reprovision && !h.pending_role;
+        const bool keeps = relayout || upgrade;
         const auto changed = changed_services(h.layout, h.next_layout());
         for (const auto s : owning_services(h)) {
             auto* link = _services(s);
@@ -413,7 +419,8 @@ private:
             }
             ++calls;
             const bool drains =
-                !relayout || std::ranges::any_of(changed, [&](auto k) { return owner_of(k) == s; });
+                !keeps || (upgrade && s == owning_service::ec2) ||
+                std::ranges::any_of(changed, [&](auto k) { return owner_of(k) == s; });
             const auto a =
                 drains ? link->drain(view, req)
                        : link->absence(view, {.force = false, .deadline_ms = req.deadline_ms});
@@ -437,8 +444,8 @@ private:
         }
         if (refusal) {
             report(h, now_ms, false,
-                   *refusal + (relayout ? std::string(" (retry once it can, or DrainHost first)")
-                                        : std::string(" (DrainHost with Force drains anyway)")));
+                   *refusal + (keeps ? std::string(" (retry once it can, or DrainHost first)")
+                                     : std::string(" (DrainHost with Force drains anyway)")));
         } else if (all) {
             report(h, now_ms, true,
                    degraded.empty() ? std::string() : "forced; left degraded: " + degraded);

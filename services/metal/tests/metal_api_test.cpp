@@ -586,6 +586,55 @@ BOOST_AUTO_TEST_CASE(the_storage_link_override_and_the_last_report) {
     BOOST_TEST(!f.host(id).contains("StorageLinkMbps"));
 }
 
+// Task 13, Requirement 12.1: ReprovisionHost with a Role stages the
+// role change with its image, which DescribeHosts shows as PendingRole
+// until the host boots it. Class is never changed; Kind and Layout come
+// only with a Role; a host with an image needs one for its new role.
+BOOST_AUTO_TEST_CASE(reprovision_host_takes_a_new_role) {
+    fixture f;
+    const auto khold = f.put_image();
+    auto r = f.send("PutImage", {{"Name", "s3-1"},
+                                 {"Role", "s3_storage"},
+                                 {"S3Bucket", "images"},
+                                 {"S3Key", "s3/s3-1.efi"},
+                                 {"Digest", std::string(64, 'd')},
+                                 {"Pcr11", std::string(64, 'e')}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto s3 = r.body.at("ImageId").to_number<std::uint64_t>();
+    const auto id = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST_REQUIRE(f.send("UpdateHost", {{"HostId", id}, {"ImageId", khold}}).status == 200);
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking, m::host_state::ready, m::host_state::in_service});
+
+    BOOST_TEST(f.send("ReprovisionHost", {{"HostId", id}, {"Class", "diskless"}}).status == 400);
+    BOOST_TEST(f.send("ReprovisionHost", {{"HostId", id}, {"Kind", "linux"}}).status == 400);
+    r = f.send("ReprovisionHost", {{"HostId", id}, {"Role", "s3_storage"}});
+    BOOST_TEST(r.status == 400, r.raw);
+    BOOST_TEST(r.body.at("message").as_string().find("an image for the new role") !=
+               std::string::npos);
+    r = f.send("ReprovisionHost", {{"HostId", id}, {"Role", "s3_storage"}, {"ImageId", khold}});
+    BOOST_TEST(r.status == 400, r.raw);
+    // An update cannot change the role of an enrolled host.
+    r = f.send("UpdateHost", {{"HostId", id}, {"Role", "s3_storage"}});
+    BOOST_TEST(r.status == 409, r.raw);
+
+    r = f.send("ReprovisionHost", {{"HostId", id}, {"Role", "s3_storage"}, {"ImageId", s3}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto h = f.host(id);
+    BOOST_TEST(h.at("Goal").as_string() == "reprovision");
+    BOOST_TEST(h.at("Role").as_string() == "khold");
+    BOOST_TEST(h.at("ImageId").to_number<std::uint64_t>() == khold);  // until the boot
+    const auto& pending = h.at("PendingRole").as_object();
+    BOOST_TEST(pending.at("Role").as_string() == "s3_storage");
+    BOOST_TEST(pending.at("Kind").as_string() == "linux");
+    BOOST_TEST(pending.at("ImageId").to_number<std::uint64_t>() == s3);
+    BOOST_TEST(!pending.contains("Layout"));
+
+    // Without a Role the reprovision keeps the role, and drops the change.
+    BOOST_TEST(f.send("ReprovisionHost", {{"HostId", id}}).status == 200);
+    BOOST_TEST(!f.host(id).contains("PendingRole"));
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();

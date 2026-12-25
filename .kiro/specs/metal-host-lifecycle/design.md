@@ -516,6 +516,37 @@ draws a new token. `RetireHost` on a lost host records that its media
 were not wiped, and `DescribeHosts` shows `MediaWiped` for every retired
 host. The boot surface and uplink route for the report is task 12b.
 
+### Reprovisioning and role changes
+
+As built (task 13, the registry, `workflow.hpp` and `service_link.hpp`):
+`ReprovisionHost` without a `Role` keeps the role and upgrades the image
+(`ImageId`, committed first). Its drain drains EC2 on a `vm_host`
+(Requirement 12.1) and asks khold and S3, bare metal or in a service VM,
+`absence`, the reboot check a layout change uses (12.3): the data drives
+stay, the host never enters `wiping`, and a service that cannot spare
+the host fails the step in `draining` with its reason.
+
+With `Role` (and `Kind`, which follows from the role unless named, an
+`ImageId` for the new role when the host has an image, and for a
+`vm_host` an optional `Layout`) the goal carries a **role change**,
+judged as the record the host would boot with and kept on the host as
+`pending_role`, shown by `DescribeHosts` as `PendingRole`. Every owning
+service drains (12.2, 12.4); from `drained` the host goes through
+`wiping`, the wipe of a retirement with its certificate revoked first,
+and from `wiping` to `booting`, the one edge task 13 adds, which applies
+the role, kind, image and layout. The host keeps its id and its EK
+identity and enrolls again for a new certificate. A role change boots
+only over drives the wipe sanitized: a drive left unsanitized fails the
+step (a retirement would list it for destruction), and the operator
+replaces it and asks again with the same role change, which wipes again
+under a new token. Once the host is wiping for its new role there is no
+way back: the goal stays that role change or becomes `retired`. A role
+change after enrollment is never `UpdateHost`'s: it is refused there,
+before the drain as well as after, since that path booted the new role
+on the old role's data. The move between a bare-metal `khold` or
+`s3_storage` host and a `vm_host` running the same service in a service
+VM (12.4, task 20) is a role change like any other.
+
 ### State and layout
 
 | Prefix | Contents | Group |

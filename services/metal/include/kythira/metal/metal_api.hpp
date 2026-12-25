@@ -387,6 +387,16 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
         // boot (task 19).
         o["PendingLayout"] = layout_json(*h.pending_layout);
     }
+    if (h.pending_role) {
+        // Task 13: the role the host boots after its drain and wipe.
+        json::object pr{{"Role", to_string(h.pending_role->role)},
+                        {"Kind", to_string(h.pending_role->kind)},
+                        {"ImageId", h.pending_role->image_id}};
+        if (!h.pending_role->layout.empty()) {
+            pr["Layout"] = layout_json(h.pending_role->layout);
+        }
+        o["PendingRole"] = std::move(pr);
+    }
     if (h.topology) {
         o["Topology"] = json::object{{"NumaNodes", h.topology->nodes.size()},
                                      {"IommuStrict", h.topology->iommu_strict}};
@@ -1115,8 +1125,12 @@ private:
         return commit(c, g, "", host_answer);
     }
 
-    /// An optional new image first, then the goal: two entries, each under
-    /// its own derivative of the token, so a retry repeats neither.
+    /// Requirement 12. With the role kept, an optional new image first,
+    /// then the goal: two entries, each under its own derivative of the
+    /// token, so a retry repeats neither. With `Role` (and `Kind`, and for
+    /// a `vm_host` an optional `Layout`), one entry: the goal carries the
+    /// role change and its `ImageId` (required when the host has an image),
+    /// applied after the drain and the wipe (task 13).
     [[nodiscard]] auto reprovision(call& c) -> api_response {
         std::optional<api_response> failure;
         const auto id = host_id(c, failure);
@@ -1130,6 +1144,32 @@ private:
         set_goal_command g{.host_id = id, .goal = host_goal::reprovision};
         if (auto e = drain_options(c, g)) {
             return *e;
+        }
+        if (c.in.has("Class")) {
+            return invalid("Class is the hardware's: a reprovision keeps it");
+        }
+        if (c.in.has("Role") || c.in.has("Kind") || c.in.has("Layout")) {
+            api_response missing;
+            const auto cur = current(id, missing);
+            if (!cur) {
+                return missing;
+            }
+            if (!c.in.has("Role")) {
+                return invalid("Kind and Layout come with a new Role");
+            }
+            host_class cls = cur->cls;
+            role_change rc{.role = cur->role, .kind = cur->kind, .image_id = 0, .layout = {}};
+            if (auto e = parse_placement(c.in, cls, rc.role, rc.kind, false); !e.empty()) {
+                return invalid(e);
+            }
+            if (c.in.has("Layout")) {
+                if (auto e = parse_layout(c.in, rc.layout); !e.empty()) {
+                    return invalid(e);
+                }
+            }
+            rc.image_id = image.value_or(0);
+            image.reset();
+            g.role = std::move(rc);
         }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
