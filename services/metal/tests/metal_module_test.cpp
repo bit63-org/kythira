@@ -417,6 +417,51 @@ BOOST_AUTO_TEST_CASE(one_member_drives_a_simulated_host_to_service_and_keeps_it)
                "in_service");
 }
 
+#if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
+// With the hosts' CA key the member serves enrollment, and its simulated
+// hosts enroll through it with TPMs their serials seed (task 8b-4): one
+// registered with that TPM's EK hash reaches service with a certificate
+// the CA issued; one registered without an EK never leaves enrolling.
+BOOST_AUTO_TEST_CASE(a_member_with_the_hosts_ca_enrolls_its_simulated_hosts) {
+    m::test::test_pki pki;
+    temp_dir dir;
+    const auto raft = kythira::testing::free_port_block(1);
+    const auto api = kythira::testing::free_port_block(1);
+    auto env = base_env(dir, "1", raft, api);
+    env["KYTHIRA_METAL_HOST_CA"] = pki.ca_path();
+    env["KYTHIRA_METAL_HOST_CA_KEY"] = pki.ca_key_path();
+    node n(std::move(env));
+    const auto without_ek = provision_host(n.port(), 1);
+    auto r = call(n.port(), "RegisterHost",
+                  {{"Class", "storage"},
+                   {"Role", "khold"},
+                   {"Identity",
+                    {{"Macs", json::array{"02:00:00:00:01:02"}},
+                     {"Serial", "SIM-2"},
+                     {"EkHash", m::api_detail::hex(m::simulated_ek_hash("SIM-2"))}}},
+                   {"Power", {{"Driver", "simulated"}}},
+                   {"ImageId", 1},
+                   {"BootNode", "bn-1"}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    BOOST_TEST_REQUIRE(call(n.port(), "ProvisionHost", {{"HostId", id}}).status == 200U);
+    BOOST_TEST(wait_for([&] { return n.port(); }, id, "in_service") == "in_service");
+    r = call(n.port(), "DescribeHosts", {{"HostIds", json::array{id, without_ek}}});
+    BOOST_TEST_REQUIRE(r.status == 200U, r.raw);
+    for (const auto& v : r.body.at("Hosts").as_array()) {
+        const auto& h = v.as_object();
+        const auto* cs = h.if_contains("CertificateSerial");
+        const auto serial = cs != nullptr ? std::string(cs->as_string()) : std::string();
+        if (h.at("HostId").to_number<std::uint64_t>() == id) {
+            BOOST_TEST(!serial.empty());
+        } else {
+            BOOST_TEST(std::string(h.at("State").as_string()) == "enrolling");
+            BOOST_TEST(serial.empty());
+        }
+    }
+}
+#endif
+
 BOOST_AUTO_TEST_CASE(a_follower_redirects_and_a_new_leader_finishes_the_workflow) {
     cluster c(3);
     auto& f = c.follower();

@@ -824,6 +824,12 @@ public:
         if (_environment) {
             _simulated_services = std::make_unique<m::simulated_services>();
             _environment->play_services = false;
+            if (_enrollment) {
+                // With a CA the simulated hosts enroll through it, each
+                // with a TPM seeded from its serial (task 8b-4): register
+                // them with `kythira-metal simulated-ek-hash <serial>`.
+                _environment->enroll_through = &_enrollment;
+            }
         }
         _service_agent = std::make_unique<m::service_agent>(
             *_registry,

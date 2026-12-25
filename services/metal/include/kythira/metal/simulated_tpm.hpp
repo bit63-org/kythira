@@ -22,8 +22,10 @@
 #include <kythira/metal/tpm2_wire.hpp>
 
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/param_build.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
@@ -108,6 +110,19 @@ public:
           _ak_public(ecc_public_area(_ak.get(), ak_attributes)),
           _tls_public(ecc_public_area(_tls.get(), tls_key_attributes)) {}
 
+    /// The same TPM every time for `seed` (a simulated host's serial):
+    /// its keys are derived from the seed, so an operator can register
+    /// its endorsement key's hash (`simulated_ek_hash`) before the
+    /// simulated host ever boots (task 8b-4). Each enrollment's fresh AK
+    /// (`new_attestation_key`) is random as ever.
+    explicit simulated_tpm(std::string_view seed)
+        : _ek(seeded_p256(seed, "endorsement")),
+          _ak(seeded_p256(seed, "attestation")),
+          _tls(seeded_p256(seed, "tls")),
+          _ek_public(ecc_public_area(_ek.get(), ek_template_attributes)),
+          _ak_public(ecc_public_area(_ak.get(), ak_attributes)),
+          _tls_public(ecc_public_area(_tls.get(), tls_key_attributes)) {}
+
     [[nodiscard]] auto ek_public() const -> const tpm2::public_area& { return _ek_public; }
     [[nodiscard]] auto ak_public() const -> const tpm2::public_area& { return _ak_public; }
     [[nodiscard]] auto tls_public() const -> const tpm2::public_area& { return _tls_public; }
@@ -127,6 +142,10 @@ public:
         }
         v = extend_pcr(v, tpm2::digest(tpm2::alg::sha256, measurement));
     }
+    /// Sets a PCR to `value` outright: a simulated boot whose measurements
+    /// end there (the simulated hosts boot the image the registry expects,
+    /// whatever its recorded PCR 11). No real TPM can do this.
+    void set_pcr(unsigned pcr, tpm2::bytes value) { _pcrs[pcr] = std::move(value); }
     [[nodiscard]] auto pcr(unsigned index) const -> tpm2::bytes {
         const auto it = _pcrs.find(index);
         return it == _pcrs.end() ? tpm2::bytes(32, 0) : it->second;
@@ -211,6 +230,60 @@ public:
     }
 
     /// A fresh P-256 key.
+    /// A P-256 key whose private scalar is SHA-256(label, 0, seed) reduced
+    /// into [1, n-1].
+    [[nodiscard]] static auto seeded_p256(std::string_view seed, std::string_view label)
+        -> tpm2::pkey_ptr {
+        tpm2::bytes material(label.begin(), label.end());
+        material.push_back(0);
+        material.insert(material.end(), seed.begin(), seed.end());
+        const auto d = tpm2::digest(tpm2::alg::sha256, material);
+        const std::unique_ptr<EC_GROUP, decltype(&EC_GROUP_free)> group(
+            EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1), &EC_GROUP_free);
+        const std::unique_ptr<BIGNUM, decltype(&BN_free)> priv(
+            BN_bin2bn(d.data(), static_cast<int>(d.size()), nullptr), &BN_free);
+        const std::unique_ptr<BIGNUM, decltype(&BN_free)> order(BN_new(), &BN_free);
+        const std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> ctx(BN_CTX_new(), &BN_CTX_free);
+        if (!group || !priv || !order || !ctx ||
+            EC_GROUP_get_order(group.get(), order.get(), ctx.get()) != 1 ||
+            BN_sub_word(order.get(), 1) != 1 ||
+            BN_nnmod(priv.get(), priv.get(), order.get(), ctx.get()) != 1 ||
+            BN_add_word(priv.get(), 1) != 1) {
+            throw std::runtime_error("seeded P-256 key: scalar");
+        }
+        const std::unique_ptr<EC_POINT, decltype(&EC_POINT_free)> pub(EC_POINT_new(group.get()),
+                                                                      &EC_POINT_free);
+        if (!pub ||
+            EC_POINT_mul(group.get(), pub.get(), priv.get(), nullptr, nullptr, ctx.get()) != 1) {
+            throw std::runtime_error("seeded P-256 key: point");
+        }
+        tpm2::bytes pub_octets(65);
+        if (EC_POINT_point2oct(group.get(), pub.get(), POINT_CONVERSION_UNCOMPRESSED,
+                               pub_octets.data(), pub_octets.size(), ctx.get()) != 65) {
+            throw std::runtime_error("seeded P-256 key: encoding");
+        }
+        const std::unique_ptr<OSSL_PARAM_BLD, decltype(&OSSL_PARAM_BLD_free)> bld(
+            OSSL_PARAM_BLD_new(), &OSSL_PARAM_BLD_free);
+        if (!bld ||
+            OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, "P-256", 0) !=
+                1 ||
+            OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_PRIV_KEY, priv.get()) != 1 ||
+            OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, pub_octets.data(),
+                                             pub_octets.size()) != 1) {
+            throw std::runtime_error("seeded P-256 key: parameters");
+        }
+        const std::unique_ptr<OSSL_PARAM, decltype(&OSSL_PARAM_free)> params(
+            OSSL_PARAM_BLD_to_param(bld.get()), &OSSL_PARAM_free);
+        const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> pctx(
+            EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr), &EVP_PKEY_CTX_free);
+        EVP_PKEY* raw = nullptr;
+        if (!params || !pctx || EVP_PKEY_fromdata_init(pctx.get()) != 1 ||
+            EVP_PKEY_fromdata(pctx.get(), &raw, EVP_PKEY_KEYPAIR, params.get()) != 1) {
+            throw std::runtime_error("seeded P-256 key: import");
+        }
+        return tpm2::pkey_ptr(raw);
+    }
+
     [[nodiscard]] static auto new_p256() -> tpm2::pkey_ptr {
         tpm2::pkey_ptr k(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"));
         if (!k) {
@@ -296,5 +369,11 @@ private:
     tpm2::public_area _tls_public;
     std::map<unsigned, tpm2::bytes> _pcrs;
 };
+
+/// The endorsement key hash to register for the simulated host whose TPM
+/// is seeded with `seed` (task 8b-4).
+[[nodiscard]] inline auto simulated_ek_hash(std::string_view seed) -> tpm2::bytes {
+    return ek_hash(simulated_tpm(seed).ek_public());
+}
 
 }  // namespace kythira::metal

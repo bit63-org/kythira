@@ -26,8 +26,11 @@
 /// Every simulated action counts, so tests can assert that no power action
 /// was repeated for a step.
 
+#include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/discovery.hpp>
+#include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/registry.hpp>
+#include <kythira/metal/simulated_tpm.hpp>
 #include <kythira/metal/service_link.hpp>
 #include <kythira/metal/workflow.hpp>
 
@@ -240,6 +243,11 @@ public:
     /// when a test enrolls it through the data layer's enrollment service
     /// (task 8b) with a simulated TPM.
     bool play_enrollment = true;
+    /// When set, a booted role image enrolls through this, the data
+    /// layer's enrollment handler (task 8b-4), with a TPM seeded from its
+    /// serial (`simulated_ek_hash` is what to register), instead of moving
+    /// its host itself. Must outlive the environment.
+    const enrollment_handler* enroll_through = nullptr;
     /// Send each wiped host's wipe report straight to the registry, with
     /// its token (task 12). Off where a test sends it through the boot
     /// surface instead.
@@ -364,6 +372,9 @@ private:
                 if (!play_enrollment) {
                     return 0;
                 }
+                if (enroll_through != nullptr) {
+                    return enroll(h, now_ms);
+                }
                 // The role image enrolls: begin, then finish.
                 auto n = move(h, now_ms, "enrollment", host_state::enrolling);
                 host_record next = h;
@@ -397,6 +408,10 @@ private:
             case step_kind::enroll:
                 // A running role image keeps trying to finish enrollment,
                 // so a lost finish is retried, as the real host does.
+                if (play_enrollment && enroll_through != nullptr && m != nullptr &&
+                    m->power == power_state::on) {
+                    return enroll(h, now_ms);
+                }
                 if (play_enrollment && m != nullptr && m->power == power_state::on) {
                     return move(h, now_ms, "enrollment", host_state::checking,
                                 "sim-" + std::to_string(h.host_id) + "-" +
@@ -443,8 +458,74 @@ private:
         }
     }
 
+    /// The simulated TPM a host's serial seeds (its first MAC, or its id,
+    /// without one).
+    auto tpm_for(const host_record& h) -> simulated_tpm& {
+        auto& t = _tpms[h.host_id];
+        if (!t) {
+            const auto seed = !h.identity.serial.empty() ? h.identity.serial
+                              : !h.identity.macs.empty() ? h.identity.macs.front()
+                                                         : std::to_string(h.host_id);
+            t = std::make_unique<simulated_tpm>(seed);
+        }
+        return *t;
+    }
+
+    /// The role image enrolls through `enroll_through` (task 8b-4): its
+    /// TPM measured the boot the registry expects (the pinned firmware, the
+    /// image's PCR 11, this boot's provisioning file), then begin and
+    /// finish with a fresh attestation key, as a host does at each boot.
+    auto enroll(const host_record& h, std::int64_t now_ms) -> std::size_t {
+        auto& tpm = tpm_for(h);
+        std::optional<std::string> file;
+        bytes pcr11;
+        (void)_registry.read([&](const registry_state_machine<>& sm) {
+            if (const auto* i = sm.image(h.image_id)) {
+                pcr11 = i->pcr11;
+            }
+            if (const auto* b = sm.boot_node(h.boot_node)) {
+                file = provisioning_file(h, *b);
+            }
+        });
+        for (const auto pcr : firmware_pcrs) {
+            const auto pinned = h.pinned_pcrs.find(pcr);
+            tpm.set_pcr(
+                pcr, pinned != h.pinned_pcrs.end()
+                         ? pinned->second
+                         : tpm2::digest(tpm2::alg::sha256, bytes{'s', 'i', 'm', '-', 'f', 'w',
+                                                                 static_cast<std::uint8_t>(pcr)}));
+        }
+        if (pcr11.size() == 32) {
+            tpm.set_pcr(image_pcr, pcr11);
+        }
+        if (file) {
+            tpm.set_pcr(provisioning_pcr,
+                        provisioning_pcr_value(bytes(file->begin(), file->end())));
+        }
+        tpm.new_attestation_key();
+        const auto begun =
+            (*enroll_through)("begin",
+                              encode_begin_request({.host_id = h.host_id,
+                                                    .ek_public = tpm2b_public(tpm.ek_public()),
+                                                    .ak_public = tpm2b_public(tpm.ak_public()),
+                                                    .service = {}}),
+                              h.boot_node, now_ms);
+        if (!begun || begun->first != 200) {
+            return 0;
+        }
+        auto challenge = decode_challenge(begun->second);
+        if (!challenge) {
+            return 1;
+        }
+        (void)(*enroll_through)(
+            "finish", encode_finish_request(h.host_id, tpm.evidence(challenge.value(), h.host_id)),
+            h.boot_node, now_ms);
+        return 2;
+    }
+
     simulated_fleet& _fleet;
     registry_access& _registry;
+    std::map<std::uint64_t, std::unique_ptr<simulated_tpm>> _tpms;
 };
 
 /// The owning services for simulated hosts (task 11): EC2, khold and S3,

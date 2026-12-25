@@ -28,7 +28,9 @@ current list of outstanding work, see [TODO.md](TODO.md).
   from a boot node apart, and a data member issues the certificates with
   the hosts' CA key in `KYTHIRA_METAL_HOST_CA_KEY` (task 8b-2). An
   enrolled host renews on the data members' uplink listener under its
-  current certificate (task 8b-3).
+  current certificate (task 8b-3), and simulated hosts enroll through it
+  with TPMs their serials seed (`kythira-metal simulated-ek-hash`, task
+  8b-4).
 - **The metal boot node's iPXE binary is built reproducibly.**
   `services/metal/images/ipxe/build.sh` builds `snponly.efi` from a
   pinned iPXE commit trusting only Kythira's CA, with an embedded script
