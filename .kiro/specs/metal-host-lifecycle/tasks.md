@@ -590,3 +590,18 @@ Clark 2026-12-08). The merged registry already allows a storage
     task 24 (blob nodes join and re-place on drain) and khold's
     `evacuate` (khold-block-service tasks 10-11 and 32)
   - _Requirements: 12.4, 16.6_
+
+- [ ] 21. Hosted trust levels for antikythera `kvm` hosts
+  - `trust::hosted_tpm` and `trust::hosted_software`; enrollment reads
+    `key_custody` from the host's hardware identity (antikythera report
+    kind 3, non-zero exactly with profile `kvm`) and fails on a mismatch;
+    `open_enrollment_window` allows an antikythera host whose last
+    identity says profile `kvm` with custody `software`;
+    `POST /v1/enroll/window` and `POST /v1/enroll/renew/window`;
+    the quote's PCR selection for `hosted_tpm` (0-7, 11, 13, 15)
+  - Placement: `trust: tpm` requirement on instance types, tenants and
+    volume classes in EC2 and khold placement; per-host operator flag
+    for `hosted_software` `vm_host` work
+  - antikythera side: helm's window enrollment client (helm-kvm-guests
+    task 7) speaks the two window endpoints
+  - _Requirements: 6.7, 6.8, 6.9_

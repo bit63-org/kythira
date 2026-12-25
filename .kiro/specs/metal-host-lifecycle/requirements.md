@@ -260,6 +260,26 @@ I approved.
    secure element where present, and SHALL never leave it.
 6. A failed attestation SHALL leave the host `failed` with the mismatched
    measurements recorded and SHALL issue nothing.
+7. An `antikythera` host whose helm runs in KVM guests on the host itself
+   (profile `kvm`, antikythera `helm-kvm-guests` spec; Clark, 2026-12-01)
+   has the host in helm's trusted computing base. Its hardware identity
+   report says where helm's keys are (`key_custody`), and enrollment
+   SHALL record it as `trust = hosted_tpm` (custody `tpm`: credential
+   activation and a quote by the host's TPM through hull's proxy,
+   covering the firmware, the hull UKI, the helm guest image and the
+   provisioning file) or `trust = hosted_software` (custody `software`:
+   only inside an enrollment window as in 6.2, which 6.3's refusal does
+   not cover for such a host). A custody that disagrees with how the
+   host enrolled SHALL fail the enrollment.
+8. Renewal of a `hosted_software` host SHALL be over mutual TLS with its
+   current certificate and a CSR for the same key, and SHALL NOT raise
+   its trust; re-enrolling with a TPM is a new enrollment.
+9. Placement SHALL be able to require a trust level: an instance type,
+   tenant or volume class MAY require `tpm` (card- or backplane-backed
+   servers only), and EC2 and khold SHALL NOT place such work on a
+   `hosted_tpm` or `hosted_software` host. Without a requirement,
+   `hosted_tpm` hosts are eligible for `vm_host` work and
+   `hosted_software` hosts only where the operator allowed it per host.
 
 ### Requirement 7: Checks before service
 
