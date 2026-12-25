@@ -109,6 +109,12 @@ kythira_sns_test(sns_delivery_format_test sns_delivery_format_test.cpp)
 target_compile_definitions(sns_delivery_format_test PRIVATE
     SNS_DELIVERIES_JSON="${CMAKE_CURRENT_SOURCE_DIR}/evidence/deliveries/deliveries.json")
 
+# Task 8, Requirement 8.1: a FIFO topic's archive tiered to object storage:
+# upload and apply, fetch-back that never skips a segment it lacks,
+# eviction, object deletion on trim and topic deletion, snapshots, and the
+# SigV4 S3 client.
+kythira_sns_test(sns_tiering_test sns_tiering_test.cpp)
+
 # Task 6, Requirements 6.1 and 6.3-6.7: leased delivery workers end to end
 # through the service and a real publish log: the SQS envelope and raw
 # delivery, filters, HTTP headers, retries and dead-letter queues, FIFO

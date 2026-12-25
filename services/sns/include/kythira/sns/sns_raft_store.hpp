@@ -294,6 +294,30 @@ public:
             std::uint64_t{0});
     }
 
+    // ---- tiering (sns_tiering.hpp) -------------------------------------------
+
+    [[nodiscard]] auto tier_candidates(std::int64_t sealed_before_ms) const
+        -> std::vector<tier_candidate> {
+        return on_replica([&](const auto& sm) { return sm.tier_candidates(sealed_before_ms); },
+                          std::vector<tier_candidate>{});
+    }
+
+    [[nodiscard]] auto seal_candidates(std::int64_t sealed_before_ms) const
+        -> std::vector<seal_log_command> {
+        return on_replica([&](const auto& sm) { return sm.seal_candidates(sealed_before_ms); },
+                          std::vector<seal_log_command>{});
+    }
+
+    [[nodiscard]] auto tiered_segments() const -> std::vector<record_segment_descriptor> {
+        return any_read([](const auto& sm) { return sm.tiered_segments(); },
+                        std::vector<record_segment_descriptor>{});
+    }
+
+    [[nodiscard]] auto untiered() const -> std::vector<record_segment_descriptor> {
+        return on_replica([](const auto& sm) { return sm.untiered(); },
+                          std::vector<record_segment_descriptor>{});
+    }
+
     [[nodiscard]] auto read(std::uint64_t topic_id, std::uint32_t partition, std::uint64_t from_seq,
                             std::size_t max_records) const -> std::vector<segment_record> override {
         return on_replica(

@@ -187,7 +187,7 @@ first builds it to that design). Each task is one PR unless noted.
     (task 9), as did the unsigned `ConfirmSubscription` GET a
     `SubscribeURL` makes.
 
-- [ ] 8. Archive, replay and encryption
+- [x] 8. Archive, replay and encryption
   - FIFO archive retention and tiering, replay policies; SSE sealing in
     the front end, opening in delivery
   - _Requirements: 8.1, 8.2, 9.1, 9.2_
@@ -224,6 +224,26 @@ first builds it to that design). Each task is one PR unless noted.
     does, which needs the daemon's object tier (task 9); and the
     `ReplayStatus` values and whether live messages wait for a replay are
     to be checked against SNS in task 12.
+  - Done (December 25, 2026): tiering. `sns_tiering.hpp`: on a data node
+    with `SNS_TIER_BUCKET`, the topic group's leader seals an idle
+    archive's active segment (`seal_log_command`), uploads every sealed
+    segment that every subscription has passed once its newest message is
+    `SNS_TIER_AFTER_HOURS` old, and commits `tier_segment_command`, on
+    whose apply every replica drops its copy. Object keys are a function of
+    the descriptor (stream, first sequence, SHA-256). `read_publish_log`
+    fetches a tiered segment back for a replay and now stops at the first
+    gap in the sequence, so a segment a replica lacks reads as not yet,
+    never as skipped messages; a replay whose start cannot be found waits
+    (`replays_waiting`). Copies fetched back are evicted after
+    `SNS_TIER_KEEP_FETCHED_MS`. Trims and topic deletions hand tiered
+    segments to `untiered()` until the leader has deleted their objects
+    (`forget_tiered_command`). Snapshots (version 5) carry the tiered
+    segments, and a restoring replica does not fetch them. The store is
+    any S3-compatible endpoint, signed with SigV4 by the node
+    (`s3_tier_client`), so the daemon needs no AWS SDK. `sns_tiering_test`
+    covers it; locally a durable `sns_node` tiered an archive to a moto S3
+    and replayed it from there to a new subscription. The `ReplayStatus`
+    checks against SNS stay with task 12.
 
 - [ ] 9. Independent layers
   - `KYTHIRA_SNS_ROLES`; local, remote and hybrid data access; publish log

@@ -85,6 +85,7 @@
 #include <kythira/sns/sns_service.hpp>
 #include <kythira/sns/sns_signing.hpp>
 #include <kythira/sns/sns_signing_share.hpp>
+#include <kythira/sns/sns_tiering.hpp>
 #include <kythira/sns/sns_targets.hpp>
 #include <kythira/sns/sns_topic_state_machine.hpp>
 #include <kythira/sns/sns_transports.hpp>
@@ -308,6 +309,23 @@ namespace module_detail {
     return sns::network_targets(c);
 }
 
+/// The archive tier `SNS_TIER_*` names: an S3-compatible store over
+/// SigV4, with the secrets read from their files now.
+[[nodiscard]] inline auto tier_from(const sns::sns_tier_options& t) -> sns::tier_store {
+    sns::s3_tier_config c;
+    c._endpoint = t._endpoint;
+    c._region = t._region;
+    c._bucket = t._bucket;
+    c._ca_path = t._ca;
+    c._access_key_id = t._access_key_id;
+    c._secret_access_key = read_secret(t._secret_key_file, "SNS_TIER_SECRET_KEY_FILE");
+    if (!t._session_token_file.empty()) {
+        c._session_token = read_secret(t._session_token_file, "SNS_TIER_SESSION_TOKEN_FILE");
+    }
+    return sns::make_tier_store(std::make_shared<const sns::s3_tier_client>(std::move(c)),
+                                t._prefix);
+}
+
 }  // namespace module_detail
 
 /// SNS's multi_raft types on a node whose transport is `Host`'s.
@@ -460,6 +478,11 @@ public:
                 // Requirement 10.5: no other layer reads the credentials.
                 _targets = module_detail::targets_from(_opt);
             }
+            if (_opt._tier.enabled()) {
+                // A FIFO topic's archive in object storage (task 8): data
+                // nodes only, with their own credentials.
+                _tier = module_detail::tier_from(_opt._tier);
+            }
             if (_opt._kms.enabled()) {
                 // SSE topics: front ends seal, delivery nodes open, under
                 // the one provider SNS_KMS names.
@@ -577,6 +600,15 @@ public:
             }
         };
 
+        // A replay's read of a tiered segment fetches it from the tier.
+        _tier_fetch = [this](const kythira::record_segment_descriptor& d) {
+            if (!sns::fetch_from_tier(*_segments, _tier, d)) {
+                return false;
+            }
+            _fetched.note(d._stream, d._first_seq, sns::service_detail::system_now_ms());
+            return true;
+        };
+
         _raft = std::make_unique<raft_host>(make_raft_config(host, space));
         _group = space.to_host(k_first_group);
         if (!_joining) {
@@ -604,6 +636,7 @@ public:
         }
         start_listener();
         start_capacity();
+        start_tiering();
     }
 
     /// The listener stops first, then delivery releases its leases while
@@ -632,6 +665,7 @@ public:
 
     void stop() override {
         drain();
+        stop_tiering();
         stop_moving();
         if (_store_move_thread.joinable()) {
             _store_move_thread.join();
@@ -708,6 +742,14 @@ public:
         }
         if (_capacity) {
             out.push_back({"capacity_rounds", static_cast<double>(_capacity->rounds()), {}});
+        }
+        if (_tier.configured()) {
+            const std::scoped_lock lock(_tier_mu);
+            out.push_back({"tier_segments_sealed", static_cast<double>(_tier_stats._sealed), {}});
+            out.push_back({"tier_segments_tiered", static_cast<double>(_tier_stats._tiered), {}});
+            out.push_back({"tier_objects_deleted", static_cast<double>(_tier_stats._deleted), {}});
+            out.push_back({"tier_copies_evicted", static_cast<double>(_tier_stats._evicted), {}});
+            out.push_back({"tier_failures", static_cast<double>(_tier_stats._failures), {}});
         }
         if (_volumes) {
             out.push_back({"segment_volumes", static_cast<double>(_volumes->volumes().size()), {}});
@@ -809,6 +851,62 @@ private:
                                                 std::move(list), _cluster_opt._log_level);
         if (_capacity) {
             _capacity->start();
+        }
+    }
+
+    /// The archive tiering pass (task 8), on data nodes with SNS_TIER_BUCKET:
+    /// every SNS_TIER_INTERVAL_MS it uploads and deletes objects while this
+    /// replica leads the topic group, and evicts fetched copies on any.
+    void start_tiering() {
+        if (!_store || !_tier.configured()) {
+            return;
+        }
+        _tiering.store(true, std::memory_order_release);
+        _tier_thread = std::thread([this] {
+            auto& store = *_store;
+            sns::tiering_group group;
+            group._candidates = [&store](std::int64_t before) {
+                return store.tier_candidates(before);
+            };
+            group._to_seal = [&store](std::int64_t before) {
+                return store.seal_candidates(before);
+            };
+            group._tiered = [&store] { return store.tiered_segments(); };
+            group._untiered = [&store] { return store.untiered(); };
+            group._propose = [&store](const sns::topic_command& c) {
+                const auto r = store.submit(c);
+                return r && r->_status == sns::apply_status::ok;
+            };
+            const sns::tiering_config config{._tier_after_ms = _opt._tier._after_ms,
+                                             ._keep_fetched_ms = _opt._tier._keep_fetched_ms};
+            std::unique_lock lock(_tier_mu);
+            while (_tiering.load(std::memory_order_acquire)) {
+                lock.unlock();
+                try {
+                    const auto st =
+                        sns::tiering_pass(group, *_segments, _tier, _fetched, config, store.leads(),
+                                          sns::service_detail::system_now_ms());
+                    lock.lock();
+                    _tier_stats += st;
+                } catch (const std::exception& e) {
+                    std::cerr << "sns: tiering pass failed: " << e.what() << std::endl;
+                    lock.lock();
+                    ++_tier_stats._failures;
+                }
+                _tier_wake.wait_for(lock, std::chrono::milliseconds(_opt._tier._interval_ms),
+                                    [this] { return !_tiering.load(std::memory_order_acquire); });
+            }
+        });
+    }
+
+    void stop_tiering() {
+        {
+            const std::scoped_lock lock(_tier_mu);
+            _tiering.store(false, std::memory_order_release);
+        }
+        _tier_wake.notify_all();
+        if (_tier_thread.joinable()) {
+            _tier_thread.join();
         }
     }
 
@@ -1187,6 +1285,15 @@ private:
     std::thread _store_move_thread;
     std::string _store_move_status = R"({"state":"idle"})";
     sns::segment_fetcher _fetch;
+    /// The archive tier (SNS_TIER_*), its fetch-back and its pass.
+    sns::tier_store _tier;
+    sns::tier_fetcher _tier_fetch;
+    sns::fetched_segments _fetched;
+    mutable std::mutex _tier_mu;
+    std::condition_variable _tier_wake;
+    std::atomic<bool> _tiering{false};
+    std::thread _tier_thread;
+    sns::tiering_stats _tier_stats;
     std::unique_ptr<kythira::mtls::client> _peers;
     std::unique_ptr<raft_host> _raft;
     std::uint64_t _group = 0;
@@ -1346,7 +1453,9 @@ private:
             .on_group_destroyed = {},
         };
         cfg.state_machine_factory = [this](const std::uint64_t&) {
-            return typename types::state_machine_type(_segments.get(), _fetch);
+            typename types::state_machine_type sm(_segments.get(), _fetch);
+            sm.set_tier_fetcher(_tier_fetch);
+            return sm;
         };
         cfg.automatic_split_merge_enabled = false;  // one group for now
         cfg.hibernation = kythira::hibernation_mode::off;
