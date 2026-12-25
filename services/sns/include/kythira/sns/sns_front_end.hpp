@@ -428,7 +428,8 @@ private:
                 // unauthorized.
                 return refuse(internal_error(), id);
             }
-            return answer(200, aws_query::response_xml(op->_name, xml_namespace, *out, id), id);
+            return answer(
+                200, aws_query::response_xml(op->_name, xml_namespace, *out, id, op->_result), id);
         } catch (const std::exception&) {
             return refuse(internal_error(), id);
         }
