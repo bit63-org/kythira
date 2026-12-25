@@ -59,6 +59,8 @@ inline constexpr std::string_view k_segment_path = "/_kythira/sns/v1/segment";
 /// A data node's calls to its publish log volume on a segment node
 /// (`segment_volume_service`'s requests, Requirement 10.2).
 inline constexpr std::string_view k_volume_path = "/_kythira/sns/v1/volume";
+/// The data role's membership calls (`sns_membership.hpp`, task 10).
+inline constexpr std::string_view k_membership_prefix = "/_kythira/sns/v1/membership/";
 inline constexpr std::string_view k_header = "x-kythira-forward";
 inline constexpr std::chrono::seconds k_max_skew{60};
 
@@ -188,10 +190,20 @@ struct segment_request {
 }
 
 /// What a request to `target` is signed over: the body, or for the volume
-/// route the path and the body.
+/// and membership routes the path and the body (a membership call's body
+/// is small JSON that one route would otherwise take as another's).
 [[nodiscard]] inline auto signed_text(std::string_view target, std::string_view body)
     -> std::string {
-    return target == k_volume_path ? volume_signed_text(body) : std::string(body);
+    if (target == k_volume_path) {
+        return volume_signed_text(body);
+    }
+    if (target.starts_with(k_membership_prefix)) {
+        std::string out(target);
+        out.push_back('\n');
+        out.append(body);
+        return out;
+    }
+    return std::string(body);
 }
 
 /// True when `header` signs `body` under `secret` within the skew window.

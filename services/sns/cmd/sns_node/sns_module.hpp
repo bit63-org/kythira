@@ -54,6 +54,10 @@
 //   SNS_PEER_CA         the CA a peer call checks the callee against
 //                       [KYTHIRA_NODE_TLS_CA]
 //   SNS_PROPOSE_TIMEOUT_MS  how long a proposal waits to commit [5000]
+//   SNS_DATA_VOTERS     the ids, comma-separated, of the data nodes that
+//                       form the topic group; any other data node in
+//                       KYTHIRA_NODE_PEERS joins only when an evacuation
+//                       adds it (sns_membership.hpp) [every peer]
 // and the Raft tuning module_tuning() maps under SNS_ in kythira_node
 // (the bare KYTHIRA_* names in sns_node). More than one node needs
 // SNS_FORWARD_SECRET, and SNS_SIGNING_KEY_FILE so that every node signs
@@ -72,6 +76,7 @@
 #include <kythira/sns/sns_links.hpp>
 #include <kythira/sns/sns_listener.hpp>
 #include <kythira/sns/sns_local_node.hpp>
+#include <kythira/sns/sns_membership.hpp>
 #include <kythira/sns/sns_node_options.hpp>
 #include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_layers.hpp>
@@ -98,20 +103,24 @@
 #include <raft/node_core.hpp>
 #include <raft/record_segment_store.hpp>
 #include <raft/remote_segment_store.hpp>
+#include <raft/replica_evacuation.hpp>
 #include <raft/segment_volume_placement.hpp>
 #include <raft/segment_volume_service.hpp>
 #include <raft/service_module.hpp>
 #include <raft/static_key_authorizer.hpp>
 #include <raft/static_keys_file.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -130,7 +139,14 @@ struct cluster_options {
     std::filesystem::path _data_dir;
     /// Every node's SNS listener, this one included; empty for one node.
     std::map<kythira::host_node_id, std::string> _peer_endpoints;
+    /// Every data node KYTHIRA_NODE_PEERS names: the group's members and
+    /// the nodes an evacuation may add.
     std::vector<kythira::host_node_id> _voters;
+    /// The ones that form the group (SNS_DATA_VOTERS; every peer by
+    /// default).
+    std::vector<kythira::host_node_id> _founding;
+    /// This node's id, from KYTHIRA_NODE_ID.
+    kythira::host_node_id _self{};
     std::string _peer_ca;
     std::chrono::milliseconds _propose_timeout{5000};
     std::chrono::milliseconds _tick_interval{5};
@@ -386,17 +402,8 @@ public:
                 return *refused;
             }
             read_cluster_options(env, std::get<service_node::node_config>(node));
-            if (!_opt.has(layers::role::data)) {
-                // A replica left behind would still count toward the
-                // group's quorum with nobody running it.
-                const auto raft_dir = _cluster_opt._data_dir / "raft";
-                std::error_code ec;
-                if (std::filesystem::is_directory(raft_dir, ec) &&
-                    !std::filesystem::is_empty(raft_dir, ec)) {
-                    return "this node holds a data replica in " + raft_dir.string() +
-                           ": move the data role off it and remove the directory before "
-                           "starting without the data role";
-                }
+            if (auto refused = settle_replica()) {
+                return refused;
             }
             if (_opt.has(layers::role::data) && !_opt.has(layers::role::segments)) {
                 // Every voter's volume on its own segment node, settled
@@ -559,11 +566,18 @@ public:
         };
 
         _raft = std::make_unique<raft_host>(make_raft_config(host, space));
-        auto voters = _cluster_opt._voters;
-        if (voters.empty()) {
-            voters.push_back(_self);
+        _group = space.to_host(k_first_group);
+        if (!_joining) {
+            auto voters = _cluster_opt._founding;
+            if (voters.empty()) {
+                voters.push_back(_self);
+            }
+            _raft->create_group(_group, voters);
         }
-        _raft->create_group(space.to_host(k_first_group), voters);
+        // A joining node creates no group: its replica comes when an
+        // evacuation adds it, through lazy replica creation
+        // (`make_raft_config`).
+        _evacuator = std::make_unique<evacuator_type>(*_raft);
         _store = std::make_unique<store_type>(
             *_raft,
             [this](const kythira::host_node_id& leader, const std::vector<std::byte>& command) {
@@ -606,6 +620,7 @@ public:
 
     void stop() override {
         drain();
+        stop_moving();
         _driving.store(false, std::memory_order_release);
         if (_driver.joinable()) {
             _driver.join();
@@ -626,6 +641,7 @@ public:
         _worker.reset();
         _key_sync.reset();
         _keyring.reset();
+        _evacuator.reset();
         _store.reset();
         _remote.reset();
         _gateway.reset();
@@ -956,6 +972,15 @@ private:
                 return std::string(reinterpret_cast<const char*>(out.data()), out.size());
             });
         }
+        if (_store && !_opt._forward_secret.empty()) {
+            _handler_owner->set_membership(
+                _opt._forward_secret,
+                [this, h = membership_handlers()](std::string_view path, std::string_view body) {
+                    ++_peer_requests;
+                    auto a = sns::membership::serve(h, path, body);
+                    return std::pair{a.status, std::move(a.body)};
+                });
+        }
         if (_volumes) {
             _handler_owner->set_volumes(_opt._forward_secret,
                                         [this](const std::vector<std::byte>& request) {
@@ -1066,6 +1091,18 @@ private:
     sns::segment_fetcher _fetch;
     std::unique_ptr<kythira::mtls::client> _peers;
     std::unique_ptr<raft_host> _raft;
+    std::uint64_t _group = 0;
+    /// A data node that joins the group rather than forming it (task 10).
+    bool _joining = false;
+    using evacuator_type = kythira::replica_evacuator<raft_host>;
+    std::unique_ptr<evacuator_type> _evacuator;
+    std::mutex _moving_mutex;
+    std::condition_variable _moving_wake;
+    std::atomic<bool> _moving{false};
+    std::thread _moving_thread;
+    mutable std::mutex _pass_mutex;
+    std::string _last_action;
+    std::string _last_error;
     std::unique_ptr<store_type> _store;
     /// The data layer over SNS_DATA_ENDPOINTS, on a node without the data
     /// role.
@@ -1128,6 +1165,26 @@ private:
             // SNS_DATA_ENDPOINTS instead.
             for (const auto& p : nc.peers) {
                 c._voters.push_back(module_detail::peer_id("KYTHIRA_NODE_PEERS", p.id));
+            }
+        }
+        c._self = module_detail::peer_id("KYTHIRA_NODE_ID", nc.node_id);
+        c._founding = c._voters;
+        if (const auto v = env("SNS_DATA_VOTERS"); v && !v->empty() && data) {
+            c._founding.clear();
+            std::stringstream in(*v);
+            std::string item;
+            while (std::getline(in, item, ',')) {
+                const auto id = module_detail::peer_id("SNS_DATA_VOTERS", item);
+                if (std::find(c._voters.begin(), c._voters.end(), id) == c._voters.end()) {
+                    throw std::invalid_argument("SNS_DATA_VOTERS names " + item +
+                                                ", which KYTHIRA_NODE_PEERS does not");
+                }
+                if (std::find(c._founding.begin(), c._founding.end(), id) == c._founding.end()) {
+                    c._founding.push_back(id);
+                }
+            }
+            if (c._founding.empty()) {
+                throw std::invalid_argument("SNS_DATA_VOTERS names no node");
             }
         }
         if (const auto v = env("SNS_PEER_ENDPOINTS"); v && !v->empty()) {
@@ -1198,7 +1255,189 @@ private:
         cfg.config._heartbeat_interval = _cluster_opt._heartbeat_interval;
         cfg.config._rpc_timeout = _cluster_opt._rpc_timeout;
         cfg.config._snapshot_staging_directory = _cluster_opt._data_dir / "snapshots";
+        if (_joining) {
+            // The group's descriptor for the replica a leader's first
+            // message creates here. Its voters seed nothing that matters
+            // (the leader's configuration replaces them); this node is a
+            // learner until promoted, so it never campaigns first.
+            cfg.lookup_descriptor =
+                [group = space.to_host(k_first_group), voters = _cluster_opt._founding,
+                 self = _self](
+                    const std::uint64_t& g) -> std::optional<typename raft_host::descriptor_type> {
+                if (g != group) {
+                    return std::nullopt;
+                }
+                return typename raft_host::descriptor_type{
+                    ._group_id = group,
+                    ._range = kythira::unbounded_shard_range<std::string>(),
+                    ._epoch = kythira::shard_epoch{},
+                    ._voters = voters,
+                    ._learners = {self},
+                    ._leader_hint = std::nullopt};
+            };
+        }
         return cfg;
+    }
+
+    /// Task 10, before anything opens: a released replica is discarded
+    /// (and a data node then joins rather than re-forming the group from
+    /// its stale membership); a replica still in the group stops a node
+    /// that no longer runs the data role, since it would still count
+    /// toward the group's quorum with nobody running it.
+    auto settle_replica() -> std::optional<std::string> {
+        namespace ms = sns::membership;
+        const auto& dir = _cluster_opt._data_dir;
+        const auto marker = ms::read_marker(dir);
+        if (marker == ms::k_marker_released) {
+            ms::discard_replica(dir);
+            std::cout << "sns: discarded the released data replica in " << dir.string()
+                      << std::endl;
+        }
+        const bool data = _opt.has(layers::role::data);
+        if (!data && ms::holds_replica(dir)) {
+            return "this node holds a data replica in " + (dir / "raft").string() +
+                   ": move the data role off it first (" + std::string(ms::k_evacuate_path) +
+                   " on a data node, then " + std::string(ms::k_release_path) +
+                   " on this one), or remove the directory if the group no longer counts it";
+        }
+        // Once a node has left, it only ever rejoins: a founding voter with
+        // an empty directory would otherwise form a second group.
+        _joining = data && (!is_founding(_cluster_opt._self) || marker.has_value());
+        return std::nullopt;
+    }
+
+    [[nodiscard]] auto is_founding(const kythira::host_node_id& id) const -> bool {
+        const auto& f = _cluster_opt._founding;
+        return f.empty() || std::find(f.begin(), f.end(), id) != f.end();
+    }
+
+    // ---- the data role's evacuation (task 10) ------------------------------
+
+    /// The job: one step on the group when this node leads it, every
+    /// 200 ms while a job is set.
+    void start_moving() {
+        const std::scoped_lock lock(_moving_mutex);
+        if (_moving.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        _moving_thread = std::thread([this] { moving_loop(); });
+    }
+
+    void stop_moving() {
+        {
+            const std::scoped_lock lock(_moving_mutex);
+            _moving.store(false, std::memory_order_release);
+        }
+        _moving_wake.notify_all();
+        if (_moving_thread.joinable()) {
+            _moving_thread.join();
+        }
+    }
+
+    void moving_loop() {
+        std::unique_lock lock(_moving_mutex);
+        while (_moving.load(std::memory_order_acquire)) {
+            lock.unlock();
+            try {
+                const auto pass = _evacuator->pass();
+                if (!pass._led.empty()) {
+                    const auto& g = pass._led.front();
+                    const std::scoped_lock pl(_pass_mutex);
+                    _last_action = kythira::to_string(g._action);
+                    _last_error = g._error;
+                }
+            } catch (const std::exception& e) {
+                const std::scoped_lock pl(_pass_mutex);
+                _last_error = e.what();
+            }
+            lock.lock();
+            _moving_wake.wait_for(lock, std::chrono::milliseconds(200),
+                                  [this] { return !_moving.load(std::memory_order_acquire); });
+        }
+    }
+
+    /// Passes a membership call on to every other data node, without
+    /// fan-out, so whichever leads the group runs the job.
+    void fan_out(std::string_view path, const std::string& body) {
+        for (const auto& [id, url] : _cluster_opt._peer_endpoints) {
+            if (id == _self) {
+                continue;
+            }
+            const auto r = peer_post(url, path, body);
+            if (!r || r->_status != 200) {
+                std::cerr << "sns: membership call " << path << " not taken by " << url
+                          << std::endl;
+            }
+        }
+    }
+
+    [[nodiscard]] auto membership_status() const -> sns::membership::status {
+        namespace ms = sns::membership;
+        ms::status st;
+        st.self = _self;
+        if (auto* n = _raft ? _raft->group_node(_group) : nullptr) {
+            const auto m = n->current_membership();
+            st.voters = m.voters;
+            st.learners = m.learners;
+            st.leader = n->is_leader();
+        }
+        if (const auto j = _evacuator ? _evacuator->current() : std::nullopt) {
+            st.job = ms::evacuation_request{.node = j->_evacuee,
+                                            .targets = j->_targets,
+                                            .replicas = j->_replicas,
+                                            .fan_out = false};
+            const auto in = [&](const std::vector<kythira::host_node_id>& v) {
+                return std::find(v.begin(), v.end(), j->_evacuee) != v.end();
+            };
+            st.done = st.leader && !in(st.voters) && !in(st.learners);
+        }
+        const std::scoped_lock pl(_pass_mutex);
+        st.action = _last_action;
+        st.error = _last_error;
+        return st;
+    }
+
+    [[nodiscard]] auto membership_handlers() -> sns::membership::handlers {
+        namespace ms = sns::membership;
+        const auto ok = [](std::string body) { return ms::answer{200, std::move(body)}; };
+        ms::handlers h;
+        h.evacuate = [this, ok](const ms::evacuation_request& r) {
+            _evacuator->start({._evacuee = r.node, ._targets = r.targets, ._replicas = r.replicas});
+            {
+                const std::scoped_lock pl(_pass_mutex);
+                _last_action.clear();
+                _last_error.clear();
+            }
+            std::cout << "sns " << kythira::host_node_id_text(_self)
+                      << ": evacuating the data replica of " << kythira::host_node_id_text(r.node)
+                      << std::endl;
+            start_moving();
+            if (r.fan_out) {
+                auto copy = r;
+                copy.fan_out = false;
+                fan_out(ms::k_evacuate_path, ms::to_json(copy));
+            }
+            return ok(ms::to_json(membership_status()));
+        };
+        h.status = [this, ok] { return ok(ms::to_json(membership_status())); };
+        h.cancel = [this, ok](bool spread) {
+            _evacuator->cancel();
+            if (spread) {
+                fan_out(ms::k_cancel_path, R"({"fan_out":false})");
+            }
+            return ok(ms::to_json(membership_status()));
+        };
+        h.release = [this, ok] {
+            if (membership_status().leader) {
+                return ms::answer{409, R"({"error":"this node leads the topic group; it is )"
+                                       R"(still a member, so evacuate it first"})"};
+            }
+            ms::write_marker(_cluster_opt._data_dir, ms::k_marker_released);
+            std::cout << "sns " << kythira::host_node_id_text(_self)
+                      << ": data replica released; it is discarded at the next start" << std::endl;
+            return ok(R"({"released":true})");
+        };
+        return h;
     }
 
     /// Where other nodes reach this node's listener: its entry in

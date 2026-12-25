@@ -10,7 +10,8 @@
 // confirmed by its link on another, and a notification published on any
 // node is delivered once; every layer apart (KYTHIRA_SNS_ROLES): a
 // gateway, an API node with no replica and a delivery node over three data
-// nodes; and the settings a cluster refuses.
+// nodes; the data role moved to a node that joins and back (task 10); and
+// the settings a cluster refuses.
 
 #define BOOST_TEST_MODULE sns_module_test
 #include <boost/test/unit_test.hpp>
@@ -231,6 +232,8 @@ private:
 
 using env_map = std::map<std::string, std::string, std::less<>>;
 
+constexpr std::string_view k_forward_secret = "forwarding-secret-0123456789";
+
 /// One whole node: transport, host and the module, stand-alone (sns_node's
 /// durable shape).
 class node {
@@ -326,6 +329,20 @@ public:
         return send(port(), http::verb::get, url.substr(path), {{"Host", "localhost"}}, "");
     }
 
+    /// One data-role membership call (`sns_membership.hpp`), signed with
+    /// the forwarding secret as an operator's tool would.
+    auto membership(std::string_view path, const std::string& body = "{}")
+        -> http::response<http::string_body> {
+        const auto signature = kythira::sns::forward::sign(
+            k_forward_secret, kythira::sns::forward::signed_text(path, body),
+            std::chrono::system_clock::now());
+        return send(port(), http::verb::post, std::string(path),
+                    {{"Host", "localhost"},
+                     {"Content-Type", "application/json"},
+                     {std::string(kythira::sns::forward::k_header), signature}},
+                    body);
+    }
+
     [[nodiscard]] auto metric(std::string_view name) const -> double {
         for (const auto& m : _module->metrics()) {
             if (m.name == name) {
@@ -362,7 +379,7 @@ auto base_env(const temp_dir& dir, const std::string& id, std::uint16_t raft_por
         {"KYTHIRA_NODE_INSECURE_PLAINTEXT", "1"},
         {"SNS_LISTEN", "127.0.0.1:" + std::to_string(api_port)},
         {"SNS_STATIC_KEYS_FILE", (dir.path / "keys").string()},
-        {"SNS_FORWARD_SECRET", "forwarding-secret-0123456789"},
+        {"SNS_FORWARD_SECRET", std::string(k_forward_secret)},
         {"SNS_DELIVERY_IDLE_MS", "20"},
         {"KYTHIRA_ELECTION_TIMEOUT_MIN_MS", "150"},
         {"KYTHIRA_ELECTION_TIMEOUT_MAX_MS", "300"},
@@ -772,6 +789,152 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     BOOST_TEST(front.metric("gateway_failures") == 0);
 }
 
+BOOST_AUTO_TEST_CASE(the_data_role_moves_to_a_joining_node_and_back) {
+    // Task 10, Requirement 11.1: three data nodes form the group
+    // (SNS_DATA_VOTERS); a fourth, in KYTHIRA_NODE_PEERS, starts with no
+    // replica and joins only when node 1's replica is evacuated onto it.
+    // Publishing goes on throughout; every notification reaches the
+    // subscriber once. Node 1 is released and stopped, then restarts with
+    // the data role: it discards its old replica and joins, and the move is
+    // made back the other way.
+    namespace ms = kythira::sns::membership;
+    temp_dir dir;
+    write_signing_key(dir);
+    const auto raft = kythira::testing::free_port_block(4);
+    const auto api = kythira::testing::free_port_block(4);
+    std::string peers;
+    std::string endpoints;
+    for (int i = 0; i < 4; ++i) {
+        const auto sep = std::string(i == 0 ? "" : ",") + std::to_string(i + 1);
+        peers += sep + "=127.0.0.1:" + std::to_string(raft + i);
+        endpoints += sep + "=http://127.0.0.1:" + std::to_string(api + i);
+    }
+    const auto env_of = [&](int i) {
+        auto env = base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
+                            static_cast<std::uint16_t>(api + i));
+        env["KYTHIRA_NODE_PEERS"] = peers;
+        env["SNS_DATA_VOTERS"] = "1,2,3";
+        env["SNS_PEER_ENDPOINTS"] = endpoints;
+        env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api + i);
+        env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
+        env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
+        return env;
+    };
+    std::vector<std::unique_ptr<node>> nodes(4);
+    {
+        std::vector<std::thread> starting;
+        for (int i = 0; i < 4; ++i) {
+            starting.emplace_back([&nodes, i, env = env_of(i)] {
+                nodes[static_cast<std::size_t>(i)] = std::make_unique<node>(env);
+            });
+        }
+        for (auto& t : starting) {
+            t.join();
+        }
+    }
+    const auto status_of = [&](std::size_t i) {
+        const auto r = nodes[i]->membership(ms::k_status_path);
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto st = ms::parse_status(r.body());
+        BOOST_TEST_REQUIRE(static_cast<bool>(st), st.error);
+        return *st;
+    };
+    const auto has = [](const std::vector<kythira::host_node_id>& v, std::string_view id) {
+        return std::any_of(v.begin(), v.end(),
+                           [&](const auto& n) { return kythira::host_node_id_text(n) == id; });
+    };
+    // The joining node holds nothing yet.
+    BOOST_TEST(status_of(3).voters.empty());
+
+    subscriber hook;
+    auto r = nodes[1]->call_until_ok("CreateTopic", {{"Name", "orders"}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto arn = element(r.body(), "TopicArn");
+    r = nodes[1]->call_until_ok(
+        "Subscribe", {{"TopicArn", arn}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto confirmation = hook.wait(1);
+    BOOST_TEST_REQUIRE(confirmation.size() == 1U);
+    r = nodes[1]->open(std::string(confirmation[0].at("SubscribeURL").as_string()));
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+
+    std::vector<std::string> sent;
+    const auto publish = [&](std::size_t via, const std::string& message) {
+        const auto out =
+            nodes[via]->call_until_ok("Publish", {{"TopicArn", arn}, {"Message", message}});
+        BOOST_TEST_REQUIRE(out.result_int() == 200U, out.body());
+        sent.push_back(message);
+    };
+    // Moves `from` onto `to` through node `via`, publishing through `pub`
+    // until the group's leader says the move is done.
+    const auto move = [&](std::string_view from, std::string_view to, std::size_t via,
+                          std::size_t pub, std::string_view tag) {
+        const auto body = "{\"node\":\"" + std::string(from) + "\",\"targets\":[\"" +
+                          std::string(to) + "\"],\"replicas\":3}";
+        const auto started = nodes[via]->membership(ms::k_evacuate_path, body);
+        BOOST_TEST_REQUIRE(started.result_int() == 200U, started.body());
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        for (int n = 0;; ++n) {
+            publish(pub, std::string(tag) + " " + std::to_string(n));
+            bool done = false;
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                if (!nodes[i]) {
+                    continue;
+                }
+                const auto st = status_of(i);
+                if (st.leader && st.done && has(st.voters, to) && !has(st.voters, from)) {
+                    done = true;
+                }
+            }
+            if (done) {
+                break;
+            }
+            BOOST_TEST_REQUIRE((std::chrono::steady_clock::now() < end),
+                               "the move of " << from << " onto " << to << " did not finish");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    };
+    const auto delivered_once = [&] {
+        const auto got = hook.wait(sent.size() + 1);
+        std::vector<std::string> messages;
+        for (std::size_t i = 1; i < got.size(); ++i) {
+            messages.emplace_back(got[i].at("Message").as_string());
+        }
+        auto expected = sent;
+        std::sort(messages.begin(), messages.end());
+        std::sort(expected.begin(), expected.end());
+        BOOST_TEST(messages == expected, boost::test_tools::per_element());
+    };
+
+    publish(1, "before");
+    move("1", "4", 1, 1, "moving out");
+    // Node 1 is out of the group: the evacuated node takes the release, a
+    // member that leads would not.
+    for (std::size_t i = 1; i < 4; ++i) {
+        if (status_of(i).leader) {
+            BOOST_TEST(nodes[i]->membership(ms::k_release_path).result_int() == 409U);
+        }
+    }
+    r = nodes[0]->membership(ms::k_release_path);
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    nodes[0].reset();
+    publish(3, "after");
+    delivered_once();
+
+    // Back: node 1 starts again with the data role, discards the released
+    // replica and joins; node 4's replica moves onto it.
+    nodes[0] = std::make_unique<node>(env_of(0));
+    BOOST_TEST(ms::read_marker(dir.path / "1").value_or("") == ms::k_marker_left);
+    move("4", "1", 2, 2, "moving back");
+    BOOST_TEST_REQUIRE(nodes[3]->membership(ms::k_release_path).result_int() == 200U);
+    nodes[3].reset();
+    publish(0, "home");
+    delivered_once();
+    // Nothing more arrives: each notification went out once.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_TEST(hook.wait(sent.size() + 1).size() == sent.size() + 1);
+}
+
 BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     temp_dir dir;
     module_type m(true);
@@ -811,6 +974,18 @@ BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
     BOOST_TEST(e->find("holds a data replica") != std::string::npos);
     std::filesystem::remove_all(dir.path / "1" / "raft");
     BOOST_TEST(!m.configure(lookup).has_value());
+
+    // The founding voters are data nodes the peers name.
+    env.erase("KYTHIRA_SNS_ROLES");
+    env["KYTHIRA_NODE_PEERS"] = "1=127.0.0.1:7400,2=127.0.0.1:7401";
+    env["SNS_PEER_ENDPOINTS"] = "1=http://127.0.0.1:9911,2=http://127.0.0.1:9914";
+    env["SNS_DATA_VOTERS"] = "1,3";
+    e = m.configure(lookup);
+    BOOST_TEST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("SNS_DATA_VOTERS names 3, which KYTHIRA_NODE_PEERS does not") !=
+               std::string::npos);
+    env["SNS_DATA_VOTERS"] = "1";
+    BOOST_TEST(!m.configure(lookup).has_value(), m.configure(lookup).value_or(""));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

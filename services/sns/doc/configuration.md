@@ -35,7 +35,8 @@ The node's own settings are core's: `KYTHIRA_NODE_ID`,
 `KYTHIRA_NODE_PEERS`, `KYTHIRA_NODE_RAFT_BIND`, `KYTHIRA_NODE_RAFT_PORT`,
 `KYTHIRA_NODE_TLS_CERT`, `_TLS_KEY`, `_TLS_CA` and
 `KYTHIRA_NODE_INSECURE_PLAINTEXT`. Every node of `KYTHIRA_NODE_PEERS` is a
-voter of the one SNS group. The SNS listener takes the node's certificate,
+voter of the one SNS group, unless `SNS_DATA_VOTERS` names fewer (see
+[Moving the data role](#moving-the-data-role)). The SNS listener takes the node's certificate,
 key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 `SNS_ALLOW_PLAINTEXT` are unset. SNS adds:
 
@@ -45,6 +46,7 @@ key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 | `SNS_PEER_ENDPOINTS` | every peer's host on this node's SNS port | `id=scheme://host:port` of each node's SNS listener, comma-separated. Set it when nodes listen on different ports (one host, tests); required when `SNS_LISTEN` picks its port (0). |
 | `SNS_PEER_CA` | `KYTHIRA_NODE_TLS_CA` | The CA a call to another node checks it against. Required for TLS peers. |
 | `SNS_PROPOSE_TIMEOUT_MS` | 5000 | How long a write waits to commit before the client gets a retryable error. |
+| `SNS_DATA_VOTERS` | every peer | The ids, comma-separated, of the data nodes that form the group. Any other data node of `KYTHIRA_NODE_PEERS` joins only when an evacuation adds it. |
 
 Every node signs with the same key: a notification delivered by one node
 names a `SigningCertURL` that any node must be able to serve. With
@@ -251,6 +253,40 @@ containers the manager labelled.
 | `KYTHIRA_SNS_CAPACITY_DOCKER_IMAGE`, `_NETWORK`, `_CLUSTER` | | Required: the image, network and cluster label of new delivery nodes. |
 | `KYTHIRA_SNS_CAPACITY_NODE_PORT` | this node's | New nodes' Raft port. |
 | `KYTHIRA_SNS_CAPACITY_JOIN_ENV` | | `;`-separated `KEY=VALUE` for new nodes. |
+
+### Moving the data role
+
+The data role is the topic group's Raft replica, and it moves between
+nodes while the cluster serves: the topics, subscriptions, cursors, leases
+and the publish log are replicated state, which a new replica receives
+whole (its publish log segments come with the snapshot, checked as any
+restore's are). A move is the membership change Raft makes safely: the
+target is added as a learner, catches up and is promoted; leadership is
+handed off if the evacuee leads; then the evacuee is removed. Every data
+node runs the job while one is set, and only the leader acts, so a move
+survives a change of leader and goes on from wherever it stood.
+
+1. Start the target with the data role. List it in every node's
+   `KYTHIRA_NODE_PEERS` and `SNS_PEER_ENDPOINTS` (and in the front ends' and
+   delivery nodes' `SNS_DATA_ENDPOINTS`), and leave it out of
+   `SNS_DATA_VOTERS`: it starts with no replica and waits to be added.
+2. `POST /_kythira/sns/v1/membership/evacuate` on any data node with
+   `{"node":"1","targets":["4"],"replicas":3}`. The node passes it on to
+   the others. `POST .../membership/status` with `{}` answers a node's
+   view; the leader's says `"done":true` once the evacuee holds no seat.
+   `POST .../membership/cancel` drops the job everywhere.
+3. `POST .../membership/release` with `{}` on the evacuee. It marks its
+   replica released (`data-left` in its data directory); at its next start
+   it discards the replica. Stop it, or restart it without the data role.
+
+A released node that runs the data role again, even one named in
+`SNS_DATA_VOTERS`, joins as a learner rather than forming a group from its
+stale membership; the same move made the other way brings it back. A node
+that still holds a replica refuses to start without the data role.
+
+The membership calls are internal routes: open to the data role, signed
+with `SNS_FORWARD_SECRET` like the others, but over the path and the body,
+so a signed call to one cannot be replayed on another.
 
 ## The listener
 
