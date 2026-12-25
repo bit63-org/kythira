@@ -66,6 +66,7 @@ it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
 | `include/kythira/metal/enrollment_issuer.hpp` | signs the host's CSR with core's CA, naming the host (and the antikythera server), or an S3 service VM's naming the host and the service | 8, 19b |
 | `include/kythira/metal/service_vm_enrollment.hpp` | when an S3 service VM may enroll (after its host, in this boot) and its PCR policy from the host's record | 19b |
 | `include/kythira/metal/enrollment_json.hpp` | the enrollment messages as JSON (design "Enrollment wire format") | 8 |
+| `include/kythira/metal/enrollment_service.hpp` | the data layer answering enrollment and renewal from the registry: the policy from the host's image, pinned PCRs and provisioning file, the committed session, the CA, and the host's move to `checking`, `failed` or `cordoned` | 8b-1 |
 | `include/kythira/metal/simulated_tpm.hpp` | a software TPM producing the same structures, for simulated hosts and tests | 8 |
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
@@ -83,7 +84,7 @@ it against the CA that issues host certificates, `KYTHIRA_METAL_HOST_CA`
 | From core | Used for |
 |---|---|
 | `kythira_core_headers` | the public headers: `raft/layer_roles.hpp`, `raft/service_module.hpp`, `raft/certificate_authority.hpp`, `raft/sigv4_verifier.hpp`, `raft/aws_request_authorizer.hpp`, `raft/static_key_authorizer.hpp`, `raft/module_interfaces.hpp` (`kms_endpoint`), `raft/mtls_https_client.hpp` (the CLI), `raft/multi_raft.hpp`, `raft/kythira_node_host.hpp`, `raft/beast_https_server.hpp` (the daemon) |
-| `certificate_authority` | issuing host certificates (`enrollment_issuer.hpp`; linked by the tests that use it) |
+| `certificate_authority` | issuing host certificates (`enrollment_issuer.hpp`, `enrollment_service.hpp`; linked by the tests that use it) |
 | `boost_json` | the enrollment messages and the admin API |
 | `OpenSSL::SSL`, `Threads::Threads` | the CLI's HTTPS client and the daemon's listener |
 | `network_simulator`, `kythira_host_node_id`, the Beast transport | the daemon's future backend, node ids and Raft transport (`kythira_metal_node_common`) |

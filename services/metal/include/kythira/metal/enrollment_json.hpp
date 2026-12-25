@@ -290,6 +290,28 @@ struct begin_request {
     return r;
 }
 
+/// `POST /v1/enroll/renew/begin`: `{"host_id": 7}`, the host's own id
+/// (the caller is the host its mutual-TLS certificate names). A service
+/// VM's `service` is refused until its enrollment is served (task 8b).
+[[nodiscard]] inline auto decode_renew_begin_request(std::string_view body)
+    -> tpm2::decoded<std::uint64_t> {
+    using result = tpm2::decoded<std::uint64_t>;
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields f(*o, "");
+    const auto id = f.u64("host_id");
+    const auto service = f.string("service", false);
+    if (auto e = f.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (!service.empty()) {
+        return result::fail("service: a service VM renews once it enrolls here");
+    }
+    return id;
+}
+
 [[nodiscard]] inline auto encode_begin_request(const begin_request& r) -> std::string {
     boost::json::object o;
     o["host_id"] = r.host_id;

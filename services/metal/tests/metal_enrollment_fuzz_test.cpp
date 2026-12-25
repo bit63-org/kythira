@@ -220,8 +220,9 @@ BOOST_AUTO_TEST_CASE(json_bodies) {
     c.nonce = sw::nonce;
     c.pcrs = {0, 2, 7, 11, 15};
     const auto challenge = as_bytes(m::encode_challenge(c, m::session_lifetime));
+    const auto renew = as_bytes(std::string(R"({"host_id":7})"));
     for (int i = 0; i < iterations(); ++i) {
-        switch (i % 3) {
+        switch (i % 4) {
             case 0: {
                 const auto r = m::decode_finish_request(as_string(mutate(finish, rng)));
                 if (r) {
@@ -234,6 +235,9 @@ BOOST_AUTO_TEST_CASE(json_bodies) {
             }
             case 1:
                 (void)m::decode_begin_request(as_string(mutate(begin, rng)));
+                break;
+            case 2:
+                (void)m::decode_renew_begin_request(as_string(mutate(renew, rng)));
                 break;
             default:
                 (void)m::decode_challenge(as_string(mutate(challenge, rng)));

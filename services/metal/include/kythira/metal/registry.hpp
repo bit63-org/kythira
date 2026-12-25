@@ -586,6 +586,26 @@ struct role_change {
 
 /// Requirement 1.1. A `retired` record is a tombstone: kept with its
 /// history, its identity free for a new registration.
+/// An enrollment or renewal the data layer began and the host has not
+/// finished yet (Requirements 6.1, 6.4): what `begin_tpm_enrollment` or
+/// `begin_renewal` returns for the session, committed so whichever data
+/// member answers the finish checks it. It holds SHA-256 of the
+/// credential, never the credential, so nothing in the log answers the
+/// challenge. One per host: a new begin replaces it.
+struct enrollment_session_record {
+    bytes ek_public;          ///< `TPM2B_PUBLIC`; empty for a renewal.
+    bytes ak_public;          ///< `TPM2B_PUBLIC`.
+    bytes credential_digest;  ///< empty for a renewal.
+    bytes nonce;
+    std::vector<std::uint32_t> pcrs;
+    /// Registry clock; a finish at or after it is refused.
+    std::int64_t expires_ms = 0;
+    bool renewal = false;
+
+    friend auto operator==(const enrollment_session_record&, const enrollment_session_record&)
+        -> bool = default;
+};
+
 struct host_record {
     std::uint64_t host_id = 0;
     /// Bumped by every change, for an update that names what it read.
@@ -658,6 +678,13 @@ struct host_record {
     /// The wipe image's last report (Requirement 11.2), kept on the
     /// tombstone: the drives that need physical destruction (11.5).
     std::optional<wipe_report> wipe;
+    /// The attestation key (`TPM2B_PUBLIC`) the host enrolled with, which
+    /// signs its renewals' quotes (Requirement 6.4); empty before an
+    /// enrollment the data layer served, and cleared with the certificate.
+    bytes ak_public;
+    /// The enrollment or renewal begun and not finished; cleared by every
+    /// transition and by a renewal's new certificate.
+    std::optional<enrollment_session_record> enrollment;
     /// A role change under way (task 13, Requirement 12.2): set with the
     /// `reprovision` goal, kept through the drain and the wipe, and applied
     /// when the host enters `booting` from `wiping`.
@@ -755,6 +782,8 @@ inline constexpr std::size_t max_unclaimed_reports = 4096;
 
 /// Field bounds, checked when a command decodes.
 namespace registry_limits {
+/// A `TPM2B_PUBLIC`, a nonce or a digest in an enrollment session.
+inline constexpr std::size_t tpm_object = 1024;
 inline constexpr std::size_t actor = 256;
 inline constexpr std::size_t client_token = 64;
 inline constexpr std::size_t reason = 1024;
@@ -838,6 +867,10 @@ struct transition_command {
     /// proposer drew, since applying draws nothing. Appended after the
     /// PCRs.
     bytes wipe_token;
+    /// `enrolling → checking` only: the attestation key the enrollment
+    /// proved (task 8b), recorded for renewals. Appended after the token;
+    /// a host enrolled without one (the simulated hosts) cannot renew.
+    bytes ak_public;
 
     friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
 };
@@ -1038,6 +1071,18 @@ struct report_checks_command {
         -> bool = default;
 };
 
+/// The data layer began an enrollment (an `enrolling` host) or a renewal
+/// (an enrolled host with a recorded attestation key) for `host_id`
+/// (task 8b): the session replaces any earlier one. The proposer drew the
+/// credential and nonce, since applying draws nothing.
+struct begin_enrollment_command {
+    std::uint64_t host_id = 0;
+    enrollment_session_record session;
+
+    friend auto operator==(const begin_enrollment_command&, const begin_enrollment_command&)
+        -> bool = default;
+};
+
 using registry_operation =
     std::variant<register_host_command, update_host_command, transition_command,
                  set_certificate_command, put_image_command, delete_image_command,
@@ -1045,7 +1090,7 @@ using registry_operation =
                  report_unclaimed_command, discard_unclaimed_command, set_goal_command,
                  open_window_command, begin_step_command, step_power_command, report_step_command,
                  register_rack_command, update_rack_command, report_topology_command,
-                 report_checks_command, report_wipe_command>;
+                 report_checks_command, report_wipe_command, begin_enrollment_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1124,6 +1169,32 @@ inline auto get_pcrs(rc::reader& r) -> std::map<std::uint32_t, bytes> {
         }
     }
     return out;
+}
+inline auto put(rc::writer& w, const enrollment_session_record& e) -> void {
+    w.octets(e.ek_public).octets(e.ak_public).octets(e.credential_digest).octets(e.nonce);
+    w.u32(static_cast<std::uint32_t>(e.pcrs.size()));
+    for (const auto p : e.pcrs) {
+        w.u32(p);
+    }
+    w.i64(e.expires_ms).boolean(e.renewal);
+}
+inline auto get_session(rc::reader& r) -> enrollment_session_record {
+    enrollment_session_record e;
+    e.ek_public = r.octets(registry_limits::tpm_object);
+    e.ak_public = r.octets(registry_limits::tpm_object);
+    e.credential_digest = r.octets(registry_limits::hash);
+    e.nonce = r.octets(registry_limits::hash);
+    const auto n = r.count(4, registry_limits::pcrs);
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const auto p = r.u32();
+        if (p >= 24 || (!e.pcrs.empty() && p <= e.pcrs.back())) {
+            throw registry_codec_error("metal registry codec: bad session PCR selection");
+        }
+        e.pcrs.push_back(p);
+    }
+    e.expires_ms = r.i64();
+    e.renewal = r.boolean();
+    return e;
 }
 inline auto get_class(rc::reader& r) -> host_class {
     return r.enumeration<host_class>(1, static_cast<std::uint8_t>(host_class::diskless));
@@ -1208,6 +1279,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 if (!c.wipe_token.empty()) {
                     w.octets(c.wipe_token);
                 }
+                if (!c.ak_public.empty()) {
+                    w.octets(c.ak_public);
+                }
             } else if constexpr (std::is_same_v<T, set_certificate_command>) {
                 w.u64(c.host_id).str(c.certificate_serial);
             } else if constexpr (std::is_same_v<T, put_image_command>) {
@@ -1272,6 +1346,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
             } else if constexpr (std::is_same_v<T, report_wipe_command>) {
                 w.u64(c.host_id).u64(c.seq).octets(c.token);
                 put(w, c.report);
+            } else if constexpr (std::is_same_v<T, begin_enrollment_command>) {
+                w.u64(c.host_id);
+                put(w, c.session);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -1346,6 +1423,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.pinned_pcrs = get_pcrs(r);
             if (!r.rest().empty() && r.boolean()) {
                 c.wipe_token = r.octets(wipe_limits::token);
+            }
+            if (!r.rest().empty()) {
+                c.ak_public = r.octets(registry_limits::tpm_object);
             }
             return c;
         }
@@ -1481,6 +1561,12 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.seq = r.u64();
             c.token = r.octets(wipe_limits::token);
             c.report = get_wipe_report(r);
+            return c;
+        }
+        case 22: {
+            begin_enrollment_command c;
+            c.host_id = r.u64();
+            c.session = get_session(r);
             return c;
         }
         default:
@@ -1758,7 +1844,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 9;
+    static constexpr std::uint8_t snapshot_version = 10;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2165,9 +2251,11 @@ private:
             return fail(registry_status::invalid_parameter, "a failure needs a reason");
         }
         const bool enrolled = h.state == host_state::enrolling && op.to == host_state::checking;
-        if (!enrolled && (!op.certificate_serial.empty() || !op.pinned_pcrs.empty())) {
+        if (!enrolled &&
+            (!op.certificate_serial.empty() || !op.pinned_pcrs.empty() || !op.ak_public.empty())) {
             return fail(registry_status::invalid_parameter,
-                        "a certificate and pinned PCRs come only with enrolling to checking");
+                        "a certificate, pinned PCRs and an attestation key come only with "
+                        "enrolling to checking");
         }
         if (op.to == host_state::wiping && op.wipe_token.size() != wipe_limits::token) {
             return fail(registry_status::invalid_parameter,
@@ -2209,7 +2297,11 @@ private:
             if (h.pinned_pcrs.empty()) {
                 h.pinned_pcrs = op.pinned_pcrs;
             }
+            h.ak_public = op.ak_public;
         }
+        // A session belongs to the state it was begun in: whatever moved
+        // the host on, its finish is no longer wanted.
+        h.enrollment.reset();
         std::string applied;
         if (op.to == host_state::booting && h.pending_role) {
             // The boot that carries the new role: the provisioning file
@@ -2250,6 +2342,10 @@ private:
             revoked = "revoked certificate " + h.certificate_serial;
             h.revoked_serials.push_back(std::move(h.certificate_serial));
             h.certificate_serial.clear();
+        }
+        if (op.to == host_state::wiping || op.to == host_state::lost) {
+            // The next boot enrolls again with a fresh key (Requirement 12.2).
+            h.ak_public.clear();
         }
         h.wipe_token = op.wipe_token;  // empty unless into wiping
         if (op.to == host_state::wiping) {
@@ -2328,8 +2424,50 @@ private:
             return r;
         }
         h.certificate_serial = op.certificate_serial;
+        h.enrollment.reset();
         append_event(h, c, event_kind::certificate, h.state, h.state,
                      "certificate " + op.certificate_serial);
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const begin_enrollment_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        const auto& e = op.session;
+        if (e.ak_public.empty() || e.nonce.size() != registry_limits::hash || e.pcrs.empty() ||
+            e.expires_ms <= c.now_ms) {
+            return fail(registry_status::invalid_parameter,
+                        "a session needs an attestation key, a 32-byte nonce, a PCR selection "
+                        "and an expiry after now");
+        }
+        if (e.renewal) {
+            if (!e.ek_public.empty() || !e.credential_digest.empty()) {
+                return fail(registry_status::invalid_parameter,
+                            "a renewal carries no endorsement key or credential");
+            }
+            if (h.certificate_serial.empty() || h.ak_public.empty()) {
+                return wrong_state_result(
+                    h, "the host has no certificate and attestation key to renew with");
+            }
+            if (e.ak_public != h.ak_public) {
+                return fail(registry_status::invalid_parameter,
+                            "a renewal is signed by the attestation key recorded at enrollment");
+            }
+        } else {
+            if (e.ek_public.empty() || e.credential_digest.size() != registry_limits::hash) {
+                return fail(registry_status::invalid_parameter,
+                            "an enrollment needs the endorsement key and the credential's digest");
+            }
+            if (h.state != host_state::enrolling) {
+                return wrong_state_result(h, "a host enrolls only while enrolling");
+            }
+        }
+        h.enrollment = e;
+        ++h.version;
         return host_result(h);
     }
 
@@ -3086,6 +3224,11 @@ private:
                 .u64(h.pending_role->image_id);
             put(w, h.pending_role->layout);
         }
+        w.octets(h.ak_public);
+        w.boolean(h.enrollment.has_value());
+        if (h.enrollment) {
+            detail::put(w, *h.enrollment);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3175,6 +3318,12 @@ private:
             rc.image_id = r.u64();
             rc.layout = get_layout(r);
             h.pending_role = std::move(rc);
+        }
+        if (version >= 10) {
+            h.ak_public = r.octets(registry_limits::tpm_object);
+            if (r.boolean()) {
+                h.enrollment = detail::get_session(r);
+            }
         }
         return h;
     }

@@ -324,6 +324,28 @@ Decisions taken while building it:
 - A genuine quote with unexpected values fails with every mismatched PCR
   listed (Requirement 6.6); at renewal the caller cordons (Requirement 9.2).
 
+As served (task 8b-1, `enrollment_service.hpp`):
+
+- Begin is the host's own move from `booting` to `enrolling`; the session
+  is committed (`begin_enrollment_command`) before the challenge goes
+  back, so whichever data member answers the finish, after a leader
+  change included, checks the same one. One session per host: a new
+  begin replaces it, and any transition or a renewal's new certificate
+  clears it.
+- The policy is read from the registry at both steps: PCR 11 from the
+  host's image record, the firmware PCRs it pinned (pinning the rest at
+  this boot), and PCR 15 from the provisioning file its boot node
+  rendered for this boot (`provisioning_pcr_for`).
+- The certificate is issued before the transition commits. A finish
+  answered but not recorded leaves the host a certificate whose serial
+  no record names, which every later check refuses; it finishes again.
+- A refusal that is not a genuine mismatch (wrong credential, expired
+  session, a stale nonce, a bad CSR) moves nothing: the host may finish
+  again within the session or begin again.
+- The attestation key proven at enrollment is kept on the host record
+  and cleared with the certificate on `wiping` or `lost`; renewal is
+  signed by it, under the host's current certificate only.
+
 ### Admin API framing
 
 The API (Requirement 2) is Kythira's own, framed as AWS JSON 1.1 so any

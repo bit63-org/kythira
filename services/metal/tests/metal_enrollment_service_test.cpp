@@ -1,0 +1,391 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The data layer serving enrollment and renewal (metal-host-lifecycle
+// task 8b, Requirements 6.1, 6.4, 6.6 and 9.2): a simulated TPM enrolls a
+// host the workflow booted, through the registry, the CA and the
+// committed session, then renews over its certificate; a quote of an
+// unexpected boot fails the host at enrollment and cordons it at renewal.
+
+#define BOOST_TEST_MODULE metal_enrollment_service_test
+
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/boot_layer.hpp>
+#include <kythira/metal/enrollment_service.hpp>
+#include <kythira/metal/simulated_hosts.hpp>
+#include <kythira/metal/simulated_tpm.hpp>
+#include <kythira/metal/workflow.hpp>
+
+#include <raft/certificate_authority.hpp>
+#include <raft/certificate_serial_x509.hpp>
+
+#include <boost/json.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <string_view>
+
+namespace m = kythira::metal;
+
+namespace kythira::metal {
+auto operator<<(std::ostream& os, host_state s) -> std::ostream& {
+    return os << to_string(s);
+}
+}  // namespace kythira::metal
+
+namespace {
+
+using enum m::host_state;
+
+auto bytes_of(std::string_view s) -> m::bytes {
+    return {s.begin(), s.end()};
+}
+
+/// A registry with one boot node and an image, the leader's passes, and a
+/// simulated TPM whose PCRs hold what the image, firmware and provisioning
+/// file measure.
+struct world {
+    m::local_registry registry;
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers{fleet};
+    m::workflow_config cfg;
+    std::unique_ptr<m::workflow_engine> engine =
+        std::make_unique<m::workflow_engine>(registry, cfg);
+    m::boot_agent boot{"bn-1", registry, drivers.lookup()};
+    m::simulated_environment env{fleet, registry};
+    raft::testing::certificate_authority ca;
+    m::host_certificate_issuer issuer = m::ca_issuer(ca);
+    m::simulated_tpm tpm;
+    std::int64_t now = 1'000'000;
+    std::uint64_t image = 0;
+
+    world() {
+        env.play_enrollment = false;
+        put(m::put_boot_node_command{
+            .id = "bn-1", .certificate_fingerprint = m::bytes(32, 1), .address = "bn-1.lan:8471"});
+        for (const unsigned pcr : {0U, 2U, 7U}) {
+            tpm.extend(pcr, bytes_of("firmware"));
+        }
+        tpm.extend(m::image_pcr, bytes_of("role image"));
+        image = put(m::put_image_command{.name = "khold-1",
+                                         .role = m::host_role::khold,
+                                         .s3_bucket = "images",
+                                         .s3_key = "khold-1.efi",
+                                         .digest = m::bytes(32, 9),
+                                         .pcr11 = tpm.pcr(m::image_pcr)})
+                    .id;
+    }
+
+    auto put(m::registry_operation op) -> m::registry_result {
+        const auto r =
+            registry.propose({.now_ms = ++now, .actor = "operator", .op = std::move(op)});
+        BOOST_TEST_REQUIRE(r.has_value());
+        BOOST_TEST_REQUIRE(r->ok(), r->detail);
+        return *r;
+    }
+
+    auto add_host() -> std::uint64_t {
+        m::register_host_command c;
+        c.role = m::host_role::khold;
+        c.identity = {.ek_hash = m::ek_hash(tpm.ek_public()),
+                      .macs = {"02:00:00:00:0c:01"},
+                      .serial = "SN-1"};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = image;
+        c.boot_node = "bn-1";
+        return put(c).id;
+    }
+
+    auto pass() -> void {
+        now += 1000;
+        (void)engine->tick(now);
+        (void)boot.tick(now);
+        (void)env.tick(now);
+    }
+
+    auto host(std::uint64_t id) -> m::host_record {
+        m::host_record out;
+        BOOST_TEST_REQUIRE(
+            registry.read([&](const m::registry_state_machine<>& sm) { out = *sm.host(id); }));
+        return out;
+    }
+
+    template<typename Pred> auto until(Pred p, int passes = 300) -> bool {
+        for (int i = 0; i < passes; ++i) {
+            if (p()) {
+                return true;
+            }
+            pass();
+        }
+        return p();
+    }
+
+    /// Boots `id` into its role image, which measures the provisioning file
+    /// its boot node served into PCR 15 (and `pcr11_extra` into PCR 11, for
+    /// an image other than the one the registry expects).
+    auto boot_role_image(std::uint64_t id, std::string_view pcr11_extra = {}) -> void {
+        BOOST_TEST_REQUIRE(
+            put(m::set_goal_command{.host_id = id, .goal = m::host_goal::in_service}).ok());
+        BOOST_TEST_REQUIRE(until([&] { return host(id).state == booting; }));
+        std::string file;
+        BOOST_TEST_REQUIRE(registry.read([&](const m::registry_state_machine<>& sm) {
+            const auto* h = sm.host(id);
+            file = m::provisioning_file(*h, *sm.boot_node(h->boot_node));
+        }));
+        tpm.extend(m::provisioning_pcr, bytes_of(file));
+        if (!pcr11_extra.empty()) {
+            tpm.extend(m::image_pcr, bytes_of(pcr11_extra));
+        }
+    }
+
+    auto begin(std::uint64_t id, const std::optional<std::string>& via = "bn-1")
+        -> m::enrollment_answer {
+        return m::accept_enroll_begin(
+            registry,
+            m::encode_begin_request({.host_id = id,
+                                     .ek_public = m::tpm2b_public(tpm.ek_public()),
+                                     .ak_public = m::tpm2b_public(tpm.ak_public()),
+                                     .service = {}}),
+            via, ++now);
+    }
+
+    auto finish_body(std::uint64_t id, const m::enrollment_answer& challenge) -> std::string {
+        BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
+        auto c = m::decode_challenge(challenge.body);
+        BOOST_TEST_REQUIRE(c.ok(), c.error());
+        return m::encode_finish_request(id, tpm.evidence(c.value(), id));
+    }
+
+    /// Enrolls `id`, which `boot_role_image` booted; returns the
+    /// certificate's serial.
+    auto enroll(std::uint64_t id) -> std::string {
+        const auto a =
+            m::accept_enroll_finish(registry, issuer, finish_body(id, begin(id)), "bn-1", ++now);
+        BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+        return serial_in(a.body);
+    }
+
+    static auto serial_in(const std::string& reply) -> std::string {
+        const auto pem =
+            std::string(boost::json::parse(reply).as_object().at("certificate").as_string());
+        auto serial = raft::testing::serial_from_certificate_pem(pem);
+        BOOST_TEST_REQUIRE(serial.has_value());
+        return serial->to_hex();
+    }
+};
+
+auto error_of(const m::enrollment_answer& a) -> std::string {
+    const auto o = boost::json::parse(a.body).as_object();
+    return std::string(o.at("error").as_string()) + ": " + std::string(o.at("message").as_string());
+}
+
+auto has(const std::string& text, std::string_view part) -> bool {
+    return text.find(part) != std::string::npos;
+}
+
+}  // namespace
+
+// The whole exchange: begin moves the booted host to enrolling and commits
+// the session; finish issues a certificate and moves it to checking with
+// that serial, its firmware pinned and its attestation key recorded; then
+// a renewal under that certificate replaces the serial.
+BOOST_AUTO_TEST_CASE(a_host_enrolls_through_the_data_layer_and_renews) {
+    world w;
+    w.env.play_checks = false;
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+
+    // Only its own boot node relays for it.
+    auto a = w.begin(id, "bn-2");
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(w.host(id).state == booting);
+
+    const auto challenge = w.begin(id);
+    BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
+    auto h = w.host(id);
+    BOOST_TEST(h.state == enrolling);
+    BOOST_TEST_REQUIRE(h.enrollment.has_value());
+    BOOST_TEST(!h.enrollment->renewal);
+    BOOST_TEST(h.enrollment->credential_digest.size() == 32U);
+    BOOST_TEST((h.enrollment->pcrs == std::vector<std::uint32_t>{0, 2, 7, 11, 15}));
+
+    // The session survives a snapshot, as a follower that becomes leader
+    // between begin and finish restores it.
+    BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+        m::registry_state_machine<> copy;
+        copy.restore_from_snapshot(sm.get_state(), 1);
+        BOOST_TEST((copy.host(id)->enrollment == h.enrollment));
+    }));
+
+    const auto body = w.finish_body(id, challenge);
+    a = m::accept_enroll_finish(w.registry, w.issuer, body, "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto serial = world::serial_in(a.body);
+    h = w.host(id);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST(h.certificate_serial == serial);
+    BOOST_TEST(h.pinned_pcrs.size() == 3U);
+    BOOST_TEST((h.pinned_pcrs.at(0) == w.tpm.pcr(0)));
+    BOOST_TEST((h.ak_public == m::tpm2b_public(w.tpm.ak_public())));
+    BOOST_TEST(!h.enrollment.has_value());
+    const auto o = boost::json::parse(a.body).as_object();
+    BOOST_TEST(has(std::string(o.at("chain").as_string()), "BEGIN CERTIFICATE"));
+    BOOST_TEST(std::string(o.at("not_after").as_string()).size() == 20U);
+
+    // The same finish again finds no session.
+    a = m::accept_enroll_finish(w.registry, w.issuer, body, "bn-1", ++w.now);
+    BOOST_TEST(a.status == 409U, a.body);
+
+    // Renewal: only under the current certificate, and only its own.
+    const std::string renew_begin = R"({"host_id":)" + std::to_string(id) + "}";
+    a = m::accept_renew_begin(w.registry, renew_begin, {.host_id = id, .serial_hex = "0abc"},
+                              ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    a = m::accept_renew_begin(w.registry, renew_begin, {.host_id = id + 1, .serial_hex = serial},
+                              ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    const m::renewal_caller caller{.host_id = id, .serial_hex = serial};
+    const auto renewal = m::accept_renew_begin(w.registry, renew_begin, caller, ++w.now);
+    BOOST_TEST_REQUIRE(renewal.status == 200U, renewal.body);
+    BOOST_TEST(!has(renewal.body, "id_object"));
+    BOOST_TEST_REQUIRE(w.host(id).enrollment.has_value());
+    BOOST_TEST(w.host(id).enrollment->renewal);
+
+    a = m::accept_renew_finish(w.registry, w.issuer, w.finish_body(id, renewal), caller, ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto renewed = world::serial_in(a.body);
+    BOOST_TEST(renewed != serial);
+    h = w.host(id);
+    BOOST_TEST(h.certificate_serial == renewed);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST(!h.enrollment.has_value());
+
+    // The old certificate renews no more.
+    a = m::accept_renew_begin(w.registry, renew_begin, caller, ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+}
+
+// A genuine quote of a boot the registry does not expect: at enrollment
+// the host fails with the mismatched PCR named; at renewal, after its
+// firmware changed in service, it is cordoned and gets no certificate.
+BOOST_AUTO_TEST_CASE(a_quote_of_an_unexpected_boot_fails_enrollment_and_cordons_at_renewal) {
+    {
+        world w;
+        const auto id = w.add_host();
+        w.boot_role_image(id, "an image nobody published");
+        const auto a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, w.begin(id)),
+                                               "bn-1", ++w.now);
+        BOOST_TEST(a.status == 403U, a.body);
+        BOOST_TEST(has(error_of(a), "attestation_failed: attestation at enrollment: PCR 11 is"),
+                   error_of(a));
+        const auto h = w.host(id);
+        BOOST_TEST(h.state == failed);
+        BOOST_TEST(h.failed_from == enrolling);
+        BOOST_TEST(has(h.failure_reason, "PCR 11 is"), h.failure_reason);
+        BOOST_TEST(h.certificate_serial.empty());
+    }
+
+    world w;
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+    const auto serial = w.enroll(id);
+    BOOST_TEST_REQUIRE(w.until([&] { return w.host(id).state == in_service; }));
+
+    w.tpm.extend(0, bytes_of("firmware the registry never saw"));
+    const m::renewal_caller caller{.host_id = id, .serial_hex = serial};
+    const auto renewal = m::accept_renew_begin(
+        w.registry, R"({"host_id":)" + std::to_string(id) + "}", caller, ++w.now);
+    const auto a =
+        m::accept_renew_finish(w.registry, w.issuer, w.finish_body(id, renewal), caller, ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "attestation at renewal: PCR 0 is"), error_of(a));
+    const auto h = w.host(id);
+    BOOST_TEST(h.state == cordoned);
+    BOOST_TEST(h.certificate_serial == serial);
+    BOOST_TEST(!h.enrollment.has_value());
+}
+
+// What refuses without moving the host: another TPM's endorsement key, a
+// finish past the session's ten minutes or answering an older session, a
+// service VM (until the catalog records PCR 13), and bad bodies.
+BOOST_AUTO_TEST_CASE(refusals_move_nothing_and_the_host_may_begin_again) {
+    world w;
+    w.env.play_checks = false;
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+
+    m::simulated_tpm other;
+    auto a = m::accept_enroll_begin(
+        w.registry,
+        m::encode_begin_request({.host_id = id,
+                                 .ek_public = m::tpm2b_public(other.ek_public()),
+                                 .ak_public = m::tpm2b_public(other.ak_public()),
+                                 .service = {}}),
+        "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "not the one registered"), error_of(a));
+    BOOST_TEST(w.host(id).state == enrolling);  // begun, with no session
+    BOOST_TEST(!w.host(id).enrollment.has_value());
+
+    // Expired: ten minutes after begin, nothing is issued and nothing moves.
+    const auto first = w.begin(id);
+    const auto stale = w.finish_body(id, first);
+    a = m::accept_enroll_finish(w.registry, w.issuer, stale, "bn-1", w.now + 600'000);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "expired"), error_of(a));
+    BOOST_TEST(w.host(id).state == enrolling);
+
+    // A new begin replaces the session: the old evidence quotes its nonce.
+    const auto second = w.begin(id);
+    a = m::accept_enroll_finish(w.registry, w.issuer, stale, "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(w.host(id).state == enrolling);
+    a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, second), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 200U, a.body);
+    BOOST_TEST(w.host(id).state == checking);
+
+    // A service VM, a host nobody registered, and bodies that are not the
+    // messages.
+    a = m::accept_enroll_begin(
+        w.registry,
+        m::encode_begin_request({.host_id = id,
+                                 .ek_public = m::tpm2b_public(w.tpm.ek_public()),
+                                 .ak_public = m::tpm2b_public(w.tpm.ak_public()),
+                                 .service = "s3_storage"}),
+        "bn-1", ++w.now);
+    BOOST_TEST(a.status == 501U, a.body);
+    a = m::accept_enroll_begin(
+        w.registry,
+        m::encode_begin_request({.host_id = 99,
+                                 .ek_public = m::tpm2b_public(w.tpm.ek_public()),
+                                 .ak_public = m::tpm2b_public(w.tpm.ak_public()),
+                                 .service = {}}),
+        std::nullopt, ++w.now);
+    BOOST_TEST(a.status == 404U, a.body);
+    for (const std::string body : {"", "{}", R"({"host_id":1,"extra":2})", "[1]"}) {
+        BOOST_TEST(m::accept_enroll_begin(w.registry, body, std::nullopt, ++w.now).status == 400U);
+        BOOST_TEST(
+            m::accept_enroll_finish(w.registry, w.issuer, body, std::nullopt, ++w.now).status ==
+            400U);
+        BOOST_TEST(m::accept_renew_begin(w.registry, body, {.host_id = id}, ++w.now).status ==
+                   400U);
+    }
+
+    // The registry itself refuses a session it cannot use.
+    const auto r = w.registry.propose(
+        {.now_ms = ++w.now,
+         .actor = "x",
+         .op = m::begin_enrollment_command{.host_id = id,
+                                           .session = {.ak_public = m::bytes(8, 1),
+                                                       .nonce = m::bytes(32, 2),
+                                                       .pcrs = {0},
+                                                       .expires_ms = w.now + 1000,
+                                                       .renewal = true}}});
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(!r->ok());  // not the attestation key recorded at enrollment
+    BOOST_TEST(has(r->detail, "recorded at enrollment"), r->detail);
+}
