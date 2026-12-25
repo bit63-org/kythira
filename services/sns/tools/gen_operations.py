@@ -104,6 +104,9 @@ def render(model: dict) -> str:
         "    bool _batch = false;",
         "    /// Bit i set: the operation may return `error_shapes[i]`.",
         "    std::uint64_t _errors = 0;",
+        "    /// The model wraps the output in `<{Action}Result>`: written even",
+        "    /// when empty (TagResource), as SNS does and botocore requires.",
+        "    bool _result = false;",
         "",
         "    [[nodiscard]] constexpr auto may_return(std::size_t error_index) const -> bool {",
         "        return error_index < 64 && ((_errors >> error_index) & 1U) != 0;",
@@ -118,7 +121,11 @@ def render(model: dict) -> str:
         mask = 0
         for e in op.get("errors", []):
             mask |= 1 << index[e["shape"]]
-        lines.append(f'    {{"{name}", {"true" if batch else "false"}, 0x{mask:x}U}},')
+        result = "resultWrapper" in op.get("output", {})
+        lines.append(
+            f'    {{"{name}", {"true" if batch else "false"}, 0x{mask:x}U, '
+            f'{"true" if result else "false"}}},'
+        )
     lines += ["}};", "", "}  // namespace kythira::sns", ""]
     return "\n".join(lines)
 
