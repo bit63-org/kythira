@@ -66,6 +66,9 @@ Not split, on purpose:
   have no `gcloud` and their DNS fails transiently, so the 2026-12-21
   weekly run, placed on an idle bit63, could not audit Azure or shrink the
   GCP test MIG.
+- **`cancel-stale-runs.yml`**, which always runs hosted. It exists to clear
+  bit63's queue, so on bit63 it waited behind that queue and every sweep
+  was cancelled before it started (2026-12-24 to 12-25).
 - **`perf-cloud.yml` and `coap-flake-measure.yml`**, whose results depend on
   the machine they ran on. Mixing pools between runs would make them
   incomparable.
