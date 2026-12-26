@@ -245,7 +245,7 @@ first builds it to that design). Each task is one PR unless noted.
     and replayed it from there to a new subscription. The `ReplayStatus`
     checks against SNS stay with task 12.
 
-- [ ] 9. Independent layers
+- [x] 9. Independent layers
   - `KYTHIRA_SNS_ROLES`; local, remote and hybrid data access; publish log
     on volumes; delivery nodes apart with leases over the network;
     delivery scaling through the membership group; credentials only on
@@ -409,7 +409,32 @@ first builds it to that design). Each task is one PR unless noted.
     link in `sns_node_test`, and `sns_module_test`'s split layout signing
     with the shared key (no key files) and the signature verified against
     the certificate the gateway serves.
-    Still to do: topics spread over groups (and with them hybrid access).
+  - Done (December 26, 2026): topics spread over groups, with hybrid
+    access. `sns_topic_groups.hpp` routes a topic by an FNV-1a hash of its
+    account and name over `SNS_TOPIC_GROUPS` groups (1 to 64), and every
+    id the state machine allocates names its group (`topic_id_space`,
+    stride and offset), so commands about a topic, a subscription, a
+    lease or a cursor go to that group without a lookup; the delivery
+    member list and the signing keys stay in group 0. The grouped store
+    merges ListTopics, ListSubscriptions and the topic ids across groups
+    in the order one group gives. The count is fixed when the cluster
+    forms (kept in the data directory; another refused at start, and a
+    read routed over another count refused by the data node). With
+    `SNS_GROUP_REPLICAS` each group forms on that many founding voters in
+    turn, so groups and their leaders spread over the data nodes; a data
+    node reaches the groups it holds no replica of (or no longer serves:
+    released, a learner) over the network, choosing per call, so an
+    evacuation that adds or removes one of its replicas changes nothing
+    for its clients. Evacuation moves each group the evacuee holds onto a
+    target that does not hold it yet; with groups apart, each data node
+    reports the evacuee gone from the groups it holds and `sns_admin.py`
+    waits for every node and for every group to be held by another node.
+    Tests: routing, placement and the hybrid choice in
+    `sns_topic_groups_test`; `sns_module_test` runs three groups with
+    every layer apart, a two-group restart and the refused count change,
+    and three groups of two replicas over three data nodes with one
+    node's replicas moved onto a fourth while every topic is published
+    to and delivered once.
 
 - [x] 10. Migration operations and path tests
   - Drain for gateway, front-end and delivery roles (leases released after

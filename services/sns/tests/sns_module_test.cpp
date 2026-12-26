@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1192,6 +1193,164 @@ BOOST_AUTO_TEST_CASE(the_data_role_moves_to_a_joining_node_and_back) {
     // Nothing more arrives: each notification went out once.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     BOOST_TEST(hook.wait(sent.size() + 1).size() == sent.size() + 1);
+}
+
+BOOST_AUTO_TEST_CASE(groups_placed_apart_serve_every_topic_and_move_off_a_node) {
+    // Task 9k: three founding data nodes, three topic groups of two
+    // replicas each (SNS_GROUP_REPLICAS=2), so every node holds two groups
+    // and reaches the third at the others. A fourth data node joins when
+    // node 1's replicas are evacuated onto it; every topic keeps being
+    // served and delivered once throughout.
+    namespace ms = kythira::sns::membership;
+    temp_dir dir;
+    write_signing_key(dir);
+    const auto raft = kythira::testing::free_port_block(4);
+    const auto api = kythira::testing::free_port_block(4);
+    std::string peers;
+    std::string endpoints;
+    for (int i = 0; i < 4; ++i) {
+        const auto sep = std::string(i == 0 ? "" : ",") + std::to_string(i + 1);
+        peers += sep + "=127.0.0.1:" + std::to_string(raft + i);
+        endpoints += sep + "=http://127.0.0.1:" + std::to_string(api + i);
+    }
+    const auto env_of = [&](int i) {
+        auto env = base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
+                            static_cast<std::uint16_t>(api + i));
+        env["KYTHIRA_NODE_PEERS"] = peers;
+        env["SNS_DATA_VOTERS"] = "1,2,3";
+        env["SNS_TOPIC_GROUPS"] = "3";
+        env["SNS_GROUP_REPLICAS"] = "2";
+        env["SNS_PEER_ENDPOINTS"] = endpoints;
+        env["SNS_ENDPOINT"] = "http://127.0.0.1:" + std::to_string(api + i);
+        env["SNS_SIGNING_KEY_FILE"] = (dir.path / "sign.key").string();
+        env["SNS_SIGNING_CERT_FILE"] = (dir.path / "sign.crt").string();
+        return env;
+    };
+    std::vector<std::unique_ptr<node>> nodes(4);
+    {
+        std::vector<std::thread> starting;
+        for (int i = 0; i < 4; ++i) {
+            starting.emplace_back([&nodes, i, env = env_of(i)] {
+                nodes[static_cast<std::size_t>(i)] = std::make_unique<node>(env);
+            });
+        }
+        for (auto& t : starting) {
+            t.join();
+        }
+    }
+    const auto served = [&](std::size_t i) {
+        // A replica serves once it has heard its group's configuration.
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        double n = 0;
+        do {
+            n = nodes[i]->metric("topic_groups_served");
+            if (n == 2) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } while (std::chrono::steady_clock::now() < end);
+        return n;
+    };
+    for (std::size_t i = 0; i < 3; ++i) {
+        BOOST_TEST(served(i) == 2, "node " << i + 1);
+    }
+    BOOST_TEST(nodes[3]->metric("topic_groups_served") == 0);
+
+    // Six topics: every group gets some, so every node writes some to a
+    // group it holds no replica of.
+    subscriber hook;
+    std::vector<std::string> arns;
+    for (int t = 0; t < 6; ++t) {
+        const auto via = static_cast<std::size_t>(t % 3);
+        auto r = nodes[via]->call_until_ok("CreateTopic", {{"Name", "apart-" + std::to_string(t)}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        arns.push_back(element(r.body(), "TopicArn"));
+        r = nodes[via]->call_until_ok(
+            "Subscribe",
+            {{"TopicArn", arns.back()}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    const auto confirmations = hook.wait(6);
+    BOOST_TEST_REQUIRE(confirmations.size() == 6U);
+    for (std::size_t i = 0; i < confirmations.size(); ++i) {
+        const auto r =
+            nodes[i % 3]->open(std::string(confirmations[i].at("SubscribeURL").as_string()));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    // Every node lists every topic, whichever groups it holds.
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto list = nodes[i]->call_until_ok("ListTopics");
+        std::size_t listed = 0;
+        for (auto at = list.body().find("<TopicArn>"); at != std::string::npos;
+             at = list.body().find("<TopicArn>", at + 1)) {
+            ++listed;
+        }
+        BOOST_TEST(listed == 6U, "node " << i + 1);
+    }
+
+    std::vector<std::string> sent;
+    const auto publish_all = [&](std::size_t via, const std::string& tag) {
+        for (const auto& arn : arns) {
+            const auto message = tag + " " + arn.substr(arn.rfind(':') + 1);
+            const auto r =
+                nodes[via]->call_until_ok("Publish", {{"TopicArn", arn}, {"Message", message}});
+            BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+            sent.push_back(message);
+        }
+    };
+    const auto delivered_once = [&] {
+        const auto got = hook.wait(sent.size() + 6);
+        std::vector<std::string> messages;
+        for (const auto& m : got) {
+            if (m.at("Type").as_string() == "Notification") {
+                messages.emplace_back(m.at("Message").as_string());
+            }
+        }
+        auto expected = sent;
+        std::sort(messages.begin(), messages.end());
+        std::sort(expected.begin(), expected.end());
+        BOOST_TEST(messages == expected, boost::test_tools::per_element());
+    };
+    publish_all(0, "before");
+    delivered_once();
+
+    const auto status_of = [&](std::size_t i) {
+        const auto r = nodes[i]->membership(ms::k_status_path);
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        const auto st = ms::parse_status(r.body());
+        BOOST_TEST_REQUIRE(static_cast<bool>(st), st.error);
+        return *st;
+    };
+    // Node 1 held groups 0 and 2; each takes node 4, which holds neither.
+    auto r =
+        nodes[1]->membership(ms::k_evacuate_path, R"({"node":"1","targets":["4"],"replicas":2})");
+    BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (int n = 0;; ++n) {
+        publish_all(1 + static_cast<std::size_t>(n % 3), "moving " + std::to_string(n));
+        bool done = true;
+        std::set<std::uint32_t> held;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto st = status_of(i);
+            BOOST_TEST(st.groups_apart);
+            done = done && st.done;
+            if (i != 0) {
+                held.insert(st.groups_held.begin(), st.groups_held.end());
+            }
+        }
+        if (done && held.size() == 3U) {
+            break;
+        }
+        BOOST_TEST_REQUIRE((std::chrono::steady_clock::now() < end), "the move did not finish");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    BOOST_TEST(served(3) == 2);
+    BOOST_TEST_REQUIRE(nodes[0]->membership(ms::k_release_path).result_int() == 200U);
+    nodes[0].reset();
+    publish_all(3, "after");
+    delivered_once();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_TEST(hook.wait(sent.size() + 6).size() == sent.size() + 6);
 }
 
 BOOST_AUTO_TEST_CASE(a_cluster_refuses_settings_that_would_split_it) {
