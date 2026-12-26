@@ -377,6 +377,11 @@ struct delivery_config {
 
 // ---- building requests ----------------------------------------------------
 
+/// Whether an SQS queue ARN names a FIFO queue (its name ends `.fifo`).
+[[nodiscard]] inline auto sqs_fifo_queue(std::string_view queue_arn) noexcept -> bool {
+    return queue_arn.ends_with(".fifo");
+}
+
 namespace delivery_detail {
 
 [[nodiscard]] inline auto attribute(const string_map& m, std::string_view key) -> std::string_view {
@@ -429,7 +434,9 @@ inline constexpr std::string_view k_default_email_subject = "AWS Notification Me
         } else {
             d._body = notification_body(f);
         }
-        if (t._fifo) {
+        // A FIFO topic's standard queue gets neither id: SQS refuses a
+        // deduplication id on a standard queue.
+        if (t._fifo && sqs_fifo_queue(s._endpoint)) {
             d._group_id = sm._group_id;
             d._dedup_id = sm._dedup_id;
         }
@@ -479,12 +486,11 @@ inline constexpr std::string_view k_default_email_subject = "AWS Notification Me
     }
     if (s._protocol == "sqs") {
         sqs_delivery d{._queue_arn = s._endpoint, ._body = confirmation_body(f)};
-        if (t._fifo) {
+        if (t._fifo && sqs_fifo_queue(s._endpoint)) {
             // A FIFO queue refuses a message without a group (SQS's
             // MissingParameter), so the confirmation of a FIFO topic's
-            // subscription, which only reaches a FIFO queue, carries one:
-            // its own message id, so it holds back no real group, and the
-            // same id deduplicates it.
+            // subscription to one carries one: its own message id, so it
+            // holds back no real group, and the same id deduplicates it.
             d._group_id = f._message_id;
             d._dedup_id = f._message_id;
         }
@@ -1129,8 +1135,10 @@ private:
         if (const auto* q = std::get_if<sqs_delivery>(&req)) {
             d._body = q->_body;
             d._attributes = q->_attributes;
-            d._group_id = q->_group_id;
-            d._dedup_id = q->_dedup_id;
+            if (sqs_fifo_queue(dlq)) {
+                d._group_id = q->_group_id;
+                d._dedup_id = q->_dedup_id;
+            }
         } else if (const auto* h = std::get_if<http_delivery>(&req)) {
             d._body = h->_body;
         } else {

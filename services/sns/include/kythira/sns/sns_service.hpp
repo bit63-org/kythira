@@ -223,6 +223,51 @@ inline constexpr std::string_view k_default_effective_delivery_policy =
 
 namespace service_detail {
 
+/// A topic's DeliveryPolicy as GetTopicAttributes shows it: as set, with
+/// `http.disableSubscriptionOverrides` false when the policy leaves it out,
+/// as SNS adds it. A value that is no JSON object is shown as stored.
+[[nodiscard]] inline auto shown_delivery_policy(std::string_view stored) -> std::string {
+    boost::system::error_code ec;
+    auto doc = boost::json::parse(stored, ec);
+    if (ec || !doc.is_object()) {
+        return std::string(stored);
+    }
+    if (auto* http = doc.as_object().if_contains("http"); http != nullptr && http->is_object()) {
+        http->as_object().emplace("disableSubscriptionOverrides", false);
+    }
+    return boost::json::serialize(doc);
+}
+
+/// A topic's EffectiveDeliveryPolicy: its DeliveryPolicy with every HTTP
+/// setting it leaves out taken from the default, as SNS fills it in (the
+/// retry policy's backoff and delay counts, the request policy's content
+/// type), or the default policy when none is set.
+[[nodiscard]] inline auto effective_delivery_policy(std::string_view stored) -> std::string {
+    boost::system::error_code ec;
+    auto doc = boost::json::parse(stored, ec);
+    auto defaults = boost::json::parse(k_default_effective_delivery_policy);
+    if (ec || !doc.is_object()) {
+        return std::string(stored);
+    }
+    auto* http = doc.as_object().if_contains("http");
+    if (http == nullptr || !http->is_object()) {
+        return boost::json::serialize(doc);
+    }
+    const auto& want = defaults.as_object().at("http").as_object();
+    auto& have = http->as_object();
+    for (const auto& [key, value] : want) {
+        auto* mine = have.if_contains(key);
+        if (mine == nullptr) {
+            have.emplace(key, value);
+        } else if (mine->is_object() && value.is_object()) {
+            for (const auto& [k, v] : value.as_object()) {
+                mine->as_object().emplace(k, v);
+            }
+        }
+    }
+    return boost::json::serialize(doc);
+}
+
 /// Where a topic attribute may be set.
 enum class attr_scope : std::uint8_t {
     any,        ///< CreateTopic and SetTopicAttributes, either kind of topic
@@ -404,6 +449,21 @@ inline constexpr std::string_view k_tracing_config = "TracingConfig";
 
 /// The subscription id inside a suffix `subscription_suffix` made, with the
 /// topic id's low 32 bits; nullopt for anything else.
+/// Whether `s` has a UUID's shape: 8-4-4-4-12 hex digits.
+[[nodiscard]] inline auto uuid_shaped(std::string_view s) noexcept -> bool {
+    if (s.size() != 36) {
+        return false;
+    }
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (dash ? c != '-' : std::isxdigit(c) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] inline auto parse_subscription_suffix(std::string_view suffix)
     -> std::optional<std::pair<std::uint32_t, std::uint64_t>> {
     if (suffix.size() != 36 || suffix.substr(8, 16) != "-0000-4000-8000-") {
@@ -652,6 +712,12 @@ public:
                 fifo = v == "true";
                 continue;
             }
+            if (k == "ContentBasedDeduplication" && v == "false") {
+                // The default, as GetTopicAttributes reports it: SNS takes a
+                // CreateTopic that names it and one that leaves it out as
+                // the same topic, so it is not kept.
+                continue;
+            }
             stored.insert_or_assign(k, v);
         }
         if (!fifo) {
@@ -735,10 +801,15 @@ public:
         out.insert_or_assign("Owner", t->_account);
         out.insert_or_assign("Policy", effective_policy(*t, ctx._topic_arn));
         out.try_emplace("DisplayName", "");
-        out.insert_or_assign("EffectiveDeliveryPolicy",
-                             t->_attributes.contains("DeliveryPolicy")
-                                 ? t->_attributes.at("DeliveryPolicy")
-                                 : std::string(k_default_effective_delivery_policy));
+        if (const auto dp = t->_attributes.find("DeliveryPolicy"); dp != t->_attributes.end()) {
+            out.insert_or_assign("DeliveryPolicy",
+                                 service_detail::shown_delivery_policy(dp->second));
+        }
+        out.insert_or_assign(
+            "EffectiveDeliveryPolicy",
+            (t->_attributes.contains("DeliveryPolicy")
+                 ? service_detail::effective_delivery_policy(t->_attributes.at("DeliveryPolicy"))
+                 : std::string(k_default_effective_delivery_policy)));
         std::size_t confirmed = 0;
         std::size_t pending = 0;
         for (const auto& s : _store.subscriptions_of(t->_id)) {
@@ -763,12 +834,24 @@ public:
         }
         const auto value = std::string(in.get("AttributeValue").value_or(""));
         const auto* rule = service_detail::find_attr(*name);
-        if (rule == nullptr || rule->_scope == service_detail::attr_scope::create) {
+        if (rule == nullptr ||
+            (rule->_scope == service_detail::attr_scope::create && *name != "FifoTopic")) {
             return invalid_parameter("AttributeName");
         }
         auto t = topic_of(ctx);
         if (!t.has_value()) {
             return t.error();
+        }
+        if (*name == "FifoTopic") {
+            // As on SNS: a standard topic has no such attribute, and a FIFO
+            // topic takes "true" and changes nothing.
+            if (!t->_fifo) {
+                return invalid_parameter("AttributeName");
+            }
+            if (value == "true") {
+                return std::string{};
+            }
+            return invalid_parameter("FifoTopic: Modifying topic type is not supported");
         }
         if (rule->_scope == service_detail::attr_scope::fifo_only && !t->_fifo) {
             return invalid_parameter("AttributeName",
@@ -959,6 +1042,10 @@ public:
         if (auto bad = check_filter_policy(*t, stored, 0)) {
             return *bad;
         }
+        // Who subscribed, as GetSubscriptionAttributes reports it.
+        if (!ctx._principal.arn.empty()) {
+            stored.insert_or_assign("SubscriptionPrincipal", ctx._principal.arn);
+        }
         const auto& caller = ctx._principal.account;
         if (const auto limit = limits(ctx).subscriptions_per_topic(t->_fifo); limit != 0) {
             if (_store.subscriptions_of(t->_id).size() >= limit) {
@@ -1127,8 +1214,18 @@ public:
             out.insert_or_assign("EffectiveDeliveryPolicy",
                                  own != sub->_attributes.end() ? own->second
                                  : topic != t->_attributes.end()
-                                     ? topic->second
+                                     ? (t->_attributes.contains("DeliveryPolicy")
+                                            ? service_detail::effective_delivery_policy(
+                                                  t->_attributes.at("DeliveryPolicy"))
+                                            : std::string(k_default_effective_delivery_policy))
                                      : std::string(k_default_effective_delivery_policy));
+        }
+        // SNS reports the scope only with a filter policy, and then
+        // MessageAttributes unless another was set.
+        if (out.contains("FilterPolicy")) {
+            out.try_emplace("FilterPolicyScope", "MessageAttributes");
+        } else {
+            out.erase("FilterPolicyScope");
         }
         aws_query::xml_writer w;
         write_map(w, "Attributes", out);
@@ -1318,7 +1415,9 @@ public:
     }
 
     /// PublishBatch: up to ten entries in one command. An entry that fails
-    /// validation is reported under `Failed` and the rest are published;
+    /// validation is reported under `Failed` and the rest are published
+    /// (but a numeric attribute that is no number, or a FIFO entry without
+    /// a group, fails the whole call, as on SNS);
     /// the whole batch's messages together may not exceed one message's
     /// limit, as on SNS.
     auto publish_batch(call_context& ctx, const params& in) -> query_result<std::string> {
@@ -1345,8 +1444,12 @@ public:
         for (const auto& entry : *entries) {
             const auto id = std::string(entry.get("Id").value_or(""));
             std::size_t bytes = 0;
-            auto e = prepare_entry(ctx, *t, entry, now, bytes);
+            bool whole = false;
+            auto e = prepare_entry(ctx, *t, entry, now, bytes, &whole);
             total += bytes;
+            if (!e.has_value() && whole) {
+                return e.error();
+            }
             if (!e.has_value()) {
                 failed.push_back({id, e.error()});
                 continue;
@@ -1578,10 +1681,13 @@ private:
         if (!here(ctx)) {
             return subscription_not_found();
         }
-        const auto parsed =
-            service_detail::parse_subscription_suffix(arn->substr(arn->rfind(':') + 1));
+        const auto suffix = arn->substr(arn->rfind(':') + 1);
+        const auto parsed = service_detail::parse_subscription_suffix(suffix);
         if (!parsed) {
-            return invalid_parameter("SubscriptionArn");
+            // A well-formed id this node never made names no subscription,
+            // as on SNS; anything else is no subscription ARN.
+            return service_detail::uuid_shaped(suffix) ? subscription_not_found()
+                                                       : invalid_parameter("SubscriptionArn");
         }
         const auto t = _store.find_topic(ctx._topic->_account, ctx._topic->_name);
         auto sub = _store.find_subscription(parsed->second);
@@ -1600,9 +1706,9 @@ private:
             if (protocol != "sqs") {
                 return invalid_parameter("Invalid protocol type: " + std::string(protocol));
             }
-            if (!service_detail::ends_with(endpoint, ".fifo")) {
-                return invalid_parameter("Endpoint", "Please use FIFO SQS queue");
-            }
+            // A standard queue may take a FIFO topic's messages too (SNS
+            // has allowed it since 2023); it gets them without a group or
+            // a deduplication id (`sns_delivery.hpp`).
         }
         if (endpoint.empty()) {
             return invalid_parameter("Endpoint");
@@ -1750,8 +1856,13 @@ private:
     /// Validates one Publish or PublishBatch entry as SNS does and builds it
     /// for the publish command; `bytes` gets the message's size as SNS
     /// counts it (the body, and each attribute's name, type and value).
+    ///
+    /// `fails_batch`, when given, is set for an error SNS answers for the
+    /// whole PublishBatch rather than for the entry: a numeric attribute
+    /// that is no number, or a FIFO entry without a group.
     [[nodiscard]] auto prepare_entry(const call_context& ctx, const topic_record& t,
-                                     const params& in, std::int64_t now, std::size_t& bytes) const
+                                     const params& in, std::int64_t now, std::size_t& bytes,
+                                     bool* fails_batch = nullptr) const
         -> query_result<publish_entry> {
         const auto message = in.get("Message");
         if (!message || message->empty()) {
@@ -1808,6 +1919,11 @@ private:
             }
             if (a._data_type.starts_with("Number") &&
                 !service_detail::valid_number(*a._string_value)) {
+                if (fails_batch != nullptr) {
+                    *fails_batch = true;
+                    return invalid_parameter_value("Could not cast message attribute '" + name +
+                                                   "' value to number.");
+                }
                 return invalid_parameter_value("The message attribute '" + name +
                                                "' has an invalid numeric value.");
             }
@@ -1823,6 +1939,9 @@ private:
         const auto dedup = in.get("MessageDeduplicationId");
         if (t._fifo) {
             if (!group) {
+                if (fails_batch != nullptr) {
+                    *fails_batch = true;
+                }
                 return invalid_parameter(
                     "The MessageGroupId parameter is required for FIFO "
                     "topics");
