@@ -92,6 +92,21 @@ class CompareTest(unittest.TestCase):
         failures, _ = d.compare(a, b)
         self.assertEqual(len(failures), 2)
 
+    def test_a_call_iam_refused_the_recorder_is_not_compared(self):
+        refused = {"error": "AuthorizationError", "status": 403,
+                   "message": "User: x is not authorized to perform: SNS:CreateTopic on "
+                              "resource: y because no identity-based policy allows it"}
+        a = [self.step(refused, "create_topic")]
+        b = [self.step({"error": "InvalidParameter", "status": 400, "message": ""}, "create_topic")]
+        failures, notes = d.compare(a, b)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(notes), 1)
+        # A refusal SNS itself makes (a topic policy) still compares.
+        a = [self.step({"error": "AuthorizationError", "status": 403, "message": "denied"},
+                       "create_topic")]
+        failures, _ = d.compare(a, b)
+        self.assertEqual(len(failures), 2)
+
     def test_batch_entries_compare_as_sets(self):
         a = [self.step({"Successful": [{"Id": "e1"}, {"Id": "e0"}]}, "publish_batch")]
         b = [self.step({"Successful": [{"Id": "e0"}, {"Id": "e1"}]}, "publish_batch")]

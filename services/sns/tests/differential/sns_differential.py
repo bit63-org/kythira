@@ -513,6 +513,15 @@ def allowed_path(path, pattern):
     return re.sub(r"\[\d+\]", "[*]", path) == pattern
 
 
+def recorder_refused(response):
+    """Whether IAM refused the recording's credentials the call: an
+    AuthorizationError naming an identity or boundary policy, which SNS
+    raises for the caller's permissions, not for the request."""
+    return (response.get("error") == "AuthorizationError"
+            and ("identity-based policy" in response.get("message", "")
+                 or "permissions boundary" in response.get("message", "")))
+
+
 def compare(recorded, got, allow=(), strict_messages=False):
     """(failures, notes) comparing two step lists."""
     failures, notes = [], []
@@ -522,6 +531,11 @@ def compare(recorded, got, allow=(), strict_messages=False):
             failures.append("%s: requests diverge (recorded %s, got %s %s); stopping" % (
                 where, json.dumps(a["request"])[:200], b["op"], json.dumps(b["request"])[:200]))
             return failures, notes
+        if recorder_refused(a["response"]):
+            # The recording's own credentials were refused (the CI role
+            # may only touch its own names): this says nothing about SNS.
+            notes.append("%s: refused to the recording's credentials; not compared" % where)
+            continue
         for path, x, y in diff(a["response"], b["response"]):
             line = "%s: %s recorded %s, got %s" % (where, path, json.dumps(x)[:160], json.dumps(y)[:160])
             if any(x_["op"] == a["op"] and allowed_path(path, x_["path"]) for x_ in allow):
