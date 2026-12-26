@@ -414,8 +414,12 @@ The Kythira SQS key needs `sqs:SendMessage` on the subscribed queues.
 Secrets are read from files, never from the environment.
 
 `SNS_DELIVERY_IDLE_MS` (200) is how long the delivery thread waits after a
-pass that did nothing. A publish wakes it at once, so this bounds only how
-soon retries and lease renewals are looked at.
+pass that did nothing. On an in-memory node a publish wakes it at once, so
+there it bounds only how soon retries and lease renewals are looked at. A
+durable node's worker is not woken by publishes (the publish may have been
+taken by another node), so there it is also how long an unloaded cluster
+can take to start a delivery: half of it on average
+([measurements.md](measurements.md)).
 
 ## Encryption at rest (SSE)
 
