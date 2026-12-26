@@ -61,8 +61,15 @@ using peer_call = std::function<std::optional<peer_answer>(
 class remote_topic_store final : public topic_store, public delivery_state {
 public:
     /// @throws std::invalid_argument without a data node or a transport.
-    remote_topic_store(std::vector<std::string> data_endpoints, peer_call call)
-        : _endpoints(std::move(data_endpoints)), _call(std::move(call)) {
+    /// `group` of `groups` is the topic group this store reads
+    /// (`sns_topic_groups.hpp`); 0 groups, an unrouted store, reads as
+    /// callers did before there were several.
+    remote_topic_store(std::vector<std::string> data_endpoints, peer_call call,
+                       std::uint32_t group = 0, std::uint32_t groups = 0)
+        : _endpoints(std::move(data_endpoints)),
+          _call(std::move(call)),
+          _group(group),
+          _groups(groups) {
         if (_endpoints.empty() || !_call) {
             throw std::invalid_argument("remote_topic_store: no data node, or no transport");
         }
@@ -303,6 +310,8 @@ public:
 private:
     std::vector<std::string> _endpoints;
     peer_call _call;
+    std::uint32_t _group = 0;
+    std::uint32_t _groups = 0;
     std::atomic<std::size_t> _leader{0};
     mutable std::atomic<std::size_t> _reader{0};
     std::atomic<std::uint64_t> _index{0};
@@ -324,6 +333,8 @@ private:
     template<typename R, typename Decode>
     [[nodiscard]] auto ask(data_read q, R fallback, Decode decode) const -> R {
         q._min_index = _index.load(std::memory_order_relaxed);
+        q._group = _group;
+        q._groups = _groups;
         const auto bytes = encode_read(q);
         const std::string body(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         const auto n = _endpoints.size();

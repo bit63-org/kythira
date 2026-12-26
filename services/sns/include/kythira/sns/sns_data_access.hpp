@@ -97,6 +97,12 @@ struct data_read {
     std::uint64_t _from = 0;
     std::uint64_t _limit = 0;
     std::int64_t _timestamp_ms = 0;
+    /// The topic group asked, and how many groups the caller routes over
+    /// (`sns_topic_groups.hpp`): a data node refuses a read routed over
+    /// another count, which would look in the wrong groups. A read with no
+    /// count (an older caller) asks group 0 of one.
+    std::uint32_t _group = 0;
+    std::uint32_t _groups = 0;
 
     friend auto operator==(const data_read&, const data_read&) -> bool = default;
 };
@@ -196,6 +202,9 @@ template<typename Get>
     codec::writer w;
     w.u8(static_cast<std::uint8_t>(q._kind)).u64(q._min_index).str(q._account).str(q._name);
     w.u64(q._id).u32(q._partition).u32(q._bucket).u64(q._from).u64(q._limit).i64(q._timestamp_ms);
+    if (q._groups != 0) {
+        w.u32(q._group).u32(q._groups);
+    }
     return w.take();
 }
 
@@ -217,6 +226,13 @@ template<typename Get>
     q._from = r.u64();
     q._limit = r.u64();
     q._timestamp_ms = r.i64();
+    if (r.remaining() > 0) {
+        q._group = r.u32();
+        q._groups = r.u32();
+        if (q._groups == 0 || q._group >= q._groups) {
+            throw sns_codec_error("sns data read: group outside the count");
+        }
+    }
     r.expect_end("data read");
     return q;
 }

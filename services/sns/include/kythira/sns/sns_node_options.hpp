@@ -34,6 +34,7 @@
 /// | `SNS_DELIVERY_IDLE_MS` | 200 | how long the delivery thread waits after a pass that delivered nothing |
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
 /// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,segments,delivery` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica, `segments` holds publish logs (its own, or other data nodes' volumes), `delivery` runs delivery workers and holds the delivery credentials (`doc/configuration.md`) |
+/// | `SNS_TOPIC_GROUPS` | 1 | how many Raft groups topics spread over (1 to 64), the same on every node; fixed when the data nodes form the cluster |
 /// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end or delivery node without the `data` role |
 /// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
 /// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
@@ -199,6 +200,8 @@ struct sns_node_options {
     /// volumes of data nodes without `segments`.
     std::vector<segment_node_info> _segment_nodes;
     std::vector<std::string> _data_endpoints;
+    /// `SNS_TOPIC_GROUPS`: the topic groups (`sns_topic_groups.hpp`).
+    std::uint32_t _topic_groups = 1;
     std::vector<std::string> _front_end_endpoints;
     std::vector<std::string> _delivery_endpoints;
     std::uint64_t _membership_interval_ms = 5000;
@@ -594,6 +597,13 @@ template<typename Get>
         o._signing_key_rotate_days = *n;
     }
     o._http_ca = get_or("SNS_HTTP_CA", "");
+    if (const auto v = get("SNS_TOPIC_GROUPS")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n == 0 || *n > 64) {
+            return std::string("SNS_TOPIC_GROUPS must be from 1 to 64");
+        }
+        o._topic_groups = static_cast<std::uint32_t>(*n);
+    }
 
     o._sqs_endpoint = get_or("SNS_SQS_ENDPOINT", "");
     if (!o._sqs_endpoint.empty() && !is_base_url(o._sqs_endpoint)) {

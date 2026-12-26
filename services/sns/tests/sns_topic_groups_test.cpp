@@ -12,6 +12,7 @@
 #define BOOST_TEST_MODULE sns_topic_groups_test
 #include <boost/test/unit_test.hpp>
 
+#include <kythira/sns/sns_data_access.hpp>
 #include <kythira/sns/sns_delivery.hpp>
 #include <kythira/sns/sns_topic_groups.hpp>
 
@@ -283,6 +284,40 @@ BOOST_AUTO_TEST_CASE(names_spread_and_the_hash_is_fixed) {
         }
     }
     BOOST_TEST(differ > 10);
+}
+
+BOOST_AUTO_TEST_CASE(group_keys_tile_the_key_space) {
+    BOOST_TEST(sns::topic_group_key(0, 1) == "sns");
+    const auto whole = sns::topic_group_range_of(0, 1);
+    BOOST_TEST(!whole._start.has_value());
+    BOOST_TEST(!whole._end.has_value());
+    constexpr std::uint32_t n = 12;
+    for (std::uint32_t g = 0; g < n; ++g) {
+        const auto key = sns::topic_group_key(g, n);
+        const auto r = sns::topic_group_range_of(g, n);
+        BOOST_TEST((!r._start || *r._start <= key));
+        BOOST_TEST((!r._end || key < *r._end));
+        if (g + 1 < n) {
+            BOOST_TEST(*r._end == *sns::topic_group_range_of(g + 1, n)._start);
+        }
+    }
+    BOOST_TEST(!sns::topic_group_range_of(0, n)._start.has_value());
+    BOOST_TEST(!sns::topic_group_range_of(n - 1, n)._end.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(a_read_names_its_group_and_an_older_one_reads_group_zero) {
+    sns::data_read q{._kind = sns::data_read::kind::find_topic};
+    q._account = "a";
+    q._name = "b";
+    const auto plain = sns::decode_read(sns::encode_read(q));
+    BOOST_TEST(plain._groups == 0U);
+    BOOST_TEST(plain._group == 0U);
+    q._group = 2;
+    q._groups = 3;
+    BOOST_TEST((sns::decode_read(sns::encode_read(q)) == q));
+    q._group = 3;
+    BOOST_CHECK_THROW(static_cast<void>(sns::decode_read(sns::encode_read(q))),
+                      sns::sns_codec_error);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

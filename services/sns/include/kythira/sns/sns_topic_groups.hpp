@@ -60,6 +60,39 @@ inline constexpr std::uint32_t k_max_topic_groups = 64;
 /// signing keys live here.
 inline constexpr std::uint32_t k_home_topic_group = 0;
 
+/// The key a group's Raft commands route by, inside its range. One group
+/// keeps the single-group key `sns` over the whole key space, as every
+/// cluster formed before there were several; with more, group `g` owns
+/// `[g/<gg>, g/<gg+1>)`, the first from the start and the last to the
+/// end, so the ranges tile the key space.
+[[nodiscard]] inline auto topic_group_key(std::uint32_t g, std::uint32_t count) -> std::string {
+    if (count <= 1) {
+        return "sns";
+    }
+    std::string k = "g/";
+    k += static_cast<char>('0' + (g / 10));
+    k += static_cast<char>('0' + (g % 10));
+    return k;
+}
+
+struct topic_group_range {
+    std::optional<std::string> _start{};
+    std::optional<std::string> _end{};
+};
+
+/// Group `g`'s key range among `count`.
+[[nodiscard]] inline auto topic_group_range_of(std::uint32_t g, std::uint32_t count)
+    -> topic_group_range {
+    topic_group_range r;
+    if (g > 0) {
+        r._start = topic_group_key(g, count);
+    }
+    if (g + 1 < count) {
+        r._end = topic_group_key(g + 1, count);
+    }
+    return r;
+}
+
 /// Where topics go among `count` groups.
 class topic_groups {
 public:

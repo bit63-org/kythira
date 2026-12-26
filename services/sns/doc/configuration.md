@@ -24,7 +24,7 @@ aws --endpoint-url http://127.0.0.1:9911 sns create-topic --name orders
 With `KYTHIRA_NODE_DATA_DIR` set (builds with the durable module), the node
 runs the SNS service module (`cmd/sns_node/sns_module.hpp`, module number
 10) alone, as `kythira_node` runs it with `KYTHIRA_SERVICES=sns`. The topic
-state machine is one Raft group on `multi_raft` over the node's Raft
+state machine is `SNS_TOPIC_GROUPS` Raft groups on `multi_raft` over the node's Raft
 transport, its publish log is a record segment store in the data directory,
 and a publish is answered once its entry has committed. Every setting on
 this page applies in both modes; the layers below need the durable one.
@@ -35,7 +35,7 @@ The node's own settings are core's: `KYTHIRA_NODE_ID`,
 `KYTHIRA_NODE_PEERS`, `KYTHIRA_NODE_RAFT_BIND`, `KYTHIRA_NODE_RAFT_PORT`,
 `KYTHIRA_NODE_TLS_CERT`, `_TLS_KEY`, `_TLS_CA` and
 `KYTHIRA_NODE_INSECURE_PLAINTEXT`. Every node of `KYTHIRA_NODE_PEERS` is a
-voter of the one SNS group, unless `SNS_DATA_VOTERS` names fewer (see
+voter of every SNS topic group, unless `SNS_DATA_VOTERS` names fewer (see
 [Moving the data role](#moving-the-data-role)). The SNS listener takes the node's certificate,
 key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 `SNS_ALLOW_PLAINTEXT` are unset. SNS adds:
@@ -46,7 +46,8 @@ key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 | `SNS_PEER_ENDPOINTS` | every peer's host on this node's SNS port | `id=scheme://host:port` of each node's SNS listener, comma-separated. Set it when nodes listen on different ports (one host, tests); required when `SNS_LISTEN` picks its port (0). |
 | `SNS_PEER_CA` | `KYTHIRA_NODE_TLS_CA` | The CA a call to another node checks it against. Required for TLS peers. |
 | `SNS_PROPOSE_TIMEOUT_MS` | 5000 | How long a write waits to commit before the client gets a retryable error. |
-| `SNS_DATA_VOTERS` | every peer | The ids, comma-separated, of the data nodes that form the group. Any other data node of `KYTHIRA_NODE_PEERS` joins only when an evacuation adds it. |
+| `SNS_DATA_VOTERS` | every peer | The ids, comma-separated, of the data nodes that form the groups. Any other data node of `KYTHIRA_NODE_PEERS` joins only when an evacuation adds it. |
+| `SNS_TOPIC_GROUPS` | `1` | How many Raft groups the topics spread over, 1 to 64. Every node of the cluster takes the same count; it is fixed when the cluster forms, and a data node started with another refuses to start. See [layers.md](layers.md#the-data-layer). |
 
 Every node signs with the same key: a notification delivered by one node
 names a `SigningCertURL` that any node must be able to serve. With
