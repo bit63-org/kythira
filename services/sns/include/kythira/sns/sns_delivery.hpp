@@ -478,7 +478,17 @@ inline constexpr std::string_view k_default_email_subject = "AWS Notification Me
         f._signature = cfg._sign_confirmation(t, f);
     }
     if (s._protocol == "sqs") {
-        return sqs_delivery{._queue_arn = s._endpoint, ._body = confirmation_body(f)};
+        sqs_delivery d{._queue_arn = s._endpoint, ._body = confirmation_body(f)};
+        if (t._fifo) {
+            // A FIFO queue refuses a message without a group (SQS's
+            // MissingParameter), so the confirmation of a FIFO topic's
+            // subscription, which only reaches a FIFO queue, carries one:
+            // its own message id, so it holds back no real group, and the
+            // same id deduplicates it.
+            d._group_id = f._message_id;
+            d._dedup_id = f._message_id;
+        }
+        return d;
     }
     if (s._protocol == "email" || s._protocol == "email-json") {
         email_delivery e;

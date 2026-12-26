@@ -364,6 +364,7 @@ BOOST_FIXTURE_TEST_CASE(real_sqs_accounts_go_to_the_aws_target, fixture) {
     const auto doc = json(aws.front()._body);
     BOOST_TEST(doc.at("Type").as_string() == "SubscriptionConfirmation");
     BOOST_TEST(doc.at("Token").as_string() == s._token);
+    BOOST_TEST(aws.front()._group_id.empty());
     BOOST_TEST(call("ConfirmSubscription",
                     {{"TopicArn", arn}, {"Token", std::string(doc.at("Token").as_string())}})
                    ._status == 200U);
@@ -373,6 +374,29 @@ BOOST_FIXTURE_TEST_CASE(real_sqs_accounts_go_to_the_aws_target, fixture) {
     BOOST_TEST(w.run_once()._delivered == 1U);
     BOOST_TEST(aws.size() == 2U);
     BOOST_TEST(rec._seen.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(another_accounts_fifo_queue_gets_a_grouped_confirmation, fixture) {
+    // Real SQS refuses a FIFO send without MessageGroupId, which lost the
+    // first real-cloud run's FIFO confirmations.
+    const auto arn = create("orders.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                                            {"Attributes.entry.1.value", "true"}});
+    subscribe(arn, "sqs", "arn:aws:sqs:us-east-1:999988887777:remote.fifo");
+    BOOST_REQUIRE_EQUAL(confirmations.size(), 1U);
+    std::vector<sns::sqs_delivery> aws;
+    targets._aws_sqs = [&aws](const sns::sqs_delivery& d) {
+        aws.push_back(d);
+        return sns::delivery_result::ok();
+    };
+    targets._aws_sqs_accounts = {"999988887777"};
+    const auto& [t, s] = confirmations.front();
+    BOOST_TEST((sns::send_confirmation(targets, config(), t, s)._outcome ==
+                sns::delivery_outcome::delivered));
+    BOOST_REQUIRE_EQUAL(aws.size(), 1U);
+    const auto doc = json(aws.front()._body);
+    BOOST_TEST(doc.at("Type").as_string() == "SubscriptionConfirmation");
+    BOOST_TEST(aws.front()._group_id == std::string(doc.at("MessageId").as_string()));
+    BOOST_TEST(aws.front()._dedup_id == aws.front()._group_id);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
