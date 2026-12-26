@@ -511,6 +511,37 @@ struct boot_config {
     bool serve_discovery = true;
 };
 
+/// A boot node's own image (`discovery` or `wipe`) as its setting names
+/// it: the image's SHA-256 as 64 hex digits, the name of `<digest>.efi`
+/// in the image directory, optionally followed by a space and the
+/// `<bucket>/<key>` an S3-backed image store fetches it from.
+[[nodiscard]] inline auto parse_boot_image_setting(std::string_view name, std::string_view text)
+    -> tpm2::decoded<boot_image_ref> {
+    using result = tpm2::decoded<boot_image_ref>;
+    const auto space = text.find(' ');
+    const auto hex = text.substr(0, space);
+    auto digest = hex.size() == 64 ? api_detail::unhex(hex) : std::nullopt;
+    if (!digest) {
+        return result::fail("the image's SHA-256 is not 64 hex digits");
+    }
+    boot_image_ref ref{.image_id = 0,
+                       .name = std::string(name),
+                       .s3_bucket = {},
+                       .s3_key = {},
+                       .digest = std::move(*digest)};
+    if (space != std::string_view::npos) {
+        const auto where = text.substr(space + 1);
+        const auto slash = where.find('/');
+        if (slash == 0 || slash == std::string_view::npos || slash + 1 == where.size() ||
+            where.find(' ') != std::string_view::npos) {
+            return result::fail("the image's S3 location is not <bucket>/<key>");
+        }
+        ref.s3_bucket = std::string(where.substr(0, slash));
+        ref.s3_key = std::string(where.substr(slash + 1));
+    }
+    return ref;
+}
+
 [[nodiscard]] inline auto image_path(const bytes& digest) -> std::string {
     return "/v1/images/" + api_detail::hex(digest) + ".efi";
 }

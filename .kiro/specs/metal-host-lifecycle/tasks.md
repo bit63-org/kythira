@@ -504,6 +504,10 @@ is one PR unless noted.
   - OVMF with Secure Boot, `swtpm`, bridge in a network namespace,
     dnsmasq-backed boot node: discover, register, provision, enroll,
     drain, wipe and retire a storage host and a diskless host
+  - [x] 15a-1. The boot node's own images: `KYTHIRA_METAL_DISCOVERY_IMAGE`
+    and `KYTHIRA_METAL_WIPE_IMAGE` name them by digest (the boot layer
+    had a slot for each and no daemon setting filled it), the wipe image
+    defaulting to the discovery image, whose init also wipes
   - A storage `vm_host` with khold and S3 service VMs (nested, emulated
     NVMe, `swtpm`): both enroll and join, survive a host reboot with no
     controller, drain, change layout and retire; `linux` khold to a

@@ -634,6 +634,20 @@ BOOST_AUTO_TEST_CASE(settings_a_member_refuses) {
     dnsmasq_no_ipxe["KYTHIRA_METAL_IPXE_BINARY"] = "/opt/ipxe/snponly.efi";
     BOOST_TEST(refused(dnsmasq_no_ipxe).empty());
 
+    // The boot node's own images are named by digest, optionally with an
+    // S3 location.
+    auto bad_image = env;
+    bad_image["KYTHIRA_METAL_DISCOVERY_IMAGE"] = "abc";
+    BOOST_TEST(refused(bad_image).find("KYTHIRA_METAL_DISCOVERY_IMAGE: the image's SHA-256") !=
+               std::string::npos);
+    bad_image["KYTHIRA_METAL_DISCOVERY_IMAGE"] = std::string(64, 'a') + " images";
+    BOOST_TEST(refused(bad_image).find("<bucket>/<key>") != std::string::npos);
+    bad_image["KYTHIRA_METAL_DISCOVERY_IMAGE"] = std::string(64, 'a') + " images/discovery.efi";
+    bad_image["KYTHIRA_METAL_WIPE_IMAGE"] = std::string(63, 'b');
+    BOOST_TEST(refused(bad_image).find("KYTHIRA_METAL_WIPE_IMAGE") != std::string::npos);
+    bad_image.erase("KYTHIRA_METAL_WIPE_IMAGE");
+    BOOST_TEST(refused(bad_image).empty());
+
     // S3 images: only beside the boot surface, signed, over HTTPS unless
     // the node runs in the clear.
     auto s3_no_surface = env;
@@ -895,6 +909,8 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     boot_env["KYTHIRA_METAL_DNSMASQ"] = fake_dnsmasq.string();
     boot_env["KYTHIRA_METAL_DNSMASQ_SUBNET"] = "127.0.0.0";
     boot_env["KYTHIRA_METAL_IPXE_BINARY"] = (dir.path / "snponly.efi").string();
+    const std::string discovery_digest(64, 'd');
+    boot_env["KYTHIRA_METAL_DISCOVERY_IMAGE"] = discovery_digest + " images/discovery.efi";
 
     auto data = std::make_unique<node>(data_env);
     auto boot = std::make_unique<node>(boot_env);
@@ -972,6 +988,10 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_drives_a_host_over_the_uplink_and_keeps_i
     // A machine no host claims is not told the host's script.
     const auto stranger = boot_get(boot_port, "/v1/boot?mac=02:00:00:00:09:09");
     BOOST_TEST(stranger.second != script.second);
+    // It is told the discovery image the boot node was given.
+    BOOST_TEST(stranger.first == 200U);
+    BOOST_TEST(stranger.second.find("/v1/images/" + discovery_digest + ".efi") != std::string::npos,
+               stranger.second);
 
     // The boot node acted once per power step, and never twice. (The host
     // is in service: no step is left for its agent to touch the fleet.)
