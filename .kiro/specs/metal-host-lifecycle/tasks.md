@@ -285,6 +285,19 @@ is one PR unless noted.
     `service_vm`), booted by Cloud Hypervisor, signed with the same keys,
     with expected measurements recorded per image
   - _Requirements: 4.4, 4.6, 17.4_
+  - [x] 7a. The init's role-image half: it reads a role image's
+    provisioning file (strictly, as discovery's), measures it into PCR
+    15 and enrolls with the machine's TPM in raw commands
+    (`host_attestation.hpp`: AK and TLS key as owner primaries,
+    ActivateCredential under the EK's PolicySecret, Quote, Certify, a
+    CSR signed by `TPM2_Sign`), writes the certificate and the keys'
+    unique values under `/run/kythira`, then runs the image's service;
+    checked against swtpm through the data layer's own enroll, renew and
+    cordon (`metal_host_attestation_swtpm`)
+  - [ ] 7b. The host image build (a node binary in the UKI, its data
+    drives, TLS from the TPM-held key) and a QEMU boot that enrolls
+  - [ ] 7c. The `service_vm` build of the same content, its PCR 13
+    recorded per image
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11

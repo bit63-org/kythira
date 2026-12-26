@@ -267,8 +267,32 @@ struct pcr_mismatch {
     return {};
 }
 
+/// TPMA_OBJECT of the TCG default EK template (EK Credential Profile,
+/// template L-1/L-2).
+inline constexpr std::uint32_t ek_template_attributes =
+    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
+    tpm2::attr::admin_with_policy | tpm2::attr::restricted | tpm2::attr::decrypt;
+/// TPMA_OBJECT `tpm2_createak` gives an attestation key.
+inline constexpr std::uint32_t ak_attributes =
+    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
+    tpm2::attr::user_with_auth | tpm2::attr::restricted | tpm2::attr::sign;
+/// TPMA_OBJECT of a TLS key: signing, unrestricted, never leaving the TPM.
+inline constexpr std::uint32_t tls_key_attributes =
+    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
+    tpm2::attr::user_with_auth | tpm2::attr::sign;
+
+/// `TPM2B_PUBLIC` of a public area.
+[[nodiscard]] inline auto tpm2b_public(const tpm2::public_area& p) -> tpm2::bytes {
+    tpm2::writer w;
+    w.tpm2b(p.marshaled);
+    return std::move(w).take();
+}
+
 namespace detail {
 
+struct x509_name_free {
+    void operator()(X509_NAME* p) const noexcept { X509_NAME_free(p); }
+};
 struct x509_req_free {
     void operator()(X509_REQ* p) const noexcept { X509_REQ_free(p); }
 };
