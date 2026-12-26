@@ -438,6 +438,21 @@ As served (task 8b-1, `enrollment_service.hpp`):
   when none is. A host moves to the region's CA by renewing once the
   region's data members issue with its key; nothing else changes.
 
+As built (task 14a-2b), the whole sequence runs in containers
+(`compose-region.yml`): a seed AZ's three data members, a region's
+three waiting as learners, and the region's boot node apart, with every
+message between the AZs on one network the scenario cuts by detaching
+the seed's members. Each AZ's members issue host certificates with their
+own CA and accept both for self-checks, so the hosts enroll with the
+seed's CA while it leads and renew onto the region's once a region
+member does. The link is cut while the hosts boot (the seed holds every
+voter), with four voters (the seed keeps its majority), with five (the
+region has it, and the seed takes no write), while the hosts renew, and
+for good once `VerifyRegionCutover` is ready; then the region provisions
+and reprovisions on its own. A simulated host a member's fleet never saw
+is taken as running when it is due to renew, since another process
+powered it.
+
 ### Admin API framing
 
 The API (Requirement 2) is Kythira's own, framed as AWS JSON 1.1 so any
