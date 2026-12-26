@@ -21,7 +21,10 @@
 // group 0 also holds the delivery member list and the signing keys. The
 // count is kept in data_dir/topic-groups and fixed once formed: another
 // count would route topics to groups that do not hold them, so a node
-// started with one refuses to start. Any node answers any request: a node
+// started with one refuses to start. SNS_GROUP_REPLICAS places each
+// group on that many founding voters in turn; a data node reaches a group
+// it serves no replica of through the other data nodes, as a front end
+// apart reaches every group. Any node answers any request: a node
 // that does not lead sends the command to the leader's SNS listener
 // (sns_forward.hpp), signed with SNS_FORWARD_SECRET, and waits for its own
 // replica to apply it before answering. A replica restoring a snapshot
@@ -628,12 +631,15 @@ public:
         }
         _raft = std::make_unique<raft_host>(make_raft_config(host, space));
         if (!_joining) {
-            auto voters = _cluster_opt._founding;
-            if (voters.empty()) {
-                voters.push_back(_self);
-            }
+            // Each group forms on its placement (every founding voter, or
+            // SNS_GROUP_REPLICAS of them in turn); this node creates the
+            // groups it is placed in, and a group an evacuation adds it to
+            // later arrives through lazy creation (`make_raft_config`).
             for (std::uint32_t g = 0; g < _groups.count(); ++g) {
-                _raft->create_group(group_descriptor(g, voters, {}));
+                auto voters = placement(g);
+                if (std::find(voters.begin(), voters.end(), _self) != voters.end()) {
+                    _raft->create_group(group_descriptor(g, std::move(voters), {}));
+                }
             }
         }
         save_topic_groups();
@@ -650,6 +656,28 @@ public:
                 },
                 _cluster_opt._propose_timeout, sns::topic_group_key(g, _groups.count())));
             groups.push_back({._topics = _stores.back().get(), ._delivery = _stores.back().get()});
+        }
+        if (partial_placement()) {
+            // Not every group has a replica here: a group this node does
+            // not serve reads for is reached at the other data nodes, as a
+            // front end apart reaches every group.
+            std::vector<std::string> others;
+            for (const auto& [id, url] : _cluster_opt._peer_endpoints) {
+                if (id != _self) {
+                    others.push_back(url);
+                }
+            }
+            for (std::uint32_t g = 0; g < _groups.count(); ++g) {
+                _remotes.push_back(std::make_unique<sns::remote_topic_store>(
+                    others,
+                    [this](const std::string& url, std::string_view path, const std::string& body) {
+                        return peer_post(url, path, body);
+                    },
+                    g, _groups.count()));
+                groups[g]._hosted = [this, g] { return serves_reads(g); };
+                groups[g]._fallback_topics = _remotes.back().get();
+                groups[g]._fallback_delivery = _remotes.back().get();
+            }
         }
         _grouped = std::make_unique<sns::grouped_topic_store>(_groups, std::move(groups));
     }
@@ -803,6 +831,11 @@ public:
             out.push_back({"proposals_forwarded", static_cast<double>(forwarded), {}});
             out.push_back({"forward_failures", static_cast<double>(failures), {}});
             out.push_back({"topic_groups_led", static_cast<double>(groups_led()), {}});
+            std::size_t served = 0;
+            for (std::uint32_t g = 0; g < _groups.count(); ++g) {
+                served += serves_reads(g) ? 1U : 0U;
+            }
+            out.push_back({"topic_groups_served", static_cast<double>(served), {}});
             out.push_back({"raft_term_sum", service_node::raft_term_sum(*_raft), {}});
         }
         if (!_remotes.empty()) {
@@ -1092,7 +1125,7 @@ private:
             // delivery node's read of the subscription must reach too.
             const auto g = _groups.group_of_id(s._id);
             const auto index =
-                _stores.empty() ? _remotes[g]->seen_index() : _stores[g]->applied_index();
+                local_group(g) ? _stores[g]->applied_index() : _remotes[g]->seen_index();
             _handoff->post({._subscription_id = s._id, ._min_index = index});
         };
         _service = std::make_unique<sns::sns_service>(topics(), sc);
@@ -1116,7 +1149,7 @@ private:
     /// if it is still pending.
     void confirm_handed(const sns::confirm_request& c) {
         const auto g = _groups.group_of_id(c._subscription_id);
-        if (!_stores.empty()) {
+        if (local_group(g)) {
             (void)_stores[g]->wait_applied(c._min_index, k_read_wait);
         } else {
             _remotes[g]->observe(c._min_index);
@@ -1488,7 +1521,7 @@ private:
         cfg.config._heartbeat_interval = _cluster_opt._heartbeat_interval;
         cfg.config._rpc_timeout = _cluster_opt._rpc_timeout;
         cfg.config._snapshot_staging_directory = _cluster_opt._data_dir / "snapshots";
-        if (_joining) {
+        if (_joining || partial_placement()) {
             // The group's descriptor for the replica a leader's first
             // message creates here. Its voters seed nothing that matters
             // (the leader's configuration replaces them); this node is a
@@ -1500,8 +1533,8 @@ private:
                 if (it == _group_ids.end()) {
                     return std::nullopt;
                 }
-                return group_descriptor(static_cast<std::uint32_t>(it - _group_ids.begin()),
-                                        _cluster_opt._founding, {_self});
+                const auto index = static_cast<std::uint32_t>(it - _group_ids.begin());
+                return group_descriptor(index, placement(index), {_self});
             };
         }
         return cfg;
@@ -1520,6 +1553,28 @@ private:
             ._voters = std::move(voters),
             ._learners = std::move(learners),
             ._leader_hint = std::nullopt};
+    }
+
+    /// Group `g`'s founding voters: SNS_GROUP_REPLICAS of the founding
+    /// voters in turn, or all of them (this node alone with none named).
+    [[nodiscard]] auto placement(std::uint32_t g) const -> std::vector<kythira::host_node_id> {
+        auto voters = _cluster_opt._founding;
+        if (voters.empty()) {
+            voters.push_back(_self);
+        }
+        return sns::topic_group_placement(g, std::move(voters), _opt._group_replicas);
+    }
+
+    /// Whether some groups form without some founding voters, so a data
+    /// node may lack a replica of a group and reach it remotely.
+    [[nodiscard]] auto partial_placement() const -> bool {
+        return _opt._group_replicas != 0 && _opt._group_replicas < _cluster_opt._founding.size();
+    }
+
+    /// Whether group `g`'s reads and commits go to this node's replica: it
+    /// serves reads there, or no group is placed apart from it.
+    [[nodiscard]] auto local_group(std::uint32_t g) const -> bool {
+        return !_stores.empty() && (_remotes.empty() || serves_reads(g));
     }
 
     /// The topic group a host group id is; 0 for one that is none.
@@ -1699,17 +1754,30 @@ private:
             const auto in = [&](const std::vector<kythira::host_node_id>& v) {
                 return std::find(v.begin(), v.end(), j->_evacuee) != v.end();
             };
+            // With every group on every data node, the home leader sees
+            // them all. Placed apart, each node answers for the groups it
+            // holds, and the operator's tool asks every data node.
+            const bool apart = partial_placement();
             bool everywhere = true;
             for (const auto gid : _group_ids) {
                 auto* n = _raft ? _raft->group_node(gid) : nullptr;
                 if (n == nullptr) {
-                    everywhere = false;
+                    everywhere = everywhere && apart;
                     continue;
                 }
                 const auto m = n->current_membership();
                 everywhere = everywhere && !in(m.voters) && !in(m.learners);
             }
-            st.done = st.leader && everywhere;
+            st.groups_apart = apart;
+            if (apart) {
+                st.topic_groups = _groups.count();
+                for (std::uint32_t g = 0; g < _group_ids.size(); ++g) {
+                    if (_raft && _raft->group_node(_group_ids[g]) != nullptr) {
+                        st.groups_held.push_back(g);
+                    }
+                }
+            }
+            st.done = apart ? (j->_evacuee == _self || everywhere) : (st.leader && everywhere);
         }
         const std::scoped_lock pl(_pass_mutex);
         st.action = _last_action;
@@ -1758,8 +1826,8 @@ private:
             return ok(_store_move_status);
         };
         h.release = [this, ok] {
-            if (membership_status().leader) {
-                return ms::answer{409, R"({"error":"this node leads the topic group; it is )"
+            if (groups_led() > 0) {
+                return ms::answer{409, R"({"error":"this node leads a topic group; it is )"
                                        R"(still a member, so evacuate it first"})"};
             }
             ms::write_marker(_cluster_opt._data_dir, ms::k_marker_released);

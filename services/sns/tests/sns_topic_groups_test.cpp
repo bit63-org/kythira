@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -320,6 +321,29 @@ BOOST_AUTO_TEST_CASE(a_read_names_its_group_and_an_older_one_reads_group_zero) {
                       sns::sns_codec_error);
 }
 
+BOOST_AUTO_TEST_CASE(placement_spreads_replicas_and_leaves_none_out) {
+    const std::vector<int> voters{5, 1, 4, 2, 3};
+    BOOST_TEST((sns::topic_group_placement(7, voters, 0) == std::vector<int>{1, 2, 3, 4, 5}));
+    BOOST_TEST((sns::topic_group_placement(7, voters, 9) == std::vector<int>{1, 2, 3, 4, 5}));
+    BOOST_TEST((sns::topic_group_placement(0, voters, 3) == std::vector<int>{1, 2, 3}));
+    BOOST_TEST((sns::topic_group_placement(4, voters, 3) == std::vector<int>{5, 1, 2}));
+    // Over as many groups as voters, every voter holds `replicas` groups
+    // and is the first of one.
+    std::map<int, int> held;
+    std::set<int> first;
+    for (std::uint32_t g = 0; g < 5; ++g) {
+        const auto v = sns::topic_group_placement(g, voters, 3);
+        first.insert(v.front());
+        for (const auto id : v) {
+            ++held[id];
+        }
+    }
+    BOOST_TEST(first.size() == 5U);
+    for (const auto& [id, n] : held) {
+        BOOST_TEST(n == 3, id);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(over_three_groups)
@@ -342,6 +366,52 @@ BOOST_FIXTURE_TEST_CASE(topics_land_in_their_group_with_ids_that_name_it, fixtur
     const auto t = grouped.find_topic(k_account, "t-7");
     BOOST_REQUIRE(t.has_value());
     BOOST_TEST(grouped.topic_by_id(t->_id)->_name == "t-7");
+}
+
+BOOST_FIXTURE_TEST_CASE(a_group_not_held_here_is_read_and_written_elsewhere, fixture) {
+    // Group 1 held "elsewhere": a second set of stores stands in for its
+    // replicas on other nodes, and this node's own replica of it is
+    // reached only while _hosted says so.
+    fixture elsewhere;
+    bool hosted = false;
+    std::vector<sns::topic_group_store> v;
+    for (std::uint32_t g = 0; g < k_groups; ++g) {
+        v.push_back({._topics = stores[g].get(), ._delivery = states[g].get()});
+    }
+    v[1]._hosted = [&hosted] { return hosted; };
+    v[1]._fallback_topics = elsewhere.stores[1].get();
+    v[1]._fallback_delivery = elsewhere.states[1].get();
+    sns::grouped_topic_store hybrid{groups, v};
+    sns::sns_service svc{hybrid, [this] {
+                             sns::service_config c;
+                             c._now_ms = [this] { return now; };
+                             return c;
+                         }()};
+    sns::front_end<allow_all> front{sns::front_end_config{}, auth};
+    svc.attach(front);
+    for (int i = 0; i < 12; ++i) {
+        sns::front_end_request r;
+        r._method = "POST";
+        r._path = "/";
+        r._body = "Action=CreateTopic&Version=2010-03-31&Name=h-" + std::to_string(i);
+        r._headers = {{"Host", "sns.us-east-1.amazonaws.com"},
+                      {"Content-Type", "application/x-www-form-urlencoded"}};
+        BOOST_REQUIRE_EQUAL(front.handle(r)._status, 200U);
+    }
+    BOOST_TEST(stores[1]->machine().topic_count() == 0U);
+    BOOST_TEST(elsewhere.stores[1]->machine().topic_count() > 0U);
+    BOOST_TEST(hybrid.topic_ids().size() == 12U);
+    // The replica arrives (empty here: a real one would have caught up):
+    // calls go to it from then on.
+    hosted = true;
+    BOOST_TEST(hybrid.topic_ids().size() == 12U - elsewhere.stores[1]->machine().topic_count());
+    BOOST_CHECK_THROW((sns::grouped_topic_store{groups,
+                                                [&] {
+                                                    auto half = v;
+                                                    half[1]._fallback_delivery = nullptr;
+                                                    return half;
+                                                }()}),
+                      std::invalid_argument);
 }
 
 BOOST_FIXTURE_TEST_CASE(list_topics_pages_across_groups_as_one_group_would, fixture) {
