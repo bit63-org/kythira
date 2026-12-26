@@ -100,6 +100,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1042,6 +1043,24 @@ struct tier_candidate {
     record_segment_descriptor _segment{};
 };
 
+/// Which topic and subscription ids a state machine hands out: `offset`
+/// plus a multiple of `stride`. Topics spread over several groups
+/// (`sns_topic_groups.hpp`) give group `i` of `n` the space `{n, i}`, so
+/// an id names its group without a lookup; one group keeps `{1, 0}`, the
+/// ids 1, 2, 3 it always handed out.
+struct topic_id_space {
+    std::uint64_t _stride = 1;
+    std::uint64_t _offset = 0;
+
+    /// The `n`-th id of the space (n from 1).
+    [[nodiscard]] constexpr auto id(std::uint64_t n) const noexcept -> std::uint64_t {
+        return n * _stride + _offset;
+    }
+    [[nodiscard]] constexpr auto valid() const noexcept -> bool {
+        return _stride > 0 && _offset < _stride;
+    }
+};
+
 template<typename LogIndex = std::uint64_t>
 requires log_index<LogIndex>
 class topic_state_machine {
@@ -1282,6 +1301,16 @@ public:
         return _subscriptions.size();
     }
     [[nodiscard]] auto next_topic_id() const noexcept -> std::uint64_t { return _next_topic_id; }
+
+    /// Sets the ids this replica hands out; every replica of a group must
+    /// be given the same space before it applies anything.
+    auto set_id_space(topic_id_space space) -> void {
+        if (!space.valid()) {
+            throw std::invalid_argument("topic id space: offset must be below a nonzero stride");
+        }
+        _id_space = space;
+    }
+    [[nodiscard]] auto id_space() const noexcept -> topic_id_space { return _id_space; }
     [[nodiscard]] auto store() const noexcept -> segment_store* { return _store; }
 
     // ---- tiering (sns_tiering.hpp) ------------------------------------------
@@ -1662,7 +1691,7 @@ private:
             return refuse(apply_status::invalid_parameter, "partitions or delivery buckets");
         }
         topic_record t;
-        t._id = ++_next_topic_id;
+        t._id = _id_space.id(++_next_topic_id);
         t._account = c._account;
         t._name = c._name;
         t._fifo = c._fifo;
@@ -1755,7 +1784,7 @@ private:
             return {._id = s._id, ._existing = true};
         }
         subscription_record s;
-        s._id = ++_next_subscription_id;
+        s._id = _id_space.id(++_next_subscription_id);
         s._topic_id = t->_id;
         s._protocol = c._protocol;
         s._endpoint = c._endpoint;
@@ -2297,6 +2326,7 @@ private:
 
     std::uint64_t _next_topic_id = 0;
     std::uint64_t _next_subscription_id = 0;
+    topic_id_space _id_space{};
     std::uint64_t _next_lease_token = 0;
     std::map<std::uint64_t, topic_record> _topics;
     /// (account, name) -> topic id. Rebuilt from `_topics` on restore.

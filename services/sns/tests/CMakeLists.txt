@@ -128,6 +128,11 @@ kythira_sns_test(sns_tiering_test sns_tiering_test.cpp)
 # drains, email with and without a relay, and confirmation messages.
 kythira_sns_test(sns_delivery_test sns_delivery_test.cpp)
 
+# Task 9, Requirement 10.1: topics spread over several groups: every
+# command routed to one group, ids that name their group, and the service
+# and a delivery worker over three local groups answering as one would.
+kythira_sns_test(sns_topic_groups_test sns_topic_groups_test.cpp)
+
 # Task 6, Requirements 6.3-6.5: the HTTP, SigV4 SQS and SMTP clients behind
 # the delivery targets, each against a loopback server on a free port.
 kythira_sns_test(sns_transports_test sns_transports_test.cpp)
