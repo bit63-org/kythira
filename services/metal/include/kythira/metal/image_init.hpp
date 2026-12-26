@@ -199,6 +199,9 @@ struct host_provisioning {
     std::string boot_node;
     std::string boot_url;
     std::string wipe_token;
+    /// The wipe step a wipe boot's report finishes (task 12c); 0 when the
+    /// file names none.
+    std::uint64_t wipe_step = 0;
     std::vector<std::string> service_vm_lines;
 };
 
@@ -222,7 +225,8 @@ enum class provisioning_kind : std::uint8_t {
 
 /// Strict, as the discovery file's parser: the header first, each key
 /// once, `host_id`, `role`, `kind`, `image`, `boot`, `boot_node` and
-/// `boot_url` required, `wipe_token` optional, `service-vm` lines kept.
+/// `boot_url` required, `wipe_token` and `wipe_step` optional,
+/// `service-vm` lines kept.
 [[nodiscard]] inline auto parse_host_provisioning(std::string_view text)
     -> tpm2::decoded<host_provisioning> {
     if (!text.ends_with('\n')) {
@@ -257,8 +261,11 @@ enum class provisioning_kind : std::uint8_t {
             const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), slot);
             return ec == std::errc{} && end == value.data() + value.size();
         };
-        if (key == "host_id" || key == "image" || key == "boot") {
-            auto& slot = key == "host_id" ? out.host_id : key == "image" ? out.image : out.boot;
+        if (key == "host_id" || key == "image" || key == "boot" || key == "wipe_step") {
+            auto& slot = key == "host_id" ? out.host_id
+                         : key == "image" ? out.image
+                         : key == "boot"  ? out.boot
+                                          : out.wipe_step;
             if (!number(slot)) {
                 return tpm2::failed("\"" + key + "\" is not a number");
             }

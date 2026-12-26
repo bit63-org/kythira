@@ -221,6 +221,9 @@ BOOST_AUTO_TEST_CASE(the_provisioning_file_carries_the_token_and_only_it_finishe
         hex += "01";
     }
     BOOST_TEST(file.find("\nwipe_token " + hex + "\n") != std::string::npos, file);
+    // And the step its report finishes (task 12c).
+    BOOST_TEST(file.find("\nwipe_step " + std::to_string(h.step.seq) + "\n") != std::string::npos,
+               file);
 
     const auto report = clean_report({"S-1", "S-2"});
     // A boot node cannot finish it without a report.

@@ -215,6 +215,11 @@ enum class boot_action : std::uint8_t {
     out += "\nboot_url " + boot_url(boot_node.address);
     if (h.state == host_state::wiping && !h.wipe_token.empty()) {
         out += "\nwipe_token " + api_detail::hex(h.wipe_token);
+        // The step the wipe image's report finishes (task 12c): the boot
+        // that runs it follows the step's power-on, so it is current.
+        if (h.step.kind == step_kind::wipe && h.step.state_entered == h.state_entered) {
+            out += "\nwipe_step " + std::to_string(h.step.seq);
+        }
     }
     out += "\n";
     // A storage vm_host's service VMs, for hull (task 18): measured with
