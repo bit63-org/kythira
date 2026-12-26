@@ -496,6 +496,31 @@ This document lists the dependencies required to build and use the network simul
   ```bash
   sudo apt install build-essential liblzma-dev sbsigntool qemu-system-x86 ovmf
   ```
+- **Patched**: `services/metal/images/ipxe/patches/` holds one change, which
+  `build.sh` applies to a copy of the pinned tree: images named
+  `<dir>/<file>` are served as a directory of iPXE's EFI file system, so
+  systemd-stub finds the provisioning file as a credential (task 6b-2). The
+  patch carries iPXE's own licence.
+
+### Linux, systemd-stub and ukify — the metal boot images
+- **Status**: Optional build inputs, never linked into Kythira. Only needed
+  to build the boot images (discovery now; host and wipe later) and to run
+  their QEMU check (`metal_discovery_boot`, the Metal Module workflow's
+  images job).
+- **Version**: the kernel is any Linux tree `services/metal/images/kernel/
+  build.sh --src` is given; CI uses Ubuntu 24.04's `linux-source-6.8.0`.
+  The EFI stub and `ukify` are Ubuntu 24.04's systemd 255; `images/uki/
+  pcr11.py` predicts PCR 11 for that stub's section order.
+- **Host tools**: the kernel's build dependencies, `systemd-ukify`,
+  `systemd-boot-efi`, `sbsigntool`, `zstd`, `openssl`; the QEMU check adds
+  `qemu-system-x86`, `ovmf` (its Secure Boot build), `swtpm`,
+  `python3-virt-firmware` (to enroll Secure Boot keys) and, to compare the
+  reported EK hash, `tpm2-tools`.
+  ```bash
+  sudo apt install linux-source-6.8.0 flex bison bc libelf-dev libssl-dev \
+      systemd-ukify systemd-boot-efi sbsigntool zstd qemu-system-x86 ovmf \
+      swtpm swtpm-tools tpm2-tools python3-virt-firmware
+  ```
 
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every

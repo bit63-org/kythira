@@ -271,6 +271,27 @@ else()
     message(STATUS "metal_host_tpm_swtpm off (swtpm not found)")
 endif()
 
+# Task 6b-2, Requirements 3.1-3.4 and 4.2: the discovery image, signed
+# and network-booted in QEMU under Secure Boot with swtpm by the patched
+# iPXE binary, reporting the VM to a boot node played over HTTPS, and the
+# same image signed with another key refused. It needs a kernel from
+# images/kernel/build.sh --build, which takes minutes, so it is
+# registered only when KYTHIRA_METAL_IMAGE_KERNEL names one; the Metal
+# Module workflow's images job runs the check directly.
+set(KYTHIRA_METAL_IMAGE_KERNEL "" CACHE FILEPATH
+    "bzImage from services/metal/images/kernel/build.sh, for metal_discovery_boot")
+if(KYTHIRA_METAL_IMAGE_KERNEL AND KYTHIRA_METAL_QEMU AND KYTHIRA_METAL_SWTPM
+   AND EXISTS /usr/share/OVMF/OVMF_CODE_4M.secboot.fd)
+    add_test(NAME metal_discovery_boot
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/discovery_boot_check.py"
+                --kernel "${KYTHIRA_METAL_IMAGE_KERNEL}"
+                --init $<TARGET_FILE:kythira-metal-image>
+                --uki-build "${CMAKE_CURRENT_SOURCE_DIR}/../images/uki/build.sh"
+                --ipxe-build "${_ipxe_build}")
+    set_tests_properties(metal_discovery_boot PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+endif()
+
 kythira_scale_test_timeouts()
 
 # Task 4b: the module as whole in-process nodes over kythira_node's Beast

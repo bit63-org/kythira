@@ -9,8 +9,9 @@
 ///        the host and wipe images' steps).
 ///
 /// The init (`cmd/metal_image/main.cpp`, `kythira-metal-image`) is PID 1
-/// of a signed UKI. iPXE hands it the provisioning file as an initrd named
-/// `provisioning` (boot_layer.hpp), so it is `/provisioning` in the root.
+/// of a signed UKI. iPXE fetches the provisioning file as the systemd
+/// credential beside the UKI, which systemd-stub packs into the root as
+/// `/.extra/credentials/provisioning.cred` (boot_layer.hpp, task 6b-2).
 /// Before a byte of it is read the init extends PCR 15 with its SHA-256
 /// (`measure_provisioning`): the quote at enrollment covers the file, and
 /// a file the TPM never saw is one the boot node could change unnoticed.
