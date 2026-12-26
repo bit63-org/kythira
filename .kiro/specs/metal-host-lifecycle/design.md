@@ -799,6 +799,24 @@ stays the same (`metal_wipe_image_test`). QEMU's emulated NVMe has no
 Sanitize, so the end-to-end boot of a wipe (task 15) reports that drive
 unsanitized.
 
+As built (task 15a-2, `tests/tools/lifecycle_boot_check.py`): one
+`metal_node` runs every layer with TLS and a host CA, its boot surface on
+the address QEMU's user network gives the host (10.0.2.2), and one
+signed UKI is its discovery image, the khold role image and its wipe
+image. A Secure Boot OVMF VM with swtpm, an NVMe drive and a 25 Gb/s
+virtio NIC boots it as a `manual` host, the harness doing what each
+power task asks and confirming it, and a mutual-TLS stub answers khold's
+metal link. The machine is listed as unclaimed by its discovery boot,
+registered from that report, provisioned (a discovery boot, then the
+role image, which enrolls, posts its signed checks and powers off, the
+host joined to khold and `in_service`), then deprovisioned: drained,
+revoked, booted to wipe, and `retired` with its report. QEMU's NVMe has
+no Sanitize, so that drive is listed for destruction; the TPM is
+cleared. Its first run found that the image could not read the
+SecureBoot variable (task 7b-1 now mounts efivarfs). User networking
+stands in for the design's bridge and dnsmasq, which task 15 still owes,
+with a diskless host and the storage `vm_host` with service VMs.
+
 ### Reprovisioning and role changes
 
 As built (task 13, the registry, `workflow.hpp` and `service_link.hpp`):

@@ -508,6 +508,13 @@ is one PR unless noted.
     and `KYTHIRA_METAL_WIPE_IMAGE` name them by digest (the boot layer
     had a slot for each and no daemon setting filled it), the wipe image
     defaulting to the discovery image, whose init also wipes
+  - [x] 15a-2. One machine through its lifecycle in QEMU against the
+    daemon (`tests/tools/lifecycle_boot_check.py`, Metal Module job
+    `lifecycle`): discovered as unclaimed, registered from the report,
+    provisioned, enrolled, checked, joined to khold, drained, wiped and
+    retired, a `manual` host whose operator the harness plays. Still
+    open in 15: the network-namespace bridge with dnsmasq, a diskless
+    host, and the storage `vm_host` with service VMs
   - A storage `vm_host` with khold and S3 service VMs (nested, emulated
     NVMe, `swtpm`): both enroll and join, survive a host reboot with no
     controller, drain, change layout and retire; `linux` khold to a

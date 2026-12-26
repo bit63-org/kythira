@@ -334,6 +334,20 @@ if(KYTHIRA_METAL_IMAGE_KERNEL AND KYTHIRA_METAL_QEMU AND KYTHIRA_METAL_SWTPM
                 --ipxe-build "${_ipxe_build}")
     set_tests_properties(metal_discovery_boot PROPERTIES
         LABELS "unit;metal;metal-module" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+    # Task 15a-2: one machine from discovery to retirement against the
+    # daemon; the workflow's lifecycle job runs it on the build's binaries.
+    if(TARGET metal_node AND TARGET kythira-metal)
+        add_test(NAME metal_lifecycle_boot
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lifecycle_boot_check.py"
+                    --node $<TARGET_FILE:metal_node>
+                    --cli $<TARGET_FILE:kythira-metal>
+                    --kernel "${KYTHIRA_METAL_IMAGE_KERNEL}"
+                    --init $<TARGET_FILE:kythira-metal-image>
+                    --uki-build "${CMAKE_CURRENT_SOURCE_DIR}/../images/uki/build.sh"
+                    --ipxe-build "${_ipxe_build}")
+        set_tests_properties(metal_lifecycle_boot PROPERTIES
+            LABELS "unit;metal;metal-module" TIMEOUT 2400 SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 kythira_scale_test_timeouts()
