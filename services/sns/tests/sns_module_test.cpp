@@ -450,6 +450,44 @@ BOOST_AUTO_TEST_CASE(one_node_keeps_its_topics_and_publishes_across_restarts) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(a_node_keeps_its_topic_group_count) {
+    // Two groups: topics in both survive a restart, and a restart with
+    // another SNS_TOPIC_GROUPS is refused rather than routing topics to
+    // groups that do not hold them.
+    temp_dir dir;
+    const auto raft_port = kythira::testing::free_port();
+    const auto api_port = kythira::testing::free_port();
+    auto env = base_env(dir, "1", raft_port, api_port);
+    env["SNS_TOPIC_GROUPS"] = "2";
+    std::vector<std::string> arns;
+    {
+        node n(env);
+        BOOST_TEST(n.metric("topic_groups") == 2);
+        for (int i = 0; i < 6; ++i) {
+            auto r = n.call_until_ok("CreateTopic", {{"Name", "kept-" + std::to_string(i)}});
+            BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+            arns.push_back(element(r.body(), "TopicArn"));
+        }
+        // Six names land in both groups (the hash is fixed), and each
+        // commit needed its group's leader: this node alone.
+        BOOST_TEST(n.metric("topic_groups_led") == 2);
+    }
+    {
+        node again(env);
+        for (const auto& arn : arns) {
+            const auto r = again.call_until_ok("GetTopicAttributes", {{"TopicArn", arn}});
+            BOOST_TEST(r.result_int() == 200U, r.body());
+        }
+    }
+    env["SNS_TOPIC_GROUPS"] = "3";
+    try {
+        node refused(env);
+        BOOST_FAIL("a restart with another group count started");
+    } catch (const std::exception& e) {
+        BOOST_TEST(std::string(e.what()).find("topic groups") != std::string::npos, e.what());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(a_data_node_keeps_its_publish_log_on_a_segment_node) {
     // Requirement 10.2: a data node without `segments` keeps its publish
     // log in a volume on the segment node SNS_SEGMENT_NODES places it on;
@@ -788,6 +826,125 @@ BOOST_AUTO_TEST_CASE(every_layer_apart_serves_clients) {
     BOOST_TEST(api_node.metric("remote_commits") >= 6);
     BOOST_TEST(front.metric("gateway_calls") >= 7);
     BOOST_TEST(front.metric("gateway_failures") == 0);
+}
+
+BOOST_AUTO_TEST_CASE(topics_spread_over_three_groups_with_every_layer_apart) {
+    // SNS_TOPIC_GROUPS=3 on every node: three data nodes form three topic
+    // groups, and a front end and a delivery node apart route each topic's
+    // commits and reads to its group. Leadership spreads over the data
+    // nodes, every topic's messages are delivered once, ListTopics merges
+    // the groups, and a front end routing over another count is refused
+    // by the data nodes rather than answered from the wrong group.
+    temp_dir dir;
+    const auto raft = kythira::testing::free_port_block(6);
+    const auto api = kythira::testing::free_port_block(6);
+    const auto delivery_url = "http://127.0.0.1:" + std::to_string(api + 4);
+    std::string peers;
+    std::string endpoints;
+    std::string data_urls;
+    for (int i = 0; i < 3; ++i) {
+        const auto sep = std::string(i == 0 ? "" : ",");
+        const auto url = "http://127.0.0.1:" + std::to_string(api + i);
+        peers += sep + std::to_string(i + 1) + "=127.0.0.1:" + std::to_string(raft + i);
+        endpoints += sep + std::to_string(i + 1) + "=" + url;
+        data_urls += sep + url;
+    }
+    std::vector<std::unique_ptr<node>> data(3);
+    std::vector<std::thread> starting;
+    for (int i = 0; i < 3; ++i) {
+        auto env = base_env(dir, std::to_string(i + 1), static_cast<std::uint16_t>(raft + i),
+                            static_cast<std::uint16_t>(api + i));
+        env["KYTHIRA_SNS_ROLES"] = "data,segments";
+        env["KYTHIRA_NODE_PEERS"] = peers;
+        env["SNS_PEER_ENDPOINTS"] = endpoints;
+        env["SNS_TOPIC_GROUPS"] = "3";
+        starting.emplace_back(
+            [&data, i, env] { data[static_cast<std::size_t>(i)] = std::make_unique<node>(env); });
+    }
+    for (auto& t : starting) {
+        t.join();
+    }
+    auto api_env = base_env(dir, "4", static_cast<std::uint16_t>(raft + 3),
+                            static_cast<std::uint16_t>(api + 3));
+    api_env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
+    api_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    api_env["SNS_DELIVERY_ENDPOINTS"] = delivery_url;
+    api_env["SNS_TOPIC_GROUPS"] = "3";
+    node front(api_env);
+    auto delivery_env = base_env(dir, "5", static_cast<std::uint16_t>(raft + 4),
+                                 static_cast<std::uint16_t>(api + 4));
+    delivery_env["KYTHIRA_SNS_ROLES"] = "delivery";
+    delivery_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    delivery_env["SNS_TOPIC_GROUPS"] = "3";
+    node deliverer(delivery_env);
+
+    for (const auto& n : data) {
+        BOOST_TEST(n->metric("topic_groups") == 3);
+    }
+    subscriber hook;
+    constexpr int k_topics = 6;
+    std::vector<std::string> arns;
+    for (int i = 0; i < k_topics; ++i) {
+        auto r = front.call_until_ok("CreateTopic", {{"Name", "spread-" + std::to_string(i)}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+        arns.push_back(element(r.body(), "TopicArn"));
+        r = front.call_until_ok(
+            "Subscribe",
+            {{"TopicArn", arns.back()}, {"Protocol", "http"}, {"Endpoint", hook.url()}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    const auto confirmations = hook.wait(k_topics);
+    BOOST_TEST_REQUIRE(confirmations.size() == static_cast<std::size_t>(k_topics));
+    for (const auto& c : confirmations) {
+        const auto r = front.open(std::string(c.at("SubscribeURL").as_string()));
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    for (int i = 0; i < k_topics; ++i) {
+        const auto r =
+            front.call_until_ok("Publish", {{"TopicArn", arns[static_cast<std::size_t>(i)]},
+                                            {"Message", "m" + std::to_string(i)}});
+        BOOST_TEST_REQUIRE(r.result_int() == 200U, r.body());
+    }
+    const auto got = hook.wait(2 * k_topics);
+    BOOST_TEST_REQUIRE(got.size() == static_cast<std::size_t>(2 * k_topics));
+    std::vector<std::string> messages;
+    for (std::size_t i = k_topics; i < got.size(); ++i) {
+        messages.emplace_back(got[i].at("Message").as_string());
+    }
+    std::sort(messages.begin(), messages.end());
+    BOOST_TEST((messages == std::vector<std::string>{"m0", "m1", "m2", "m3", "m4", "m5"}));
+    // One lease per topic's one delivery partition, taken in its group.
+    BOOST_TEST(deliverer.metric("leases_acquired") == k_topics);
+
+    // Each group has one leader among the data nodes.
+    double led = 0;
+    for (const auto& n : data) {
+        led += n->metric("topic_groups_led");
+    }
+    BOOST_TEST(led == 3);
+    // ListTopics merges the groups in name order.
+    const auto list = front.call_until_ok("ListTopics");
+    std::vector<std::string> listed;
+    for (std::size_t at = list.body().find("<TopicArn>"); at != std::string::npos;
+         at = list.body().find("<TopicArn>", at + 1)) {
+        listed.push_back(element(list.body().substr(at), "TopicArn"));
+    }
+    BOOST_TEST(listed == arns);
+
+    // A front end routing over one group: its reads are refused, so the
+    // topics are not found rather than looked for in the wrong group.
+    auto wrong_env = base_env(dir, "6", static_cast<std::uint16_t>(raft + 5),
+                              static_cast<std::uint16_t>(api + 5));
+    wrong_env["KYTHIRA_SNS_ROLES"] = "gateway,front_end";
+    wrong_env["SNS_DATA_ENDPOINTS"] = data_urls;
+    wrong_env["SNS_DELIVERY_ENDPOINTS"] = delivery_url;
+    node wrong(wrong_env);
+    static_cast<void>(wrong.call("ListTopics"));
+    double refused = 0;
+    for (const auto& n : data) {
+        refused += n->metric("topic_group_count_refusals");
+    }
+    BOOST_TEST(refused >= 1);
 }
 
 BOOST_AUTO_TEST_CASE(the_publish_log_moves_to_a_segment_node_and_back_in_place) {
