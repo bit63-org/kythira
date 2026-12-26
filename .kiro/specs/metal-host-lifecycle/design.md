@@ -401,6 +401,34 @@ as `/v1/enroll/finish` is) and renews with
 placement requirement `trust: tpm` on an instance type, tenant or volume
 class keeps work off both hosted levels (Requirement 6.9).
 
+As built (task 7a), a role image enrolls in raw TPM commands
+(`host_attestation.hpp`), as the discovery image reads its EK, so the
+image carries no TSS:
+
+- The AK and the TLS key are **primary keys of the owner hierarchy**,
+  made by `TPM2_CreatePrimary` with the attributes above and 32 random
+  bytes as the template's `unique` value. A primary key is derived from
+  the hierarchy's seed and its template, so the same `unique` makes the
+  same key again in any later process. The init writes the two values
+  beside the certificate (`/run/kythira/ak.unique`, `tls.unique`, mode
+  0600, tmpfs), and whatever uses the TLS key or renews with the AK
+  makes it again from them: no persistent handle, no NV writes, and no
+  key file worth stealing, since the key needs the TPM's owner seed. A
+  new boot (or a reprovision, which clears the owner hierarchy) makes
+  new ones.
+- `TPM2_ActivateCredential` authorizes the EK with a policy session that
+  `TPM2_PolicySecret(TPM_RH_ENDORSEMENT)` satisfies, as the default EK
+  policy asks; the AK takes the empty password.
+- The CSR is built by OpenSSL around the TLS key's public area and
+  signed by `TPM2_Sign` over its body's SHA-256 (ECDSA, the null hash
+  ticket an unrestricted key accepts); it is verified before it is sent.
+- A command the TPM answers `TPM_RC_RETRY` (swtpm does, for ECC
+  decryption) is sent again (`retrying`).
+- Begin and finish go through the boot node with the discovery report's
+  back-off (2, 4, 8 ... s): no answer, a 5xx, or a finish whose session
+  is gone (409) begins again with the same keys; any other refusal ends
+  the boot, and the next netboot tries again.
+
 ### Enrollment wire format
 
 Task 8 fixed the formats so that a Kythira host image, a real TPM driven by

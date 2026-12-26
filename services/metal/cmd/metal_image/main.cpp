@@ -2,28 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // kythira-metal-image: /init of the Kythira boot images
-// (.kiro/specs/metal-host-lifecycle/ task 6b; image_init.hpp has the
-// steps). Today it runs the discovery image; the host image (task 7) and
-// the wipe image (task 12c) add theirs, chosen by the provisioning file's
-// header.
+// (.kiro/specs/metal-host-lifecycle/ tasks 6b and 7a; image_init.hpp has
+// the steps). The provisioning file's header picks what it does:
+//
+// - the discovery image's (`kythira-metal-discovery 1`): report the
+//   machine to its boot node;
+// - a role image's (`kythira-metal-provisioning 1`): enroll with the
+//   machine's TPM, write the certificate and the values that make its
+//   keys again under the state directory, then run the image's service
+//   (`--service`) until it exits. The wipe image (task 12c) adds its own.
 //
 // As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
-// (/.extra/credentials/provisioning.cred, from systemd-stub), reports
+// (/.extra/credentials/provisioning.cred, from systemd-stub), does that,
 // and powers the machine off. The kernel has already brought the network
 // up (`ip=dhcp` on the UKI's command line). Run as any other process, for
 // tests, the flags below point it elsewhere and it exits instead:
 //
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
-//                       [--tpm DEVICE|none]
+//                       [--tpm DEVICE|none] [--state DIR] [--service PATH]
 //
-// It exits (or powers off) 0 once the boot node accepted the report, 1
-// otherwise.
+// It exits (or powers off) 0 once the boot node accepted the report, or
+// the service ran and exited 0; 1 otherwise.
 
 #include <kythira/metal/image_init.hpp>
 
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -70,7 +76,31 @@ struct options {
     std::string provisioning = "/.extra/credentials/provisioning.cred";
     std::string ca = "/etc/kythira/boot-ca.pem";
     std::string tpm = "/dev/tpmrm0";
+    std::string state = "/run/kythira";
+    std::string service = "/usr/libexec/kythira/service";
 };
+
+auto send_with(const options& o) -> init::sender {
+    const m::image_https::tls_options tls{.ca_file = o.ca};
+    return [tls](std::string_view url, const m::image_https::request& r) {
+        return m::image_https::send(url, r, tls);
+    };
+}
+
+void pause_for(std::chrono::seconds s) {
+    std::this_thread::sleep_for(s);
+}
+
+auto write_file(const std::filesystem::path& p, std::string_view text, mode_t mode) -> bool {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    f.close();
+    return f.good() && ::chmod(p.c_str(), mode) == 0;
+}
+
+auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
+    -> int;
+auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int;
 
 auto run(const options& o) -> int {
     std::ifstream f(o.provisioning, std::ios::binary);
@@ -106,6 +136,20 @@ auto run(const options& o) -> int {
         say("no TPM: reporting without an endorsement key");
     }
 
+    switch (init::provisioning_kind_of(file)) {
+        case init::provisioning_kind::discovery:
+            return run_discovery(o, tpm, file);
+        case init::provisioning_kind::host:
+            return run_host(o, tpm, file);
+        case init::provisioning_kind::unknown:
+            break;
+    }
+    say("the provisioning file is neither a discovery nor a role image's");
+    return 1;
+}
+
+auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
+    -> int {
     auto p = init::parse_discovery_provisioning(file);
     if (!p) {
         say(p.error());
@@ -125,13 +169,7 @@ auto run(const options& o) -> int {
     say("reporting " + std::to_string(report.nics.size()) + " NICs, " +
         std::to_string(report.drives.size()) + " drives, serial \"" + report.serial + "\" to " +
         p->boot_node + " at " + p->boot_url);
-    const m::image_https::tls_options tls{.ca_file = o.ca};
-    const auto outcome = init::post_discovery(
-        report, p->boot_url,
-        [&](std::string_view url, const m::image_https::request& r) {
-            return m::image_https::send(url, r, tls);
-        },
-        [](std::chrono::seconds s) { std::this_thread::sleep_for(s); });
+    const auto outcome = init::post_discovery(report, p->boot_url, send_with(o), pause_for);
     if (outcome.accepted) {
         say("discovery accepted (HTTP " + std::to_string(outcome.status) + ")");
         return 0;
@@ -140,6 +178,69 @@ auto run(const options& o) -> int {
         (outcome.status != 0 ? "HTTP " + std::to_string(outcome.status) + " " : "") +
         outcome.detail);
     return 1;
+}
+
+auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int {
+    auto p = init::parse_host_provisioning(file);
+    if (!p) {
+        say(p.error());
+        return 1;
+    }
+    if (!tpm) {
+        // A role image enrolls with its TPM; a machine without one enrolls
+        // through an operator's window (Requirement 6.3), not this image.
+        say("a role image needs a TPM to enroll");
+        return 1;
+    }
+    say("host " + std::to_string(p->host_id) + " (" + p->role + ") enrolling through " +
+        p->boot_node + " at " + p->boot_url);
+    auto e = init::enroll_host(m::host_tpm::retrying(tpm), *p, send_with(o), pause_for);
+    if (!e.ok()) {
+        say(e.error());
+        return 1;
+    }
+    say("enrolled: certificate until " + e->not_after);
+    const std::filesystem::path dir = o.state;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (!write_file(dir / "certificate.pem", e->certificate_pem, 0644) ||
+        !write_file(dir / "chain.pem", e->chain_pem, 0644) ||
+        !write_file(dir / "not-after", e->not_after + "\n", 0644) ||
+        !write_file(dir / "ak.unique", hex(e->ak_unique) + "\n", 0600) ||
+        !write_file(dir / "tls.unique", hex(e->tls_unique) + "\n", 0600) ||
+        !write_file(dir / "provisioning", file, 0644)) {
+        say("cannot write the certificate under " + o.state);
+        return 1;
+    }
+    if (!std::filesystem::exists(o.service)) {
+        say("no service at " + o.service + "; nothing to run");
+        return 0;
+    }
+    say("starting " + o.service);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::setenv("KYTHIRA_METAL_HOST_STATE", o.state.c_str(), 1);
+        ::setenv("KYTHIRA_METAL_HOST_ID", std::to_string(p->host_id).c_str(), 1);
+        ::execl(o.service.c_str(), o.service.c_str(), static_cast<char*>(nullptr));
+        say(std::string("cannot run the service: ") + std::strerror(errno));
+        ::_exit(127);
+    }
+    if (child < 0) {
+        say(std::string("cannot start the service: ") + std::strerror(errno));
+        return 1;
+    }
+    int status = 0;
+    // As PID 1 every orphan is ours to reap; the service is the one that
+    // ends the boot.
+    for (;;) {
+        const pid_t done = ::waitpid(-1, &status, 0);
+        if (done == child || (done < 0 && errno != EINTR)) {
+            break;
+        }
+    }
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    say("the service exited " + std::to_string(code));
+    return code;
 }
 
 }  // namespace
@@ -151,17 +252,19 @@ auto main(int argc, char** argv) -> int {
     options o;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (i + 1 < argc &&
-            (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm")) {
+        if (i + 1 < argc && (a == "--root" || a == "--provisioning" || a == "--ca" ||
+                             a == "--tpm" || a == "--state" || a == "--service")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
-                                                        : o.tpm;
+                                : a == "--tpm"          ? o.tpm
+                                : a == "--state"        ? o.state
+                                                        : o.service;
             slot = argv[++i];
         } else if (::getpid() != 1) {
             std::fprintf(stderr,
                          "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
-                         "[--ca FILE] [--tpm DEVICE|none]\n");
+                         "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH]\n");
             return 2;
         }
     }

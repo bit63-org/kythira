@@ -191,6 +191,27 @@ if(TARGET certificate_authority)
     target_link_libraries(metal_enrollment_service_test PRIVATE certificate_authority)
     set_tests_properties(metal_enrollment_service_test PROPERTIES
         LABELS "unit;metal;metal-module" TIMEOUT 120)
+    # Task 7a, Requirements 6.1-6.5: a role image's half of enrollment
+    # in raw TPM commands (host_attestation.hpp, image_init.hpp
+    # enroll_host). The swtpm suite enrolls, renews and is cordoned
+    # through the data layer's own handlers; registered only where swtpm
+    # is found.
+    kythira_metal_test(metal_host_attestation_test metal_host_attestation_test.cpp)
+    target_link_libraries(metal_host_attestation_test PRIVATE certificate_authority
+        kythira_test_support OpenSSL::SSL)
+    set_tests_properties(metal_host_attestation_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 60)
+    find_program(KYTHIRA_METAL_SWTPM swtpm)
+    if(KYTHIRA_METAL_SWTPM)
+        add_test(NAME metal_host_attestation_swtpm
+            COMMAND metal_host_attestation_test --run_test=swtpm_suite)
+        set_tests_properties(metal_host_attestation_swtpm PROPERTIES
+            ENVIRONMENT "KYTHIRA_METAL_SWTPM=${KYTHIRA_METAL_SWTPM}"
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+            LABELS "unit;metal;metal-module" TIMEOUT 120)
+    else()
+        message(STATUS "metal_host_attestation_swtpm off (swtpm not found)")
+    endif()
 else()
     message(STATUS "metal_enrollment_test, metal_enrollment_service_test: skipped (needs certificate_authority)")
 endif()
