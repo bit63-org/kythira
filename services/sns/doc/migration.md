@@ -93,6 +93,17 @@ How the steps behave:
   is on and `"done": true` at the end. `sns_admin.py cancel URL` drops the
   job on every data node; the group stays as the last step left it, which
   is always a valid configuration.
+- **Several topic groups.** Each group's leader moves its own replica of
+  the evacuee, so every group the node holds moves at once. With the
+  groups placed apart (`SNS_GROUP_REPLICAS`), a group takes the first
+  target that does not hold it yet, and `--replicas` is the group's
+  replica count, not the data nodes' (pass `--replicas 2` for groups of
+  two). No one node sees every group then: each reports
+  `"groups_apart": true`, the groups it holds and whether the evacuee is
+  gone from them, and `sns_admin.py evacuate` waits until every data node
+  listed says so and every group is held by a node other than the
+  evacuee. A node that holds no replica of a group serves its topics
+  through the nodes that do, so clients see nothing of the move.
 - **Reversing.** Evacuate the other way (`--from 4 --to 1`). A node that
   was released and runs the data role again joins as a learner, even if
   `SNS_DATA_VOTERS` names it, rather than forming a group from its stale

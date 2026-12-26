@@ -47,6 +47,7 @@ key and plaintext switch when `SNS_TLS_CERT`, `SNS_TLS_KEY` and
 | `SNS_PEER_CA` | `KYTHIRA_NODE_TLS_CA` | The CA a call to another node checks it against. Required for TLS peers. |
 | `SNS_PROPOSE_TIMEOUT_MS` | 5000 | How long a write waits to commit before the client gets a retryable error. |
 | `SNS_DATA_VOTERS` | every peer | The ids, comma-separated, of the data nodes that form the groups. Any other data node of `KYTHIRA_NODE_PEERS` joins only when an evacuation adds it. |
+| `SNS_GROUP_REPLICAS` | `0` | How many founding voters each topic group forms with, in turn; 0 (or at least the founding voters' count) puts every group on every founding voter. A data node holding no replica of a group reaches it at the other data nodes. Read when the groups form. See [layers.md](layers.md#the-data-layer). |
 | `SNS_TOPIC_GROUPS` | `1` | How many Raft groups the topics spread over, 1 to 64. Every node of the cluster takes the same count; it is fixed when the cluster forms, and a data node started with another refuses to start. See [layers.md](layers.md#the-data-layer). |
 
 Every node signs with the same key: a notification delivered by one node
