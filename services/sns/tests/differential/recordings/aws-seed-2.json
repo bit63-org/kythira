@@ -1,0 +1,3416 @@
+{
+ "botocore": "1.43.126",
+ "recorded_at": 1798312177,
+ "region": "us-east-1",
+ "seed": 2,
+ "steps": [
+  {
+   "op": "create_topic",
+   "request": {
+    "Name": "<prefix>-std"
+   },
+   "response": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   }
+  },
+  {
+   "op": "create_topic",
+   "request": {
+    "Attributes": {
+     "ContentBasedDeduplication": "false",
+     "FifoTopic": "true"
+    },
+    "Name": "<prefix>-f.fifo"
+   },
+   "response": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   }
+  },
+  {
+   "op": "create_topic",
+   "request": {
+    "Name": "<prefix>-std"
+   },
+   "response": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   }
+  },
+  {
+   "op": "create_topic",
+   "request": {
+    "Attributes": {
+     "FifoTopic": "true"
+    },
+    "Name": "<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Topic Name",
+    "status": 400
+   }
+  },
+  {
+   "op": "create_topic",
+   "request": {
+    "Attributes": {
+     "FifoTopic": "true"
+    },
+    "Name": "<prefix>-f.fifo"
+   },
+   "response": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "FifoTopic",
+    "AttributeValue": "false",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: AttributeName",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Attributes": {
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-std",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-1-{}",
+    "MessageAttributes": {
+     "a6": {
+      "DataType": "String.Array",
+      "StringValue": "[\"x\", 1, true]"
+     }
+    },
+    "Subject": "",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Subject",
+    "status": 400
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "Tags": [
+     {
+      "Key": "many0",
+      "Value": "v"
+     },
+     {
+      "Key": "many1",
+      "Value": "v"
+     },
+     {
+      "Key": "many2",
+      "Value": "v"
+     },
+     {
+      "Key": "many3",
+      "Value": "v"
+     },
+     {
+      "Key": "many4",
+      "Value": "v"
+     },
+     {
+      "Key": "many5",
+      "Value": "v"
+     },
+     {
+      "Key": "many6",
+      "Value": "v"
+     },
+     {
+      "Key": "many7",
+      "Value": "v"
+     },
+     {
+      "Key": "many8",
+      "Value": "v"
+     },
+     {
+      "Key": "many9",
+      "Value": "v"
+     },
+     {
+      "Key": "many10",
+      "Value": "v"
+     },
+     {
+      "Key": "many11",
+      "Value": "v"
+     },
+     {
+      "Key": "many12",
+      "Value": "v"
+     },
+     {
+      "Key": "many13",
+      "Value": "v"
+     },
+     {
+      "Key": "many14",
+      "Value": "v"
+     },
+     {
+      "Key": "many15",
+      "Value": "v"
+     },
+     {
+      "Key": "many16",
+      "Value": "v"
+     },
+     {
+      "Key": "many17",
+      "Value": "v"
+     },
+     {
+      "Key": "many18",
+      "Value": "v"
+     },
+     {
+      "Key": "many19",
+      "Value": "v"
+     },
+     {
+      "Key": "many20",
+      "Value": "v"
+     },
+     {
+      "Key": "many21",
+      "Value": "v"
+     },
+     {
+      "Key": "many22",
+      "Value": "v"
+     },
+     {
+      "Key": "many23",
+      "Value": "v"
+     },
+     {
+      "Key": "many24",
+      "Value": "v"
+     },
+     {
+      "Key": "many25",
+      "Value": "v"
+     },
+     {
+      "Key": "many26",
+      "Value": "v"
+     },
+     {
+      "Key": "many27",
+      "Value": "v"
+     },
+     {
+      "Key": "many28",
+      "Value": "v"
+     },
+     {
+      "Key": "many29",
+      "Value": "v"
+     },
+     {
+      "Key": "many30",
+      "Value": "v"
+     },
+     {
+      "Key": "many31",
+      "Value": "v"
+     },
+     {
+      "Key": "many32",
+      "Value": "v"
+     },
+     {
+      "Key": "many33",
+      "Value": "v"
+     },
+     {
+      "Key": "many34",
+      "Value": "v"
+     },
+     {
+      "Key": "many35",
+      "Value": "v"
+     },
+     {
+      "Key": "many36",
+      "Value": "v"
+     },
+     {
+      "Key": "many37",
+      "Value": "v"
+     },
+     {
+      "Key": "many38",
+      "Value": "v"
+     },
+     {
+      "Key": "many39",
+      "Value": "v"
+     },
+     {
+      "Key": "many40",
+      "Value": "v"
+     },
+     {
+      "Key": "many41",
+      "Value": "v"
+     },
+     {
+      "Key": "many42",
+      "Value": "v"
+     },
+     {
+      "Key": "many43",
+      "Value": "v"
+     },
+     {
+      "Key": "many44",
+      "Value": "v"
+     },
+     {
+      "Key": "many45",
+      "Value": "v"
+     },
+     {
+      "Key": "many46",
+      "Value": "v"
+     },
+     {
+      "Key": "many47",
+      "Value": "v"
+     },
+     {
+      "Key": "many48",
+      "Value": "v"
+     },
+     {
+      "Key": "many49",
+      "Value": "v"
+     },
+     {
+      "Key": "many50",
+      "Value": "v"
+     }
+    ]
+   },
+   "response": {
+    "error": "TagLimitExceeded",
+    "message": "Could not complete request: tag quota of per resource exceeded",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": []
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-3-a",
+    "MessageDeduplicationId": "bad id!",
+    "MessageGroupId": "g1",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageDeduplicationId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-5-{}",
+      "MessageAttributes": {
+       "a3": {
+        "DataType": "Number",
+        "StringValue": "19"
+       }
+      }
+     },
+     {
+      "Id": "e1",
+      "Message": "b-7-bb"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-9-bb"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-11-ü"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-13-{}",
+      "MessageAttributes": {
+       "a6": {
+        "DataType": "Number",
+        "StringValue": "727"
+       },
+       "a8": {
+        "DataType": "String.Array",
+        "StringValue": "[\"x\", 1, true]"
+       },
+       "a9": {
+        "BinaryValue": "b64:tbnk",
+        "DataType": "Binary"
+       }
+      }
+     },
+     {
+      "Id": "e5",
+      "Message": "b-15-line\nbreak"
+     },
+     {
+      "Id": "e6",
+      "Message": "b-17-bb",
+      "MessageAttributes": {
+       "n": {
+        "DataType": "Number",
+        "StringValue": "abc"
+       }
+      }
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "ParameterValueInvalid",
+    "message": "Could not cast message attribute 'n' value to number.",
+    "status": 400
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "Tags": [
+     {
+      "Key": "aws:reserved",
+      "Value": "v"
+     }
+    ]
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Tags Reason: Caller is an end user and not allowed to mutate system tags",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": []
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "x0",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x1",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x2",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x3",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x4",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x5",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x6",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x7",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x8",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x9",
+      "Message": "b-19-line\nbreak"
+     },
+     {
+      "Id": "x10",
+      "Message": "b-19-line\nbreak"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "TooManyEntriesInBatchRequest",
+    "message": "The batch request contains more entries than permissible.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-36-a",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "DisplayName",
+    "AttributeValue": "",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Attributes": {
+     "ContentBasedDeduplication": "false",
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "FifoTopic": "true",
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "NoSuchAttribute",
+    "AttributeValue": "1",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: AttributeName",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Attributes": {
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-std",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-37-bb",
+    "Subject": "two\nlines",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Subject",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-39-a",
+    "MessageDeduplicationId": "d39",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-41-ü",
+    "MessageDeduplicationId": "d41",
+    "MessageGroupId": "g2",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-42-ü",
+    "MessageAttributes": {
+     "a4": {
+      "DataType": "String",
+      "StringValue": "blue"
+     },
+     "a9": {
+      "DataType": "String.custom",
+      "StringValue": "ünï"
+     }
+    },
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>"
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "RawMessageDelivery": "false"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "FilterPolicy",
+    "AttributeValue": "{\"k\": [\"v\"]}",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+     "FilterPolicy": {
+      "k": [
+       "v"
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     }
+    ]
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-44-bb"
+     },
+     {
+      "Id": "e1",
+      "Message": "b-46-ü",
+      "MessageAttributes": {
+       "a2": {
+        "DataType": "Number",
+        "StringValue": "169"
+       },
+       "a4": {
+        "DataType": "String",
+        "StringValue": "x"
+       },
+       "a8": {
+        "DataType": "String",
+        "StringValue": "x"
+       }
+      }
+     },
+     {
+      "Id": "e2",
+      "Message": "b-48-a"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-50-bb"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-52-a"
+     },
+     {
+      "Id": "e0",
+      "Message": "b-54-bb"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "BatchEntryIdsNotDistinct",
+    "message": "Two or more batch entries in the request have the same Id.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-56-{}",
+    "MessageGroupId": "g2",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly",
+    "status": 400
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1",
+    "Protocol": "sqs",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-2>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-58-ü",
+    "MessageDeduplicationId": "d58",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-58-ü",
+    "MessageDeduplicationId": "d58",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-60-line\nbreak",
+    "MessageDeduplicationId": "d60",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-60-line\nbreak",
+    "MessageDeduplicationId": "d60",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-62-a",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-64-a",
+    "MessageDeduplicationId": "d64",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "{\"default\": \"d\", \"sqs\": \"q\"}",
+    "MessageStructure": "json",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "untag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "TagKeys": [
+     "t3"
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": []
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "Tags": [
+     {
+      "Key": "t1",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": [
+     {
+      "Key": "t1",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "Endpoint",
+    "AttributeValue": "not settable",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: AttributeName",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-2>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     }
+    ]
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-66-line\nbreak",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "untag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std",
+    "TagKeys": [
+     "t2"
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Tags": []
+   }
+  },
+  {
+   "op": "list_topics",
+   "request": {},
+   "response": {
+    "Topics": [
+     "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "arn:aws:sns:<region>:<account>:<prefix>-std"
+    ]
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "EmptyBatchRequest",
+    "message": "The batch request doesn't contain any entries.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "not json",
+    "MessageAttributes": {
+     "a0": {
+      "DataType": "String",
+      "StringValue": "ünï"
+     },
+     "a3": {
+      "DataType": "String.Array",
+      "StringValue": "[\"x\", 1, true]"
+     }
+    },
+    "MessageStructure": "json",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Message Structure - JSON message body failed to parse",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-4>"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Subscription does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "ContentBasedDeduplication",
+    "AttributeValue": "true",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {}
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "ContentBasedDeduplication",
+    "AttributeValue": "false",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Attributes": {
+     "ContentBasedDeduplication": "false",
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "FifoTopic": "true",
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "Tags": [
+     {
+      "Key": "aws:reserved",
+      "Value": "v"
+     }
+    ]
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Tags Reason: Caller is an end user and not allowed to mutate system tags",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": [
+     {
+      "Key": "t1",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "not-an-arn",
+    "Protocol": "sqs",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: SQS endpoint ARN",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "EmptyBatchRequest",
+    "message": "The batch request doesn't contain any entries.",
+    "status": 400
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>"
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1.fifo",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1.fifo",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "FilterPolicy",
+    "AttributeValue": "{\"k\": [\"v\"]}",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1.fifo",
+     "FilterPolicy": {
+      "k": [
+       "v"
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-2>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     }
+    ]
+   }
+  },
+  {
+   "op": "unsubscribe",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-1>"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Subscription does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "TracingConfig",
+    "AttributeValue": "Active",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Attributes": {
+     "ContentBasedDeduplication": "false",
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "FifoTopic": "true",
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "TracingConfig": "Active"
+    }
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     },
+     {
+      "Key": "t1",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "x",
+    "Protocol": "carrier-pigeon",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Amazon SNS does not support this protocol string: carrier-pigeon",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "x0",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x1",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x2",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x3",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x4",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x5",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x6",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x7",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x8",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x9",
+      "Message": "b-99-a"
+     },
+     {
+      "Id": "x10",
+      "Message": "b-99-a"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "TooManyEntriesInBatchRequest",
+    "message": "The batch request contains more entries than permissible.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-113-line\nbreak",
+    "MessageDeduplicationId": "d113",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-113-line\nbreak",
+    "MessageDeduplicationId": "d113",
+    "MessageGroupId": "g0",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-115-line\nbreak",
+    "MessageDeduplicationId": "d115",
+    "MessageGroupId": "g1",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "MessageId": "<message-id>",
+    "SequenceNumber": "<sequence>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Empty message",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-118-{}",
+      "MessageDeduplicationId": "bd118",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e1",
+      "Message": "b-120-{}",
+      "MessageDeduplicationId": "bd120",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-122-ü",
+      "MessageAttributes": {
+       "a1": {
+        "DataType": "String",
+        "StringValue": "ünï"
+       },
+       "a2": {
+        "DataType": "String",
+        "StringValue": "blue"
+       }
+      },
+      "MessageDeduplicationId": "bd122",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-124-line\nbreak",
+      "MessageDeduplicationId": "bd124",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-126-bb",
+      "MessageAttributes": {
+       "a3": {
+        "DataType": "String.Array",
+        "StringValue": "[\"x\", 1, true]"
+       },
+       "a5": {
+        "DataType": "String",
+        "StringValue": "x"
+       },
+       "a6": {
+        "DataType": "String.custom",
+        "StringValue": "ünï"
+       }
+      },
+      "MessageDeduplicationId": "bd126",
+      "MessageGroupId": "g0"
+     },
+     {
+      "Id": "e5",
+      "Message": "b-128-ü",
+      "MessageDeduplicationId": "bd128",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e6",
+      "Message": "b-130-line\nbreak",
+      "MessageDeduplicationId": "bd130",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e7",
+      "Message": "b-132-ü",
+      "MessageAttributes": {
+       "a3": {
+        "DataType": "String.custom",
+        "StringValue": "blue"
+       },
+       "a5": {
+        "BinaryValue": "b64:n8kv",
+        "DataType": "Binary"
+       }
+      },
+      "MessageDeduplicationId": "bd132"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "untag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std",
+    "TagKeys": [
+     "t0"
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Tags": []
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "DisplayName",
+    "AttributeValue": "",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Attributes": {
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-std",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-133-line\nbreak",
+    "MessageAttributes": {
+     "a5": {
+      "BinaryValue": "b64:J6vq",
+      "DataType": "Binary"
+     }
+    },
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-135-ü",
+      "MessageDeduplicationId": "bd135",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e1",
+      "Message": "b-137-line\nbreak",
+      "MessageAttributes": {
+       "a2": {
+        "BinaryValue": "b64:Mnnw",
+        "DataType": "Binary"
+       },
+       "a5": {
+        "DataType": "Number",
+        "StringValue": "184"
+       }
+      },
+      "MessageDeduplicationId": "bd137",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-139-ü",
+      "MessageDeduplicationId": "bd139",
+      "MessageGroupId": "g0"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-141-bb",
+      "MessageDeduplicationId": "bd141",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-143-line\nbreak",
+      "MessageDeduplicationId": "bd143",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e5",
+      "Message": "b-145-ü",
+      "MessageDeduplicationId": "bd145",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e6",
+      "Message": "b-147-{}",
+      "MessageDeduplicationId": "bd147",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e7",
+      "Message": "b-149-ü",
+      "MessageDeduplicationId": "bd149",
+      "MessageGroupId": "g2"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Failed": [],
+    "Successful": [
+     {
+      "Id": "e0",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e1",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e2",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e3",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e4",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e5",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e6",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     },
+     {
+      "Id": "e7",
+      "MessageId": "<message-id>",
+      "SequenceNumber": "<sequence>"
+     }
+    ]
+   }
+  },
+  {
+   "op": "list_topics",
+   "request": {},
+   "response": {
+    "Topics": [
+     "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "arn:aws:sns:<region>:<account>:<prefix>-std"
+    ]
+   }
+  },
+  {
+   "op": "delete_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std-missing"
+   },
+   "response": {}
+  },
+  {
+   "op": "list_topics",
+   "request": {},
+   "response": {
+    "Topics": [
+     "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "arn:aws:sns:<region>:<account>:<prefix>-std"
+    ]
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-151-ü",
+    "MessageDeduplicationId": "bad id!",
+    "MessageGroupId": "g1",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageDeduplicationId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length",
+    "status": 400
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "FilterPolicy": "{\"colour\": [\"blue\", {\"prefix\": \"re\"}]}",
+     "RawMessageDelivery": "false"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+     "FilterPolicy": {
+      "colour": [
+       "blue",
+       {
+        "prefix": "re"
+       }
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "RedrivePolicy",
+    "AttributeValue": "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<prefix>-q1\"}",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+     "FilterPolicy": {
+      "colour": [
+       "blue",
+       {
+        "prefix": "re"
+       }
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "RedrivePolicy": {
+      "deadLetterTargetArn": "arn:aws:sqs:<region>:<account>:<prefix>-q1"
+     },
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     }
+    ]
+   }
+  },
+  {
+   "op": "unsubscribe",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-3>"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Subscription does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "FifoTopic",
+    "AttributeValue": "false",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: AttributeName",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Attributes": {
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-std",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-153-line\nbreak",
+      "MessageAttributes": {
+       "a5": {
+        "BinaryValue": "b64:Z/8w",
+        "DataType": "Binary"
+       }
+      },
+      "MessageDeduplicationId": "bd153",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e1",
+      "Message": "b-155-bb",
+      "MessageDeduplicationId": "bd155",
+      "MessageGroupId": "g0"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-157-bb",
+      "MessageDeduplicationId": "bd157",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-159-a",
+      "MessageAttributes": {
+       "a0": {
+        "DataType": "String.custom",
+        "StringValue": "blue"
+       }
+      },
+      "MessageDeduplicationId": "bd159",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-161-ü",
+      "MessageDeduplicationId": "bd161",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e5",
+      "Message": "b-163-a",
+      "MessageAttributes": {
+       "k": {
+        "DataType": "String",
+        "StringValue": "v"
+       }
+      },
+      "MessageDeduplicationId": "bd163",
+      "MessageGroupId": "g0"
+     },
+     {
+      "Id": "e6",
+      "Message": "b-165-line\nbreak",
+      "MessageDeduplicationId": "bd165",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e7",
+      "Message": "b-167-bb",
+      "MessageDeduplicationId": "bd167",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e8",
+      "Message": "b-169-a",
+      "MessageDeduplicationId": "bd169",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e9",
+      "Message": "b-171-{}",
+      "MessageAttributes": {
+       "n": {
+        "DataType": "Number",
+        "StringValue": "abc"
+       }
+      },
+      "MessageDeduplicationId": "bd171",
+      "MessageGroupId": "g1"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "ParameterValueInvalid",
+    "message": "Could not cast message attribute 'n' value to number.",
+    "status": 400
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "FilterPolicy": "{\"colour\": [\"blue\", {\"prefix\": \"re\"}]}"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo",
+     "FilterPolicy": {
+      "colour": [
+       "blue",
+       {
+        "prefix": "re"
+       }
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "RedrivePolicy",
+    "AttributeValue": "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo\"}",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo",
+     "FilterPolicy": {
+      "colour": [
+       "blue",
+       {
+        "prefix": "re"
+       }
+      ]
+     },
+     "FilterPolicyScope": "MessageAttributes",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "RedrivePolicy": {
+      "deadLetterTargetArn": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo"
+     },
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-2>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     }
+    ]
+   }
+  },
+  {
+   "op": "list_topics",
+   "request": {},
+   "response": {
+    "Topics": [
+     "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "arn:aws:sns:<region>:<account>:<prefix>-std"
+    ]
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "FilterPolicy": "{\"colour\": [\"blue\", {\"prefix\": \"re\"}]}",
+     "FilterPolicyScope": "Body",
+     "RawMessageDelivery": "false"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Attributes Reason: FilterPolicyScope: Invalid value [Body]. Please use either MessageBody or MessageAttributes",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     }
+    ]
+   }
+  },
+  {
+   "op": "unsubscribe",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-5>"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Subscription does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "m",
+    "MessageGroupId": "g",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-172-a",
+    "MessageAttributes": {
+     "a0": {
+      "DataType": "String.Array",
+      "StringValue": "[\"x\", 1, true]"
+     },
+     "a1": {
+      "BinaryValue": "b64:s3BY",
+      "DataType": "Binary"
+     }
+    },
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "NoSuchAttribute",
+    "AttributeValue": "1",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: AttributeName",
+    "status": 400
+   }
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Attributes": {
+     "DisplayName": "",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-std",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "RawMessageDelivery": "true"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Attributes Reason: Subscription already exists with different attributes",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     }
+    ]
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std",
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    ]
+   }
+  },
+  {
+   "op": "set_topic_attributes",
+   "request": {
+    "AttributeName": "DisplayName",
+    "AttributeValue": "üüü",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Attributes": {
+     "ContentBasedDeduplication": "false",
+     "DisplayName": "üüü",
+     "EffectiveDeliveryPolicy": {
+      "http": {
+       "defaultHealthyRetryPolicy": {
+        "backoffFunction": "linear",
+        "maxDelayTarget": 20,
+        "minDelayTarget": 20,
+        "numMaxDelayRetries": 0,
+        "numMinDelayRetries": 0,
+        "numNoDelayRetries": 0,
+        "numRetries": 3
+       },
+       "defaultRequestPolicy": {
+        "headerContentType": "text/plain; charset=UTF-8"
+       },
+       "disableSubscriptionOverrides": false
+      }
+     },
+     "FifoTopic": "true",
+     "Owner": "<account>",
+     "Policy": {
+      "Id": "__default_policy_ID",
+      "Statement": [
+       {
+        "Action": [
+         "SNS:GetTopicAttributes",
+         "SNS:SetTopicAttributes",
+         "SNS:AddPermission",
+         "SNS:RemovePermission",
+         "SNS:DeleteTopic",
+         "SNS:Subscribe",
+         "SNS:ListSubscriptionsByTopic",
+         "SNS:Publish"
+        ],
+        "Condition": {
+         "StringEquals": {
+          "AWS:SourceOwner": "<account>"
+         }
+        },
+        "Effect": "Allow",
+        "Principal": {
+         "AWS": "*"
+        },
+        "Resource": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+        "Sid": "__default_statement_ID"
+       }
+      ],
+      "Version": "2008-10-17"
+     },
+     "SubscriptionsConfirmed": "<count>",
+     "SubscriptionsDeleted": "<count>",
+     "SubscriptionsPending": "<count>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo",
+     "TracingConfig": "Active"
+    }
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "{\"default\": \"d\", \"sqs\": \"q\"}",
+    "MessageStructure": "json",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>"
+   }
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "set_subscription_attributes",
+   "request": {
+    "AttributeName": "FilterPolicyScope",
+    "AttributeValue": "MessageBody",
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>"
+   },
+   "response": {
+    "Attributes": {
+     "ConfirmationWasAuthenticated": "true",
+     "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2",
+     "Owner": "<account>",
+     "PendingConfirmation": "false",
+     "Protocol": "sqs",
+     "RawMessageDelivery": "false",
+     "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>",
+     "SubscriptionPrincipal": "<principal>",
+     "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+    }
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-8>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+     }
+    ]
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "x0",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x1",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x2",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x3",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x4",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x5",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x6",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x7",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x8",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x9",
+      "Message": "b-175-{}"
+     },
+     {
+      "Id": "x10",
+      "Message": "b-175-{}"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "TooManyEntriesInBatchRequest",
+    "message": "The batch request contains more entries than permissible.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-192-bb",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "MessageId": "<message-id>"
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "m",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std-missing"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Topic does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std-missing"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Topic does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-194-{}",
+    "MessageDeduplicationId": "d194",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-196-bb",
+    "MessageGroupId": "g2",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The topic should either have ContentBasedDeduplication enabled or MessageDeduplicationId provided explicitly",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-198-ü",
+    "MessageDeduplicationId": "d198",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "f-200-bb",
+    "MessageDeduplicationId": "d200",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-201-{}",
+    "MessageAttributes": {
+     "n": {
+      "DataType": "Number",
+      "StringValue": "abc"
+     }
+    },
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "ParameterValueInvalid",
+    "message": "Could not cast message attribute 'n' value to number.",
+    "status": 400
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+    "Protocol": "sqs",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>"
+   }
+  },
+  {
+   "op": "subscribe",
+   "request": {
+    "Attributes": {
+     "FilterPolicy": "{\"x\": \"not a list\"}"
+    },
+    "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0.fifo",
+    "Protocol": "sqs",
+    "ReturnSubscriptionArn": true,
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Attributes Reason: FilterPolicy: \"x\" must be an object or an array\n at [Source: (String)\"{\"x\":\"not a list\"}\"; line: 1, column: 7]",
+    "status": 400
+   }
+  },
+  {
+   "op": "list_subscriptions_by_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "Subscriptions": [
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q0",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-0>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q1",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-2>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     },
+     {
+      "Endpoint": "arn:aws:sqs:<region>:<account>:<prefix>-q2.fifo",
+      "Owner": "<account>",
+      "Protocol": "sqs",
+      "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo:<sub-7>",
+      "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+     }
+    ]
+   }
+  },
+  {
+   "op": "unsubscribe",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_subscription_attributes",
+   "request": {
+    "SubscriptionArn": "arn:aws:sns:<region>:<account>:<prefix>-std:<sub-6>"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Subscription does not exist",
+    "status": 404
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-203-{}",
+      "MessageDeduplicationId": "bd203",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e1",
+      "Message": "b-205-bb",
+      "MessageDeduplicationId": "bd205",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-207-bb",
+      "MessageDeduplicationId": "bd207",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-209-ü",
+      "MessageDeduplicationId": "bd209",
+      "MessageGroupId": "g1"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-211-ü",
+      "MessageAttributes": {
+       "a3": {
+        "DataType": "String.Array",
+        "StringValue": "[\"x\", 1, true]"
+       },
+       "a4": {
+        "BinaryValue": "b64:JFe9",
+        "DataType": "Binary"
+       },
+       "a9": {
+        "DataType": "String.Array",
+        "StringValue": "[\"x\", 1, true]"
+       }
+      },
+      "MessageDeduplicationId": "bd211",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e5",
+      "Message": "b-213-{}",
+      "MessageDeduplicationId": "bd213",
+      "MessageGroupId": "g2"
+     },
+     {
+      "Id": "e6",
+      "Message": "b-215-bb",
+      "MessageDeduplicationId": "bd215"
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-f.fifo"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: The MessageGroupId parameter is required for FIFO topics",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "",
+    "MessageAttributes": {
+     "a0": {
+      "DataType": "String",
+      "StringValue": "x"
+     },
+     "a5": {
+      "DataType": "Number",
+      "StringValue": "54"
+     }
+    },
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Empty message",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [
+     {
+      "Id": "e0",
+      "Message": "b-218-line\nbreak",
+      "MessageAttributes": {
+       "a2": {
+        "DataType": "Number",
+        "StringValue": "616"
+       },
+       "a4": {
+        "DataType": "String",
+        "StringValue": "ünï"
+       }
+      }
+     },
+     {
+      "Id": "e1",
+      "Message": "b-220-line\nbreak"
+     },
+     {
+      "Id": "e2",
+      "Message": "b-222-{}"
+     },
+     {
+      "Id": "e3",
+      "Message": "b-224-ü"
+     },
+     {
+      "Id": "e4",
+      "Message": "b-226-line\nbreak"
+     },
+     {
+      "Id": "e5",
+      "Message": "b-228-bb",
+      "MessageAttributes": {
+       "a3": {
+        "DataType": "Number",
+        "StringValue": "628"
+       },
+       "a9": {
+        "BinaryValue": "b64:yNB4",
+        "DataType": "Binary"
+       }
+      }
+     }
+    ],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Failed": [],
+    "Successful": [
+     {
+      "Id": "e0",
+      "MessageId": "<message-id>"
+     },
+     {
+      "Id": "e1",
+      "MessageId": "<message-id>"
+     },
+     {
+      "Id": "e2",
+      "MessageId": "<message-id>"
+     },
+     {
+      "Id": "e3",
+      "MessageId": "<message-id>"
+     },
+     {
+      "Id": "e4",
+      "MessageId": "<message-id>"
+     },
+     {
+      "Id": "e5",
+      "MessageId": "<message-id>"
+     }
+    ]
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "p-229-{}",
+    "MessageAttributes": {
+     "a9": {
+      "DataType": "Number",
+      "StringValue": "744"
+     }
+    },
+    "Subject": "sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Subject",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish_batch",
+   "request": {
+    "PublishBatchRequestEntries": [],
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "EmptyBatchRequest",
+    "message": "The batch request doesn't contain any entries.",
+    "status": 400
+   }
+  },
+  {
+   "op": "publish",
+   "request": {
+    "Message": "",
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "InvalidParameter",
+    "message": "Invalid parameter: Empty message",
+    "status": 400
+   }
+  },
+  {
+   "op": "tag_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std",
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": ""
+     }
+    ]
+   },
+   "response": {}
+  },
+  {
+   "op": "list_tags_for_resource",
+   "request": {
+    "ResourceArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "Tags": [
+     {
+      "Key": "t0",
+      "Value": ""
+     }
+    ]
+   }
+  },
+  {
+   "op": "delete_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {}
+  },
+  {
+   "op": "delete_topic",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {}
+  },
+  {
+   "op": "get_topic_attributes",
+   "request": {
+    "TopicArn": "arn:aws:sns:<region>:<account>:<prefix>-std"
+   },
+   "response": {
+    "error": "NotFound",
+    "message": "Topic does not exist",
+    "status": 404
+   }
+  }
+ ],
+ "steps_requested": 150,
+ "target": "aws",
+ "version": 1
+}
