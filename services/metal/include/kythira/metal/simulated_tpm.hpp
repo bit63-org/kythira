@@ -41,27 +41,9 @@
 
 namespace kythira::metal {
 
-/// TPMA_OBJECT of the TCG default EK template (EK Credential Profile,
-/// template L-1/L-2).
-inline constexpr std::uint32_t ek_template_attributes =
-    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
-    tpm2::attr::admin_with_policy | tpm2::attr::restricted | tpm2::attr::decrypt;
-/// TPMA_OBJECT `tpm2_createak` gives an attestation key.
-inline constexpr std::uint32_t ak_attributes =
-    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
-    tpm2::attr::user_with_auth | tpm2::attr::restricted | tpm2::attr::sign;
-/// TPMA_OBJECT of a TLS key: signing, unrestricted, never leaving the TPM.
-inline constexpr std::uint32_t tls_key_attributes =
-    tpm2::attr::fixed_tpm | tpm2::attr::fixed_parent | tpm2::attr::sensitive_data_origin |
-    tpm2::attr::user_with_auth | tpm2::attr::sign;
-
-namespace detail {
-
-struct x509_name_free {
-    void operator()(X509_NAME* p) const noexcept { X509_NAME_free(p); }
-};
-
-}  // namespace detail
+// ek_template_attributes, ak_attributes, tls_key_attributes, tpm2b_public
+// and detail::x509_name_free: enrollment.hpp, which the real host's
+// attestation (host_attestation.hpp) shares.
 
 /// The public area of a P-256 key as a TPM object. `restricted_decrypt`
 /// gives it the EK template's symmetric algorithm (AES-128-CFB); signing
@@ -90,13 +72,6 @@ struct x509_name_free {
     p.ecc_y = std::move(y);
     p.marshaled = tpm2::marshal_tpmt_public(p);
     return p;
-}
-
-/// `TPM2B_PUBLIC` of a public area.
-[[nodiscard]] inline auto tpm2b_public(const tpm2::public_area& p) -> tpm2::bytes {
-    tpm2::writer w;
-    w.tpm2b(p.marshaled);
-    return std::move(w).take();
 }
 
 /// A software TPM with P-256 keys.
