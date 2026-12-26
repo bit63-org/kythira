@@ -266,15 +266,26 @@ struct cpu_info {
 }
 
 /// Drives, by name.
-[[nodiscard]] inline auto drives(const fs::path& root) -> std::vector<discovered_drive> {
-    std::vector<discovered_drive> out;
+/// A drive and where it is: its block device's name (`nvme0n1`, `sda`)
+/// and, for an NVMe namespace, its controller's (`nvme0`), whose
+/// character device takes admin commands. The wipe image works on these.
+struct block_drive {
+    std::string name;
+    std::string nvme_controller;
+    discovered_drive drive;
+};
+
+[[nodiscard]] inline auto block_drives(const fs::path& root) -> std::vector<block_drive> {
+    std::vector<block_drive> out;
     const auto dir = root / "sys/block";
     for (const auto& name : detail::entries(dir)) {
         const auto node = dir / name;
         if (!detail::has_device(node) || name.starts_with("sr")) {
             continue;
         }
-        discovered_drive d;
+        block_drive b;
+        b.name = name;
+        auto& d = b.drive;
         d.bytes = detail::read_u64(node / "size").value_or(0) * 512;
         if (d.bytes == 0) {
             continue;  // an empty card reader slot, a drive with no medium
@@ -296,10 +307,28 @@ struct cpu_info {
                 d.serial = vpd_serial(*page);
             }
         }
-        out.push_back(std::move(d));
+        if (name.starts_with("nvme")) {
+            // /sys/block/nvme0n1/device is the controller, nvme0.
+            std::error_code ec;
+            const auto ctrl = fs::read_symlink(node / "device", ec);
+            if (!ec && ctrl.filename().string().starts_with("nvme")) {
+                b.nvme_controller = ctrl.filename().string();
+            } else if (const auto n = name.find('n', 4); n != std::string::npos) {
+                b.nvme_controller = name.substr(0, n);
+            }
+        }
+        out.push_back(std::move(b));
         if (out.size() == discovery_limits::drives) {
             break;
         }
+    }
+    return out;
+}
+
+[[nodiscard]] inline auto drives(const fs::path& root) -> std::vector<discovered_drive> {
+    std::vector<discovered_drive> out;
+    for (auto& b : block_drives(root)) {
+        out.push_back(std::move(b.drive));
     }
     return out;
 }
