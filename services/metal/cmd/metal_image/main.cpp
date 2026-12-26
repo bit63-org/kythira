@@ -29,6 +29,7 @@
 // otherwise.
 
 #include <kythira/metal/image_init.hpp>
+#include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
 #include <sys/mount.h>
@@ -188,6 +189,37 @@ auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const st
     return 1;
 }
 
+/// The self-checks (task 7b-1): measured, signed with the TLS key made
+/// again from its unique value, and posted until the data layer takes
+/// them. A host whose checks are not taken does not start its service.
+auto run_checks(const options& o, const m::host_tpm::transport& tpm,
+                const init::host_provisioning& p, const init::enrolled& e) -> bool {
+    namespace checks = m::image_checks;
+    const auto t = m::host_tpm::retrying(tpm);
+    auto keys = m::host_tpm::load_enrollment_keys(t, e.ak_unique, e.tls_unique);
+    if (!keys.ok()) {
+        say("cannot make the TLS key again: " + keys.error());
+        return false;
+    }
+    const auto report = checks::measure(o.root, m::image_wipe::device_access(o.dev));
+    say("self-checks: " + std::to_string(report.memory_bytes >> 20U) + " MiB, " +
+        std::to_string(report.cpus) + " CPUs, " + std::to_string(report.drives.size()) +
+        " drives, " + std::to_string(report.links.size()) + " links, IOMMU " +
+        (report.iommu ? "on" : "off") + ", Secure Boot " + (report.secure_boot ? "on" : "off"));
+    const auto outcome = checks::post_checks(p.host_id, report, e.certificate_pem,
+                                             checks::tpm_signer(t, keys->tls.handle), p.boot_url,
+                                             send_with(o), pause_for);
+    m::host_tpm::unload(t, *keys);
+    if (outcome.accepted) {
+        say("self-checks taken: " + outcome.detail);
+        return true;
+    }
+    say("self-checks not taken after " + std::to_string(outcome.attempts) + " attempts: " +
+        (outcome.status != 0 ? "HTTP " + std::to_string(outcome.status) + " " : "") +
+        outcome.detail);
+    return false;
+}
+
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int {
     auto p = init::parse_host_provisioning(file);
     if (!p) {
@@ -221,6 +253,9 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
         !write_file(dir / "tls.unique", hex(e->tls_unique) + "\n", 0600) ||
         !write_file(dir / "provisioning", file, 0644)) {
         say("cannot write the certificate under " + o.state);
+        return 1;
+    }
+    if (!run_checks(o, tpm, *p, *e)) {
         return 1;
     }
     if (!std::filesystem::exists(o.service)) {
@@ -327,6 +362,13 @@ auto main(int argc, char** argv) -> int {
     // its command line; the image's is fixed, so nothing is expected.
     mount_one("proc", "/proc");
     mount_one("sysfs", "/sys");
+    // Read only: the self-checks read the SecureBoot variable, and nothing
+    // here may change one.
+    if (::mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs",
+                MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, nullptr) != 0 &&
+        errno != EBUSY && errno != ENOENT) {
+        say(std::string("cannot mount efivarfs: ") + std::strerror(errno));
+    }
     ::mkdir("/dev", 0755);
     if (::mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, nullptr) != 0 && errno != EBUSY) {
         say(std::string("cannot mount /dev: ") + std::strerror(errno));

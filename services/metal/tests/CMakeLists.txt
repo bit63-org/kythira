@@ -121,6 +121,13 @@ kythira_metal_test(metal_host_checks_wire_test metal_host_checks_wire_test.cpp)
 set_tests_properties(metal_host_checks_wire_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 7b-1: a role image's self-check report read from a sysfs tree and
+# its drives' health commands (the post is in metal_host_checks_wire_test,
+# and signed in swtpm in metal_host_attestation_swtpm).
+kythira_metal_test(metal_image_checks_test metal_image_checks_test.cpp)
+set_tests_properties(metal_image_checks_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+
 # Task 12a, Requirements 11.1-11.7, 13.1: revoke before the wipe, the
 # one-use wipe token, the per-drive report, and lost hosts retired unwiped.
 kythira_metal_test(metal_wipe_test metal_wipe_test.cpp)

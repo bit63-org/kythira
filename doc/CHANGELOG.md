@@ -5,6 +5,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 26, 2026)
 
+- **A role image checks itself before it serves.** After enrolling, the
+  boot image's init reads what the machine is (memory, CPUs, each drive's
+  health from its NVMe health log or SATA SMART status, IOMMU groups,
+  link speeds, Secure Boot and the NUMA topology), signs the report in
+  the TPM with the key it just enrolled and posts it to its boot node.
+  It learns which checks step to sign for from the data layer, which
+  now names the current step when a verified report names another
+  (metal-host-lifecycle task 7b-1).
+
 - **The boot image wipes a machine on its way out.** A wipe boot's
   provisioning file now carries the wipe step, and the image's init
   then sanitizes every drive instead of enrolling: NVMe Sanitize with

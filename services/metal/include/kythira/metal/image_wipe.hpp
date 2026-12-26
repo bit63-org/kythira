@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -215,6 +216,13 @@ struct ata_request {
     } dir = direction::none;
     bytes data;
     std::uint32_t timeout_s = 30;
+    /// LBA 23:0 as sent (SMART takes its signature in LBA mid and high).
+    std::uint32_t lba = 0;
+    /// Ask for the registers back (`CK_COND`): `lba_out` then holds LBA
+    /// 23:0 as the drive left them, from the ATA status return sense
+    /// descriptor.
+    bool check_condition = false;
+    std::uint32_t lba_out = 0;
     bool ok = false;
     std::string detail;
 };
@@ -226,6 +234,12 @@ inline constexpr std::uint8_t identify = 0xEC;
 inline constexpr std::uint8_t security_set_password = 0xF1;
 inline constexpr std::uint8_t security_erase_prepare = 0xF3;
 inline constexpr std::uint8_t security_erase_unit = 0xF4;
+inline constexpr std::uint8_t smart = 0xB0;
+inline constexpr std::uint16_t smart_return_status = 0xDA;
+/// SMART's signature in LBA 23:8, and what RETURN STATUS leaves there
+/// when a threshold is exceeded.
+inline constexpr std::uint32_t smart_signature = 0xC24F00;
+inline constexpr std::uint32_t smart_threshold_exceeded = 0x2CF400;
 /// IDENTIFY word 128 (security status) bits.
 inline constexpr std::uint16_t sec_supported = 1U << 0U;
 inline constexpr std::uint16_t sec_enabled = 1U << 1U;
@@ -518,16 +532,43 @@ private:
     using d = ata_request::direction;
     const std::uint8_t protocol = r.dir == d::in ? 4 : r.dir == d::out ? 5 : 3;
     cdb[1] = static_cast<std::uint8_t>(protocol << 1U);
-    // T_DIR (bit 3) for reads, BYT_BLOK (bit 2), T_LENGTH 2 (the count).
+    // T_DIR (bit 3) for reads, BYT_BLOK (bit 2), T_LENGTH 2 (the count);
+    // CK_COND (bit 5) to have the registers returned.
     cdb[2] = r.dir == d::none ? 0x00 : r.dir == d::in ? 0x0E : 0x06;
+    if (r.check_condition) {
+        cdb[2] = static_cast<std::uint8_t>(cdb[2] | 0x20U);
+    }
     cdb[3] = static_cast<std::uint8_t>(r.features >> 8U);
     cdb[4] = static_cast<std::uint8_t>(r.features & 0xFFU);
     const std::uint16_t count = r.dir == d::none ? r.count : 1;
     cdb[5] = static_cast<std::uint8_t>(count >> 8U);
     cdb[6] = static_cast<std::uint8_t>(count & 0xFFU);
+    cdb[8] = static_cast<std::uint8_t>(r.lba & 0xFFU);
+    cdb[10] = static_cast<std::uint8_t>((r.lba >> 8U) & 0xFFU);
+    cdb[12] = static_cast<std::uint8_t>((r.lba >> 16U) & 0xFFU);
     cdb[13] = 0x40;  // device: LBA mode
     cdb[14] = r.command;
     return cdb;
+}
+
+/// LBA 23:0 and the status register from descriptor-format sense data
+/// (response code 0x72) holding an ATA status return descriptor; nothing
+/// when it holds none.
+[[nodiscard]] inline auto ata_returned_lba(std::span<const std::uint8_t> sense)
+    -> std::optional<std::pair<std::uint32_t, std::uint8_t>> {
+    if (sense.size() < 8 || (sense[0] & 0x7FU) != 0x72) {
+        return std::nullopt;
+    }
+    const std::size_t end = std::min<std::size_t>(sense.size(), 8U + sense[7]);
+    for (std::size_t i = 8; i + 2 <= end; i += 2U + sense[i + 1]) {
+        if (sense[i] == 0x09 && sense[i + 1] >= 0x0C && i + 14 <= end) {
+            const std::uint32_t lba = std::uint32_t{sense[i + 7]} |
+                                      (std::uint32_t{sense[i + 9]} << 8U) |
+                                      (std::uint32_t{sense[i + 11]} << 16U);
+            return std::pair{lba, sense[i + 13]};
+        }
+    }
+    return std::nullopt;
 }
 
 /// ATA commands to `/dev/<sd>` through `SG_IO`.
@@ -557,6 +598,17 @@ private:
             r.ok = false;
             r.detail = std::string("SG_IO: ") + std::strerror(errno);
             return;
+        }
+        // With CK_COND the registers come back as CHECK CONDITION with an
+        // ATA status return descriptor (0x09); its status byte says
+        // whether the command itself failed (ERR, bit 0).
+        if (r.check_condition && io.host_status == 0) {
+            if (const auto lba = ata_returned_lba(sense)) {
+                r.lba_out = lba->first;
+                r.ok = (lba->second & 0x01U) == 0;
+                r.detail = r.ok ? "" : "the drive reported an error";
+                return;
+            }
         }
         // An ATA error comes back as CHECK CONDITION with sense data; a
         // device that is not ATA behind the SCSI layer says so the same way.

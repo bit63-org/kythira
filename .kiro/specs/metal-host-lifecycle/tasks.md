@@ -294,7 +294,11 @@ is one PR unless noted.
     unique values under `/run/kythira`, then runs the image's service;
     checked against swtpm through the data layer's own enroll, renew and
     cordon (`metal_host_attestation_swtpm`)
-  - [ ] 7b. The host image build (a node binary in the UKI, its data
+  - [x] 7b-1. The role image checks itself once enrolled: drive health
+    (NVMe health log, SATA SMART status), IOMMU groups, links, Secure
+    Boot, topology; signed in the TPM and posted, its step learned from
+    the data layer's 409 (`image_checks.hpp`, `metal_image_checks_test`)
+  - [ ] 7b-2. The host image build (a node binary in the UKI, its data
     drives, TLS from the TPM-held key) and a QEMU boot that enrolls
   - [ ] 7c. The `service_vm` build of the same content, its PCR 13
     recorded per image
