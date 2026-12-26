@@ -17,6 +17,8 @@
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/enrollment_service.hpp>
 #include <kythira/metal/host_attestation.hpp>
+#include <kythira/metal/host_checks_wire.hpp>
+#include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/workflow.hpp>
@@ -28,12 +30,17 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <unistd.h>
 
 namespace m = kythira::metal;
 namespace t2 = kythira::metal::tpm2;
@@ -429,6 +436,47 @@ BOOST_AUTO_TEST_CASE(the_role_image_enrolls_through_its_boot_node) {
     BOOST_TEST(e->ak_unique.size() == 32U);
     BOOST_TEST(e->tls_unique.size() == 32U);
     BOOST_TEST(w.host(id).state == checking);
+
+    // Task 7b-1: the self-checks signed in the TPM by the TLS key, made
+    // again from its unique value, verified by the data layer against the
+    // certificate just issued; the step is learned from a 409.
+    {
+        namespace ic = kythira::metal::image_checks;
+        const auto ca_file = std::filesystem::temp_directory_path() /
+                             ("kythira-attest-ca-" + std::to_string(::getpid()) + ".pem");
+        std::ofstream(ca_file) << w.ca.ca_chain_pem();
+        const m::checks_verifier verifier(ca_file);
+        std::filesystem::remove(ca_file);
+        auto keys = ht::load_enrollment_keys(t, e->ak_unique, e->tls_unique);
+        BOOST_TEST_REQUIRE(keys.ok(), (keys.ok() ? "" : keys.error()));
+        for (int i = 0; i < 50 && w.host(id).step.kind != m::step_kind::checks; ++i) {
+            w.now += 1000;
+            (void)w.engine->tick(w.now);
+        }
+        m::self_check_report report{.memory_bytes = std::uint64_t{64} << 30U,
+                                    .cpus = 32,
+                                    .drives = {{.serial = "D1", .healthy = true}},
+                                    .links = {{.name = "eth0", .mbps = 25'000, .storage = true}},
+                                    .iommu = true,
+                                    .secure_boot = true};
+        int posts = 0;
+        const auto posted = ic::post_checks(
+            id, report, e->certificate_pem, ic::tpm_signer(t, keys->tls.handle), p->boot_url,
+            [&](std::string_view, const https::request& r) -> t2::decoded<https::response> {
+                ++posts;
+                // The certificate is checked at the wall clock's time.
+                const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+                const auto a = m::accept_checks(w.registry, verifier, r.body, "bn-1", wall);
+                return https::response{static_cast<int>(a.status), m::encode_checks_answer(a)};
+            },
+            [](std::chrono::seconds) {});
+        ht::unload(t, *keys);
+        BOOST_TEST_REQUIRE(posted.accepted, posted.detail);
+        BOOST_TEST(posts == 2);
+        BOOST_TEST((w.host(id).checks == report));
+    }
 
     // A refusal that retrying cannot change is final at once.
     urls.clear();

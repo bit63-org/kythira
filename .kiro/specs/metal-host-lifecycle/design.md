@@ -675,6 +675,43 @@ them); it applies from the host's next checks. `DescribeHosts` shows it
 and the host's last report under `Checks`. Registry snapshot version 7
 keeps the override.
 
+As built (task 7b-1, `image_checks.hpp` and the image's init): once a
+role image has enrolled it checks itself before it starts its service,
+and a host whose checks are not taken does not start it. The report is
+read from sysfs and the drives:
+
+- Memory and CPUs as the discovery report reads them.
+- Each data drive's health: an NVMe controller's SMART / Health log
+  (log 0x02, healthy with no critical warning and the available spare at
+  or above its threshold), a SATA drive's SMART RETURN STATUS (sent with
+  `CK_COND`, so the registers come back in the ATA status return sense
+  descriptor; healthy unless they read "threshold exceeded"). A drive no
+  health command reaches is reported unhealthy, for the role's checks
+  to judge. Namespaces of one controller are reported once.
+- Each drive's IOMMU group, the nearest ancestor of its device in sysfs
+  that has one, and whether the group holds only it and bridges.
+- Each physical NIC's negotiated speed. Every NIC with a link is counted
+  as a storage link: the image has one network, the one it booted over.
+- An IOMMU is on when any IOMMU group exists, and Secure Boot when the
+  `SecureBoot` EFI variable says so (the kernel gains `CONFIG_EFIVAR_FS`
+  and the init mounts efivarfs read only to read it).
+- The topology: NUMA nodes with their CPUs and memory (one node with
+  every online CPU when sysfs lists none), each core's threads, each
+  drive's node, and strict invalidation when every IOMMU group's `type`
+  is `DMA` rather than the lazy `DMA-FQ`.
+
+The report is signed by `TPM2_Sign` with the TLS key, made again from
+its saved `unique` value. A report names its checks step, which begins
+only after enrollment, when the provisioning file has long been
+written, so the image signs a report for step 0 first. The data layer,
+having verified the signature (so only the host learns this), answers a
+report for a step that is not current with 409 and `CurrentSeq`, the
+current one. The image then signs again for that step. A report stays
+bound to its step, so an old one cannot pass a later boot's checks. A
+409 without a step (the step has not begun), no answer or a 5xx is tried
+again after 2, 4, 8 ... seconds, up to ten times; any other refusal is
+final.
+
 ### Wipe order
 
 Credentials go first: the certificate is revoked before the wipe image

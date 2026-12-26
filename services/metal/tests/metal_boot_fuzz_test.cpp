@@ -22,6 +22,7 @@
 #include <kythira/metal/host_attestation.hpp>
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
+#include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
@@ -416,6 +417,11 @@ BOOST_AUTO_TEST_CASE(wipe_image_inputs) {
         const auto a = as_bytes(mutate(ata, rng));
         (void)w::identify_word(a, 128);
         (void)w::erase_timeout_s(a, true);
+        // Task 7b-1: a health log, sense data, a 409's step.
+        (void)m::image_checks::parse_health_log(as_bytes(mutate(log, rng)));
+        const auto sense = as_bytes(mutate(ata.substr(0, 32), rng));
+        (void)w::ata_returned_lba(sense);
+        (void)m::image_checks::current_seq(mutate(R"({"message":"no","CurrentSeq":12})", rng));
     }
     BOOST_TEST_MESSAGE(orders << " mutated wipe orders read");
 }

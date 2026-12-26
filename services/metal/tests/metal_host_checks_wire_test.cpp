@@ -21,6 +21,7 @@
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/host_checks_wire.hpp>
+#include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/simulated_hosts.hpp>
 #include <kythira/metal/workflow.hpp>
 
@@ -346,6 +347,8 @@ BOOST_AUTO_TEST_CASE(a_signed_report_through_the_boot_surface_finishes_checks) {
     // Signed for a step the host is not on.
     auto r = post(host.sign({.host_id = id, .seq = seq + 1, .report = report()}));
     BOOST_TEST(r.status == 409U, r.body);
+    // The host, whose signature verified, learns the step it is on.
+    BOOST_TEST(m::image_checks::current_seq(r.body).value_or(0) == seq);
     r = post(body);
     BOOST_TEST_REQUIRE(r.status == 200U, r.body);
     BOOST_TEST(outcome(r.body) == "done");
@@ -432,4 +435,77 @@ BOOST_AUTO_TEST_CASE(a_boot_node_apart_relays_but_cannot_forge) {
     const auto none = m::serve_boot_uplink(w.registry, "POST", m::boot_checks_path, body,
                                            m::bytes(32, 1), now_s() * 1000);
     BOOST_TEST(none.status == 501U);
+}
+
+// Task 7b-1: the role image's own poster against the boot surface. It
+// knows no step, so it signs for step 0, learns the current one from the
+// 409 and signs again; before the step begins it waits.
+BOOST_AUTO_TEST_CASE(the_role_image_learns_its_step_and_finishes_checks) {
+    m::test::test_pki pki;
+    world w;
+    const auto id = w.add_host(3, "bn-1");
+    const host_identity host(pki, m::host_common_name(id));
+    m::local_uplink local(w.registry, "bn-1", [&] { return now_s() * 1000; });
+    m::directory_image_store images(pki.dir());
+    m::boot_server server({}, local, images);
+    const m::checks_verifier v(pki.ca_path());
+    local.take_checks(&v);
+
+    // ECDSA over the digest, as TPM2_Sign does it.
+    const m::image_checks::report_signer sign =
+        [&](m::tpm2::byte_view digest) -> m::tpm2::decoded<m::bytes> {
+        const std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
+            EVP_PKEY_CTX_new(host.key.get(), nullptr), &EVP_PKEY_CTX_free);
+        std::size_t n = 0;
+        if (!ctx || EVP_PKEY_sign_init(ctx.get()) != 1 ||
+            EVP_PKEY_sign(ctx.get(), nullptr, &n, digest.data(), digest.size()) != 1) {
+            return m::tpm2::failed("cannot sign");
+        }
+        m::bytes sig(n);
+        if (EVP_PKEY_sign(ctx.get(), sig.data(), &n, digest.data(), digest.size()) != 1) {
+            return m::tpm2::failed("cannot sign");
+        }
+        sig.resize(n);
+        return sig;
+    };
+    std::vector<std::uint64_t> seqs;
+    bool begun = false;
+    std::uint64_t seq = 0;
+    const m::image_init::sender send =
+        [&](std::string_view url,
+            const m::image_https::request& req) -> m::tpm2::decoded<m::image_https::response> {
+        BOOST_TEST(url == "https://bn/v1/checks");
+        const auto sent = m::decode_signed_checks(req.body);
+        BOOST_TEST_REQUIRE(sent.ok());
+        seqs.push_back(m::decode_checks_json(sent->report)->seq);
+        if (!begun) {
+            begun = true;
+            seq = w.to_checks(id, host.serial_hex);
+            return m::image_https::response{409, R"({"message":"the host has not enrolled"})"};
+        }
+        const auto r = server.handle({.method = "POST", .target = "/v1/checks", .body = req.body});
+        return m::image_https::response{static_cast<int>(r.status), r.body};
+    };
+    int slept = 0;
+    const auto posted =
+        m::image_checks::post_checks(id, report(), host.cert_pem, sign, "https://bn", send,
+                                     [&](std::chrono::seconds) { ++slept; });
+    BOOST_TEST_REQUIRE(posted.accepted, posted.detail);
+    BOOST_TEST((seqs == std::vector<std::uint64_t>{0, 0, seq}));
+    BOOST_TEST(slept == 1);
+    BOOST_TEST((w.host(id).checks == report()));
+
+    // A refusal that is not about the step is final.
+    const auto refused = m::image_checks::post_checks(
+        id + 100, report(), host.cert_pem, sign, "https://bn",
+        [&](std::string_view,
+            const m::image_https::request& req) -> m::tpm2::decoded<m::image_https::response> {
+            const auto r =
+                server.handle({.method = "POST", .target = "/v1/checks", .body = req.body});
+            return m::image_https::response{static_cast<int>(r.status), r.body};
+        },
+        [&](std::chrono::seconds) { ++slept; });
+    BOOST_TEST(!refused.accepted);
+    BOOST_TEST(refused.status == 404);
+    BOOST_TEST(refused.attempts == 1);
 }
