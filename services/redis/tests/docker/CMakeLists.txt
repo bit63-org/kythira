@@ -329,6 +329,7 @@ if(_RUNTIME_EXE)
         COMMAND ${CMAKE_COMMAND} -E env
                 ${_RT_ENV}
                 KYTHIRA_CM_COMPOSE_FILE=${_CLUSTER_MEMBER_COMPOSE_FILE}
+                KYTHIRA_CM_OUT=${CMAKE_BINARY_DIR}/cluster-member-out
                 $<TARGET_FILE:docker_cluster_member_chaos_test>
                 --log_level=message
         DEPENDS docker-txn-chaos-image docker-cluster-member-workload-image

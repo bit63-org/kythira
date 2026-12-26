@@ -670,8 +670,20 @@ jobs:
       # version in turn, cluster-client workloads, gateway and primary
       # kills.
       - name: docker-cluster-member-tests
+        id: cluster-member
         if: success() || failure()
         run: cmake --build build --target docker-cluster-member-tests -j"$(nproc)"
+
+      # A failed version's whole container logs (the job log keeps only
+      # their last lines).
+      - name: Upload the cluster member logs
+        if: always() && steps.cluster-member.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: redis-cluster-member-logs-${{ matrix.runtime }}
+          path: build/cluster-member-out/
+          if-no-files-found: ignore
+          retention-days: 14
 
       # The differential suite (redis-general-data-types task 14's
       # scaffold): the same image as the step above, against Redis 7.2 and
