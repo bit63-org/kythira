@@ -1,0 +1,417 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// Topics spread over several groups (`.kiro/specs/sns-compatible-notifications/`
+// task 9, Requirement 10.1): `topic_groups` routes every command to one
+// group, ids name their group, and the service and a delivery worker over
+// `grouped_topic_store` (three local groups, one publish log store) answer
+// and deliver as one group would: lists merged across groups with the same
+// pages and tokens, subscriptions and publishes in their topic's group,
+// and the member list and signing keys in the home group.
+
+#define BOOST_TEST_MODULE sns_topic_groups_test
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/sns/sns_delivery.hpp>
+#include <kythira/sns/sns_topic_groups.hpp>
+
+#include <raft/record_segment_store.hpp>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace sns = kythira::sns;
+namespace az = kythira::aws_auth;
+namespace sv4 = kythira::sigv4;
+namespace q = kythira::aws_query;
+
+namespace {
+
+constexpr std::string_view k_account = "111122223333";
+const std::string k_queue = "arn:aws:sqs:us-east-1:111122223333:inbox";
+constexpr std::uint32_t k_groups = 3;
+
+struct allow_all {
+    az::principal_context who;
+    allow_all() {
+        who.account = std::string(k_account);
+        who.arn = "arn:aws:iam::" + std::string(k_account) + ":user/alice";
+        who.access_key_id = "AKIDALICE";
+    }
+    auto authenticate(const sv4::request&, const sv4::service_rules&) -> az::authn_result {
+        return who;
+    }
+    auto authorize(const az::principal_context&, const az::authz_request&) -> az::authz_decision {
+        az::authz_decision d;
+        d.allowed = true;
+        return d;
+    }
+};
+
+struct temp_dir {
+    std::filesystem::path _path;
+    temp_dir() {
+        static int n = 0;
+        _path = std::filesystem::temp_directory_path() /
+                ("sns_topic_groups_test_" + std::to_string(::getpid()) + "_" + std::to_string(++n));
+        std::filesystem::remove_all(_path);
+        std::filesystem::create_directories(_path);
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(_path, ec);
+    }
+    temp_dir(const temp_dir&) = delete;
+    auto operator=(const temp_dir&) -> temp_dir& = delete;
+    temp_dir(temp_dir&&) = delete;
+    auto operator=(temp_dir&&) -> temp_dir& = delete;
+};
+
+auto element(const std::string& xml, std::string_view tag, std::size_t from = 0) -> std::string {
+    const auto open = "<" + std::string(tag) + ">";
+    const auto close = "</" + std::string(tag) + ">";
+    const auto a = xml.find(open, from);
+    const auto b = xml.find(close, a);
+    if (a == std::string::npos || b == std::string::npos) {
+        return {};
+    }
+    return xml.substr(a + open.size(), b - a - open.size());
+}
+
+auto elements(const std::string& xml, std::string_view tag) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    const auto open = "<" + std::string(tag) + ">";
+    for (auto at = xml.find(open); at != std::string::npos; at = xml.find(open, at + 1)) {
+        out.push_back(element(xml, tag, at));
+    }
+    return out;
+}
+
+struct fixture {
+    temp_dir dir;
+    std::unique_ptr<kythira::record_segment_store> segments = [this] {
+        kythira::record_segment_store_options o;
+        o._data_dir = dir._path;
+        o._barriers_enabled = false;
+        return std::make_unique<kythira::record_segment_store>(o);
+    }();
+    sns::topic_groups groups{k_groups};
+    // One publish log store for every group: ids, and so stream names,
+    // never repeat across groups.
+    std::vector<std::unique_ptr<sns::local_topic_store<>>> stores = [this] {
+        std::vector<std::unique_ptr<sns::local_topic_store<>>> v;
+        for (std::uint32_t g = 0; g < k_groups; ++g) {
+            v.push_back(
+                std::make_unique<sns::local_topic_store<>>(segments.get(), groups.id_space(g)));
+        }
+        return v;
+    }();
+    std::vector<std::unique_ptr<sns::local_delivery_state<>>> states = [this] {
+        std::vector<std::unique_ptr<sns::local_delivery_state<>>> v;
+        for (auto& s : stores) {
+            v.push_back(std::make_unique<sns::local_delivery_state<>>(*s));
+        }
+        return v;
+    }();
+    sns::grouped_topic_store grouped{
+        groups, [this] {
+            std::vector<sns::topic_group_store> v;
+            for (std::uint32_t g = 0; g < k_groups; ++g) {
+                v.push_back({._topics = stores[g].get(), ._delivery = states[g].get()});
+            }
+            return v;
+        }()};
+    std::int64_t now = 1'763'467'200'000;
+
+    allow_all auth;
+    sns::front_end<allow_all> fe{sns::front_end_config{}, auth};
+    sns::sns_service service{grouped, [this] {
+                                 sns::service_config c;
+                                 c._now_ms = [this] { return now; };
+                                 return c;
+                             }()};
+
+    std::vector<sns::sqs_delivery> delivered;
+    sns::delivery_targets targets = [this] {
+        sns::delivery_targets t;
+        t._kythira_sqs = [this](const sns::sqs_delivery& d) {
+            delivered.push_back(d);
+            return sns::delivery_result::ok();
+        };
+        return t;
+    }();
+
+    fixture() { service.attach(fe); }
+
+    auto config() -> sns::delivery_config {
+        sns::delivery_config c;
+        c._owner = "node-1";
+        c._now_ms = [this] { return now; };
+        return c;
+    }
+
+    auto call(std::string_view action,
+              const std::vector<std::pair<std::string, std::string>>& params = {})
+        -> sns::front_end_response {
+        std::string body = "Action=" + std::string(action) + "&Version=2010-03-31";
+        for (const auto& [k, v] : params) {
+            body += "&" + q::url_encode(k) + "=" + q::url_encode(v);
+        }
+        sns::front_end_request r;
+        r._method = "POST";
+        r._path = "/";
+        r._body = std::move(body);
+        r._headers = {{"Host", "sns.us-east-1.amazonaws.com"},
+                      {"Content-Type", "application/x-www-form-urlencoded"}};
+        return fe.handle(r);
+    }
+
+    auto create(std::string_view name) -> std::string {
+        const auto r = call("CreateTopic", {{"Name", std::string(name)}});
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+        return element(r._body, "TopicArn");
+    }
+
+    auto subscribe(const std::string& arn, const std::string& queue) -> std::string {
+        const auto r = call("Subscribe", {{"TopicArn", arn},
+                                          {"Protocol", "sqs"},
+                                          {"Endpoint", queue},
+                                          {"Attributes.entry.1.key", "RawMessageDelivery"},
+                                          {"Attributes.entry.1.value", "true"}});
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+        return element(r._body, "SubscriptionArn");
+    }
+
+    /// Every page of a list call, following NextToken.
+    auto all_pages(std::string_view action, std::string_view tag,
+                   std::vector<std::pair<std::string, std::string>> params = {},
+                   std::size_t* pages = nullptr) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        std::string token;
+        std::size_t n = 0;
+        do {
+            auto p = params;
+            if (!token.empty()) {
+                p.emplace_back("NextToken", token);
+            }
+            const auto r = call(action, p);
+            BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+            const auto page = elements(r._body, tag);
+            out.insert(out.end(), page.begin(), page.end());
+            token = element(r._body, "NextToken");
+            ++n;
+        } while (!token.empty());
+        if (pages != nullptr) {
+            *pages = n;
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(routing)
+
+BOOST_AUTO_TEST_CASE(the_count_is_bounded) {
+    BOOST_CHECK_THROW(sns::topic_groups{0}, std::invalid_argument);
+    BOOST_CHECK_THROW(sns::topic_groups{sns::k_max_topic_groups + 1}, std::invalid_argument);
+    BOOST_CHECK_NO_THROW(sns::topic_groups{sns::k_max_topic_groups});
+    sns::topic_state_machine<> sm;
+    BOOST_CHECK_THROW(sm.set_id_space({._stride = 3, ._offset = 3}), std::invalid_argument);
+    BOOST_CHECK_THROW(sm.set_id_space({._stride = 0, ._offset = 0}), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(one_group_takes_everything_and_keeps_its_ids) {
+    const sns::topic_groups one{1};
+    BOOST_TEST(one.group_of_name("a", "b") == 0U);
+    BOOST_TEST(one.group_of_id(17) == 0U);
+    const auto space = one.id_space(0);
+    BOOST_TEST(space.id(1) == 1U);
+    BOOST_TEST(space.id(2) == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(every_command_goes_to_its_topics_group) {
+    const sns::topic_groups g{5};
+    const auto home = g.group_of_name("111122223333", "orders");
+    BOOST_TEST(g.group_of(sns::create_topic_command{._account = "111122223333",
+                                                    ._name = "orders"}) == home);
+    BOOST_TEST(g.group_of(sns::publish_command{._account = "111122223333", ._name = "orders"}) ==
+               home);
+    BOOST_TEST(g.group_of(sns::unsubscribe_command{._subscription_id = 12}) == 2U);
+    BOOST_TEST(g.group_of(sns::acquire_lease_command{._partition = {._topic_id = 13}}) == 3U);
+    BOOST_TEST(g.group_of(sns::trim_log_command{._topic_id = 14}) == 4U);
+    BOOST_TEST(g.group_of(sns::seal_log_command{._topic_id = 16}) == 1U);
+    BOOST_TEST(g.group_of(sns::forget_tiered_command{._stream = "t/18/2"}) == 3U);
+    BOOST_TEST(g.group_of(sns::add_signing_key_command{}) == sns::k_home_topic_group);
+    BOOST_TEST(g.group_of(sns::layer_membership_command{}) == sns::k_home_topic_group);
+    BOOST_TEST(sns::topic_groups::stream_topic_id("t/42/0") == 42U);
+    BOOST_TEST(sns::topic_groups::stream_topic_id("x/42/0") == 0U);
+    BOOST_TEST(sns::topic_groups::stream_topic_id("t/") == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(names_spread_and_the_hash_is_fixed) {
+    const sns::topic_groups g{4};
+    std::vector<int> per(4, 0);
+    for (int i = 0; i < 400; ++i) {
+        ++per[g.group_of_name("111122223333", "topic-" + std::to_string(i))];
+    }
+    for (const int n : per) {
+        BOOST_TEST(n > 60);
+    }
+    // Every node must route alike, in every build: pin the hash. FNV-1a
+    // 64 of the one NUL between an empty account and name.
+    BOOST_TEST(g.group_of_name("", "") ==
+               static_cast<std::uint32_t>(0xaf63'bd4c'8601'b7dfULL % 4U));
+    // The separator keeps account and name apart.
+    const sns::topic_groups big{64};
+    int differ = 0;
+    for (int i = 0; i < 20; ++i) {
+        const auto n = std::to_string(i);
+        if (big.group_of_name("1111" + n, "2222") != big.group_of_name("1111", n + "2222")) {
+            ++differ;
+        }
+    }
+    BOOST_TEST(differ > 10);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(over_three_groups)
+
+BOOST_FIXTURE_TEST_CASE(topics_land_in_their_group_with_ids_that_name_it, fixture) {
+    for (int i = 0; i < 30; ++i) {
+        create("t-" + std::to_string(i));
+    }
+    std::uint32_t used = 0;
+    for (std::uint32_t g = 0; g < k_groups; ++g) {
+        const auto& sm = stores[g]->machine();
+        used += sm.topic_count() > 0 ? 1U : 0U;
+        for (const auto id : sm.topic_ids()) {
+            BOOST_TEST(id % k_groups == g);
+            BOOST_TEST(groups.group_of_name(k_account, sm.topic_by_id(id)->_name) == g);
+        }
+    }
+    BOOST_TEST(used == k_groups);
+    BOOST_TEST(grouped.topic_ids().size() == 30U);
+    const auto t = grouped.find_topic(k_account, "t-7");
+    BOOST_REQUIRE(t.has_value());
+    BOOST_TEST(grouped.topic_by_id(t->_id)->_name == "t-7");
+}
+
+BOOST_FIXTURE_TEST_CASE(list_topics_pages_across_groups_as_one_group_would, fixture) {
+    std::set<std::string> want;
+    for (int i = 0; i < 230; ++i) {
+        const auto arn = create("topic-" + std::to_string(1000 + i));
+        want.insert(arn);
+    }
+    std::size_t pages = 0;
+    const auto got = all_pages("ListTopics", "TopicArn", {}, &pages);
+    BOOST_TEST(pages == 3U);  // 100, 100, 30: SNS's page size
+    BOOST_TEST(got.size() == want.size());
+    BOOST_TEST(std::ranges::is_sorted(got));
+    BOOST_TEST((std::set<std::string>(got.begin(), got.end()) == want));
+}
+
+BOOST_FIXTURE_TEST_CASE(subscriptions_live_with_their_topic_and_list_across_groups, fixture) {
+    std::vector<std::string> subs;
+    for (int i = 0; i < 12; ++i) {
+        const auto arn = create("s-" + std::to_string(i));
+        for (int j = 0; j < 10; ++j) {
+            subs.push_back(
+                subscribe(arn, k_queue + "-" + std::to_string(i) + "-" + std::to_string(j)));
+        }
+    }
+    for (std::uint32_t g = 0; g < k_groups; ++g) {
+        const auto& sm = stores[g]->machine();
+        for (const auto id : sm.topic_ids()) {
+            for (const auto* s : sm.subscriptions_of(id)) {
+                BOOST_TEST(s->_id % k_groups == g);
+            }
+        }
+    }
+    std::size_t pages = 0;
+    const auto got = all_pages("ListSubscriptions", "SubscriptionArn", {}, &pages);
+    BOOST_TEST(pages == 2U);
+    BOOST_TEST((std::set<std::string>(got.begin(), got.end()) ==
+                std::set<std::string>(subs.begin(), subs.end())));
+
+    const auto arn = create("s-3");  // exists: the same ARN back
+    const auto mine = all_pages("ListSubscriptionsByTopic", "SubscriptionArn", {{"TopicArn", arn}});
+    BOOST_TEST(mine.size() == 10U);
+
+    // Unsubscribe and the attribute calls find the subscription's group
+    // from its ARN.
+    BOOST_TEST(call("GetSubscriptionAttributes", {{"SubscriptionArn", mine.front()}})._status ==
+               200U);
+    BOOST_TEST(call("Unsubscribe", {{"SubscriptionArn", mine.front()}})._status == 200U);
+    BOOST_TEST(
+        all_pages("ListSubscriptionsByTopic", "SubscriptionArn", {{"TopicArn", arn}}).size() == 9U);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_worker_over_every_group_delivers_each_topics_messages, fixture) {
+    std::vector<std::string> arns;
+    for (int i = 0; i < 9; ++i) {
+        arns.push_back(create("d-" + std::to_string(i)));
+        subscribe(arns.back(), k_queue + "-" + std::to_string(i));
+    }
+    for (std::size_t i = 0; i < arns.size(); ++i) {
+        const auto r =
+            call("Publish", {{"TopicArn", arns[i]}, {"Message", "m" + std::to_string(i)}});
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+    }
+    sns::delivery_worker w{grouped, targets, config()};
+    const auto stats = w.run_once();
+    BOOST_TEST(stats._delivered == arns.size());
+    std::set<std::string> bodies;
+    for (const auto& d : delivered) {
+        bodies.insert(d._queue_arn.substr(k_queue.size()) + "=" + d._body);
+    }
+    for (std::size_t i = 0; i < arns.size(); ++i) {
+        BOOST_TEST(bodies.contains("-" + std::to_string(i) + "=m" + std::to_string(i)));
+    }
+    // The cursors moved in each topic's own group.
+    for (const auto& arn : arns) {
+        const auto name = arn.substr(arn.rfind(':') + 1);
+        const auto t = grouped.find_topic(k_account, name);
+        const auto s = grouped.subscriptions_of(t->_id).front();
+        BOOST_TEST(stores[groups.group_of_id(t->_id)]->machine().cursor(s._id, 0) == 1U);
+        BOOST_TEST(w.run_once()._delivered == 0U);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(a_topic_made_again_returns_to_its_group_with_a_new_id, fixture) {
+    const auto arn = create("again");
+    const auto first = grouped.find_topic(k_account, "again")->_id;
+    BOOST_TEST(call("DeleteTopic", {{"TopicArn", arn}})._status == 200U);
+    BOOST_TEST(!grouped.find_topic(k_account, "again").has_value());
+    create("again");
+    const auto second = grouped.find_topic(k_account, "again")->_id;
+    BOOST_TEST(second != first);
+    BOOST_TEST(second % k_groups == first % k_groups);
+}
+
+BOOST_FIXTURE_TEST_CASE(the_signing_keys_live_in_the_home_group, fixture) {
+    sns::add_signing_key_command c;
+    c._key._id = "k1";
+    c._key._sealed = {std::byte{1}, std::byte{2}};
+    const auto r = grouped.submit(c);
+    BOOST_REQUIRE(r.has_value());
+    BOOST_TEST(stores[sns::k_home_topic_group]->machine().signing_keys()._keys.size() == 1U);
+    for (std::uint32_t g = 1; g < k_groups; ++g) {
+        BOOST_TEST(stores[g]->machine().signing_keys()._keys.empty());
+    }
+    BOOST_TEST(grouped.signing_keys()._keys.size() == 1U);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
