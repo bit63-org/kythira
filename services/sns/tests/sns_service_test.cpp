@@ -278,7 +278,47 @@ BOOST_FIXTURE_TEST_CASE(set_changes_one_attribute, fixture) {
         call("SetTopicAttributes",
              {{"TopicArn", arn}, {"AttributeName", "DeliveryPolicy"}, {"AttributeValue", delivery}})
             ._status == 200U);
-    BOOST_TEST(unescape(entry(attributes(arn), "EffectiveDeliveryPolicy")) == delivery);
+    // As recorded from SNS: the policy is shown with
+    // disableSubscriptionOverrides, and the effective one fills in every
+    // HTTP default the policy leaves out.
+    const auto attrs = attributes(arn);
+    BOOST_TEST(boost::json::parse(unescape(entry(attrs, "DeliveryPolicy"))) ==
+               boost::json::parse(R"({"http":{"defaultHealthyRetryPolicy":{"numRetries":5},)"
+                                  R"("disableSubscriptionOverrides":false}})"));
+    BOOST_TEST(
+        boost::json::parse(unescape(entry(attrs, "EffectiveDeliveryPolicy"))) ==
+        boost::json::parse(
+            R"({"http":{"defaultHealthyRetryPolicy":{"numRetries":5,"minDelayTarget":20,)"
+            R"("maxDelayTarget":20,"numMaxDelayRetries":0,"numNoDelayRetries":0,)"
+            R"("numMinDelayRetries":0,"backoffFunction":"linear"},)"
+            R"("disableSubscriptionOverrides":false,)"
+            R"("defaultRequestPolicy":{"headerContentType":"text/plain; charset=UTF-8"}}})"));
+}
+
+BOOST_FIXTURE_TEST_CASE(a_fifo_topic_answers_its_type_as_sns_does, fixture) {
+    // Recorded from SNS (task 12): CreateTopic again without the default
+    // ContentBasedDeduplication is the same topic, and FifoTopic is
+    // settable only to what a FIFO topic already is.
+    const auto fifo = create("jobs.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                                           {"Attributes.entry.1.value", "true"},
+                                           {"Attributes.entry.2.key", "ContentBasedDeduplication"},
+                                           {"Attributes.entry.2.value", "false"}});
+    BOOST_TEST(create("jobs.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
+                                    {"Attributes.entry.1.value", "true"}}) == fifo);
+    const auto set = [&](std::string value) {
+        return call("SetTopicAttributes", {{"TopicArn", fifo},
+                                           {"AttributeName", "FifoTopic"},
+                                           {"AttributeValue", std::move(value)}});
+    };
+    BOOST_TEST(set("true")._status == 200U);
+    BOOST_TEST(message(set("false")) ==
+               "Invalid parameter: FifoTopic: Modifying topic type is not supported");
+    // A subscription id of the right shape that names none is not found.
+    const auto r = call("GetSubscriptionAttributes",
+                        {{"SubscriptionArn", fifo + ":00000000-0000-0000-0000-000000000000"}});
+    BOOST_TEST(code(r) == "NotFound");
+    BOOST_TEST(code(call("GetSubscriptionAttributes", {{"SubscriptionArn", fifo + ":nope"}})) ==
+               "InvalidParameter");
 }
 
 BOOST_FIXTURE_TEST_CASE(set_refuses_what_sns_refuses, fixture) {
@@ -615,7 +655,7 @@ BOOST_FIXTURE_TEST_CASE(endpoints_must_match_their_protocol, subscription_fixtur
     BOOST_TEST(store.machine().subscription_count() == 0U);
 }
 
-BOOST_FIXTURE_TEST_CASE(a_fifo_topic_takes_only_fifo_queues, fixture) {
+BOOST_FIXTURE_TEST_CASE(a_fifo_topic_takes_only_sqs_queues, fixture) {
     const auto fifo = create("jobs.fifo", {{"Attributes.entry.1.key", "FifoTopic"},
                                            {"Attributes.entry.1.value", "true"}});
     const auto sub = [&](std::string protocol, std::string endpoint) {
@@ -624,8 +664,8 @@ BOOST_FIXTURE_TEST_CASE(a_fifo_topic_takes_only_fifo_queues, fixture) {
     };
     BOOST_TEST(message(sub("https", "https://example.com/")) ==
                "Invalid parameter: Invalid protocol type: https");
-    BOOST_TEST(message(sub("sqs", std::string(k_queue))) ==
-               "Invalid parameter: Endpoint Reason: Please use FIFO SQS queue");
+    // A standard queue too, as SNS has taken since 2023 (recorded).
+    BOOST_TEST(sub("sqs", std::string(k_queue))._status == 200U);
     BOOST_TEST(sub("sqs", std::string(k_queue) + ".fifo")._status == 200U);
 }
 
