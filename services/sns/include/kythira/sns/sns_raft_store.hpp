@@ -67,12 +67,15 @@ public:
     using forwarder = std::function<std::optional<forward::committed>(
         const node_id_type& leader, const std::vector<std::byte>& command)>;
 
-    /// The one key every command and read routes by.
+    /// The key every command and read of a single-group cluster routes by.
     static constexpr std::string_view k_key = "sns";
 
+    /// `key` is any key inside the group's range: `k_key` with one group,
+    /// `topic_group_key(g)` with several (`sns_topic_groups.hpp`).
     raft_topic_store(Host& host, forwarder forward,
-                     std::chrono::milliseconds timeout = std::chrono::seconds{5})
-        : _host(host), _forward(std::move(forward)), _timeout(timeout) {}
+                     std::chrono::milliseconds timeout = std::chrono::seconds{5},
+                     std::string key = std::string(k_key))
+        : _host(host), _forward(std::move(forward)), _timeout(timeout), _key(std::move(key)) {}
 
     // ---- commits ----------------------------------------------------------
 
@@ -80,7 +83,7 @@ public:
         const auto bytes = encode_command(c);
         std::optional<node_id_type> hint;
         try {
-            return decode_result(_host.submit_command(std::string(k_key), bytes, _timeout).get());
+            return decode_result(_host.submit_command(_key, bytes, _timeout).get());
         } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
             hint = e.leader_hint();
         } catch (const std::exception&) {
@@ -105,7 +108,7 @@ public:
     auto propose_here(const std::vector<std::byte>& command) -> std::optional<forward::committed> {
         try {
             forward::committed out;
-            out._result = _host.submit_command(std::string(k_key), command, _timeout).get();
+            out._result = _host.submit_command(_key, command, _timeout).get();
             out._applied_index = applied_index();
             return out;
         } catch (const std::exception&) {
@@ -115,7 +118,7 @@ public:
 
     /// Whether this node leads the group now.
     [[nodiscard]] auto leads() const -> bool {
-        const auto d = _host.resolve(std::string(k_key));
+        const auto d = _host.resolve(_key);
         if (!d) {
             return false;
         }
@@ -126,7 +129,7 @@ public:
     /// This replica's current term; 0 with no replica. With `leads`, the
     /// capacity loop's lease (fenced by the term).
     [[nodiscard]] auto term() const -> std::uint64_t {
-        const auto d = _host.resolve(std::string(k_key));
+        const auto d = _host.resolve(_key);
         if (!d) {
             return 0;
         }
@@ -369,13 +372,14 @@ private:
     Host& _host;
     forwarder _forward;
     std::chrono::milliseconds _timeout;
+    std::string _key;
     std::atomic<std::uint64_t> _forwarded{0};
     std::atomic<std::uint64_t> _forward_failures{0};
 
     /// `f` on the replica once it has caught up; `fallback` when there is
     /// none or it has not.
     template<typename F, typename R> [[nodiscard]] auto on_replica(F&& f, R fallback) const -> R {
-        const auto d = _host.resolve(std::string(k_key));
+        const auto d = _host.resolve(_key);
         if (!d) {
             return fallback;
         }
@@ -392,7 +396,7 @@ private:
     /// `f` on the replica whether or not it has caught up (its applied
     /// index is meaningful either way).
     template<typename F, typename R> [[nodiscard]] auto any_read(F&& f, R fallback) const -> R {
-        const auto d = _host.resolve(std::string(k_key));
+        const auto d = _host.resolve(_key);
         if (!d) {
             return fallback;
         }
