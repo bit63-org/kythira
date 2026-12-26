@@ -446,9 +446,11 @@ is one PR unless noted.
   - [x] 12b. The wipe report over the boot surface (`POST /v1/wipe`) and
     the uplink (`/kythira-metal/v1/boot/wipe`), strict JSON with the
     token as hex, fuzzed (`wipe_wire.hpp`)
-  - [ ] 12c. The wipe image itself: NVMe Sanitize and ATA Secure Erase,
-    the sanitize log read back, the TPM cleared, the report posted, power
-    off (with the image builds of tasks 6 and 7)
+  - [x] 12c. The wipe image itself: NVMe Sanitize (crypto erase, else
+    block erase) and ATA Secure Erase, the sanitize log read back, the
+    TPM cleared under the lockout hierarchy, the report posted and
+    retried, power off; the boot node's file carries `wipe_step`
+    (`image_wipe.hpp`, `metal_wipe_image_test`)
 
 - [x] 13. Reprovisioning and role changes
   - Includes `linux` `khold`/`s3_storage` to a `vm_host` running the same

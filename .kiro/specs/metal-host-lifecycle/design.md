@@ -703,6 +703,50 @@ token is what makes it the host's. A wrong or spent token is 403, a step
 the host is not on 409, and an unreachable data layer 503, which the
 wipe image retries.
 
+As built (task 12c, `image_wipe.hpp` and the image's init): a role
+provisioning file with a `wipe_token` is a wipe boot, and carries the
+step's sequence number as `wipe_step` (the boot node writes it only while
+that wipe step is the one in force). The init then wipes instead of
+enrolling, in this order:
+
+- Each drive `/sys/block` lists (`block_drives`), by what reaches it.
+  An NVMe namespace's controller (found through the `device` link) gets
+  Identify Controller and then Sanitize: crypto erase where `SANICAP`
+  offers it, block erase otherwise, with no-deallocate off; the sanitize
+  status log (log 0x81) is read every 10 s for up to a day. Only a
+  completed crypto erase reports `KeyDestroyed`, since that is the one
+  method that destroys the media key; block erase reports the data
+  overwritten but not a key gone. A second namespace of a controller
+  already sanitized is not sanitized again (serials are deduplicated).
+  A SATA drive gets ATA Secure Erase over SG_IO's ATA PASS-THROUGH(16)
+  in hdparm's order: IDENTIFY, SECURITY SET PASSWORD (a random user
+  password), ERASE PREPARE, ERASE UNIT (enhanced where offered, with a
+  timeout from the drive's own estimate and at least an hour), then
+  IDENTIFY again, which must show security off. A frozen drive, one
+  that already has a password, or one that still reports security on is
+  reported unsanitized with the reason; such a drive is listed for
+  destruction by the data layer, as task 12a does. A drive with no
+  serial is reported as `device-<name>`.
+- The TPM is cleared with `TPM2_Clear(TPM_RH_LOCKOUT)` under the empty
+  lockout password a host left as shipped has. This gives the owner
+  hierarchy a new seed, so the AK and TLS keys of task 7a and anything
+  sealed under the owner hierarchy are gone; the endorsement seed, and
+  so the EK the operator registered, is kept, as `TPM2_Clear` always
+  keeps it, and the machine is still known by it if it is ever
+  enrolled again. A TPM the clear fails on is reported as not cleared,
+  which fails the step (task 12a), and a retry boots the wipe again.
+- The report is posted as task 12b describes, again after 2, 4, 8 ...
+  s on no answer or a 5xx; a 4xx is final. A resend after a lost answer
+  finds the step done and is answered as done. The init then powers off.
+
+Against scripted drives the unit tests cover each NVMe and ATA path and
+each way it stops short; the report is taken by the data layer's own
+`accept_wipe` with the token the registry drew; and against swtpm the
+clear makes different owner keys from the same `unique` while the EK
+stays the same (`metal_wipe_image_test`). QEMU's emulated NVMe has no
+Sanitize, so the end-to-end boot of a wipe (task 15) reports that drive
+unsanitized.
+
 ### Reprovisioning and role changes
 
 As built (task 13, the registry, `workflow.hpp` and `service_link.hpp`):

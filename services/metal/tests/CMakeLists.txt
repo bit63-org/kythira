@@ -212,6 +212,22 @@ if(TARGET certificate_authority)
     else()
         message(STATUS "metal_host_attestation_swtpm off (swtpm not found)")
     endif()
+    # Task 12c: the wipe image's steps against scripted NVMe and ATA
+    # drives, its report through the data layer's own handler, and
+    # TPM2_Clear against swtpm (the swtpm suite, where it is found).
+    kythira_metal_test(metal_wipe_image_test metal_wipe_image_test.cpp)
+    target_link_libraries(metal_wipe_image_test PRIVATE certificate_authority
+        kythira_test_support OpenSSL::SSL)
+    set_tests_properties(metal_wipe_image_test PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 60)
+    if(KYTHIRA_METAL_SWTPM)
+        add_test(NAME metal_wipe_image_swtpm
+            COMMAND metal_wipe_image_test --run_test=swtpm_suite)
+        set_tests_properties(metal_wipe_image_swtpm PROPERTIES
+            ENVIRONMENT "KYTHIRA_METAL_SWTPM=${KYTHIRA_METAL_SWTPM}"
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+            LABELS "unit;metal;metal-module" TIMEOUT 120)
+    endif()
 else()
     message(STATUS "metal_enrollment_test, metal_enrollment_service_test: skipped (needs certificate_authority)")
 endif()

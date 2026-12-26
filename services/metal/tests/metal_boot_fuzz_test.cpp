@@ -23,6 +23,7 @@
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/image_init.hpp>
+#include <kythira/metal/image_wipe.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -379,4 +380,42 @@ BOOST_AUTO_TEST_CASE(role_image_inputs) {
         (void)m::host_tpm::parse_start_auth_session_response(view(t));
     }
     BOOST_TEST_MESSAGE(accepted << " mutated role provisioning files parsed");
+}
+
+// Task 12c: what a drive answers the wipe image (an NVMe Identify page
+// and sanitize log, an ATA IDENTIFY page) and the wipe lines of a
+// provisioning file, mutated: read or refused, never out of bounds.
+BOOST_AUTO_TEST_CASE(wipe_image_inputs) {
+    namespace w = m::image_wipe;
+    std::mt19937_64 rng(23);
+    const std::string file =
+        "kythira-metal-provisioning 1\nhost_id 7\nrole khold\nkind linux_host\nimage 3\n"
+        "boot 41\nboot_node bn-1\nboot_url https://10.0.0.5:8480\n"
+        "wipe_token " +
+        std::string(64, 'a') + "\nwipe_step 12\n";
+    auto p = m::image_init::parse_host_provisioning(file);
+    BOOST_TEST_REQUIRE(p.has_value());
+    BOOST_TEST_REQUIRE(w::wipe_order_of(*p).has_value());
+    const auto as_bytes = [](const std::string& s) { return m::tpm2::bytes(s.begin(), s.end()); };
+    std::string page(4096, '\0');
+    page[328] = 0x06;
+    std::string log(512, '\0');
+    log[2] = 0x01;
+    std::string ata(512, '\0');
+    ata[256] = 0x01;
+    int orders = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        if (auto q = m::image_init::parse_host_provisioning(mutate(file, rng))) {
+            if (auto o = w::wipe_order_of(*q)) {
+                ++orders;
+                BOOST_TEST(o->token.size() == 32U);
+            }
+        }
+        (void)w::sanitize_capabilities(as_bytes(mutate(page, rng)));
+        (void)w::parse_sanitize_log(as_bytes(mutate(log, rng)));
+        const auto a = as_bytes(mutate(ata, rng));
+        (void)w::identify_word(a, 128);
+        (void)w::erase_timeout_s(a, true);
+    }
+    BOOST_TEST_MESSAGE(orders << " mutated wipe orders read");
 }

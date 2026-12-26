@@ -10,7 +10,9 @@
 // - a role image's (`kythira-metal-provisioning 1`): enroll with the
 //   machine's TPM, write the certificate and the values that make its
 //   keys again under the state directory, then run the image's service
-//   (`--service`) until it exits. The wipe image (task 12c) adds its own.
+//   (`--service`) until it exits;
+// - a wipe boot's (the same header, with `wipe_token`): sanitize every
+//   drive, clear the TPM and report to the boot node (image_wipe.hpp).
 //
 // As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
 // (/.extra/credentials/provisioning.cred, from systemd-stub), does that,
@@ -20,11 +22,14 @@
 //
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
 //                       [--tpm DEVICE|none] [--state DIR] [--service PATH]
+//                       [--dev DIR]
 //
-// It exits (or powers off) 0 once the boot node accepted the report, or
-// the service ran and exited 0; 1 otherwise.
+// It exits (or powers off) 0 once the boot node accepted the report (the
+// discovery or the wipe report), or the service ran and exited 0; 1
+// otherwise.
 
 #include <kythira/metal/image_init.hpp>
+#include <kythira/metal/image_wipe.hpp>
 
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -78,6 +83,7 @@ struct options {
     std::string tpm = "/dev/tpmrm0";
     std::string state = "/run/kythira";
     std::string service = "/usr/libexec/kythira/service";
+    std::string dev = "/dev";
 };
 
 auto send_with(const options& o) -> init::sender {
@@ -101,6 +107,8 @@ auto write_file(const std::filesystem::path& p, std::string_view text, mode_t mo
 auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
     -> int;
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int;
+auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
+    -> int;
 
 auto run(const options& o) -> int {
     std::ifstream f(o.provisioning, std::ios::binary);
@@ -186,6 +194,9 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
         say(p.error());
         return 1;
     }
+    if (!p->wipe_token.empty()) {
+        return run_wipe(o, tpm, *p);
+    }
     if (!tpm) {
         // A role image enrolls with its TPM; a machine without one enrolls
         // through an operator's window (Requirement 6.3), not this image.
@@ -243,6 +254,45 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
     return code;
 }
 
+auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
+    -> int {
+    namespace wipe = m::image_wipe;
+    auto order = wipe::wipe_order_of(p);
+    if (!order.ok()) {
+        say(order.error());
+        return 1;
+    }
+    const auto drives = m::inventory::block_drives(o.root);
+    say("host " + std::to_string(p.host_id) + ": wiping " + std::to_string(drives.size()) +
+        " drives for step " + std::to_string(order->seq));
+    m::wipe_report report;
+    report.drives = wipe::wipe_drives(drives, wipe::device_access(o.dev), pause_for);
+    for (const auto& d : report.drives) {
+        say("drive " + d.serial + ": " + std::string(m::to_string(d.method)) +
+            (d.sanitized ? ", sanitized" : ", NOT sanitized") + " (" + d.detail + ")");
+    }
+    // Last, as the design orders it: nothing sealed to the TPM survives.
+    if (tpm) {
+        if (auto c = wipe::clear_tpm(m::host_tpm::retrying(tpm)); c.ok()) {
+            report.tpm_cleared = true;
+            say("TPM owner and endorsement hierarchies cleared");
+        } else {
+            say("cannot clear the TPM: " + c.error());
+        }
+    } else {
+        say("no TPM to clear");
+    }
+    const auto outcome = wipe::post_wipe(*order, report, send_with(o), pause_for);
+    if (outcome.accepted) {
+        say("wipe report accepted (HTTP " + std::to_string(outcome.status) + ")");
+        return 0;
+    }
+    say("wipe report not accepted after " + std::to_string(outcome.attempts) + " attempts: " +
+        (outcome.status != 0 ? "HTTP " + std::to_string(outcome.status) + " " : "") +
+        outcome.detail);
+    return 1;
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -259,12 +309,14 @@ auto main(int argc, char** argv) -> int {
                                 : a == "--ca"           ? o.ca
                                 : a == "--tpm"          ? o.tpm
                                 : a == "--state"        ? o.state
-                                                        : o.service;
+                                : a == "--service"      ? o.service
+                                                        : o.dev;
             slot = argv[++i];
         } else if (::getpid() != 1) {
-            std::fprintf(stderr,
-                         "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
-                         "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH]\n");
+            std::fprintf(
+                stderr,
+                "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
+                "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH] [--dev DIR]\n");
             return 2;
         }
     }
