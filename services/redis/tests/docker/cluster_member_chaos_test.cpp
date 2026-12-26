@@ -21,6 +21,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -538,12 +540,40 @@ void split_and_merge_holder() {
     std::this_thread::sleep_for(3s);
 }
 
+/// A failed version's whole logs, one file per container, under
+/// `$KYTHIRA_CM_OUT/<version>/` (CI uploads that directory): the job log
+/// only keeps node_logs()'s last lines, which seldom reach back to the
+/// step that went wrong.
+void save_logs(const std::string& version) {
+    const auto out = env_or("KYTHIRA_CM_OUT", "");
+    if (out.empty()) {
+        return;
+    }
+    const auto dir = std::filesystem::path(out) / version;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::vector<std::string> services{"kd-1", "kd-2", "kd-3", "workload"};
+    for (int i = 1; i <= k_kythira; ++i) {
+        services.push_back(kg(i));
+    }
+    for (int i = 1; i <= k_redis; ++i) {
+        services.push_back(rc(i));
+    }
+    for (const auto& name : services) {
+        std::ofstream(dir / (name + ".log"))
+            << os::real_exec(compose_cmd({"logs", "--no-color", "--timestamps", name})).out;
+    }
+    std::ofstream(dir / "workload-report.txt") << workload_report();
+    std::cerr << "logs saved to " << dir.string() << "\n";
+}
+
 void run_version(const server& srv) {
     const auto registry = env_or("KYTHIRA_CM_REGISTRY", "docker.io/");
     ::setenv("KYTHIRA_CM_SERVER_IMAGE", (registry + srv._image).c_str(), 1);
     os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
     struct down {
-        down() = default;
+        explicit down(std::string name) : _name(std::move(name)) {}
+        std::string _name;
         down(const down&) = delete;
         down& operator=(const down&) = delete;
         down(down&&) = delete;
@@ -557,12 +587,13 @@ void run_version(const server& srv) {
                           << node_logs() << "\n── workload ──\n"
                           << workload_logs() << "\n── workload report ──\n"
                           << workload_report();
+                save_logs(_name);
             }
             if (env_or("KYTHIRA_CM_KEEP", "").empty()) {  // set to look at a failed stack
                 os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
             }
         }
-    } const cleanup;
+    } const cleanup(srv._name);
     os::checked_exec(os::real_exec,
                      compose_cmd({"up", "-d", rc(1), rc(2), rc(3), rc(4), rc(5), rc(6), "kd-1",
                                   "kd-2", "kd-3", kg(1), kg(2), kg(3)}));
@@ -810,8 +841,28 @@ void run_version(const server& srv) {
     // here, invisible to the cluster).
     // The keys left name the slot and, with their values, how many writes
     // stayed behind.
-    BOOST_TEST(kythira_call(0, {"DBSIZE"}) == ":0\r\n",
-               "left in Kythira: " << kythira_call(0, {"SCAN", "0", "COUNT", "1000"}));
+    if (kythira_call(0, {"DBSIZE"}) != ":0\r\n") {
+        // Each key left with its value: 1 is a key a write created again
+        // here after it moved; the value Redis lacks is a key that never
+        // moved.
+        const auto scan = kythira_call(0, {"SCAN", "0", "COUNT", "1000"});
+        std::ostringstream left;
+        std::istringstream lines(scan);
+        std::vector<std::string> names;
+        for (std::string l; std::getline(lines, l);) {
+            if (!l.empty() && l.back() == '\r') {
+                l.pop_back();
+            }
+            names.push_back(l);
+        }
+        // The cursor's bulk string comes first, then the names'.
+        for (std::size_t i = 4; i + 1 < names.size(); i += 2) {
+            const auto& key = names[i + 1];
+            left << key << " = " << kythira_call(0, {"GET", key});
+        }
+        BOOST_ERROR("left in Kythira (DBSIZE " << kythira_call(0, {"DBSIZE"}) << "):\n"
+                                               << left.str() << scan);
+    }
 
     // LEAVE: every node forgets the member. A LEAVE whose forget round
     // fails has already stopped the member; asking again finishes it.
