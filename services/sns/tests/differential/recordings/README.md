@@ -4,8 +4,9 @@ Each `aws-seed-N.json` is one run of `../sns_differential.py run --real-aws`
 against real Amazon SNS in us-east-1: the seeded operation mix and SNS's
 normalised answers. `sns-module.yml`'s client job replays each one against
 `sns_node` (`../run_replay.sh`) and fails on any difference `allow.json`
-does not list. Until the first recording is checked in, the job runs the
-self-check only: the mix twice against `sns_node`, which must answer alike.
+does not list. Before that it runs the self-check: the mix twice against
+`sns_node`, which must answer alike. Seeds 1-3 come from SNS Module run
+51980842990 (December 26, 2026).
 
 A recording touches a real AWS account, so each one needs Clark's go in
 his own words. A run is a few hundred SNS API requests: topic and
