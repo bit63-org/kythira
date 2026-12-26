@@ -498,7 +498,7 @@ first builds it to that design). Each task is one PR unless noted.
     clients against AWS. Requirement 12.1's unit, property and in-process
     cluster tests were already in place (tasks 2-10).
 
-- [ ] 12. Interoperability with real AWS
+- [x] 12. Interoperability with real AWS
   - CI (no spend): recorded SNS responses replayed as differential fixtures
   - Real-cloud bundle (dispatch-only, repo-variable switch): Kythira topic
     to a real SQS queue (raw, wrapped, standard, FIFO); a real SNS topic
@@ -538,9 +538,18 @@ first builds it to that design). Each task is one PR unless noted.
     role bundle. The comparison also runs in CI against real SNS's
     recorded deliveries (`run_offline.sh`); its first run found that
     Kythira did not send SNS's `Accept-Encoding` (fixed).
-    Still to do: the first run against AWS, which needs Clark's go (and,
-    for CI, the role bundle and variables), and checking in its
-    recordings. The task stays open until then.
+  - Done (December 26, 2026): the runs against AWS, each on Clark's go.
+    Run 3 (51980842990) recorded seeds 1-3, now in `recordings/`, and
+    passed the SQS part; its HTTP part stopped on the CI role's
+    boundary, which Clark widened to let it pass the capture role to
+    Lambda. Replaying the recordings found 90 differences, all fixed
+    (CreateTopic's default ContentBasedDeduplication, the delivery
+    policies SNS shows, FilterPolicyScope, SubscriptionPrincipal,
+    whole-batch PublishBatch errors, standard queues on FIFO topics,
+    FifoTopic, unknown UUID-shaped subscriptions); a step IAM refused
+    to the recording's own credentials is noted, not compared. Run 4
+    (52012525942) passed every part, left nothing behind and cost well
+    under $0.01.
   - _Requirements: 12.4_
 
 - [x] 13. Measurement and documentation
