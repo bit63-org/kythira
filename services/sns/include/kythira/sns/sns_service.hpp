@@ -72,8 +72,8 @@ namespace kythira::sns {
 
 // ---- the store ------------------------------------------------------------
 
-/// Where the handlers commit commands and read topics. One Raft group per
-/// store today; routing a topic to its group is the layers' work (task 9).
+/// Where the handlers commit commands and read topics: one group's store,
+/// or `grouped_topic_store` over several (`sns_topic_groups.hpp`).
 class topic_store {
 public:
     topic_store() = default;
@@ -124,6 +124,10 @@ template<typename LogIndex = std::uint64_t> class local_topic_store final : publ
 public:
     local_topic_store() = default;
     explicit local_topic_store(segment_store* store) : _sm(store) {}
+    /// One group's store among several (`sns_topic_groups.hpp`).
+    local_topic_store(segment_store* store, topic_id_space ids) : _sm(store) {
+        _sm.set_id_space(ids);
+    }
 
     auto submit(const topic_command& c) -> std::optional<apply_result> override {
         return decode_result(_sm.apply(encode_command(c), ++_index));
