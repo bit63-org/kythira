@@ -30,7 +30,11 @@
 #     sns_node and sqs_node;
 #   - the clients job: the client suites (task 11, Requirement 12.2), the
 #     AWS CLI and four SDKs fanning out through SNS to SQS, on one node
-#     and on the five layers apart.
+#     and on the five layers apart; then task 12's checks that need no
+#     AWS account: the differential replay, AWS's message validators, and
+#     the comparison with real SNS's recorded deliveries;
+#   - the interop-on-aws job: task 12's real-cloud bundle, on a manual
+#     dispatch with REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED only.
 
 name: SNS Module
 
@@ -584,3 +588,81 @@ jobs:
             -v "$PWD:/work" -w /work/services/sns/tests/validators/js \
             "$NODE_IMAGE" npm ci --no-audit --no-fund
           services/sns/tests/validators/run_validators.sh
+
+      # Task 12: the real-cloud bundle's HTTP comparison against real SNS's
+      # recorded deliveries (services/sns/tests/evidence/deliveries/), with
+      # no AWS account; the live one is the interop-on-aws job below.
+      - name: SNS deliveries against real SNS's recorded ones
+        env:
+          SNS_NODE: ${{ runner.temp }}/nodes/sns_node
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: services/sns/tests/real_cloud/run_offline.sh "$RUNNER_TEMP/sns-offline"
+
+  # .kiro/specs/sns-compatible-notifications/ task 12 (Requirement 12.4),
+  # the real-cloud bundle (services/sns/tests/real_cloud/run_real_cloud.sh):
+  # the differential recordings, a Kythira topic to real SQS, and a real
+  # SNS topic and a Kythira topic delivering to one HTTPS endpoint. It
+  # spends money, so only a manual dispatch with the repository variable
+  # REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED set runs it, never a pull
+  # request, a push or a schedule, and each run needs Clark's go. Its role
+  # grants are scripts/ci-cloud-credentials/aws/README.md's "sns-interop"
+  # bundle. The bridge part needs cloudflared and runs from a workstation.
+  interop-on-aws:
+    name: SNS interop against real AWS (dispatch only)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && vars.REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: real-cloud-tests
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail closed if the role or the capture role variable is unset
+        if: ${{ vars.AWS_CI_ROLE_ARN == '' || vars.AWS_SNS_CAPTURE_ROLE_ARN == '' }}
+        run: |
+          echo "::error::the sns-interop bundle needs the AWS_CI_ROLE_ARN and AWS_SNS_CAPTURE_ROLE_ARN repository variables; see scripts/ci-cloud-credentials/aws/README.md" >&2
+          exit 1
+
+      - name: Fetch sns_node and sqs_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sns-node
+          path: ${{ runner.temp }}/nodes
+
+      - name: Python clients
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r services/sns/tests/evidence/requirements.txt
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          role-session-name: kythira-ci-sns-interop
+          aws-region: us-east-1
+
+      - name: The bundle against real AWS
+        env:
+          SNS_NODE: ${{ runner.temp }}/nodes/sns_node
+          SQS_NODE: ${{ runner.temp }}/nodes/sqs_node
+          SUITE_PYTHON: ${{ runner.temp }}/venv/bin/python
+          SNS_CAPTURE_ROLE_ARN: ${{ vars.AWS_SNS_CAPTURE_ROLE_ARN }}
+          REAL_CLOUD_OUT: ${{ runner.temp }}/sns-interop
+        run: |
+          chmod +x "$SNS_NODE" "$SQS_NODE"
+          services/sns/tests/real_cloud/run_real_cloud.sh differential sqs http
+
+      - name: Upload the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sns-interop-on-aws
+          path: ${{ runner.temp }}/sns-interop
+          if-no-files-found: ignore
+          retention-days: 30

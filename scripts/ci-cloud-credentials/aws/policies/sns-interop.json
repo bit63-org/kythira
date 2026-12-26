@@ -1,0 +1,61 @@
+[
+  {
+    "Sid": "SnsInteropTopics",
+    "Effect": "Allow",
+    "Action": "sns:*",
+    "Resource": [
+      "arn:aws:sns:*:{{ACCOUNT_ID}}:kythira-sns-rc-*",
+      "arn:aws:sns:*:{{ACCOUNT_ID}}:kythira-diff-*",
+      "arn:aws:sns:*:{{ACCOUNT_ID}}:kythira-sqs-bridge-*"
+    ]
+  },
+  {
+    "Sid": "SnsInteropList",
+    "Effect": "Allow",
+    "Action": [
+      "sns:ListTopics",
+      "sqs:ListQueues"
+    ],
+    "Resource": "*"
+  },
+  {
+    "Sid": "SnsInteropQueues",
+    "Effect": "Allow",
+    "Action": "sqs:*",
+    "Resource": "arn:aws:sqs:*:{{ACCOUNT_ID}}:kythira-sns-rc-*"
+  },
+  {
+    "Sid": "SnsInteropCaptureFunction",
+    "Effect": "Allow",
+    "Action": [
+      "lambda:CreateFunction",
+      "lambda:GetFunction",
+      "lambda:GetFunctionConfiguration",
+      "lambda:DeleteFunction",
+      "lambda:CreateFunctionUrlConfig",
+      "lambda:DeleteFunctionUrlConfig",
+      "lambda:AddPermission"
+    ],
+    "Resource": "arn:aws:lambda:*:{{ACCOUNT_ID}}:function:kythira-sns-rc-*"
+  },
+  {
+    "Sid": "SnsInteropCaptureLogs",
+    "Effect": "Allow",
+    "Action": [
+      "logs:FilterLogEvents",
+      "logs:DeleteLogGroup"
+    ],
+    "Resource": "arn:aws:logs:*:{{ACCOUNT_ID}}:log-group:/aws/lambda/kythira-sns-rc-*"
+  },
+  {
+    "Sid": "SnsInteropPassCaptureRole",
+    "Effect": "Allow",
+    "Action": "iam:PassRole",
+    "Resource": "arn:aws:iam::{{ACCOUNT_ID}}:role/kythira-sns-capture",
+    "Condition": {
+      "StringEquals": {
+        "iam:PassedToService": "lambda.amazonaws.com"
+      }
+    }
+  }
+]
