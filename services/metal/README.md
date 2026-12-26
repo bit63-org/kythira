@@ -78,8 +78,12 @@ file (task 6a).
 The discovery image is `images/uki/build.sh --image discovery --init
 kythira-metal-image --kernel <bzImage> --ca <CA> --key <db key> --cert
 <db cert> --out <dir>`, with the kernel from `images/kernel/build.sh
---src <linux tree> --out <dir> --build`: register its `discovery.efi` as
-the boot node's discovery image. The iPXE binary must be built from this
+--src <linux tree> --out <dir> --build`. Put its `discovery.efi` in the
+image directory as `<sha256>.efi` (or in S3) and name it in
+`KYTHIRA_METAL_DISCOVERY_IMAGE` as `<sha256>[ <bucket>/<key>]`. The same
+image wipes, since its init wipes a host whose provisioning file carries
+a wipe token, so `KYTHIRA_METAL_WIPE_IMAGE` defaults to it (task 15a-1).
+The iPXE binary must be built from this
 tree (its patch), since the chain script passes the provisioning file
 beside the image as a systemd credential (task 6b-2).
 

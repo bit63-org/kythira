@@ -112,6 +112,15 @@
 ///   KYTHIRA_METAL_IMAGE_S3_MAX_BYTES  the largest image fetched [1 GiB]
 ///   KYTHIRA_METAL_IPXE_BINARY       the iPXE binary UEFI HTTP Boot fetches
 ///                                   [none]
+///   KYTHIRA_METAL_DISCOVERY_IMAGE   the image unknown, registered and
+///                                   discovered machines boot: its SHA-256
+///                                   (64 hex digits, <digest>.efi in the
+///                                   image directory), then optionally a
+///                                   space and its S3 <bucket>/<key>
+///                                   [none: they are told to exit]
+///   KYTHIRA_METAL_WIPE_IMAGE        the image wiping hosts boot, the same
+///                                   way [the discovery image, whose init
+///                                   also wipes]
 ///   KYTHIRA_METAL_BOOT_REFRESH_MS   how often a boot node takes its
 ///                                   snapshot [2000]
 ///   KYTHIRA_METAL_DNSMASQ           the dnsmasq binary the boot node runs
@@ -176,6 +185,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -253,6 +263,8 @@ struct metal_settings {
     std::string boot_cache_key_file;
     std::filesystem::path image_dir;
     std::string ipxe_binary;
+    std::optional<m::boot_image_ref> discovery_image;
+    std::optional<m::boot_image_ref> wipe_image;
     std::chrono::milliseconds boot_refresh{2000};
     /// The boot node's dnsmasq; no binary, none.
     m::dnsmasq_child::settings dnsmasq;
@@ -476,6 +488,21 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
                       .transform([](const std::string& d) { return std::filesystem::path(d); })
                       .value_or(s.data_dir / "images");
     s.ipxe_binary = get("KYTHIRA_METAL_IPXE_BINARY");
+    for (const auto& [var, name, out] :
+         {std::tuple{"KYTHIRA_METAL_DISCOVERY_IMAGE", "discovery", &s.discovery_image},
+          std::tuple{"KYTHIRA_METAL_WIPE_IMAGE", "wipe", &s.wipe_image}}) {
+        if (auto v = env(var); v && !v->empty()) {
+            auto ref = m::parse_boot_image_setting(name, *v);
+            if (!ref.ok()) {
+                throw std::invalid_argument(std::string(var) + ": " + ref.error());
+            }
+            *out = std::move(ref).value();
+        }
+    }
+    if (!s.wipe_image && s.discovery_image) {
+        s.wipe_image = s.discovery_image;
+        s.wipe_image->name = "wipe";
+    }
     if (auto v = env("KYTHIRA_METAL_BOOT_REFRESH_MS")) {
         s.boot_refresh = md::millis("KYTHIRA_METAL_BOOT_REFRESH_MS", *v, 100);
     }
@@ -1113,6 +1140,8 @@ private:
         if (!_settings.ipxe_binary.empty()) {
             bc.ipxe_binary = _settings.ipxe_binary;
         }
+        bc.discovery_image = _settings.discovery_image;
+        bc.wipe_image = _settings.wipe_image;
         std::error_code ec;
         std::filesystem::create_directories(_settings.image_dir, ec);
         if (_settings.image_s3.endpoint.empty()) {

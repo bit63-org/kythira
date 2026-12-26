@@ -705,3 +705,21 @@ BOOST_AUTO_TEST_CASE(the_boot_surface_serves_from_its_last_snapshot) {
     uplink.up = true;
     BOOST_TEST(restarted.refresh());
 }
+
+// A boot node's discovery and wipe images as its settings name them.
+BOOST_AUTO_TEST_CASE(a_boot_nodes_own_images_are_named_by_digest) {
+    const std::string hex(64, 'a');
+    auto r = m::parse_boot_image_setting("discovery", hex);
+    BOOST_TEST_REQUIRE(r.ok());
+    BOOST_TEST(r->name == "discovery");
+    BOOST_TEST((r->digest == m::bytes(32, 0xAA)));
+    BOOST_TEST(r->s3_bucket.empty());
+    r = m::parse_boot_image_setting("wipe", hex + " images/boot/discovery.efi");
+    BOOST_TEST_REQUIRE(r.ok());
+    BOOST_TEST(r->s3_bucket == "images");
+    BOOST_TEST(r->s3_key == "boot/discovery.efi");
+    for (const auto& bad : {std::string(), std::string("abc"), std::string(64, 'z'), hex + " /key",
+                            hex + " images/", hex + " images", hex + " images/a b"}) {
+        BOOST_TEST(!m::parse_boot_image_setting("discovery", bad).ok(), bad);
+    }
+}
