@@ -289,6 +289,29 @@ BOOST_AUTO_TEST_CASE(handlers_register_once_and_only_for_modelled_operations) {
     BOOST_CHECK_THROW(fe.on("SendMessage", echo), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(an_empty_result_keeps_its_wrapper_where_the_model_has_one) {
+    // TagResource's output is an empty structure under a resultWrapper,
+    // and botocore will not parse an answer without the wrapper (the
+    // differential found it); DeleteTopic has no output at all.
+    recording_authorizer auth;
+    sns::front_end<recording_authorizer> fe(sns::front_end_config{}, auth);
+    const auto empty = [](sns::call_context&,
+                          const sns::params&) -> sns::query_result<std::string> {
+        return std::string{};
+    };
+    fe.on("TagResource", empty);
+    fe.on("DeleteTopic", empty);
+    const auto arn = kythira::aws_query::url_encode(topic("orders"));
+    const auto tagged = fe.handle(post("Action=TagResource&ResourceArn=" + arn +
+                                       "&Tags.member.1.Key=a&Tags.member.1.Value=1"));
+    BOOST_TEST(tagged._status == 200U);
+    BOOST_TEST(tagged._body.find("<TagResourceResult></TagResourceResult>") != std::string::npos,
+               tagged._body);
+    const auto deleted = fe.handle(post("Action=DeleteTopic&TopicArn=" + arn));
+    BOOST_TEST(deleted._status == 200U);
+    BOOST_TEST(deleted._body.find("Result") == std::string::npos, deleted._body);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(static_key_roles)
