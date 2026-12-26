@@ -179,8 +179,7 @@ enum class boot_action : std::uint8_t {
 
 // ---- provisioning files --------------------------------------------------------
 
-inline constexpr std::string_view provisioning_header = "kythira-metal-provisioning 1";
-inline constexpr std::string_view discovery_provisioning_header = "kythira-metal-discovery 1";
+// provisioning_header and discovery_provisioning_header: discovery_report.hpp.
 
 /// The event that began the boot `h` is in: its last move into `booting`
 /// (a role image) or into `wiping` (the wipe image). A host keeps that

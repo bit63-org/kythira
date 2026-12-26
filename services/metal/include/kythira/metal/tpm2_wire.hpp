@@ -99,14 +99,26 @@ inline constexpr std::uint32_t generated_value = 0xFF544347U;
 /// cap keeps a hostile length from turning into a large allocation.
 inline constexpr std::size_t max_tpm2b = 4096;
 
+/// A failure on its way into a `decoded<T>` of any T, the way
+/// `std::unexpected` converts into any `std::expected`: `return
+/// tpm2::failed("why");` from a function returning `decoded<T>`.
+struct failure {
+    std::string why;
+};
+[[nodiscard]] inline auto failed(std::string why) -> failure {
+    return failure{std::move(why)};
+}
+
 /// A decoder's answer: the value, or the first fault found. Kythira headers
 /// avoid `std::expected` (clang 18 with libstdc++ lacks it).
 template<typename T> class decoded {
 public:
-    decoded(T value) : _v(std::move(value)) {}  // NOLINT(google-explicit-constructor)
+    decoded(T value) : _v(std::move(value)) {}           // NOLINT(google-explicit-constructor)
+    decoded(failure f) : _v(fault{std::move(f.why)}) {}  // NOLINT(google-explicit-constructor)
     static auto fail(std::string why) -> decoded { return decoded(fault{std::move(why)}); }
 
     [[nodiscard]] auto ok() const noexcept -> bool { return _v.index() == 0; }
+    [[nodiscard]] auto has_value() const noexcept -> bool { return ok(); }
     explicit operator bool() const noexcept { return ok(); }
     [[nodiscard]] auto value() const& -> const T& { return std::get<0>(_v); }
     [[nodiscard]] auto value() && -> T&& { return std::get<0>(std::move(_v)); }

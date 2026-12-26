@@ -250,6 +250,27 @@ else()
     message(STATUS "metal_ipxe_boot off (qemu-system-x86_64 or OVMF not found)")
 endif()
 
+# Task 6b, Requirements 3.1-3.4: the discovery image's program apart from
+# the machine: TPM command framing, the sysfs inventory, the HTTPS client
+# against a test PKI, and the discovery steps. The swtpm suite sends the
+# same commands to swtpm (CreatePrimary with the EK template, PCR extend
+# and read); like metal_swtpm_enrollment it is registered only where
+# swtpm is found at configure time.
+kythira_metal_test(metal_image_test metal_image_test.cpp)
+target_link_libraries(metal_image_test PRIVATE kythira_test_support OpenSSL::SSL)
+set_tests_properties(metal_image_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+if(KYTHIRA_METAL_SWTPM)
+    add_test(NAME metal_host_tpm_swtpm
+        COMMAND metal_image_test --run_test=swtpm_suite)
+    set_tests_properties(metal_host_tpm_swtpm PROPERTIES
+        ENVIRONMENT "KYTHIRA_METAL_SWTPM=${KYTHIRA_METAL_SWTPM}"
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "unit;metal;metal-module" TIMEOUT 60)
+else()
+    message(STATUS "metal_host_tpm_swtpm off (swtpm not found)")
+endif()
+
 kythira_scale_test_timeouts()
 
 # Task 4b: the module as whole in-process nodes over kythira_node's Beast

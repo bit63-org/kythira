@@ -38,6 +38,7 @@
 /// whose serial or EK hash differs from the registration: a machine that
 /// borrows a registered host's MAC is not that host.
 
+#include <kythira/metal/discovery_report.hpp>
 #include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
@@ -52,45 +53,9 @@
 
 namespace kythira::metal {
 
-/// Bounds on a discovery report.
-namespace discovery_limits {
-inline constexpr std::size_t text = 128;
-inline constexpr std::size_t macs = registry_limits::macs;
-inline constexpr std::size_t drives = 64;
-inline constexpr std::size_t nics = registry_limits::macs;
-}  // namespace discovery_limits
-
-struct discovered_drive {
-    std::string serial;
-    std::string model;
-    std::uint64_t bytes = 0;
-    /// On the boot path (the drive the image runs from, if any).
-    bool boot = false;
-    bool rotational = false;
-
-    friend auto operator==(const discovered_drive&, const discovered_drive&) -> bool = default;
-};
-
-struct discovered_nic {
-    std::string mac;
-    std::uint64_t speed_mbps = 0;
-
-    friend auto operator==(const discovered_nic&, const discovered_nic&) -> bool = default;
-};
-
-struct discovery_report {
-    std::string mac;
-    std::vector<std::string> macs;
-    std::string serial;
-    bytes ek_hash;
-    std::string cpu_model;
-    std::uint64_t cpu_cores = 0;
-    std::uint64_t memory_bytes = 0;
-    std::vector<discovered_drive> drives;
-    std::vector<discovered_nic> nics;
-
-    friend auto operator==(const discovery_report&, const discovery_report&) -> bool = default;
-};
+static_assert(discovery_limits::macs == registry_limits::macs,
+              "a discovery report names no more MACs than a host record holds");
+static_assert(discovery_limits::nics == registry_limits::macs);
 
 /// Requirement 3.4: `storage` when at least one data drive is outside the
 /// boot path, `diskless` otherwise. The operator confirms it at
@@ -244,36 +209,6 @@ inline auto text_field(detail::fields& f, std::string_view key) -> std::string {
         return result::fail("macs does not list the booting interface");
     }
     return r;
-}
-
-[[nodiscard]] inline auto encode_discovery_report(const discovery_report& r) -> std::string {
-    namespace json = boost::json;
-    json::object o;
-    o["mac"] = r.mac;
-    json::array macs;
-    for (const auto& m : r.macs) {
-        macs.emplace_back(m);
-    }
-    o["macs"] = std::move(macs);
-    o["serial"] = r.serial;
-    o["ek_hash"] = api_detail::hex(r.ek_hash);
-    o["cpu"] = json::object{{"model", r.cpu_model}, {"cores", r.cpu_cores}};
-    o["memory_bytes"] = r.memory_bytes;
-    json::array drives;
-    for (const auto& d : r.drives) {
-        drives.emplace_back(json::object{{"serial", d.serial},
-                                         {"model", d.model},
-                                         {"bytes", d.bytes},
-                                         {"boot", d.boot},
-                                         {"rotational", d.rotational}});
-    }
-    o["drives"] = std::move(drives);
-    json::array nics;
-    for (const auto& n : r.nics) {
-        nics.emplace_back(json::object{{"mac", n.mac}, {"speed_mbps", n.speed_mbps}});
-    }
-    o["nics"] = std::move(nics);
-    return json::serialize(o);
 }
 
 // ---- the data layer's half ---------------------------------------------------
