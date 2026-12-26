@@ -321,9 +321,13 @@ BOOST_AUTO_TEST_CASE(each_host_gets_the_script_its_state_calls_for) {
     auto x = script("02:00:00:00:0c:01", cfg);
     BOOST_TEST_REQUIRE(x.has_value());
     BOOST_TEST(x->starts_with("#!ipxe\n"));
-    BOOST_TEST(x->find("chain " + base + m::image_path(sha256("discovery"))) != std::string::npos);
-    BOOST_TEST(x->find("initrd --name provisioning " + base +
-                       "/v1/provisioning?mac=02:00:00:00:0c:01") != std::string::npos);
+    BOOST_TEST(x->find("chain --name kythira.efi " + base + m::image_path(sha256("discovery"))) !=
+               std::string::npos);
+    // The provisioning file rides as the systemd credential beside the
+    // chained image, fetched first (task 6b-2).
+    BOOST_TEST(x->find("imgfetch --name kythira.efi.extra.d/provisioning.cred " + base +
+                       "/v1/provisioning?mac=02:00:00:00:0c:01") <
+               x->find("chain --name kythira.efi"));
     auto p = m::provisioning_for(s, cfg, "02:00:00:00:0c:01");
     BOOST_TEST_REQUIRE(p.has_value());
     BOOST_TEST(*p ==
@@ -333,7 +337,8 @@ BOOST_AUTO_TEST_CASE(each_host_gets_the_script_its_state_calls_for) {
     // booting: its role image and its own provisioning file.
     x = script("02:00:00:00:0c:02", cfg);
     BOOST_TEST_REQUIRE(x.has_value());
-    BOOST_TEST(x->find("chain " + base + m::image_path(w.image_digest)) != std::string::npos);
+    BOOST_TEST(x->find("chain --name kythira.efi " + base + m::image_path(w.image_digest)) !=
+               std::string::npos);
     BOOST_TEST(x->find("image khold-1") != std::string::npos);
     p = m::provisioning_for(s, cfg, "02:00:00:00:0c:02");
     BOOST_TEST_REQUIRE(p.has_value());

@@ -1,0 +1,235 @@
+Copyright (c) 2026 Clark Rawlins
+SPDX-License-Identifier: GPL-2.0-or-later OR UBDL (the licence of the iPXE
+file this changes; not Kythira's Apache-2.0)
+
+[efi] Serve images named "<dir>/<file>" as files in a directory
+
+Kythira's boot images are UKIs whose systemd-stub (v255 and later)
+refuses to start the kernel when the boot loader has already installed
+a Linux initrd (LoadFile2): it registers its own embedded root and
+stops with EFI_ALREADY_STARTED. So a per-host file cannot ride as an
+iPXE initrd. The stub does read credentials, "*.cred" files in the
+directory "<image>.extra.d" beside the image on the image's own file
+system, packs them under /.extra/credentials in the initramfs and
+measures them into PCR 12; but iPXE's virtual file system is flat.
+
+With this change an image named "<dir>/<file>" is the file <file> in a
+directory <dir> of iPXE's file system: Open() of <dir> returns a
+directory listing those images, Open() relative to it finds them, and
+GetInfo() marks it a directory. Such an image is neither listed in the
+root nor part of the magic initrd, so its presence does not install
+the LoadFile2 initrd. Images without a '/' behave exactly as before.
+
+Applied by services/metal/images/ipxe/build.sh to a copy of the pinned
+iPXE tree (metal-host-lifecycle task 6b-2).
+
+diff --git a/src/interface/efi/efi_file.c b/src/interface/efi/efi_file.c
+index 2f49b1a9..458e5736 100644
+--- a/src/interface/efi/efi_file.c
++++ b/src/interface/efi/efi_file.c
+@@ -108,6 +108,55 @@ struct efi_file_path {
+ static struct efi_file efi_file_root;
+ static struct efi_file_path efi_file_initrd;
+ 
++/**
++ * Separator between a directory and a file within it
++ *
++ * An image named "<dir>/<file>" appears as <file> within a directory
++ * <dir> of the root, and is neither listed in the root directory nor
++ * part of the magic initrd.  This lets a loaded image find files beside
++ * it in a directory of its own, as systemd-stub reads credentials from
++ * "<image>.extra.d".
++ */
++#define EFI_FILE_DIR_SEP '/'
++
++/**
++ * Get name of image within a directory
++ *
++ * @v image		Image
++ * @v dir		Directory name, or NULL for the root directory
++ * @ret name		Name within directory, or NULL if not within it
++ */
++static const char * efi_file_dir_entry ( struct image *image,
++					 const char *dir ) {
++	const char *name = image->name;
++	size_t len;
++
++	/* Images in the root directory are those with no separator */
++	if ( ! dir )
++		return ( strchr ( name, EFI_FILE_DIR_SEP ) ? NULL : name );
++
++	/* Other images must be named "<dir>/<file>" */
++	len = strlen ( dir );
++	if ( ( strncasecmp ( name, dir, len ) != 0 ) ||
++	     ( name[len] != EFI_FILE_DIR_SEP ) )
++		return NULL;
++	name += ( len + 1 );
++	if ( ( ! *name ) || strchr ( name, EFI_FILE_DIR_SEP ) )
++		return NULL;
++	return name;
++}
++
++/**
++ * Check if image is within a directory
++ *
++ * @v image		Image
++ * @ret in_dir		Image is within a directory
++ */
++static int efi_file_in_dir ( struct image *image ) {
++
++	return ( strchr ( image->name, EFI_FILE_DIR_SEP ) != NULL );
++}
++
+ /**
+  * Free EFI file
+  *
+@@ -257,6 +306,10 @@ static size_t efi_file_read_initrd ( struct efi_file_reader *reader ) {
+ 		if ( image->flags & IMAGE_HIDDEN )
+ 			continue;
+ 
++		/* Skip images within a directory */
++		if ( efi_file_in_dir ( image ) )
++			continue;
++
+ 		/* Pad to alignment boundary */
+ 		pad_len = ( ( -reader->pos ) & ( INITRD_ALIGN - 1 ) );
+ 		if ( pad_len ) {
+@@ -358,6 +411,38 @@ static EFI_STATUS efi_file_open_image ( struct image *image,
+ 	return 0;
+ }
+ 
++/**
++ * Open directory of images
++ *
++ * @v name		Directory name
++ * @v wname		Filename
++ * @v new		New EFI file
++ * @ret efirc		EFI status code
++ */
++static EFI_STATUS efi_file_open_dir ( const char *name, const wchar_t *wname,
++				      EFI_FILE_PROTOCOL **new ) {
++	struct efi_file *file;
++	char *copy;
++
++	/* Allocate and initialise directory, with its name */
++	file = zalloc ( sizeof ( *file ) + strlen ( name ) + 1 /* NUL */ );
++	if ( ! file )
++		return EFI_OUT_OF_RESOURCES;
++	ref_init ( &file->refcnt, efi_file_free );
++	memcpy ( &file->file, &efi_file_root.file, sizeof ( file->file ) );
++	memcpy ( &file->load, &efi_file_root.load, sizeof ( file->load ) );
++	copy = ( ( ( void * ) file ) + sizeof ( *file ) );
++	strcpy ( copy, name );
++	file->name = copy;
++
++	/* Return opened directory */
++	*new = &file->file;
++
++	DBGC ( file, "EFIFILE %s directory opened via %ls\n",
++	       efi_file_name ( file ), wname );
++	return 0;
++}
++
+ /**
+  * Open file
+  *
+@@ -373,6 +458,8 @@ efi_file_open ( EFI_FILE_PROTOCOL *this, EFI_FILE_PROTOCOL **new,
+ 		CHAR16 *wname, UINT64 mode, UINT64 attributes __unused ) {
+ 	struct efi_file *file = container_of ( this, struct efi_file, file );
+ 	char buf[ wcslen ( wname ) + 1 /* NUL */ ];
++	char path[ ( file->name ? strlen ( file->name ) : 0 ) + 1 /* '/' */ +
++		   sizeof ( buf ) ];
+ 	struct image *image;
+ 	char *name;
+ 	char *sep;
+@@ -395,13 +482,26 @@ efi_file_open ( EFI_FILE_PROTOCOL *this, EFI_FILE_PROTOCOL **new,
+ 	if ( ! *name )
+ 		return efi_file_open_fixed ( &efi_file_root, wname, new );
+ 
+-	/* Fail unless opening from the root */
+-	if ( file != &efi_file_root ) {
++	/* Fail unless opening from a directory */
++	if ( file->read ) {
+ 		DBGC ( file, "EFIFILE %s is not a directory\n",
+ 		       efi_file_name ( file ) );
+ 		return EFI_NOT_FOUND;
+ 	}
+ 
++	/* Use '/' between a directory and a file within it */
++	for ( sep = name ; *sep ; sep++ ) {
++		if ( *sep == '\\' )
++			*sep = EFI_FILE_DIR_SEP;
++	}
++
++	/* Names within a subdirectory are relative to it */
++	if ( file != &efi_file_root ) {
++		snprintf ( path, sizeof ( path ), "%s%c%s", file->name,
++			   EFI_FILE_DIR_SEP, name );
++		name = path;
++	}
++
+ 	/* Fail unless opening read-only */
+ 	if ( mode != EFI_FILE_MODE_READ ) {
+ 		DBGC ( file, "EFIFILE %s cannot be opened in mode %#08llx\n",
+@@ -413,6 +513,12 @@ efi_file_open ( EFI_FILE_PROTOCOL *this, EFI_FILE_PROTOCOL **new,
+ 	if ( ( image = efi_file_find ( name ) ) != NULL )
+ 		return efi_file_open_image ( image, wname, new );
+ 
++	/* Allow a directory holding registered images to be opened */
++	for_each_image ( image ) {
++		if ( efi_file_dir_entry ( image, name ) )
++			return efi_file_open_dir ( name, wname, new );
++	}
++
+ 	/* Allow magic initrd to be opened */
+ 	if ( strcasecmp ( name, efi_file_initrd.file.name ) == 0 ) {
+ 		return efi_file_open_fixed ( &efi_file_initrd.file, wname,
+@@ -519,7 +625,7 @@ static EFI_STATUS efi_file_info ( struct efi_file *file, UINTN *len,
+ 	info.FileSize = file_len;
+ 	info.PhysicalSize = file_len;
+ 	info.Attribute = EFI_FILE_READ_ONLY;
+-	if ( file == &efi_file_root )
++	if ( ! file->read )
+ 		info.Attribute |= EFI_FILE_DIRECTORY;
+ 
+ 	return efi_file_varlen ( &info.Size, SIZE_OF_EFI_FILE_INFO,
+@@ -539,9 +645,12 @@ static EFI_STATUS efi_file_read_dir ( struct efi_file *file, UINTN *len,
+ 	EFI_STATUS efirc;
+ 	struct efi_file entry;
+ 	struct image *image;
++	const char *dir;
++	const char *name;
+ 	unsigned int index;
+ 
+ 	/* Construct directory entries for image-backed files */
++	dir = ( ( file == &efi_file_root ) ? NULL : file->name );
+ 	index = file->pos;
+ 	for_each_image ( image ) {
+ 
+@@ -549,12 +658,17 @@ static EFI_STATUS efi_file_read_dir ( struct efi_file *file, UINTN *len,
+ 		if ( image->flags & IMAGE_HIDDEN )
+ 			continue;
+ 
++		/* Skip images in other directories */
++		if ( ( name = efi_file_dir_entry ( image, dir ) ) == NULL )
++			continue;
++
+ 		/* Skip preceding images */
+ 		if ( index-- )
+ 			continue;
+ 
+ 		/* Construct directory entry */
+ 		efi_file_image ( &entry, image );
++		entry.name = name;
+ 		efirc = efi_file_info ( &entry, len, data );
+ 		if ( efirc == 0 )
+ 			file->pos++;
+@@ -1180,6 +1294,8 @@ int efi_file_install ( EFI_HANDLE handle ) {
+ 	for_each_image ( image ) {
+ 		if ( image->flags & IMAGE_HIDDEN )
+ 			continue;
++		if ( efi_file_in_dir ( image ) )
++			continue;
+ 		if ( ( rc = efi_file_path_install ( &efi_file_initrd ) ) != 0 )
+ 			goto err_initrd_install;
+ 		break;

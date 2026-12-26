@@ -111,6 +111,19 @@ actual="$(git -C "$src" rev-parse HEAD 2>/dev/null || true)"
 git -C "$src" diff --quiet HEAD -- . ':!src/config/local' ||
     die "--src: '$src' has local changes"
 
+# The pinned tree is built from a copy with Kythira's patches applied
+# (patches/, each explaining itself), so --src stays a clean checkout.
+here="$(cd "$(dirname "$0")" && pwd)"
+tree="$out/ipxe-tree"
+rm -rf "$tree"
+mkdir -p "$tree"
+cp -a "$src/src" "$tree/src"
+for p in "$here"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    patch -s -p1 -d "$tree" < "$p" || die "patch $(basename "$p") does not apply to $IPXE_COMMIT"
+done
+src="$tree"
+
 embed_script > "$out/embed.ipxe"
 
 # iPXE reads its build-local settings from src/config/local; these are
@@ -151,7 +164,8 @@ H
 # same in a shallow fetch), and the build id, which iPXE takes from a
 # checksum of its objects and so of the paths compiled into them; it is
 # derived from the inputs here instead.
-build_id="0x$( { echo "$IPXE_COMMIT"; cat "$out/embed.ipxe" "$ca" "$src/src/config/local/general.h"; } |
+build_id="0x$( { echo "$IPXE_COMMIT"; cat "$out/embed.ipxe" "$ca" "$src/src/config/local/general.h" \
+    "$here"/patches/*.patch; } |
     sha256sum | cut -c1-8)"
 make -s -C "$src/src" -j"$jobs" bin-x86_64-efi/snponly.efi \
     EMBED="$out/embed.ipxe" TRUST="$ca" CERT="$ca" \
