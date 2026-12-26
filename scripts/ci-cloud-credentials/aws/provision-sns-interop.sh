@@ -15,7 +15,12 @@
 #      this touches nothing else on the role: the inline policy and every
 #      other bundle stay as they are (no need to pass every bundle to
 #      provision-oidc-role.sh).
-#   3. Sets the repository variables AWS_SNS_CAPTURE_ROLE_ARN and
+#   3. Lets the CI role's permissions boundary pass that one role: the
+#      bundle grants iam:PassRole on it, but the boundary
+#      (provision-ci-role-updater.sh) caps IAM to the test node roles, and
+#      the first real run was refused there. The statement is added to the
+#      boundary's current document, so nothing else in it changes.
+#   4. Sets the repository variables AWS_SNS_CAPTURE_ROLE_ARN and
 #      REAL_CLOUD_TESTS_AWS_SNS_INTEROP_ENABLED=true.
 #
 # Usage:
@@ -88,6 +93,50 @@ else
         --description "Kythira CI: SNS real-AWS interop bundle" > /dev/null
 fi
 run aws iam attach-role-policy --role-name "${ROLE_NAME}" --policy-arn "${POLICY_ARN}"
+
+BOUNDARY_ARN=$(aws iam get-role --role-name "${ROLE_NAME}" \
+    --query 'Role.PermissionsBoundary.PermissionsBoundaryArn' --output text)
+if [[ "${BOUNDARY_ARN}" == "None" || -z "${BOUNDARY_ARN}" ]]; then
+    echo "[step] ${ROLE_NAME} has no permissions boundary: nothing to widen"
+else
+    echo "[step] Let the boundary ${BOUNDARY_ARN##*/} pass ${CAPTURE_ROLE}"
+    VERSION=$(aws iam get-policy --policy-arn "${BOUNDARY_ARN}" \
+        --query Policy.DefaultVersionId --output text)
+    CURRENT=$(aws iam get-policy-version --policy-arn "${BOUNDARY_ARN}" --version-id "${VERSION}" \
+        --query PolicyVersion.Document --output json)
+    # Same statement as provision-ci-role-updater.sh's, so a re-run of
+    # either keeps it.
+    WIDENED=$(CURRENT="${CURRENT}" CAPTURE_ARN="${CAPTURE_ARN}" python3 - <<'PY'
+import json, os
+doc = json.loads(os.environ["CURRENT"])
+sid = "PassTheSnsCaptureRole"
+if any(s.get("Sid") == sid for s in doc["Statement"]):
+    print("")
+else:
+    doc["Statement"].append({
+        "Sid": sid,
+        "Effect": "Allow",
+        "Action": "iam:PassRole",
+        "Resource": os.environ["CAPTURE_ARN"],
+        "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+    })
+    print(json.dumps(doc))
+PY
+)
+    if [[ -z "${WIDENED}" ]]; then
+        echo "[info] the boundary already allows it"
+    else
+        if [[ $(aws iam list-policy-versions --policy-arn "${BOUNDARY_ARN}" \
+                --query 'length(Versions)' --output text) -ge 5 ]]; then
+            OLDEST=$(aws iam list-policy-versions --policy-arn "${BOUNDARY_ARN}" \
+                --query 'Versions[?!IsDefaultVersion] | sort_by(@, &CreateDate)[0].VersionId' \
+                --output text)
+            run aws iam delete-policy-version --policy-arn "${BOUNDARY_ARN}" --version-id "${OLDEST}"
+        fi
+        run aws iam create-policy-version --policy-arn "${BOUNDARY_ARN}" \
+            --policy-document "${WIDENED}" --set-as-default > /dev/null
+    fi
+fi
 
 echo "[step] Set the repository variables on ${GH_REPO}"
 run gh variable set AWS_SNS_CAPTURE_ROLE_ARN --repo "${GH_REPO}" --body "${CAPTURE_ARN}"

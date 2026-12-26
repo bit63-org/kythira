@@ -11,8 +11,9 @@
 #   1. kythira-ci-real-cloud-tests-boundary, a managed policy set as the CI
 #      role's permissions boundary. It allows everything except IAM,
 #      Organizations and account administration (plus iam:PassRole on the
-#      kythira-aws-*-node-role test node roles, the one IAM action a bundle
-#      needs). Whatever
+#      kythira-aws-*-node-role test node roles and on the SNS interop
+#      bundle's kythira-sns-capture Lambda role, the one IAM action a
+#      bundle needs). Whatever
 #      inline policy the workflow applies, the CI role can never grant itself
 #      or anyone else IAM rights.
 #   2. kythira-ci-role-updater, an OIDC role trusted only by jobs in the
@@ -133,6 +134,13 @@ BOUNDARY=$(cat <<EOF
             "Effect": "Allow",
             "Action": "iam:PassRole",
             "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/${NODE_ROLE_PATTERN}"
+        },
+        {
+            "Sid": "PassTheSnsCaptureRole",
+            "Effect": "Allow",
+            "Action": "iam:PassRole",
+            "Resource": "arn:aws:iam::${ACCOUNT_ID}:role/kythira-sns-capture",
+            "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
         }
     ]
 }
