@@ -60,3 +60,10 @@ Kythira host instead:
   3. Build the string to sign above.
   4. Verify it with the certificate's public key, using SHA1withRSA or
      SHA256withRSA according to `SignatureVersion`.
+
+CI runs both validators that take a host over Kythira's deliveries
+(`tests/validators/run_validators.sh`): `aws/aws-php-sns-message-validator`
+1.10.3 and `sns-validator` 0.3.6, each given a pattern for the node's host.
+They accept every SubscriptionConfirmation and Notification, signed with
+`SignatureVersion` 1 and 2. They refuse a copy with a changed `Message`,
+and with their default pattern they refuse the Kythira host.

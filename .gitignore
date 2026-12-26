@@ -118,3 +118,5 @@ aliyun-cli-*.tgz
 # installs and Gradle's per-project caches
 node_modules/
 .gradle/
+# Composer's install of the PHP validator check (composer.lock pins it).
+services/sns/tests/validators/php/vendor/
