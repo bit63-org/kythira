@@ -300,6 +300,17 @@ struct status {
     /// The job's evacuee holds no voter or learner seat in `voters` and
     /// `learners` (only meaningful on the leader, whose view is current).
     bool done = false;
+    /// The topic groups are placed on subsets of the data nodes
+    /// (SNS_GROUP_REPLICAS), so no one node sees every group: `done` is
+    /// then this node's view of the groups it holds (true on the evacuee,
+    /// whose removed replicas may never hear of their removal), and the
+    /// move is done once every data node says so.
+    bool groups_apart = false;
+    /// With `groups_apart`: the topic groups this node holds a replica
+    /// of, and how many groups there are. A group held by no node but the
+    /// evacuee has not moved yet, whatever the others' `done` says.
+    std::vector<std::uint32_t> groups_held;
+    std::uint32_t topic_groups = 0;
 };
 
 [[nodiscard]] inline auto to_json(const status& s) -> std::string {
@@ -318,6 +329,15 @@ struct status {
         {"action", s.action},
         {"done", s.done},
     };
+    if (s.groups_apart) {
+        o["groups_apart"] = true;
+        boost::json::array held;
+        for (const auto g : s.groups_held) {
+            held.emplace_back(g);
+        }
+        o["groups_held"] = std::move(held);
+        o["topic_groups"] = s.topic_groups;
+    }
     if (!s.error.empty()) {
         o["error"] = s.error;
     }
@@ -368,6 +388,17 @@ struct status {
     }
     s.leader = detail::flag(*o, "leader", false).value_or(false);
     s.done = detail::flag(*o, "done", false).value_or(false);
+    s.groups_apart = detail::flag(*o, "groups_apart", false).value_or(false);
+    if (const auto* h = o->if_contains("groups_held"); h != nullptr && h->is_array()) {
+        for (const auto& g : h->as_array()) {
+            if (g.is_int64() && g.as_int64() >= 0) {
+                s.groups_held.push_back(static_cast<std::uint32_t>(g.as_int64()));
+            }
+        }
+    }
+    if (const auto* n = o->if_contains("topic_groups"); n != nullptr && n->is_int64()) {
+        s.topic_groups = static_cast<std::uint32_t>(n->as_int64());
+    }
     if (const auto* a = o->if_contains("action"); a != nullptr && a->is_string()) {
         s.action = std::string(a->as_string());
     }

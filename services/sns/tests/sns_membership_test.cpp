@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -160,6 +161,17 @@ BOOST_AUTO_TEST_CASE(a_status_round_trips) {
     const auto bare = ms::parse_status(R"({"node":"3","voters":[],"learners":[]})");
     BOOST_TEST_REQUIRE(static_cast<bool>(bare), bare.error);
     BOOST_TEST(!bare->job.has_value());
+    BOOST_TEST(!bare->groups_apart);
+    BOOST_TEST(ms::to_json(*bare).find("groups_held") == std::string::npos);
+    // Groups placed apart: the groups held and the count come along.
+    s.groups_apart = true;
+    s.groups_held = {0, 2};
+    s.topic_groups = 3;
+    const auto apart = ms::parse_status(ms::to_json(s));
+    BOOST_TEST_REQUIRE(static_cast<bool>(apart), apart.error);
+    BOOST_TEST(apart->groups_apart);
+    BOOST_TEST((apart->groups_held == std::vector<std::uint32_t>{0, 2}));
+    BOOST_TEST(apart->topic_groups == 3U);
     BOOST_TEST(!ms::parse_status(R"({"node":"3","voters":[]})"));
     BOOST_TEST(!ms::parse_status(R"({"voters":[],"learners":[]})"));
 }

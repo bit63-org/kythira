@@ -35,6 +35,7 @@
 /// | `SNS_FORWARD_SECRET` | | the cluster's shared secret, at least 16 bytes: followers forward commands to the leader and fetch publish log segments from peers signed with it (`sns_forward.hpp`) |
 /// | `KYTHIRA_SNS_ROLES` | `gateway,front_end,data,segments,delivery` | the layers this node runs: `gateway` takes clients' requests and checks their signatures, `front_end` runs the API, `data` holds a replica, `segments` holds publish logs (its own, or other data nodes' volumes), `delivery` runs delivery workers and holds the delivery credentials (`doc/configuration.md`) |
 /// | `SNS_TOPIC_GROUPS` | 1 | how many Raft groups topics spread over (1 to 64), the same on every node; fixed when the data nodes form the cluster |
+/// | `SNS_GROUP_REPLICAS` | 0 | voters each topic group forms with (0: every founding voter); fewer place each group on a rotating subset of the data nodes, which reach the others' groups over the network |
 /// | `SNS_DATA_ENDPOINTS` | | base URLs of the data nodes' SNS listeners, comma-separated; required by a front end or delivery node without the `data` role |
 /// | `SNS_FRONT_END_ENDPOINTS` | | base URLs of the front ends' SNS listeners, comma-separated; required by a gateway without the `front_end` role |
 /// | `SNS_DELIVERY_ENDPOINTS` | | base URLs of the delivery nodes' SNS listeners, comma-separated; required by a front end without the `delivery` role, which hands them Subscribe's confirmations |
@@ -202,6 +203,8 @@ struct sns_node_options {
     std::vector<std::string> _data_endpoints;
     /// `SNS_TOPIC_GROUPS`: the topic groups (`sns_topic_groups.hpp`).
     std::uint32_t _topic_groups = 1;
+    /// `SNS_GROUP_REPLICAS`: each group's founding voters; 0 for all.
+    std::uint32_t _group_replicas = 0;
     std::vector<std::string> _front_end_endpoints;
     std::vector<std::string> _delivery_endpoints;
     std::uint64_t _membership_interval_ms = 5000;
@@ -603,6 +606,13 @@ template<typename Get>
             return std::string("SNS_TOPIC_GROUPS must be from 1 to 64");
         }
         o._topic_groups = static_cast<std::uint32_t>(*n);
+    }
+    if (const auto v = get("SNS_GROUP_REPLICAS")) {
+        const auto n = parse_u64(*v);
+        if (!n || *n > 64) {
+            return std::string("SNS_GROUP_REPLICAS must be from 0 to 64");
+        }
+        o._group_replicas = static_cast<std::uint32_t>(*n);
     }
 
     o._sqs_endpoint = get_or("SNS_SQS_ENDPOINT", "");

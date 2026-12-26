@@ -50,6 +50,14 @@ group's leader, so:
   leaders spread over the data nodes (each group elects its own), so a
   busy cluster gains write capacity from more groups; one topic is still
   bounded by one leader. Run 3 voters (one failure tolerated) or 5 (two).
+- **Groups can sit on different data nodes.** `SNS_GROUP_REPLICAS=N`
+  forms each group on N of the founding voters, in turn (group g on
+  voters g, g+1, ... in id order), so with as many groups as data nodes
+  each node holds N groups and leads about one. A data node reaches the
+  groups it holds no replica of at the other data nodes, as a front end
+  apart does; it serves every topic either way. Fewer replicas means less
+  disk and less Raft traffic per node, and the same failure tolerance per
+  group as N voters give (3 tolerate one failure).
 - **The count is fixed when the cluster forms.** Every node of the
   cluster, gateways and front ends included, must be started with the
   same `SNS_TOPIC_GROUPS`; a data node keeps it in its data directory and

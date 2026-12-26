@@ -447,6 +447,10 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
         std::get<sns::sns_node_options>(options(with({{"SNS_TOPIC_GROUPS", "8"}})))._topic_groups ==
         8U);
     BOOST_TEST(std::get<sns::sns_node_options>(options(with({})))._topic_groups == 1U);
+    BOOST_TEST(refusal(with({{"SNS_GROUP_REPLICAS", "65"}})).starts_with("SNS_GROUP_REPLICAS"));
+    BOOST_TEST(refusal(with({{"SNS_GROUP_REPLICAS", "two"}})).starts_with("SNS_GROUP_REPLICAS"));
+    BOOST_TEST(std::get<sns::sns_node_options>(options(with({{"SNS_GROUP_REPLICAS", "2"}})))
+                   ._group_replicas == 2U);
     BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "3"}}))
                    .starts_with("SNS_SIGNING_KEY_ROTATE_DAYS must"));
     BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "30"},

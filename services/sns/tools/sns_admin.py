@@ -6,10 +6,13 @@
 task 10, doc/migration.md).
 
   sns_admin.py evacuate URL... --from ID --to ID [--to ID] [--replicas N]
-      Move node FROM's replica of the topic group onto the TO nodes, and
+      Move node FROM's replicas of the topic groups onto the TO nodes, and
       wait until the leader reports it done: FROM holds no seat, every TO
       votes. List every data node's SNS listener, the TO nodes included:
-      leadership may move to one of them on the way.
+      leadership may move to one of them on the way. With the groups
+      placed apart (SNS_GROUP_REPLICAS), each group takes a TO node that
+      does not hold it yet, and the move is done once every data node
+      listed reports FROM gone from the groups it holds.
   sns_admin.py status URL
       The node's view of the running move (the leader's is authoritative).
   sns_admin.py cancel URL
@@ -89,8 +92,27 @@ def evacuate(args):
     last = None
     while time.monotonic() < deadline:
         leaders = 0
-        for url in args.urls:
-            status, st = call(url, "status", {}, args)
+        # Topic groups placed apart (SNS_GROUP_REPLICAS): each node answers
+        # for the groups it holds, so the move is done once every data node
+        # listed says so.
+        views = [call(url, "status", {}, args) for url in args.urls]
+        if any(st.get("groups_apart") for status, st in views if status == 200):
+            held = set()
+            count = 0
+            for status, st in views:
+                if status == 200 and st.get("node") != args.from_:
+                    held.update(st.get("groups_held", []))
+                    count = max(count, st.get("topic_groups", 0))
+            if (all(status == 200 and st.get("done") for status, st in views)
+                    and held >= set(range(count))):
+                print(f"moved {args.from_} to {', '.join(args.to)} in every topic group")
+                return 0
+            if views != last:
+                print(json.dumps([st for _, st in views]))
+                last = views
+            time.sleep(1)
+            continue
+        for url, (status, st) in zip(args.urls, views):
             if status != 200 or not st.get("leader"):
                 continue
             leaders += 1

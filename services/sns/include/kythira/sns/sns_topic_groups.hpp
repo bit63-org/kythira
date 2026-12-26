@@ -42,6 +42,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -177,10 +178,52 @@ private:
 
 /// One group's store, as a node reaches it: its replica when it holds one,
 /// the data nodes over the network otherwise.
+///
+/// A data node that holds replicas of some groups only gives each group
+/// both: `_hosted` says, call by call, whether its replica answers (a voter's
+/// seat it was not released from), and the fallback store reaches the
+/// group's replicas elsewhere when it does not. A group's replica can come
+/// (an evacuation adds this node) or go (one moves it away) while the node
+/// runs, so the choice is made per call rather than once.
 struct topic_group_store {
     topic_store* _topics = nullptr;
     delivery_state* _delivery = nullptr;
+    std::function<bool()> _hosted{};
+    topic_store* _fallback_topics = nullptr;
+    delivery_state* _fallback_delivery = nullptr;
+
+    /// Whether calls go to the fallback store now.
+    [[nodiscard]] auto falls_back() const -> bool {
+        return _fallback_topics != nullptr && _hosted && !_hosted();
+    }
+    [[nodiscard]] auto topics() const -> topic_store& {
+        return falls_back() ? *_fallback_topics : *_topics;
+    }
+    [[nodiscard]] auto delivery() const -> delivery_state& {
+        return falls_back() ? *_fallback_delivery : *_delivery;
+    }
 };
+
+/// The founding voters of group `g` when each group has `replicas` of the
+/// `voters` (sorted, so every node computes the same answer): `replicas`
+/// consecutive voters starting at `g`, wrapping. Successive groups start
+/// one voter apart, so the groups' replicas, and their leaders, spread
+/// evenly. `replicas` 0, or at least the voters' count, places every group
+/// on every voter.
+template<typename Id>
+[[nodiscard]] auto topic_group_placement(std::uint32_t g, std::vector<Id> voters,
+                                         std::size_t replicas) -> std::vector<Id> {
+    std::ranges::sort(voters);
+    if (replicas == 0 || replicas >= voters.size()) {
+        return voters;
+    }
+    std::vector<Id> out;
+    out.reserve(replicas);
+    for (std::size_t i = 0; i < replicas; ++i) {
+        out.push_back(voters[(g + i) % voters.size()]);
+    }
+    return out;
+}
 
 /// The topic store and delivery state over every group.
 class grouped_topic_store final : public topic_store, public delivery_state {
@@ -194,6 +237,9 @@ public:
             if (s._topics == nullptr || s._delivery == nullptr) {
                 throw std::invalid_argument("grouped topic store: a group without a store");
             }
+            if ((s._fallback_topics == nullptr) != (s._fallback_delivery == nullptr)) {
+                throw std::invalid_argument("grouped topic store: half a fallback store");
+            }
         }
     }
 
@@ -202,7 +248,7 @@ public:
     // ---- topic_store and delivery_state -------------------------------------
 
     auto submit(const topic_command& c) -> std::optional<apply_result> override {
-        return _stores.at(_groups.group_of(c))._topics->submit(c);
+        return _stores.at(_groups.group_of(c)).topics().submit(c);
     }
 
     [[nodiscard]] auto find_topic(std::string_view account, std::string_view name) const
@@ -214,7 +260,7 @@ public:
                                    std::size_t limit) const -> std::vector<topic_record> override {
         std::vector<topic_record> out;
         for (const auto& s : _stores) {
-            auto part = s._topics->list_topics(account, start_after, limit);
+            auto part = s.topics().list_topics(account, start_after, limit);
             out.insert(out.end(), std::make_move_iterator(part.begin()),
                        std::make_move_iterator(part.end()));
         }
@@ -243,7 +289,7 @@ public:
         -> std::vector<subscription_record> override {
         std::vector<subscription_record> out;
         for (const auto& s : _stores) {
-            auto part = s._topics->subscriptions_after(after_id, limit);
+            auto part = s.topics().subscriptions_after(after_id, limit);
             out.insert(out.end(), std::make_move_iterator(part.begin()),
                        std::make_move_iterator(part.end()));
         }
@@ -264,7 +310,7 @@ public:
     [[nodiscard]] auto topic_ids() const -> std::vector<std::uint64_t> override {
         std::vector<std::uint64_t> out;
         for (const auto& s : _stores) {
-            const auto part = s._delivery->topic_ids();
+            const auto part = s.delivery().topic_ids();
             out.insert(out.end(), part.begin(), part.end());
         }
         std::ranges::sort(out);
@@ -303,18 +349,18 @@ public:
         return delivery(p._topic_id).lease_of(p);
     }
     [[nodiscard]] auto layer_members() const -> std::vector<layers::layer_member> override {
-        return _stores.at(k_home_topic_group)._delivery->layer_members();
+        return _stores.at(k_home_topic_group).delivery().layer_members();
     }
     [[nodiscard]] auto signing_keys() const -> signing_key_list override {
-        return _stores.at(k_home_topic_group)._delivery->signing_keys();
+        return _stores.at(k_home_topic_group).delivery().signing_keys();
     }
 
 private:
     [[nodiscard]] auto topics(std::uint32_t g) const -> const topic_store& {
-        return *_stores.at(g)._topics;
+        return _stores.at(g).topics();
     }
     [[nodiscard]] auto delivery(std::uint64_t id) const -> const delivery_state& {
-        return *_stores.at(_groups.group_of_id(id))._delivery;
+        return _stores.at(_groups.group_of_id(id)).delivery();
     }
 
     topic_groups _groups;
