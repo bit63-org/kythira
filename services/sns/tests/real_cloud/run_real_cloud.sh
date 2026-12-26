@@ -115,9 +115,17 @@ PY
   [ -s "$out/aws-token" ] && [ "$(tr -d '\n' <"$out/aws-token")" != "" ] \
     && token=(SNS_AWS_SESSION_TOKEN_FILE="$out/aws-token")
   printf '%s\n' wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY >"$out/sqs-secret"
+  # The suite's key, but owned by the real account: topics then live in
+  # the account of the queues they deliver to, as the same-account case
+  # on SNS, where an SQS subscription needs no confirmation. With the
+  # suite's 111122223333 every real queue was another account's, so
+  # sns_node rightly sent each one a SubscriptionConfirmation instead
+  # (and the first run's sqs part read that in place of the messages).
+  awk -v acct="$account" '/^#/ || NF == 0 { next } { $3 = acct; print }' "$keys" \
+    >"$out/sns-keys.txt"
   port=$(free_port)
   env SNS_LISTEN="127.0.0.1:$port" SNS_ENDPOINT="http://127.0.0.1:$port" SNS_ALLOW_PLAINTEXT=1 \
-    SNS_STATIC_KEYS_FILE="$keys" KYTHIRA_LOG_LEVEL=warning SNS_DELIVERY_IDLE_MS=50 \
+    SNS_STATIC_KEYS_FILE="$out/sns-keys.txt" KYTHIRA_LOG_LEVEL=warning SNS_DELIVERY_IDLE_MS=50 \
     SNS_SQS_ENDPOINT="http://127.0.0.1:$sqs_port" SNS_SQS_ACCESS_KEY_ID=AKIDEXAMPLE \
     SNS_SQS_SECRET_KEY_FILE="$out/sqs-secret" \
     SNS_AWS_SQS_ACCOUNTS="$account" SNS_AWS_ACCESS_KEY_ID="$key_id" \
@@ -164,7 +172,14 @@ for part in "${parts[@]}"; do
            --out "$out" >"$out/$part.log" 2>&1; then
         section "$part" "Passed ($part.json, $part.log); everything it made was deleted."
       else
-        section "$part" "FAILED: $(grep -c '^FAIL' "$out/$part.log") problems, listed in $part.log."
+        problems=$(grep -c '^FAIL' "$out/$part.log")
+        if [ "$problems" -gt 0 ]; then
+          section "$part" "FAILED: $problems problems, listed in $part.log."
+        else
+          # No FAIL lines: the part stopped before it could compare (an
+          # exception, a refused call), which the log's tail says.
+          section "$part" "FAILED: stopped early; the end of $part.log says why: $(tail -n 1 "$out/$part.log")"
+        fi
         status=1
       fi
       ;;

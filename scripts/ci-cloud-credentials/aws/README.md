@@ -128,7 +128,8 @@ It creates or updates:
   boundary. It allows everything except `iam:*`, `organizations:*` and
   `account:*`, plus `iam:PassRole` on the test node roles
   (`role/kythira-aws-*-node-role`: the quorum-test node role and the
-  `--leader` chaos-node role). Whatever inline policy is applied, the CI
+  `--leader` chaos-node role) and on `role/kythira-sns-capture` when
+  passed to Lambda (the SNS interop capture function). Whatever inline policy is applied, the CI
   role cannot gain IAM rights. A boundary change is not something the
   reprovision workflow can apply: after one lands, re-run this script.
 - `kythira-ci-role-updater`, an OIDC role trusted only by jobs in the
@@ -344,7 +345,10 @@ never `iam:CreateRole`. `provision-sns-interop.sh` does the whole setup
 (safe to re-run, `--dry-run` prints the calls): it makes the role, creates
 or updates the bundle's managed policy and attaches it to the CI role
 without touching its inline policy or other bundles, and sets both
-repository variables. By hand, it is:
+repository variables. It also adds the `PassTheSnsCaptureRole`
+statement to the CI role's permissions boundary when it is missing (the
+bundle's grant alone is not enough: the first real run was refused by
+the boundary). By hand, it is:
 
 ```sh
 aws iam create-role --role-name kythira-sns-capture     --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'     --query Role.Arn --output text
