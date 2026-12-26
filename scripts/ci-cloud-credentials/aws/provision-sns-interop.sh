@@ -47,7 +47,7 @@ done
 
 run() {
     if [[ ${DRY_RUN} -eq 1 ]]; then
-        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+        { printf '[dry-run]'; printf ' %q' "$@"; printf '\n'; } >&2
     else
         "$@"
     fi
