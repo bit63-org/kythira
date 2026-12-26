@@ -484,11 +484,15 @@ private:
 
     /// A powered, enrolled host renews once `renew_every_ms` has passed
     /// since it enrolled or last renewed (on this member: one that takes
-    /// over renews at once, which is harmless).
+    /// over renews at once, which is harmless). A host this member's fleet
+    /// never saw is taken as running: another process powered it (a boot
+    /// node apart, or the member that led before), and an enrolled host in
+    /// these states is up.
     auto maybe_renew(const host_record& h, const simulated_machine* m, std::int64_t now_ms)
         -> std::size_t {
-        if (renew_through == nullptr || renew_every_ms <= 0 || m == nullptr ||
-            m->power != power_state::on || h.certificate_serial.empty() || h.ak_public.empty()) {
+        if (renew_through == nullptr || renew_every_ms <= 0 ||
+            (m != nullptr && m->power != power_state::on) || h.certificate_serial.empty() ||
+            h.ak_public.empty()) {
             return 0;
         }
         switch (h.state) {

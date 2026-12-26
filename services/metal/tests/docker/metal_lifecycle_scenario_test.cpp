@@ -35,6 +35,11 @@
 // from co-located to independent and back, and one boot node hands its
 // hosts to another, with no acknowledged write lost and no power step
 // acted on twice.
+//
+// A fifth case (task 14a-2b) runs compose-region.yml: a region seeded from
+// another AZ, its registry moved onto its own members, its hosts renewed
+// onto its own CA, and its link cut for good, with the link cut and
+// restored at every step on the way.
 
 #define BOOST_TEST_MODULE metal_lifecycle_scenario_test
 #include <boost/test/results_collector.hpp>
@@ -842,4 +847,296 @@ BOOST_AUTO_TEST_CASE(every_layer_moves_apart_and_back_under_load) {
         BOOST_TEST((it == actions.all.end() ? 0 : it->second) == powered_steps(id).first,
                    "host " << id << ": power actions against powered steps");
     }
+}
+
+namespace {
+
+/// Runs compose-region.yml for one case, then compose.yml again.
+struct region_compose {
+    region_compose() { g_compose_name = "compose-region.yml"; }
+    ~region_compose() { g_compose_name.clear(); }
+    region_compose(const region_compose&) = delete;
+    region_compose& operator=(const region_compose&) = delete;
+    region_compose(region_compose&&) = delete;
+    region_compose& operator=(region_compose&&) = delete;
+};
+
+constexpr const char* k_link = "kythira_metal_region_link";
+const std::vector<std::string> k_seed{"seed-1", "seed-2", "seed-3"};
+const std::vector<std::string> k_region{"region-1", "region-2", "region-3"};
+
+/// The two host CAs beside the uplink PKI: the seed's (hosts-a), the
+/// region's (hosts-b), their bundle, and each CA's key digest as
+/// VerifyRegionCutover takes it.
+void make_host_cas(const boot_pki& pki) {
+    const std::string script =
+        "set -e; cd '" + pki.dir +
+        "'; for c in a b; do "
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
+        "-keyout hosts-$c.key -out hosts-$c.pem -days 2 -subj /CN=metal-region-hosts-$c "
+        "2>/dev/null; "
+        "openssl x509 -pubkey -noout -in hosts-$c.pem | openssl pkey -pubin -outform DER | "
+        "sha256sum | cut -d' ' -f1 > hosts-$c.fp; done; "
+        "cat hosts-a.pem hosts-b.pem > hosts-ab.pem; chmod 644 *";
+    run_checked({"sh", "-c", script});
+}
+
+std::string container_of(const std::string& svc) {
+    return "kythira-metal-region-" + svc;
+}
+
+/// Cuts the link between the AZs: the seed's members leave it, so no
+/// Raft or uplink message crosses. The client still reaches each side on
+/// that side's own network.
+void cut_link() {
+    BOOST_TEST_MESSAGE("cutting the link");
+    for (const auto& s : k_seed) {
+        run_checked(os::network_disconnect_cmd(k_link, container_of(s)));
+    }
+}
+
+void restore_link() {
+    BOOST_TEST_MESSAGE("restoring the link");
+    for (const auto& s : k_seed) {
+        run_checked(os::network_connect_cmd(k_link, container_of(s), s));
+    }
+}
+
+/// One rack written through `endpoint` within `seconds`, retried with
+/// the same client token; whether it was acknowledged.
+bool write_through(const std::string& endpoint, const std::string& rack,
+                   std::chrono::seconds seconds) {
+    const auto end = std::chrono::steady_clock::now() + seconds;
+    while (std::chrono::steady_clock::now() < end) {
+        if (client_cli(endpoint, "register-rack", {{"RackId", rack}, {"ClientToken", rack}})) {
+            return true;
+        }
+        std::this_thread::sleep_for(1s);
+    }
+    return false;
+}
+
+std::set<std::string> voters_of(const json::object& members) {
+    std::set<std::string> out;
+    for (const auto& m : members.at("Members").as_array()) {
+        if (m.at("Voter").as_bool()) {
+            out.insert(std::string(m.at("NodeId").as_string()));
+        }
+    }
+    return out;
+}
+
+/// Waits until the registry's voters are `voters`, no change is
+/// committing, and every other member holds the leader's log up to what
+/// it has applied. A member takes a configuration when the entry reaches
+/// it, so a link cut before that leaves a member counting the old one:
+/// promoted but still a learner in its own eyes, it neither campaigns nor
+/// votes, and the side that should hold the majority cannot elect.
+void wait_settled(const std::set<std::string>& voters) {
+    const auto end = std::chrono::steady_clock::now() + 60s;
+    json::object last;
+    while (std::chrono::steady_clock::now() < end) {
+        last = layer_call("describe-registry-members", {});
+        bool caught_up = !last.at("Changing").as_bool() && voters_of(last) == voters;
+        const auto applied = last.at("CommitIndex").to_number<std::uint64_t>();
+        for (const auto& m : last.at("Members").as_array()) {
+            const auto* at = m.as_object().if_contains("MatchIndex");
+            caught_up = caught_up &&
+                        (at == nullptr ? m.at("NodeId").as_string() == last.at("Leader").as_string()
+                                       : at->to_number<std::uint64_t>() >= applied);
+        }
+        if (caught_up) {
+            return;
+        }
+        std::this_thread::sleep_for(500ms);
+    }
+    BOOST_FAIL("the registry's members did not settle: " << json::serialize(last));
+}
+
+/// Each host's certificate issuer digest, or "" for none.
+std::map<std::uint64_t, std::string> issuers_of(const std::vector<std::uint64_t>& ids) {
+    json::array list;
+    for (const auto id : ids) {
+        list.push_back(id);
+    }
+    const auto r = layer_call("describe-hosts", {{"HostIds", list}});
+    std::map<std::uint64_t, std::string> out;
+    for (const auto& v : r.at("Hosts").as_array()) {
+        const auto& h = v.as_object();
+        const auto* i = h.if_contains("CertificateIssuer");
+        out[h.at("HostId").to_number<std::uint64_t>()] =
+            i != nullptr ? std::string(i->as_string()) : std::string();
+    }
+    return out;
+}
+
+std::uint64_t region_register(int machine) {
+    const auto m = std::to_string(machine);
+    const auto serial = "SIM-R" + m;
+    auto ek = run_checked(compose_cmd(
+        {"exec", "-T", "client", "/usr/local/bin/kythira-metal", "simulated-ek-hash", serial}));
+    while (!ek.empty() && (ek.back() == '\n' || ek.back() == '\r')) {
+        ek.pop_back();
+    }
+    const auto r = layer_call(
+        "register-host",
+        {{"Class", "storage"},
+         {"Role", "khold"},
+         {"Identity",
+          {{"Macs", json::array{"02:00:00:00:0d:" + std::string(m.size() < 2 ? "0" : "") + m}},
+           {"Serial", serial},
+           {"EkHash", ek}}},
+         {"Power", {{"Driver", "simulated"}}},
+         {"ImageId", 1},
+         {"BootNode", "bn-r"},
+         {"ClientToken", "region-register-" + m}});
+    return r.at("HostId").to_number<std::uint64_t>();
+}
+
+}  // namespace
+
+// Task 14a-2b, Requirements 14.2-14.4: a region seeded from an existing
+// AZ, then disconnected. At first only the region's boot node runs there
+// and the seed's members run its registry, enrolling its hosts with the
+// seed's CA. The region's own members join, take the registry over and
+// the seed's leave; the hosts renew onto the region's CA, which
+// VerifyRegionCutover confirms; then the link is cut for good and the
+// region provisions and reprovisions on its own. The link is also cut and
+// restored at every step on the way: whichever side holds the voters'
+// majority keeps taking writes, the other takes none, and nothing
+// acknowledged is lost.
+BOOST_AUTO_TEST_CASE(a_region_is_seeded_moved_onto_its_own_ca_and_cut_off) {
+    boot_pki pki("seed-1 seed-2 seed-3 region-1 region-2 region-3 boot-r");
+    make_host_cas(pki);
+    const auto seed_ca = pki.fingerprint("hosts-a");
+    const auto region_ca = pki.fingerprint("hosts-b");
+    region_compose region_file_in_use;
+    serve_api_from(k_seed);
+    os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
+    run_checked(compose_cmd({"up", "-d"}));
+    struct teardown {
+        ~teardown() {
+            const auto& results = boost::unit_test::results_collector.results(
+                boost::unit_test::framework::current_test_case().p_id);
+            if (!results.passed() || std::getenv("KYTHIRA_METAL_KEEP_LOGS") != nullptr) {
+                dump_logs();
+            }
+            // A seed member left off the link still holds its endpoint
+            // elsewhere; `down` removes it with the networks.
+            os::try_exec(os::real_exec, compose_cmd({"down", "-v", "--remove-orphans"}));
+        }
+    } down;
+
+    // 1. Seeded: the seed's three members vote, the region's wait.
+    const auto members = layer_call("describe-registry-members", {});
+    BOOST_TEST((voters_of(members) == std::set<std::string>{"1", "2", "3"}));
+    layer_call("put-boot-node", {{"BootNodeId", "bn-r"},
+                                 {"CertificateFingerprint", pki.fingerprint("boot-r")},
+                                 {"Address", "boot-r:8471"},
+                                 {"ClientToken", "region-boot-node"}});
+    layer_call("put-image", {{"Name", "khold-1"},
+                             {"Role", "khold"},
+                             {"S3Bucket", "images"},
+                             {"S3Key", "khold/khold-1.efi"},
+                             {"Digest", std::string(64, 'b')},
+                             {"Pcr11", std::string(64, 'c')},
+                             {"ClientToken", "region-image"}});
+    std::set<std::string> acked;
+    std::vector<std::uint64_t> hosts{region_register(1), region_register(2)};
+    for (const auto id : hosts) {
+        layer_call("provision-host", {{"HostId", id}});
+    }
+
+    // Cut while the hosts boot: the seed holds every voter and goes on
+    // taking writes; the region's boot node cannot reach it, so the hosts
+    // wait, and finish once the link is back.
+    cut_link();
+    BOOST_TEST(write_through("seed-1", "cut-seeded", 60s));
+    acked.insert("cut-seeded");
+    std::this_thread::sleep_for(10s);
+    restore_link();
+    layer_wait(hosts, "in_service");
+    for (const auto& [id, issuer] : issuers_of(hosts)) {
+        BOOST_TEST(issuer == seed_ca, "host " << id << " enrolled with " << issuer);
+    }
+    auto cutover = layer_call("verify-region-cutover", {{"IssuerKeySha256", region_ca}});
+    BOOST_TEST(!cutover.at("Ready").as_bool());
+    for (const auto& v : cutover.at("HostsNotReady").as_array()) {
+        BOOST_TEST(v.at("Reason").as_string() == "certificate from another CA");
+    }
+
+    // 2. The region's members join. Cut with four voters, three of them
+    // the seed's: the seed keeps its majority.
+    layer_call("add-registry-member", {{"NodeId", "4"}});
+    wait_settled({"1", "2", "3", "4"});
+    cut_link();
+    BOOST_TEST(write_through("seed-2", "cut-joining", 60s));
+    acked.insert("cut-joining");
+    restore_link();
+    layer_call("add-registry-member", {{"NodeId", "5"}});
+    layer_call("add-registry-member", {{"NodeId", "6"}});
+
+    // 3. The seed's members leave. Cut with five voters, three of them the
+    // region's: the region takes writes, the seed none.
+    serve_api_from(k_region);
+    layer_call("remove-registry-member", {{"NodeId", "1"}});
+    wait_settled({"2", "3", "4", "5", "6"});
+    cut_link();
+    BOOST_TEST(write_through("region-1", "cut-leaving", 90s));
+    acked.insert("cut-leaving");
+    BOOST_TEST(!write_through("seed-2", "cut-minority", 15s),
+               "the seed took a write without a majority");
+    restore_link();
+    layer_call("remove-registry-member", {{"NodeId", "2"}});
+    layer_call("remove-registry-member", {{"NodeId", "3"}});
+    const auto moved = layer_call("describe-registry-members", {});
+    BOOST_TEST((voters_of(moved) == std::set<std::string>{"4", "5", "6"}));
+    wait_settled({"4", "5", "6"});
+
+    // 4. Under a region leader the hosts renew onto the region's CA. Cut
+    // while they do: the region holds every voter now.
+    cut_link();
+    const auto end = std::chrono::steady_clock::now() + 180s;
+    bool ready = false;
+    while (std::chrono::steady_clock::now() < end && !ready) {
+        cutover = layer_call("verify-region-cutover", {{"IssuerKeySha256", region_ca}});
+        ready = cutover.at("Ready").as_bool();
+        if (!ready) {
+            std::this_thread::sleep_for(3s);
+        }
+    }
+    BOOST_TEST_REQUIRE(ready, json::serialize(cutover));
+    for (const auto& [id, issuer] : issuers_of(hosts)) {
+        BOOST_TEST(issuer == region_ca, "host " << id << " holds " << issuer);
+    }
+    restore_link();
+
+    // 5. Ready: the link is cut for good and the seed's members stop. The
+    // region provisions a new host (enrolled with its own CA) and
+    // reprovisions an old one, on its own.
+    cut_link();
+    for (const auto& s : k_seed) {
+        run_checked(compose_cmd({"stop", "-t", "5", s}));
+    }
+    hosts.push_back(region_register(3));
+    layer_call("provision-host", {{"HostId", hosts.back()}});
+    layer_call("reprovision-host", {{"HostId", hosts.front()}});
+    layer_wait(hosts, "in_service");
+    for (const auto& [id, issuer] : issuers_of(hosts)) {
+        BOOST_TEST(issuer == region_ca, "host " << id << " holds " << issuer);
+    }
+    cutover = layer_call("verify-region-cutover", {{"IssuerKeySha256", region_ca}});
+    BOOST_TEST(cutover.at("Ready").as_bool(), json::serialize(cutover));
+    BOOST_TEST(cutover.at("HostsCounted").to_number<std::size_t>() == hosts.size());
+
+    // Nothing acknowledged on either side was lost.
+    std::set<std::string> racks;
+    const auto listed = layer_call("describe-racks", {});
+    for (const auto& rk : listed.at("Racks").as_array()) {
+        racks.insert(std::string(rk.as_object().at("RackId").as_string()));
+    }
+    for (const auto& id : acked) {
+        BOOST_TEST(racks.contains(id), "acknowledged rack " << id << " is gone");
+    }
+    BOOST_TEST(!racks.contains("cut-minority"));
 }

@@ -454,7 +454,7 @@ is one PR unless noted.
     (`compose-layers.yml`, the scenario's layer-migration case)
   - _Requirements: 14.4, 15.3_
 
-- [ ] 14a. Seeding a new AZ or region from an existing AZ
+- [x] 14a. Seeding a new AZ or region from an existing AZ
   - [x] 14a-1. The registry's members move: `KYTHIRA_METAL_VOTERS` names
     the first voters, other data members wait as learners, and
     `AddRegistryMember` / `RemoveRegistryMember` /
@@ -466,8 +466,9 @@ is one PR unless noted.
     daemon issues with `KYTHIRA_METAL_HOST_CA_CERT` while
     `KYTHIRA_METAL_HOST_CA` holds both CAs, and simulated hosts renew on
     a schedule (`KYTHIRA_METAL_SIMULATED_RENEW_MS`; module test)
-  - [ ] 14a-2b. The two-AZ container scenario, cutting the link at every
-    step
+  - [x] 14a-2b. The two-AZ container scenario, cutting the link at every
+    step (`compose-region.yml`): seeded, members joining, the seed
+    leaving, hosts renewing onto the region's CA, then cut for good
   - An existing AZ's control plane runs a new AZ's metal data layer while
     only the boot layer runs locally; the new AZ's control plane is then
     built on its own hosts and the data layer migrated onto it

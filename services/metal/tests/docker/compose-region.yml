@@ -1,0 +1,169 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# A region seeded from an existing AZ, its control plane moved onto its
+# own members, its hosts moved onto its own CA, and its link to the seed
+# cut (.kiro/specs/metal-host-lifecycle/ task 14a-2b, Requirements
+# 14.2-14.4), driven by metal_lifecycle_scenario_test's region case:
+#
+#   * seed-1..3 (node ids 1-3): the seed AZ's data members, the registry's
+#     voters when it is made (KYTHIRA_METAL_VOTERS), issuing host
+#     certificates with the seed's CA (hosts-a).
+#   * region-1..3 (ids 4-6): the region's own data members, started with
+#     the seed as peers and waiting as learners until AddRegistryMember
+#     promotes them; they issue with the region's CA (hosts-b).
+#   * boot-r: the region's boot node apart (bn-r), the only layer that
+#     runs in the region at first, driving its hosts' power over the
+#     uplink to whichever member leads.
+#   * client: an idle container with kythira-metal on both AZs' networks,
+#     from which the scenario makes every API call.
+#
+# Three networks: each AZ's own, and `link`, which carries every Raft and
+# uplink message between the AZs. The scenario cuts the link by
+# detaching the seed's members from it (`network disconnect`, which
+# rootless Podman can do too) and restores it with their service names as
+# aliases. Names are fixed (`name:`, `container_name:`) so it can.
+#
+# Both AZs' members verify self-check reports against both CAs
+# (hosts-ab.pem) and issue with their own (KYTHIRA_METAL_HOST_CA_CERT), so
+# a host keeps its seed certificate until it renews under a region leader.
+# Simulated hosts renew every few seconds.
+#
+# The scenario makes a throwaway PKI on the host before `up` and mounts it
+# at /pki ($KYTHIRA_METAL_BOOT_PKI): uplink certificates named by service,
+# both host CAs and their bundle, and the last-copy key.
+#
+# CLAUDE.md's container rules: no static IPs (service names throughout),
+# no runtime named here (the scenario uses container_runtime() and
+# compose_prefix()), and no privileged or host networking or capabilities.
+
+name: kythira-metal-region-scenario
+
+x-env: &env
+  KYTHIRA_NODE_INSECURE_PLAINTEXT: "1"
+  KYTHIRA_NODE_RAFT_BIND: 0.0.0.0
+  KYTHIRA_NODE_RAFT_PORT: "7000"
+  KYTHIRA_NODE_DATA_DIR: /var/lib/metal
+  KYTHIRA_METAL_STATIC_KEYS_FILE: /etc/metal/keys
+  KYTHIRA_METAL_SIMULATED_HOSTS: "1"
+  KYTHIRA_METAL_UPLINK_TLS_CA: /pki/ca.pem
+  KYTHIRA_LOG_LEVEL: warning
+
+x-data-env: &data-env
+  <<: *env
+  KYTHIRA_NODE_PEERS: "1=seed-1:7000,2=seed-2:7000,3=seed-3:7000,4=region-1:7000,5=region-2:7000,6=region-3:7000"
+  KYTHIRA_METAL_PEER_URLS: "1=http://seed-1:8470,2=http://seed-2:8470,3=http://seed-3:8470,4=http://region-1:8470,5=http://region-2:8470,6=http://region-3:8470"
+  KYTHIRA_METAL_VOTERS: "1,2,3"
+  KYTHIRA_METAL_ROLES: gateway,front_end,data
+  KYTHIRA_METAL_WORKFLOW_INTERVAL_MS: "200"
+  KYTHIRA_METAL_UPLINK_PORT: "8472"
+  KYTHIRA_METAL_HOST_CA: /pki/hosts-ab.pem
+  KYTHIRA_METAL_SIMULATED_RENEW_MS: "4000"
+
+x-seed-env: &seed-env
+  <<: *data-env
+  KYTHIRA_METAL_HOST_CA_CERT: /pki/hosts-a.pem
+  KYTHIRA_METAL_HOST_CA_KEY: /pki/hosts-a.key
+
+x-region-env: &region-env
+  <<: *data-env
+  KYTHIRA_METAL_HOST_CA_CERT: /pki/hosts-b.pem
+  KYTHIRA_METAL_HOST_CA_KEY: /pki/hosts-b.key
+
+x-volumes: &member-volumes
+  - ./keys.txt:/etc/metal/keys:ro
+  - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+
+services:
+  seed-1:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-seed-1
+    networks: [seed, link]
+    environment:
+      <<: *seed-env
+      KYTHIRA_NODE_ID: "1"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/seed-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/seed-1.key
+    volumes: *member-volumes
+  seed-2:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-seed-2
+    networks: [seed, link]
+    environment:
+      <<: *seed-env
+      KYTHIRA_NODE_ID: "2"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/seed-2.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/seed-2.key
+    volumes: *member-volumes
+  seed-3:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-seed-3
+    networks: [seed, link]
+    environment:
+      <<: *seed-env
+      KYTHIRA_NODE_ID: "3"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/seed-3.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/seed-3.key
+    volumes: *member-volumes
+  region-1:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-region-1
+    networks: [region, link]
+    environment:
+      <<: *region-env
+      KYTHIRA_NODE_ID: "4"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/region-1.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/region-1.key
+    volumes: *member-volumes
+  region-2:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-region-2
+    networks: [region, link]
+    environment:
+      <<: *region-env
+      KYTHIRA_NODE_ID: "5"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/region-2.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/region-2.key
+    volumes: *member-volumes
+  region-3:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-region-3
+    networks: [region, link]
+    environment:
+      <<: *region-env
+      KYTHIRA_NODE_ID: "6"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/region-3.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/region-3.key
+    volumes: *member-volumes
+  boot-r:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-boot-r
+    networks: [region, link]
+    environment:
+      <<: *env
+      KYTHIRA_NODE_ID: "11"
+      KYTHIRA_METAL_ROLES: boot
+      KYTHIRA_METAL_BOOT_NODE_ID: bn-r
+      KYTHIRA_METAL_UPLINK_URLS: "https://seed-1:8472,https://seed-2:8472,https://seed-3:8472,https://region-1:8472,https://region-2:8472,https://region-3:8472"
+      KYTHIRA_METAL_UPLINK_TLS_CERT: /pki/boot-r.pem
+      KYTHIRA_METAL_UPLINK_TLS_KEY: /pki/boot-r.key
+      KYTHIRA_METAL_BOOT_CACHE_KEY_FILE: /pki/cache.key
+      KYTHIRA_METAL_BOOT_REFRESH_MS: "500"
+    volumes:
+      - ${KYTHIRA_METAL_BOOT_PKI:?the scenario makes the PKI}:/pki:ro
+  client:
+    image: kythira-metal-node:dev
+    container_name: kythira-metal-region-client
+    networks: [seed, region]
+    entrypoint: ["/bin/sh", "-c", "exec sleep infinity"]
+    environment:
+      AWS_ACCESS_KEY_ID: METALSCENARIOKEY
+      AWS_SECRET_ACCESS_KEY: metal-scenario-secret
+
+networks:
+  seed:
+    name: kythira_metal_region_seed
+  region:
+    name: kythira_metal_region_own
+  link:
+    name: kythira_metal_region_link
