@@ -12,6 +12,7 @@
 #define BOOST_TEST_MODULE metal_image_test
 #include <boost/test/unit_test.hpp>
 
+#include "metal_swtpm.hpp"
 #include "metal_test_pki.hpp"
 #include "test_ports.hpp"
 
@@ -624,104 +625,10 @@ BOOST_AUTO_TEST_SUITE_END()
 
 // ---- against swtpm -------------------------------------------------------------
 
-namespace {
-
-/// swtpm on two free loopback ports, raw TPM commands on the first.
-class swtpm {
-public:
-    swtpm()
-        : _state(fs::temp_directory_path() /
-                 ("kythira-metal-swtpm-" + std::to_string(std::random_device{}()))),
-          _port(kythira::testing::free_port_block(2)) {
-        fs::create_directories(_state);
-        const std::string state = "dir=" + _state.string();
-        const std::string server = "type=tcp,port=" + std::to_string(_port);
-        const std::string ctrl = "type=tcp,port=" + std::to_string(_port + 1);
-        const char* exe = std::getenv("KYTHIRA_METAL_SWTPM");
-        std::vector<const char*> argv = {exe != nullptr ? exe : "swtpm",
-                                         "socket",
-                                         "--tpm2",
-                                         "--tpmstate",
-                                         state.c_str(),
-                                         "--server",
-                                         server.c_str(),
-                                         "--ctrl",
-                                         ctrl.c_str(),
-                                         "--flags",
-                                         "not-need-init,startup-clear",
-                                         nullptr};
-        if (::posix_spawnp(&_pid, argv[0], nullptr, nullptr, const_cast<char**>(argv.data()),
-                           environ) != 0) {
-            throw std::runtime_error("cannot start swtpm");
-        }
-        for (int i = 0; i < 100 && _fd < 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-            sockaddr_in a{};
-            a.sin_family = AF_INET;
-            a.sin_port = htons(_port);
-            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
-                _fd = fd;
-            } else {
-                ::close(fd);
-            }
-        }
-        if (_fd < 0) {
-            throw std::runtime_error("swtpm did not listen");
-        }
-    }
-    ~swtpm() {
-        if (_fd >= 0) {
-            ::close(_fd);
-        }
-        ::kill(_pid, SIGTERM);
-        ::waitpid(_pid, nullptr, 0);
-        std::error_code ec;
-        fs::remove_all(_state, ec);
-    }
-    swtpm(const swtpm&) = delete;
-    auto operator=(const swtpm&) -> swtpm& = delete;
-    swtpm(swtpm&&) = delete;
-    auto operator=(swtpm&&) -> swtpm& = delete;
-
-    auto transport() -> ht::transport {
-        return [this](t2::byte_view c) -> t2::decoded<t2::bytes> {
-            if (::write(_fd, c.data(), c.size()) != static_cast<ssize_t>(c.size())) {
-                return t2::decoded<t2::bytes>::fail("write to swtpm");
-            }
-            t2::bytes out(ht::max_response);
-            std::size_t got = 0;
-            std::size_t want = 10;
-            while (got < want) {
-                const auto n = ::read(_fd, out.data() + got, out.size() - got);
-                if (n <= 0) {
-                    return t2::decoded<t2::bytes>::fail("read from swtpm");
-                }
-                got += static_cast<std::size_t>(n);
-                if (got >= 6) {
-                    want = (std::size_t{out[2]} << 24U) | (std::size_t{out[3]} << 16U) |
-                           (std::size_t{out[4]} << 8U) | out[5];
-                }
-            }
-            out.resize(got);
-            return out;
-        };
-    }
-
-private:
-    fs::path _state;
-    std::uint16_t _port = 0;
-    pid_t _pid = -1;
-    int _fd = -1;
-};
-
-}  // namespace
-
 BOOST_AUTO_TEST_SUITE(swtpm_suite, *boost::unit_test::disabled())
 
 BOOST_AUTO_TEST_CASE(a_real_tpm_answers_every_command) {
-    swtpm tpm;
+    kythira::metal::testing::swtpm tpm;
     auto t = tpm.transport();
     auto ek = ht::endorsement_key(t);
     BOOST_TEST_REQUIRE(ek.ok(), (ek.ok() ? "" : ek.error()));

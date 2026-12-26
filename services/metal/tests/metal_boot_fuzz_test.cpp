@@ -19,6 +19,7 @@
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/discovery.hpp>
+#include <kythira/metal/host_attestation.hpp>
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/image_init.hpp>
@@ -343,4 +344,39 @@ BOOST_AUTO_TEST_CASE(boot_image_inputs) {
         (void)m::host_tpm::response_code(view(t));
     }
     BOOST_TEST_MESSAGE(accepted << " mutated provisioning files parsed");
+}
+
+// Task 7a: a role image's provisioning file, and the TPM answers its
+// enrollment reads (ActivateCredential, Quote and Certify, Sign).
+BOOST_AUTO_TEST_CASE(role_image_inputs) {
+    std::mt19937_64 rng(17);
+    const std::string file =
+        "kythira-metal-provisioning 1\nhost_id 7\nrole khold\nkind linux_host\nimage 3\n"
+        "boot 41\nboot_node bn-1\nboot_url https://10.0.0.5:8480\n"
+        "service-vm s3_storage cpus 0-7 mem 16384M drives nvme0 net vf0\n";
+    BOOST_TEST_REQUIRE(m::image_init::parse_host_provisioning(file).has_value());
+    // A successful response with sessions, its parameters a TPM2B of 4.
+    const std::string answer(
+        "\x80\x02\x00\x00\x00\x19\x00\x00\x00\x00"
+        "\x00\x00\x00\x06\x00\x04\x01\x02\x03\x04"
+        "\x00\x00\x01\x00\x00",
+        25);
+    const auto view = [](const std::string& b) {
+        return m::tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(b.data()), b.size());
+    };
+    BOOST_TEST_REQUIRE(m::host_tpm::parse_activate_credential_response(view(answer)).ok());
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        if (auto p = m::image_init::parse_host_provisioning(mutate(file, rng))) {
+            ++accepted;
+            BOOST_TEST(p->host_id != 0U);
+            BOOST_TEST(m::image_https::parse_url(p->boot_url).has_value());
+        }
+        const auto t = mutate(answer, rng);
+        (void)m::host_tpm::parse_activate_credential_response(view(t));
+        (void)m::host_tpm::parse_attest_response(view(t), "TPM2_Quote");
+        (void)m::host_tpm::parse_sign_response(view(t));
+        (void)m::host_tpm::parse_start_auth_session_response(view(t));
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated role provisioning files parsed");
 }

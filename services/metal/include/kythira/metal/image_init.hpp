@@ -27,12 +27,15 @@
 
 #include <kythira/metal/discovery_report.hpp>
 #include <kythira/metal/enrollment.hpp>
+#include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/hardware_inventory.hpp>
+#include <kythira/metal/host_attestation.hpp>
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -180,6 +183,216 @@ using sleeper = std::function<void(std::chrono::seconds)>;
         }
     }
     return out;
+}
+
+// ---- role images: enrollment (task 7a) -------------------------------------------
+
+/// What a role image's provisioning file says (boot_layer.hpp
+/// `provisioning_file`). `service_vm_lines` keeps the `service-vm` lines
+/// as served, for hull.
+struct host_provisioning {
+    std::uint64_t host_id = 0;
+    std::string role;
+    std::string kind;
+    std::uint64_t image = 0;
+    std::uint64_t boot = 0;
+    std::string boot_node;
+    std::string boot_url;
+    std::string wipe_token;
+    std::vector<std::string> service_vm_lines;
+};
+
+/// Which provisioning file `text` is, by its first line.
+enum class provisioning_kind : std::uint8_t {
+    discovery,
+    host,
+    unknown
+};
+
+[[nodiscard]] inline auto provisioning_kind_of(std::string_view text) -> provisioning_kind {
+    const auto first = text.substr(0, text.find('\n'));
+    if (first == discovery_provisioning_header) {
+        return provisioning_kind::discovery;
+    }
+    if (first == provisioning_header) {
+        return provisioning_kind::host;
+    }
+    return provisioning_kind::unknown;
+}
+
+/// Strict, as the discovery file's parser: the header first, each key
+/// once, `host_id`, `role`, `kind`, `image`, `boot`, `boot_node` and
+/// `boot_url` required, `wipe_token` optional, `service-vm` lines kept.
+[[nodiscard]] inline auto parse_host_provisioning(std::string_view text)
+    -> tpm2::decoded<host_provisioning> {
+    if (!text.ends_with('\n')) {
+        return tpm2::failed("the provisioning file does not end with a newline");
+    }
+    if (provisioning_kind_of(text) != provisioning_kind::host) {
+        return tpm2::failed("not a role image's provisioning file (header \"" +
+                            std::string(provisioning_header) + "\")");
+    }
+    host_provisioning out;
+    std::vector<std::string> seen;
+    std::size_t line_no = 1;
+    for (std::size_t at = text.find('\n') + 1; at < text.size(); ++line_no) {
+        const auto eol = text.find('\n', at);
+        const auto line = text.substr(at, eol - at);
+        at = eol + 1;
+        if (line == "service-vm-mixed" || line.starts_with("service-vm ")) {
+            out.service_vm_lines.emplace_back(line);
+            continue;
+        }
+        const auto space = line.find(' ');
+        if (space == std::string_view::npos || space + 1 == line.size()) {
+            return tpm2::failed("line " + std::to_string(line_no + 1) + " has no value");
+        }
+        const auto key = std::string(line.substr(0, space));
+        const auto value = line.substr(space + 1);
+        if (std::ranges::find(seen, key) != seen.end()) {
+            return tpm2::failed("\"" + key + "\" given twice");
+        }
+        seen.push_back(key);
+        auto number = [&](std::uint64_t& slot) -> bool {
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), slot);
+            return ec == std::errc{} && end == value.data() + value.size();
+        };
+        if (key == "host_id" || key == "image" || key == "boot") {
+            auto& slot = key == "host_id" ? out.host_id : key == "image" ? out.image : out.boot;
+            if (!number(slot)) {
+                return tpm2::failed("\"" + key + "\" is not a number");
+            }
+        } else if (key == "role") {
+            out.role = value;
+        } else if (key == "kind") {
+            out.kind = value;
+        } else if (key == "boot_node") {
+            out.boot_node = value;
+        } else if (key == "boot_url") {
+            out.boot_url = value;
+        } else if (key == "wipe_token") {
+            out.wipe_token = value;
+        } else {
+            return tpm2::failed("unknown key \"" + key + "\"");
+        }
+    }
+    for (const auto* k : {"host_id", "role", "kind", "image", "boot", "boot_node", "boot_url"}) {
+        if (std::ranges::find(seen, k) == seen.end()) {
+            return tpm2::failed(std::string("the file lacks ") + k);
+        }
+    }
+    if (out.host_id == 0) {
+        return tpm2::failed("host_id 0 names no host");
+    }
+    if (auto u = image_https::parse_url(out.boot_url); !u) {
+        return tpm2::failed(u.error());
+    }
+    return out;
+}
+
+/// A certificate the data layer issued, and what makes its key again.
+struct enrolled {
+    std::string certificate_pem;
+    std::string chain_pem;
+    std::string not_after;
+    tpm2::bytes ak_unique;
+    tpm2::bytes tls_unique;
+    int attempts = 0;
+};
+
+inline constexpr int enrollment_attempts = 6;
+
+/// Enrolls host `p.host_id` through its boot node: makes the keys, POSTs
+/// `/v1/enroll/begin` with the EK and AK, answers the challenge in the TPM
+/// and POSTs `/v1/enroll/finish`. An attempt that got no answer or a 5xx,
+/// or a finish whose session the data layer no longer holds (409), begins
+/// again after 2, 4, 8 ... seconds, with the same keys; any other refusal
+/// is final (a quote of an unexpected boot will not change by retrying).
+[[nodiscard]] inline auto enroll_host(const host_tpm::transport& tpm, const host_provisioning& p,
+                                      const sender& send, const sleeper& sleep,
+                                      int attempts = enrollment_attempts)
+    -> tpm2::decoded<enrolled> {
+    using result = tpm2::decoded<enrolled>;
+    auto keys = host_tpm::load_enrollment_keys(tpm);
+    if (!keys.ok()) {
+        return result::fail(keys.error());
+    }
+    // The keys come back from their unique values wherever they are used
+    // next; nothing keeps these handles.
+    struct unload_at_exit {
+        const host_tpm::transport& tpm;
+        const host_tpm::enrollment_keys& keys;
+        unload_at_exit(const host_tpm::transport& t, const host_tpm::enrollment_keys& k)
+            : tpm(t), keys(k) {}
+        unload_at_exit(const unload_at_exit&) = delete;
+        auto operator=(const unload_at_exit&) -> unload_at_exit& = delete;
+        unload_at_exit(unload_at_exit&&) = delete;
+        auto operator=(unload_at_exit&&) -> unload_at_exit& = delete;
+        ~unload_at_exit() { host_tpm::unload(tpm, keys); }
+    } const unload{tpm, *keys};
+    image_https::request begin;
+    begin.body = encode_begin_request({.host_id = p.host_id,
+                                       .ek_public = tpm2b_public(keys->ek.public_area),
+                                       .ak_public = tpm2b_public(keys->ak.public_area),
+                                       .service = {}});
+    std::string last;
+    for (int i = 0; i < attempts; ++i) {
+        if (i > 0) {
+            sleep(std::chrono::seconds(2LL << (i - 1)));
+        }
+        auto again = [&](const tpm2::decoded<image_https::response>& r) {
+            if (!r) {
+                last = r.error();
+                return true;
+            }
+            last = "HTTP " + std::to_string(r->status) + " " + r->body;
+            return r->status >= 500 || r->status == 409;
+        };
+        auto b = send(p.boot_url + "/v1/enroll/begin", begin);
+        if (!b || b->status != 200) {
+            if (again(b)) {
+                continue;
+            }
+            return result::fail("enrollment refused at begin: " + last);
+        }
+        auto challenge = decode_challenge(b->body);
+        if (!challenge.ok()) {
+            return result::fail("the challenge: " + challenge.error());
+        }
+        auto e = host_tpm::evidence(tpm, *keys, *challenge, host_common_name(p.host_id));
+        if (!e.ok()) {
+            return result::fail(e.error());
+        }
+        image_https::request finish;
+        finish.body = encode_finish_request(p.host_id, *e);
+        auto f = send(p.boot_url + "/v1/enroll/finish", finish);
+        if (!f || f->status != 200) {
+            if (again(f)) {
+                continue;
+            }
+            return result::fail("enrollment refused at finish: " + last);
+        }
+        auto o = metal::detail::parse_object(f->body);
+        if (!o.ok()) {
+            return result::fail("the certificate reply: " + o.error());
+        }
+        enrolled out;
+        for (auto [key, slot] :
+             {std::pair{"certificate", &out.certificate_pem}, std::pair{"chain", &out.chain_pem},
+              std::pair{"not_after", &out.not_after}}) {
+            const auto* v = o->if_contains(key);
+            if (v == nullptr || !v->is_string()) {
+                return result::fail(std::string("the certificate reply lacks ") + key);
+            }
+            *slot = std::string(v->as_string());
+        }
+        out.ak_unique = keys->ak_unique;
+        out.tls_unique = keys->tls_unique;
+        out.attempts = i + 1;
+        return out;
+    }
+    return result::fail("enrollment not answered after " + std::to_string(attempts) +
+                        " attempts: " + last);
 }
 
 }  // namespace kythira::metal::image_init
