@@ -78,3 +78,13 @@ target_link_libraries(kythira-metal PRIVATE kythira_metal OpenSSL::SSL Threads::
 target_compile_features(kythira-metal PRIVATE cxx_std_23)
 set_target_properties(kythira-metal PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+# kythira-metal-image: /init of the boot images (task 6b,
+# image_init.hpp). It runs as PID 1 from an initramfs with nothing but
+# its shared libraries beside it, so it links only the module's headers
+# and OpenSSL; images/uki/build.sh stages it.
+add_executable(kythira-metal-image metal_image/main.cpp)
+target_link_libraries(kythira-metal-image PRIVATE kythira_metal OpenSSL::SSL)
+target_compile_features(kythira-metal-image PRIVATE cxx_std_23)
+set_target_properties(kythira-metal-image PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

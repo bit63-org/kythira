@@ -262,6 +262,16 @@ is one PR unless noted.
   - [ ] 6b. A signed discovery UKI that reports hardware and powers off
     (with the image pipeline of task 7, which follows hull's UKI build,
     antikythera hull task 10)
+    - [x] 6b-1. The images' init, `kythira-metal-image`: TPM commands
+      framed by hand over `/dev/tpmrm0` (EK by the L-2 template, PCR
+      extend and read; checked against swtpm), PCR 15 extended with the
+      provisioning file before it is read, the hardware inventory from
+      sysfs, the report posted over HTTPS against the image's CA with
+      retries, then power off (`metal_image_test`,
+      `metal_host_tpm_swtpm`)
+    - [ ] 6b-2. The kernel, the signed UKI build and a QEMU boot under
+      Secure Boot with swtpm, chained by the 6a iPXE binary, whose
+      report matches the VM
   - _Requirements: 3.1-3.4, 4.2_
 
 - [ ] 7. Kythira host image

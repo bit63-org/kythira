@@ -5,7 +5,8 @@
 // parser of host-supplied or stored bytes: discovery reports, the boot
 // surface's request targets and bodies, boot snapshots read back from
 // the last-copy cache, the boot uplink's power steps and power reports
-// (task 5b-2), and wipe reports (task 12b). Every input is answered or
+// (task 5b-2), wipe reports (task 12b), and what the boot images read
+// (task 6b): provisioning files, HTTP answers and TPM responses. Every input is answered or
 // refused without reading out of bounds (the sanitizer legs run this
 // test), a report that decodes re-encodes to one that decodes the same,
 // and a boot script is only ever served for a canonical MAC.
@@ -18,6 +19,9 @@
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/discovery.hpp>
+#include <kythira/metal/host_tpm.hpp>
+#include <kythira/metal/image_https.hpp>
+#include <kythira/metal/image_init.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -297,4 +301,46 @@ BOOST_AUTO_TEST_CASE(wipe_reports) {
         }
     }
     BOOST_TEST_MESSAGE(accepted << " mutated wipe reports decoded");
+}
+
+// Task 6b: what a boot image reads from its boot node and its TPM.
+BOOST_AUTO_TEST_CASE(boot_image_inputs) {
+    std::mt19937_64 rng(16);
+    m::boot_node_record bn;
+    bn.id = "bn-1";
+    bn.address = "10.0.0.5:8480";
+    const auto file = m::discovery_provisioning_file("02:00:00:00:0a:01", bn);
+    BOOST_TEST_REQUIRE(m::image_init::parse_discovery_provisioning(file).has_value());
+    const std::string answer =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{}{}\r\n0\r\n\r\n";
+    BOOST_TEST_REQUIRE(m::image_https::parse_response(answer).has_value());
+    // A TPM2_PCR_Read answer for one SHA-256 PCR.
+    std::string pcr_read(
+        "\x80\x01\x00\x00\x00\x3e\x00\x00\x00\x00"
+        "\x00\x00\x00\x07\x00\x00\x00\x01\x00\x0b\x03\x00\x08\x00"
+        "\x00\x00\x00\x01\x00\x20",
+        30);
+    pcr_read += std::string(32, '\x11');
+    const auto view = [](const std::string& b) {
+        return m::tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(b.data()), b.size());
+    };
+    BOOST_TEST_REQUIRE(m::host_tpm::parse_pcr_read_response(view(pcr_read)).ok());
+    int accepted = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        if (auto p = m::image_init::parse_discovery_provisioning(mutate(file, rng))) {
+            ++accepted;
+            BOOST_TEST((m::canonical_mac(p->mac) == p->mac));
+            BOOST_TEST(m::image_https::parse_url(p->boot_url).has_value());
+        }
+        if (auto r = m::image_https::parse_response(mutate(answer, rng))) {
+            BOOST_TEST(r->body.size() <= answer.size());
+        }
+        const auto t = mutate(pcr_read, rng);
+        if (auto v = m::host_tpm::parse_pcr_read_response(view(t)); v.ok()) {
+            BOOST_TEST(v->size() == 32U);
+        }
+        (void)m::host_tpm::parse_create_primary_response(view(t));
+        (void)m::host_tpm::response_code(view(t));
+    }
+    BOOST_TEST_MESSAGE(accepted << " mutated provisioning files parsed");
 }

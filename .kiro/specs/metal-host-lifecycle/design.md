@@ -220,6 +220,23 @@ snapshot of its own hosts (with the MACs other boot nodes answer, which it
 ignores), keeps the last one while its uplink is down, and relays a
 discovery report only while connected.
 
+As built (task 6b-1), every Kythira boot image runs one init,
+`kythira-metal-image` (`image_init.hpp`), which picks its steps by the
+provisioning file's header. It speaks TPM 2.0 itself through
+`/dev/tpmrm0` (`host_tpm.hpp`), since the image carries no tpm2-tools or
+TSS: it extends PCR 15 with the file's SHA-256 before parsing it, prints
+PCR 11 for the boot log, and reads the endorsement key by
+`TPM2_CreatePrimary` with the TCG default ECC template (L-2), which a TPM
+derives the same every time and which tpm2-tools' `tpm2_createek -G ecc`
+gives too. The discovery image reads the machine from sysfs and procfs
+(`hardware_inventory.hpp`; every drive is reported off the boot path,
+since the image runs from memory), posts the report over HTTPS to the
+file's `boot_url` checked against the CA built into the image
+(`image_https.hpp`: an IP SAN for an address, a DNS SAN for a name),
+retries a 503 or a failed connection five more times with a doubling
+pause, and powers off whatever happened: the next netboot tries again. A
+machine without a TPM reports no EK hash.
+
 As built (task 5b-2a), a boot node apart from the data layer reaches it
 only through the boot uplink (`boot_uplink_wire.hpp`): mutual TLS to a
 listener data members serve, which knows the caller by the SHA-256 of its
