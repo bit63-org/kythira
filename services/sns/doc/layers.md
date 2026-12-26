@@ -40,13 +40,21 @@ list them in each other's endpoint settings, replace them freely.
 
 ## The data layer
 
-All topics live in **one Raft group** today (spreading them over groups is
-task 9's last part). Every publish, subscription change, cursor commit and
-retry is a Raft write committed by the one leader, so:
+Topics live in `SNS_TOPIC_GROUPS` Raft groups (one by default). A topic's
+group is a hash of its account and name, so every publish, subscription
+change, cursor commit and retry for it is a Raft write committed by its
+group's leader, so:
 
-- **Throughput is bounded by the leader.** More data nodes add replicas,
-  not write capacity. Run 3 voters (one failure tolerated) or 5 (two), and
-  size every data node for the leader's load.
+- **Throughput is bounded by each group's leader.** With one group, more
+  data nodes add replicas, not write capacity. With several, the groups'
+  leaders spread over the data nodes (each group elects its own), so a
+  busy cluster gains write capacity from more groups; one topic is still
+  bounded by one leader. Run 3 voters (one failure tolerated) or 5 (two).
+- **The count is fixed when the cluster forms.** Every node of the
+  cluster, gateways and front ends included, must be started with the
+  same `SNS_TOPIC_GROUPS`; a data node keeps it in its data directory and
+  refuses another, and a data node answers a read naming another count
+  with an error (counted in `topic_group_count_refusals`).
 - **A publish is one commit**, and `PublishBatch` puts up to ten messages in
   one; batching is the cheapest capacity there is.
 - **Delivery commits too.** A worker commits its cursors and retry state

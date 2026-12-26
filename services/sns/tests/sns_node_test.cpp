@@ -441,6 +441,12 @@ BOOST_AUTO_TEST_CASE(each_bad_setting_is_refused_by_name) {
     BOOST_TEST(refusal(with({{"SNS_MAX_BODY_BYTES", "12"}})).starts_with("SNS_MAX_BODY_BYTES"));
     BOOST_TEST(refusal(with({{"SNS_DELIVERY_IDLE_MS", "0"}})).starts_with("SNS_DELIVERY_IDLE_MS"));
     BOOST_TEST(refusal(with({{"SNS_FORWARD_SECRET", "short"}})).starts_with("SNS_FORWARD_SECRET"));
+    BOOST_TEST(refusal(with({{"SNS_TOPIC_GROUPS", "0"}})).starts_with("SNS_TOPIC_GROUPS"));
+    BOOST_TEST(refusal(with({{"SNS_TOPIC_GROUPS", "65"}})).starts_with("SNS_TOPIC_GROUPS"));
+    BOOST_TEST(
+        std::get<sns::sns_node_options>(options(with({{"SNS_TOPIC_GROUPS", "8"}})))._topic_groups ==
+        8U);
+    BOOST_TEST(std::get<sns::sns_node_options>(options(with({})))._topic_groups == 1U);
     BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "3"}}))
                    .starts_with("SNS_SIGNING_KEY_ROTATE_DAYS must"));
     BOOST_TEST(refusal(with({{"SNS_SIGNING_KEY_ROTATE_DAYS", "30"},
