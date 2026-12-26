@@ -7,7 +7,8 @@
 // the wipe image (task 12c) add theirs, chosen by the provisioning file's
 // header.
 //
-// As PID 1 it mounts /proc, /sys and /dev, reads /provisioning, reports
+// As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
+// (/.extra/credentials/provisioning.cred, from systemd-stub), reports
 // and powers the machine off. The kernel has already brought the network
 // up (`ip=dhcp` on the UKI's command line). Run as any other process, for
 // tests, the flags below point it elsewhere and it exits instead:
@@ -66,7 +67,7 @@ void mount_one(const char* type, const char* where) {
 
 struct options {
     std::string root = "/";
-    std::string provisioning = "/provisioning";
+    std::string provisioning = "/.extra/credentials/provisioning.cred";
     std::string ca = "/etc/kythira/boot-ca.pem";
     std::string tpm = "/dev/tpmrm0";
 };

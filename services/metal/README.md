@@ -75,6 +75,14 @@ bytes; `--sign-key` and `--sign-cert` sign it for Secure Boot. Point
 `KYTHIRA_METAL_IPXE_BINARY` at it, and dnsmasq's TFTP root holds the same
 file (task 6a).
 
+The discovery image is `images/uki/build.sh --image discovery --init
+kythira-metal-image --kernel <bzImage> --ca <CA> --key <db key> --cert
+<db cert> --out <dir>`, with the kernel from `images/kernel/build.sh
+--src <linux tree> --out <dir> --build`: register its `discovery.efi` as
+the boot node's discovery image. The iPXE binary must be built from this
+tree (its patch), since the chain script passes the provisioning file
+beside the image as a systemd credential (task 6b-2).
+
 ## What is here
 
 | Path | What | Task |
@@ -108,6 +116,8 @@ file (task 6a).
 | `tests/tools/gen_swtpm_vectors.py`, `tests/tools/swtpm_enrollment_check.py` | record the swtpm vectors; enroll swtpm live through `metal_tpm_tool` | 8 |
 | `include/kythira/metal/discovery.hpp` | the discovery report, its strict decoder, the class it implies, and the data layer's match (`accept_discovery`) | 5a |
 | `cmd/metal_image/`, `include/kythira/metal/image_init.hpp` | `kythira-metal-image`, `/init` of the boot images: measures the provisioning file into PCR 15, then (discovery) reports the machine to its boot node and powers off | 6b-1 |
+| `images/kernel/`, `images/uki/`, `tests/tools/discovery_boot_check.py` | the boot images' kernel (`allnoconfig` plus `metal.config`) and the signed UKI build (initramfs of the init, its libraries and the CA; PCR 11 predicted); the check network-boots the discovery image in QEMU under Secure Boot with swtpm | 6b-2 |
+| `images/ipxe/patches/` | the one change to iPXE: images named `<dir>/<file>` served as a directory, so the provisioning file reaches systemd-stub as a credential | 6b-2 |
 | `include/kythira/metal/host_tpm.hpp`, `hardware_inventory.hpp`, `image_https.hpp` | the images' TPM 2.0 commands over `/dev/tpmrm0`, the machine read from sysfs and procfs, and their HTTPS client checked against the image's CA | 6b-1 |
 | `include/kythira/metal/boot_uplink_wire.hpp` | a boot node apart from the data layer: the uplink's calls over mutual TLS (snapshot, discovery, power steps and power reports), `remote_uplink`, the sealed last-copy cache and the S3 image cache | 5b-1, 5b-2a |
 | `include/kythira/metal/registry_link.hpp` | the gateway and front end apart from data: the registry link's propose and read calls a data member serves its listed front ends, and `remote_registry` over them | 14-1 |

@@ -214,8 +214,8 @@ expects (`boot_layer.hpp` `provisioning_pcr_for`) without asking the boot
 node what it served. `boot` is the event that moved the host into
 `booting` (or `wiping`): a host keeps the same file through enrollment and
 into service, a reboot in service measures the same, and each reprovision
-measures something new. The iPXE script fetches it as an initrd named
-`provisioning` before chaining the UKI. The boot node serves from a
+measures something new. The iPXE script fetches it before chaining the
+UKI (as a systemd credential since task 6b-2, below). The boot node serves from a
 snapshot of its own hosts (with the MACs other boot nodes answer, which it
 ignores), keeps the last one while its uplink is down, and relays a
 discovery report only while connected.
@@ -236,6 +236,39 @@ file's `boot_url` checked against the CA built into the image
 retries a 503 or a failed connection five more times with a doubling
 pause, and powers off whatever happened: the next netboot tries again. A
 machine without a TPM reports no EK hash.
+
+As built (task 6b-2), the provisioning file does not reach the image as
+an iPXE initrd: systemd-stub (v255, and v258 still) installs the UKI's
+embedded root as the Linux initrd and stops with `EFI_ALREADY_STARTED`
+when the boot loader has installed one already, so the first boot of the
+design's chain script never reached the kernel. It rides instead as a
+systemd credential: the script fetches it as
+`kythira.efi.extra.d/provisioning.cred` and chains the UKI as
+`kythira.efi`, and the stub packs every `*.cred` beside the image into
+the initramfs under `/.extra/credentials/` (measuring them into PCR 12,
+which nothing pins). iPXE's virtual file system is flat, so the iPXE
+build carries one patch (`images/ipxe/patches/`) that serves an image
+named `<dir>/<file>` as a file in a directory and keeps it out of the
+root listing and the magic initrd. That is also safer than an initrd: a
+credential lands at a fixed path and cannot replace `/init`, and any
+initrd a boot node's script adds makes the stub refuse to boot. The init
+then extends PCR 15 with the file exactly as before.
+
+The image itself (`images/uki/build.sh`, after antikythera's hull build)
+is one signed UKI: the kernel of `images/kernel/` (`allnoconfig` plus
+`metal.config`, every driver built in, no modules, lockdown in integrity
+mode so the wipe image may still drive the disks, the RTC read at boot so
+TLS can check dates, the kernel's own DHCP), an initramfs of `/init` and
+its shared libraries, the CA, and `/etc/resolv.conf` pointing at
+`/proc/net/pnp`, and the fixed command line `console=ttyS0,115200
+panic=10 ip=dhcp`. Its PCR 11 is predicted at build time
+(`images/uki/pcr11.py`, kept the same as hull's) and printed by the init.
+The QEMU check (`discovery_boot_check.py`) boots it the way a machine
+does: OVMF with Secure Boot keys enrolled, swtpm, the patched and signed
+iPXE over TFTP, the chain script, provisioning and image over HTTPS, and
+the report back; the EK hash reported equals `tpm2_createek -G ecc`'s
+from the same TPM, and the image signed with a key the firmware lacks is
+refused at `chain`.
 
 As built (task 5b-2a), a boot node apart from the data layer reaches it
 only through the boot uplink (`boot_uplink_wire.hpp`): mutual TLS to a

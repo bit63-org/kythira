@@ -64,10 +64,15 @@
 /// (antikythera `proto/provisioning.hpp`); this file is what a Kythira
 /// host image reads.
 ///
-/// iPXE scripts fetch the provisioning file as an initrd named
-/// `provisioning` before chaining the UKI, which systemd-stub hands to the
-/// image's init; the init extends PCR 15 with its SHA-256 before reading
-/// it. Image bytes are served only for digests this boot node has a reason
+/// iPXE scripts fetch the provisioning file as the systemd credential
+/// `provisioning.cred` beside the UKI (`kythira.efi.extra.d/`, served from
+/// a directory of iPXE's file system by images/ipxe/patches/), then chain
+/// the UKI as `kythira.efi`. systemd-stub packs the credential into the
+/// initramfs at `/.extra/credentials/provisioning.cred` and measures it
+/// into PCR 12; the image's init extends PCR 15 with its SHA-256 before
+/// reading it (task 6b-2). Not an iPXE initrd: systemd-stub refuses to
+/// start when the boot loader already installed one beside its own. Image
+/// bytes are served only for digests this boot node has a reason
 /// to serve (a host's image, the discovery and wipe images, the iPXE
 /// binary), from an `image_store` that checks them against their digest
 /// (task 5b caches them from Kythira S3, Requirement 4.4).
@@ -505,14 +510,22 @@ struct boot_config {
     return "/v1/images/" + api_detail::hex(digest) + ".efi";
 }
 
+/// The name iPXE gives every image it chains, and the credential beside
+/// it that systemd-stub reads (`<image>.extra.d/*.cred`): the init finds
+/// the provisioning file at `/.extra/credentials/provisioning.cred`.
+inline constexpr std::string_view chained_image_name = "kythira.efi";
+inline constexpr std::string_view provisioning_credential = "provisioning.cred";
+
 namespace boot_detail {
 
 [[nodiscard]] inline auto chain_script(const std::string& base, std::string_view comment,
                                        std::string_view mac, const bytes& digest) -> std::string {
     std::string s = "#!ipxe\n# kythira-metal: " + std::string(comment) + "\n";
-    s += "initrd --name provisioning " + base + "/v1/provisioning?mac=" + std::string(mac) +
+    s += "imgfetch --name " + std::string(chained_image_name) + ".extra.d/" +
+         std::string(provisioning_credential) + " " + base +
+         "/v1/provisioning?mac=" + std::string(mac) + " || goto failed\n";
+    s += "chain --name " + std::string(chained_image_name) + " " + base + image_path(digest) +
          " || goto failed\n";
-    s += "chain " + base + image_path(digest) + " || goto failed\n";
     s += ":failed\necho kythira-metal: the boot failed; exiting to firmware\nexit\n";
     return s;
 }

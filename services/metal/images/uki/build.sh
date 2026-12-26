@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+#
+# Builds a Kythira boot image (.kiro/specs/metal-host-lifecycle/ task
+# 6b-2): one signed Unified Kernel Image holding the kernel of
+# images/kernel/, an initramfs that is the image's whole root, and the
+# command line, the way antikythera's hull/build-image.sh builds hull's.
+#
+#   1. stage the root: kythira-metal-image as /init and the shared
+#      libraries it needs, the CA the image trusts boot nodes by as
+#      /etc/kythira/boot-ca.pem, and /etc/resolv.conf pointing at the
+#      name servers the kernel's DHCP learned (/proc/net/pnp). No shell
+#      and no other program: the build fails if one is staged;
+#   2. a reproducible cpio of it (mkcpio.py), zstd-compressed;
+#   3. the UKI (ukify): kernel, initramfs, command line, os-release,
+#      signed for Secure Boot with --key/--cert (sbsign);
+#   4. pcr11: the PCR 11 value systemd-stub will leave in the TPM
+#      (pcr11.py), which the init prints at boot.
+#
+# The command line is fixed: the serial console, `ip=dhcp` (the kernel
+# brings the network up before /init runs) and `panic=10`. Under Secure
+# Boot the stub ignores any command line the boot loader passes, and the
+# per-host settings come in the measured provisioning file instead
+# (boot_layer.hpp), so the image is the same for every machine.
+#
+# Usage: services/metal/images/uki/build.sh --image discovery
+#            --init BIN --kernel BZIMAGE --ca CA_PEM --out DIR
+#            (--key KEY --cert CERT | --unsigned)
+#            [--console DEV] [--stub EFI_STUB]
+#   --image    which image: discovery (task 6b); host and wipe follow
+#              (tasks 7, 12c)
+#   --init     the build's kythira-metal-image
+#   --kernel   images/kernel/build.sh --build's arch/x86/boot/bzImage
+#   --ca       the CA boot nodes' certificates chain to (the one the iPXE
+#              binary trusts, images/ipxe/build.sh --ca)
+#   --unsigned for tests only: Secure Boot refuses the image
+#
+# Output in --out: <image>.efi (the image), initramfs.cpio.zst, cmdline,
+# pcr11 and SHA256SUMS. The same inputs and SOURCE_DATE_EPOCH give the
+# same initramfs, the same unsigned UKI and so the same PCR 11; only the
+# signature differs between builds (sbsign's PKCS#7 carries a signing
+# time), and the stub does not measure it.
+
+set -euo pipefail
+
+die() {
+    printf 'metal-uki: error: %s\n' "$*" >&2
+    exit 1
+}
+log() { printf 'metal-uki: %s\n' "$*"; }
+warn() { printf 'metal-uki: warning: %s\n' "$*" >&2; }
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+image=""
+init=""
+kernel=""
+ca=""
+out=""
+key=""
+cert=""
+unsigned=0
+console="ttyS0,115200"
+stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --image) image="$2"; shift 2 ;;
+        --init) init="$2"; shift 2 ;;
+        --kernel) kernel="$2"; shift 2 ;;
+        --ca) ca="$2"; shift 2 ;;
+        --out) out="$2"; shift 2 ;;
+        --key) key="$2"; shift 2 ;;
+        --cert) cert="$2"; shift 2 ;;
+        --unsigned) unsigned=1; shift ;;
+        --console) console="$2"; shift 2 ;;
+        --stub) stub="$2"; shift 2 ;;
+        -h | --help)
+            # The comment block after the copyright notice, matched by
+            # content rather than by line numbers.
+            awk '/^# Builds a Kythira boot image/{p=1} p&&/^#/{sub(/^# ?/,""); print; next} p{exit}' \
+                "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+case "${image}" in
+    discovery) ;;
+    "") die "--image is required (discovery)" ;;
+    *) die "unknown image ${image}: only discovery is built so far" ;;
+esac
+[[ -f "${init}" ]] || die "--init BIN (kythira-metal-image) is required"
+[[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
+[[ -f "${ca}" ]] || die "--ca CA_PEM is required"
+[[ -n "${out}" ]] || die "--out DIR is required"
+if [[ "${unsigned}" -eq 0 ]]; then
+    [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
+fi
+[[ -f "${stub}" ]] || die "EFI stub not found: ${stub} (systemd-boot-efi)"
+for tool in ukify zstd readelf sha256sum python3 openssl; do
+    command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
+done
+[[ "${unsigned}" -eq 1 ]] || command -v sbsign >/dev/null || die "sbsign not found (sbsigntool)"
+openssl x509 -in "${ca}" -noout 2>/dev/null || die "${ca} is not a PEM certificate"
+
+mkdir -p "${out}"
+out="$(cd "${out}" && pwd)"
+root="${out}/rootfs"
+rm -rf "${root}"
+mkdir -p "${root}"/{proc,sys,dev,etc/kythira}
+
+# --- 1. the root ------------------------------------------------------------
+declare -A copied=()
+interp_name=""
+lib_dirs=(/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64 /lib /usr/lib)
+copy_libs() {
+    local elf="$1" interp lib dir found
+    interp="$(readelf -l "${elf}" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+    if [[ -n "${interp}" && -z "${copied[${interp}]:-}" ]]; then
+        mkdir -p "${root}$(dirname "${interp}")"
+        cp -L "${interp}" "${root}${interp}"
+        copied[${interp}]=1
+        interp_name="$(basename "${interp}")"
+    fi
+    while read -r lib; do
+        [[ -n "${copied[${lib}]:-}" ]] && continue
+        # libc names the interpreter too; it is in place already.
+        [[ "${lib}" == "${interp_name}" ]] && continue
+        found=""
+        for dir in "${lib_dirs[@]}"; do
+            if [[ -e "${dir}/${lib}" ]]; then
+                found="${dir}/${lib}"
+                break
+            fi
+        done
+        [[ -n "${found}" ]] || die "${lib} (needed by $(basename "${elf}")) not found"
+        mkdir -p "${root}/usr/lib/x86_64-linux-gnu"
+        cp -L "${found}" "${root}/usr/lib/x86_64-linux-gnu/${lib}"
+        copied[${lib}]=1
+        copy_libs "${found}"
+    done < <(readelf -d "${elf}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+}
+[[ "$(readelf -h "${init}")" == *"Advanced Micro Devices X86-64"* ]] || die "${init} is not an x86-64 ELF"
+install -m 0755 "${init}" "${root}/init"
+copy_libs "${init}"
+install -m 0644 "${ca}" "${root}/etc/kythira/boot-ca.pem"
+ln -s /proc/net/pnp "${root}/etc/resolv.conf"
+
+# Nothing to run but /init: no shell, remote login or package manager
+# made it in, checked rather than trusted.
+for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash bin/busybox usr/bin/busybox \
+    usr/sbin/sshd usr/bin/apt usr/bin/dpkg usr/bin/rpm; do
+    [[ ! -e "${root}/${forbidden}" ]] || die "/${forbidden} is in the root"
+done
+while IFS= read -r f; do
+    [[ "${f}" == "${root}/init" ]] && continue
+    case "${f}" in
+        "${root}"/usr/lib/x86_64-linux-gnu/* | "${root}"/lib64/*) ;;
+        *) die "an executable outside the libraries is in the root: ${f#"${root}"}" ;;
+    esac
+done < <(find "${root}" -type f -perm /111)
+
+# --- 2. the initramfs -------------------------------------------------------
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+cpio="${out}/initramfs.cpio"
+python3 -I "${here}/mkcpio.py" --root "${root}" --out "${cpio}" \
+    --node dev/console:0600:c:5:1 --node dev/null:0666:c:1:3
+rm -f "${cpio}.zst"
+zstd -q -19 --rm "${cpio}" -o "${cpio}.zst"
+log "initramfs ${cpio}.zst: $(stat -c %s "${cpio}.zst") bytes"
+
+# --- 3. the UKI -------------------------------------------------------------
+cmdline="console=${console} panic=10 ip=dhcp"
+printf '%s' "${cmdline}" >"${out}/cmdline"
+os_release="${out}/os-release"
+printf 'ID=kythira-metal-%s\nNAME="Kythira metal %s image"\n' "${image}" "${image}" >"${os_release}"
+sign_args=()
+if [[ "${unsigned}" -eq 0 ]]; then
+    sign_args=(--signtool=sbsign --secureboot-private-key="${key}" --secureboot-certificate="${cert}")
+else
+    warn "--unsigned: Secure Boot will refuse this image; for tests only"
+fi
+uki="${out}/${image}.efi"
+rm -f "${uki}"
+ukify build --linux="${kernel}" --initrd="${cpio}.zst" --stub="${stub}" --efi-arch=x64 \
+    --cmdline="${cmdline}" --os-release="@${os_release}" \
+    "${sign_args[@]}" --output="${uki}" >/dev/null
+[[ -f "${uki}" ]] || die "ukify wrote no image"
+
+# --- 4. the measurement -----------------------------------------------------
+python3 -I "${here}/pcr11.py" "${uki}" >"${out}/pcr11"
+(cd "${out}" && sha256sum "${image}.efi" initramfs.cpio.zst cmdline pcr11 >SHA256SUMS)
+log "UKI ${uki}, PCR 11 $(cat "${out}/pcr11")"

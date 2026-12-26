@@ -253,13 +253,13 @@ is one PR unless noted.
     boot nodes is task 14
   - _Requirements: 4.4, 4.5, 14.5, 15.2_
 
-- [ ] 6. iPXE build and discovery image
+- [x] 6. iPXE build and discovery image
   - [x] 6a. iPXE `snponly.efi` with embedded CA and script, built
     reproducibly (`images/ipxe/build.sh`, pinned v2.0.0), optionally
     signed with `sbsign`; checked by two builds giving the same bytes and
     a QEMU/OVMF network boot that chains a boot node of Kythira's CA and
     refuses another CA's (`metal_ipxe_boot`)
-  - [ ] 6b. A signed discovery UKI that reports hardware and powers off
+  - [x] 6b. A signed discovery UKI that reports hardware and powers off
     (with the image pipeline of task 7, which follows hull's UKI build,
     antikythera hull task 10)
     - [x] 6b-1. The images' init, `kythira-metal-image`: TPM commands
@@ -269,9 +269,12 @@ is one PR unless noted.
       sysfs, the report posted over HTTPS against the image's CA with
       retries, then power off (`metal_image_test`,
       `metal_host_tpm_swtpm`)
-    - [ ] 6b-2. The kernel, the signed UKI build and a QEMU boot under
-      Secure Boot with swtpm, chained by the 6a iPXE binary, whose
-      report matches the VM
+    - [x] 6b-2. The kernel (`images/kernel/`), the signed UKI build
+      (`images/uki/`) and a QEMU boot under Secure Boot with swtpm,
+      chained by the 6a iPXE binary, whose report matches the VM
+      (`discovery_boot_check.py`, the Metal Module workflow's images
+      job); the provisioning file rides as a systemd credential, with
+      an iPXE patch serving it from a directory
   - _Requirements: 3.1-3.4, 4.2_
 
 - [ ] 7. Kythira host image
