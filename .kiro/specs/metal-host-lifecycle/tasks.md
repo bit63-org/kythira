@@ -140,7 +140,7 @@ is one PR unless noted.
     metal-module.yml's container job runs it under Docker and rootless
     Podman; `docker-metal-node-tests` runs it locally.
 
-- [ ] 5. Boot layer: HTTPS surface and dnsmasq supervision
+- [x] 5. Boot layer: HTTPS surface and dnsmasq supervision
   - Boot scripts by host state, image cache from S3, discovery and
     report endpoints, provisioning files; dnsmasq in proxy mode with
     TFTP, configured per assigned MAC; outbound mTLS to the data layer;
@@ -168,7 +168,7 @@ is one PR unless noted.
     seeded-mutation Boost test (no libFuzzer harness exists in Kythira),
     which the sanitizer legs run.
 
-- [ ] 5b. Serve the boot layer
+- [x] 5b. Serve the boot layer
   - The boot surface over HTTPS on the LAN, the data layer's internal
     endpoints for boot nodes, the mTLS uplink, the S3 image cache, the
     encrypted last-copy cache, dnsmasq as a supervised child, and a
@@ -435,7 +435,7 @@ is one PR unless noted.
     check for a service VM is the service's: it sees the VM's own
     certificate (task 19).
 
-- [ ] 12. Wipe image and retirement
+- [x] 12. Wipe image and retirement
   - Revoke first; one-use wipe token; per-drive key destruction, NVMe
     Sanitize / ATA Secure Erase, sanitize log read-back; TPM clear;
     retirement and power off; lost-host retirement
