@@ -76,6 +76,11 @@ STREAMS = "DynamoDBStreams_20120810"
 KINESIS = "Kinesis_20131202"
 ACCOUNT = "123456789012"
 REGION = "us-east-1"
+# How long after a request arrives the stub may still send it upstream
+# (Handler.forward): under every client's own timeout (replay.py's 30 s,
+# the AWS SDKs' 30 s or more), so a request is never sent after its
+# client may have given up on it and sent it again.
+SEND_BUDGET = 20.0
 
 # Headers whose values are protocol evidence. Others are recorded by name.
 KEEP_VALUES = {
@@ -865,9 +870,37 @@ class Handler(BaseHTTPRequestHandler):
         # services start (seen once under rootless Podman). A failed lookup
         # sent nothing upstream, so it is safe to try again; any other
         # error is relayed at once.
+        #
+        # But only until SEND_BUDGET after the request arrived. Each lookup
+        # can itself block for the resolver's timeout, and the client gives
+        # up on its own clock (replay.py after 30 s) and sends the request
+        # again. A copy sent upstream after that is a second, late request
+        # nobody waits for: under rootless Podman a DeleteTable the ops
+        # corpus replayer had already retried went upstream this way about
+        # 60 requests later and dropped the table the replayer had created
+        # in between (run 51981634571, every later Query on it
+        # ResourceNotFound). Past the budget the request is answered 504
+        # without ever being sent, so the client's retry is the only copy.
+        received = time.monotonic()
+        arrived = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+        attempts = 0
+        sent = False
+        status, out_headers = 504, []
+        out = json.dumps({"__type": "UpstreamUnreachable",
+                          "message": "not sent: no upstream connection within %g s" % SEND_BUDGET}).encode()
         for attempt in range(20):
-            conn = connection(host, int(port), timeout=60)
+            remaining = SEND_BUDGET - (time.monotonic() - received)
+            if remaining <= 0:
+                break
+            attempts += 1
+            conn = connection(host, int(port), timeout=remaining)
             try:
+                conn.connect()
+                if time.monotonic() - received >= SEND_BUDGET:
+                    # The lookup or the connect used up the budget.
+                    break
+                conn.sock.settimeout(60)
+                sent = True
                 conn.request("POST", self.path, body=raw, headers=headers)
                 resp = conn.getresponse()
                 status, out, out_headers = resp.status, resp.read(), resp.getheaders()
@@ -876,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
                 status, out_headers = 502, []
                 out = json.dumps({"__type": "UpstreamUnreachable", "message": repr(e)}).encode()
                 if attempt < 19:
-                    time.sleep(0.5)
+                    time.sleep(min(0.5, max(0.0, SEND_BUDGET - (time.monotonic() - received))))
             except OSError as e:
                 status, out_headers = 502, []
                 out = json.dumps({"__type": "UpstreamUnreachable", "message": repr(e)}).encode()
@@ -889,7 +922,19 @@ class Handler(BaseHTTPRequestHandler):
             parsed = {"<unparsed>": base64.b64encode(out).decode()}
         self.write_record(
             client + (".kinesis" if service == KINESIS else ".upstream"),
-            {"operation": op, "body": record_body(body), "status": status, "response": parsed},
+            {
+                "operation": op,
+                "body": record_body(body),
+                "status": status,
+                "response": parsed,
+                # When it came in, how long it took, how many connections
+                # were tried and whether it was sent at all, so a late or
+                # unsent request can be told apart afterwards.
+                "received": arrived,
+                "elapsed_ms": round((time.monotonic() - received) * 1000),
+                "attempts": attempts,
+                "sent": sent,
+            },
         )
         self.send_response(status)
         for k, v in out_headers:
