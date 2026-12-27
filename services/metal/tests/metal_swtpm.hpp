@@ -120,6 +120,18 @@ public:
         };
     }
 
+    /// The raw command port, for a client of its own (swtpm serves one
+    /// connection at a time: `disconnect` first).
+    [[nodiscard]] auto port() const -> std::uint16_t { return _port; }
+
+    /// Closes this fixture's connection, leaving the TPM to another client.
+    void disconnect() {
+        if (_fd >= 0) {
+            ::close(_fd);
+            _fd = -1;
+        }
+    }
+
 private:
     std::filesystem::path _state;
     std::uint16_t _port = 0;
