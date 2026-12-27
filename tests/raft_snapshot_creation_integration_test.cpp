@@ -533,3 +533,50 @@ BOOST_AUTO_TEST_CASE(deferred_writes_hold_the_snapshot_until_synced,
 
     node->stop();
 }
+
+/**
+ * A deferred snapshot whose writes sync after the last write is saved by the
+ * next tick, not left waiting for another write. Before, a node whose writes
+ * stopped just past the threshold kept its whole log until something else
+ * was written, so a replaced node replayed every entry (and the chunk bytes
+ * in them) instead of installing a snapshot and fetching its chunks.
+ */
+BOOST_AUTO_TEST_CASE(a_deferred_snapshot_is_saved_by_a_tick_once_synced,
+                     *boost::unit_test::timeout(30)) {
+    g_synced = false;
+    g_synced_get_state_calls = 0;
+    simulator_type sim;
+    sim.start();
+    const auto cfg = make_auto_snapshot_config();
+    shared_persistence persistence;
+
+    auto node = make_deferred_node(sim, persistence, cfg);
+    node->start();
+    elect(*node, cfg);
+    BOOST_REQUIRE(node->is_leader());
+
+    for (std::int64_t i = 0; i < increments; ++i) {
+        std::move(node->submit_command(make_command("INC"), commit_timeout)).get();
+    }
+    BOOST_REQUIRE(!persistence.load_snapshot().has_value());
+
+    // The writes sync with no further write: the tick saves the snapshot.
+    g_synced = true;
+    const auto applied = node->last_applied_index();
+    node->check_election_timeout();
+    node->check_heartbeat_timeout();
+
+    const auto snapshot = persistence.load_snapshot();
+    BOOST_REQUIRE_MESSAGE(snapshot.has_value(),
+                          "a synced deferred snapshot waited for another write");
+    BOOST_CHECK_EQUAL(node->last_applied_index(), applied);
+    const auto included = snapshot->last_included_index();
+    BOOST_CHECK_GT(included, increments_per_snapshot);
+    BOOST_CHECK_LE(included, applied);
+    for (std::uint64_t index = 1; index <= included; ++index) {
+        BOOST_CHECK(!persistence.get_log_entry(index).has_value());
+    }
+    BOOST_CHECK_EQUAL(g_synced_get_state_calls.load(), 0);
+
+    node->stop();
+}

@@ -1923,6 +1923,9 @@ private:
     // The deferred-snapshot path of maybe_create_snapshot_automatically():
     // save a captured snapshot whose writes are synced, or capture one.
     auto advance_deferred_snapshot(bool threshold_reached) -> void;
+    // The tick's half of the deferred path, with _mutex held: save a captured
+    // snapshot once its writes are synced, without waiting for another apply.
+    auto drive_deferred_snapshot_on_tick() -> void;
     auto compact_log() -> void;
     auto install_snapshot(const snapshot_type& snap) -> void;
 
@@ -6323,6 +6326,13 @@ auto node<Types>::check_election_timeout() -> void {
     check_peer_catch_up();
 
     std::unique_lock<std::mutex> lock(_mutex);
+
+    // A deferred automatic snapshot whose writes have synced since the last
+    // applied batch is saved here, whatever this node's state: otherwise it
+    // waits for the next write, and a node whose writes stopped just past the
+    // threshold keeps its whole log (a node that joins then replays every
+    // entry instead of installing a snapshot).
+    drive_deferred_snapshot_on_tick();
 
     // Only followers and candidates check for election timeout
     if (_state == kythira::server_state::leader) {
@@ -11749,6 +11759,32 @@ auto node<Types>::advance_deferred_snapshot(bool threshold_reached) -> void {
         save_snapshot_and_compact(snap, std::chrono::steady_clock::now());
     } else {
         (void)threshold_reached;
+    }
+}
+
+template<raft_types Types>
+
+auto node<Types>::drive_deferred_snapshot_on_tick() -> void {
+    if constexpr (!k_persistent_state &&
+                  kythira::deferred_snapshot_state_machine<state_machine_type>) {
+        if (!_deferred_snapshot) {
+            return;
+        }
+        try {
+            advance_deferred_snapshot(false);
+        } catch (const std::exception& e) {
+            // A tick must not fail over a snapshot save, and the log is no
+            // worse off than before. The captured state is dropped, so the
+            // next apply that reaches the threshold captures another.
+            _logger.error("Automatic snapshot failed",
+                          {{"node_id", node_id_to_string(_node_id)},
+                           {"last_applied", std::to_string(_last_applied)},
+                           {"error", e.what()}});
+            _metrics.set_metric_name("raft_automatic_snapshot_failed");
+            _metrics.add_dimension("node_id", node_id_to_string(_node_id));
+            _metrics.add_one();
+            _metrics.emit();
+        }
     }
 }
 
