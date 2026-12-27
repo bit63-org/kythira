@@ -300,6 +300,18 @@ is one PR unless noted.
     the data layer's 409 (`image_checks.hpp`, `metal_image_checks_test`)
   - [ ] 7b-2. The host image build (a node binary in the UKI, its data
     drives, TLS from the TPM-held key) and a QEMU boot that enrolls
+    - [x] 7b-2a. TLS from the TPM-held key: `kythira-metal-tpm.so`, an
+      OpenSSL provider that decodes a `KYTHIRA METAL TPM KEY` file (the
+      TLS key's unique bytes) into an EC key the TPM makes again and
+      signs with by `TPM2_Sign`, so any node binary's
+      `KYTHIRA_NODE_TLS_KEY` works unchanged; the init writes the key
+      file, `node.pem` and `openssl.cnf` and starts the service with
+      `OPENSSL_CONF` and `KYTHIRA_NODE_TLS_*` (`tpm_key_provider.hpp`,
+      `metal_tpm_provider_test`, mTLS handshakes against swtpm in
+      `metal_tpm_provider_swtpm`)
+    - [ ] 7b-2b. The host image build with a node binary and the provider
+      staged, its data drives formatted and mounted by the init, and a
+      QEMU boot whose node serves TLS with the enrolled certificate
   - [ ] 7c. The `service_vm` build of the same content, its PCR 13
     recorded per image
 

@@ -88,3 +88,21 @@ target_link_libraries(kythira-metal-image PRIVATE kythira_metal OpenSSL::SSL)
 target_compile_features(kythira-metal-image PRIVATE cxx_std_23)
 set_target_properties(kythira-metal-image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+# kythira-metal-tpm.so: the OpenSSL provider a host image's node binary
+# signs its TLS handshakes through (task 7b-2a, tpm_key_provider.hpp). A
+# module OpenSSL loads by its configuration, so it is named without a
+# `lib` prefix. Its own copy of libcrypto (static under vcpkg) stays
+# inside it: --exclude-libs keeps those symbols out of its dynamic table
+# and -Bsymbolic binds its references to them, so a node binary's
+# libcrypto, of whatever version, is never interposed. images/uki/build.sh
+# stages it.
+add_library(kythira-metal-tpm MODULE metal_tpm_provider/provider.cpp)
+target_link_libraries(kythira-metal-tpm PRIVATE kythira_metal OpenSSL::Crypto)
+target_compile_features(kythira-metal-tpm PRIVATE cxx_std_23)
+target_link_options(kythira-metal-tpm PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic")
+set_target_properties(kythira-metal-tpm PROPERTIES
+    PREFIX ""
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

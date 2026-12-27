@@ -10,7 +10,8 @@
 // - a role image's (`kythira-metal-provisioning 1`): enroll with the
 //   machine's TPM, write the certificate and the values that make its
 //   keys again under the state directory, then run the image's service
-//   (`--service`) until it exits;
+//   (`--service`) until it exits, its TLS key the TPM's through the key
+//   provider (`--provider`, task 7b-2a; image_init.hpp `state_files`);
 // - a wipe boot's (the same header, with `wipe_token`): sanitize every
 //   drive, clear the TPM and report to the boot node (image_wipe.hpp).
 //
@@ -22,7 +23,7 @@
 //
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
 //                       [--tpm DEVICE|none] [--state DIR] [--service PATH]
-//                       [--dev DIR]
+//                       [--dev DIR] [--provider SO]
 //
 // It exits (or powers off) 0 once the boot node accepted the report (the
 // discovery or the wipe report), or the service ran and exited 0; 1
@@ -85,6 +86,7 @@ struct options {
     std::string state = "/run/kythira";
     std::string service = "/usr/libexec/kythira/service";
     std::string dev = "/dev";
+    std::string provider = std::string(m::tpm_key::module_path);
 };
 
 auto send_with(const options& o) -> init::sender {
@@ -246,14 +248,11 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
     const std::filesystem::path dir = o.state;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    if (!write_file(dir / "certificate.pem", e->certificate_pem, 0644) ||
-        !write_file(dir / "chain.pem", e->chain_pem, 0644) ||
-        !write_file(dir / "not-after", e->not_after + "\n", 0644) ||
-        !write_file(dir / "ak.unique", hex(e->ak_unique) + "\n", 0600) ||
-        !write_file(dir / "tls.unique", hex(e->tls_unique) + "\n", 0600) ||
-        !write_file(dir / "provisioning", file, 0644)) {
-        say("cannot write the certificate under " + o.state);
-        return 1;
+    for (const auto& f : init::state_files(*e, file, {.module = o.provider, .tpm = o.tpm})) {
+        if (!write_file(dir / f.name, f.text, f.mode)) {
+            say("cannot write " + f.name + " under " + o.state);
+            return 1;
+        }
     }
     if (!run_checks(o, tpm, *p, *e)) {
         return 1;
@@ -265,8 +264,10 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
     say("starting " + o.service);
     const pid_t child = ::fork();
     if (child == 0) {
-        ::setenv("KYTHIRA_METAL_HOST_STATE", o.state.c_str(), 1);
-        ::setenv("KYTHIRA_METAL_HOST_ID", std::to_string(p->host_id).c_str(), 1);
+        // The node's TLS identity, its key in the TPM (task 7b-2a).
+        for (const auto& [name, value] : init::service_environment(o.state, p->host_id)) {
+            ::setenv(name.c_str(), value.c_str(), 1);
+        }
         ::execl(o.service.c_str(), o.service.c_str(), static_cast<char*>(nullptr));
         say(std::string("cannot run the service: ") + std::strerror(errno));
         ::_exit(127);
@@ -337,21 +338,24 @@ auto main(int argc, char** argv) -> int {
     options o;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (i + 1 < argc && (a == "--root" || a == "--provisioning" || a == "--ca" ||
-                             a == "--tpm" || a == "--state" || a == "--service")) {
+        if (i + 1 < argc &&
+            (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm" ||
+             a == "--state" || a == "--service" || a == "--dev" || a == "--provider")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
                                 : a == "--tpm"          ? o.tpm
                                 : a == "--state"        ? o.state
                                 : a == "--service"      ? o.service
+                                : a == "--provider"     ? o.provider
                                                         : o.dev;
             slot = argv[++i];
         } else if (::getpid() != 1) {
             std::fprintf(
                 stderr,
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
-                "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH] [--dev DIR]\n");
+                "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH] [--dev DIR] "
+                "[--provider SO]\n");
             return 2;
         }
     }

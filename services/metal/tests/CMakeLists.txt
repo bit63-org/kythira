@@ -315,6 +315,28 @@ else()
     message(STATUS "metal_host_tpm_swtpm off (swtpm not found)")
 endif()
 
+# Task 7b-2a, Requirements 4.4 and 6.1: the TPM key provider. The key
+# file and configuration codecs always; the swtpm suite loads the module
+# into a library context pointed at swtpm and runs the certificate check,
+# signatures and mTLS handshakes a node binary makes with its key.
+kythira_metal_test(metal_tpm_provider_test metal_tpm_provider_test.cpp)
+target_link_libraries(metal_tpm_provider_test PRIVATE OpenSSL::SSL)
+set_tests_properties(metal_tpm_provider_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+if(KYTHIRA_METAL_SWTPM)
+    target_compile_definitions(metal_tpm_provider_test PRIVATE
+        KYTHIRA_METAL_TPM_PROVIDER_MODULE="$<TARGET_FILE:kythira-metal-tpm>")
+    add_dependencies(metal_tpm_provider_test kythira-metal-tpm)
+    add_test(NAME metal_tpm_provider_swtpm
+        COMMAND metal_tpm_provider_test --run_test=swtpm_suite)
+    set_tests_properties(metal_tpm_provider_swtpm PROPERTIES
+        ENVIRONMENT "KYTHIRA_METAL_SWTPM=${KYTHIRA_METAL_SWTPM}"
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "unit;metal;metal-module" TIMEOUT 120)
+else()
+    message(STATUS "metal_tpm_provider_swtpm off (swtpm not found)")
+endif()
+
 # Task 6b-2, Requirements 3.1-3.4 and 4.2: the discovery image, signed
 # and network-booted in QEMU under Secure Boot with swtpm by the patched
 # iPXE binary, reporting the VM to a boot node played over HTTPS, and the

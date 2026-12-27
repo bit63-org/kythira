@@ -429,6 +429,40 @@ image carries no TSS:
   is gone (409) begins again with the same keys; any other refusal ends
   the boot, and the next netboot tries again.
 
+As built (task 7b-2a), the service a role image runs signs its TLS
+handshakes with that TPM-held key without knowing it is in a TPM:
+
+- Every Kythira node reads its TLS identity from files
+  (`KYTHIRA_NODE_TLS_CERT`, `_KEY`, `_CA`) through OpenSSL, so the image
+  brings an **OpenSSL 3 provider**, `kythira-metal-tpm.so`, instead of
+  changing any node. The init writes `tls.key`, a PEM block labelled
+  `KYTHIRA METAL TPM KEY` whose body is the TLS key's 32 `unique` bytes,
+  `node.pem` (the certificate, then the chain) and `openssl.cnf`, which
+  activates the default provider and this one with the TPM as its `tpm`
+  setting, and starts the service with `OPENSSL_CONF` and
+  `KYTHIRA_NODE_TLS_*` pointing at them. The chain the data layer
+  returned is the CA bundle peers are checked against.
+- The provider's decoder claims only that PEM label (every other input is
+  left to the default provider) and makes the key again with
+  `TPM2_CreatePrimary`, once per `unique` value, keeping it loaded for the
+  process. Its key manager answers the group, sizes and public point, and
+  exports the public half only when nothing private is asked for: OpenSSL
+  3.0 first tries to sign with the default provider's ECDSA after exporting
+  a key to it, and a public-only copy there would fail; refused, it fetches
+  this provider's ECDSA, which hashes through a child library context and
+  signs by `TPM2_Sign`. A digest longer than 32 bytes (TLS 1.2 may pair
+  SHA-384 with P-256) is cut to its leftmost 256 bits, which is what ECDSA
+  on P-256 signs anyway.
+- The module carries its own libcrypto when built against a static one,
+  kept private with `--exclude-libs` and `-Bsymbolic`, so the node's
+  libcrypto, of whatever 3.x version, is never interposed.
+- `SSL_CTX_use_PrivateKey_file` and `PEM_read_bio_PrivateKey`, which the
+  nodes use, decode from the file directly. OpenSSL 3.0's file store
+  (`openssl pkey -in`, `s_server -key`) hands decoders a buffering BIO
+  that has lost what an earlier decoder read with `BIO_gets`, so the
+  command-line tools may not read a key file; nothing in Kythira uses the
+  store.
+
 ### Enrollment wire format
 
 Task 8 fixed the formats so that a Kythira host image, a real TPM driven by

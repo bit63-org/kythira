@@ -33,6 +33,7 @@
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/tpm2_crypto.hpp>
+#include <kythira/metal/tpm_key_provider.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -400,6 +401,68 @@ inline constexpr int enrollment_attempts = 6;
     }
     return result::fail("enrollment not answered after " + std::to_string(attempts) +
                         " attempts: " + last);
+}
+
+// ---- what the service starts with (task 7b-2a) ----------------------------------------
+
+/// A file the init leaves under its state directory (a tmpfs): its name
+/// there, its text and its mode.
+struct state_file {
+    std::string name;
+    std::string text;
+    std::uint32_t mode = 0644;
+};
+
+/// Where the image keeps the TPM key provider and which TPM it talks to.
+struct key_provider_setting {
+    std::string module = std::string(tpm_key::module_path);
+    std::string tpm = std::string(tpm_key::default_tpm);
+};
+
+/// The state directory of an enrolled host: the certificate, its chain,
+/// the two keys' unique values, the provisioning file, and what the node
+/// binary loads its TLS identity from: `node.pem` (the certificate, then
+/// the chain, as a node's `KYTHIRA_NODE_TLS_CERT` is read), `tls.key` (the
+/// TPM key file) and `openssl.cnf` (the provider, pointed at the TPM).
+[[nodiscard]] inline auto state_files(const enrolled& e, std::string_view provisioning,
+                                      const key_provider_setting& provider = {})
+    -> std::vector<state_file> {
+    const auto hex = [](const tpm2::bytes& b) { return discovery_detail::hex(b) + "\n"; };
+    auto chain = e.chain_pem;
+    auto node = e.certificate_pem;
+    if (!node.empty() && !node.ends_with('\n')) {
+        node += '\n';
+    }
+    node += chain;
+    return {
+        {"certificate.pem", e.certificate_pem, 0644},
+        {"chain.pem", chain, 0644},
+        {"not-after", e.not_after + "\n", 0644},
+        {"ak.unique", hex(e.ak_unique), 0600},
+        {"tls.unique", hex(e.tls_unique), 0600},
+        {"provisioning", std::string(provisioning), 0644},
+        {"node.pem", node, 0644},
+        {"tls.key", tpm_key::key_file(e.tls_unique), 0600},
+        {"openssl.cnf", tpm_key::openssl_config(provider.module, provider.tpm), 0644},
+    };
+}
+
+/// The environment the init adds for the service it starts: where the
+/// state is, which host this is, and the node's TLS identity, its key in
+/// the TPM through the provider `OPENSSL_CONF` loads. Peers are trusted by
+/// the chain the data layer returned, which ends at the host CA every
+/// host of the region chains to.
+[[nodiscard]] inline auto service_environment(std::string_view state_dir, std::uint64_t host_id)
+    -> std::vector<std::pair<std::string, std::string>> {
+    const std::string dir(state_dir);
+    return {
+        {"KYTHIRA_METAL_HOST_STATE", dir},
+        {"KYTHIRA_METAL_HOST_ID", std::to_string(host_id)},
+        {"OPENSSL_CONF", dir + "/openssl.cnf"},
+        {"KYTHIRA_NODE_TLS_CERT", dir + "/node.pem"},
+        {"KYTHIRA_NODE_TLS_KEY", dir + "/tls.key"},
+        {"KYTHIRA_NODE_TLS_CA", dir + "/chain.pem"},
+    };
 }
 
 }  // namespace kythira::metal::image_init
