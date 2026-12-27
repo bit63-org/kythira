@@ -726,6 +726,25 @@ public:
         _gateways[id - 1]->stop();
     }
 
+    /// Cut every Raft link between the nodes, both ways: no group can
+    /// commit until `heal_partitions()`. The gateways stay up.
+    auto partition_all() -> void {
+        for (node_id_t a = 1; a <= k_node_count; ++a) {
+            for (node_id_t b = 1; b <= k_node_count; ++b) {
+                if (a != b) {
+                    _fabric.partition(a, b);
+                }
+            }
+        }
+    }
+    auto heal_partitions() -> void {
+        for (node_id_t a = 1; a <= k_node_count; ++a) {
+            for (node_id_t b = 1; b <= k_node_count; ++b) {
+                _fabric.heal(a, b);
+            }
+        }
+    }
+
     [[nodiscard]] auto leader_of(group_id_type group) -> node_id_t {
         for (node_id_t id = 1; id <= k_node_count; ++id) {
             if (!_alive[id - 1]) {
@@ -3786,6 +3805,68 @@ BOOST_AUTO_TEST_CASE(replicate_in_from_a_primary, *boost::unit_test::timeout(240
     if (cfg._transactions) {
         BOOST_CHECK_EQUAL(status_field(status(job), "state")->_text, "done");
     }
+}
+
+// A write the cluster keeps answering "retry" (no group can commit) is
+// not skipped: the replica drops the link instead of moving its offset
+// past it, and the write lands once the primary sends it again.
+BOOST_AUTO_TEST_CASE(replicate_in_keeps_a_write_the_cluster_cannot_take_yet,
+                     *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < k_redis_typed_values_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    redis_gateway_config cfg;
+    auto c = typed_cluster(cfg);
+    const auto node = c->leader_of(k_sccache_group);
+    resp_client r(c->port(node));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+
+    fake_primary p;
+    BOOST_REQUIRE_EQUAL(r.call({"REPLICAOF", "127.0.0.1", std::to_string(p.port())}), "+OK\r\n");
+    BOOST_REQUIRE(p.accept() == (std::vector<std::string>{"PSYNC", "?", "-1"}));
+    std::ifstream in(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-8.4.rdb",
+                     std::ios::binary);
+    const std::string rdb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string replid = "2a3b4c5d6e7f80912a3b4c5d6e7f80912a3b4c5d";
+    p.send("+FULLRESYNC " + replid + " 100\r\n\n$" + std::to_string(rdb.size()) + "\r\n" + rdb);
+    BOOST_REQUIRE_EQUAL(p.wait_ack(100), 100);
+
+    const auto write = resp_client::encode({"SET", "rep:deferred", "1"});
+    const std::int64_t before = 100;
+    const auto after = before + static_cast<std::int64_t>(write.size());
+    c->partition_all();
+    p.send(write);
+    // Until the replica gives up on the write it acknowledges only what it
+    // applied; then it must drop the link, not acknowledge past the write.
+    bool dropped = false;
+    try {
+        for (;;) {
+            auto argv = p.read_command();
+            if (argv.size() == 3 && kythira::resp_iequals(argv[0], "REPLCONF") &&
+                kythira::resp_iequals(argv[1], "ACK")) {
+                BOOST_REQUIRE_MESSAGE(std::stoll(argv[2]) < after,
+                                      "the replica acknowledged a write it never made");
+            }
+        }
+    } catch (const boost::system::system_error&) {
+        dropped = true;
+    }
+    BOOST_REQUIRE(dropped);
+    c->heal_partitions();
+    BOOST_REQUIRE(c->await_all_leaders(std::chrono::seconds{30}));
+    BOOST_CHECK(p.accept() ==
+                (std::vector<std::string>{"PSYNC", replid, std::to_string(before + 1)}));
+    p.send("+CONTINUE\r\n" + write);
+    BOOST_CHECK_EQUAL(p.wait_ack(after), after);
+    BOOST_CHECK_EQUAL(r.call({"GET", "rep:deferred"}), bulk("1"));
+    const auto job =
+        info_field(bulk_body(r.call({"INFO", "replication"})), "kythira_replication_job");
+    auto st = kythira::parse_resp2_reply(r.call({"KYTHIRA.MIGRATE", "STATUS", job}));
+    BOOST_REQUIRE(st.has_value());
+    BOOST_CHECK_GE(status_count(*st, "commands-deferred"), 1);
+    BOOST_CHECK_EQUAL(status_count(*st, "commands-failed"), 0);
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
 }
 
 namespace {

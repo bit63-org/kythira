@@ -1500,6 +1500,10 @@ copy for them.
   refuses (a sorted set, a stream, a module type) is counted as
   `commands-failed` and named in the job's refusals, as a Redis replica
   logs and skips such errors.
+  A command the cluster cannot take yet (it still answers "retry" after
+  the worker's eight attempts, as when no group can commit) is not
+  skipped: the worker counts it as `commands-deferred`, drops the link
+  and resumes from the offset before it, so the primary sends it again.
 - The worker sends `REPLCONF ACK <offset>` every second and answers
   `REPLCONF GETACK`, so the primary's `INFO replication` and `WAIT` see
   Kythira's applied offset. The offset and replication id are recorded in

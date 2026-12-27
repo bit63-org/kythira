@@ -14583,8 +14583,24 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
             }
             return reply;
         };
+        // A command the cluster still answers "retry" after run_one's
+        // attempts is not refused: refusing it would move the offset past
+        // a write Kythira never made, and the primary would not send it
+        // again. The link is dropped instead, so the stream resumes with
+        // the command (PSYNC after the last applied byte) once the cluster
+        // takes writes again.
+        const auto still_retrying = [&](const std::vector<std::string>& argv,
+                                        const std::string& reply) {
+            ++counts["commands-deferred"];
+            throw redis_psync_error("the cluster did not take " + argv[0] + " at offset " +
+                                        std::to_string(applied) + ": " + error_text(reply),
+                                    true);
+        };
         const auto apply = [&](const std::vector<std::string>& argv) {
             const auto reply = run_one(argv);
+            if (retryable(reply)) {
+                still_retrying(argv, reply);
+            }
             if (reply.starts_with('-')) {
                 refuse(argv, error_text(reply));
             } else {
@@ -14649,6 +14665,9 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                 if (!retryable(reply)) {
                     break;
                 }
+            }
+            if (retryable(reply)) {
+                still_retrying(block.front(), reply);
             }
             auto tree = parse_resp2_reply(reply);
             if (!tree || tree->_kind != redis_reply_kind::array) {
