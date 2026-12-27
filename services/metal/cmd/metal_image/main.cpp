@@ -23,7 +23,7 @@
 //
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
 //                       [--tpm DEVICE|none] [--state DIR] [--service PATH]
-//                       [--dev DIR] [--provider SO]
+//                       [--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH]
 //
 // It exits (or powers off) 0 once the boot node accepted the report (the
 // discovery or the wipe report), or the service ran and exited 0; 1
@@ -31,6 +31,7 @@
 
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/image_checks.hpp>
+#include <kythira/metal/image_data_drives.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
 #include <sys/mount.h>
@@ -50,6 +51,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace m = kythira::metal;
 namespace init = kythira::metal::image_init;
@@ -87,6 +90,8 @@ struct options {
     std::string service = "/usr/libexec/kythira/service";
     std::string dev = "/dev";
     std::string provider = std::string(m::tpm_key::module_path);
+    std::string data = std::string(m::image_drives::mount_base);
+    std::string mkfs = std::string(m::image_drives::mkfs_path);
 };
 
 auto send_with(const options& o) -> init::sender {
@@ -222,6 +227,107 @@ auto run_checks(const options& o, const m::host_tpm::transport& tpm,
     return false;
 }
 
+/// Runs `arguments` (a path, then its arguments) and waits for it: its
+/// exit status, or why it did not run. No shell.
+auto run_program(const std::vector<std::string>& arguments) -> m::tpm2::decoded<int> {
+    std::vector<char*> argv;
+    for (const auto& a : arguments) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+    if (pid < 0) {
+        return m::tpm2::decoded<int>::fail(std::string("fork: ") + std::strerror(errno));
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return m::tpm2::decoded<int>::fail(std::string("waitpid: ") + std::strerror(errno));
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+/// The data drives of a storage role, formatted where blank and mounted
+/// (task 7b-2b, image_data_drives.hpp): their mount points, or none
+/// after saying why.
+auto ready_drives(const options& o, const init::host_provisioning& p)
+    -> std::optional<std::vector<std::filesystem::path>> {
+    namespace dd = m::image_drives;
+    std::vector<std::filesystem::path> mounts;
+    if (p.role != "khold" && p.role != "s3_storage") {
+        return mounts;
+    }
+    const auto plan = dd::plan(m::inventory::block_drives(o.root), o.dev, o.data);
+    const dd::operations ops{
+        .read_magic = dd::read_device_magic,
+        .run =
+            [&o](const std::vector<std::string>& args) {
+                auto with = args;
+                with.front() = o.mkfs;
+                return run_program(with);
+            },
+        .mount =
+            [](const std::filesystem::path& device, const std::filesystem::path& at) {
+                std::error_code ec;
+                std::filesystem::create_directories(at, ec);
+                if (::mount(device.c_str(), at.c_str(), "ext4", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                            nullptr) != 0) {
+                    return "cannot mount " + device.string() + " at " + at.string() + ": " +
+                           std::strerror(errno);
+                }
+                return std::string();
+            },
+    };
+    auto ready = dd::prepare(plan, ops);
+    if (!ready.ok()) {
+        say(ready.error());
+        return std::nullopt;
+    }
+    for (const auto& r : *ready) {
+        say("drive " + r.drive.serial + " (" + r.drive.name + ") " +
+            (r.formatted ? "formatted and " : "") + "mounted at " + r.drive.mount.string());
+        mounts.push_back(r.drive.mount);
+    }
+    return mounts;
+}
+
+/// Everything the service starts with: the image's service.env, then this
+/// host's id, drives and TLS identity (its key in the TPM, task 7b-2a),
+/// which win.
+auto service_settings(const options& o, const init::host_provisioning& p)
+    -> std::optional<std::vector<std::pair<std::string, std::string>>> {
+    namespace dd = m::image_drives;
+    std::vector<std::pair<std::string, std::string>> image;
+    const auto env_file =
+        std::filesystem::path(o.root) / std::string(dd::service_env_path).substr(1);
+    if (std::ifstream f(env_file); f) {
+        const std::string text{std::istreambuf_iterator<char>(f), {}};
+        auto parsed = dd::parse_service_env(text);
+        if (!parsed.ok()) {
+            say(parsed.error());
+            return std::nullopt;
+        }
+        image = std::move(parsed).value();
+    }
+    auto mounts = ready_drives(o, p);
+    if (!mounts) {
+        return std::nullopt;
+    }
+    auto host = dd::role_environment(
+        {.host_id = p.host_id, .role = p.role, .state_dir = o.state, .mounts = *mounts});
+    for (auto& v : init::service_environment(o.state, p.host_id)) {
+        host.push_back(std::move(v));
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(o.state) / "data", ec);
+    return dd::merge_environment(image, host);
+}
+
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int {
     auto p = init::parse_host_provisioning(file);
     if (!p) {
@@ -261,11 +367,14 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
         say("no service at " + o.service + "; nothing to run");
         return 0;
     }
+    auto env = service_settings(o, *p);
+    if (!env) {
+        return 1;
+    }
     say("starting " + o.service);
     const pid_t child = ::fork();
     if (child == 0) {
-        // The node's TLS identity, its key in the TPM (task 7b-2a).
-        for (const auto& [name, value] : init::service_environment(o.state, p->host_id)) {
+        for (const auto& [name, value] : *env) {
             ::setenv(name.c_str(), value.c_str(), 1);
         }
         ::execl(o.service.c_str(), o.service.c_str(), static_cast<char*>(nullptr));
@@ -338,9 +447,9 @@ auto main(int argc, char** argv) -> int {
     options o;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (i + 1 < argc &&
-            (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm" ||
-             a == "--state" || a == "--service" || a == "--dev" || a == "--provider")) {
+        if (i + 1 < argc && (a == "--root" || a == "--provisioning" || a == "--ca" ||
+                             a == "--tpm" || a == "--state" || a == "--service" || a == "--dev" ||
+                             a == "--provider" || a == "--data" || a == "--mkfs")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
@@ -348,6 +457,8 @@ auto main(int argc, char** argv) -> int {
                                 : a == "--state"        ? o.state
                                 : a == "--service"      ? o.service
                                 : a == "--provider"     ? o.provider
+                                : a == "--data"         ? o.data
+                                : a == "--mkfs"         ? o.mkfs
                                                         : o.dev;
             slot = argv[++i];
         } else if (::getpid() != 1) {
@@ -355,7 +466,7 @@ auto main(int argc, char** argv) -> int {
                 stderr,
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
                 "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH] [--dev DIR] "
-                "[--provider SO]\n");
+                "[--provider SO] [--data DIR] [--mkfs PATH]\n");
             return 2;
         }
     }

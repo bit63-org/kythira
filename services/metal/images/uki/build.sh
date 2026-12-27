@@ -2,16 +2,26 @@
 # Copyright (c) 2026 Clark Rawlins
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds a Kythira boot image (.kiro/specs/metal-host-lifecycle/ task
-# 6b-2): one signed Unified Kernel Image holding the kernel of
+# Builds a Kythira boot image (.kiro/specs/metal-host-lifecycle/ tasks
+# 6b-2 and 7b-2b): one signed Unified Kernel Image holding the kernel of
 # images/kernel/, an initramfs that is the image's whole root, and the
 # command line, the way antikythera's hull/build-image.sh builds hull's.
+#
+# Two images:
+#   discovery  the init alone: it reports a machine, and also wipes one
+#   host       the Kythira host image (task 7b-2b): the init, one node
+#              binary as its service (khold or S3 storage), the TPM key
+#              provider its TLS signs through, mke2fs for its data drives,
+#              and the image's service.env
 #
 #   1. stage the root: kythira-metal-image as /init and the shared
 #      libraries it needs, the CA the image trusts boot nodes by as
 #      /etc/kythira/boot-ca.pem, and /etc/resolv.conf pointing at the
-#      name servers the kernel's DHCP learned (/proc/net/pnp). No shell
-#      and no other program: the build fails if one is staged;
+#      name servers the kernel's DHCP learned (/proc/net/pnp). A host
+#      image adds /usr/libexec/kythira/service, /usr/sbin/mke2fs,
+#      /usr/lib/kythira/kythira-metal-tpm.so and /etc/kythira/service.env.
+#      No shell and no program but those: the build fails if one is
+#      staged;
 #   2. a reproducible cpio of it (mkcpio.py), zstd-compressed;
 #   3. the UKI (ukify): kernel, initramfs, command line, os-release,
 #      signed for Secure Boot with --key/--cert (sbsign);
@@ -24,12 +34,17 @@
 # per-host settings come in the measured provisioning file instead
 # (boot_layer.hpp), so the image is the same for every machine.
 #
-# Usage: services/metal/images/uki/build.sh --image discovery
+# Usage: services/metal/images/uki/build.sh --image discovery|host
 #            --init BIN --kernel BZIMAGE --ca CA_PEM --out DIR
 #            (--key KEY --cert CERT | --unsigned)
+#            [--service BIN --provider SO [--mkfs BIN] [--service-env FILE]]
 #            [--console DEV] [--stub EFI_STUB]
-#   --image    which image: discovery (task 6b); host and wipe follow
-#              (tasks 7, 12c)
+#   --image    which image: discovery (task 6b, which also wipes, 12c)
+#              or host (task 7b-2b)
+#   --service  host: the node binary the image runs (khold_node, ...)
+#   --provider host: the build's kythira-metal-tpm.so
+#   --mkfs     host: mke2fs to format blank data drives [/usr/sbin/mke2fs]
+#   --service-env host: KEY=VALUE settings every host of the image shares
 #   --init     the build's kythira-metal-image
 #   --kernel   images/kernel/build.sh --build's arch/x86/boot/bzImage
 #   --ca       the CA boot nodes' certificates chain to (the one the iPXE
@@ -60,6 +75,10 @@ out=""
 key=""
 cert=""
 unsigned=0
+service=""
+provider=""
+mkfs="/usr/sbin/mke2fs"
+service_env=""
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 
@@ -73,6 +92,10 @@ while [[ $# -gt 0 ]]; do
         --key) key="$2"; shift 2 ;;
         --cert) cert="$2"; shift 2 ;;
         --unsigned) unsigned=1; shift ;;
+        --service) service="$2"; shift 2 ;;
+        --provider) provider="$2"; shift 2 ;;
+        --mkfs) mkfs="$2"; shift 2 ;;
+        --service-env) service_env="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         -h | --help)
@@ -87,9 +110,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${image}" in
-    discovery) ;;
-    "") die "--image is required (discovery)" ;;
-    *) die "unknown image ${image}: only discovery is built so far" ;;
+    discovery)
+        [[ -z "${service}${provider}${service_env}" ]] ||
+            die "--service, --provider and --service-env are for --image host"
+        ;;
+    host)
+        [[ -f "${service}" ]] || die "--service BIN (the node binary) is required for --image host"
+        [[ -f "${provider}" ]] || die "--provider SO (kythira-metal-tpm.so) is required for --image host"
+        [[ -f "${mkfs}" ]] || die "mke2fs not found: ${mkfs} (e2fsprogs)"
+        [[ -z "${service_env}" || -f "${service_env}" ]] || die "no service.env at ${service_env}"
+        ;;
+    "") die "--image is required (discovery or host)" ;;
+    *) die "unknown image ${image}: discovery or host" ;;
 esac
 [[ -f "${init}" ]] || die "--init BIN (kythira-metal-image) is required"
 [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
@@ -147,6 +179,24 @@ install -m 0755 "${init}" "${root}/init"
 copy_libs "${init}"
 install -m 0644 "${ca}" "${root}/etc/kythira/boot-ca.pem"
 ln -s /proc/net/pnp "${root}/etc/resolv.conf"
+if [[ "${image}" == host ]]; then
+    for elf in "${service}" "${provider}" "${mkfs}"; do
+        [[ "$(readelf -h "${elf}")" == *"Advanced Micro Devices X86-64"* ]] ||
+            die "${elf} is not an x86-64 ELF"
+    done
+    install -D -m 0755 "${service}" "${root}/usr/libexec/kythira/service"
+    copy_libs "${service}"
+    # OpenSSL loads the provider by the path openssl.cnf names
+    # (tpm_key_provider.hpp module_path).
+    install -D -m 0644 "${provider}" "${root}/usr/lib/kythira/kythira-metal-tpm.so"
+    copy_libs "${provider}"
+    install -D -m 0755 "${mkfs}" "${root}/usr/sbin/mke2fs"
+    copy_libs "${mkfs}"
+    if [[ -n "${service_env}" ]]; then
+        install -m 0644 "${service_env}" "${root}/etc/kythira/service.env"
+    fi
+    mkdir -p "${root}/var/lib/kythira" "${root}/run" "${root}/tmp"
+fi
 
 # Nothing to run but /init: no shell, remote login or package manager
 # made it in, checked rather than trusted.
@@ -156,6 +206,11 @@ for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash bin/busybox usr/bin/bus
 done
 while IFS= read -r f; do
     [[ "${f}" == "${root}/init" ]] && continue
+    if [[ "${image}" == host ]]; then
+        case "${f}" in
+            "${root}/usr/libexec/kythira/service" | "${root}/usr/sbin/mke2fs") continue ;;
+        esac
+    fi
     case "${f}" in
         "${root}"/usr/lib/x86_64-linux-gnu/* | "${root}"/lib64/*) ;;
         *) die "an executable outside the libraries is in the root: ${f#"${root}"}" ;;

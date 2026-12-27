@@ -476,6 +476,32 @@ handshakes with that TPM-held key without knowing it is in a TPM:
   command-line tools may not read a key file; nothing in Kythira uses the
   store.
 
+As built (task 7b-2b), the host image is the same UKI build with a
+service in it (`images/uki/build.sh --image host`): the node binary at
+`/usr/libexec/kythira/service`, the provider at
+`/usr/lib/kythira/kythira-metal-tpm.so`, `mke2fs` (the one other program,
+run by the init with fixed arguments and never by anything else) and the
+image's `/etc/kythira/service.env`. Before it starts the service the init
+readies the data drives of a storage role:
+
+- every block drive is a data drive (the machine netboots), ordered by
+  serial so drive N is the same drive at every boot;
+- a drive without ext4's magic is formatted (ext4, label
+  `kythira-data`, no reserved blocks, lazy table initialization, no
+  discard); one with it is kept, so an image upgrade with the same role
+  keeps its data (Requirement 7.3) while a role change meets drives the
+  wipe left blank (7.2). A file system that will not mount stops the boot
+  instead of being formatted again;
+- each is mounted nosuid, nodev, noexec at `/var/lib/kythira/drive<N>`.
+
+The service's environment is `service.env` (per image, measured into PCR
+11 with the rest of the UKI: controller keys, ports, peers by name) under
+what the init knows of the host, which wins: `KYTHIRA_NODE_ID` (the host
+id, which khold takes as its server id), `KYTHIRA_NODE_DATA_DIR` (drive
+0), `KYTHIRA_KHOLD_DRIVES` (every drive), S3's `KYTHIRA_S3_*` names for
+the same, and the TLS identity of task 7b-2a. The kernel gained ext4 and
+IPv6 (nodes listen on `::`).
+
 ### Enrollment wire format
 
 Task 8 fixed the formats so that a Kythira host image, a real TPM driven by

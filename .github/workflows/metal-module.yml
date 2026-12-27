@@ -251,6 +251,24 @@ jobs:
           BT_SKIPPED_LABELS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '^(slow|performance|verbose|benchmark|docker)$' || '' }}
         run: ctest --test-dir build -L '^metal$' ${BT_SKIPPED_LABELS:+-L "$BT_SKIPPED_LABELS"} --output-on-failure --no-tests=error
 
+      # The node binary the lifecycle job's host image runs (task 7b-2b).
+      # antikythera's headers, which khold includes, need std::expected,
+      # which clang++-18 with this runner's libstdc++ lacks, so the khold
+      # module is skipped in the build above; build khold_node as the khold
+      # workflow does, with g++-13, from the same vcpkg tree and cache.
+      - name: Build khold_node (g++-13)
+        run: |
+          cmake -B build-khold -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DKYTHIRA_KCONFIG=configs/ci_full_defconfig \
+            -DKYTHIRA_KCONFIG_STRICT=ON \
+            -DKYTHIRA_COMPILER_LAUNCHER=${{ steps.sccache.outputs.launcher || 'none' }} \
+            -DKYTHIRA_LINKER=mold \
+            -DCMAKE_PREFIX_PATH=${{ github.workspace }}/vcpkg_installed/${{ steps.triplet.outputs.value }}
+          cmake --build build-khold -j"$(nproc)" --target khold_node
+          cp build-khold/khold_node build/khold_node
+
       # The container job runs this build's daemon and CLI.
       - name: Hand metal_node and kythira-metal to the container job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,6 +277,7 @@ jobs:
           path: |
             build/metal_node
             build/kythira-metal
+            build/khold_node
           retention-days: 1
           if-no-files-found: error
 
@@ -507,6 +526,11 @@ jobs:
     # host's operator and khold's metal link, and the machine is
     # discovered, registered, provisioned, enrolled, checked, joined,
     # drained, wiped and retired (tests/tools/lifecycle_boot_check.py).
+    # Its role image is the Kythira host image (task 7b-2b): the build
+    # job's khold_node with the TPM key provider (compiled here against
+    # Ubuntu's OpenSSL, as the init is), which formats and mounts the
+    # VM's NVMe drive and answers TLS with the host's enrolled
+    # certificate, its handshake signed in the TPM.
     name: Metal host lifecycle in QEMU
     needs: build
     runs-on: ubuntu-24.04
@@ -572,14 +596,25 @@ jobs:
             services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
             -lboost_json -lssl -lcrypto
 
+      - name: Build the TPM key provider
+        run: |
+          g++-13 -std=c++23 -O2 -fPIC -shared -fvisibility=hidden \
+            -Iinclude -Igenerated -Iservices/metal/include \
+            services/metal/cmd/metal_tpm_provider/provider.cpp \
+            -o "$RUNNER_TEMP/kythira-metal-tpm.so" -lcrypto \
+            -Wl,--exclude-libs,ALL -Wl,-Bsymbolic
+
       - name: Take a machine through its lifecycle
         run: |
-          chmod +x "$RUNNER_TEMP/metal-bin/metal_node" "$RUNNER_TEMP/metal-bin/kythira-metal"
+          chmod +x "$RUNNER_TEMP/metal-bin/metal_node" "$RUNNER_TEMP/metal-bin/kythira-metal" \
+            "$RUNNER_TEMP/metal-bin/khold_node"
           python3 services/metal/tests/tools/lifecycle_boot_check.py \
             --node "$RUNNER_TEMP/metal-bin/metal_node" \
             --cli "$RUNNER_TEMP/metal-bin/kythira-metal" \
             --kernel "$RUNNER_TEMP/metal-kernel/arch/x86/boot/bzImage" \
             --init "$RUNNER_TEMP/kythira-metal-image" \
             --uki-build services/metal/images/uki/build.sh \
-            --ipxe-build services/metal/images/ipxe/build.sh
+            --ipxe-build services/metal/images/ipxe/build.sh \
+            --service "$RUNNER_TEMP/metal-bin/khold_node" \
+            --provider "$RUNNER_TEMP/kythira-metal-tpm.so"
 
