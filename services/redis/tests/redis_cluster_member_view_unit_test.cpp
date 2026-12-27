@@ -9,6 +9,7 @@
 
 #include <kythira/redis/redis_cluster_member_record.hpp>
 #include <kythira/redis/redis_cluster_member_view.hpp>
+#include <kythira/redis/redis_cluster_member_view_order.hpp>
 
 #include <string>
 #include <vector>
@@ -213,4 +214,46 @@ BOOST_AUTO_TEST_CASE(a_member_client_gets_the_retry_error_as_clusterdown) {
           "*2\r\n:1\r\n-ERR shard has no reachable leader, retry\r\n"}) {
         BOOST_TEST(redis_member_client_reply(r) == r);
     }
+}
+
+// The lost INCR seen after an export (go:721 = 196 < 197 acknowledged,
+// the key left in Kythira as 1): the worker's tick read a view before
+// the export's last step gave its slots to a Redis node, and stored it
+// after the step's own view, so for one tick the slot was served here
+// again and a client's INCR created the key in Kythira.
+BOOST_AUTO_TEST_CASE(a_view_read_before_an_export_never_replaces_the_exports) {
+    auto m = cluster();
+    redis_member_view_order order;
+    const auto self = redis_member_view_of(m)._self;
+
+    const auto tick_read = order.number();
+    const auto tick_view = redis_member_view_of(m);  // still owns 8192
+    m.release_slot(8192, id('a'));
+    const auto step_read = order.number();
+    const auto step_view = redis_member_view_of(m);
+
+    // The step stores first; the tick's, read earlier, arrives late.
+    BOOST_REQUIRE(order.admit(self, step_read));
+    auto stored = step_view;
+    if (order.admit(self, tick_read)) {
+        stored = tick_view;
+    }
+    BOOST_TEST(!tick_view.redirect(8192).has_value());
+    BOOST_TEST(stored.redirect(8192).value_or("") == "MOVED 8192 10.0.0.1:7001");
+
+    // Reads in their own order are each stored.
+    BOOST_TEST(order.admit(self, order.number()));
+    BOOST_TEST(order.admit(self, order.number()));
+}
+
+BOOST_AUTO_TEST_CASE(a_withdrawn_view_does_not_come_back) {
+    redis_member_view_order order;
+    const std::string self(40, 'e');
+    const std::string other(40, 'd');
+    const auto before = order.number();
+    BOOST_TEST(order.admit(other, order.number()));
+    order.withdraw(self);
+    BOOST_TEST(!order.admit(self, before));          // read before it stopped
+    BOOST_TEST(order.admit(self, order.number()));   // taken over here again
+    BOOST_TEST(order.admit(other, order.number()));  // each member apart
 }

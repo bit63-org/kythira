@@ -36,6 +36,7 @@
 #include <kythira/redis/redis_catalog_access.hpp>
 #include <kythira/redis/redis_endpoint_tls.hpp>
 #include <kythira/redis/redis_cluster.hpp>
+#include <kythira/redis/redis_cluster_member_view_order.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_forward_link.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -152,6 +153,7 @@ enum class redis_read_consistency : std::uint8_t {
 
 /// The cluster as a Kythira member sees it (redis_cluster_member_view.hpp).
 struct redis_member_view;
+class redis_cluster_member_service;
 /// A member's slot imports in progress (redis_front_end_cluster_member_impl.hpp).
 struct redis_member_import_state;
 /// A slot a member here is exporting (task 14b): clients asking for a key
@@ -1412,6 +1414,10 @@ protected:
     /// of the member with the smallest node id, or none when no member
     /// runs here. `CLUSTER` answers and `-MOVED` come from it.
     [[nodiscard]] auto cluster_member_view() const -> std::shared_ptr<const redis_member_view>;
+    /// Read the view of the member `svc` runs and store it for clients,
+    /// unless a view read after it is stored already
+    /// (redis_member_view_order says why).
+    auto publish_member_view(redis_cluster_member_service& svc) -> void;
     /// The client address ("ip:port") of the gateway holding a member
     /// when this gateway runs none (task 15b): a cluster client still
     /// connected here after the member moved on is sent there, never
@@ -2138,6 +2144,8 @@ protected:
     /// tick of its worker.
     mutable std::mutex _member_views_mutex;
     std::map<std::string, std::shared_ptr<const redis_member_view>> _member_views;
+    /// Which read each stored view is, under `_member_views_mutex`.
+    redis_member_view_order _member_view_order;
     /// `cluster_member_elsewhere()`'s last catalog read.
     std::mutex _remote_member_mutex;
     std::uint64_t _remote_member_read_ms = 0;

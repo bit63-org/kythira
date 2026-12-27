@@ -592,6 +592,22 @@ auto redis_front_end<Host, Logger, Metrics>::cluster_member_view() const
 }
 
 template<typename Host, typename Logger, typename Metrics>
+auto redis_front_end<Host, Logger, Metrics>::publish_member_view(redis_cluster_member_service& svc)
+    -> void {
+    std::uint64_t read = 0;
+    auto view =
+        std::make_shared<const redis_member_view>(svc.with_member([&](redis_cluster_member& m) {
+            read = _member_view_order.number();
+            return redis_member_view_of(m);
+        }));
+    const auto self = view->_self;
+    std::lock_guard lock(_member_views_mutex);
+    if (_member_view_order.admit(self, read)) {
+        _member_views[self] = std::move(view);
+    }
+}
+
+template<typename Host, typename Logger, typename Metrics>
 auto redis_front_end<Host, Logger, Metrics>::cluster_member_elsewhere()
     -> std::optional<std::string> {
     if (_config._cluster_bus_port == 0) {
@@ -857,13 +873,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_import(const redis_migra
     };
     // Publish the member's view now rather than at the worker's next tick:
     // clients sent here by `-ASK` must find the slot marked importing.
-    const auto publish = [&] {
-        auto view = std::make_shared<const redis_member_view>(
-            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
-        const auto self = view->_self;
-        std::lock_guard lock(_member_views_mutex);
-        _member_views[self] = std::move(view);
-    };
+    const auto publish = [&] { publish_member_view(svc); };
     const auto claim = [&](const std::vector<std::uint16_t>& slots, std::string_view why) {
         if (slots.empty()) {
             return;
@@ -1669,13 +1679,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_member_export(const redis_migra
         }
         return *reply;
     };
-    const auto publish = [&] {
-        auto view = std::make_shared<const redis_member_view>(
-            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
-        const auto self = view->_self;
-        std::lock_guard lock(_member_views_mutex);
-        _member_views[self] = std::move(view);
-    };
+    const auto publish = [&] { publish_member_view(svc); };
     // Until plain reads find none of `keys` (true), or the export stops.
     const auto wait_gone = [&](session& xs, const std::vector<std::string>& keys) {
         std::vector<std::string> exists{"EXISTS"};
@@ -2266,12 +2270,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
     // Clients read the cluster from the member's latest view (task 13c),
     // published every tick and withdrawn before the bus stops.
     const auto self_id = job._options[std::string(redis_member_option::node_id)];
-    const auto publish_view = [&] {
-        auto view = std::make_shared<const redis_member_view>(
-            svc.with_member([](redis_cluster_member& m) { return redis_member_view_of(m); }));
-        std::lock_guard lock(_member_views_mutex);
-        _member_views[self_id] = std::move(view);
-    };
+    const auto publish_view = [&] { publish_member_view(svc); };
     // Taking over mid-export: the previous holder may already have moved
     // some keys of the step it was on to the Redis node (which still has
     // the slots IMPORTING), and may have finished whole steps (the slots
@@ -2405,10 +2404,18 @@ auto redis_front_end<Host, Logger, Metrics>::run_cluster_member_job(redis_migrat
     {
         std::lock_guard lock(_member_views_mutex);
         _member_views.erase(self_id);
+        _member_view_order.withdraw(self_id);
     }
     imports->_stop = true;
     if (importer.joinable()) {
         importer.join();
+    }
+    {
+        // A step that was finishing may have stored a view it read after
+        // the withdrawal above; it is gone with the step.
+        std::lock_guard lock(_member_views_mutex);
+        _member_views.erase(self_id);
+        _member_view_order.withdraw(self_id);
     }
     svc.stop();
     {
