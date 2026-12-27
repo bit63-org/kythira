@@ -1504,6 +1504,14 @@ copy for them.
   the worker's eight attempts, as when no group can commit) is not
   skipped: the worker counts it as `commands-deferred`, drops the link
   and resumes from the offset before it, so the primary sends it again.
+  A retried command can still commit twice, since a proposal that timed
+  out may commit later. From format level 6 (`KYTHIRA.FORMAT UPGRADE 6`,
+  a build with scripts) each proposal carries a stream fence: the job,
+  the replication id and the command's offset. Each group then applies
+  a command once and treats a later copy as done
+  (`redis_stream_fence.hpp`). A group below level 6, a group with no
+  replica on the worker's node, and a `MULTI` block run with
+  transactions on are still unfenced.
 - The worker sends `REPLCONF ACK <offset>` every second and answers
   `REPLCONF GETACK`, so the primary's `INFO replication` and `WAIT` see
   Kythira's applied offset. The offset and replication id are recorded in

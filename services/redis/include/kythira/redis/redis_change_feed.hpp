@@ -47,6 +47,7 @@
 /// one effect as one `MULTI`/`EXEC`.
 
 #include <kythira/redis/redis_apply_tap.hpp>
+#include <kythira/redis/redis_stream_fence.hpp>
 #include <kythira/redis/redis_command_ids.hpp>
 #include <kythira/redis/redis_dump_restore.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -324,8 +325,11 @@ public:
 
     [[nodiscard]] auto feed() const -> const std::shared_ptr<redis_change_feed>& { return _feed; }
 
-    auto on_write(std::span<const std::byte> command, const redis_apply_tap_reader& reader)
+    auto on_write(std::span<const std::byte> entry, const redis_apply_tap_reader& reader)
         -> void override {
+        // A fence names the same keys as the record it wraps; a copy it
+        // refuses leaves them as they were, so the feed sends nothing.
+        const auto command = redis_unfenced(entry);
         if (is_redis_kv_v3_record(command)) {
             const auto record = decode_redis_kv_v3_command(command);
             if (const auto* exec = std::get_if<redis_kv_exec_command>(&record)) {

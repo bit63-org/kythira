@@ -887,12 +887,29 @@ auto redis_front_end<Host, Logger, Metrics>::submit(
     // A key a transaction holds refuses plain writes. The gateway finishes
     // that transaction if its time is up, then tries once more
     // (multi-raft-transactions design "Error Handling").
+    // Inbound replication's proposals carry a stream fence where the group
+    // has passed level 6, each part of a command at its own position. A
+    // group without a replica here goes unfenced (its level is not known).
+    std::optional<std::vector<std::byte>> fenced;
+    if (s._stream_fence) {
+        const auto part = s._stream_fence_part++;
+        const auto level = group_format_level(key);
+        if (level && *level >= k_redis_fence_level && part <= 0xFFFFu &&
+            s._stream_fence->_position < (std::uint64_t{1} << 48U) &&
+            !is_redis_fenced_record(command)) {
+            fenced =
+                encode_redis_fenced(redis_stream_fence{s._stream_fence->_stream,
+                                                       (s._stream_fence->_position << 16U) | part},
+                                    command);
+        }
+    }
+    const auto& proposal = fenced ? *fenced : command;
     std::exception_ptr failure;
     for (int attempt = 0; !failure; ++attempt) {
         try {
             auto future = keys != nullptr
-                              ? data().propose_keys(*keys, command, _config._command_timeout)
-                              : data().propose(key, command, _config._command_timeout);
+                              ? data().propose_keys(*keys, proposal, _config._command_timeout)
+                              : data().propose(key, proposal, _config._command_timeout);
             if (!future.wait(_config._command_timeout)) {
                 error_reply = s._writer.error("ERR timeout submitting to shard, retry");
                 return false;
@@ -9452,6 +9469,15 @@ auto redis_front_end<Host, Logger, Metrics>::note_written_entry(const std::vecto
     if (_watched_keys.load(std::memory_order_relaxed) == 0) {
         return;
     }
+    if (is_redis_fenced_record(entry)) {
+        // Inbound replication's fence names the keys of the record inside.
+        try {
+            const auto inner = redis_unfenced(entry);
+            note_written_entry(std::vector<std::byte>(inner.begin(), inner.end()));
+        } catch (const std::exception&) {
+        }
+        return;
+    }
     std::vector<std::string> keys;
     try {
         if (peek_redis_kv_opcode(entry) == redis_kv_opcode::exec) {
@@ -11738,6 +11764,14 @@ auto redis_front_end<Host, Logger, Metrics>::notify_committed(const std::vector<
                                                               const std::vector<std::byte>& result)
     -> void {
     if (!_pubsub_outbox) {
+        return;
+    }
+    if (is_redis_fenced_record(entry)) {
+        try {
+            const auto inner = redis_unfenced(entry);
+            notify_committed(std::vector<std::byte>(inner.begin(), inner.end()), result);
+        } catch (const std::exception&) {
+        }
         return;
     }
     std::vector<redis_notify::event> events;
@@ -14566,7 +14600,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
         };
         // One command as the operator, retried while the cluster says so
         // (a leader moving, a group splitting).
-        const auto run_one = [&](const std::vector<std::string>& argv) {
+        //
+        // A proposal that timed out may still commit, so a retry can apply
+        // the command twice. Each attempt therefore proposes under the same
+        // stream fence (redis_stream_fence.hpp): the job and replication id
+        // name the stream, and `position`, the command's offset in it,
+        // places it. Every group at level 6 applies the command once.
+        const auto run_one = [&](const std::vector<std::string>& argv, std::int64_t position) {
             resp_command c;
             c._argv = argv;
             const auto upper = resp_to_upper(argv[0]);
@@ -14576,7 +14616,13 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds{50 << std::min(attempt, 5)});
                 }
+                if (position >= 0 && !replid.empty()) {
+                    rs._stream_fence = redis_stream_fence{job._id + ":" + replid,
+                                                          static_cast<std::uint64_t>(position)};
+                }
+                rs._stream_fence_part = 0;
                 reply = execute_command(rs, upper, c);
+                rs._stream_fence.reset();
                 if (!retryable(reply)) {
                     break;
                 }
@@ -14596,8 +14642,8 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                                         std::to_string(applied) + ": " + error_text(reply),
                                     true);
         };
-        const auto apply = [&](const std::vector<std::string>& argv) {
-            const auto reply = run_one(argv);
+        const auto apply = [&](const std::vector<std::string>& argv, std::int64_t position) {
+            const auto reply = run_one(argv, position);
             if (retryable(reply)) {
                 still_retrying(argv, reply);
             }
@@ -14640,11 +14686,17 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                                       std::to_string(applied) +
                                       " spans several Kythira groups and transactions are off"};
                 }
+                // The commands of a block share its start offset; each
+                // takes the next position after it, all below the offset
+                // of the command after the block.
+                std::int64_t position = applied;
                 for (const auto& argv : block) {
-                    apply(argv);
+                    apply(argv, position++);
                 }
                 return;
             }
+            // A transaction goes unfenced: its writes commit through the
+            // transaction layer, not as one group's log entry.
             std::string reply;
             for (int attempt = 0; attempt < 8; ++attempt) {
                 if (attempt > 0) {
@@ -14878,7 +14930,7 @@ auto redis_front_end<Host, Logger, Metrics>::run_replicate_in_job(redis_migratio
                                     break;
                                 }
                                 if (db == 0) {
-                                    apply(argv);
+                                    apply(argv, applied);
                                 } else {
                                     ++counts["commands-other-db"];
                                 }

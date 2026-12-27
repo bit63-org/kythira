@@ -111,7 +111,8 @@ later and by every Valkey. Pick the RDB version the target reads (below).
    replicated ACL*).
 5. **Raise the format level** the data needs: `KYTHIRA.FORMAT UPGRADE 3`
    for hashes, sets and lists, `4` for the catalog (jobs that survive a
-   front end), `5` for functions.
+   front end), `5` for functions, `6` so inbound replication applies each
+   command once even when a retry hides an earlier commit (stream fences).
 6. **Decide how writes stop** at cut-over, on both sides (*Stopping
    writes*, below), and rehearse it.
 

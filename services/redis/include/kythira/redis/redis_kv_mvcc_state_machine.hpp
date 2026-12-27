@@ -52,6 +52,7 @@
 
 #include <raft/multi_version_state_machine.hpp>
 #include <kythira/redis/redis_apply_tap.hpp>
+#include <kythira/redis/redis_stream_fence.hpp>
 #include <kythira/redis/redis_key_order.hpp>
 #include <kythira/redis/redis_format_level.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
@@ -154,6 +155,7 @@ public:
         _max_commit_ts = max_ts;
         _format_level = head._format_level;
         _applied_time_ms = head._applied_time_ms;
+        _fences = head._fences;
         recount();
         _last_applied_index = index;
         if (_apply_tap) {
@@ -169,11 +171,20 @@ public:
 
     /// Apply `command` as committed at `commit_ts`. Returns `{1}` when it
     /// changed what some read would see, `{0}` otherwise.
-    auto apply_at(const std::vector<std::byte>& command, std::uint64_t commit_ts)
+    auto apply_at(std::span<const std::byte> command, std::uint64_t commit_ts)
         -> std::vector<std::byte> {
         // A record from a newer format halts the group rather than being
         // skipped (redis-general-data-types Requirement 14.4).
         require_redis_record_level(command);
+        if (is_redis_fenced_record(command)) {
+            // A stream's copy that committed late changes nothing
+            // (redis_stream_fence.hpp).
+            const auto fenced = decode_redis_fenced(command);
+            if (_format_level >= k_redis_fence_level && !_fences.admit(fenced._fence)) {
+                return redis_fenced_copy_result(fenced._inner);
+            }
+            return apply_at(fenced._inner, commit_ts);
+        }
         if (is_redis_kv_v3_record(command)) {
             auto reply = apply_v3(decode_redis_kv_v3_command(command), commit_ts);
             _max_commit_ts = std::max(_max_commit_ts, commit_ts);
@@ -360,6 +371,7 @@ public:
         _max_commit_ts = std::max(_max_commit_ts, max_ts);
         enable_format(head._format_level);
         advance_command_time(head._applied_time_ms);
+        _fences.merge(head._fences);
         recount();
         if (_apply_tap) {
             _apply_tap->on_reset(static_cast<std::uint64_t>(_last_applied_index));
@@ -480,6 +492,9 @@ public:
     struct state_header {
         std::uint16_t _format_level = 0;
         std::uint64_t _applied_time_ms = 0;
+        /// Written from level 6 (`k_redis_fence_level`) on, after the
+        /// applied time.
+        redis_stream_fences _fences;
     };
 
     template<typename It>
@@ -491,6 +506,9 @@ public:
             redis_kv_detail::put_bytes(out, k_state_marker);
             redis_kv_detail::put_u16(out, head._format_level);
             redis_kv_detail::put_u64(out, head._applied_time_ms);
+            if (head._format_level >= k_redis_fence_level) {
+                head._fences.encode(out);
+            }
         }
         redis_kv_detail::put_u64(out, max_ts);
         redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(count));
@@ -542,6 +560,9 @@ public:
             if (head._format_level > k_redis_format_level) {
                 throw redis_format_too_new(head._format_level);
             }
+            if (head._format_level >= k_redis_fence_level) {
+                head._fences = redis_stream_fences::decode(in);
+            }
         }
         max_ts = in.u64();
         auto count = in.u32();
@@ -588,8 +609,8 @@ private:
     static constexpr std::array<std::byte, 4> k_state_marker{std::byte{'K'}, std::byte{'M'},
                                                              std::byte{'V'}, std::byte{'3'}};
 
-    [[nodiscard]] auto header() const noexcept -> state_header {
-        return {_format_level, _applied_time_ms};
+    [[nodiscard]] auto header() const -> state_header {
+        return {_format_level, _applied_time_ms, _fences};
     }
 
     /// A format-0x03 record at `ts`: the gate and the refusal before it are
@@ -763,6 +784,7 @@ private:
     std::size_t _expiring{0};
     std::uint16_t _format_level{0};
     std::uint64_t _applied_time_ms{0};
+    redis_stream_fences _fences;
     LogIndex _last_applied_index{};
     std::shared_ptr<redis_apply_tap> _apply_tap;
 };

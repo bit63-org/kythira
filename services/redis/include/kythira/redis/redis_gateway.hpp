@@ -925,6 +925,13 @@ protected:
         /// `EXEC`, `DISCARD` and `UNWATCH` clear them.
         std::set<std::string> _watched;
         std::uint64_t _watch_ts{0};
+        /// Set by inbound replication for the command it is applying: the
+        /// stream and the command's place in it. `submit` wraps each
+        /// proposal in a fence there (redis_stream_fence.hpp), numbering a
+        /// command's proposals in `_stream_fence_part`, so a copy that
+        /// commits after a retry changes nothing.
+        std::optional<redis_stream_fence> _stream_fence;
+        std::uint32_t _stream_fence_part{0};
         /// The roles of the node on the other end of an internal session:
         /// from its layer identity (mutual TLS), or implied by the
         /// internal secret. Unset on a client session.

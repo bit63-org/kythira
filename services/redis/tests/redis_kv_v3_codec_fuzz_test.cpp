@@ -17,7 +17,10 @@
 ///   the mutated buffer, so the decoder accepts only canonical bytes;
 /// - the 0x01/0x02 decoder refuses every 0x03 record and the 0x03 decoder
 ///   every 0x01/0x02 record;
-/// - `redis_kv_command_key` and `peek_redis_kv_opcode` never throw.
+/// - `redis_kv_command_key` and `peek_redis_kv_opcode` never throw;
+/// - a fenced record (format `0x06`, redis_stream_fence.hpp) and a group's
+///   fence table either decode to what re-encodes as the same bytes or are
+///   refused, under the same mutations.
 ///
 /// The seed is fixed so a failure reproduces; KYTHIRA_FUZZ_SEED overrides it
 /// and KYTHIRA_FUZZ_ITERATIONS scales the run.
@@ -26,6 +29,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <kythira/redis/redis_kv_commands.hpp>
+#include <kythira/redis/redis_stream_fence.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -260,4 +264,55 @@ BOOST_AUTO_TEST_CASE(reserved_and_unknown_fields_are_refused, *boost::unit_test:
     BOOST_CHECK_THROW((void)decode_redis_kv_v3_command(bytes), redis_kv_codec_error);
     exec._policy = 0x80;
     BOOST_CHECK_THROW((void)encode_redis_kv_command(exec), redis_kv_codec_error);
+}
+
+BOOST_AUTO_TEST_CASE(fences_are_refused_or_canonical, *boost::unit_test::timeout(300)) {
+    generator g(k_seed + 5);
+    std::uint64_t refused = 0;
+    std::uint64_t accepted = 0;
+    for (std::uint64_t i = 0; i < k_iterations; ++i) {
+        const auto inner = encode_redis_kv_command(g.record());
+        auto name = g.string(40);
+        if (name.empty()) {
+            name = "s";
+        }
+        auto bytes = encode_redis_fenced(redis_stream_fence{name, g.below(1U << 30U)}, inner);
+        const auto rounds = 1 + g.below(3);
+        for (std::uint64_t r = 0; r < rounds; ++r) {
+            bytes = g.mutate(std::move(bytes));
+        }
+        if (g.below(2) == 0 && !bytes.empty()) {
+            bytes[0] = std::byte{redis_kv_format_version_6};
+        }
+        (void)redis_kv_command_key(bytes);  // must not throw
+        (void)peek_redis_kv_opcode(bytes);
+        try {
+            const auto f = decode_redis_fenced(bytes);
+            ++accepted;
+            BOOST_REQUIRE_MESSAGE(
+                encode_redis_fenced(f._fence, f._inner) == bytes,
+                "a non-canonical fence decoded, seed " << k_seed << " iteration " << i);
+        } catch (const redis_kv_codec_error&) {
+            ++refused;
+        }
+
+        redis_stream_fences table;
+        const auto streams = g.below(4);
+        for (std::uint64_t n = 0; n < streams; ++n) {
+            (void)table.admit({"s" + std::to_string(g.below(8)), g.below(100)});
+        }
+        std::vector<std::byte> t;
+        table.encode(t);
+        t = g.mutate(std::move(t));
+        try {
+            redis_kv_detail::reader in(t);
+            const auto back = redis_stream_fences::decode(in);
+            std::vector<std::byte> again;
+            back.encode(again);
+            BOOST_REQUIRE(std::equal(again.begin(), again.end(), t.begin()));
+        } catch (const redis_kv_codec_error&) {
+        }
+    }
+    BOOST_CHECK_GT(refused, 0U);
+    BOOST_CHECK_GT(accepted, 0U);
 }
