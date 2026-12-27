@@ -8,6 +8,7 @@ metal node (metal-host-lifecycle task 15a-2).
     lifecycle_boot_check.py --node METAL_NODE --cli KYTHIRA_METAL
         --kernel BZIMAGE --init KYTHIRA_METAL_IMAGE
         --uki-build UKI_BUILD_SH --ipxe-build IPXE_BUILD_SH [--ipxe-src DIR]
+        [--service KHOLD_NODE --provider KYTHIRA_METAL_TPM_SO [--mkfs MKE2FS]]
 
 One `metal_node` runs every layer (gateway, front end, data, boot) with
 TLS, a host CA and a workflow pass every 200 ms. Its boot surface listens
@@ -32,6 +33,14 @@ confirming each task.
    clears the TPM and reports, and the host is `retired` with its wipe
    report. QEMU's NVMe has no Sanitize, so that drive is listed for
    destruction, as it would be on real hardware without the command.
+
+With `--service` (task 7b-2b) the khold role image is the Kythira host
+image instead: a second UKI that runs that `khold_node` with the TPM key
+provider. Once the host is in service the harness also checks that the
+image formatted and mounted the blank NVMe drive and started the node,
+and that the node answers TLS on its hold port (forwarded by QEMU) with
+the certificate the data layer issued to this host, chained to the host
+CA, its handshake signed in the TPM.
 
 Exits 77 (skipped) when a tool is missing.
 """
@@ -163,9 +172,11 @@ class Machine:
     """One VM whose TPM state, firmware variables and drives outlive its
     boots, powered as an operator would."""
 
-    def __init__(self, d, ipxe_dir, vars_fd):
+    def __init__(self, d, ipxe_dir, vars_fd, forwards=()):
         self.d = d
         self.ipxe_dir = ipxe_dir
+        # (host port, guest port) pairs QEMU's user network forwards.
+        self.forwards = list(forwards)
         self.vars = os.path.join(d, "vars-machine.fd")
         shutil.copyfile(vars_fd, self.vars)
         self.tpm_dir = os.path.join(d, "tpm")
@@ -220,7 +231,8 @@ class Machine:
             "-chardev", f"socket,id=chrtpm,path={sock}",
             "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-crb,tpmdev=tpm0",
             "-smbios", f"type=1,serial={SERIAL}",
-            "-netdev", f"user,id=n0,tftp={self.ipxe_dir},bootfile=snponly.efi",
+            "-netdev", f"user,id=n0,tftp={self.ipxe_dir},bootfile=snponly.efi"
+            + "".join(f",hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in self.forwards),
             "-device",
             f"virtio-net-pci,netdev=n0,mac={MAC},romfile=,bootindex=1,speed=25000,duplex=full",
             "-drive", f"file={os.path.join(self.d, 'nvme.img')},format=raw,if=none,id=nvme",
@@ -332,6 +344,46 @@ def operate(node, machine, host_id, want, seconds):
     raise RuntimeError(f"host {host_id} did not reach {want}: last {last}")
 
 
+def check_host_image_node(machine, host_id, port, d, host_ca, host_ca_key):
+    """The host image's half (task 7b-2b): its drive made ready, its node
+    started, and the node's TLS answered with this host's certificate.
+    Returns why not, or None."""
+    end = time.time() + 180
+    for want in ("formatted and mounted at /var/lib/kythira/drive0",
+                 "starting /usr/libexec/kythira/service"):
+        while want not in machine.console() and time.time() < end:
+            time.sleep(1)
+        if want not in machine.console():
+            return f"the host image never said {want!r}"
+    # A client of the hosts' own CA: the node checks peers against it.
+    client_crt, client_key = leaf(d, "hold-client", host_ca, host_ca_key, "IP:127.0.0.1")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.load_verify_locations(host_ca)
+    ctx.load_cert_chain(client_crt, client_key)
+    last = ""
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with ctx.wrap_socket(raw) as tls:
+                    cert = tls.getpeercert()
+                    version = tls.version()
+            subject = dict(x[0] for x in cert["subject"])
+            want_cn = f"kythira-metal-host-{host_id}"
+            if subject.get("commonName") != want_cn:
+                return f"the node presented {subject}, not {want_cn}"
+            sans = [v for k, v in cert.get("subjectAltName", ()) if k == "URI"]
+            if f"urn:kythira:metal:host:{host_id}" not in sans:
+                return f"the node's certificate names {sans}"
+            say(f"khold_node in the host image answered {version} as {want_cn}, "
+                f"verified against the host CA ({sans})")
+            return None
+        except (OSError, ssl.SSLError) as e:
+            last = str(e)
+            time.sleep(2)
+    return f"the host image's node never answered TLS on its hold port: {last}"
+
+
 def fail(why, machine=None, node=None):
     print(f"FAIL: {why}")
     if machine is not None:
@@ -351,8 +403,14 @@ def main():
     ap.add_argument("--uki-build", required=True)
     ap.add_argument("--ipxe-build", required=True)
     ap.add_argument("--ipxe-src", default=os.environ.get("KYTHIRA_METAL_IPXE_SRC", ""))
+    ap.add_argument("--service", default="",
+                    help="a khold_node: the role image becomes the host image running it")
+    ap.add_argument("--provider", default="", help="kythira-metal-tpm.so, with --service")
+    ap.add_argument("--mkfs", default="/usr/sbin/mke2fs")
     ap.add_argument("--timeout", type=int, default=1800)
     a = ap.parse_args()
+    if bool(a.service) != bool(a.provider):
+        ap.error("--service and --provider go together")
     for tool in ("qemu-system-x86_64", "swtpm", "virt-fw-vars", "ukify", "sbsign",
                  "openssl", "make", "gcc", "git", "zstd"):
         if shutil.which(tool) is None:
@@ -360,7 +418,8 @@ def main():
     for f in (OVMF_CODE, OVMF_VARS, "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"):
         if not os.path.exists(f):
             skip(f"{f} not found")
-    for f in (a.kernel, a.init, a.node, a.cli):
+    for f in (a.kernel, a.init, a.node, a.cli, *([a.service, a.provider, a.mkfs]
+                                                   if a.service else [])):
         if not os.path.exists(f):
             skip(f"{f} not built")
 
@@ -388,15 +447,44 @@ def main():
         if a.ipxe_src:
             cmd += ["--src", a.ipxe_src]
         run(cmd)
-        with open(os.path.join(uki_dir, "discovery.efi"), "rb") as f:
-            image = f.read()
-        digest = hashlib.sha256(image).hexdigest()
-        with open(os.path.join(uki_dir, "pcr11")) as f:
-            pcr11 = f.read().strip()
         images = os.path.join(d, "images")
         os.makedirs(images)
-        with open(os.path.join(images, f"{digest}.efi"), "wb") as f:
-            f.write(image)
+
+        def stage(out, name):
+            with open(os.path.join(out, f"{name}.efi"), "rb") as f:
+                image = f.read()
+            digest = hashlib.sha256(image).hexdigest()
+            with open(os.path.join(out, "pcr11")) as f:
+                pcr11 = f.read().strip()
+            with open(os.path.join(images, f"{digest}.efi"), "wb") as f:
+                f.write(image)
+            return digest, pcr11
+
+        digest, pcr11 = stage(uki_dir, "discovery")
+        role_digest, role_pcr11 = digest, pcr11
+        hold_port = 0
+        if a.service:
+            # The host image: khold_node with a controller key no layout
+            # will ever be signed by (the node starts and serves, and
+            # takes no volume), listening on IPv4.
+            ed_key = os.path.join(d, "controller.key")
+            run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", ed_key])
+            der = subprocess.run(["openssl", "pkey", "-in", ed_key, "-pubout", "-outform", "DER"],
+                                 check=True, capture_output=True).stdout
+            controller = der[-32:].hex()
+            service_env = os.path.join(d, "service.env")
+            with open(service_env, "w") as f:
+                f.write("# khold_node in the lifecycle check's host image\n"
+                        f"KYTHIRA_KHOLD_CONTROLLER_KEYS=1:{controller}\n"
+                        "KYTHIRA_KHOLD_BIND=0.0.0.0\n"
+                        "KYTHIRA_LOG_LEVEL=info\n")
+            host_dir = os.path.join(d, "uki-host")
+            run([a.uki_build, "--image", "host", "--init", a.init, "--kernel", a.kernel,
+                 "--ca", ca, "--key", keys["db"][0], "--cert", keys["db"][1],
+                 "--service", a.service, "--provider", a.provider, "--mkfs", a.mkfs,
+                 "--service-env", service_env, "--out", host_dir])
+            role_digest, role_pcr11 = stage(host_dir, "host")
+            hold_port = free_port()
         keys_file = os.path.join(d, "keys")
         with open(keys_file, "w") as f:
             f.write(f"{ACCESS_KEY} {SECRET} 111122223333 lifecycle admin\n")
@@ -437,10 +525,11 @@ def main():
                                     "CertificateFingerprint": key_fingerprint(node_crt),
                                     "Address": f"{HOST_IP}:{boot_port}"})
         node.call("put-image", {"Name": "khold-1", "Role": "khold", "S3Bucket": "images",
-                                "S3Key": "khold-1.efi", "Digest": digest, "Pcr11": pcr11})
+                                "S3Key": "khold-1.efi", "Digest": role_digest,
+                                "Pcr11": role_pcr11})
 
         # 1. Unknown: the discovery image reports it.
-        machine = Machine(d, ipxe_dir, vars_fd)
+        machine = Machine(d, ipxe_dir, vars_fd, [(hold_port, 7460)] if hold_port else [])
         machine.power_on()
         if not machine.wait_off(a.timeout // 4):
             return fail("the discovery boot did not power off", machine, node)
@@ -476,7 +565,12 @@ def main():
         if not any(c == "join" for c, _ in link.calls):
             return fail(f"khold was never asked to join the host: {link.calls}", machine, node)
         say(f"host {host_id} in service after {len(tasks)} power tasks; checks {checks}")
-        machine.wait_off(120)
+        if a.service:
+            why = check_host_image_node(machine, host_id, hold_port, d, host_ca, host_ca_key)
+            if why:
+                return fail(why, machine, node)
+        else:
+            machine.wait_off(120)
 
         # 3. Deprovisioned: drained, wiped, retired.
         node.call("deprovision-host", {"HostId": host_id})

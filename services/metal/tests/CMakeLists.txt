@@ -315,6 +315,13 @@ else()
     message(STATUS "metal_host_tpm_swtpm off (swtpm not found)")
 endif()
 
+# Task 7b-2b, Requirements 4.4, 7.3 and 7.4: the host image's data drives
+# (ordered by serial, formatted only when blank, a file system that will
+# not mount never formatted again) and its service's settings.
+kythira_metal_test(metal_image_drives_test metal_image_drives_test.cpp)
+set_tests_properties(metal_image_drives_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+
 # Task 7b-2a, Requirements 4.4 and 6.1: the TPM key provider. The key
 # file and configuration codecs always; the swtpm suite loads the module
 # into a library context pointed at swtpm and runs the certificate check,

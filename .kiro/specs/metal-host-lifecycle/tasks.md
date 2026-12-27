@@ -298,7 +298,7 @@ is one PR unless noted.
     (NVMe health log, SATA SMART status), IOMMU groups, links, Secure
     Boot, topology; signed in the TPM and posted, its step learned from
     the data layer's 409 (`image_checks.hpp`, `metal_image_checks_test`)
-  - [ ] 7b-2. The host image build (a node binary in the UKI, its data
+  - [x] 7b-2. The host image build (a node binary in the UKI, its data
     drives, TLS from the TPM-held key) and a QEMU boot that enrolls
     - [x] 7b-2a. TLS from the TPM-held key: `kythira-metal-tpm.so`, an
       OpenSSL provider that decodes a `KYTHIRA METAL TPM KEY` file (the
@@ -309,9 +309,13 @@ is one PR unless noted.
       `OPENSSL_CONF` and `KYTHIRA_NODE_TLS_*` (`tpm_key_provider.hpp`,
       `metal_tpm_provider_test`, mTLS handshakes against swtpm in
       `metal_tpm_provider_swtpm`)
-    - [ ] 7b-2b. The host image build with a node binary and the provider
+    - [x] 7b-2b. The host image build with a node binary and the provider
       staged, its data drives formatted and mounted by the init, and a
       QEMU boot whose node serves TLS with the enrolled certificate
+      (`images/uki/build.sh --image host`, `image_data_drives.hpp`,
+      `metal_image_drives_test`; `lifecycle_boot_check.py --service`
+      runs khold_node in the host image in the Metal Module's
+      `lifecycle` job)
   - [ ] 7c. The `service_vm` build of the same content, its PCR 13
     recorded per image
 
