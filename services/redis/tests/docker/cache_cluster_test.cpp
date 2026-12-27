@@ -484,27 +484,38 @@ os::CmdResult in_container(const char* name, const std::string& script) {
 /// bytes under the node's data directory. The chunk is found by size, so
 /// the caller picks a size no other chunk has. Returns the file's path.
 ///
-/// Only a chunk at its final name counts. A chunk applied with deferred
-/// durability sits in `chunks/tmp/` until the store's syncer has fsynced it,
-/// and is then hard-linked to `chunks/ab/cd/<sha>` and the temporary name
-/// unlinked (include/raft/chunk_store.hpp). A `find` over the whole tree
-/// that walks while the syncer moves the chunk sees it at neither name, or
-/// at both, so the search skips `chunks/tmp/`, wants exactly one match, and
-/// is retried until the syncer has linked the chunk. The byte is flipped
-/// only once exactly one file matched, so a retry never flips it twice.
+/// The chunk may be at either of two names. One applied with deferred
+/// durability sits in `chunks/tmp/` until the store's syncer has fsynced
+/// it, and is then hard-linked to `chunks/ab/cd/<sha>` and the temporary
+/// name unlinked (include/raft/chunk_store.hpp). While it is staged the
+/// store reads and verifies it at the temporary name, so a byte flipped
+/// there is a corrupt chunk exactly as one flipped at the final name is,
+/// and the link keeps the same inode. So the search covers the whole
+/// `chunks/` tree and counts inodes, not paths: a `find` that walks while
+/// the syncer moves the chunk can list it under both names (one inode) or
+/// under neither (retried). The file is then held open, so the syncer's
+/// unlink of the temporary name cannot leave the flip writing to nothing;
+/// a name gone before the open fails the attempt, which is retried. The
+/// byte is flipped only once exactly one inode matched and the file is
+/// open, so a retry never flips it twice.
+///
+/// Waiting for the final name instead (#1301) was not enough on the bit63
+/// runners: the case before restarts every node, the nodes replay their
+/// logs, and the syncer had not linked this chunk 20 s after the node
+/// served it.
 std::string flip_chunk_byte(const char* name, std::size_t size, std::size_t offset) {
-    const auto script =
-        "set -e; d=\"${KYTHIRA_CACHE_DATA_DIR:-/data}/chunks\"; "
-        "f=$(find \"$d\" -path \"$d/tmp\" -prune -o -type f -size " +
-        std::to_string(size) +
-        "c -print); [ -n \"$f\" ]; [ \"$(printf '%s\\n' \"$f\" | wc -l)\" -eq 1 ]; "
-        "chmod u+w \"$f\"; "
-        "b=$(od -An -tu1 -j" +
-        std::to_string(offset) +
-        " -N1 \"$f\"); "
-        "printf \"$(printf '\\\\%03o' $(( (b + 1) % 256 )))\" | "
-        "dd of=\"$f\" bs=1 seek=" +
-        std::to_string(offset) + " conv=notrunc 2>/dev/null; echo \"$f\"";
+    const auto size_c = std::to_string(size) + "c";
+    const auto data = std::string("d=\"${KYTHIRA_CACHE_DATA_DIR:-/data}/chunks\"; ");
+    const auto script = "set -e; " + data + "m=$(find \"$d\" -type f -size " + size_c +
+                        " -printf '%i %p\\n' | sort -n -u -k1,1); "
+                        "[ -n \"$m\" ]; [ \"$(printf '%s\\n' \"$m\" | wc -l)\" -eq 1 ]; "
+                        "f=\"${m#* }\"; exec 4<\"$f\"; chmod u+w /dev/fd/4; "
+                        "b=$(od -An -tu1 -j" +
+                        std::to_string(offset) +
+                        " -N1 /dev/fd/4); "
+                        "printf \"$(printf '\\\\%03o' $(( (b + 1) % 256 )))\" | "
+                        "dd of=/dev/fd/4 bs=1 seek=" +
+                        std::to_string(offset) + " conv=notrunc 2>/dev/null; echo \"$f\"";
     os::CmdResult r;
     const bool found = eventually([&] {
         r = in_container(name, script);
@@ -512,7 +523,15 @@ std::string flip_chunk_byte(const char* name, std::size_t size, std::size_t offs
     });
     BOOST_TEST_MESSAGE("flip " << size << "-byte chunk on " << name << ": exit " << r.code << " "
                                << r.out);
-    BOOST_REQUIRE_MESSAGE(found, "no " << size << "-byte chunk at its final name on " << name);
+    if (!found) {
+        // What the node holds of that size, under any name, and how many
+        // chunks are still staged: tells a slow syncer from a missing chunk.
+        const auto seen = in_container(
+            name, data + "find \"$d\" -type f -size " + size_c +
+                      " -printf '%i %p\\n'; echo staged: $(find \"$d/tmp\" -type f | wc -l)");
+        BOOST_TEST_MESSAGE("files of " << size << " bytes on " << name << ":\n" << seen.out);
+    }
+    BOOST_REQUIRE_MESSAGE(found, "no " << size << "-byte chunk on " << name);
     return r.out;
 }
 
@@ -913,11 +932,20 @@ BOOST_AUTO_TEST_CASE(a_flipped_chunk_byte_is_a_miss_or_an_abort_then_repaired,
     const auto b_key = "vcpkg/flip/" + salt + "/b.zip";
     BOOST_REQUIRE_EQUAL(http_call(k_http_ports[0], "PUT", "/" + a_key, a).status, 201);
     BOOST_REQUIRE_EQUAL(http_call(k_http_ports[0], "PUT", "/" + b_key, b).status, 201);
-    // The node has both, whole, before the fault.
-    BOOST_REQUIRE(eventually([&] {
-        return http_call(k_http_ports[node], "GET", "/" + a_key, {}, "ci-pr").body == a &&
-               http_call(k_http_ports[node], "GET", "/" + b_key, {}, "ci-pr").body == b;
-    }));
+    // The node has both, whole, before the fault, and serves them itself.
+    // A follower whose copy is not complete yet relays the GET to the
+    // leader, which would pass the body check without a chunk here to flip;
+    // so neither GET may be forwarded. The nodes restarted in the case
+    // before and can still be replaying their logs.
+    BOOST_REQUIRE(eventually(
+        [&] {
+            const auto forwards = http_metric(node, "forwards");
+            return forwards >= 0 &&
+                   http_call(k_http_ports[node], "GET", "/" + a_key, {}, "ci-pr").body == a &&
+                   http_call(k_http_ports[node], "GET", "/" + b_key, {}, "ci-pr").body == b &&
+                   http_metric(node, "forwards") == forwards;
+        },
+        120s));
 
     const auto failures_before = node_info(node, "cache_hash_failures");
     const auto aborted_before = http_metric(node, "aborted_gets");
