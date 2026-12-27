@@ -11,7 +11,8 @@
 /// A binary's format level is the newest log and snapshot format it reads:
 /// level 2 is records `0x01`-`0x07`, level 3 adds the format-`0x03` records
 /// (`exec`, `range_delete`, `format_gate`, `remove_members`), level 4 the
-/// catalog group and level 5 the format-`0x05` `script` record. A group writes
+/// catalog group, level 5 the format-`0x05` `script` record and level 6 the
+/// format-`0x06` stream fence (redis_stream_fence.hpp). A group writes
 /// the newer formats only after a `format_gate{level}` entry has applied on
 /// it, and `KYTHIRA.FORMAT UPGRADE` proposes that gate only once every node
 /// reports a level at least as high, so no replica is ever handed an entry it
@@ -55,18 +56,27 @@ inline constexpr bool k_redis_has_scripting = true;
 inline constexpr bool k_redis_has_scripting = false;
 #endif
 
+/// The level a stream fence needs (redis-migration-tooling: inbound
+/// replication applies each command of the primary's stream once, however
+/// often a retry proposes it).
+inline constexpr std::uint16_t k_redis_fence_level = 6;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
-/// it, and a script record reaching it halts the group as too new.
-inline constexpr std::uint16_t k_redis_format_level = k_redis_has_scripting ? 5 : 4;
+/// it, and a script record reaching it halts the group as too new. Level 6
+/// adds the stream fence. Levels are one line, so a build without Lua stops
+/// at 4 for it too, and its inbound replication goes unfenced.
+inline constexpr std::uint16_t k_redis_format_level =
+    k_redis_has_scripting ? k_redis_fence_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
 /// A record's version byte is the level it needs. Level 4 (the catalog
 /// group) added no data record, so no record carries version byte 4; one
 /// that did fails to decode.
-inline constexpr std::uint16_t k_redis_newest_record_version = k_redis_has_scripting ? 5 : 3;
+inline constexpr std::uint16_t k_redis_newest_record_version =
+    k_redis_has_scripting ? k_redis_fence_level : 3;
 
 /// The level the format-`0x03` records and the typed-value commands need.
 inline constexpr std::uint16_t k_redis_typed_values_level = 3;

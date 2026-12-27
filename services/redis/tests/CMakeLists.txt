@@ -67,6 +67,10 @@ kythira_redis_test(redis_change_feed_unit_test redis_change_feed_unit_test.cpp)
 target_link_libraries(redis_change_feed_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 2: the format gate in every store.
 kythira_redis_test(redis_format_gate_unit_test redis_format_gate_unit_test.cpp)
+# redis-migration-tooling: stream fences, so inbound replication applies
+# each command once in every store.
+kythira_redis_test(redis_stream_fence_unit_test redis_stream_fence_unit_test.cpp)
+target_link_libraries(redis_stream_fence_unit_test PRIVATE OpenSSL::Crypto)
 # redis-general-data-types task 3: the typed reply tree and its codec.
 kythira_redis_test(redis_reply_test redis_reply_test.cpp)
 kythira_redis_test(redis_float128_test redis_float128_test.cpp)

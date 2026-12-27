@@ -39,6 +39,7 @@
 #include <kythira/redis/redis_set_exec.hpp>
 #include <kythira/redis/redis_typed_read.hpp>
 #include <kythira/redis/redis_kv_commands.hpp>
+#include <kythira/redis/redis_stream_fence.hpp>
 #include <kythira/redis/redis_multi_key_exec.hpp>
 #include <kythira/redis/redis_string_exec.hpp>
 #include <kythira/redis/redis_string_read.hpp>
@@ -247,10 +248,18 @@ public:
     }
 
 private:
-    auto apply_entry(const std::vector<std::byte>& command, LogIndex index)
-        -> std::vector<std::byte> {
+    auto apply_entry(std::span<const std::byte> command, LogIndex index) -> std::vector<std::byte> {
         _last_applied_index = index;
         require_redis_record_level(command);
+        if (is_redis_fenced_record(command)) {
+            // A stream's copy that committed late changes nothing
+            // (redis_stream_fence.hpp).
+            const auto fenced = decode_redis_fenced(command);
+            if (_format_level >= k_redis_fence_level && !_fences.admit(fenced._fence)) {
+                return redis_fenced_copy_result(fenced._inner);
+            }
+            return apply_entry(fenced._inner, index);
+        }
         if (is_redis_kv_v3_record(command)) {
             const auto record = decode_redis_kv_v3_command(command);
             if (auto status = apply_redis_v3_common(*this, record)) {
@@ -301,6 +310,7 @@ public:
         const auto head = deserialize_store(snapshot_data, incoming, bytes);
         _format_level = head._format_level;
         _applied_time_ms = head._applied_time_ms;
+        _fences = head._fences;
         _store = std::move(incoming);
         _bytes = bytes;
         _expiring = 0;
@@ -475,6 +485,7 @@ public:
         const auto head = deserialize_store(other_state, incoming, bytes);
         enable_format(head._format_level);
         advance_command_time(head._applied_time_ms);
+        _fences.merge(head._fences);
         for (auto& [key, entry] : incoming) {
             insert_or_replace(key, std::move(entry));
         }
@@ -575,6 +586,9 @@ public:
     struct state_header {
         std::uint16_t _format_level = 0;
         std::uint64_t _applied_time_ms = 0;
+        /// Written from level 6 (`k_redis_fence_level`) on, after the
+        /// applied time.
+        redis_stream_fences _fences;
     };
 
     template<typename It>
@@ -585,6 +599,9 @@ public:
             redis_kv_detail::put_bytes(out, k_state_marker);
             redis_kv_detail::put_u16(out, head._format_level);
             redis_kv_detail::put_u64(out, head._applied_time_ms);
+            if (head._format_level >= k_redis_fence_level) {
+                head._fences.encode(out);
+            }
         }
         // Strings first, in the earlier layout; collections after them in a
         // section of their own, so a blob without one reads as before.
@@ -644,6 +661,9 @@ public:
             }
             if (head._format_level > k_redis_format_level) {
                 throw redis_format_too_new(head._format_level);
+            }
+            if (head._format_level >= k_redis_fence_level) {
+                head._fences = redis_stream_fences::decode(in);
             }
         }
         auto count = in.u32();
@@ -790,8 +810,8 @@ private:
         return true;
     }
 
-    [[nodiscard]] auto header() const noexcept -> state_header {
-        return {_format_level, _applied_time_ms};
+    [[nodiscard]] auto header() const -> state_header {
+        return {_format_level, _applied_time_ms, _fences};
     }
 
     store_type _store;
@@ -801,6 +821,7 @@ private:
     std::shared_ptr<redis_apply_tap> _apply_tap;
     std::uint16_t _format_level = 0;
     std::uint64_t _applied_time_ms = 0;
+    redis_stream_fences _fences;
 };
 
 static_assert(state_machine<redis_kv_state_machine<std::uint64_t>, std::uint64_t>,

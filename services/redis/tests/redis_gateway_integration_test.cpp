@@ -3869,6 +3869,58 @@ BOOST_AUTO_TEST_CASE(replicate_in_keeps_a_write_the_cluster_cannot_take_yet,
     BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
 }
 
+// A proposal that timed out may still commit: with every Raft link cut,
+// each of the worker's attempts at one RPUSH stays in the leader's log and
+// all of them commit once the cluster heals, and the primary sends the
+// command again after the resync. At level 6 the stream fence lets one of
+// them apply (redis_stream_fence.hpp).
+BOOST_AUTO_TEST_CASE(replicate_in_applies_a_retried_write_once, *boost::unit_test::timeout(240)) {
+    if constexpr (gateway_type::k_node_format_level < kythira::k_redis_fence_level ||
+                  gateway_type::k_string_only_store) {
+        return;
+    }
+    redis_gateway_config cfg;
+    auto c = typed_cluster(cfg);
+    const auto node = c->leader_of(k_sccache_group);
+    resp_client r(c->port(node));
+    BOOST_REQUIRE_EQUAL(r.auth("ops", "ops-secret"), "+OK\r\n");
+    // This cluster has no catalog group, which UPGRADE founds from level 4
+    // on, so the peers' gate hop raises the key's group alone.
+    resp_client peer(c->port(node));
+    BOOST_REQUIRE_EQUAL(peer.auth("kythira-internal", "internal-secret"), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(peer.call({"KYTHIRA.FORMAT", "GATE",
+                                   std::to_string(kythira::k_redis_fence_level), "rep:once"}),
+                        "+OK\r\n");
+    fake_primary p;
+    BOOST_REQUIRE_EQUAL(r.call({"REPLICAOF", "127.0.0.1", std::to_string(p.port())}), "+OK\r\n");
+    BOOST_REQUIRE(p.accept() == (std::vector<std::string>{"PSYNC", "?", "-1"}));
+    std::ifstream in(std::string(KYTHIRA_REDIS_RDB_GOLDEN_DIR) + "/redis-8.4.rdb",
+                     std::ios::binary);
+    const std::string rdb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string replid = "2a3b4c5d6e7f80912a3b4c5d6e7f80912a3b4c5d";
+    p.send("+FULLRESYNC " + replid + " 100\r\n\n$" + std::to_string(rdb.size()) + "\r\n" + rdb);
+    BOOST_REQUIRE_EQUAL(p.wait_ack(100), 100);
+    const auto write = resp_client::encode({"RPUSH", "rep:once", "x"});
+    const auto after = 100 + static_cast<std::int64_t>(write.size());
+    c->partition_all();
+    p.send(write);
+    // The worker gives up and drops the link (it acknowledges nothing past
+    // the write meanwhile).
+    try {
+        for (;;) {
+            (void)p.read_command();
+        }
+    } catch (const boost::system::system_error&) {
+    }
+    c->heal_partitions();
+    BOOST_REQUIRE(c->await_all_leaders(std::chrono::seconds{30}));
+    BOOST_CHECK(p.accept() == (std::vector<std::string>{"PSYNC", replid, "101"}));
+    p.send("+CONTINUE\r\n" + write);
+    BOOST_CHECK_EQUAL(p.wait_ack(after), after);
+    BOOST_CHECK_EQUAL(r.call({"LLEN", "rep:once"}), ":1\r\n");
+    BOOST_CHECK_EQUAL(r.call({"REPLICAOF", "NO", "ONE"}), "+OK\r\n");
+}
+
 namespace {
 /// A redis-server (or valkey-server) that KYTHIRA_REDIS_SERVER names, on a
 /// free port without persistence, in a directory of its own (a replica

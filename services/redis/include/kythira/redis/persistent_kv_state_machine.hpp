@@ -369,6 +369,9 @@ struct meta_record {
     std::uint64_t level = 0;
     /// The largest command time a format-0x03 entry has applied at.
     std::uint64_t applied_time = 0;
+    /// The group's stream positions (redis_stream_fence.hpp), written after
+    /// `applied_time` from level 6 on.
+    redis_stream_fences fences;
 
     static constexpr std::size_t k_encoded_size = 32;
     static constexpr std::size_t k_encoded_size_v3 = 48;
@@ -386,20 +389,47 @@ struct meta_record {
             put_u64(out, level);
             put_u64(out, applied_time);
         }
+        if (level >= k_redis_fence_level) {
+            std::vector<std::byte> f;
+            fences.encode(f);
+            out.append(reinterpret_cast<const char*>(f.data()), f.size());
+        }
         return out;
     }
 
     [[nodiscard]] static auto decode(std::string_view in) -> meta_record {
-        if (in.size() != k_encoded_size && in.size() != k_encoded_size_v3) {
+        // 32 bytes before any gate, 48 after one, and longer from level 6,
+        // which adds the stream fences.
+        if (in.size() != k_encoded_size && in.size() < k_encoded_size_v3) {
             throw persistent_storage_error(
                 "persistent_kv_state_machine: meta record has the wrong size");
         }
         meta_record m{get_u64(in, 0), get_u64(in, 8), get_u64(in, 16), get_u64(in, 24)};
-        if (in.size() == k_encoded_size_v3) {
+        if (in.size() >= k_encoded_size_v3) {
             m.level = get_u64(in, 32);
             m.applied_time = get_u64(in, 40);
             if (m.level > k_redis_format_level) {
                 throw redis_format_too_new(static_cast<std::uint16_t>(m.level));
+            }
+            if ((m.level >= k_redis_fence_level) != (in.size() > k_encoded_size_v3)) {
+                throw persistent_storage_error(
+                    "persistent_kv_state_machine: meta record has the wrong size");
+            }
+            if (m.level >= k_redis_fence_level) {
+                const auto rest = in.substr(k_encoded_size_v3);
+                redis_kv_detail::reader r(
+                    std::as_bytes(std::span<const char>(rest.data(), rest.size())));
+                try {
+                    m.fences = redis_stream_fences::decode(r);
+                } catch (const redis_kv_codec_error& e) {
+                    throw persistent_storage_error(
+                        std::string("persistent_kv_state_machine: meta record fences: ") +
+                        e.what());
+                }
+                if (r.remaining() != 0) {
+                    throw persistent_storage_error(
+                        "persistent_kv_state_machine: meta record has the wrong size");
+                }
             }
         }
         return m;
@@ -489,10 +519,23 @@ public:
         _batch = &batch;
         try {
             std::vector<std::byte> reply;
-            if (is_redis_kv_v3_record(command)) {
-                reply = stage_v3(decode_redis_kv_v3_command(command));
+            std::span<const std::byte> record = command;
+            if (is_redis_fenced_record(record)) {
+                // A stream's copy that committed late changes nothing
+                // (redis_stream_fence.hpp). The staged meta record carries
+                // the fences, so a discarded stage forgets the admission.
+                const auto fenced = decode_redis_fenced(record);
+                if (_staged->level >= k_redis_fence_level &&
+                    !_staged->fences.admit(fenced._fence)) {
+                    _batch = nullptr;
+                    return redis_fenced_copy_result(fenced._inner);
+                }
+                record = fenced._inner;
+            }
+            if (is_redis_kv_v3_record(record)) {
+                reply = stage_v3(decode_redis_kv_v3_command(record));
             } else {
-                auto decoded = decode_redis_kv_command(command);
+                auto decoded = decode_redis_kv_command(record);
                 const bool changed = std::visit([&](auto& c) { return apply_one(c); }, decoded);
                 reply = {changed ? std::byte{1} : std::byte{0}};
             }
@@ -697,6 +740,7 @@ public:
         next.expiring += source.expiring;
         next.level = std::max(_meta.level, source.level);
         next.applied_time = std::max(_meta.applied_time, source.applied_time);
+        next.fences.merge(source.fences);
         write_batch batch;
         const bool mine_gated = _meta.level >= k_redis_typed_values_level;
         const bool source_gated = source.level >= k_redis_typed_values_level;
@@ -1483,6 +1527,9 @@ private:
         m.applied = from.applied;
         m.level = from.level;
         m.applied_time = from.applied_time;
+        // Every child keeps every stream's position: a copy that commits
+        // late in any of them is still a copy.
+        m.fences = from.fences;
     }
 
     /// Counts the keys, bytes and deadlines of a shard-key range.

@@ -82,6 +82,16 @@ keyspace). Phase A comes first; nothing in it waits for phase B.
     until the catalog backing of task 2 lands (then every gateway turns
     read-only and stops sweeping); credentials by reference (task 8);
     cluster-mode sources (one stream per primary).
+  - 2026-12-27: a command the cluster kept answering "retry" was skipped
+    and its write lost; the worker now drops the link and resumes before
+    it. A retry whose earlier attempt committed late applied the command
+    again (one `RPUSH` landed nine times after a partition healed);
+    format level 6 adds stream fences, so each group applies a fenced
+    command once (`redis_stream_fence.hpp`). Still unfenced: groups
+    below level 6, groups with no replica on the worker's node, and
+    `MULTI` blocks with transactions on. Follow-up (not built): apply the
+    stream pipelined per group, since one command at a time through Raft
+    falls behind a busy primary.
 
 - [x] 6. Change feed and outbound replication
   - Effects ring on data leaders (rebuilt on leader change), zero cost

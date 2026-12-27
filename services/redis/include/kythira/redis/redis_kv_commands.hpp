@@ -116,6 +116,9 @@ inline constexpr std::uint8_t redis_kv_format_version_2 = 0x02;
 inline constexpr std::uint8_t redis_kv_format_version_3 = 0x03;
 /// The version byte of a `script` record (format level 5).
 inline constexpr std::uint8_t redis_kv_format_version_5 = 0x05;
+/// The version byte of a fenced record (format level 6,
+/// redis_stream_fence.hpp).
+inline constexpr std::uint8_t redis_kv_format_version_6 = 0x06;
 
 /// A SHA-256, as the chunk store names chunks.
 using redis_kv_sha256 = std::array<std::byte, 32>;
@@ -421,6 +424,21 @@ private:
     std::span<const std::byte> _data;
     std::size_t _pos = 0;
 };
+
+/// The record inside a fenced record (redis_stream_fence.hpp), or `data`
+/// itself when it is not fenced: the fence names no keys of its own.
+///
+/// @throws redis_kv_codec_error for a truncated fence.
+inline auto skip_fence(std::span<const std::byte> data) -> std::span<const std::byte> {
+    if (data.empty() || static_cast<std::uint8_t>(data[0]) != redis_kv_format_version_6) {
+        return data;
+    }
+    reader in(data);
+    (void)in.u8();
+    (void)in.bytes(in.u32());
+    (void)in.u64();
+    return in.bytes(in.remaining());
+}
 
 inline auto put_header(std::vector<std::byte>& out, redis_kv_opcode op, std::string_view key)
     -> void {
@@ -936,9 +954,10 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
 /// leader builds from one shard, so any entry routes the same). Returns an
 /// empty string for a record it cannot read; `multi_raft`'s cross-shard
 /// admission then rejects the proposal instead of misrouting it.
-[[nodiscard]] inline auto redis_kv_command_key(std::span<const std::byte> data) -> std::string {
+[[nodiscard]] inline auto redis_kv_command_key(std::span<const std::byte> entry) -> std::string {
     using namespace redis_kv_detail;
     try {
+        const auto data = skip_fence(entry);
         reader in(data);
         const auto version = in.u8();
         if (version != redis_kv_format_version && version != redis_kv_format_version_2 &&
@@ -970,8 +989,9 @@ inline auto read_lp_strings(reader& in, const char* what) -> std::vector<std::st
 /// Satisfies `kythira::partitioner<std::string>` for `multi_raft_config::partitioner`.
 /// The range a `range_delete` record covers, `[lo, hi)` with an absent `hi`
 /// the end of the keyspace; nothing for any other record.
-[[nodiscard]] inline auto redis_range_delete_bounds(const std::vector<std::byte>& command)
+[[nodiscard]] inline auto redis_range_delete_bounds(std::span<const std::byte> entry)
     -> std::optional<std::pair<std::string, std::optional<std::string>>> {
+    const auto command = redis_kv_detail::skip_fence(entry);
     if (!is_redis_kv_v3_record(command) || command.size() < 2 ||
         static_cast<redis_kv_opcode>(command[1]) != redis_kv_opcode::range_delete) {
         return std::nullopt;
@@ -1013,8 +1033,14 @@ struct redis_kv_partitioner {
 
 /// Peek at the opcode without decoding the payload; used by the gateway's
 /// audit/trace logging so that an 8 MiB value is never copied for a log line.
-[[nodiscard]] inline auto peek_redis_kv_opcode(std::span<const std::byte> data)
+[[nodiscard]] inline auto peek_redis_kv_opcode(std::span<const std::byte> entry)
     -> std::optional<redis_kv_opcode> {
+    std::span<const std::byte> data;
+    try {
+        data = redis_kv_detail::skip_fence(entry);
+    } catch (const redis_kv_codec_error&) {
+        return std::nullopt;
+    }
     if (data.size() < 2) {
         return std::nullopt;
     }

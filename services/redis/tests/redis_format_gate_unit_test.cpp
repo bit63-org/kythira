@@ -66,15 +66,23 @@ BOOST_AUTO_TEST_CASE(record_levels_follow_the_version_byte) {
     } else {
         BOOST_CHECK_THROW(require_redis_record_level(script), redis_format_too_new);
     }
-    const std::vector<std::byte> future{std::byte{0x06}, std::byte{0x08}};
-    BOOST_CHECK_EQUAL(redis_record_level(future), 6U);
+    // The stream fence (level 6) stops at level 4 with the scripts.
+    const std::vector<std::byte> fence{std::byte{0x06}, std::byte{0x08}};
+    BOOST_CHECK_EQUAL(redis_record_level(fence), 6U);
+    if (k_redis_has_scripting) {
+        BOOST_CHECK_NO_THROW(require_redis_record_level(fence));
+    } else {
+        BOOST_CHECK_THROW(require_redis_record_level(fence), redis_format_too_new);
+    }
+    const std::vector<std::byte> future{std::byte{0x07}, std::byte{0x08}};
+    BOOST_CHECK_EQUAL(redis_record_level(future), 7U);
     BOOST_CHECK_NO_THROW(require_redis_record_level(gate(3)));
     BOOST_CHECK_THROW(require_redis_record_level(future), redis_format_too_new);
     try {
         require_redis_record_level(future);
     } catch (const redis_format_too_new& e) {
-        BOOST_CHECK_EQUAL(e.needed(), 6U);
-        BOOST_CHECK(std::string(e.what()).find("needs Redis format level 6") != std::string::npos);
+        BOOST_CHECK_EQUAL(e.needed(), 7U);
+        BOOST_CHECK(std::string(e.what()).find("needs Redis format level 7") != std::string::npos);
     }
 }
 
