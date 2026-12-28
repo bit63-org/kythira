@@ -155,6 +155,32 @@ struct service_host_view {
     /// The host certificate's serial, which a service VM's certificate
     /// names alongside (17.5).
     std::string certificate_serial;
+    /// What the host's enrollment proved, and whether the operator lets
+    /// `hosted_software` work run on it (task 21): a placement that
+    /// requires `trust: tpm` takes only `tpm` hosts (Requirement 6.9).
+    trust trust_level = trust::none;
+    bool allow_hosted_software = false;
+
+    /// Whether work may land here (Requirement 6.9): with `requires_tpm`
+    /// (an instance type, tenant or volume class asking `trust: tpm`) only
+    /// on a `tpm` host; without, also on a `hosted_tpm` host, and on a
+    /// `hosted_software` one only where the operator allowed it.
+    [[nodiscard]] auto eligible(bool requires_tpm) const -> bool {
+        switch (trust_level) {
+            case trust::tpm:
+                return true;
+            case trust::hosted_tpm:
+                return !requires_tpm;
+            case trust::hosted_software:
+                return !requires_tpm && allow_hosted_software;
+            case trust::window:
+                // A window host runs khold or S3 only (6.2), never tenants.
+                return !requires_tpm;
+            case trust::none:
+                return false;
+        }
+        return false;
+    }
 
     /// EC2 sees no tenant capacity on a host with service VMs unless it is
     /// mixed (Requirement 17.8).
@@ -175,7 +201,9 @@ struct service_host_view {
                         .power_domain = rack != nullptr ? rack->power_domain : std::string(),
                         .service_vms = {},
                         .mixed = h.layout.mixed,
-                        .certificate_serial = h.certificate_serial};
+                        .certificate_serial = h.certificate_serial,
+                        .trust_level = h.trust_level,
+                        .allow_hosted_software = h.allow_hosted_software};
     for (const auto& vm : h.layout.vms) {
         v.service_vms.push_back(vm.service);
     }
@@ -628,7 +656,9 @@ template<typename E, std::size_t N>
             {"PowerDomain", v.power_domain},
             {"ServiceVms", std::move(vms)},
             {"Mixed", v.mixed},
-            {"CertificateSerial", v.certificate_serial}};
+            {"CertificateSerial", v.certificate_serial},
+            {"Trust", to_string(v.trust_level)},
+            {"AllowHostedSoftware", v.allow_hosted_software}};
 }
 
 [[nodiscard]] inline auto read_host(detail::fields& in, service_host_view& out) -> std::string {
@@ -659,8 +689,24 @@ template<typename E, std::size_t N>
     }
     out.mixed = f.boolean("Mixed");
     out.certificate_serial = f.string("CertificateSerial");
+    // Task 21: absent from a request a node before it sent.
+    const auto trust_name = f.string("Trust", false);
+    out.allow_hosted_software = f.boolean("AllowHostedSoftware", false);
     if (auto e = f.finish(); !e.empty()) {
         return e;
+    }
+    if (!trust_name.empty()) {
+        bool known = false;
+        for (const auto t :
+             {trust::none, trust::tpm, trust::window, trust::hosted_tpm, trust::hosted_software}) {
+            if (trust_name == to_string(t)) {
+                out.trust_level = t;
+                known = true;
+            }
+        }
+        if (!known) {
+            return "Host.Trust is not a trust level";
+        }
     }
     if (!cls || !role || !kind || !state) {
         return "Host names an unknown class, role, kind or state";

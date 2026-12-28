@@ -275,6 +275,63 @@ enum class power_driver : std::uint8_t {
 [[nodiscard]] constexpr auto to_string(host_kind k) noexcept -> std::string_view {
     return k == host_kind::antikythera ? "antikythera" : "linux";
 }
+
+/// Where an antikythera host's helm keeps its keys (task 21, Requirement
+/// 6.7), from the host's hardware identity: `none` for a card or
+/// backplane (helm off the host), else what helm in KVM guests on the
+/// host itself (profile `kvm`) uses: the host's TPM through hull's proxy,
+/// or software. The values are antikythera's `KeyCustody` plus 0.
+enum class key_custody : std::uint8_t {
+    none = 0,
+    tpm = 1,
+    software = 2,
+};
+
+[[nodiscard]] constexpr auto to_string(key_custody k) noexcept -> std::string_view {
+    switch (k) {
+        case key_custody::none:
+            return "none";
+        case key_custody::tpm:
+            return "tpm";
+        case key_custody::software:
+            return "software";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline auto parse_key_custody(std::string_view s) -> std::optional<key_custody> {
+    for (const auto k : {key_custody::none, key_custody::tpm, key_custody::software}) {
+        if (s == to_string(k)) {
+            return k;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr auto to_string(trust t) noexcept -> std::string_view {
+    switch (t) {
+        case trust::none:
+            return "none";
+        case trust::tpm:
+            return "tpm";
+        case trust::window:
+            return "window";
+        case trust::hosted_tpm:
+            return "hosted_tpm";
+        case trust::hosted_software:
+            return "hosted_software";
+    }
+    return "unknown";
+}
+
+/// The trust an enrollment earns (Requirements 6.2, 6.7): by a TPM quote
+/// (`by_tpm`) or through a window, as the host's custody qualifies it.
+[[nodiscard]] constexpr auto enrolled_trust(key_custody custody, bool by_tpm) noexcept -> trust {
+    if (by_tpm) {
+        return custody == key_custody::tpm ? trust::hosted_tpm : trust::tpm;
+    }
+    return custody == key_custody::software ? trust::hosted_software : trust::window;
+}
 [[nodiscard]] constexpr auto to_string(power_driver d) noexcept -> std::string_view {
     switch (d) {
         case power_driver::helm:
@@ -713,6 +770,14 @@ struct host_record {
     /// Its service VMs' credentials (task 7c), by service: only an S3
     /// service VM enrolls here. Empty until one enrolls in this boot.
     std::map<service_kind, service_credential> service_credentials;
+    /// Where helm keeps its keys (task 21): from the hardware identity,
+    /// `none` on a card or backplane and for every `linux` host.
+    key_custody custody = key_custody::none;
+    /// What the current certificate's enrollment proved (Requirements
+    /// 6.2, 6.7): `none` without one, set on enrolling to checking.
+    trust trust_level = trust::none;
+    /// The operator lets `hosted_software` work run here (Requirement 6.9).
+    bool allow_hosted_software = false;
 
     /// The layout the host runs from its next boot on: a role change's,
     /// else a staged one, else its own.
@@ -840,6 +905,8 @@ struct register_host_command {
     std::string rack;
     /// Appended after the rack (task 18), the same way.
     service_layout layout;
+    /// Appended after the layout (task 21), the same way.
+    key_custody custody = key_custody::none;
 
     friend auto operator==(const register_host_command&, const register_host_command&)
         -> bool = default;
@@ -875,6 +942,11 @@ struct update_host_command {
     /// The storage link minimum override (task 9b-2); 0 removes it.
     /// Appended after the layout.
     std::optional<std::uint32_t> storage_link_mbps;
+    /// Task 21, appended after the link minimum: the custody, before
+    /// enrollment only (it is part of what the machine presents), and the
+    /// operator's flag for `hosted_software` work, at any time.
+    std::optional<key_custody> custody;
+    std::optional<bool> allow_hosted_software;
 
     friend auto operator==(const update_host_command&, const update_host_command&)
         -> bool = default;
@@ -1273,6 +1345,9 @@ inline auto get_role(rc::reader& r) -> host_role {
 inline auto get_kind(rc::reader& r) -> host_kind {
     return r.enumeration<host_kind>(1, static_cast<std::uint8_t>(host_kind::antikythera));
 }
+inline auto get_custody(rc::reader& r) -> key_custody {
+    return r.enumeration<key_custody>(0, static_cast<std::uint8_t>(key_custody::software));
+}
 inline auto get_state(rc::reader& r) -> host_state {
     return r.enumeration<host_state>(first_host_state, last_host_state);
 }
@@ -1301,6 +1376,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 put(w, c.power);
                 w.u64(c.image_id).str(c.boot_node).str(c.rack);
                 put(w, c.layout);
+                if (c.custody != key_custody::none) {
+                    w.u8(static_cast<std::uint8_t>(c.custody));
+                }
             } else if constexpr (std::is_same_v<T, update_host_command>) {
                 w.u64(c.host_id).u64(c.expected_version);
                 w.boolean(c.placement.has_value());
@@ -1336,6 +1414,16 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.boolean(c.storage_link_mbps.has_value());
                 if (c.storage_link_mbps) {
                     w.u32(*c.storage_link_mbps);
+                }
+                if (c.custody || c.allow_hosted_software) {
+                    w.boolean(c.custody.has_value());
+                    if (c.custody) {
+                        w.u8(static_cast<std::uint8_t>(*c.custody));
+                    }
+                    w.boolean(c.allow_hosted_software.has_value());
+                    if (c.allow_hosted_software) {
+                        w.boolean(*c.allow_hosted_software);
+                    }
                 }
             } else if constexpr (std::is_same_v<T, transition_command>) {
                 w.u64(c.host_id);
@@ -1462,6 +1550,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.layout = get_layout(r);
             }
+            if (!r.rest().empty()) {
+                c.custody = get_custody(r);
+            }
             return c;
         }
         case 2: {
@@ -1495,6 +1586,14 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             }
             if (!r.rest().empty() && r.boolean()) {
                 c.storage_link_mbps = r.u32();
+            }
+            if (!r.rest().empty()) {
+                if (r.boolean()) {
+                    c.custody = get_custody(r);
+                }
+                if (r.boolean()) {
+                    c.allow_hosted_software = r.boolean();
+                }
             }
             return c;
         }
@@ -1956,7 +2055,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 12;
+    static constexpr std::uint8_t snapshot_version = 13;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2064,6 +2163,14 @@ private:
         if (auto f = power_fault(h.power, h.kind)) {
             return f;
         }
+        // Only helm in KVM guests on an antikythera host reports a custody
+        // (Requirement 6.7), and only its hosts can run hosted_software work.
+        if (h.kind != host_kind::antikythera && h.custody != key_custody::none) {
+            return "only an antikythera host reports where helm keeps its keys";
+        }
+        if (h.kind != host_kind::antikythera && h.allow_hosted_software) {
+            return "only an antikythera host can be allowed hosted_software work";
+        }
         if (h.image_id != 0) {
             const auto* i = image(h.image_id);
             if (i == nullptr) {
@@ -2165,6 +2272,7 @@ private:
         h.boot_node = op.boot_node;
         h.rack = op.rack;
         h.layout = op.layout;
+        h.custody = op.custody;
         if (auto f = record_fault(h)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -2293,6 +2401,21 @@ private:
                 }
             }
         }
+        if (op.custody && *op.custody != cur.custody) {
+            // Part of the hardware identity: it changes with what helm
+            // reports, and the next enrollment is judged by it.
+            if (!before_enrollment) {
+                return fail(registry_status::wrong_state,
+                            "key custody changes only before enrollment");
+            }
+            next.custody = *op.custody;
+            changed.emplace_back("key custody " + std::string(to_string(next.custody)));
+        }
+        if (op.allow_hosted_software && *op.allow_hosted_software != cur.allow_hosted_software) {
+            next.allow_hosted_software = *op.allow_hosted_software;
+            changed.emplace_back(next.allow_hosted_software ? "hosted_software work allowed"
+                                                            : "hosted_software work refused");
+        }
         if (op.storage_link_mbps && *op.storage_link_mbps != cur.storage_link_mbps) {
             const auto v = *op.storage_link_mbps;
             if (v != 0 && (v < check_limits::link_floor_mbps || v > check_limits::max_mbps)) {
@@ -2390,6 +2513,13 @@ private:
             return fail(registry_status::invalid_parameter,
                         "enrolling to checking needs the issued certificate's serial");
         }
+        // Custody disagreeing with how the host enrolled (Requirement 6.7):
+        // helm's keys in software enroll only through a window.
+        if (enrolled && h.custody == key_custody::software && !op.ak_public.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "helm keeps this host's keys in software: it enrolls only through a "
+                        "window (Requirement 6.7)");
+        }
         if (enrolled && !op.pinned_pcrs.empty() && !h.pinned_pcrs.empty() &&
             op.pinned_pcrs != h.pinned_pcrs) {
             return fail(registry_status::invalid_parameter,
@@ -2411,6 +2541,12 @@ private:
             }
             h.ak_public = op.ak_public;
             h.certificate_issuer = op.certificate_issuer;
+            // By a TPM when it brought an attestation key, and always for
+            // an antikythera host whose helm keys are not in software: no
+            // window opens for one (Requirement 6.3).
+            const bool by_tpm = !op.ak_public.empty() || (h.kind == host_kind::antikythera &&
+                                                          h.custody != key_custody::software);
+            h.trust_level = enrolled_trust(h.custody, by_tpm);
         }
         // A session belongs to the state it was begun in: whatever moved
         // the host on, its finish is no longer wanted.
@@ -2460,6 +2596,7 @@ private:
             // The next boot enrolls again with a fresh key (Requirement 12.2).
             h.ak_public.clear();
             h.certificate_issuer.clear();
+            h.trust_level = trust::none;
             // Its service VMs' certificates go with the host's.
             for (auto& [service, cred] : h.service_credentials) {
                 if (!cred.certificate_serial.empty()) {
@@ -3128,9 +3265,12 @@ private:
             return fail(registry_status::invalid_parameter,
                         "an enrollment window lasts at most 60 minutes");
         }
-        if (h.kind == host_kind::antikythera) {
+        // An antikythera host enrolls with its TPM (Requirement 6.3), unless
+        // helm on the host keeps its keys in software (6.7).
+        if (h.kind == host_kind::antikythera && h.custody != key_custody::software) {
             return fail(registry_status::invalid_parameter,
-                        "an antikythera host enrolls only with its TPM (Requirement 6.3)");
+                        "an antikythera host enrolls only with its TPM (Requirement 6.3) "
+                        "unless its helm keeps its keys in software (6.7)");
         }
         const auto effective = h.state == host_state::failed ? h.failed_from : h.state;
         switch (effective) {
@@ -3477,6 +3617,9 @@ private:
                 detail::put(w, *cred.enrollment);
             }
         }
+        w.u8(static_cast<std::uint8_t>(h.custody))
+            .u8(static_cast<std::uint8_t>(h.trust_level))
+            .boolean(h.allow_hosted_software);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3591,6 +3734,12 @@ private:
                     throw registry_codec_error("metal registry: duplicate service credential");
                 }
             }
+        }
+        if (version >= 13) {
+            h.custody = detail::get_custody(r);
+            h.trust_level =
+                r.enumeration<trust>(0, static_cast<std::uint8_t>(trust::hosted_software));
+            h.allow_hosted_software = r.boolean();
         }
         return h;
     }

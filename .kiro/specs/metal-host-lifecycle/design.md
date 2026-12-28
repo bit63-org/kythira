@@ -414,6 +414,21 @@ as `/v1/enroll/finish` is) and renews with
 placement requirement `trust: tpm` on an instance type, tenant or volume
 class keeps work off both hosted levels (Requirement 6.9).
 
+As built (task 21a), the host record keeps the custody (`KeyCustody`:
+`none`, `tpm` or `software`, only on an antikythera host and fixed once it
+enrolls, as the rest of the identity is) and the trust its enrollment
+earned (`Trust`, set on `enrolling` to `checking`, cleared when the
+certificate is revoked). Until the helm driver (task 16) carries helm's
+hardware identity, the operator records the custody with `RegisterHost`
+or `UpdateHost`. A `tpm` custody's policy pins PCRs 0-7 at the first
+attested boot and expects PCR 13 from the image record, so a `vm_host`
+image without `Pcr13` cannot enroll such a host. A `software` custody is
+the one antikythera case `OpenEnrollmentWindow` accepts, and a TPM
+enrollment begun for it fails the host. `AllowHostedSoftware` is the
+operator's per-host flag. The service link's host view carries both, and
+`service_host_view::eligible(requires_tpm)` is the placement rule EC2 and
+khold apply (task 21c). The window endpoints are task 21b.
+
 As built (task 7a), a role image enrolls in raw TPM commands
 (`host_attestation.hpp`), as the discovery image reads its EK, so the
 image carries no TSS:

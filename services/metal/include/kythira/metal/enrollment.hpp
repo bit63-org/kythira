@@ -100,6 +100,12 @@ enum class trust : std::uint8_t {
     none = 0,
     tpm = 1,     ///< credential activation and a quote
     window = 2,  ///< an operator-opened, one-use enrollment window
+    /// An antikythera host whose helm runs in KVM guests on the host
+    /// itself (task 21, Requirement 6.7): a quote by the host's TPM
+    /// through hull's proxy, the host inside helm's trusted base ...
+    hosted_tpm = 3,
+    /// ... or, with helm's keys in software, a window enrollment.
+    hosted_software = 4,
 };
 
 /// The PCRs firmware measures that enrollment pins at the first attested

@@ -725,6 +725,57 @@ BOOST_AUTO_TEST_CASE(a_vm_host_image_records_its_pcr13) {
     BOOST_TEST(found);
 }
 
+// Task 21: an antikythera host's key custody, what its enrollment proved
+// and the operator's hosted_software flag, through the API.
+BOOST_AUTO_TEST_CASE(a_kvm_hosts_custody_trust_and_flag_through_the_api) {
+    fixture f;
+    f.put_boot_node();
+    json::object body{{"Class", "diskless"},
+                      {"Role", "vm_host"},
+                      {"Kind", "antikythera"},
+                      {"Identity",
+                       {{"EkHash", std::string(64, 'a')},
+                        {"Macs", json::array{"02:00:00:00:21:01"}},
+                        {"Serial", "SN-21"}}},
+                      {"Power", {{"Driver", "manual"}}},
+                      {"KeyCustody", "software"}};
+    auto bad = body;
+    bad["KeyCustody"] = "card";
+    BOOST_TEST(f.send("RegisterHost", bad).status == 400);
+    auto r = f.send("RegisterHost", body);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("HostId").to_number<std::uint64_t>();
+    auto host = [&] {
+        auto d = f.send("DescribeHosts", {{"HostIds", json::array{id}}});
+        BOOST_TEST_REQUIRE(d.status == 200, d.raw);
+        return d.body.at("Hosts").as_array().at(0).as_object();
+    };
+    BOOST_TEST(host().at("KeyCustody").as_string() == "software");
+    BOOST_TEST(!host().contains("Trust"));
+    BOOST_TEST(!host().contains("AllowHostedSoftware"));
+    // Software custody may open a window (Requirement 6.7).
+    r = f.send("OpenEnrollmentWindow", {{"HostId", id}, {"Minutes", 10}});
+    BOOST_TEST(r.status == 200, r.raw);
+    r = f.send("UpdateHost", {{"HostId", id}, {"AllowHostedSoftware", true}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(host().at("AllowHostedSoftware").as_bool());
+    r = f.send("UpdateHost", {{"HostId", id}, {"KeyCustody", "tpm"}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(host().at("KeyCustody").as_string() == "tpm");
+    // Enrolled by its TPM, it is hosted_tpm, and its custody now stays.
+    f.workflow(id, {m::host_state::discovered, m::host_state::booting, m::host_state::enrolling,
+                    m::host_state::checking});
+    BOOST_TEST(host().at("Trust").as_string() == "hosted_tpm");
+    r = f.send("UpdateHost", {{"HostId", id}, {"KeyCustody", "none"}});
+    BOOST_TEST(r.status == 409, r.raw);
+    // A linux host reports none.
+    r = f.register_host(2);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto plain = r.body.at("HostId").to_number<std::uint64_t>();
+    r = f.send("UpdateHost", {{"HostId", plain}, {"KeyCustody", "tpm"}});
+    BOOST_TEST(r.status == 400, r.raw);
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();
