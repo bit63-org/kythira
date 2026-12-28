@@ -113,6 +113,13 @@ kythira_khold_test(khold_controller_placement_test khold_controller_placement_te
 # erasure, and a controller rebuilt from its exported state.
 kythira_khold_test(khold_controller_test khold_controller_test.cpp)
 
+# khold's half of metal's host link (task 33; metal-host-lifecycle
+# Requirements 8.1-8.5, 10.1-10.7, 12.3): joins wait for the node, every
+# state but in_service cordons, drains ask once and poll, refusals with no
+# target, forced drains with their casualties, absence by quorum, and a
+# lost host returning only once empty.
+kythira_khold_test(khold_host_link_test khold_host_link_test.cpp)
+
 # The mirror migration's copier (task 18, Requirement 15.3): hydrate
 # writes in chunks, guest writes win, progress marks, retries, holes.
 kythira_khold_test(khold_copier_test khold_copier_test.cpp)
