@@ -23,6 +23,7 @@
 #include <kythira/metal/host_tpm.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/image_checks.hpp>
+#include <kythira/metal/image_heartbeat.hpp>
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
@@ -424,4 +425,44 @@ BOOST_AUTO_TEST_CASE(wipe_image_inputs) {
         (void)m::image_checks::current_seq(mutate(R"({"message":"no","CurrentSeq":12})", rng));
     }
     BOOST_TEST_MESSAGE(orders << " mutated wipe orders read");
+}
+
+// Task 7c-3: hull's AKPV frame and the command line, mutated: decoded or
+// refused, and a decoded one's host made or refused, never out of bounds.
+BOOST_AUTO_TEST_CASE(service_vm_inputs) {
+    std::mt19937_64 rng(19);
+    const std::string layout =
+        "service-vm s3_storage cpus 11-12 mem 6144M drives S3 net port "
+        "0000:42:00.1\n";
+    std::string frame = "AKPV";
+    auto le = [&](std::uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) {
+            frame.push_back(static_cast<char>((v >> (8 * i)) & 0xFFU));
+        }
+    };
+    le(3, 2);
+    le(1, 1);
+    le(0, 1);
+    le(7, 8);
+    le(9, 8);
+    le(1, 8);
+    le(4, 4);
+    le(layout.size(), 2);
+    le(1, 1);
+    le(0, 1);
+    frame += layout;
+    BOOST_TEST_REQUIRE(m::image_init::decode_akpv_frame(frame).ok());
+    int hosts = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        if (auto f = m::image_init::decode_akpv_frame(mutate(frame, rng)); f.ok()) {
+            BOOST_TEST(f->layout.size() <= m::image_init::akpv_max_layout);
+            const auto url = m::image_init::boot_url_from_cmdline(
+                mutate("console=ttyS0 kythira.boot_url=https://boot.lan:8471", rng));
+            if (m::image_init::service_vm_host_from_frame(*f, url).ok()) {
+                ++hosts;
+            }
+        }
+        (void)m::heartbeat::parse_endpoint(mutate("vsock:2:2051", rng));
+    }
+    BOOST_TEST_MESSAGE(hosts << " mutated frames made a service VM's host");
 }

@@ -39,13 +39,16 @@
 # brings the network up before /init runs) and `panic=10`. Under Secure
 # Boot the stub ignores any command line the boot loader passes, and the
 # per-host settings come in the measured provisioning file instead
-# (boot_layer.hpp), so the image is the same for every machine.
+# (boot_layer.hpp), so the image is the same for every machine. A
+# service_vm image's command line also carries kythira.boot_url= (its
+# boot node), since hull's frame names none: one image per boot node.
 #
 # Usage: services/metal/images/uki/build.sh --image discovery|host|service_vm
 #            --init BIN --kernel BZIMAGE --ca CA_PEM --out DIR
 #            (--key KEY --cert CERT | --unsigned)
 #            [--service BIN --provider SO [--mkfs BIN] [--service-env FILE]]
-#            [--service-vm SERVICE --kernel-src LINUX_TREE [-j N]]
+#            [--service-vm SERVICE --kernel-src LINUX_TREE --boot-url URL
+#             [--heartbeat tcp:HOST:PORT] [-j N]]
 #            [--console DEV] [--stub EFI_STUB]
 #   --image    which image: discovery (task 6b, which also wipes, 12c),
 #              host (task 7b-2b) or service_vm (task 7c-2)
@@ -98,6 +101,8 @@ mkfs="/usr/sbin/mke2fs"
 service_env=""
 service_vm="s3_storage"
 kernel_src=""
+boot_url=""
+heartbeat=""
 jobs="$(nproc)"
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -118,6 +123,8 @@ while [[ $# -gt 0 ]]; do
         --service-env) service_env="$2"; shift 2 ;;
         --service-vm) service_vm="$2"; shift 2 ;;
         --kernel-src) kernel_src="$2"; shift 2 ;;
+        --boot-url) boot_url="$2"; shift 2 ;;
+        --heartbeat) heartbeat="$2"; shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
@@ -158,10 +165,17 @@ if [[ "${image}" == service_vm ]]; then
         die "--kernel-src LINUX_TREE is required for --image service_vm"
     [[ -z "${kernel}${key}${cert}" && "${unsigned}" -eq 0 ]] ||
         die "--kernel, --key, --cert and --unsigned are for the UKIs, not --image service_vm"
+    # The init parses it again (image_https::parse_url); here it only has
+    # to be one word the kernel's command line carries unchanged.
+    [[ "${boot_url}" =~ ^https://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] ||
+        die "--boot-url https://HOST[:PORT] is required for --image service_vm"
+    [[ -z "${heartbeat}" || "${heartbeat}" =~ ^(tcp:[A-Za-z0-9._-]+|vsock:[0-9]+):[0-9]+$ ]] ||
+        die "--heartbeat is tcp:HOST:PORT or vsock:CID:PORT"
     for tool in readelf sha256sum python3 openssl make; do
         command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
     done
 else
+    [[ -z "${boot_url}${heartbeat}" ]] || die "--boot-url and --heartbeat are for --image service_vm"
     [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
     if [[ "${unsigned}" -eq 0 ]]; then
         [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
@@ -270,8 +284,10 @@ python3 -I "${here}/mkcpio.py" --root "${root}" --out "${cpio}" \
 if [[ "${image}" == service_vm ]]; then
     # --- 3. the kernel with the root built in, which is the image -----------
     log "initramfs ${cpio}: $(stat -c %s "${cpio}") bytes"
+    words="kythira.boot_url=${boot_url}"
+    [[ -z "${heartbeat}" ]] || words+=" kythira.heartbeat=${heartbeat}"
     "${here}/../kernel/build.sh" --src "${kernel_src}" --out "${out}/kernel" \
-        --variant service-vm --initramfs "${cpio}" --build -j "${jobs}"
+        --variant service-vm --initramfs "${cpio}" --cmdline-extra "${words}" --build -j "${jobs}"
     cp "${out}/kernel/vmlinux" "${out}/service-vm.raw"
     # --- 4. the measurement: what systemd-stub extends PCR 13 with ----------
     sha256sum "${out}/service-vm.raw" | cut -d' ' -f1 >"${out}/service-vm.sha256"

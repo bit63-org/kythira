@@ -514,4 +514,200 @@ inline constexpr std::string_view service_vm_provisioning = "/kythira/host-provi
                         std::string(service) + " service VM");
 }
 
+// ---- the host's frame, as hull hands it to a service VM (hull task 12) -------------------
+
+/// antikythera's provisioning frame (`proto/provisioning.hpp`, "AKPV"): what
+/// helm gives hull for one boot of an antikythera host, measured into PCR
+/// 15 by hull-init before it reads a byte. hull passes these exact bytes to
+/// a service VM as `/kythira/host-provisioning` (AK hull task 12), so the
+/// host's PCR 15, which the VM's quote through hull's TPM proxy covers, is
+/// the measurement of the file the VM read. Little-endian:
+///
+///     0x00 magic u32 "AKPV"   0x04 version u16 (1, 2 or 3)
+///     0x06 mailbox u8 (0, 1)  0x07 reserved u8 (0)
+///     0x08 server_id u64      0x10 boot_epoch u64     0x18 sequence_floor u64
+///     version 2: 0x20 cell_id u32, 0x24 reserved u32 (0)
+///     version 3: 0x20 cell_id u32, 0x24 layout_length u16 (1-2048),
+///                0x26 flags u8 (bit 0: cell_id set), 0x27 reserved u8,
+///                0x28 layout: the host's `service-vm` lines, printable
+///                ASCII, each ending in '\n', as metal renders them
+///
+/// Decoded as strictly as antikythera does: exact length for the version,
+/// reserved bytes and unknown flags zero, a non-zero server and epoch.
+struct akpv_frame {
+    std::uint16_t version = 0;
+    std::uint8_t mailbox = 0;
+    std::uint64_t server_id = 0;
+    std::uint64_t boot_epoch = 0;
+    std::uint64_t sequence_floor = 0;
+    std::optional<std::uint32_t> cell_id;
+    std::string layout;
+
+    friend auto operator==(const akpv_frame&, const akpv_frame&) -> bool = default;
+};
+
+inline constexpr std::uint32_t akpv_magic = 0x5650'4B41;  // "AKPV" as little-endian bytes
+inline constexpr std::size_t akpv_v1_size = 0x20;
+inline constexpr std::size_t akpv_head_size = 0x28;
+inline constexpr std::size_t akpv_max_layout = 2048;
+
+/// Whether `bytes` starts with the frame's magic (else it is metal's text
+/// file, which the QEMU check still hands a VM it plays hull for).
+[[nodiscard]] inline auto is_akpv_frame(std::string_view bytes) -> bool {
+    return bytes.size() >= 4 && bytes.substr(0, 4) == "AKPV";
+}
+
+namespace detail {
+
+inline auto le(std::string_view b, std::size_t at, std::size_t n) -> std::uint64_t {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        v |= static_cast<std::uint64_t>(static_cast<unsigned char>(b[at + i])) << (8U * i);
+    }
+    return v;
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline auto decode_akpv_frame(std::string_view b) -> tpm2::decoded<akpv_frame> {
+    using result = tpm2::decoded<akpv_frame>;
+    if (b.size() < akpv_v1_size) {
+        return result::fail("the host's frame is truncated");
+    }
+    if (detail::le(b, 0, 4) != akpv_magic) {
+        return result::fail("the host's frame has no AKPV magic");
+    }
+    akpv_frame f;
+    f.version = static_cast<std::uint16_t>(detail::le(b, 4, 2));
+    f.mailbox = static_cast<std::uint8_t>(detail::le(b, 6, 1));
+    f.server_id = detail::le(b, 8, 8);
+    f.boot_epoch = detail::le(b, 0x10, 8);
+    f.sequence_floor = detail::le(b, 0x18, 8);
+    std::size_t size = akpv_v1_size;
+    if (f.version == 2 || f.version == 3) {
+        size = akpv_head_size;
+        if (b.size() < size) {
+            return result::fail("the host's frame is truncated");
+        }
+    } else if (f.version != 1) {
+        return result::fail("the host's frame is version " + std::to_string(f.version) +
+                            " (1, 2 or 3 are known)");
+    }
+    bool zero = detail::le(b, 7, 1) == 0;
+    if (f.version == 2) {
+        f.cell_id = static_cast<std::uint32_t>(detail::le(b, 0x20, 4));
+        zero = zero && detail::le(b, 0x24, 4) == 0;
+    } else if (f.version == 3) {
+        const auto cell = static_cast<std::uint32_t>(detail::le(b, 0x20, 4));
+        const auto length = detail::le(b, 0x24, 2);
+        const auto flags = detail::le(b, 0x26, 1);
+        zero = zero && detail::le(b, 0x27, 1) == 0 && (flags & ~std::uint64_t{1}) == 0;
+        if ((flags & 1U) != 0) {
+            f.cell_id = cell;
+        } else {
+            zero = zero && cell == 0;
+        }
+        if (length == 0 || length > akpv_max_layout) {
+            return result::fail("the host's frame has a layout of " + std::to_string(length) +
+                                " bytes (1 to 2048)");
+        }
+        size += length;
+        if (b.size() < size) {
+            return result::fail("the host's frame is truncated");
+        }
+        f.layout = std::string(b.substr(akpv_head_size, length));
+    }
+    if (b.size() > size) {
+        return result::fail("the host's frame has bytes after its end");
+    }
+    if (!zero) {
+        return result::fail("the host's frame has reserved bits set");
+    }
+    if (f.server_id == 0 || f.boot_epoch == 0) {
+        return result::fail("the host's frame names no server or boot");
+    }
+    if (f.mailbox > 1) {
+        return result::fail("the host's frame has an unknown mailbox transport");
+    }
+    if (!f.layout.empty()) {
+        const bool text = std::ranges::all_of(
+            f.layout, [](char c) { return c == '\n' || (c >= 0x20 && c <= 0x7E); });
+        if (!text || f.layout.back() != '\n') {
+            return result::fail("the host's frame's layout is not lines of text");
+        }
+    }
+    return f;
+}
+
+/// The kernel command-line word that names the boot node a service VM
+/// enrolls through. hull starts the VM with an empty command line, so this
+/// is the image's own built-in one (images/uki/build.sh --boot-url),
+/// covered by its signature and by the host's PCR 13.
+inline constexpr std::string_view boot_url_word = "kythira.boot_url=";
+/// Where a service VM's heartbeat goes when not to hull's vsock port: the
+/// QEMU check, which has no vsock, builds its image with a TCP one.
+inline constexpr std::string_view heartbeat_word = "kythira.heartbeat=";
+
+/// The value of the last `word` (`name=`) in `cmdline` (/proc/cmdline);
+/// empty when absent.
+[[nodiscard]] inline auto cmdline_value(std::string_view cmdline, std::string_view word)
+    -> std::string {
+    std::string out;
+    std::size_t at = 0;
+    while (at < cmdline.size()) {
+        const auto end = cmdline.find_first_of(" \n\t", at);
+        const auto token = cmdline.substr(at, end == std::string_view::npos ? end : end - at);
+        if (token.starts_with(word)) {
+            out = std::string(token.substr(word.size()));
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+/// `kythira.boot_url=` from `cmdline`; empty when absent.
+[[nodiscard]] inline auto boot_url_from_cmdline(std::string_view cmdline) -> std::string {
+    return cmdline_value(cmdline, boot_url_word);
+}
+
+/// What a service VM needs from its host's frame, in the shape the rest of
+/// the init takes: the host is the frame's server (metal's host id is
+/// antikythera's server id), its boot the frame's epoch, its `service-vm`
+/// lines the frame's layout, and its boot node the one at `boot_url`. A
+/// frame with no layout runs no service VMs.
+[[nodiscard]] inline auto service_vm_host_from_frame(const akpv_frame& f, std::string_view boot_url)
+    -> tpm2::decoded<host_provisioning> {
+    using result = tpm2::decoded<host_provisioning>;
+    if (f.layout.empty()) {
+        return result::fail("the host's frame (version " + std::to_string(f.version) +
+                            ") carries no service VM layout");
+    }
+    if (boot_url.empty()) {
+        return result::fail("no boot node to enroll through: the image's command line has no " +
+                            std::string(boot_url_word));
+    }
+    if (auto u = image_https::parse_url(boot_url); !u) {
+        return result::fail(u.error());
+    }
+    host_provisioning p;
+    p.host_id = f.server_id;
+    p.role = "vm_host";
+    p.kind = "antikythera";
+    p.boot = f.boot_epoch;
+    p.boot_node = "the image's boot node";
+    p.boot_url = std::string(boot_url);
+    for (std::size_t at = 0; at < f.layout.size();) {
+        const auto eol = f.layout.find('\n', at);
+        const auto line = f.layout.substr(at, eol - at);
+        if (line == "service-vm-mixed" || line.starts_with("service-vm ")) {
+            p.service_vm_lines.emplace_back(line);
+        }
+        at = eol + 1;
+    }
+    return p;
+}
+
 }  // namespace kythira::metal::image_init

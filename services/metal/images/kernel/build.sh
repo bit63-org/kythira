@@ -8,7 +8,8 @@
 # resolution, then (with --build) the bzImage.
 #
 # Usage: services/metal/images/kernel/build.sh --src LINUX_TREE --out DIR
-#            [--variant metal|service-vm] [--initramfs CPIO] [--build] [-j N]
+#            [--variant metal|service-vm] [--initramfs CPIO]
+#            [--cmdline-extra WORDS] [--build] [-j N]
 #   --src    a Linux source tree (kernel.org tarball or Ubuntu's
 #            linux-source-6.8.0 package); not modified, output goes to
 #            --out through O=
@@ -18,6 +19,10 @@
 #            vmlinux a PVH loader boots (DIR/vmlinux)
 #   --initramfs  service-vm: the cpio built into the kernel
 #            (CONFIG_INITRAMFS_SOURCE), which is the image's root
+#   --cmdline-extra  service-vm: words added to the built-in command line
+#            (CONFIG_CMDLINE, which overrides the loader's), such as the
+#            image's kythira.boot_url= (task 7c-3); letters, digits and
+#            =:/._,- only
 #   --build  also build the kernel image
 
 set -euo pipefail
@@ -33,6 +38,7 @@ src=""
 out=""
 variant=metal
 initramfs=""
+cmdline_extra=""
 build=0
 jobs="$(nproc)"
 while [[ $# -gt 0 ]]; do
@@ -41,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --out) out="$2"; shift 2 ;;
         --variant) variant="$2"; shift 2 ;;
         --initramfs) initramfs="$2"; shift 2 ;;
+        --cmdline-extra) cmdline_extra="$2"; shift 2 ;;
         --build) build=1; shift ;;
         -j) jobs="$2"; shift 2 ;;
         -h | --help)
@@ -59,7 +66,8 @@ out="$(cd "${out}" && pwd)"
 fragments=("${here}/metal.config")
 case "${variant}" in
     metal)
-        [[ -z "${initramfs}" ]] || die "--initramfs is for --variant service-vm"
+        [[ -z "${initramfs}${cmdline_extra}" ]] ||
+            die "--initramfs and --cmdline-extra are for --variant service-vm"
         ;;
     service-vm)
         fragments+=("${here}/service-vm.config")
@@ -74,6 +82,20 @@ esac
 # turns everything else off. The built-in root is a fragment of its own,
 # written here, since its path is this build's.
 cat "${fragments[@]}" >"${out}/fragments.config"
+if [[ -n "${cmdline_extra}" ]]; then
+    # Kconfig writes the string as given and the kernel splits it on
+    # spaces: a quote or backslash would end it early or be taken
+    # literally, so only URL and option characters pass.
+    [[ "${cmdline_extra}" =~ ^[A-Za-z0-9=:/._,\ -]+$ ]] ||
+        die "--cmdline-extra may hold letters, digits, spaces and =:/._,- only"
+    base="$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "${out}/fragments.config")"
+    [[ -n "${base}" ]] || die "the ${variant} fragments set no CONFIG_CMDLINE"
+    # Replaced in place, so the fragment check below holds the line the
+    # resolved config must have.
+    sed -i "s|^CONFIG_CMDLINE=.*|CONFIG_CMDLINE=\"${base} ${cmdline_extra}\"|" \
+        "${out}/fragments.config"
+    log "command line: ${base} ${cmdline_extra}"
+fi
 if [[ -n "${initramfs}" ]]; then
     printf 'CONFIG_INITRAMFS_SOURCE="%s"\n' "${initramfs}" >"${out}/initramfs.config"
     cat "${out}/initramfs.config" >>"${out}/fragments.config"
