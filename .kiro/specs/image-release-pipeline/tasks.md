@@ -35,20 +35,38 @@ still need Clark's go to create.
   a one-off run against a throwaway `ED25519` key proving KMS
   signatures verify with antikythera's check. Needs Clark's go to
   create the keys and role. _Requirements: 3.1-3.3, 3.6_
+  - [x] 3a. The code: `releases/kms_sign.py` (`kms:KEY` through the
+    `aws` CLI, `file:PATH` for the test fleet's per-run keys; every
+    signature verified under the key's own public key before it is
+    returned), `releases/tests/fake_aws.py` (a local stand-in for
+    `aws kms sign` / `get-public-key` with KMS's algorithm and message
+    type rules), `scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh`
+    (dry run unless `--apply`; `--proof` for the throwaway key), tested
+    in `image-release.yml`'s `sign-tools` job.
+  - [ ] 3b. Clark's go: create the throwaway key, run the proof the
+    script prints, delete the key; then the `lab` fleet's keys and role.
 
-- [ ] 4. Secure Boot signing without the key in-process: Authenticode
+- [x] 4. Secure Boot signing without the key in-process: Authenticode
   digest, signed attributes, KMS (or test key) signature, PKCS#7
   attach (`osslsigncode`); test that the result equals `sbsign`'s
   signature for the same software key and passes `sbverify`.
   _Requirements: 3.4, 4.1, 4.4_
+  Built as `releases/sb_sign.py` (Authenticode digest, PKCS#7 and the
+  attach all in Python: byte-identical to `sbsign` for the same key and
+  signing time, on the stub, an unaligned PE and a UKI) and
+  `releases/make_db_cert.py` (the db certificate self-signed through the
+  signer).
 
-- [ ] 5. **(antikythera)** `ak-image-sign`: writes detached Ed25519
+- [x] 5. **(antikythera)** `ak-image-sign`: writes detached Ed25519
   signatures into `descriptor.unsigned` / `release.unsigned`, checks the
   descriptor's service against the image's (`/etc/kythira/service-vm`
   for service VMs), and verifies both with `decode_host_image`,
   `decode_host_release` and helm's key check against a given key set.
   Unit tests and a fuzz target for its inputs. _Requirements: 4.2-4.3,
   4.5_
+  Built in antikythera's `src/hull/image_sign.{hpp,cpp}` (on hull's own
+  `verify_host_image`, helm's release and chunk checks) with
+  `--signed-bytes`, signing and verify-only modes.
 
 - [ ] 6. `image-release.yml`, build half: resolve job
   (`release-inputs.json`, epoch, next number), build A (hosted) and

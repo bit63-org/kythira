@@ -541,6 +541,22 @@ This document lists the dependencies required to build and use the network simul
   job) also needs `/dev/vhost-vsock` (`modprobe vhost_vsock`), but no
   TPM tools.
 
+### openssl, the aws CLI and sbsigntool — the image release sign stage
+- **Status**: Tools of the release pipeline's sign stage
+  (`.kiro/specs/image-release-pipeline/`), never linked into Kythira.
+  `releases/kms_sign.py`, `sb_sign.py` and `make_db_cert.py` use only
+  Python's standard library and these commands.
+- **Purpose**: `openssl` signs with the test fleet's per-run keys and
+  verifies every signature; the `aws` CLI (preinstalled on GitHub-hosted
+  runners) calls `kms sign` / `kms get-public-key` for a real fleet's
+  keys. `sbsign`/`sbverify` (`sbsigntool`), the systemd EFI stub
+  (`systemd-boot-efi`) and `ukify` (`systemd-ukify`) are needed only by
+  `releases/tests/test_sb_sign.py`, which checks `sb_sign.py` byte for
+  byte against `sbsign`.
+  ```bash
+  sudo apt install openssl sbsigntool systemd-boot-efi systemd-ukify
+  ```
+
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every
   dependency above. Only needed to run `menuconfig`/`guiconfig`/`savedefconfig`
