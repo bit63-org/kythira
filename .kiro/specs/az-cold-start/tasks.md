@@ -79,6 +79,29 @@ noted.
   - Attested re-enrollment without a lifecycle change; `trust = window`
     hosts listed for the operator
   - _Requirements: 9.1-9.3_
+  - [x] 10a. Re-enrollment in place (December 28, 2026)
+    - A host in any state that holds a certificate (`checking` to
+      `drained`) begins and finishes a TPM enrollment as a host in
+      `enrolling` does: the same endorsement key check, credential
+      activation and quote against the same policy. Its state is left
+      as it is; `set_certificate_command` records the new serial and
+      the new boot's attestation key, which must be the key the open
+      session was begun with. Any boot of an enrolled host may do this,
+      not only one whose certificate expired: the quote is as fresh as
+      a first enrollment's, and the 4b outage test needs it for a host
+      whose certificate is still valid.
+    - A quote of a changed boot cordons an `in_service` host and fails
+      any other, as at renewal, and issues nothing. A software-custody
+      antikythera host is refused without being failed.
+    - A host whose trust is `window` or `hosted_software` gets a new
+      window from the operator while it holds a certificate and enrolls
+      through it in place, which uses the window up. A TPM host gets no
+      window once enrolled.
+    - A self-check report from a host that holds a certificate outside
+      `checking` is answered `done` and not recorded: it took its checks
+      when it entered service, and nothing is open to take them.
+  - [ ] 10b. List `trust = window` hosts with expired certificates for the
+    operator, in task 12's recovery report.
 
 - [x] 11. Time floor and time-source checks
   - Commit every 10 minutes; refuse issuing below the floor or more than

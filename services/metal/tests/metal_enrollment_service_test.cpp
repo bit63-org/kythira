@@ -1120,6 +1120,122 @@ BOOST_AUTO_TEST_CASE(a_host_enrolls_through_its_window_and_renews_for_the_same_k
     BOOST_TEST(has(error_of(*r), "fresh quote"), error_of(*r));
 }
 
+// az-cold-start task 10 (Requirement 9.2): a host that booted again while
+// enrolled (a power loss; its copy on the drive) enrolls again by the same
+// attested path and keeps its state. A quote of a changed boot cordons it,
+// as at renewal; the old certificate renews no more.
+BOOST_AUTO_TEST_CASE(an_enrolled_host_that_booted_again_enrolls_in_place) {
+    world w;
+    const auto id = w.add_host();
+    w.boot_role_image(id);
+    const auto serial = w.enroll(id);
+    BOOST_TEST_REQUIRE(w.until([&] { return w.host(id).state == in_service; }));
+    const auto version = w.host(id).version;
+
+    const auto challenge = w.begin(id);
+    BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
+    auto h = w.host(id);
+    BOOST_TEST(h.state == in_service);
+    BOOST_TEST_REQUIRE(h.enrollment.has_value());
+    BOOST_TEST(!h.enrollment->renewal);
+
+    // Only its own boot node relays the finish too.
+    auto a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, challenge), "bn-2",
+                                     ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, challenge), "bn-1",
+                                ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto again = world::serial_in(a.body);
+    BOOST_TEST(again != serial);
+    h = w.host(id);
+    BOOST_TEST(h.state == in_service);
+    BOOST_TEST(h.certificate_serial == again);
+    BOOST_TEST((h.ak_public == m::tpm2b_public(w.tpm.ak_public())));
+    BOOST_TEST(!h.enrollment.has_value());
+    BOOST_TEST(h.version > version);
+    BOOST_TEST_REQUIRE(!h.events.empty());
+    BOOST_TEST(has(h.events.back().detail, "enrolled again, certificate " + again),
+               h.events.back().detail);
+
+    // The certificate it held before renews no more; the new one does.
+    const std::string renew_begin = R"({"host_id":)" + std::to_string(id) + "}";
+    a = m::accept_renew_begin(w.registry, renew_begin, {.host_id = id, .serial_hex = serial},
+                              ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    a = m::accept_renew_begin(w.registry, renew_begin, {.host_id = id, .serial_hex = again},
+                              ++w.now);
+    BOOST_TEST(a.status == 200U, a.body);
+
+    // Firmware changed while it was off: cordoned, no certificate.
+    w.tpm.extend(0, bytes_of("firmware the registry never saw"));
+    a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(id, w.begin(id)), "bn-1",
+                                ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "attestation at enrollment: PCR 0 is"), error_of(a));
+    h = w.host(id);
+    BOOST_TEST(h.state == cordoned);
+    BOOST_TEST(h.certificate_serial == again);
+}
+
+// Requirement 9.3: a host that enrolled through a window and holds a
+// certificate gets another window from the operator and enrolls through it
+// in place; a TPM host gets no window once enrolled.
+BOOST_AUTO_TEST_CASE(a_window_host_enrolls_again_through_a_new_window_in_place) {
+    world w;
+    const auto id = w.add_host();
+    const auto cn = m::host_common_name(id);
+    const auto mac = std::string("02:00:00:00:0c:01");
+    const auto body = [&] {
+        return m::encode_window_request({.host_id = id, .mac = mac, .csr_pem = w.tpm.csr(cn)});
+    };
+    w.boot_role_image(id);
+    w.put(
+        m::open_window_command{.host_id = id, .duration_ms = 60'000, .confirm_fingerprint = false});
+    auto a = m::accept_window_enroll(w.registry, w.issuer, body(), "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto first = world::serial_in(a.body);
+    BOOST_TEST_REQUIRE(w.until([&] { return w.host(id).state == in_service; }));
+
+    // No window: refused, and the host keeps what it has.
+    a = m::accept_window_enroll(w.registry, w.issuer, body(), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    w.put(
+        m::open_window_command{.host_id = id, .duration_ms = 60'000, .confirm_fingerprint = false});
+    BOOST_TEST(w.host(id).window_expires_ms > 0);
+    a = m::accept_window_enroll(w.registry, w.issuer, body(), "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto again = world::serial_in(a.body);
+    BOOST_TEST(!m::same_serial(again, first));
+    auto h = w.host(id);
+    BOOST_TEST(h.state == in_service);
+    BOOST_TEST(m::same_serial(h.certificate_serial, again));
+    BOOST_TEST((h.trust_level == m::trust::window));
+    BOOST_TEST(h.window_expires_ms == 0);
+    BOOST_TEST(h.ak_public.empty());
+
+    // A TPM host, once enrolled, quotes: the operator opens no window.
+    w.tpm = m::simulated_tpm("tpm host");
+    for (const unsigned pcr : {0U, 2U, 7U}) {
+        w.tpm.extend(pcr, bytes_of("firmware"));
+    }
+    w.tpm.extend(m::image_pcr, bytes_of("role image"));
+    m::register_host_command c;
+    c.role = m::host_role::khold;
+    c.identity = {
+        .ek_hash = m::ek_hash(w.tpm.ek_public()), .macs = {"02:00:00:00:0c:02"}, .serial = "SN-2"};
+    c.power.driver = m::power_driver::simulated;
+    c.image_id = w.image;
+    c.boot_node = "bn-1";
+    const auto quoted = w.put(c).id;
+    w.boot_role_image(quoted);
+    (void)w.enroll(quoted);
+    const auto r = w.registry.propose(
+        {.now_ms = ++w.now, .actor = "operator", .op = m::open_window_command{quoted, 60'000}});
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST((r->status == m::registry_status::wrong_state), r->detail);
+}
+
 // An antikythera host whose helm keeps its keys in software enrolls only
 // through a window, and is hosted_software, which placement asks for.
 BOOST_AUTO_TEST_CASE(a_software_custody_kvm_host_enrolls_through_a_window_as_hosted_software) {
