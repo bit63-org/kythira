@@ -200,6 +200,11 @@ inline constexpr std::string_view group_route_prefix = "/_kythira/s3/group/v1/";
 /// Path prefix of the live migration admin routes (`s3_migration.hpp`).
 inline constexpr std::string_view admin_route_prefix = "/_kythira/s3/admin/v1/";
 
+/// Path prefix of a blob node's own routes: `GET host`, the metal host it
+/// runs on, which metal's host link asks of it (`s3_host_link.hpp`, task
+/// 24).
+inline constexpr std::string_view blob_route_prefix = "/_kythira/s3/blob/v1/";
+
 /// Who may call S3's internal routes (Requirement 14.5):
 ///
 ///  - the metadata routes: front ends, and metadata nodes (a metadata node
@@ -219,6 +224,9 @@ inline constexpr std::string_view admin_route_prefix = "/_kythira/s3/admin/v1/";
 ///    an operator calls them with a metadata node's identity; the members
 ///    pass an evacuation on to each other there.
 ///
+///  - the blob routes (task 24): metadata nodes, which serve metal's host
+///    link and ask each blob node which host it runs on.
+///
 /// The gateway calls only the front-end routes.
 [[nodiscard]] inline auto internal_route_rules() -> std::vector<layers::route_rule> {
     return {
@@ -226,6 +234,7 @@ inline constexpr std::string_view admin_route_prefix = "/_kythira/s3/admin/v1/";
         {std::string(metadata_route_prefix), role_set{role::front_end, role::data}},
         {std::string(group_route_prefix), role_set{role::data}},
         {std::string(admin_route_prefix), role_set{role::data}},
+        {std::string(blob_route_prefix), role_set{role::data}},
         {std::string(chunk_service_prefix), role_set{role::front_end, role::data, role::segments}},
     };
 }

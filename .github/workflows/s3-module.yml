@@ -69,6 +69,8 @@ on:
       # The REST-XML codec the service routes and answers with (task 3).
       - "include/raft/aws_rest_xml_protocol.hpp"
       - "include/raft/aws_query_protocol.hpp"
+      # Metal's host link, which a metadata node serves (task 24).
+      - "services/metal/include/kythira/metal/service_link.hpp"
       # The daemon's listeners, internal client and layer identities
       # (task 16).
       - "include/raft/beast_https_server.hpp"
@@ -107,6 +109,8 @@ on:
       # The REST-XML codec the service routes and answers with (task 3).
       - "include/raft/aws_rest_xml_protocol.hpp"
       - "include/raft/aws_query_protocol.hpp"
+      # Metal's host link, which a metadata node serves (task 24).
+      - "services/metal/include/kythira/metal/service_link.hpp"
       # The daemon's listeners, internal client and layer identities
       # (task 16).
       - "include/raft/beast_https_server.hpp"

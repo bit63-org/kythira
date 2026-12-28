@@ -52,6 +52,23 @@ operator calls the admin routes with a metadata node's identity.
 Addresses are names, not IPs, wherever a container or VM may move
 (CLAUDE.md, "Container runtime compatibility").
 
+## Metal hosts
+
+A blob node on a metal host (a bare-metal `s3_storage` host or an S3
+service VM) reports the host it runs on, and a metadata node answers
+metal's host link, which adds the node to the pool, cordons it and drains
+it as metal's registry says ([durability.md](durability.md#blob-nodes-on-metal-hosts)).
+Metal's image init sets the node id and the host id for the node.
+
+| Variable | What | Default |
+|---|---|---|
+| `KYTHIRA_S3_HOST_ID` | the metal host this node runs on; a blob node answers it on its internal listener (`GET /_kythira/s3/blob/v1/host`, metadata nodes only) | `KYTHIRA_METAL_HOST_ID`, else 0 (not on metal) |
+| `KYTHIRA_S3_METAL_LISTEN` | on a metadata node, metal's host link (`POST /kythira-metal/v1/host`), `host:port`, mutual TLS with the internal listener's certificate; metal_node's `KYTHIRA_METAL_SERVICE_ENDPOINTS` names it as `s3_storage=https://host:port` | none |
+| `KYTHIRA_S3_METAL_TLS_CA` | the CA metal's node certificates chain to | required with the listener |
+
+The listener needs a build with the metal module; `--help` says whether
+this one has it.
+
 ## The index
 
 | Variable | What | Default |

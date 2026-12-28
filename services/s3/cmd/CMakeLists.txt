@@ -81,6 +81,17 @@ if(_s3_raft)
     set_target_properties(kythira_s3_module PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULES kythira_s3_module)
     set_property(GLOBAL APPEND PROPERTY KYTHIRA_NODE_MODULE_NAMES s3)
+
+    # Task 24: with the metal module in the build, a metadata node serves
+    # metal's host link (KYTHIRA_S3_METAL_LISTEN; s3_gateway_node/
+    # metal_link.hpp, the one place S3 includes a metal header;
+    # boundary-allow.txt). The metal module is entered before this one, so
+    # its target is known here when it is on.
+    if(TARGET kythira_metal)
+        target_link_libraries(s3_gateway_node PRIVATE kythira_metal)
+        target_compile_definitions(s3_gateway_node PRIVATE KYTHIRA_S3_NODE_METAL=1)
+        message(STATUS "s3_gateway_node: metal's host link (KYTHIRA_S3_METAL_LISTEN)")
+    endif()
 else()
     message(STATUS "s3_gateway_node: the index in memory only (the index on Raft needs "
                    "RocksDB, certificate_authority and the Beast transport)")

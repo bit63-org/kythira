@@ -26,6 +26,7 @@
 
 #include <kythira/s3/s3_authenticated_call.hpp>
 #include <kythira/s3/s3_gateway.hpp>
+#include <kythira/s3/s3_host_link.hpp>
 #include <kythira/s3/s3_lifecycle.hpp>
 #include <kythira/s3/s3_migration.hpp>
 #include <kythira/s3/s3_node_config.hpp>
@@ -41,6 +42,9 @@
 #include <kythira/s3/s3_workers.hpp>
 
 #include <raft/beast_https_server.hpp>
+#if defined(KYTHIRA_S3_NODE_METAL)
+#include "metal_link.hpp"
+#endif
 #include <raft/chunk_service.hpp>
 #include <raft/chunk_store.hpp>
 #include <raft/layer_identity.hpp>
@@ -406,6 +410,15 @@ public:
             build_front_end(meta);
         }
         start_internal();
+        if (_cfg.metal) {
+            if constexpr (s3::host_link_metadata<M>) {
+                start_metal(meta);
+            } else {
+                throw std::runtime_error(
+                    "KYTHIRA_S3_METAL_LISTEN: this node's metadata layer cannot serve "
+                    "metal's host link");
+            }
+        }
         if (_cfg.roles.has(s3::role::gateway)) {
             start_gateway();
         }
@@ -474,6 +487,9 @@ public:
     void stop() {
         if (_workers) {
             _workers->stop();
+        }
+        if (_metal != nullptr) {
+            _metal->stop();
         }
         for (auto* s : {_website.get(), _api.get(), _internal.get()}) {
             if (s != nullptr && !s->drain(_cfg.drain_timeout)) {
@@ -689,6 +705,49 @@ private:
         return std::nullopt;
     }
 
+    /// Metal's host link (task 24) on `KYTHIRA_S3_METAL_LISTEN`: S3's
+    /// `host_link` over this node's metadata layer, the blob nodes asked
+    /// which host each runs on through their internal listeners.
+    template<typename M>
+    requires s3::host_link_metadata<M>
+    void start_metal([[maybe_unused]] M& meta) {
+#if defined(KYTHIRA_S3_NODE_METAL)
+        struct parts {
+            std::shared_ptr<kythira::mtls::client> client;
+            std::unique_ptr<s3::blob_report_cache> reports;
+            std::unique_ptr<s3::host_link<M>> link;
+            std::unique_ptr<metal_host_service<M>> service;
+            std::unique_ptr<metal_listener> listener;
+        };
+        auto p = std::make_shared<parts>();
+        p->client = std::make_shared<kythira::mtls::client>(internal_client_config(_cfg));
+        p->reports = std::make_unique<s3::blob_report_cache>(
+            _cfg.blob_endpoints, [client = p->client](const std::string&, const std::string& url) {
+                return client->request("GET", url, std::string(s3::blob_host_path), "", "",
+                                       "kythira-s3");
+            });
+        p->link = std::make_unique<s3::host_link<M>>(
+            meta, [r = p->reports.get()](std::uint64_t host) { return (*r)(host); });
+        p->link->set_replicas([this] { return replicas(); });
+        p->service = std::make_unique<metal_host_service<M>>(*p->link, log_line);
+        https::server_config sc;
+        sc.bind_address = _cfg.metal->bind;
+        sc.port = _cfg.metal->port;
+        sc.tls_cert_path = _cfg.internal_tls.cert;
+        sc.tls_key_path = _cfg.internal_tls.key;
+        sc.client_ca_path = _cfg.metal_ca;
+        p->listener = std::make_unique<metal_listener>(sc, *p->service, log_line);
+        p->listener->start();
+        _metal = &p->listener->server();
+        log_line(false, "metal's host link on " + _cfg.metal->bind + ":" +
+                            std::to_string(p->listener->port()));
+        _metal_keepalive = std::move(p);
+#else
+        throw std::runtime_error(
+            "KYTHIRA_S3_METAL_LISTEN: this s3_gateway_node was built without the metal module");
+#endif
+    }
+
     void start_internal() {
         if (!_cfg.internal) {
             return;
@@ -763,6 +822,14 @@ private:
         }
         if (target.starts_with(s3::admin_route_prefix)) {
             auto res = binary(_admin_routes, "this node has no metadata role\n");
+            res.set(http::field::content_type, "application/json");
+            return res;
+        }
+        if (target == s3::blob_host_path) {
+            if (!_cfg.roles.has(s3::role::segments)) {
+                return plain(404, "this node has no blobs role\n");
+            }
+            auto res = plain(200, s3::encode_blob_report({_cfg.node_id, _cfg.host_id}));
             res.set(http::field::content_type, "application/json");
             return res;
         }
@@ -1104,6 +1171,9 @@ private:
     std::unique_ptr<https::server> _internal;
     std::unique_ptr<https::server> _api;
     std::unique_ptr<https::server> _website;
+    /// Metal's host link (task 24): its listener, and what it runs over.
+    https::server* _metal = nullptr;
+    std::shared_ptr<void> _metal_keepalive;
 
     std::unique_ptr<s3::worker_runner> _workers;
 };

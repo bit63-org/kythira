@@ -31,6 +31,14 @@ Starts the daemon and talks S3 to it over HTTP with SigV4 signed here
               on the blob nodes only; the placement admin call moves the
               chunks off one blob node with reads and writes going on, and
               with that node stopped everything still reads (task 19).
+  metal       (where the binary has the metal module, which its --help
+              says) a metadata node serving metal's host link over four
+              blob nodes on metal hosts 11-14: each node reports its host
+              on its internal listener, hosts join and go in service with
+              racks and power domains from metal, one is cordoned and then
+              drained through the link while a writer keeps writing, and
+              every acknowledged object reads back; a drain that would
+              leave fewer nodes than copies is refused (task 24).
   evacuate    (with Raft) a fourth member joining a running group and the
               third evacuated onto it through the admin call: the index and
               the chunks follow, and the group keeps its majority without
@@ -64,6 +72,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -762,6 +771,190 @@ def blob_pool(binary, work):
         check(b"placement epoch 1 set" in f.read(), "the node logs the pool it set")
 
 
+def metal_call(port, ca, cert, call, host, state, rack="", power="", force=False):
+    """One of metal's host link calls, on metal's wire
+    (services/metal/include/kythira/metal/service_link.hpp)."""
+    body = {"Call": call, "Service": "s3_storage",
+            "Host": {"HostId": host, "Class": "storage", "Role": "s3_storage",
+                     "Kind": "linux", "State": state, "Rack": rack, "Spine": "",
+                     "PowerDomain": power, "ServiceVms": [], "Mixed": False,
+                     "CertificateSerial": "", "Trust": "tpm",
+                     "AllowHostedSoftware": False}}
+    if call in ("drain", "absence"):
+        body["Drain"] = {"Force": force, "DeadlineMs": 0}
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.load_cert_chain(cert[0], cert[1])
+    conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=30)
+    try:
+        conn.request("POST", "/kythira-metal/v1/host", body=json.dumps(body).encode(),
+                     headers={"Content-Type": "application/json"})
+        res = conn.getresponse()
+        text = res.read()
+        if res.status != 200:
+            raise Failure(f"metal {call} host {host} answered {res.status}: {text!r}")
+        return json.loads(text)
+    finally:
+        conn.close()
+
+
+def blob_get(port, ca, cert, path):
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.load_cert_chain(cert[0], cert[1])
+    conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=30)
+    try:
+        conn.request("GET", path)
+        res = conn.getresponse()
+        return res.status, res.read()
+    finally:
+        conn.close()
+
+
+def metal_hosts(binary, work):
+    print("metal: blob nodes on metal hosts, drained through metal's host link")
+    if shutil.which("openssl") is None:
+        print("  skipped: no openssl command to make layer identity certificates")
+        return
+    help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
+    if b"serves metal's host link" not in help_text:
+        print("  skipped: this build has no metal module")
+        return
+    hosts = (11, 12, 13, 14)
+    blobs = tuple(str(h) for h in hosts)
+    ca, certs = make_certs(work, (("meta", "gateway,front_end,data"), ("metal", "gateway"),
+                                  *((b, "segments") for b in blobs)), cluster="metal")
+    internal = {b: free_port() for b in blobs}
+
+    def tls(name):
+        return {"KYTHIRA_S3_CLUSTER": "metal", "KYTHIRA_S3_NODE_ID": name,
+                "KYTHIRA_S3_INTERNAL_TLS_CERT": certs[name][0],
+                "KYTHIRA_S3_INTERNAL_TLS_KEY": certs[name][1],
+                "KYTHIRA_S3_INTERNAL_TLS_CA": ca,
+                "KYTHIRA_S3_DATA_DIR": os.path.join(work, "metal-" + name)}
+
+    port, meta_internal, metal_port = free_port(), free_port(), free_port()
+    meta_env = {**tls("meta"), "KYTHIRA_S3_ROLES": "gateway,front_end,metadata",
+                "KYTHIRA_S3_LISTEN": f"127.0.0.1:{port}",
+                "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{meta_internal}",
+                "KYTHIRA_S3_METAL_LISTEN": f"127.0.0.1:{metal_port}",
+                "KYTHIRA_S3_METAL_TLS_CA": ca,
+                "KYTHIRA_S3_SWEEP_GRACE_SECONDS": "30",
+                "KYTHIRA_S3_INSECURE_PLAINTEXT": "1",
+                "KYTHIRA_S3_STATIC_KEYS_FILE": keys_file(work),
+                "KYTHIRA_S3_PLACEMENT": "pool",
+                # The operator's first pool, before metal has said anything.
+                "KYTHIRA_S3_BLOB_POOL": "11@x,12@x,13@x",
+                "KYTHIRA_S3_BLOB_ENDPOINTS": ",".join(
+                    f"{b}=https://127.0.0.1:{internal[b]}" for b in blobs),
+                "KYTHIRA_S3_WORKER_INTERVAL_SECONDS": "1"}
+    procs = {}
+    stop = threading.Event()
+    acked = {}
+    errors = []
+
+    def writer():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            body = os.urandom(256 * 1024)
+            try:
+                status, _, _ = request(port, "PUT", f"/metal/w{i}", body)
+            except OSError as e:
+                errors.append(f"w{i}: {e}")
+                continue
+            if status == 200:
+                acked[f"w{i}"] = body
+            time.sleep(0.05)
+
+    def placement():
+        return admin_call(meta_internal, ca, certs["meta"], "GET", "placement")[1]
+
+    def node(st, host):
+        return next((n for n in st["nodes"] if n.get("host_id") == host), None)
+
+    try:
+        for h, b in zip(hosts, blobs):
+            procs[b] = start(binary, {**tls(b), "KYTHIRA_S3_ROLES": "blobs",
+                                      "KYTHIRA_S3_PLACEMENT": "pool",
+                                      "KYTHIRA_METAL_HOST_ID": str(h),
+                                      "KYTHIRA_S3_INTERNAL_LISTEN": f"127.0.0.1:{internal[b]}"},
+                             os.path.join(work, f"metal-{b}.log"))
+        for b in blobs:
+            wait_for(internal[b], procs[b], f"blob node {b}")
+        procs["meta"] = start(binary, meta_env, os.path.join(work, "metal-meta.log"))
+        wait_for(port, procs["meta"], "the metadata node")
+
+        status, body = blob_get(internal["12"], ca, certs["meta"], "/_kythira/s3/blob/v1/host")
+        check(status == 200 and json.loads(body) == {"node": "12", "host_id": 12},
+              "a blob node reports its metal host to a metadata node")
+        status, _ = blob_get(internal["12"], ca, certs["13"], "/_kythira/s3/blob/v1/host")
+        check(status == 403, "and not to another blob node")
+
+        status, _, _ = request(port, "PUT", "/metal")
+        check(status == 200, "CreateBucket metal")
+        until("the first pool is set and its move ends",
+              lambda: placement()["epoch"] >= 1 and not placement()["moving"], budget=120)
+
+        racks = {11: ("r1", "pd-a"), 12: ("r2", "pd-a"), 13: ("r3", "pd-b"), 14: ("r4", "pd-b")}
+        for h in hosts:
+            rack, power = racks[h]
+            a = metal_call(metal_port, ca, certs["metal"], "join", h, "ready", rack, power)
+            check(a["Status"] == "done", f"host {h} joins once its node reported ({a})")
+            until(f"host {h} goes in service",
+                  lambda h=h, rack=rack, power=power: metal_call(
+                      metal_port, ca, certs["metal"], "refresh", h, "in_service", rack,
+                      power)["Status"] == "done", budget=120)
+        until("every host is in the pool and the move ends",
+              lambda: all(node(placement(), h) for h in hosts) and not placement()["moving"],
+              budget=120)
+        n13 = node(placement(), 13)
+        check(n13["group"] == "r3" and n13["domain"] == "pd-b",
+              "host 13's node takes its rack and power domain from metal")
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        time.sleep(2)
+        a = metal_call(metal_port, ca, certs["metal"], "refresh", 13, "cordoned", "r3", "pd-b")
+        check(a["Status"] == "done" and node(placement(), 13).get("cordoned"),
+              "a cordon applies at once")
+        a = metal_call(metal_port, ca, certs["metal"], "absence", 13, "cordoned", "r3", "pd-b")
+        check(a["Status"] == "done", f"host 13 may be away for a reboot ({a})")
+        first = metal_call(metal_port, ca, certs["metal"], "drain", 13, "draining", "r3", "pd-b")
+        check(first["Status"] == "pending", f"the drain starts the move ({first})")
+        until("the drain of host 13 finishes",
+              lambda: metal_call(metal_port, ca, certs["metal"], "drain", 13, "draining", "r3",
+                                 "pd-b")["Status"] == "done", budget=180)
+        time.sleep(2)
+        stop.set()
+        t.join(timeout=60)
+        check(len(acked) > 10, f"the writer kept writing during the drain ({len(acked)} acked)")
+        check(node(placement(), 13) is None, "host 13's node is out of the pool")
+
+        # The drained host's node goes away; every acknowledged object reads.
+        procs["13"].terminate()
+        procs["13"].wait(timeout=30)
+        unread = [key for key, body in acked.items()
+                  if request(port, "GET", f"/metal/{key}")[::2] != (200, body)]
+        check(not unread, f"every acknowledged object reads back ({len(acked)}, "
+                          f"unreadable: {unread[:5]})")
+
+        # Three nodes left for three copies: a second drain is refused.
+        a = metal_call(metal_port, ca, certs["metal"], "drain", 12, "draining", "r2", "pd-a")
+        check(a["Status"] == "refused" and "no target" in a["Detail"],
+              f"a drain below the copy count is refused ({a})")
+    finally:
+        stop.set()
+        for p in procs.values():
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+    with open(os.path.join(work, "metal-meta.log"), "rb") as f:
+        log = f.read()
+    check(b"metal drain host 13 -> done" in log, "the node logs metal's calls")
+
+
 def lost_mid_body(port, procs, name):
     """Starts a PUT through the gateway, kills front end `name` (the only
     one left) partway through its body, and checks the client is answered
@@ -1051,6 +1244,7 @@ def main():
         split(binary, work)
         gateway_apart(binary, work)
         blob_pool(binary, work)
+        metal_hosts(binary, work)
         help_text = subprocess.run([binary, "--help"], capture_output=True, timeout=30).stdout
         if b"runs the index on Raft" in help_text:
             raft_cluster(binary, work)
