@@ -50,6 +50,13 @@ kythira_khold_test(khold_block_store_fuzz_test khold_block_store_fuzz_test.cpp)
 # views, with a crash at every step of a cut workload.
 kythira_khold_test(khold_block_store_cut_test khold_block_store_cut_test.cpp)
 
+# Task 27b, Requirement 17.1: the snapshot geometry against the stripe
+# group's block mapping, the column part codec's vector, refusals and
+# interleaving, and seeded mutations of parts read back from the object
+# store (KYTHIRA_KHOLD_FUZZ_ITERATIONS).
+kythira_khold_test(khold_snapshot_geometry_test khold_snapshot_geometry_test.cpp)
+kythira_khold_test(khold_snapshot_geometry_fuzz_test khold_snapshot_geometry_fuzz_test.cpp)
+
 # Task 7, Requirements 1.2, 3.1 to 3.6, 5.1, 6.1, 7.2, 8.1 to 8.4 and 12.1:
 # the stripe group's command codec, geometry, admission, QoS share,
 # membership steps and reconcile plan on its own, then three Raft members
