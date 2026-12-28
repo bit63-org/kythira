@@ -26,8 +26,11 @@
 /// | `EC2_ZONES` | `<region>a=<region>-az1` | `name=id,...` |
 /// | `EC2_INSTANCE_TYPES_FILE` | Kythira's default types | the catalog (`ec2_region.hpp`) |
 /// | `EC2_MAX_BODY_BYTES` | 1 MiB | the largest request body |
+/// | `EC2_VOLUME_BACKENDS` | `hold` for both classes | `class=backend,...` (ec2_volume_classes.hpp)
+/// |
 
 #include <kythira/ec2/ec2_region.hpp>
+#include <kythira/ec2/ec2_volume_classes.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -54,6 +57,8 @@ struct ec2_node_options {
     std::vector<availability_zone> _zones;
     std::string _instance_types_file;
     std::uint64_t _max_body_bytes = std::uint64_t{1024} * 1024;
+    /// Each volume class's block backend (khold-block-service task 21).
+    volume_backend_classes _volume_backends;
 };
 
 /// Reads one variable; nullopt when unset.
@@ -197,6 +202,16 @@ namespace node_options_detail {
             return std::string("EC2_MAX_BODY_BYTES must be a number of bytes, at least 1024");
         }
         o._max_body_bytes = *n;
+    }
+    if (const auto v = env("EC2_VOLUME_BACKENDS")) {
+        const auto classes = parse_volume_backends(*v);
+        if (!classes) {
+            return std::string(
+                "EC2_VOLUME_BACKENDS must be class=backend,... with classes general and "
+                "provisioned and backends hold and khold, got '" +
+                *v + "'");
+        }
+        o._volume_backends = *classes;
     }
     return o;
 }

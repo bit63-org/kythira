@@ -98,6 +98,11 @@ kythira_ec2_test(ec2_vpc_service_test ec2_vpc_service_test.cpp)
 kythira_ec2_test(ec2_key_pairs_test ec2_key_pairs_test.cpp)
 kythira_ec2_test(ec2_account_settings_test ec2_account_settings_test.cpp)
 kythira_ec2_test(ec2_volumes_test ec2_volumes_test.cpp)
+# khold-block-service task 21, Requirement 18.3: EC2_VOLUME_BACKENDS
+# (each class's backend, hold by default), the router (new volumes by
+# class, the rest by the backend that holds the volume) and the volume
+# group's record space per backend, version 1 still read as hold's.
+kythira_ec2_test(ec2_volume_router_test ec2_volume_router_test.cpp)
 # What ec2_node serves before the data layer is hosted: its settings, and
 # the region describes over core's Beast server with SigV4 end to end.
 find_package(Threads REQUIRED)
