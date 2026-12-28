@@ -224,6 +224,16 @@ elseif(TARGET Boost::json)
     target_link_libraries(s3_placement_move_test PRIVATE Boost::json)
 endif()
 
+# Task 24: blob nodes on metal hosts (host fields, power domains, cordons)
+# and S3's half of metal's host link, on real chunk stores.
+add_raft_completion_test(s3_host_link_test s3_host_link_test.cpp)
+target_link_libraries(s3_host_link_test PRIVATE kythira_s3)
+if(TARGET boost_json)
+    target_link_libraries(s3_host_link_test PRIVATE boost_json)
+elseif(TARGET Boost::json)
+    target_link_libraries(s3_host_link_test PRIVATE Boost::json)
+endif()
+
 # Task 19: the live migration admin calls (placement switch, evacuation).
 add_raft_completion_test(s3_migration_test s3_migration_test.cpp)
 target_link_libraries(s3_migration_test PRIVATE kythira_s3)
@@ -339,6 +349,7 @@ set_tests_properties(
     s3_encryption_test
     s3_sweeps_test
     s3_placement_move_test
+    s3_host_link_test
     s3_migration_test
     s3_lifecycle_test
     s3_notifications_test

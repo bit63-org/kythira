@@ -84,10 +84,48 @@ map and reads try the new map's nodes, then the old map's, so no object is
 unreadable at any point. [migration-runbook.md](migration-runbook.md) has
 the calls.
 
+## Blob nodes on metal hosts
+
+A blob node can run on a bare-metal `s3_storage` host or in an S3 service
+VM on an antikythera storage host. Either way it is the same binary with
+the same node id (the host's), and metal hands its host to S3 through the
+host link (`s3_host_link.hpp`, run by the metadata leader):
+
+- **Joining.** A host joins once its blob node has enrolled and answers
+  with the host's id. It enters the pool only when metal says the host is
+  `in_service`, as a new map, so the move gives it its share of chunks.
+  Its placement group is metal's rack for the host and its domain the
+  rack's power domain. Copies spread across power domains first, then
+  racks, and a host runs at most one blob node, so two copies of a chunk
+  never share a machine.
+- **Cordons.** When metal cordons the host (or the host leaves service
+  for any reason), its node is cordoned in the map at once, even during
+  a move. A cordoned node takes no new chunks, from writes or from the
+  sweeper's repairs, which go to the next node in the chunk's ranking. It
+  keeps and serves what it holds, and nothing is released from it. If the
+  cordon would leave fewer accepting nodes than the write quorum, writes
+  ignore it rather than stop. Lifting a cordon is a new map, so chunks
+  written elsewhere in the meantime are read through the old map until
+  the move puts them back.
+- **Drains.** A drain is a new map without the node, followed by the
+  usual move. Metal polls until the move has ended. A drain that would
+  leave fewer nodes than copies is refused; a forced one leaves the node
+  cordoned and reports the chunks that stay short of copies. A `lost` or
+  retired host leaves the pool the same way, and its chunks are copied
+  back from the other copies.
+- **Reboots.** Metal asks before a host is away for one reboot. S3 agrees
+  when every chunk has a second copy and the other accepting nodes can
+  still take a write quorum, and asks metal to wait while a move runs.
+
+Co-located placement has no pool. A host running a co-located node is a
+metadata member, and its drain is refused until it is moved with
+`POST evacuate`.
+
+The map codec writes the new fields only when a node has them, so a
+cluster that does not use metal hosts writes what earlier versions read.
+
 ## Not here yet
 
 Erasure coding would be a third rule whose copies are shards
 (Requirement 15.5); callers of the placement see only "these nodes, this
-quorum", so it slots in without changing them. Blob nodes on bare metal
-and in service VMs, with placement groups from metal's host, rack and
-power-domain records, are task 24.
+quorum", so it slots in without changing them.

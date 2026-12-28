@@ -539,7 +539,11 @@ public:
             if (r._status == chunk_read_status::missing ||
                 r._status == chunk_read_status::corrupt) {
                 ++_stats.bad_copies;
-                bad.emplace_back(copy, r._status);
+                // A cordoned node takes no new chunks, repairs included
+                // (task 24): the sweeper sees to it once the cordon lifts.
+                if (!p.keeps(node)) {
+                    bad.emplace_back(copy, r._status);
+                }
             }
         }
         ++_stats.unreadable_chunks;

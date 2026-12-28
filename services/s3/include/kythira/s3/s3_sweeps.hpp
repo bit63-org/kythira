@@ -376,9 +376,11 @@ private:
             }
             (holds(node) ? holding : lacking).push_back(c->inv);
         }
+        // A cordoned node's copies stay until it is drained or the cordon
+        // lifts (task 24): neither placed nor released.
         std::vector<const chunk_inventory*> extra;
         for (const auto* h : holders) {
-            if (std::ranges::find(p.nodes, h->node()) == p.nodes.end()) {
+            if (std::ranges::find(p.nodes, h->node()) == p.nodes.end() && !p.keeps(h->node())) {
                 extra.push_back(h);
             }
         }
