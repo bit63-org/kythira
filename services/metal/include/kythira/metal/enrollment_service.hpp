@@ -304,6 +304,9 @@ struct renewal_caller {
     std::string serial_hex;
     /// The service VM renewing (`s3_storage`, task 7c); empty for the host.
     std::string service;
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo, lower-case hex
+    /// (`key_fingerprint`): a window host renews for this key (task 21b).
+    std::string key_sha256_hex;
 };
 
 /// Whether two certificate serials in hex are the same number: the
@@ -887,6 +890,9 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
 /// mutual TLS with its current certificate (task 8b-3).
 inline constexpr std::string_view host_renew_begin_path = "/kythira-metal/v1/host/renew/begin";
 inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/host/renew/finish";
+/// Where a host that enrolled through a window renews (task 21b): a CSR
+/// for its current key, no quote (Requirement 6.8).
+inline constexpr std::string_view host_renew_window_path = "/kythira-metal/v1/host/renew/window";
 
 /// The host or service VM a mutual-TLS client certificate names: exactly
 /// one `urn:kythira:metal:host:<id>` URI SAN, or one
@@ -929,14 +935,189 @@ inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/ho
     return out;
 }
 
+/// `POST /v1/enroll/window` (task 21b, Requirements 6.2 and 6.7): a host
+/// enrolls inside the window the operator opened for it, from one of its
+/// registered MACs, with a CSR naming it; no quote. Its role image must be
+/// up (`booting` or `enrolling`). The certificate's trust is `window`, or
+/// `hosted_software` for an antikythera host whose helm keeps its keys in
+/// software, the one antikythera host a window opens for. The window is
+/// used up by the enrollment.
+[[nodiscard]] inline auto accept_window_enroll(registry_access& registry,
+                                               const host_certificate_issuer& issuer,
+                                               std::string_view body,
+                                               const std::optional<std::string>& boot_node,
+                                               std::int64_t now_ms) -> enrollment_answer {
+    auto req = decode_window_request(body);
+    if (!req) {
+        return detail::refuse(400, "bad_request", req.error());
+    }
+    std::optional<host_record> h;
+    if (!registry.read([&](const registry_state_machine<>& sm) {
+            if (const auto* p = sm.host(req->host_id)) {
+                h = *p;
+            }
+        })) {
+        return detail::unavailable();
+    }
+    if (!h) {
+        return detail::refuse(404, "unknown_host", "no such host");
+    }
+    if (boot_node && h->boot_node != *boot_node) {
+        return detail::refuse(403, "not_allowed", "the host is not this boot node's");
+    }
+    if (h->window_expires_ms == 0 || now_ms >= h->window_expires_ms) {
+        return detail::refuse(403, "not_allowed",
+                              "no enrollment window is open for the host (OpenEnrollmentWindow)");
+    }
+    const auto mac = canonical_mac(req->mac);
+    if (!mac || std::ranges::find(h->identity.macs, *mac) == h->identity.macs.end()) {
+        return detail::refuse(403, "not_allowed",
+                              "the window is for the host's registered MACs only");
+    }
+    if (h->state != host_state::booting && h->state != host_state::enrolling) {
+        return detail::refuse(409, "not_allowed",
+                              "the host is " + std::string(to_string(h->state)) +
+                                  "; it enrolls only once its role image boots");
+    }
+    auto csr = check_csr(req->csr_pem, host_common_name(h->host_id));
+    if (!csr) {
+        return detail::refuse(400, "bad_request", csr.error());
+    }
+    // Requirement 6.2: a MAC is easy to claim, so by default the window
+    // enrolls only the key whose fingerprint the operator read on the
+    // host's console and confirmed. Until then the host is told its own
+    // fingerprint and tries again.
+    if (h->window_confirm) {
+        const auto fingerprint = key_fingerprint(csr->spki);
+        if (h->window_fingerprint.empty()) {
+            return detail::refuse(409, "awaiting_confirmation",
+                                  "the operator has not confirmed this host's key; confirm "
+                                  "fingerprint " +
+                                      fingerprint + " with ConfirmEnrollmentWindow");
+        }
+        if (h->window_fingerprint != fingerprint) {
+            return detail::refuse(
+                403, "not_allowed",
+                "the key is not the one the operator confirmed (fingerprint " + fingerprint + ")");
+        }
+    }
+    const auto actor = detail::actor_for(h->host_id, boot_node) + " (enrollment window)";
+    auto version = h->version;
+    if (h->state == host_state::booting) {
+        const auto r = registry.propose(
+            {.now_ms = now_ms,
+             .actor = actor,
+             .op = transition_command{.host_id = h->host_id,
+                                      .from = host_state::booting,
+                                      .to = host_state::enrolling,
+                                      .expected_version = version,
+                                      .reason = "enrollment through a window begun"}});
+        if (!r) {
+            return detail::unavailable();
+        }
+        if (!r->ok()) {
+            return detail::refuse(409, "not_allowed", r->detail);
+        }
+        version = r->version;
+    }
+    auto issued = issuer({.host_id = h->host_id, .kind = h->kind, .csr_pem = csr->pem});
+    if (!issued) {
+        return detail::refuse(500, "unavailable", "the CA did not issue: " + issued.error());
+    }
+    const auto r = registry.propose(
+        {.now_ms = now_ms,
+         .actor = actor,
+         .op = transition_command{.host_id = h->host_id,
+                                  .from = host_state::enrolling,
+                                  .to = host_state::checking,
+                                  .expected_version = version,
+                                  .reason = "enrolled through a window",
+                                  .certificate_serial = issued->serial_hex,
+                                  .certificate_issuer = issued->issuer_key_sha256}});
+    if (!r) {
+        return detail::unavailable();
+    }
+    if (!r->ok()) {
+        return detail::refuse(409, "not_allowed", r->detail);
+    }
+    return {.status = 200,
+            .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
+                                             issued->not_after)};
+}
+
+/// `POST /kythira-metal/v1/host/renew/window` from `caller` over mutual TLS
+/// (task 21b, Requirement 6.8): a host that enrolled through a window
+/// renews with a CSR for the key its current certificate holds. Its trust
+/// stays what it was; a TPM is a new enrollment.
+[[nodiscard]] inline auto accept_window_renew(registry_access& registry,
+                                              const host_certificate_issuer& issuer,
+                                              std::string_view body, const renewal_caller& caller,
+                                              std::int64_t now_ms) -> enrollment_answer {
+    auto csr_pem = decode_window_renew_request(body);
+    if (!csr_pem) {
+        return detail::refuse(400, "bad_request", csr_pem.error());
+    }
+    if (!caller.service.empty()) {
+        return detail::refuse(403, "not_allowed", "a service VM renews with its quote");
+    }
+    std::optional<host_record> h;
+    if (!registry.read([&](const registry_state_machine<>& sm) {
+            if (const auto* p = sm.host(caller.host_id)) {
+                h = *p;
+            }
+        })) {
+        return detail::unavailable();
+    }
+    if (!h) {
+        return detail::refuse(404, "unknown_host", "no such host");
+    }
+    if (!same_serial(h->certificate_serial, caller.serial_hex)) {
+        return detail::refuse(403, "not_allowed", "renewal needs the host's current certificate");
+    }
+    if (h->trust_level != trust::window && h->trust_level != trust::hosted_software) {
+        return detail::refuse(403, "not_allowed",
+                              "the host enrolled with its TPM: it renews with a fresh quote");
+    }
+    auto csr = check_csr(*csr_pem, host_common_name(h->host_id));
+    if (!csr) {
+        return detail::refuse(400, "bad_request", csr.error());
+    }
+    if (caller.key_sha256_hex.empty() || key_fingerprint(csr->spki) != caller.key_sha256_hex) {
+        return detail::refuse(403, "not_allowed",
+                              "the CSR is not for the key of the certificate renewing "
+                              "(Requirement 6.8)");
+    }
+    auto issued = issuer({.host_id = h->host_id, .kind = h->kind, .csr_pem = csr->pem});
+    if (!issued) {
+        return detail::refuse(500, "unavailable", "the CA did not issue: " + issued.error());
+    }
+    const auto r = registry.propose(
+        {.now_ms = now_ms,
+         .actor = "host/" + std::to_string(h->host_id),
+         .op = set_certificate_command{.host_id = h->host_id,
+                                       .certificate_serial = issued->serial_hex,
+                                       .certificate_issuer = issued->issuer_key_sha256}});
+    if (!r) {
+        return detail::unavailable();
+    }
+    if (!r->ok()) {
+        return detail::refuse(409, "not_allowed", r->detail);
+    }
+    return {.status = 200,
+            .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
+                                             issued->not_after)};
+}
+
 /// Serves a renewal call on the uplink listener from a client whose
 /// verified certificate carries `uri_sans` and `serial_hex`; nothing when
 /// `path` is not one. A certificate naming no host is refused (403).
 [[nodiscard]] inline auto serve_host_renewal(
     registry_access& registry, const host_certificate_issuer& issuer, std::string_view method,
     std::string_view path, std::string_view body, const std::vector<std::string>& uri_sans,
-    std::string_view serial_hex, std::int64_t now_ms) -> std::optional<enrollment_answer> {
-    if (path != host_renew_begin_path && path != host_renew_finish_path) {
+    std::string_view serial_hex, std::int64_t now_ms, std::string_view key_sha256_hex = {})
+    -> std::optional<enrollment_answer> {
+    if (path != host_renew_begin_path && path != host_renew_finish_path &&
+        path != host_renew_window_path) {
         return std::nullopt;
     }
     if (method != "POST") {
@@ -950,6 +1131,11 @@ inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/ho
         return detail::refuse(403, "not_allowed",
                               "renewal needs the host's or its service VM's own "
                               "certificate (one urn:kythira:metal:host:<id> name)");
+    }
+    if (path == host_renew_window_path) {
+        auto c = *caller;
+        c.key_sha256_hex = std::string(key_sha256_hex);
+        return accept_window_renew(registry, issuer, body, c, now_ms);
     }
     return path == host_renew_begin_path
                ? accept_renew_begin(registry, body, *caller, now_ms)
@@ -972,6 +1158,8 @@ inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/ho
             a = accept_enroll_begin(registry, body, boot_node, now_ms);
         } else if (step == "finish") {
             a = accept_enroll_finish(registry, issuer, body, boot_node, now_ms);
+        } else if (step == "window") {
+            a = accept_window_enroll(registry, issuer, body, boot_node, now_ms);
         } else {
             a = detail::refuse(404, "bad_request", "no such enrollment step");
         }

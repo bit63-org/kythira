@@ -725,9 +725,16 @@ Clark 2026-12-08). The merged registry already allows a storage
     link's host view carries `Trust` and `AllowHostedSoftware`, and
     `service_host_view::eligible(requires_tpm)` is the placement rule;
     snapshot version 13
-  - [ ] 21b. Window enrollment served: `POST /v1/enroll/window` and
-    `POST /v1/enroll/renew/window` (none of the window path is served yet,
-    for `linux` hosts either), `hosted_software` renewal for the same key
+  - [x] 21b. Window enrollment served: `POST /v1/enroll/window`
+    (`{host_id, mac, csr}`, from a registered MAC, inside the window, in
+    `booting` or `enrolling`; relayed by the boot node as the TPM calls
+    are), the window used up, trust `window` or `hosted_software`; renewal
+    at `/kythira-metal/v1/host/renew/window` over mutual TLS for the same
+    key only (the CSR's SPKI hash equals the presented certificate's);
+    the console fingerprint confirmation (Requirement 6.2):
+    `OpenEnrollmentWindow` `ConfirmFingerprint` (on by default), the new
+    `ConfirmEnrollmentWindow` (`HostId`, `Fingerprint`), and a window
+    that waits enrolls only the confirmed key; snapshot version 14
   - [ ] 21c. Placement in the services: `trust: tpm` on EC2 instance
     types and tenants and on khold volume classes, read through
     `eligible`; and the custody from helm's hardware identity (report

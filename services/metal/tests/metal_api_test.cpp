@@ -281,6 +281,26 @@ BOOST_AUTO_TEST_CASE(enrollment_windows_and_unclaimed_reports) {
     auto r = f.send("OpenEnrollmentWindow", {{"HostId", id}, {"Minutes", 30}});
     BOOST_TEST_REQUIRE(r.status == 200, r.raw);
     BOOST_TEST(f.host(id).contains("EnrollmentWindowExpiresAt"));
+    // Confirmation of the console fingerprint is on unless turned off
+    // (Requirement 6.2, task 21b), and the operator confirms it.
+    BOOST_TEST(f.host(id).at("EnrollmentWindowConfirmFingerprint").as_bool());
+    BOOST_TEST(!f.host(id).contains("EnrollmentWindowFingerprint"));
+    const auto fp = std::string(64, 'b');
+    BOOST_TEST(f.send("ConfirmEnrollmentWindow", {{"HostId", id}, {"Fingerprint", "b1"}}).status ==
+               400);
+    BOOST_TEST(f.send("ConfirmEnrollmentWindow", {{"HostId", id}, {"Fingerprint", fp}}, "AKIAREAD",
+                      "read-secret")
+                   .status == 403);
+    r = f.send("ConfirmEnrollmentWindow", {{"HostId", id}, {"Fingerprint", std::string(64, 'B')}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(f.host(id).at("EnrollmentWindowFingerprint").as_string() == fp);
+    r = f.send("OpenEnrollmentWindow",
+               {{"HostId", id}, {"Minutes", 30}, {"ConfirmFingerprint", false}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(!f.host(id).at("EnrollmentWindowConfirmFingerprint").as_bool());
+    BOOST_TEST(!f.host(id).contains("EnrollmentWindowFingerprint"));
+    BOOST_TEST(f.send("ConfirmEnrollmentWindow", {{"HostId", id}, {"Fingerprint", fp}}).status ==
+               409);
 
     // An antikythera host enrolls only with its TPM.
     json::object vm{{"Class", "diskless"},

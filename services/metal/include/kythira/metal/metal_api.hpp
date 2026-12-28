@@ -51,6 +51,8 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -442,6 +444,10 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     }
     if (h.window_expires_ms != 0) {
         o["EnrollmentWindowExpiresAt"] = seconds(h.window_expires_ms);
+        o["EnrollmentWindowConfirmFingerprint"] = h.window_confirm;
+        if (!h.window_fingerprint.empty()) {
+            o["EnrollmentWindowFingerprint"] = h.window_fingerprint;
+        }
     }
     if (!h.layout.empty()) {
         o["Layout"] = layout_json(h.layout);
@@ -956,6 +962,8 @@ private:
                 return update_host_layout(c);
             case api_operation::confirm_power_task:
                 return confirm_power_task(c);
+            case api_operation::confirm_enrollment_window:
+                return confirm_window(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -1180,6 +1188,8 @@ private:
             return *failure;
         }
         const auto minutes = c.in.u64("Minutes");
+        // Requirement 6.2: on unless the operator turns it off.
+        const auto confirm = !c.in.has("ConfirmFingerprint") || c.in.boolean("ConfirmFingerprint");
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1189,8 +1199,29 @@ private:
         return commit(
             c,
             open_window_command{.host_id = id,
-                                .duration_ms = static_cast<std::int64_t>(minutes) * 60'000},
+                                .duration_ms = static_cast<std::int64_t>(minutes) * 60'000,
+                                .confirm_fingerprint = confirm},
             "", host_answer);
+    }
+
+    /// `ConfirmEnrollmentWindow` (Requirement 6.2, task 21b): `Fingerprint`
+    /// as the host's console shows it.
+    [[nodiscard]] auto confirm_window(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        auto fingerprint = c.in.string("Fingerprint");
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        std::ranges::transform(fingerprint, fingerprint.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        return commit(c,
+                      confirm_window_command{.host_id = id, .fingerprint = std::move(fingerprint)},
+                      "", host_answer);
     }
 
     /// `Force` and `DeadlineMinutes` on a call that drains (task 11,

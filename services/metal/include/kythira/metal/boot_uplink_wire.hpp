@@ -93,6 +93,8 @@ inline constexpr std::string_view boot_wipe_path = "/kythira-metal/v1/boot/wipe"
 /// A host's enrollment steps, relayed (task 8b).
 inline constexpr std::string_view boot_enroll_begin_path = "/kythira-metal/v1/boot/enroll/begin";
 inline constexpr std::string_view boot_enroll_finish_path = "/kythira-metal/v1/boot/enroll/finish";
+/// A host's enrollment through a window, relayed (task 21b).
+inline constexpr std::string_view boot_enroll_window_path = "/kythira-metal/v1/boot/enroll/window";
 /// The most power steps, and the largest body, one answer carries.
 inline constexpr std::size_t max_power_steps = 4096;
 inline constexpr std::size_t max_power_steps_body = std::size_t{48} << 20U;
@@ -397,14 +399,18 @@ struct boot_uplink_response {
                 .content_type = "application/json",
                 .body = encode_checks_answer(a)};
     }
-    if (method == "POST" && (path == boot_enroll_begin_path || path == boot_enroll_finish_path)) {
+    if (method == "POST" && (path == boot_enroll_begin_path || path == boot_enroll_finish_path ||
+                             path == boot_enroll_window_path)) {
         if (enroll == nullptr || !*enroll) {
             return json_error(501, "this data layer has no CA to issue host certificates with");
         }
         if (body.size() > max_enrollment_body) {
             return json_error(413, "the request is larger than 64 KiB");
         }
-        auto a = (*enroll)(path == boot_enroll_begin_path ? "begin" : "finish", body, node, now_ms);
+        const std::string_view step = path == boot_enroll_begin_path    ? "begin"
+                                      : path == boot_enroll_finish_path ? "finish"
+                                                                        : "window";
+        auto a = (*enroll)(step, body, node, now_ms);
         if (!a) {
             return json_error(503, "the registry is unreachable; send the request again");
         }
@@ -474,12 +480,13 @@ public:
 
     [[nodiscard]] auto enroll(std::string_view step, std::string_view body)
         -> std::optional<std::pair<unsigned, std::string>> override {
-        if (step != "begin" && step != "finish") {
+        if (step != "begin" && step != "finish" && step != "window") {
             return std::pair{404U, encode_error_reply("bad_request", "no such enrollment step")};
         }
-        auto r = _transport(
-            "POST", std::string(step == "begin" ? boot_enroll_begin_path : boot_enroll_finish_path),
-            std::string(body));
+        const auto path = step == "begin"    ? boot_enroll_begin_path
+                          : step == "finish" ? boot_enroll_finish_path
+                                             : boot_enroll_window_path;
+        auto r = _transport("POST", std::string(path), std::string(body));
         if (!r || r->first == 503) {
             return std::nullopt;
         }

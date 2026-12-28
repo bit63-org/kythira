@@ -429,6 +429,44 @@ operator's per-host flag. The service link's host view carries both, and
 `service_host_view::eligible(requires_tpm)` is the placement rule EC2 and
 khold apply (task 21c). The window endpoints are task 21b.
 
+As built (task 21b), `accept_window_enroll` serves
+`POST /v1/enroll/window` with the body `{host_id, mac, csr}`; the boot
+surface and the uplink relay it as step `window`, as they relay `begin`
+and `finish`. The data layer refuses unless the window is open, the MAC
+is one of the host's registered MACs, and the host's role image is up
+(`booting` or `enrolling`). It then checks the CSR names the host, moves
+the host to `enrolling` if it is not there yet, issues, and moves it to
+`checking` with the serial and no attestation key. The state machine
+then sets the trust (`window`, or `hosted_software` for software
+custody) and clears the window, so one window gives one certificate.
+Renewal is served where the TPM renewal is, on the data members' uplink
+listener (task 8b-3), at `/kythira-metal/v1/host/renew/window` rather
+than the `/v1/enroll/renew/window` this section first named. It takes
+`{csr}` and accepts it only from a `window` or `hosted_software` host's
+current certificate, for the same key (Requirement 6.8): the SHA-256 of
+the CSR's SubjectPublicKeyInfo must equal the presented certificate's.
+The trust stays what it was. A TPM-enrolled host is refused there and
+renews with a quote.
+
+A MAC is easy to claim on the boot network, so a window confirms the
+key by default (Requirement 6.2). `OpenEnrollmentWindow` takes
+`ConfirmFingerprint`, which is on unless the operator sets it to false.
+Such a window answers a host's first `POST /v1/enroll/window` with 409
+`awaiting_confirmation` and the key's fingerprint: SHA-256 of its
+SubjectPublicKeyInfo, as 64 lower-case hex digits (`key_fingerprint`).
+The host shows that fingerprint on its console and tries again. The
+operator reads it there and calls `ConfirmEnrollmentWindow` (`HostId`,
+`Fingerprint`; read-write role). After that the window enrolls that key
+and refuses any other with 403. `DescribeHosts` shows
+`EnrollmentWindowConfirmFingerprint` and the confirmed
+`EnrollmentWindowFingerprint`. Opening a window again clears the
+confirmed fingerprint, and so does enrollment. Confirming needs an open
+window that asked for confirmation. The host record keeps the flag and
+the fingerprint (snapshot version 14). An open-window command written
+before the flag existed decodes with the flag off, as it was applied.
+No role image sends a window enrollment yet: the image's init enrolls
+with its TPM only.
+
 As built (task 7a), a role image enrolls in raw TPM commands
 (`host_attestation.hpp`), as the discovery image reads its EK, so the
 image carries no TSS:

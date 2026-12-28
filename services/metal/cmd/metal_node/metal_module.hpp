@@ -1318,9 +1318,9 @@ private:
             // (task 8b-3); the leader answers, as for a boot node.
 #if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
             if (_enrollment) {
-                const auto a = m::serve_host_renewal(*_registry, _issuer, req.method_string(), path,
-                                                     req.body(), ctx.client_uri_sans,
-                                                     ctx.client_serial_hex, now_ms());
+                const auto a = m::serve_host_renewal(
+                    *_registry, _issuer, req.method_string(), path, req.body(), ctx.client_uri_sans,
+                    ctx.client_serial_hex, now_ms(), ctx.client_key_sha256_hex);
                 if (a) {
                     return reply(a->status, "application/json", a->body);
                 }

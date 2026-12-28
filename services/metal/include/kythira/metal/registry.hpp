@@ -704,6 +704,12 @@ struct host_record {
     host_goal goal = host_goal::none;
     /// An open enrollment window's end (registry clock); 0 for none.
     std::int64_t window_expires_ms = 0;
+    /// The open window waits for the operator to confirm the key
+    /// fingerprint the host shows on its console (Requirement 6.2,
+    /// `confirm_fingerprint`; task 21b), and the fingerprint confirmed
+    /// (`ConfirmEnrollmentWindow`), empty until then.
+    bool window_confirm = false;
+    std::string window_fingerprint;
     /// The event that moved the host into its current state (the
     /// registration for `registered`), so a state visited twice (booting
     /// on a reprovision) is two entries with their own steps.
@@ -1015,8 +1021,24 @@ struct set_goal_command {
 struct open_window_command {
     std::uint64_t host_id = 0;
     std::int64_t duration_ms = 0;
+    /// Enroll only a key whose fingerprint the operator confirmed
+    /// (Requirement 6.2, task 21b). On by default; appended, and a
+    /// command written before it decodes as off, as it was applied.
+    bool confirm_fingerprint = true;
 
     friend auto operator==(const open_window_command&, const open_window_command&)
+        -> bool = default;
+};
+
+/// ConfirmEnrollmentWindow (Requirement 6.2, task 21b): the operator read
+/// `fingerprint` (SHA-256 of the key's SubjectPublicKeyInfo, 64 lower-case
+/// hex digits, `key_fingerprint`) on the host's console, and the open
+/// window now enrolls that key and no other.
+struct confirm_window_command {
+    std::uint64_t host_id = 0;
+    std::string fingerprint;
+
+    friend auto operator==(const confirm_window_command&, const confirm_window_command&)
         -> bool = default;
 };
 
@@ -1219,15 +1241,14 @@ struct set_service_certificate_command {
                            const set_service_certificate_command&) -> bool = default;
 };
 
-using registry_operation =
-    std::variant<register_host_command, update_host_command, transition_command,
-                 set_certificate_command, put_image_command, delete_image_command,
-                 put_boot_node_command, boot_node_seen_command, remove_boot_node_command,
-                 report_unclaimed_command, discard_unclaimed_command, set_goal_command,
-                 open_window_command, begin_step_command, step_power_command, report_step_command,
-                 register_rack_command, update_rack_command, report_topology_command,
-                 report_checks_command, report_wipe_command, begin_enrollment_command,
-                 begin_service_enrollment_command, set_service_certificate_command>;
+using registry_operation = std::variant<
+    register_host_command, update_host_command, transition_command, set_certificate_command,
+    put_image_command, delete_image_command, put_boot_node_command, boot_node_seen_command,
+    remove_boot_node_command, report_unclaimed_command, discard_unclaimed_command, set_goal_command,
+    open_window_command, begin_step_command, step_power_command, report_step_command,
+    register_rack_command, update_rack_command, report_topology_command, report_checks_command,
+    report_wipe_command, begin_enrollment_command, begin_service_enrollment_command,
+    set_service_certificate_command, confirm_window_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1482,7 +1503,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                     put(w, c.role->layout);
                 }
             } else if constexpr (std::is_same_v<T, open_window_command>) {
-                w.u64(c.host_id).i64(c.duration_ms);
+                w.u64(c.host_id).i64(c.duration_ms).boolean(c.confirm_fingerprint);
+            } else if constexpr (std::is_same_v<T, confirm_window_command>) {
+                w.u64(c.host_id).str(c.fingerprint);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
                 w.u64(c.host_id);
                 put_state(w, c.state);
@@ -1690,6 +1713,7 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             open_window_command c;
             c.host_id = r.u64();
             c.duration_ms = r.i64();
+            c.confirm_fingerprint = !r.rest().empty() && r.boolean();
             return c;
         }
         case 14: {
@@ -1777,6 +1801,12 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.certificate_serial = r.str(registry_limits::certificate_serial);
             c.ak_public = r.octets(registry_limits::tpm_object);
             c.certificate_issuer = r.octets(registry_limits::hash);
+            return c;
+        }
+        case 25: {
+            confirm_window_command c;
+            c.host_id = r.u64();
+            c.fingerprint = r.str(registry_limits::hash * 2);
             return c;
         }
         default:
@@ -2055,7 +2085,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 13;
+    static constexpr std::uint8_t snapshot_version = 14;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2631,6 +2661,8 @@ private:
             op.to == host_state::lost) {
             // Enrolled (or gone): the window has done its job.
             h.window_expires_ms = 0;
+            h.window_confirm = false;
+            h.window_fingerprint.clear();
         }
         std::string detail = op.reason;
         if (enrolled) {
@@ -3283,8 +3315,42 @@ private:
                 return wrong_state_result(h, "a window is for a host not yet enrolled");
         }
         h.window_expires_ms = _clock_ms + op.duration_ms;
+        h.window_confirm = op.confirm_fingerprint;
+        h.window_fingerprint.clear();
         append_event(h, c, event_kind::enrollment_window, h.state, h.state,
-                     "enrollment window for " + std::to_string(op.duration_ms / 1000) + " s");
+                     "enrollment window for " + std::to_string(op.duration_ms / 1000) + " s" +
+                         (op.confirm_fingerprint ? ", key fingerprint to be confirmed" : ""));
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const confirm_window_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        const auto hex = op.fingerprint.size() == registry_limits::hash * 2 &&
+                         std::ranges::all_of(op.fingerprint, [](char ch) {
+                             return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+                         });
+        if (!hex) {
+            return fail(registry_status::invalid_parameter,
+                        "a key fingerprint is 64 lower-case hex digits (SHA-256 of the key)");
+        }
+        if (h.window_expires_ms == 0 || _clock_ms >= h.window_expires_ms) {
+            return wrong_state_result(h, "no enrollment window is open for the host");
+        }
+        if (!h.window_confirm) {
+            return wrong_state_result(h, "the window was opened without ConfirmFingerprint");
+        }
+        if (h.window_fingerprint == op.fingerprint) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        h.window_fingerprint = op.fingerprint;
+        append_event(h, c, event_kind::enrollment_window, h.state, h.state,
+                     "key fingerprint " + op.fingerprint + " confirmed");
         return host_result(h);
     }
 
@@ -3620,6 +3686,7 @@ private:
         w.u8(static_cast<std::uint8_t>(h.custody))
             .u8(static_cast<std::uint8_t>(h.trust_level))
             .boolean(h.allow_hosted_software);
+        w.boolean(h.window_confirm).str(h.window_fingerprint);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3740,6 +3807,10 @@ private:
             h.trust_level =
                 r.enumeration<trust>(0, static_cast<std::uint8_t>(trust::hosted_software));
             h.allow_hosted_software = r.boolean();
+        }
+        if (version >= 14) {
+            h.window_confirm = r.boolean();
+            h.window_fingerprint = r.str(registry_limits::hash * 2);
         }
         return h;
     }
