@@ -712,4 +712,24 @@ Clark 2026-12-08). The merged registry already allows a storage
     for `hosted_software` `vm_host` work
   - antikythera side: helm's window enrollment client (helm-kvm-guests
     task 7) speaks the two window endpoints
+  - [x] 21a. The trust levels in the registry, enrollment and service
+    links: `key_custody` (`none`, `tpm`, `software`) on the host record,
+    antikythera hosts only and changed only before enrollment, taken by
+    `RegisterHost`/`UpdateHost` `KeyCustody` until the helm driver (task
+    16) feeds it from the hardware identity; `trust::hosted_tpm` and
+    `trust::hosted_software`, recorded at enrolling to checking and
+    cleared with the certificate; a `tpm` custody's quote covers PCRs
+    0-7, 11, 13 and 15 (PCR 13 from its image, 0-7 pinned at the first
+    attested boot); a `software` custody may open a window and a TPM
+    enrollment fails it; `UpdateHost` `AllowHostedSoftware`; the service
+    link's host view carries `Trust` and `AllowHostedSoftware`, and
+    `service_host_view::eligible(requires_tpm)` is the placement rule;
+    snapshot version 13
+  - [ ] 21b. Window enrollment served: `POST /v1/enroll/window` and
+    `POST /v1/enroll/renew/window` (none of the window path is served yet,
+    for `linux` hosts either), `hosted_software` renewal for the same key
+  - [ ] 21c. Placement in the services: `trust: tpm` on EC2 instance
+    types and tenants and on khold volume classes, read through
+    `eligible`; and the custody from helm's hardware identity (report
+    kind 3) once the helm driver (task 16) carries it
   - _Requirements: 6.7, 6.8, 6.9_

@@ -473,6 +473,17 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (h.storage_link_mbps != 0) {
         o["StorageLinkMbps"] = h.storage_link_mbps;
     }
+    // Task 21 (Requirements 6.7-6.9): where helm keeps an antikythera
+    // host's keys, what its enrollment proved, and the operator's flag.
+    if (h.custody != key_custody::none) {
+        o["KeyCustody"] = to_string(h.custody);
+    }
+    if (h.trust_level != trust::none) {
+        o["Trust"] = to_string(h.trust_level);
+    }
+    if (h.allow_hosted_software) {
+        o["AllowHostedSoftware"] = true;
+    }
     if (h.checks) {
         // The last self-check report (task 9), so an operator sees what a
         // failed check saw.
@@ -995,6 +1006,13 @@ private:
                 return invalid(e);
             }
         }
+        if (c.in.has("KeyCustody")) {
+            const auto k = parse_key_custody(c.in.string("KeyCustody"));
+            if (!k) {
+                return invalid("KeyCustody is not none, tpm or software");
+            }
+            op.custody = *k;
+        }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1058,6 +1076,16 @@ private:
                 return invalid("StorageLinkMbps is past 1.6 Tb/s");
             }
             op.storage_link_mbps = static_cast<std::uint32_t>(v);
+        }
+        if (c.in.has("KeyCustody")) {
+            const auto k = parse_key_custody(c.in.string("KeyCustody"));
+            if (!k) {
+                return invalid("KeyCustody is not none, tpm or software");
+            }
+            op.custody = k;
+        }
+        if (c.in.has("AllowHostedSoftware")) {
+            op.allow_hosted_software = c.in.boolean("AllowHostedSoftware", false);
         }
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);

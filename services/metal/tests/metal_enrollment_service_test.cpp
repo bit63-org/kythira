@@ -766,3 +766,130 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
     BOOST_TEST((std::ranges::find(h.revoked_serials, vm_renewed) != h.revoked_serials.end()));
     BOOST_TEST((std::ranges::find(h.revoked_serials, host_serial) != h.revoked_serials.end()));
 }
+
+// Task 21, Requirements 6.7-6.9: where an antikythera host's helm keeps
+// its keys decides how it may enroll and what trust it earns. In the
+// host's TPM (helm in KVM guests through hull's proxy) it enrolls by quote
+// over PCRs 0-7, 11, 13 and 15 and is `hosted_tpm`; in software it may
+// open a window and enrolling with a TPM fails it; a `linux` host stays
+// `tpm`. Placement reads the trust from the host's service view.
+BOOST_AUTO_TEST_CASE(a_kvm_hosts_key_custody_decides_how_it_enrolls_and_its_trust) {
+    world w;
+    w.tpm.extend(m::extra_files_pcr, bytes_of("helm guest image"));
+    const auto image = w.put(m::put_image_command{.name = "hull-1",
+                                                  .role = m::host_role::vm_host,
+                                                  .kind = m::host_kind::antikythera,
+                                                  .s3_bucket = "images",
+                                                  .s3_key = "hull-1.efi",
+                                                  .digest = m::bytes(32, 8),
+                                                  .pcr11 = w.tpm.pcr(m::image_pcr),
+                                                  .pcr13 = w.tpm.pcr(m::extra_files_pcr)})
+                           .id;
+    const auto no13 = w.put(m::put_image_command{.name = "hull-0",
+                                                 .role = m::host_role::vm_host,
+                                                 .kind = m::host_kind::antikythera,
+                                                 .s3_bucket = "images",
+                                                 .s3_key = "hull-0.efi",
+                                                 .digest = m::bytes(32, 6),
+                                                 .pcr11 = w.tpm.pcr(m::image_pcr)})
+                          .id;
+    auto kvm_host = [&](m::key_custody custody, m::bytes ek_hash, std::uint64_t image_id,
+                        std::string mac) {
+        m::register_host_command c;
+        c.cls = m::host_class::diskless;
+        c.role = m::host_role::vm_host;
+        c.kind = m::host_kind::antikythera;
+        c.identity = {.ek_hash = std::move(ek_hash), .macs = {mac}, .serial = "SN-" + mac};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = image_id;
+        c.boot_node = "bn-1";
+        c.custody = custody;
+        return w.put(c).id;
+    };
+
+    // A custody is antikythera's to report, and part of the identity.
+    m::register_host_command linux_custody;
+    linux_custody.identity = {.ek_hash = m::bytes(32, 0x11), .macs = {"02:00:00:00:21:09"}};
+    linux_custody.power.driver = m::power_driver::simulated;
+    linux_custody.custody = m::key_custody::tpm;
+    auto r = w.registry.propose({.now_ms = ++w.now, .actor = "operator", .op = linux_custody});
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST((r->status == m::registry_status::invalid_parameter), r->detail);
+
+    // Helm's keys in the host's TPM: the wider quote, then hosted_tpm.
+    const auto hosted =
+        kvm_host(m::key_custody::tpm, m::ek_hash(w.tpm.ek_public()), image, "02:00:00:00:21:01");
+    r = w.registry.propose(
+        {.now_ms = ++w.now, .actor = "operator", .op = m::open_window_command{hosted, 60'000}});
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(!r->ok());  // a window is for software custody only
+    w.boot_role_image(hosted);
+    const auto challenge = w.begin(hosted);
+    BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
+    const auto session = w.host(hosted).enrollment;
+    BOOST_TEST_REQUIRE(session.has_value());
+    BOOST_TEST((session->pcrs == std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 11, 13, 15}));
+    const auto a = m::accept_enroll_finish(w.registry, w.issuer, w.finish_body(hosted, challenge),
+                                           "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    auto h = w.host(hosted);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST((h.trust_level == m::trust::hosted_tpm));
+    BOOST_TEST(h.pinned_pcrs.size() == 8U);
+    m::update_host_command late{.host_id = hosted, .custody = m::key_custody::software};
+    r = w.registry.propose({.now_ms = ++w.now, .actor = "operator", .op = late});
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST((r->status == m::registry_status::wrong_state), r->detail);
+
+    // The trust and the operator's flag reach the services' placement.
+    auto view = m::service_view(h, nullptr);
+    BOOST_TEST(view.eligible(false));
+    BOOST_TEST(!view.eligible(true));
+    w.put(m::update_host_command{.host_id = hosted, .allow_hosted_software = true});
+    BOOST_TEST(w.host(hosted).allow_hosted_software);
+
+    // And they survive a snapshot.
+    BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+        m::registry_state_machine<> copy;
+        copy.restore_from_snapshot(sm.get_state(), 1);
+        BOOST_TEST((copy.host(hosted)->custody == m::key_custody::tpm));
+        BOOST_TEST((copy.host(hosted)->trust_level == m::trust::hosted_tpm));
+        BOOST_TEST(copy.host(hosted)->allow_hosted_software);
+    }));
+
+    // A hosted_tpm host's image must record PCR 13.
+    const auto missing =
+        kvm_host(m::key_custody::tpm, m::bytes(32, 0x22), no13, "02:00:00:00:21:02");
+    w.boot_role_image(missing);
+    auto refused = w.begin(missing);
+    BOOST_TEST(refused.status == 409U, refused.body);
+    BOOST_TEST(has(error_of(refused), "no PCR 13"), error_of(refused));
+
+    // Helm's keys in software: a window may open, and a TPM enrollment,
+    // which disagrees with the custody, fails the host.
+    const auto soft =
+        kvm_host(m::key_custody::software, m::bytes(32, 0x33), image, "02:00:00:00:21:03");
+    w.put(m::open_window_command{soft, 60'000});
+    w.boot_role_image(soft);
+    refused = w.begin(soft);
+    BOOST_TEST(refused.status == 403U, refused.body);
+    BOOST_TEST(has(error_of(refused), "in software"), error_of(refused));
+    h = w.host(soft);
+    BOOST_TEST(h.state == failed);
+    BOOST_TEST(has(h.failure_reason, "enrollment window"), h.failure_reason);
+    BOOST_TEST(h.certificate_serial.empty());
+    BOOST_TEST((h.trust_level == m::trust::none));
+
+    // A linux host's TPM enrollment is plain tpm, eligible for everything.
+    w.tpm = m::simulated_tpm("plain");  // its own machine
+    for (const unsigned pcr : {0U, 2U, 7U}) {
+        w.tpm.extend(pcr, bytes_of("firmware"));
+    }
+    w.tpm.extend(m::image_pcr, bytes_of("role image"));
+    const auto plain = w.add_host();
+    w.boot_role_image(plain);
+    (void)w.enroll(plain);
+    h = w.host(plain);
+    BOOST_TEST((h.trust_level == m::trust::tpm));
+    BOOST_TEST(m::service_view(h, nullptr).eligible(true));
+}

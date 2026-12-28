@@ -26,6 +26,7 @@
 #include <ostream>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace m = kythira::metal;
@@ -428,4 +429,45 @@ BOOST_AUTO_TEST_CASE(an_unreachable_or_refusing_service_holds_or_fails_the_join)
     BOOST_TEST_REQUIRE(w.goal(k, m::host_goal::in_service).ok());
     BOOST_TEST_REQUIRE(w.until(w.in(k, failed)));
     BOOST_TEST(w.host(k).failure_reason.find("khold refused the host") != std::string::npos);
+}
+
+// Task 21: a host's trust and the operator's hosted_software flag cross the
+// link, so a service's placement can require `trust: tpm` (Requirement
+// 6.9); a request from before them still decodes.
+BOOST_AUTO_TEST_CASE(a_hosts_trust_crosses_the_link_for_placement) {
+    m::host_record h;
+    h.host_id = 4;
+    h.cls = m::host_class::diskless;
+    h.role = m::host_role::vm_host;
+    h.kind = m::host_kind::antikythera;
+    h.state = m::host_state::ready;
+    h.trust_level = m::trust::hosted_software;
+    h.allow_hosted_software = true;
+    m::link_request req{.call = m::link_call::join,
+                        .service = m::owning_service::ec2,
+                        .host = m::service_view(h, nullptr)};
+    const auto text = m::encode_link_request(req);
+    auto back = m::decode_link_request(text);
+    BOOST_TEST_REQUIRE(back.ok(), back.error());
+    BOOST_TEST((back.value().host == req.host));
+    BOOST_TEST(back.value().host.eligible(false));
+    BOOST_TEST(!back.value().host.eligible(true));
+    h.allow_hosted_software = false;
+    BOOST_TEST(!m::service_view(h, nullptr).eligible(false));
+    for (const auto [t, plain, tpm_only] :
+         {std::tuple{m::trust::tpm, true, true}, std::tuple{m::trust::hosted_tpm, true, false},
+          std::tuple{m::trust::window, true, false}, std::tuple{m::trust::none, false, false}}) {
+        h.trust_level = t;
+        BOOST_TEST(m::service_view(h, nullptr).eligible(false) == plain);
+        BOOST_TEST(m::service_view(h, nullptr).eligible(true) == tpm_only);
+    }
+
+    auto o = boost::json::parse(text).as_object();
+    o.at("Host").as_object().erase("Trust");
+    o.at("Host").as_object().erase("AllowHostedSoftware");
+    back = m::decode_link_request(boost::json::serialize(o));
+    BOOST_TEST_REQUIRE(back.ok(), back.error());
+    BOOST_TEST((back.value().host.trust_level == m::trust::none));
+    o.at("Host").as_object()["Trust"] = "card";
+    BOOST_TEST(!m::decode_link_request(boost::json::serialize(o)).ok());
 }

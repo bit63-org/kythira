@@ -889,8 +889,10 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // (10), no self-check report (1), no storage link override (4), no
     // revoked serials, wipe token or wipe report (9), no role change (1),
     // no attestation key or enrollment session (5), no certificate issuer
-    // (4), no service VM credentials (4) and five empty counts (20), all
-    // zero bytes. Version 11 has no service VM credentials, version 10 no
+    // (4), no service VM credentials (4), no key custody, trust or hosted
+    // software flag (3) and five empty counts (20), all zero bytes.
+    // Version 12 has no custody, trust or flag, version 11 no service VM
+    // credentials, version 10 no
     // issuer, version 9 no attestation key or session,
     // version 8 no role change, version 7 no revocations or wipe,
     // version 6 no override,
@@ -901,11 +903,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 76U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 76, current.end(),
+    BOOST_TEST_REQUIRE(current.size() > 79U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 79, current.end(),
                                    [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 76);
+        std::vector<std::byte> out(current.begin(), current.end() - 79);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -913,13 +915,13 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     auto v1 = older(1, 16);
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
-          older(8, 62), older(9, 63), older(10, 68), older(11, 72)}) {
+          older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{13};
+    v1[0] = std::byte{14};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1005,6 +1007,9 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     reg.rack = "r1";
     reg.layout = sample_layout();
     ops.emplace_back(reg);
+    auto hosted = reg;  // task 21's custody, appended
+    hosted.custody = m::key_custody::tpm;
+    ops.emplace_back(hosted);
     m::update_host_command upd{.host_id = 3, .expected_version = 9};
     upd.placement = m::host_placement{};
     upd.identity = identity_of(2);
@@ -1015,6 +1020,11 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
     upd.layout = m::service_layout{};
     upd.storage_link_mbps = 1000;
     ops.emplace_back(upd);
+    auto custody_upd = upd;  // task 21's custody and flag, appended
+    custody_upd.custody = m::key_custody::software;
+    custody_upd.allow_hosted_software = true;
+    ops.emplace_back(custody_upd);
+    ops.emplace_back(m::update_host_command{.host_id = 1, .allow_hosted_software = false});
     ops.emplace_back(m::update_host_command{.host_id = 1});
     ops.emplace_back(m::transition_command{.host_id = 3,
                                            .from = enrolling,
@@ -1125,7 +1135,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                         .certificate_serial = "a1",
                                                         .ak_public = hash_of(3),
                                                         .certificate_issuer = hash_of(6)});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 5);
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 8);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1149,13 +1159,24 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             return w.view().size();
         };
         if (const auto* g = std::get_if<m::register_host_command>(&op)) {
-            const auto before_layout = bytes.size() - layout_bytes(g->layout);
+            const auto before_custody = bytes.size() - (g->custody != m::key_custody::none ? 1 : 0);
+            const auto before_layout = before_custody - layout_bytes(g->layout);
             older = {before_layout, before_layout - 4 - g->rack.size()};
+            if (g->custody != m::key_custody::none) {
+                older.insert(before_custody);
+            }
         } else if (const auto* u = std::get_if<m::update_host_command>(&op)) {
-            const auto before_link = bytes.size() - 1 - (u->storage_link_mbps ? 4 : 0);
+            const bool hosted = u->custody || u->allow_hosted_software;
+            const auto before_custody =
+                bytes.size() -
+                (hosted ? 2 + (u->custody ? 1 : 0) + (u->allow_hosted_software ? 1 : 0) : 0);
+            const auto before_link = before_custody - 1 - (u->storage_link_mbps ? 4 : 0);
             const auto before_layout = before_link - 1 - (u->layout ? layout_bytes(*u->layout) : 0);
             older = {before_link, before_layout,
                      before_layout - 1 - (u->rack ? 4 + u->rack->size() : 0)};
+            if (hosted) {
+                older.insert(before_custody);
+            }
         } else if (std::holds_alternative<m::set_goal_command>(op)) {
             older = {bytes.size() - 9};  // before task 11's force and window
         } else if (const auto* t = std::get_if<m::transition_command>(&op)) {

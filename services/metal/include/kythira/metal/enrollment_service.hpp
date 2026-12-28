@@ -240,7 +240,10 @@ inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment
 /// record, the firmware PCRs it pinned (pinning those it has not), and
 /// PCR 15 from the provisioning file its boot node served this boot. A
 /// `linux` host must have that file; an antikythera host boots without
-/// one (helm).
+/// one (helm). A host whose helm keeps its keys in the host's TPM
+/// (`hosted_tpm`, task 21, Requirement 6.7) quotes PCRs 0-7, 11, 13 and
+/// 15: all the firmware PCRs pinned at its first attested boot, and PCR
+/// 13 (the helm guest image) from its image's record.
 [[nodiscard]] inline auto enrollment_policy(const registry_state_machine<>& sm,
                                             const host_record& h) -> tpm2::decoded<pcr_policy> {
     using result = tpm2::decoded<pcr_policy>;
@@ -255,10 +258,28 @@ inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment
     for (const auto& [pcr, value] : h.pinned_pcrs) {
         p.pinned[pcr] = value;
     }
+    const bool hosted = h.custody == key_custody::tpm;
+    if (hosted) {
+        if (image->pcr13.empty()) {
+            return result::fail(
+                "the host's helm runs on the host with its TPM, and its image "
+                "records no PCR 13 for the helm guest image");
+        }
+        p.image[extra_files_pcr] = image->pcr13;
+    }
     p.pin_on_first_boot.clear();
-    for (const auto pcr : firmware_pcrs) {
+    const auto pin = [&](unsigned pcr) {
         if (!p.pinned.contains(pcr)) {
             p.pin_on_first_boot.push_back(pcr);
+        }
+    };
+    if (hosted) {
+        for (unsigned pcr = 0; pcr <= 7; ++pcr) {
+            pin(pcr);
+        }
+    } else {
+        for (const auto pcr : firmware_pcrs) {
+            pin(pcr);
         }
     }
     p.provisioning = provisioning_pcr_for(sm, h.host_id);
@@ -587,6 +608,22 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         return detail::refuse(409, "not_allowed",
                               "the host is " + std::string(to_string(v->host.state)) +
                                   "; it enrolls only once its role image boots");
+    }
+    if (v->host.custody == key_custody::software) {
+        // Custody disagreeing with how the host enrolls fails the
+        // enrollment (Requirement 6.7): helm's keys in software come only
+        // through a window.
+        const std::string why =
+            "helm keeps this host's keys in software, yet it enrolled with a TPM; such a host "
+            "enrolls only through an enrollment window (Requirement 6.7)";
+        (void)registry.propose({.now_ms = now_ms,
+                                .actor = actor,
+                                .op = transition_command{.host_id = v->host.host_id,
+                                                         .from = host_state::enrolling,
+                                                         .to = host_state::failed,
+                                                         .expected_version = v->host.version,
+                                                         .reason = why}});
+        return detail::refuse(403, "attestation_failed", why);
     }
     if (!v->policy) {
         return detail::refuse(409, "not_allowed", v->policy_fault);
