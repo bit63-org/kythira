@@ -1017,7 +1017,7 @@ BOOST_AUTO_TEST_CASE(volume_backend_drives_the_master) {
     BOOST_TEST(c._reported == 2U);
     BOOST_TEST(c._in_sync == 2U);
     BOOST_TEST(c._replicas == 2U);
-    BOOST_TEST(c._primary_leased);
+    BOOST_TEST(c._serving);
     BOOST_TEST(!c._io_suspended);
 
     // gp3 -> io2 at twice the size: grow, then the class with its QoS.
