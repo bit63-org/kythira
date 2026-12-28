@@ -138,8 +138,11 @@ struct response {
     std::string body;
 };
 
-/// The largest answer read: images get JSON, never an image.
+/// The largest answer read: images get JSON, except the one image a
+/// host keeps as its last-known-good copy (image_boot_cache.hpp), read
+/// with `max_image`.
 inline constexpr std::size_t max_response = 1U << 20U;
+inline constexpr std::size_t max_image = std::size_t{512} << 20U;
 
 namespace detail {
 
@@ -287,9 +290,11 @@ inline auto is_ip_literal(const std::string& host) -> bool {
 
 }  // namespace detail
 
-/// The exchange on `fd`, a connected socket the caller still owns.
+/// The exchange on `fd`, a connected socket the caller still owns: an
+/// answer of at most `limit` bytes.
 [[nodiscard]] inline auto request_over(int fd, const url& u, const request& r,
-                                       const tls_options& tls) -> tpm2::decoded<response> {
+                                       const tls_options& tls, std::size_t limit = max_response)
+    -> tpm2::decoded<response> {
     std::unique_ptr<SSL_CTX, detail::ctx_free> ctx(SSL_CTX_new(TLS_client_method()));
     if (!ctx) {
         return tpm2::failed(detail::ssl_error("SSL_CTX_new"));
@@ -348,8 +353,9 @@ inline auto is_ip_literal(const std::string& host) -> bool {
         const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
         if (n > 0) {
             in.append(buf.data(), static_cast<std::size_t>(n));
-            if (in.size() > max_response) {
-                return tpm2::failed("the answer is larger than 1 MiB");
+            if (in.size() > limit) {
+                return tpm2::failed("the answer is larger than " + std::to_string(limit) +
+                                    " bytes");
             }
             continue;
         }
@@ -362,9 +368,11 @@ inline auto is_ip_literal(const std::string& host) -> bool {
 }
 
 /// Connects to `target` (an https URL), sends `r` and reads the answer,
-/// giving up on a step that takes longer than `timeout_s` seconds.
+/// giving up on a step that takes longer than `timeout_s` seconds, or on
+/// an answer of more than `limit` bytes.
 [[nodiscard]] inline auto send(std::string_view target, const request& r, const tls_options& tls,
-                               int timeout_s = 30) -> tpm2::decoded<response> {
+                               int timeout_s = 30, std::size_t limit = max_response)
+    -> tpm2::decoded<response> {
     auto u = parse_url(target);
     if (!u) {
         return tpm2::failed(u.error());
@@ -391,7 +399,7 @@ inline auto is_ip_literal(const std::string& host) -> bool {
             ::close(fd);
             continue;
         }
-        auto out = request_over(fd, *u, r, tls);
+        auto out = request_over(fd, *u, r, tls, limit);
         ::close(fd);
         return out;
     }

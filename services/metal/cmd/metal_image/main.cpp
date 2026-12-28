@@ -31,6 +31,16 @@
 // self-checks: the host's are the host's. Given metal's text file in
 // place of a frame, it takes the host from that.
 //
+// A role image keeps its last-known-good copy (az-cold-start task 4,
+// image_boot_cache.hpp): once it enrolled and its self-checks were taken
+// it writes itself to the boot-cache partition of drive 0 (laid out when
+// the drive is blank), and a boot from that copy (marked by the
+// `boot-cache.cred` credential beside it) first asks the boot node
+// whether it is still the right one: it boots on, rolls back to the
+// previous copy, or moves the copy aside and reboots to the network. With
+// no answer in 30 s it runs with the copy's last certificate and its keys
+// unsealed from the TPM.
+//
 // As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
 // (/.extra/credentials/provisioning.cred, from systemd-stub), does that,
 // and powers the machine off. The kernel has already brought the network
@@ -42,22 +52,28 @@
 //                       [--service PATH] [--dev DIR] [--provider SO]
 //                       [--data DIR] [--mkfs PATH] [--enroll-only] [--measured]
 //                       [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]
+//                       [--boot-cache DIR|none] [--mkfat PATH]
 //
 // `--tpm tcp:HOST:PORT` is swtpm's raw command port, `--enroll-only`
 // stops a role image once it has enrolled and written its state, before
 // the checks and the service, `--measured` leaves PCR 15 as it is (an
-// antikythera host's hull-init already measured its frame there), and
-// `--boot-url` sends to the boot node
-// there instead of at the file's `boot_url` (or the command line's), and
+// antikythera host's hull-init already measured its frame there),
+// `--boot-url` sends to the boot node there instead of at the file's
+// `boot_url` (or the command line's),
+// `--boot-cache DIR` uses a directory as the mounted cache (`none`, the
+// default outside PID 1: no cache; only PID 1 lays out and mounts drive
+// 0), `--mkfat` names mkfs.fat, and
 // `--heartbeat` sends a service VM's heartbeat elsewhere than the command
 // line's or hull's vsock:2:2051: what a harness playing hull's host needs
 // (services/metal/tests/tools/service_vm_boot_check.py).
 //
 // It exits (or powers off) 0 once the boot node accepted the report (the
-// discovery or the wipe report), or the service ran and exited 0; 1
-// otherwise.
+// discovery or the wipe report), or the service ran and exited 0; 3 (as
+// PID 1, reboots) when a cached copy must make way for a netboot or a
+// rollback; 1 otherwise.
 
 #include <kythira/metal/image_init.hpp>
+#include <kythira/metal/image_boot_cache.hpp>
 #include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_data_drives.hpp>
 #include <kythira/metal/image_heartbeat.hpp>
@@ -66,6 +82,7 @@
 
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/fs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
@@ -77,6 +94,7 @@
 
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -93,8 +111,13 @@
 
 namespace m = kythira::metal;
 namespace init = kythira::metal::image_init;
+namespace bc = kythira::metal::boot_cache;
 
 namespace {
+
+/// What `run` returns when the machine must boot again (a cached copy
+/// that is not what its boot node serves): PID 1 reboots.
+constexpr int reboot_code = 3;
 
 void say(const std::string& s) {
     std::fprintf(stdout, "kythira-metal-image: %s\n", s.c_str());
@@ -163,6 +186,11 @@ struct options {
     std::string data = std::string(m::image_drives::mount_base);
     std::string mkfs = std::string(m::image_drives::mkfs_path);
     std::string boot_url;
+    std::string mkfat = std::string(bc::mkfat_path);
+    /// The boot cache (az-cold-start task 4): empty for the partition on
+    /// drive 0, mounted when there is one; `none` for no cache; any other
+    /// value a directory used as the mounted cache (the tests').
+    std::string boot_cache;
     /// A service VM's heartbeat to hull (antikythera proto/service_vm.hpp:
     /// host CID 2, port 2051, one byte per 5 s).
     /// Empty: the command line's `kythira.heartbeat=`, else hull's.
@@ -207,6 +235,7 @@ auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const s
                     const std::string& service) -> int;
 auto run_khold_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
     -> int;
+auto run_program(const std::vector<std::string>& arguments) -> m::tpm2::decoded<int>;
 
 /// A role image's provisioning file, its boot node reached at
 /// `--boot-url` when the harness gives one (the file is measured as
@@ -359,6 +388,300 @@ auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const st
 /// The self-checks (task 7b-1): measured, signed with the TLS key made
 /// again from its unique value, and posted until the data layer takes
 /// them. A host whose checks are not taken does not start its service.
+// ---- the boot cache (az-cold-start task 4, image_boot_cache.hpp) ---------------------
+
+/// Drive 0 (the data drive with the lowest serial) and its geometry.
+struct first_drive {
+    std::filesystem::path device;
+    std::uint32_t sector_bytes = 512;
+    std::uint64_t sectors = 0;
+};
+
+auto drive_zero(const options& o) -> std::optional<first_drive> {
+    auto drives = m::inventory::block_drives(o.root);
+    const auto plan = m::image_drives::plan(drives, o.dev, o.data);
+    if (plan.empty()) {
+        return std::nullopt;
+    }
+    first_drive d{.device = plan.front().device};
+    const auto queue = std::filesystem::path(o.root) / "sys/block" / plan.front().name / "queue";
+    if (auto t = slurp(queue / "logical_block_size")) {
+        std::uint32_t v = 0;
+        if (std::from_chars(t->data(), t->data() + t->size(), v).ec == std::errc() && v != 0) {
+            d.sector_bytes = v;
+        }
+    }
+    for (const auto& b : drives) {
+        if (b.name == plan.front().name) {
+            d.sectors = b.drive.bytes / d.sector_bytes;
+        }
+    }
+    return d;
+}
+
+auto drive_kind(const first_drive& d) -> bc::drive_kind {
+    std::ifstream f(d.device, std::ios::binary);
+    std::string head(std::max<std::size_t>(bc::head_bytes(d.sector_bytes), 1082), '\0');
+    f.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<std::size_t>(std::max<std::streamsize>(f.gcount(), 0)));
+    return bc::classify(
+        m::tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(head.data()), head.size()),
+        d.sector_bytes);
+}
+
+auto wait_for(const std::filesystem::path& p) -> bool {
+    for (int i = 0; i < 100 && !std::filesystem::exists(p); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return std::filesystem::exists(p);
+}
+
+auto mount_cache(const std::filesystem::path& device) -> std::optional<std::filesystem::path> {
+    std::filesystem::path at(bc::mount_point);
+    std::error_code ec;
+    std::filesystem::create_directories(at, ec);
+    if (!wait_for(device) || ::mount(device.c_str(), at.c_str(), "vfat",
+                                     MS_NOSUID | MS_NODEV | MS_NOEXEC, "umask=077") != 0) {
+        say("boot cache: cannot mount " + device.string() + ": " + std::strerror(errno));
+        return std::nullopt;
+    }
+    return at;
+}
+
+/// Lays drive 0 out with the boot cache and formats the cache.
+auto make_cache(const options& o, const first_drive& d) -> bool {
+    auto ids = m::host_tpm::random_bytes(48);
+    if (!ids.ok()) {
+        say("boot cache: " + ids.error());
+        return false;
+    }
+    bc::guid disk{};
+    bc::guid cache{};
+    bc::guid data{};
+    std::copy_n(ids->begin(), 16, disk.begin());
+    std::copy_n(ids->begin() + 16, 16, cache.begin());
+    std::copy_n(ids->begin() + 32, 16, data.begin());
+    auto layout = bc::gpt_layout(d.sectors, d.sector_bytes, disk, cache, data);
+    if (!layout.ok()) {
+        say("boot cache: drive 0: " + layout.error());
+        return false;
+    }
+    const int fd = ::open(d.device.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        say("boot cache: cannot open " + d.device.string() + ": " + std::strerror(errno));
+        return false;
+    }
+    const auto put = [fd](const m::tpm2::bytes& b, std::uint64_t at) {
+        return ::pwrite(fd, b.data(), b.size(), static_cast<off_t>(at)) ==
+               static_cast<ssize_t>(b.size());
+    };
+    const bool wrote = put(layout->head, 0) &&
+                       put(layout->tail, layout->tail_sector * d.sector_bytes) && ::fsync(fd) == 0;
+    // The kernel reads the new table now, so the partitions' nodes appear.
+    const bool reread = wrote && ::ioctl(fd, BLKRRPART) == 0;
+    ::close(fd);
+    if (!wrote || !reread) {
+        say("boot cache: cannot write the partition table of " + d.device.string() + ": " +
+            std::strerror(errno));
+        return false;
+    }
+    const auto part = bc::partition_device(d.device, 1);
+    if (!wait_for(part)) {
+        say("boot cache: " + part.string() + " did not appear");
+        return false;
+    }
+    auto args = bc::mkfat_arguments(part);
+    args.front() = o.mkfat;
+    auto status = run_program(args);
+    if (!status.ok() || *status != 0) {
+        say("boot cache: mkfs.fat failed on " + part.string());
+        return false;
+    }
+    say("boot cache: drive 0 (" + d.device.string() + ") laid out, cache " + part.string());
+    return true;
+}
+
+/// The mounted boot cache, if this machine has one; with `create`, one
+/// made on a blank drive 0 when the image can.
+auto open_boot_cache(const options& o, bool create) -> std::optional<std::filesystem::path> {
+    if (o.boot_cache == "none") {
+        return std::nullopt;
+    }
+    if (!o.boot_cache.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(o.boot_cache, ec);
+        return std::filesystem::path(o.boot_cache);
+    }
+    static std::optional<std::filesystem::path> mounted;
+    if (mounted) {
+        return mounted;
+    }
+    auto d = drive_zero(o);
+    if (!d) {
+        if (create) {
+            say("boot cache: no data drive; this host netboots every time");
+        }
+        return std::nullopt;
+    }
+    switch (drive_kind(*d)) {
+        case bc::drive_kind::boot_cache:
+            mounted = mount_cache(bc::partition_device(d->device, 1));
+            return mounted;
+        case bc::drive_kind::whole_ext4:
+        case bc::drive_kind::foreign:
+            if (create) {
+                say("boot cache: drive 0 holds a file system or partition table this image did "
+                    "not make; no cache until its next wipe");
+            }
+            return std::nullopt;
+        case bc::drive_kind::blank:
+            break;
+    }
+    if (!create) {
+        return std::nullopt;
+    }
+    const auto fs = slurp(std::filesystem::path(o.root) / "proc/filesystems").value_or("");
+    if (!std::filesystem::exists(o.mkfat) || fs.find("\tvfat\n") == std::string::npos) {
+        say("boot cache: this image cannot make one (no mkfs.fat or no vfat)");
+        return std::nullopt;
+    }
+    if (!make_cache(o, *d)) {
+        return std::nullopt;
+    }
+    mounted = mount_cache(bc::partition_device(d->device, 1));
+    return mounted;
+}
+
+/// What the boot node says this host should be booting, asked for up to
+/// `budget`; none when it did not answer in time (the boot layer is down).
+/// A boot node that does not boot this host (404) answers `exit`.
+auto ask_lkg(const options& o, const init::host_provisioning& p, std::chrono::seconds budget)
+    -> std::optional<bc::answer> {
+    const auto until = std::chrono::steady_clock::now() + budget;
+    const m::image_https::tls_options tls{.ca_file = o.ca};
+    const m::image_https::request get{.method = "GET", .content_type = {}, .body = {}};
+    const auto url = p.boot_url + "/v1/lkg?host=" + std::to_string(p.host_id);
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::seconds>(
+                              until - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0) {
+            return std::nullopt;
+        }
+        auto r = m::image_https::send(url, get, tls, static_cast<int>(std::min<long>(left, 10)));
+        if (r && r->status == 200) {
+            auto a = bc::parse_answer(r->body);
+            if (a.ok()) {
+                return std::move(a).value();
+            }
+            say("boot cache: " + a.error());
+        } else if (r && r->status == 404) {
+            return bc::answer{
+                .action = "exit", .image = {}, .provisioning_sha256 = {}, .provisioning = {}};
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+}
+
+/// Makes this boot the host's last-known-good copy (Requirement 4.3):
+/// called once it enrolled with a quote and its self-checks were taken.
+/// Never fails the boot: a host without a copy netboots next time.
+void promote_lkg(const options& o, const m::host_tpm::transport& tpm,
+                 const init::host_provisioning& p, const std::string& file,
+                 const init::enrolled& e) {
+    auto cache = open_boot_cache(o, true);
+    if (!cache) {
+        return;
+    }
+    auto a = ask_lkg(o, p, bc::answer_budget);
+    if (!a || a->action != "role_image") {
+        say("boot cache: the boot node names no image for this host now; not promoted");
+        return;
+    }
+    if (a->provisioning_sha256 != bc::sha256(file)) {
+        say("boot cache: the boot node serves another provisioning file now; not promoted");
+        return;
+    }
+    bc::promotion pr{.lkg = {.host_id = p.host_id,
+                             .image = a->image,
+                             .provisioning = a->provisioning_sha256,
+                             .not_after = e.not_after},
+                     .certificate_pem = e.certificate_pem,
+                     .chain_pem = e.chain_pem,
+                     .sealed_public = {},
+                     .sealed_private = {},
+                     .provisioning = file,
+                     .image = std::nullopt};
+    const auto cur = bc::current(*cache);
+    if (!cur || cur->image != a->image) {
+        const m::image_https::tls_options tls{.ca_file = o.ca};
+        const m::image_https::request get{.method = "GET", .content_type = {}, .body = {}};
+        auto img = m::image_https::send(p.boot_url + "/v1/images/" + hex(a->image) + ".efi", get,
+                                        tls, 120, m::image_https::max_image);
+        if (!img || img->status != 200) {
+            say("boot cache: cannot fetch the image: " +
+                (img ? "HTTP " + std::to_string(img->status) : img.error()));
+            return;
+        }
+        pr.image = img->body;
+    }
+    auto s = bc::seal(m::host_tpm::retrying(tpm), bc::join_uniques(e.ak_unique, e.tls_unique));
+    if (!s.ok()) {
+        say("boot cache: cannot seal the keys: " + s.error());
+        return;
+    }
+    pr.sealed_public = s->public_blob;
+    pr.sealed_private = s->private_blob;
+    if (auto why = bc::promote(*cache, pr); !why.empty()) {
+        say("boot cache: " + why);
+        return;
+    }
+    ::sync();
+    say("boot cache: image " + hex(a->image).substr(0, 16) + " is this host's last-known-good");
+}
+
+/// A boot from the cached copy whose boot node cannot be reached: the
+/// keys and certificate of the copy's enrollment, if they unseal.
+auto cached_enrollment(const m::host_tpm::transport& tpm, const std::filesystem::path& cache,
+                       const bc::record& r) -> std::optional<init::enrolled> {
+    auto s = bc::read_sealed(cache);
+    if (!s) {
+        say("boot cache: the copy has no sealed keys");
+        return std::nullopt;
+    }
+    auto secret = bc::unseal(m::host_tpm::retrying(tpm), *s);
+    if (!secret.ok()) {
+        say("boot cache: the keys do not unseal (" + secret.error() + ")");
+        return std::nullopt;
+    }
+    auto uniques = bc::split_uniques(*secret);
+    auto cert = slurp(cache / bc::current_dir / "certificate.pem");
+    auto chain = slurp(cache / bc::current_dir / "chain.pem");
+    if (!uniques || !cert || !chain) {
+        say("boot cache: the copy's certificate or keys are incomplete");
+        return std::nullopt;
+    }
+    return init::enrolled{.certificate_pem = *cert,
+                          .chain_pem = *chain,
+                          .not_after = r.not_after,
+                          .ak_unique = uniques->first,
+                          .tls_unique = uniques->second,
+                          .attempts = 0};
+}
+
+auto write_state(const options& o, const init::enrolled& e, const std::string& file) -> bool {
+    const std::filesystem::path dir = o.state;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (const auto& f : init::state_files(e, file, {.module = o.provider, .tpm = o.tpm})) {
+        if (!write_file(dir / f.name, f.text, f.mode)) {
+            say("cannot write " + f.name + " under " + o.state);
+            return false;
+        }
+    }
+    return true;
+}
+
 auto run_checks(const options& o, const m::host_tpm::transport& tpm,
                 const init::host_provisioning& p, const init::enrolled& e) -> bool {
     namespace checks = m::image_checks;
@@ -422,7 +745,12 @@ auto ready_drives(const options& o, const init::host_provisioning& p)
     if (p.role != "khold" && p.role != "s3_storage") {
         return mounts;
     }
-    const auto plan = dd::plan(m::inventory::block_drives(o.root), o.dev, o.data);
+    auto plan = dd::plan(m::inventory::block_drives(o.root), o.dev, o.data);
+    // Drive 0 laid out with the boot cache keeps its data in partition 2.
+    if (auto d = drive_zero(o); d && !plan.empty() && o.boot_cache.empty() &&
+                                drive_kind(*d) == bc::drive_kind::boot_cache) {
+        plan.front().device = bc::partition_device(d->device, 2);
+    }
     const dd::operations ops{
         .read_magic = dd::read_device_magic,
         .run =
@@ -515,22 +843,81 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
         say("a role image needs a TPM to enroll");
         return 1;
     }
+    // A boot from the cached copy (az-cold-start task 4): boot on only
+    // when it is what the boot node serves, or the boot node cannot be
+    // reached in 30 s.
+    const bool from_cache =
+        std::filesystem::exists(std::filesystem::path(o.root) / bc::marker_path.substr(1));
+    auto cache = from_cache ? open_boot_cache(o, false) : std::nullopt;
+    if (from_cache && !cache) {
+        // A copy this image cannot reach to move aside: rebooting would
+        // boot it again, so this boot carries on as a netboot would.
+        say("boot cache: booted from a copy whose partition does not mount; enrolling as usual");
+    }
+    if (cache) {
+        auto cur = bc::current(*cache);
+        if (!cur || cur->host_id != p->host_id || cur->provisioning != bc::sha256(file)) {
+            say("boot cache: booted from a copy this cache does not hold; netbooting");
+            if (auto why = bc::retire_current(*cache); !why.empty()) {
+                say("boot cache: " + why);
+            }
+            ::sync();
+            return reboot_code;
+        }
+        const auto a = ask_lkg(o, *p, bc::answer_budget);
+        switch (bc::decide(*cur, bc::previous(*cache), a)) {
+            case bc::choice::netboot:
+                say("boot cache: the boot node serves " +
+                    (a->action == "role_image" ? "another image" : a->action) + "; netbooting");
+                if (auto why = bc::retire_current(*cache); !why.empty()) {
+                    say("boot cache: " + why);
+                }
+                ::sync();
+                return reboot_code;
+            case bc::choice::rollback:
+                say("boot cache: rolling back to the previous copy");
+                if (auto why = bc::roll_back(*cache, a->provisioning); !why.empty()) {
+                    say("boot cache: " + why + "; netbooting");
+                    (void)bc::retire_current(*cache);
+                }
+                ::sync();
+                return reboot_code;
+            case bc::choice::boot:
+                break;
+        }
+        if (!a) {
+            say("boot cache: no boot node answered in " +
+                std::to_string(bc::answer_budget.count()) +
+                " s; running the last-known-good copy with its last certificate (until " +
+                cur->not_after + ")");
+            if (auto e = cached_enrollment(tpm, *cache, *cur)) {
+                if (!write_state(o, *e, file)) {
+                    return 1;
+                }
+                // The self-checks passed when this copy was promoted; the
+                // boot node that would take them again is not up.
+                return start_service(o, *p);
+            }
+            say("boot cache: waiting for the boot node to enroll");
+        }
+    }
     say("host " + std::to_string(p->host_id) + " (" + p->role + ") enrolling through " +
-        p->boot_node + " at " + p->boot_url);
+        p->boot_url);
     auto e = init::enroll_host(m::host_tpm::retrying(tpm), *p, send_with(o), pause_for);
+    // A cached boot has no netboot to fall back to: it waits for the boot
+    // node however long the zone takes to come back.
+    while (!e.ok() && cache && ::getpid() == 1) {
+        say(e.error() + "; trying again in 30 s");
+        pause_for(std::chrono::seconds(30));
+        e = init::enroll_host(m::host_tpm::retrying(tpm), *p, send_with(o), pause_for);
+    }
     if (!e.ok()) {
         say(e.error());
         return 1;
     }
     say("enrolled: certificate until " + e->not_after);
-    const std::filesystem::path dir = o.state;
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    for (const auto& f : init::state_files(*e, file, {.module = o.provider, .tpm = o.tpm})) {
-        if (!write_file(dir / f.name, f.text, f.mode)) {
-            say("cannot write " + f.name + " under " + o.state);
-            return 1;
-        }
+    if (!write_state(o, *e, file)) {
+        return 1;
     }
     if (o.enroll_only) {
         say("enrolled only (--enroll-only): no checks, no service");
@@ -539,6 +926,7 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
     if (!run_checks(o, tpm, *p, *e)) {
         return 1;
     }
+    promote_lkg(o, tpm, *p, file, *e);
     return start_service(o, *p);
 }
 
@@ -869,7 +1257,8 @@ auto main(int argc, char** argv) -> int {
         if (i + 1 < argc &&
             (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm" ||
              a == "--state" || a == "--service" || a == "--dev" || a == "--provider" ||
-             a == "--data" || a == "--mkfs" || a == "--boot-url" || a == "--heartbeat")) {
+             a == "--data" || a == "--mkfs" || a == "--boot-url" || a == "--heartbeat" ||
+             a == "--boot-cache" || a == "--mkfat")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
@@ -881,6 +1270,8 @@ auto main(int argc, char** argv) -> int {
                                 : a == "--mkfs"         ? o.mkfs
                                 : a == "--boot-url"     ? o.boot_url
                                 : a == "--heartbeat"    ? o.heartbeat
+                                : a == "--boot-cache"   ? o.boot_cache
+                                : a == "--mkfat"        ? o.mkfat
                                                         : o.dev;
             slot = argv[++i];
             o.provisioning_given = o.provisioning_given || a == "--provisioning";
@@ -894,11 +1285,17 @@ auto main(int argc, char** argv) -> int {
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
                 "[--ca FILE] [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR] [--service PATH] "
                 "[--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH] [--enroll-only] "
-                "[--measured] [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]\n");
+                "[--measured] [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none] "
+                "[--boot-cache DIR|none] [--mkfat PATH]\n");
             return 2;
         }
     }
     if (::getpid() != 1) {
+        // Run as a test's process, the machine's drives are not this
+        // image's to lay out: only a directory given as the cache is used.
+        if (o.boot_cache.empty()) {
+            o.boot_cache = "none";
+        }
         return run(o);
     }
     // PID 1 of the image. The kernel passes init whatever follows `--` on
@@ -917,8 +1314,13 @@ auto main(int argc, char** argv) -> int {
         say(std::string("cannot mount /dev: ") + std::strerror(errno));
     }
     const int rc = run(o);
-    say(rc == 0 ? "powering off" : "powering off; the next netboot tries again");
     ::sync();
+    if (rc == reboot_code) {
+        say("rebooting");
+        drain_console();
+        ::reboot(RB_AUTOBOOT);
+    }
+    say(rc == 0 ? "powering off" : "powering off; the next netboot tries again");
     drain_console();
     ::reboot(RB_POWER_OFF);
     // reboot() returns only on failure; PID 1 must not exit.
