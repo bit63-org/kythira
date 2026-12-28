@@ -76,6 +76,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -143,8 +144,10 @@ public:
     /// Once the group has passed a format gate the blob starts with `KMV3`,
     /// `u16 BE` level and `u64 BE` applied command time, and a collection is
     /// version kind 2: `u64 BE expire_at_ms, u8 type`, then its body
-    /// (`redis_kv_detail::put_collection_body`). A blob without the marker
-    /// is the earlier format, byte for byte.
+    /// (`redis_kv_detail::put_collection_body`). From level 7
+    /// (`k_redis_shared_versions_level`) a collection is version kind 3
+    /// instead, its chunks written once per key (`chunk_writer`). A blob
+    /// without the marker is the earlier format, byte for byte.
     [[nodiscard]] auto get_state() const -> std::vector<std::byte> {
         return serialize_store(_store.begin(), _store.end(), _store.size(), _max_commit_ts,
                                header());
@@ -536,11 +539,14 @@ public:
         }
         redis_kv_detail::put_u64(out, max_ts);
         redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(count));
+        const bool share = head._format_level >= k_redis_shared_versions_level;
+        chunk_writer chunks;
         for (auto it = begin; it != end; ++it) {
             const auto& [key, versions] = *it;
             redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(key.size()));
             redis_kv_detail::put_string(out, key);
             redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(versions.size()));
+            chunks.next_key();
             for (const auto& v : versions) {
                 redis_kv_detail::put_u64(out, v._commit_ts);
                 if (!v._entry) {
@@ -556,10 +562,14 @@ public:
                         throw redis_kv_codec_error(
                             "a typed value in a state blob without a format level");
                     }
-                    out.push_back(std::byte{2});
+                    out.push_back(share ? std::byte{3} : std::byte{2});
                     redis_kv_detail::put_u64(out, v._entry->_expire_at_ms);
                     out.push_back(static_cast<std::byte>(v._entry->_type));
-                    redis_kv_detail::put_collection_body(out, *v._entry);
+                    if (share) {
+                        chunks.put(out, *v._entry);
+                    } else {
+                        redis_kv_detail::put_collection_body(out, *v._entry);
+                    }
                 }
             }
         }
@@ -590,16 +600,20 @@ public:
         }
         max_ts = in.u64();
         auto count = in.u32();
+        const bool shared = head._format_level >= k_redis_shared_versions_level;
+        chunk_reader chunks;
         for (std::uint32_t i = 0; i < count; ++i) {
             auto key = in.string(in.u32());
             const auto n = in.u32();
+            chunks.next_key();
             version_list versions;
             versions.reserve(std::min<std::size_t>(n, in.remaining() / 9));
             for (std::uint32_t j = 0; j < n; ++j) {
                 version v;
                 v._commit_ts = in.u64();
                 const auto kind = in.u8();
-                if (kind > 2 || (kind == 2 && head._format_level < k_redis_typed_values_level)) {
+                if (kind > 3 || (kind == 2 && head._format_level < k_redis_typed_values_level) ||
+                    (kind == 3 && !shared)) {
                     throw redis_kv_codec_error("unknown version kind in redis kv mvcc state");
                 }
                 if (kind == 1) {
@@ -612,6 +626,11 @@ public:
                     auto entry = std::make_shared<redis_kv_value_entry>();
                     entry->_expire_at_ms = in.u64();
                     redis_kv_detail::read_collection_body(in, in.u8(), *entry);
+                    v._entry = std::move(entry);
+                } else if (kind == 3) {
+                    auto entry = std::make_shared<redis_kv_value_entry>();
+                    entry->_expire_at_ms = in.u64();
+                    chunks.read(in, in.u8(), *entry);
                     v._entry = std::move(entry);
                 }
                 if (!versions.empty() && versions.back()._commit_ts <= v._commit_ts) {
@@ -630,6 +649,173 @@ public:
     }
 
 private:
+    /// Version kind 3 (format level 7, `k_redis_shared_versions_level`): a
+    /// collection as its chunks, `u32 BE` chunk count and then per chunk a
+    /// `u32 BE` reference. Reference 0 is a chunk written here, `u32 BE`
+    /// element count and the elements as `put_collection_body` writes them;
+    /// reference k is the k-th chunk written earlier for the same key.
+    /// Versions are written newest first, so the newest carries every chunk
+    /// and each older one only the chunks its write replaced: a hot list's
+    /// blob grows with its writes, not with writes times its length. The
+    /// table restarts at every key, so a split cut never separates a chunk
+    /// from its references.
+    class chunk_writer {
+    public:
+        auto next_key() -> void { _seen.clear(); }
+
+        auto put(std::vector<std::byte>& out, const redis_kv_value_entry& e) -> void {
+            switch (e._type) {
+                case redis_value_type::hash:
+                    put_chunks(out, e._hash->chunks(), [&out](const auto& f) {
+                        put_text(out, f.first);
+                        put_text(out, f.second);
+                    });
+                    return;
+                case redis_value_type::set:
+                    put_chunks(out, e._set->chunks(), [&out](const auto& m) { put_text(out, m); });
+                    return;
+                case redis_value_type::list:
+                    put_chunks(out, e._list->chunks(), [&out](const auto& m) { put_text(out, m); });
+                    return;
+                default:
+                    throw redis_kv_codec_error("a string written as a collection");
+            }
+        }
+
+    private:
+        static auto put_text(std::vector<std::byte>& out, const std::string& text) -> void {
+            redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(text.size()));
+            redis_kv_detail::put_string(out, text);
+        }
+
+        template<typename Chunk, typename Put>
+        auto put_chunks(std::vector<std::byte>& out,
+                        const std::vector<std::shared_ptr<const Chunk>>& chunks, Put&& put_one)
+            -> void {
+            redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(chunks.size()));
+            for (const auto& c : chunks) {
+                const auto [it, fresh] =
+                    _seen.try_emplace(c.get(), static_cast<std::uint32_t>(_seen.size() + 1));
+                if (!fresh) {
+                    redis_kv_detail::put_u32(out, it->second);
+                    continue;
+                }
+                redis_kv_detail::put_u32(out, 0);
+                redis_kv_detail::put_u32(out, static_cast<std::uint32_t>(c->size()));
+                for (const auto& e : *c) {
+                    put_one(e);
+                }
+            }
+        }
+
+        std::map<const void*, std::uint32_t> _seen;
+    };
+
+    /// Reads version kind 3, sharing each chunk between the versions that
+    /// reference it, as they shared it when written. Refuses a reference
+    /// to a chunk not yet read or of another collection kind, and every
+    /// collection `from_chunks` refuses.
+    class chunk_reader {
+    public:
+        auto next_key() -> void { _table.clear(); }
+
+        auto read(redis_kv_detail::reader& in, std::uint8_t tag, redis_kv_value_entry& e) -> void {
+            switch (static_cast<redis_value_type>(tag)) {
+                case redis_value_type::hash: {
+                    auto hash = redis_hash::from_chunks(read_chunks<redis_hash::chunk>(in, [&in] {
+                        auto f = in.string(in.u32());
+                        auto v = in.string(in.u32());
+                        return redis_hash::entry{std::move(f), std::move(v)};
+                    }));
+                    if (!hash) {
+                        throw redis_kv_codec_error("a bad hash in a redis kv mvcc state blob");
+                    }
+                    e._type = redis_value_type::hash;
+                    e._hash = std::make_shared<const redis_hash>(std::move(*hash));
+                    return;
+                }
+                case redis_value_type::set: {
+                    auto set = redis_set::from_chunks(
+                        read_chunks<redis_set::chunk>(in, [&in] { return in.string(in.u32()); }));
+                    if (!set) {
+                        throw redis_kv_codec_error("a bad set in a redis kv mvcc state blob");
+                    }
+                    e._type = redis_value_type::set;
+                    e._set = std::make_shared<const redis_set>(std::move(*set));
+                    return;
+                }
+                case redis_value_type::list: {
+                    auto list = redis_list::from_chunks(
+                        read_chunks<redis_list::chunk>(in, [&in] { return in.string(in.u32()); }));
+                    if (!list) {
+                        throw redis_kv_codec_error("a bad list in a redis kv mvcc state blob");
+                    }
+                    e._type = redis_value_type::list;
+                    e._list = std::make_shared<const redis_list>(std::move(*list));
+                    return;
+                }
+                default:
+                    throw redis_kv_codec_error("unknown value type " + std::to_string(tag) +
+                                               " in a redis kv mvcc state blob");
+            }
+        }
+
+    private:
+        using hash_chunk = std::shared_ptr<const redis_hash::chunk>;
+        using text_chunk = std::shared_ptr<const std::vector<std::string>>;
+        static_assert(std::is_same_v<redis_set::chunk, std::vector<std::string>> &&
+                      std::is_same_v<redis_list::chunk, std::vector<std::string>>);
+
+        template<typename Chunk, typename Read>
+        auto read_chunks(redis_kv_detail::reader& in, Read&& read_one)
+            -> std::vector<std::shared_ptr<const Chunk>> {
+            constexpr bool is_hash = std::is_same_v<Chunk, redis_hash::chunk>;
+            const auto n = in.u32();
+            // Each chunk takes at least its four-byte reference.
+            if (n > in.remaining() / 4) {
+                throw redis_kv_codec_error("a chunk count past the end of a state blob");
+            }
+            std::vector<std::shared_ptr<const Chunk>> out;
+            out.reserve(n);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto ref = in.u32();
+                if (ref != 0) {
+                    if (ref > _table.size()) {
+                        throw redis_kv_codec_error("a chunk reference past the chunks read");
+                    }
+                    const auto& slot = _table[ref - 1];
+                    if constexpr (is_hash) {
+                        if (!std::holds_alternative<hash_chunk>(slot)) {
+                            throw redis_kv_codec_error("a chunk reference of another kind");
+                        }
+                        out.push_back(std::get<hash_chunk>(slot));
+                    } else {
+                        if (!std::holds_alternative<text_chunk>(slot)) {
+                            throw redis_kv_codec_error("a chunk reference of another kind");
+                        }
+                        out.push_back(std::get<text_chunk>(slot));
+                    }
+                    continue;
+                }
+                const auto size = in.u32();
+                if (size == 0 || size > k_redis_chunk_entries) {
+                    throw redis_kv_codec_error("a chunk size out of range in a state blob");
+                }
+                auto ch = std::make_shared<Chunk>();
+                ch->reserve(size);
+                for (std::uint32_t j = 0; j < size; ++j) {
+                    ch->push_back(read_one());
+                }
+                std::shared_ptr<const Chunk> published = std::move(ch);
+                _table.emplace_back(published);
+                out.push_back(std::move(published));
+            }
+            return out;
+        }
+
+        std::vector<std::variant<hash_chunk, text_chunk>> _table;
+    };
+
     static constexpr std::array<std::byte, 4> k_state_marker{std::byte{'K'}, std::byte{'M'},
                                                              std::byte{'V'}, std::byte{'3'}};
 

@@ -243,6 +243,34 @@ protected:
         }
     }
 
+    /// Fills an empty collection with chunks that are already published,
+    /// shared with the other versions of the same key (a snapshot from
+    /// format level 7 on). False, leaving it empty, unless every chunk holds
+    /// 1 to `k_redis_chunk_entries` elements and the keys rise strictly
+    /// across all of them.
+    auto fill_chunks(std::vector<std::shared_ptr<const chunk>> chunks) -> bool {
+        std::size_t count = 0;
+        std::size_t bytes = 0;
+        const entry* last = nullptr;
+        for (const auto& c : chunks) {
+            if (!c || c->empty() || c->size() > k_redis_chunk_entries) {
+                return false;
+            }
+            for (const auto& e : *c) {
+                if (last != nullptr && !(traits::key(*last) < traits::key(e))) {
+                    return false;
+                }
+                last = &e;
+                bytes += traits::bytes(e) + k_redis_element_overhead;
+            }
+            count += c->size();
+        }
+        _chunks = std::move(chunks);
+        _count = count;
+        _bytes = bytes;
+        return true;
+    }
+
 private:
     /// The chunk that holds or would hold `key`: the last whose first key is
     /// at or below it (the first chunk for anything below all).
@@ -315,6 +343,17 @@ public:
         out.fill_sorted(std::move(entries));
         return out;
     }
+
+    /// Builds a hash over published chunks (`fill_chunks`); empty if they
+    /// break its rules.
+    [[nodiscard]] static auto from_chunks(std::vector<std::shared_ptr<const chunk>> chunks)
+        -> std::optional<redis_hash> {
+        redis_hash out;
+        if (!out.fill_chunks(std::move(chunks))) {
+            return std::nullopt;
+        }
+        return out;
+    }
 };
 
 /// A set of members, in byte order (Requirement 9.3).
@@ -349,6 +388,17 @@ public:
     [[nodiscard]] static auto from_sorted(std::vector<std::string> members) -> redis_set {
         redis_set out;
         out.fill_sorted(std::move(members));
+        return out;
+    }
+
+    /// Builds a set over published chunks (`fill_chunks`); empty if they
+    /// break its rules.
+    [[nodiscard]] static auto from_chunks(std::vector<std::shared_ptr<const chunk>> chunks)
+        -> std::optional<redis_set> {
+        redis_set out;
+        if (!out.fill_chunks(std::move(chunks))) {
+            return std::nullopt;
+        }
         return out;
     }
 };
@@ -529,6 +579,26 @@ public:
         for (auto& e : elements) {
             out.push_back(std::move(e));
         }
+        return out;
+    }
+
+    /// Builds a list over chunks that are already published, shared with
+    /// the other versions of the same key (a snapshot from format level 7
+    /// on); empty unless every chunk holds 1 to `k_redis_chunk_entries`
+    /// elements.
+    [[nodiscard]] static auto from_chunks(std::vector<std::shared_ptr<const chunk>> chunks)
+        -> std::optional<redis_list> {
+        redis_list out;
+        for (const auto& c : chunks) {
+            if (!c || c->empty() || c->size() > k_redis_chunk_entries) {
+                return std::nullopt;
+            }
+            for (const auto& e : *c) {
+                out._bytes += e.size() + k_redis_element_overhead;
+            }
+            out._count += c->size();
+        }
+        out._chunks = std::move(chunks);
         return out;
     }
 

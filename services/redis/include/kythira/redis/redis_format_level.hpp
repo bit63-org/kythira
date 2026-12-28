@@ -12,7 +12,9 @@
 /// level 2 is records `0x01`-`0x07`, level 3 adds the format-`0x03` records
 /// (`exec`, `range_delete`, `format_gate`, `remove_members`), level 4 the
 /// catalog group, level 5 the format-`0x05` `script` record and level 6 the
-/// format-`0x06` stream fence (redis_stream_fence.hpp). A group writes
+/// format-`0x06` stream fence (redis_stream_fence.hpp) and level 7 the
+/// multi-version snapshot that shares chunks between a key's versions
+/// (redis_kv_mvcc_state_machine.hpp). A group writes
 /// the newer formats only after a `format_gate{level}` entry has applied on
 /// it, and `KYTHIRA.FORMAT UPGRADE` proposes that gate only once every node
 /// reports a level at least as high, so no replica is ever handed an entry it
@@ -61,20 +63,28 @@ inline constexpr bool k_redis_has_scripting = false;
 /// often a retry proposes it).
 inline constexpr std::uint16_t k_redis_fence_level = 6;
 
+/// The level whose multi-version snapshots write a collection's chunks once
+/// per key, however many versions share them. Before it every version
+/// carried its whole body, so a hot list's snapshot, split or move grew
+/// with the square of its length, and a replica that installed one held
+/// every version in full. It adds no log record.
+inline constexpr std::uint16_t k_redis_shared_versions_level = 7;
+
 /// The newest Redis format level this binary reads and writes. Level 4
 /// (redis-general-data-types task 23) adds the catalog group; it changes no
 /// data group's records. Level 5 (task 26) adds the `script` record, so a
 /// build without Lua stops at 4: `KYTHIRA.FORMAT UPGRADE 5` then waits for
 /// it, and a script record reaching it halts the group as too new. Level 6
-/// adds the stream fence. Levels are one line, so a build without Lua stops
-/// at 4 for it too, and its inbound replication goes unfenced.
+/// adds the stream fence, and level 7 the shared-chunk snapshot. Levels are
+/// one line, so a build without Lua stops at 4 for them too: its inbound
+/// replication goes unfenced and its snapshots write every version whole.
 inline constexpr std::uint16_t k_redis_format_level =
-    k_redis_has_scripting ? k_redis_fence_level : 4;
+    k_redis_has_scripting ? k_redis_shared_versions_level : 4;
 
 /// The newest version byte of a data group's log record this build decodes.
-/// A record's version byte is the level it needs. Level 4 (the catalog
-/// group) added no data record, so no record carries version byte 4; one
-/// that did fails to decode.
+/// A record's version byte is the level it needs. Levels 4 (the catalog
+/// group) and 7 (shared-chunk snapshots) added no data record, so no
+/// record carries version byte 4 or 7.
 inline constexpr std::uint16_t k_redis_newest_record_version =
     k_redis_has_scripting ? k_redis_fence_level : 3;
 

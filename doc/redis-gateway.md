@@ -2593,8 +2593,9 @@ The commands of `.kiro/specs/redis-general-data-types/` write a newer log
 and snapshot format (`0x03` records, the `KRV3` snapshot marker). A binary's
 **format level** is the newest format it reads: level 2 is the earlier
 records, level 3 adds the typed-value records, level 4 the catalog group
-and level 5 the `script` record (a build without Lua stops at 4, and
-`UPGRADE 5` names it as below the level). Each node reports its level
+level 5 the `script` record, level 6 the stream fence and level 7 the
+shared-chunk snapshot (a build without Lua stops at 4, and `UPGRADE 5` or
+higher names it as below the level). Each node reports its level
 as `kythira_format_level` in `INFO`, as the module's `format_level` health
 metric, and to `KYTHIRA.FORMAT LEVEL`. A node whose store does not read the
 newer formats (the disk-backed cache, and the multi-version store until its
@@ -2638,6 +2639,20 @@ start on the last build before the gate, are rolled one at a time onto this
 tree's build, pass the gate, and then one node is rolled back to show the
 refusal. CI builds the old binary from a pinned commit in the engine
 storage job.
+
+### Shared-chunk snapshots (level 7)
+
+Under snapshot isolation a key keeps a version per write until garbage
+collection, and a collection's versions share the chunks their writes did
+not touch. Below level 7 a snapshot writes every version's whole body, so
+a list of n elements written w times costs w times n in every snapshot,
+split and `KYTHIRA.EVACUATE` move, and a replica that installs one holds
+each version in full. From `KYTHIRA.FORMAT UPGRADE 7` a group's snapshots
+write each chunk once per key and later versions refer to it, and a
+restored replica shares the chunks as the leader does: in the test of
+1,000 pushes of 100-byte elements, the snapshot falls from 52 MB to 6.6
+MB. The level adds no log record and changes nothing for the stores that
+keep one version per key. Snapshots written below it still load.
 
 ### The catalog group (level 4)
 

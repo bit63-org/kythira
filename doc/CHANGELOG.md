@@ -46,6 +46,17 @@ current list of outstanding work, see [TODO.md](TODO.md).
   comes back, with no controller up. Sending the same timing again
   changes nothing (az-cold-start task 2c).
 
+- **Snapshot isolation snapshots stop writing every version whole.**
+  A key's versions share the chunks their writes did not touch, but a
+  snapshot wrote each version's whole body: a hot list's snapshot, split
+  or move grew with its length times its writes, and a replica that
+  installed one held every version in full. Format level 7 writes each
+  chunk once per key, with later versions referring to it, and a
+  restored replica shares the chunks as the leader does. 1,000 pushes of
+  100-byte elements now snapshot in 6.6 MB instead of 52 MB. Raise a
+  cluster with `KYTHIRA.FORMAT UPGRADE 7`; snapshots written below it
+  still load. A build without scripts stays at level 4.
+
 - **Snapshot isolation collects old versions early on a shard that holds
   too many.** Every write under snapshot isolation keeps the version it
   replaced for ten minutes, whatever that costs, so a shard of hot keys

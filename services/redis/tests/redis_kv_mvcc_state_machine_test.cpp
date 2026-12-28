@@ -715,6 +715,218 @@ BOOST_AUTO_TEST_CASE(version_bytes_follow_inserts_restores_and_collection,
     BOOST_TEST(sm.version_count() == 1U);
 }
 
+auto shared_gate_cmd() -> std::vector<std::byte> {
+    return encode_redis_kv_command(redis_kv_format_gate_command{"", k_redis_shared_versions_level});
+}
+
+/// A hot list: `n` pushes, each a version at its own timestamp, at `level`.
+auto hot_list(std::uint16_t level, int n) -> sm_type {
+    sm_type sm;
+    (void)sm.apply_at(encode_redis_kv_command(redis_kv_format_gate_command{"", level}), 1, 1);
+    const std::string element(100, 'e');
+    for (int i = 0; i < n; ++i) {
+        (void)sm.apply_at(
+            exec_cmd(redis_command_id::rpush, {"l", k_max_bytes, k_max_count, element}),
+            10 + static_cast<std::uint64_t>(i), 2 + static_cast<std::uint64_t>(i));
+    }
+    return sm;
+}
+
+/// How many chunks each pair of neighbouring versions of list `key` shares.
+auto sharing_of(const sm_type& sm, const std::string& key) -> std::vector<std::size_t> {
+    const auto versions = sm.versions_of(key);
+    std::vector<std::size_t> out;
+    for (std::size_t i = 1; i < versions.size(); ++i) {
+        const auto& newer = versions[i - 1]._entry->_list->chunks();
+        const auto& older = versions[i]._entry->_list->chunks();
+        out.push_back(static_cast<std::size_t>(std::ranges::count_if(
+            older, [&](const auto& c) { return std::ranges::find(newer, c) != newer.end(); })));
+    }
+    return out;
+}
+
+// From format level 7 a snapshot writes each chunk once per key, so a hot
+// list's blob grows with its writes instead of writes times its length, and
+// the versions a replica restores share chunks as the leader's do.
+BOOST_AUTO_TEST_CASE(level_7_blobs_share_chunks_between_versions, *boost::unit_test::timeout(60)) {
+    if constexpr (k_redis_format_level < k_redis_shared_versions_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 7");
+        return;
+    }
+    const auto old_format = hot_list(k_redis_fence_level, 1000);
+    auto sm = hot_list(k_redis_shared_versions_level, 1000);
+    const auto whole = old_format.get_state();
+    const auto blob = sm.get_state();
+    BOOST_TEST_MESSAGE("level 6 blob " << whole.size() << " bytes, level 7 blob " << blob.size());
+    BOOST_TEST(blob.size() * 4 < whole.size());
+
+    // A restore keeps the sharing, so it counts what the source counts, and
+    // writes the same blob again.
+    sm_type copy;
+    copy.restore_from_snapshot(blob, 2000);
+    BOOST_TEST(copy.version_count() == sm.version_count());
+    BOOST_TEST(copy.version_bytes() == sm.version_bytes());
+    BOOST_TEST((sharing_of(copy, "l") == sharing_of(sm, "l")));
+    BOOST_TEST((copy.get_state() == blob));
+    for (std::uint64_t ts : {10U, 400U, 1009U}) {
+        BOOST_TEST(copy.read_at("l", ts)->_list->size() == sm.read_at("l", ts)->_list->size());
+    }
+    // A level 6 blob restores whole versions, as before.
+    sm_type from_whole;
+    from_whole.restore_from_snapshot(whole, 2000);
+    const auto none = sharing_of(from_whole, "l");
+    BOOST_TEST(std::ranges::count(none, std::size_t{0}) ==
+               static_cast<std::ptrdiff_t>(none.size()));
+    BOOST_TEST(from_whole.version_bytes() > 4 * sm.version_bytes());
+
+    // Split and absorb keep it too.
+    const auto parts = sm.split_state({"m"});
+    BOOST_REQUIRE_EQUAL(parts.size(), 2U);
+    sm_type merged;
+    merged.restore_from_snapshot(parts[1], 2000);
+    merged.absorb(parts[0], shard_range<std::string>{});
+    BOOST_TEST(merged.version_bytes() == sm.version_bytes());
+    BOOST_TEST((sharing_of(merged, "l") == sharing_of(sm, "l")));
+
+    // Hashes and sets, and a key that changes kind, round trip too.
+    sm_type mixed;
+    (void)mixed.apply_at(shared_gate_cmd(), 1, 1);
+    std::uint64_t ts = 10;
+    const auto apply = [&](const std::vector<std::byte>& cmd) {
+        ++ts;
+        (void)mixed.apply_at(cmd, ts, ts);
+    };
+    for (int i = 0; i < 300; ++i) {
+        const auto f = std::to_string(1000 + i);
+        apply(exec_cmd(redis_command_id::hset, {"h", k_max_bytes, k_max_count, f, "v"}));
+        apply(exec_cmd(redis_command_id::sadd, {"s", k_max_bytes, k_max_count, f}));
+    }
+    apply(del_cmd("s"));
+    apply(exec_cmd(redis_command_id::rpush, {"s", k_max_bytes, k_max_count, "x"}));
+    sm_type mixed_copy;
+    mixed_copy.restore_from_snapshot(mixed.get_state(), ts);
+    BOOST_TEST((mixed_copy.get_state() == mixed.get_state()));
+    BOOST_TEST(mixed_copy.version_bytes() == mixed.version_bytes());
+    BOOST_TEST(mixed_copy.read_at("h", 200)->_hash->size() ==
+               mixed.read_at("h", 200)->_hash->size());
+    BOOST_TEST(mixed_copy.read_at("s", 200)->_set->size() == mixed.read_at("s", 200)->_set->size());
+    BOOST_TEST(mixed_copy.lookup("s")->_list->size() == 1U);
+}
+
+// A shared-chunk blob is checked as strictly as a whole one: a reference
+// must name a chunk already read for the same key and of the same kind, and
+// the chunks must make a valid collection.
+BOOST_AUTO_TEST_CASE(level_7_blobs_refuse_bad_chunk_references, *boost::unit_test::timeout(30)) {
+    if constexpr (k_redis_format_level < k_redis_shared_versions_level) {
+        BOOST_TEST_MESSAGE("this build stops below level 7");
+        return;
+    }
+    using redis_kv_detail::put_string;
+    using redis_kv_detail::put_u16;
+    using redis_kv_detail::put_u32;
+    using redis_kv_detail::put_u64;
+    // A level 7 blob holding one key with the given versions' bytes.
+    const auto blob_of = [](std::uint32_t versions, const std::vector<std::byte>& body) {
+        std::vector<std::byte> out;
+        put_string(out, "KMV3");
+        put_u16(out, k_redis_shared_versions_level);
+        put_u64(out, 0);
+        redis_stream_fences{}.encode(out);
+        put_u64(out, 100);
+        put_u32(out, 1);
+        put_u32(out, 1);
+        put_string(out, "k");
+        put_u32(out, versions);
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+    const auto version_head = [](std::vector<std::byte>& out, std::uint64_t ts, redis_value_type t,
+                                 std::byte kind = std::byte{3}) {
+        put_u64(out, ts);
+        out.push_back(kind);
+        put_u64(out, 0);
+        out.push_back(static_cast<std::byte>(t));
+    };
+    const auto text = [](std::vector<std::byte>& out, const std::string& s) {
+        put_u32(out, static_cast<std::uint32_t>(s.size()));
+        put_string(out, s);
+    };
+
+    // Good: two list versions, the older reusing the newer's chunk.
+    std::vector<std::byte> good;
+    version_head(good, 20, redis_value_type::list);
+    put_u32(good, 2);
+    put_u32(good, 0);
+    put_u32(good, 1);
+    text(good, "a");
+    put_u32(good, 0);
+    put_u32(good, 1);
+    text(good, "b");
+    version_head(good, 10, redis_value_type::list);
+    put_u32(good, 1);
+    put_u32(good, 1);
+    sm_type ok;
+    ok.restore_from_snapshot(blob_of(2, good), 1);
+    BOOST_TEST(ok.read_at("k", 10)->_list->size() == 1U);
+    BOOST_TEST(ok.read_at("k", 20)->_list->size() == 2U);
+    BOOST_TEST(ok.versions_of("k")[0]._entry->_list->chunks()[0] ==
+               ok.versions_of("k")[1]._entry->_list->chunks()[0]);
+
+    // A reference to a chunk not read yet.
+    std::vector<std::byte> ahead;
+    version_head(ahead, 20, redis_value_type::list);
+    put_u32(ahead, 1);
+    put_u32(ahead, 1);
+    sm_type a;
+    BOOST_CHECK_THROW(a.restore_from_snapshot(blob_of(1, ahead), 1), redis_kv_codec_error);
+
+    // A hash version reusing a list's chunk.
+    std::vector<std::byte> kinds;
+    version_head(kinds, 20, redis_value_type::list);
+    put_u32(kinds, 1);
+    put_u32(kinds, 0);
+    put_u32(kinds, 1);
+    text(kinds, "a");
+    version_head(kinds, 10, redis_value_type::hash);
+    put_u32(kinds, 1);
+    put_u32(kinds, 1);
+    sm_type b;
+    BOOST_CHECK_THROW(b.restore_from_snapshot(blob_of(2, kinds), 1), redis_kv_codec_error);
+
+    // A set whose chunks are out of order across the boundary.
+    std::vector<std::byte> order;
+    version_head(order, 20, redis_value_type::set);
+    put_u32(order, 2);
+    put_u32(order, 0);
+    put_u32(order, 1);
+    text(order, "b");
+    put_u32(order, 0);
+    put_u32(order, 1);
+    text(order, "a");
+    sm_type c;
+    BOOST_CHECK_THROW(c.restore_from_snapshot(blob_of(1, order), 1), redis_kv_codec_error);
+
+    // An empty chunk, and a chunk count past the end.
+    std::vector<std::byte> empty;
+    version_head(empty, 20, redis_value_type::list);
+    put_u32(empty, 1);
+    put_u32(empty, 0);
+    put_u32(empty, 0);
+    sm_type d;
+    BOOST_CHECK_THROW(d.restore_from_snapshot(blob_of(1, empty), 1), redis_kv_codec_error);
+    std::vector<std::byte> count;
+    version_head(count, 20, redis_value_type::list);
+    put_u32(count, 1000000);
+    sm_type e;
+    BOOST_CHECK_THROW(e.restore_from_snapshot(blob_of(1, count), 1), redis_kv_codec_error);
+
+    // Version kind 3 in a level 6 blob.
+    auto low = blob_of(2, good);
+    low[5] = std::byte{k_redis_fence_level};
+    sm_type f;
+    BOOST_CHECK_THROW(f.restore_from_snapshot(low, 1), redis_kv_codec_error);
+}
+
 BOOST_AUTO_TEST_CASE(a_typed_blob_needs_its_marker, *boost::unit_test::timeout(10)) {
     sm_type sm;
     (void)sm.apply_at(set_cmd("s", "v"), 5, 1);
