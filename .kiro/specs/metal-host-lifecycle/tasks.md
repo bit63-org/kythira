@@ -379,7 +379,9 @@ is one PR unless noted.
         must pass `--service s3_storage` (and the khold service VM
         image of khold task 32, `--service khold`). Kythira has no
         release pipeline that packs images yet (fleet-cells task 9 is
-        antikythera's); the one that does must
+        antikythera's); the one that does must pass them. That pipeline
+        is specified in `.kiro/specs/image-release-pipeline/`
+        (Requirement 4.3)
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11

@@ -1,0 +1,94 @@
+# Implementation Plan — Image release pipeline
+
+Each task is one PR unless noted. Tasks marked **(antikythera)** land in
+`bit63-org/antikythera`; the rest land here. Order: 1-2 make every image
+buildable from one command per repository; 3-5 sign; 6-7 check and
+compare; 8-9 publish and record; 10-12 test and close. Nothing here
+assigns a release to hosts (fleet-cells task 13).
+
+Keys live in AWS KMS and CI signs only after Clark approves the run
+(Clark, 2026-12-28; design "Signing keys"). The AWS resources of task 3
+still need Clark's go to create.
+
+- [ ] 1. **(antikythera)** `release/build-images.sh --profile P --epoch E
+  --out DIR`: builds `hull`, the hull installer, `helm_guest`,
+  `storage_vm` and `card` (arm64 cross) unsigned from one build tree
+  configured by `configs/release_defconfig` (or the CMake options until
+  `cardless-host-option` task 1 lands) with the profile's
+  `AK_HELM_IMAGE_KEYS` / `AK_HULL_CONTROLLER_KEYS`; leaves out kinds
+  whose option is off; writes `build-manifest.json` (kind, file, SHA-256,
+  predicted PCR 11/13, toolchain). A CI job runs it on the test profile.
+  _Requirements: 1.1-1.3, 1.5, 5.2_
+
+- [ ] 2. `releases/`: the fleet profile parser and `releases/fleets/test.conf`;
+  `releases/antikythera.ref`, read by the Metal Module job's `AK_REF`;
+  `releases/build-images.sh` building `discovery`, `wipe`,
+  `kythira_host` (khold, S3), `service_vm` (khold with `ak-khold` from
+  task 1's tree, S3) and iPXE unsigned, with the same manifest format;
+  `configs/release_defconfig`. Unit tests for the parser's refusals.
+  _Requirements: 1, 5.1-5.3_
+
+- [ ] 3. KMS signer and its AWS resources: `releases/kms-sign.py` (Sign
+  raw Ed25519 and RSA PKCS#1 v1.5 SHA-256, fetch public keys); the
+  OIDC role and key policy as a provisioning script beside
+  `scripts/ci-cloud-credentials/` (subject with the immutable prefix);
+  a one-off run against a throwaway `ED25519` key proving KMS
+  signatures verify with antikythera's check. Needs Clark's go to
+  create the keys and role. _Requirements: 3.1-3.3, 3.6_
+
+- [ ] 4. Secure Boot signing without the key in-process: Authenticode
+  digest, signed attributes, KMS (or test key) signature, PKCS#7
+  attach (`osslsigncode`); test that the result equals `sbsign`'s
+  signature for the same software key and passes `sbverify`.
+  _Requirements: 3.4, 4.1, 4.4_
+
+- [ ] 5. **(antikythera)** `ak-image-sign`: writes detached Ed25519
+  signatures into `descriptor.unsigned` / `release.unsigned`, checks the
+  descriptor's service against the image's (`/etc/kythira/service-vm`
+  for service VMs), and verifies both with `decode_host_image`,
+  `decode_host_release` and helm's key check against a given key set.
+  Unit tests and a fuzz target for its inputs. _Requirements: 4.2-4.3,
+  4.5_
+
+- [ ] 6. `image-release.yml`, build half: resolve job
+  (`release-inputs.json`, epoch, next number), build A (hosted) and
+  build B (bit63) in one container image by digest, compare job with
+  `diffoscope` on mismatch. Runs on PRs touching `releases/` or the
+  image builds. Fix whatever does not reproduce across the two pools.
+  _Requirements: 1.4, 2_
+
+- [ ] 7. `image-release.yml`, sign half: environment
+  `image-release-<fleet>` (main only, Clark required reviewer), sign
+  order of Requirement 4, the boot checks of Requirement 6 (OVMF with
+  and without the db certificate; QEMU/CH for VM kinds) with predicted
+  PCRs compared; on PRs with per-run test keys. Environment settings are
+  applied by Clark (the cloud proxy refuses the environments API).
+  _Requirements: 3.2-3.5, 4, 6, 10.1-10.2_
+
+- [ ] 8. Publish: `releases/publish.py` (ordered, idempotent writes to
+  `v1/images/<digest>/`, conditional ledger put) and metal `PutImage`
+  through the admin API with an operator certificate limited to it; the
+  `image-publish-<fleet>` environment on the fleet runner; test fleet
+  publishes as a GitHub release `images-test-<N>`. Test against a local
+  Kythira S3 and metal node in the job. _Requirements: 7, 8.1-8.3_
+
+- [ ] 9. Audit job: weekly CloudTrail `Sign` events per fleet key against
+  the ledger; read-only role; fails on an unmatched signature.
+  _Requirements: 3.6, 8.4_
+
+- [ ] 10. Key rotation and retirement: `retired-key-ids` refusal, the
+  two-release rotation as a documented runbook with a test-fleet run
+  that rotates the image key across two releases; `dbx` entry
+  generation for a revoked db certificate. _Requirements: 9_
+
+- [ ] 11. Boot name: service VM images built with the cell boot name
+  (`boot.<cell>.<zone>`) and the boot servers' certificate naming it;
+  record the per-cell limit and the `db` enrollment gap for Kythira host
+  image hosts in metal-host-lifecycle (design open questions 2-3).
+  _Requirements: 5.5_
+
+- [ ] 12. **(antikythera)** harbor case booting a published test release:
+  fetch `images-test-<N>`, serve it as a cell boot store, boot hull, a
+  helm guest and a service VM from it with the release's keys. Docs:
+  `docs/releasing-images.md` here (how Clark cuts a release) and the
+  antikythera pointer. _Requirements: 10.3_
