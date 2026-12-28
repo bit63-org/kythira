@@ -518,12 +518,38 @@ start at once). 30-31 close the spec.
     side (task 19, antikythera)
   - _Requirements: 15.3-15.5, 20.4_
 
-- [ ] 21. EC2 module integration
+- [x] 21. EC2 module integration
   - Class → backend configuration (default `hold`); the EC2 data layer
     runs `khold_controller` beside the hold volume master on each volume
     group's leader over committed state; khold volumes skip the hold
     lease path; `DescribeVolumes` unchanged
   - _Requirements: 18.1, 18.3_
+  - Done (December 28, 2026). Modules may not include each other, so
+    the two meet in core: `include/raft/block_volume_backend.hpp` (the
+    volume service's backend, moved out of `ec2_volumes.hpp`, plus a
+    hosted backend's leadership, tick and report calls) and
+    `include/raft/committed_records.hpp` (records changed one versioned
+    batch at a time, the rule task 9's volume group already used).
+    khold: `controller/hosted_controller.hpp` runs the controller on the
+    leader, commits every decision and server registration as records
+    (`controller/controller_records.hpp`) before anything it sent is
+    released, rebuilds from the records on a failed or stale commit and
+    on a new leader, maps EBS's 512-byte blocks, classes, QoS and
+    refusals, and reports a volume serving once each stripe group has a
+    leader (no leases). EC2: `EC2_VOLUME_BACKENDS` (`class=backend,...`,
+    `ec2_volume_classes.hpp`), `ec2_volume_router.hpp` (new volumes by
+    class, everything else by the backend that holds the volume, so a
+    volume stays where it was created; a class change stays with its
+    backend, which khold refuses since it would be a mirror migration),
+    and the volume group keeps a record space per backend (command and
+    snapshot version 2; version 1 reads as hold's). Tests:
+    `khold_hosted_controller_test`, `khold_controller_records_fuzz_test`,
+    `ec2_volume_router_test`. `ec2_node` hosts no volume group yet for
+    either backend: composing them there (the group's commit and read
+    for khold's space, the fleet's reports, a khold transport that signs
+    layouts and sends them on helm's link, `HostLink` over the hosted
+    controller for task 33) comes with ec2-compatible-api task 13, which
+    hosts the volume groups.
 
 - [ ] 22. **(antikythera)** Interop and harbor
   - CI: real `InitiatorCore` version 2 against a real `khold_node`
