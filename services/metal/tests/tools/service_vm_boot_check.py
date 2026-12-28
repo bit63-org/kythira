@@ -3,20 +3,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Boots the S3 service VM image and enrolls it against a real metal node
-(metal-host-lifecycle task 7c-2).
+(metal-host-lifecycle tasks 7c-2 and 7c-3).
 
     service_vm_boot_check.py --node METAL_NODE --cli KYTHIRA_METAL
         --init KYTHIRA_METAL_IMAGE --uki-build UKI_BUILD_SH
         --kernel-src LINUX_TREE --service NODE_BINARY --provider TPM_SO
         [--mkfs MKE2FS] [--build-dir DIR]
 
-hull (antikythera hull-host-agent task 12) is not built, so the harness
-plays the storage vm_host the VM runs on, with one software TPM for both
-as hull's TPM proxy would give them:
+The harness plays hull (antikythera hull-host-agent task 12) and the
+storage vm_host the VM runs on, with one software TPM for both as hull's
+TPM proxy gives them:
 
 1. The image is built (uki/build.sh --image service_vm): the init, the
    node binary and the TPM key provider in the service-vm kernel's
-   vmlinux, marked as an s3_storage service VM.
+   vmlinux, marked as an s3_storage service VM, with the boot node's
+   URL and (QEMU's user network having no vsock) a TCP heartbeat
+   listener of the harness's on its built-in command line.
 2. The host's boot, as hull's would leave the TPM: firmware PCRs 0, 2
    and 7, the hull UKI in PCR 11, and PCR 13 extended with the image's
    SHA-256 as systemd-stub measures a slot's extra files. pcr13.py's
@@ -30,12 +32,15 @@ as hull's TPM proxy would give them:
    the init itself (`--enroll-only` over swtpm's TCP port), which
    measures the file into PCR 15 first. The host is then `checking`.
 4. The TPM's volatile state is stored and handed to QEMU, which
-   boots the image through its PVH entry with the provisioning file as
-   its initrd, an NVMe drive and a user network. The init finds its
-   marker, prints PCRs 11, 13 and 15 without extending any, enrolls as
-   the host's S3 service VM (`CN=kythira-metal-host-<id>-service-
-   s3_storage`), formats and mounts the blank drive, and starts the
-   node.
+   boots the image through its PVH entry with hull's hand-off as its
+   initrd: antikythera's binary AKPV v3 frame at
+   /kythira/host-provisioning, naming the host as its server and
+   carrying the host's service-vm lines as its layout. Also an NVMe
+   drive and a user network. The init finds its marker, prints PCRs 11,
+   13 and 15 without extending any, enrolls as the host's S3 service VM
+   (`CN=kythira-metal-host-<id>-service-s3_storage`), formats and
+   mounts the blank drive, starts the node, and beats: the listener
+   must take a byte about every 5 s.
 5. The node answers TLS on its forwarded port with the VM's certificate
    (its handshake signed in the TPM through the key provider): issued
    by the host CA, naming only `urn:kythira:metal:host:<id>:service:
@@ -56,9 +61,11 @@ import os
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -69,6 +76,43 @@ MAC = "52:54:00:4b:59:7c"
 SERIAL = "KYTHIRA-SERVICE-VM-1"
 DRIVE_SERIAL = "SVM-DRIVE-1"
 HOST_IP = lc.HOST_IP
+
+
+def akpv_frame(server_id, boot_epoch, layout):
+    """antikythera's proto::encode_provisioning, version 3: what hull-init
+    measures into the host's PCR 15 and hull hands each service VM."""
+    body = layout.encode()
+    return (b"AKPV" + struct.pack("<HBBQQQIHBB", 3, 1, 0, server_id, boot_epoch, 1, 0,
+                                  len(body), 0, 0) + body)
+
+
+class Heartbeats:
+    """hull's end of the VM's heartbeat, over TCP: counts the bytes."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.times = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                while True:
+                    b = c.recv(64)
+                    if not b:
+                        break
+                    self.times.extend([time.time()] * len(b))
+
+    def close(self):
+        self.sock.close()
 
 
 def say(text):
@@ -247,7 +291,7 @@ def main():
             skip(f"{f} not found")
 
     d = tempfile.mkdtemp(prefix="service-vm-check-")
-    node = tpm = qemu = None
+    node = tpm = qemu = beats = None
     console = os.path.join(d, "console.log")
     try:
         ca, ca_key = lc.openssl_ca(d, "ca")
@@ -265,11 +309,17 @@ def main():
                     f"KYTHIRA_KHOLD_CONTROLLER_KEYS=1:{der[-32:].hex()}\n"
                     "KYTHIRA_KHOLD_BIND=0.0.0.0\n"
                     "KYTHIRA_LOG_LEVEL=info\n")
+        # The boot node's port is in the image (hull hands the VM no boot
+        # node), so the ports come first.
+        boot_port, api_port, raft_port, vm_port = (lc.free_port() for _ in range(4))
+        beats = Heartbeats()
         build = a.build_dir or os.path.join(d, "image")
         say(f"building the service VM image in {build} (the kernel takes minutes)")
         lc.run([a.uki_build, "--image", "service_vm", "--init", a.init, "--ca", ca,
                 "--service", a.service, "--provider", a.provider, "--mkfs", a.mkfs,
-                "--service-env", service_env, "--kernel-src", a.kernel_src, "--out", build])
+                "--service-env", service_env, "--kernel-src", a.kernel_src,
+                "--boot-url", f"https://{HOST_IP}:{boot_port}",
+                "--heartbeat", f"tcp:{HOST_IP}:{beats.port}", "--out", build])
         image = os.path.join(build, "service-vm.raw")
         pcr13_tool = os.path.join(os.path.dirname(os.path.abspath(a.uki_build)), "pcr13.py")
         predicted13 = lc.run([sys.executable, "-I", pcr13_tool, image]).stdout.strip()
@@ -294,7 +344,6 @@ def main():
         ek_hash = tpm.ek_hash(d)
 
         # 3. The node, the host's record and the host's own enrollment.
-        boot_port, api_port, raft_port, vm_port = (lc.free_port() for _ in range(4))
         keys_file = os.path.join(d, "keys")
         with open(keys_file, "w") as f:
             f.write(f"{lc.ACCESS_KEY} {lc.SECRET} 111122223333 service-vm admin\n")
@@ -390,8 +439,10 @@ def main():
         tpm.start_for_qemu()
         initrd_root = os.path.join(d, "initrd")
         os.makedirs(os.path.join(initrd_root, "kythira"))
-        with open(os.path.join(initrd_root, "kythira", "host-provisioning"), "w") as f:
-            f.write(provisioning)
+        layout = "".join(line + "\n" for line in provisioning.splitlines()
+                         if line.startswith("service-vm "))
+        with open(os.path.join(initrd_root, "kythira", "host-provisioning"), "wb") as f:
+            f.write(akpv_frame(host_id, 1, layout))
         initrd = os.path.join(d, "host-provisioning.cpio")
         mkcpio = os.path.join(os.path.dirname(os.path.abspath(a.uki_build)), "mkcpio.py")
         lc.run([sys.executable, "-I", mkcpio, "--root", initrd_root, "--out", initrd])
@@ -418,12 +469,25 @@ def main():
             f"kythira-metal-image: enrolled as kythira-metal-host-{host_id}-service-s3_storage",
             "formatted and mounted at /var/lib/kythira/drive0",
             "kythira-metal-image: starting /usr/libexec/kythira/service",
+            f"kythira-metal-image: heartbeat to tcp:{HOST_IP}:{beats.port} every 5000 ms",
         ], a.timeout, qemu)
         if why:
             with open(os.path.join(d, "qemu.log"), errors="replace") as f:
                 return fail(why, node=node, console=text + f.read())
         if "extended into PCR 15" in text:
             return fail("the service VM extended PCR 15", node=node, console=text)
+
+        # The beats: one about every 5 s while the node runs.
+        end = time.time() + 60
+        while len(beats.times) < 3 and time.time() < end and qemu.poll() is None:
+            time.sleep(0.5)
+        if len(beats.times) < 3:
+            return fail(f"hull took {len(beats.times)} heartbeats in 60 s", node=node,
+                        console=open(console, errors="replace").read())
+        gaps = [b - a for a, b in zip(beats.times, beats.times[1:])]
+        if any(g < 3 or g > 9 for g in gaps[-2:]):
+            return fail(f"heartbeats {gaps} s apart, not every 5 s", node=node)
+        say(f"hull took {len(beats.times)} heartbeats, {gaps[-1]:.1f} s apart")
 
         # 5. The VM's node, and the record.
         why = check_vm_node(vm_port, host_id, d, host_ca, host_ca_key)
@@ -450,6 +514,8 @@ def main():
             qemu.wait()
         if tpm is not None:
             tpm.close()
+        if beats is not None:
+            beats.close()
         if node is not None:
             node.close()
         if not os.environ.get("KEEP"):

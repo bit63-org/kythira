@@ -316,7 +316,7 @@ is one PR unless noted.
       `metal_image_drives_test`; `lifecycle_boot_check.py --service`
       runs khold_node in the host image in the Metal Module's
       `lifecycle` job)
-  - [ ] 7c. The `service_vm` build of the same content, its PCR 13
+  - [x] 7c. The `service_vm` build of the same content, its PCR 13
     recorded per image
     - [x] 7c-1. The catalog's half: a `vm_host` image records the PCR 13
       its slot's extra files leave (`PutImage` `Pcr13`, appended to the
@@ -348,7 +348,37 @@ is one PR unless noted.
         `metal_host_attestation_test`'s swtpm case and
         `tests/tools/service_vm_boot_check.py` (the Metal Module
         workflow's service-vm job) cover it. Hull's half (AntiKythera
-        hull task 12) is unbuilt, so the check plays the host
+        hull task 12) was unbuilt, so the check played the host with
+        metal's text file
+    - [x] 7c-3. What hull task 12 as built hands the VM (AK #355-#362):
+      the init reads antikythera's binary AKPV frame (version 3, with the
+      host's service-vm lines as its layout) from
+      `/kythira/host-provisioning`, takes the host from its server id and
+      the boot node from the image's own `kythira.boot_url=` command-line
+      word (hull passes no command line and the frame names no boot
+      node), and while its service runs writes one byte every 5 s to hull
+      on vsock port 2051 (host CID 2), reconnecting after a failure;
+      hull fences a VM that misses three beats
+      - Done as `image_init.hpp` `decode_akpv_frame` (as strict as
+        antikythera's `decode_provisioning`: exact size, reserved bits
+        zero, versions 1-3) and `service_vm_host_from_frame`,
+        `image_heartbeat.hpp` (`parse_endpoint`, `beater` over AF_VSOCK
+        or TCP), `images/uki/build.sh --image service_vm --boot-url URL
+        [--heartbeat tcp:HOST:PORT]` through `images/kernel/build.sh
+        --cmdline-extra` into `CONFIG_CMDLINE`; `metal_image_test`
+        (`service_vm_frame`) and `service_vm_boot_check.py`, which now
+        hands the VM a v3 frame and takes its beats over TCP (QEMU's
+        user network has no vsock). metal's text file is still read
+        when the initrd holds no frame
+      - The host's PCR 15 on an antikythera host is helm's frame, which
+        metal cannot predict (it carries the boot epoch and sequence
+        floor); that is task 16's, below
+      - Release packing: antikythera #362 makes each image's signed
+        descriptor name its service, so whatever packs a Kythira
+        service VM image with `ak-image-pack --host --kind service-vm`
+        must pass `--service s3_storage`. Kythira has no release pipeline
+        that packs images yet (fleet-cells task 9 is antikythera's); the
+        one that does must
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11
@@ -586,6 +616,20 @@ is one PR unless noted.
 - [ ] 16. Helm driver and antikythera hosts
   - The `helm` driver over the EC2 fleet link; enrollment through helm;
     end to end in harbor on tikhov on Clark's go
+  - Decode helm's service VM reports (antikythera hull task 12e, AK
+    #361): `service_vm_state` (kind 43: service, state, restarts,
+    drives, socket split, pinned cpus, memory, storage network
+    function) and `drive_sanitized` (kind 44: service, result, last
+    Sanitize action, drive serial), and the two bytes
+    `hardware_identity` gained in what were reserved bytes:
+    `service_vms` (non-zero only with profile kvm) and `split` (0 when
+    there are no service VMs)
+  - PCR 15 for an antikythera host: metal pins it as the digest of its
+    own text provisioning file, but an antikythera host's PCR 15 is the
+    AKPV frame helm hands hull-init, with the boot epoch and sequence
+    floor metal cannot predict. For those hosts take PCR 15 from the
+    host's own attested enrollment in the current boot, and check the
+    layout the frame carries against the host record's
   - Required by every storage `vm_host` with a service layout, so it
     comes before tasks 18-20
   - _Requirements: 5.4, 6.3_

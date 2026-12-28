@@ -21,6 +21,7 @@
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/hardware_inventory.hpp>
 #include <kythira/metal/host_tpm.hpp>
+#include <kythira/metal/image_heartbeat.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/simulated_tpm.hpp>
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -619,6 +621,189 @@ BOOST_AUTO_TEST_CASE(a_report_is_retried_only_while_it_may_succeed) {
     BOOST_TEST(out.attempts == init::discovery_attempts);
     BOOST_TEST(out.status == 0);
     BOOST_TEST(slept.back() == std::chrono::seconds(32));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Task 7c-3: what hull hands a service VM (AK hull task 12), and its
+// heartbeat back.
+BOOST_AUTO_TEST_SUITE(service_vm_frame)
+
+namespace {
+
+/// A frame as antikythera's encode_provisioning writes it.
+auto frame(std::uint16_t version, std::uint64_t server, std::uint64_t epoch,
+           std::optional<std::uint32_t> cell, const std::string& layout) -> std::string {
+    std::string out;
+    auto le = [&](std::uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) {
+            out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFU));
+        }
+    };
+    le(0x5650'4B41, 4);
+    le(version, 2);
+    le(1, 1);  // ethernet mailbox
+    le(0, 1);
+    le(server, 8);
+    le(epoch, 8);
+    le(77, 8);
+    if (version == 2) {
+        le(cell.value_or(0), 4);
+        le(0, 4);
+    } else if (version == 3) {
+        le(cell.value_or(0), 4);
+        le(layout.size(), 2);
+        le(cell ? 1 : 0, 1);
+        le(0, 1);
+        out += layout;
+    }
+    return out;
+}
+
+const std::string layout =
+    "service-vm khold cpus 8-10 mem 8192M drives S1,S2 net vf "
+    "0000:41:00.0/3\n"
+    "service-vm s3_storage cpus 11-12 mem 6144M drives S3,S4 net port "
+    "0000:42:00.1\n";
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(frames_decode_as_antikythera_writes_them) {
+    auto f = init::decode_akpv_frame(frame(3, 7, 9, 4, layout));
+    BOOST_TEST_REQUIRE(f.ok(), (f.ok() ? "" : f.error()));
+    BOOST_TEST(f->version == 3);
+    BOOST_TEST(f->mailbox == 1);
+    BOOST_TEST(f->server_id == 7U);
+    BOOST_TEST(f->boot_epoch == 9U);
+    BOOST_TEST(f->sequence_floor == 77U);
+    BOOST_TEST((f->cell_id == std::optional<std::uint32_t>{4}));
+    BOOST_TEST(f->layout == layout);
+    f = init::decode_akpv_frame(frame(3, 7, 9, std::nullopt, layout));
+    BOOST_TEST_REQUIRE(f.ok());
+    BOOST_TEST(!f->cell_id.has_value());
+    f = init::decode_akpv_frame(frame(1, 7, 9, std::nullopt, ""));
+    BOOST_TEST_REQUIRE(f.ok());
+    BOOST_TEST(f->layout.empty());
+    f = init::decode_akpv_frame(frame(2, 7, 9, 5, ""));
+    BOOST_TEST_REQUIRE(f.ok());
+    BOOST_TEST((f->cell_id == std::optional<std::uint32_t>{5}));
+    BOOST_TEST(init::is_akpv_frame(frame(1, 7, 9, std::nullopt, "")));
+    BOOST_TEST(!init::is_akpv_frame("kythira-metal-provisioning 1\n"));
+}
+
+BOOST_AUTO_TEST_CASE(a_frame_is_refused_unless_exact) {
+    const auto good = frame(3, 7, 9, std::nullopt, layout);
+    auto refused = [](const std::string& b, std::string_view why) {
+        const auto f = init::decode_akpv_frame(b);
+        BOOST_TEST(!f.ok());
+        if (!f.ok()) {
+            BOOST_TEST(f.error().find(why) != std::string::npos, f.error());
+        }
+    };
+    refused(good.substr(0, good.size() - 1), "truncated");
+    refused(good + "x", "after its end");
+    refused(good.substr(0, 0x1F), "truncated");
+    auto b = good;
+    b[0] = 'X';
+    refused(b, "magic");
+    b = good;
+    b[4] = 4;
+    refused(b, "version 4");
+    b = good;
+    b[7] = 1;
+    refused(b, "reserved");
+    b = good;
+    b[0x26] = 2;  // an unknown flag
+    refused(b, "reserved");
+    b = good;
+    b[0x20] = 1;  // a cell with the flag clear
+    refused(b, "reserved");
+    b = good;
+    b[6] = 2;
+    refused(b, "mailbox");
+    refused(frame(3, 0, 9, std::nullopt, layout), "no server");
+    refused(frame(3, 7, 0, std::nullopt, layout), "no server");
+    refused(frame(3, 7, 9, std::nullopt, "service-vm s3\x01\n"), "lines of text");
+    refused(frame(3, 7, 9, std::nullopt, "service-vm s3"), "lines of text");
+    refused(frame(3, 7, 9, std::nullopt, std::string(2049, 'a')), "2049 bytes");
+}
+
+BOOST_AUTO_TEST_CASE(a_service_vm_takes_its_host_from_the_frame) {
+    auto f = init::decode_akpv_frame(frame(3, 7, 9, std::nullopt, layout + "service-vm-mixed\n"));
+    BOOST_TEST_REQUIRE(f.ok());
+    auto p = init::service_vm_host_from_frame(*f, "https://boot.lan:8471");
+    BOOST_TEST_REQUIRE(p.ok(), (p.ok() ? "" : p.error()));
+    BOOST_TEST(p->host_id == 7U);
+    BOOST_TEST(p->boot == 9U);
+    BOOST_TEST(p->kind == "antikythera");
+    BOOST_TEST(p->boot_url == "https://boot.lan:8471");
+    BOOST_TEST(p->service_vm_lines.size() == 3U);
+    auto line = init::service_vm_line(*p, "s3_storage");
+    BOOST_TEST_REQUIRE(line.ok());
+    BOOST_TEST(line->starts_with("service-vm s3_storage cpus 11-12"));
+
+    BOOST_TEST(!init::service_vm_host_from_frame(*f, "").ok());
+    BOOST_TEST(!init::service_vm_host_from_frame(*f, "http://boot.lan").ok());
+    auto none = init::decode_akpv_frame(frame(2, 7, 9, 5, ""));
+    BOOST_TEST_REQUIRE(none.ok());
+    auto r = init::service_vm_host_from_frame(*none, "https://boot.lan:8471");
+    BOOST_TEST(!r.ok());
+
+    BOOST_TEST(init::boot_url_from_cmdline(
+                   "console=ttyS0 panic=10 ip=dhcp kythira.boot_url=https://b:8471\n") ==
+               "https://b:8471");
+    BOOST_TEST(init::boot_url_from_cmdline("console=ttyS0").empty());
+    BOOST_TEST(init::boot_url_from_cmdline("kythira.boot_url=a kythira.boot_url=b") == "b");
+}
+
+BOOST_AUTO_TEST_CASE(the_heartbeat_goes_where_it_is_told_and_reconnects) {
+    namespace hb = m::heartbeat;
+    auto e = hb::parse_endpoint("vsock:2:2051");
+    BOOST_TEST_REQUIRE(e.ok());
+    BOOST_TEST((*e == hb::endpoint{}));
+    e = hb::parse_endpoint("tcp:127.0.0.1:9");
+    BOOST_TEST_REQUIRE(e.ok());
+    BOOST_TEST(!e->vsock);
+    BOOST_TEST(e->host == "127.0.0.1");
+    for (const auto* bad :
+         {"vsock:2", "udp:a:1", "tcp::1", "tcp:h:70000", "vsock:x:1", "tcp:h:0"}) {
+        BOOST_TEST(!hb::parse_endpoint(bad).ok(), bad);
+    }
+
+    // A listener that takes the beats, goes away and comes back.
+    const int ls = ::socket(AF_INET, SOCK_STREAM, 0);
+    BOOST_TEST_REQUIRE(ls >= 0);
+    const int one = 1;
+    ::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    BOOST_TEST_REQUIRE(::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    socklen_t len = sizeof a;
+    BOOST_TEST_REQUIRE(::getsockname(ls, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    BOOST_TEST_REQUIRE(::listen(ls, 4) == 0);
+    hb::beater b({.vsock = false, .cid = 0, .host = "127.0.0.1", .port = ntohs(a.sin_port)});
+    BOOST_TEST(b.beat().empty());
+    BOOST_TEST(b.beat().empty());
+    int c = ::accept(ls, nullptr, nullptr);
+    BOOST_TEST_REQUIRE(c >= 0);
+    char got[4] = {};
+    BOOST_TEST(::recv(c, got, 2, MSG_WAITALL) == 2);
+    ::close(c);
+    // The peer is gone: a beat or two fail, then one connects again.
+    bool failed = false;
+    for (int i = 0; i < 5 && !failed; ++i) {
+        failed = !b.beat().empty();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    BOOST_TEST(failed);
+    BOOST_TEST(b.beat().empty());
+    c = ::accept(ls, nullptr, nullptr);
+    BOOST_TEST_REQUIRE(c >= 0);
+    BOOST_TEST(::recv(c, got, 1, MSG_WAITALL) == 1);
+    ::close(c);
+    ::close(ls);
+    BOOST_TEST(b.sent() >= 3U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

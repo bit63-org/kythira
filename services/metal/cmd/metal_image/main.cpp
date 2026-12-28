@@ -16,12 +16,20 @@
 //   drive, clear the TPM and report to the boot node (image_wipe.hpp).
 //
 // A service VM image (task 7c-2) is marked by /etc/kythira/service-vm,
-// which names its service. It reads its host's provisioning file from the
-// initrd hull passes (/kythira/host-provisioning), does not measure it
-// (the host did, into PCR 15, and a VM cannot extend the host's PCRs
-// through hull's TPM proxy), enrolls as that service VM of the host once
-// the host has, readies its drives and runs the service. It posts no
-// self-checks: the host's are the host's.
+// which names its service. It reads its host's provisioning from the
+// initrd hull passes (/kythira/host-provisioning): antikythera's binary
+// AKPV frame, version 3 with the host's service VM layout, exactly as
+// hull-init measured it into the host's PCR 15 (AK hull task 12). It does
+// not measure it again (a VM cannot extend the host's PCRs through hull's
+// TPM proxy). The boot node it enrolls through is the image's own
+// `kythira.boot_url=` command-line word, since hull passes no command
+// line. It enrolls as that service VM of the host once the host has,
+// readies its drives and runs the service, and while the service runs it
+// writes one byte every 5 s to hull on vsock port 2051, without which
+// hull fences it (or to the command line's `kythira.heartbeat=`, which
+// the QEMU check's image names, having no vsock). It posts no
+// self-checks: the host's are the host's. Given metal's text file in
+// place of a frame, it takes the host from that.
 //
 // As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
 // (/.extra/credentials/provisioning.cred, from systemd-stub), does that,
@@ -33,13 +41,15 @@
 //                       [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR]
 //                       [--service PATH] [--dev DIR] [--provider SO]
 //                       [--data DIR] [--mkfs PATH] [--enroll-only]
-//                       [--boot-url URL]
+//                       [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]
 //
 // `--tpm tcp:HOST:PORT` is swtpm's raw command port, `--enroll-only`
 // stops a role image once it has enrolled and written its state, before
 // the checks and the service, and `--boot-url` sends to the boot node
-// there instead of at the file's `boot_url`: what a harness playing
-// hull's host needs (services/metal/tests/tools/service_vm_boot_check.py).
+// there instead of at the file's `boot_url` (or the command line's), and
+// `--heartbeat` sends a service VM's heartbeat elsewhere than the command
+// line's or hull's vsock:2:2051: what a harness playing hull's host needs
+// (services/metal/tests/tools/service_vm_boot_check.py).
 //
 // It exits (or powers off) 0 once the boot node accepted the report (the
 // discovery or the wipe report), or the service ran and exited 0; 1
@@ -48,6 +58,7 @@
 #include <kythira/metal/image_init.hpp>
 #include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_data_drives.hpp>
+#include <kythira/metal/image_heartbeat.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
 #include <sys/mount.h>
@@ -109,6 +120,10 @@ struct options {
     std::string data = std::string(m::image_drives::mount_base);
     std::string mkfs = std::string(m::image_drives::mkfs_path);
     std::string boot_url;
+    /// A service VM's heartbeat to hull (antikythera proto/service_vm.hpp:
+    /// host CID 2, port 2051, one byte per 5 s).
+    /// Empty: the command line's `kythira.heartbeat=`, else hull's.
+    std::string heartbeat;
     bool provisioning_given = false;
     bool enroll_only = false;
 };
@@ -134,7 +149,8 @@ auto write_file(const std::filesystem::path& p, std::string_view text, mode_t mo
 auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
     -> int;
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int;
-auto start_service(const options& o, const init::host_provisioning& p) -> int;
+auto start_service(const options& o, const init::host_provisioning& p, bool heartbeat = false)
+    -> int;
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
     -> int;
 auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
@@ -456,7 +472,7 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
 
 /// Readies the drives and runs the image's service until it exits: its
 /// exit status (0 when the image has none).
-auto start_service(const options& o, const init::host_provisioning& p) -> int {
+auto start_service(const options& o, const init::host_provisioning& p, bool heartbeat) -> int {
     if (!std::filesystem::exists(o.service)) {
         say("no service at " + o.service + "; nothing to run");
         return 0;
@@ -481,11 +497,42 @@ auto start_service(const options& o, const init::host_provisioning& p) -> int {
     }
     int status = 0;
     // As PID 1 every orphan is ours to reap; the service is the one that
-    // ends the boot.
+    // ends the boot. A service VM beats to hull while its service runs: a
+    // VM whose node died stops beating, and hull fences it.
+    std::optional<m::heartbeat::beater> beat;
+    auto to = o.heartbeat;
+    if (heartbeat && to.empty()) {
+        to = init::cmdline_value(slurp(std::filesystem::path(o.root) / "proc/cmdline").value_or(""),
+                                 init::heartbeat_word);
+    }
+    if (to.empty()) {
+        to = "vsock:" + std::to_string(m::heartbeat::host_cid) + ":" +
+             std::to_string(m::heartbeat::port);
+    }
+    if (heartbeat && to != "none") {
+        auto ep = m::heartbeat::parse_endpoint(to);
+        if (!ep.ok()) {
+            say("heartbeat: " + ep.error());
+        } else {
+            beat.emplace(*ep);
+            say("heartbeat to " + to + " every " + std::to_string(m::heartbeat::interval.count()) +
+                " ms");
+        }
+    }
+    auto next = std::chrono::steady_clock::now();
     for (;;) {
-        const pid_t done = ::waitpid(-1, &status, 0);
+        const pid_t done = ::waitpid(-1, &status, beat ? WNOHANG : 0);
         if (done == child || (done < 0 && errno != EINTR)) {
             break;
+        }
+        if (beat && done == 0) {
+            if (std::chrono::steady_clock::now() >= next) {
+                if (auto e = beat->beat(); !e.empty()) {
+                    say("heartbeat: " + e);
+                }
+                next += m::heartbeat::interval;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
     const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
@@ -493,11 +540,31 @@ auto start_service(const options& o, const init::host_provisioning& p) -> int {
     return code;
 }
 
+/// A service VM's host: from hull's frame, the boot node the image's
+/// command line (or `--boot-url`) names; or metal's text file, as the
+/// QEMU check hands it.
+auto service_vm_host(const options& o, const std::string& file)
+    -> m::tpm2::decoded<init::host_provisioning> {
+    if (!init::is_akpv_frame(file)) {
+        return host_file(o, file);
+    }
+    auto frame = init::decode_akpv_frame(file);
+    if (!frame.ok()) {
+        return m::tpm2::failed(frame.error());
+    }
+    auto url = o.boot_url;
+    if (url.empty()) {
+        url = init::boot_url_from_cmdline(
+            slurp(std::filesystem::path(o.root) / "proc/cmdline").value_or(""));
+    }
+    return init::service_vm_host_from_frame(*frame, url);
+}
+
 auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
                     const std::string& service) -> int {
-    auto p = host_file(o, file);
+    auto p = service_vm_host(o, file);
     if (!p) {
-        say("the host's provisioning file: " + p.error());
+        say("the host's provisioning: " + p.error());
         return 1;
     }
     if (!p->wipe_token.empty()) {
@@ -539,7 +606,7 @@ auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const s
     // that role; the identity is the host's (Requirement 17.6).
     auto as_service = *p;
     as_service.role = service;
-    return start_service(o, as_service);
+    return start_service(o, as_service, true);
 }
 
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
@@ -593,7 +660,7 @@ auto main(int argc, char** argv) -> int {
         if (i + 1 < argc &&
             (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm" ||
              a == "--state" || a == "--service" || a == "--dev" || a == "--provider" ||
-             a == "--data" || a == "--mkfs" || a == "--boot-url")) {
+             a == "--data" || a == "--mkfs" || a == "--boot-url" || a == "--heartbeat")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
@@ -604,6 +671,7 @@ auto main(int argc, char** argv) -> int {
                                 : a == "--data"         ? o.data
                                 : a == "--mkfs"         ? o.mkfs
                                 : a == "--boot-url"     ? o.boot_url
+                                : a == "--heartbeat"    ? o.heartbeat
                                                         : o.dev;
             slot = argv[++i];
             o.provisioning_given = o.provisioning_given || a == "--provisioning";
@@ -615,7 +683,7 @@ auto main(int argc, char** argv) -> int {
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
                 "[--ca FILE] [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR] [--service PATH] "
                 "[--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH] [--enroll-only] "
-                "[--boot-url URL]\n");
+                "[--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]\n");
             return 2;
         }
     }

@@ -172,6 +172,19 @@ host's boot node, and refuses a file without a `service-vm` line for
 its service or with a wipe token. The rest of the boot (drives in serial
 order, the node under the VM's own certificate) is the host image's.
 
+As built (task 7c-3), against hull task 12 as antikythera built it: the
+initrd holds antikythera's binary AKPV frame (version 3, the host's
+`service-vm` lines as its layout), not metal's text file. The frame
+names the host (its server id is the metal host id) but no boot node,
+and hull passes no command line, so the boot node's URL is built into
+the image's kernel command line (`CONFIG_CMDLINE`, which overrides the
+loader's) as `kythira.boot_url=`, measured into PCR 13 with the rest of
+the image. While the node runs, the init writes one byte every 5 s to
+hull's vsock port 2051 (host CID 2); hull fences a VM that misses three
+beats after its first 60 s. The init reconnects after any failed beat,
+so a hull restart costs a beat, not the VM. The text file is still read
+when the initrd holds no frame.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come
