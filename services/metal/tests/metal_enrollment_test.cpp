@@ -29,6 +29,7 @@
 
 #include <kythira/metal/enrollment.hpp>
 #include <kythira/metal/enrollment_issuer.hpp>
+#include <kythira/metal/enrollment_service.hpp>
 #include <kythira/metal/service_vm_enrollment.hpp>
 #include <kythira/metal/simulated_tpm.hpp>
 
@@ -600,13 +601,22 @@ struct service_vm_world {
         return *r;
     }
 
-    auto move(m::host_state from, m::host_state to, std::string serial = {}) -> void {
+    auto move(m::host_state from, m::host_state to, std::string serial = {}, m::bytes pcr15 = {})
+        -> void {
         m::transition_command t{.host_id = id, .from = from, .to = to, .reason = "test"};
         if (!serial.empty()) {
             t.certificate_serial = std::move(serial);
             t.pinned_pcrs = {{0, m::bytes(32, 0)}, {2, m::bytes(32, 2)}, {7, m::bytes(32, 7)}};
+            t.provisioning_pcr = std::move(pcr15);
         }
         put(t);
+    }
+
+    [[nodiscard]] auto host() -> m::host_record {
+        m::host_record h;
+        BOOST_TEST_REQUIRE(
+            registry.read([&](const m::registry_state_machine<>& sm) { h = *sm.host(id); }));
+        return h;
     }
 
     auto policy(m::service_kind s) -> t2::decoded<m::pcr_policy> {
@@ -622,7 +632,8 @@ struct service_vm_world {
 
 // Requirements 8.5, 17.5: the registry admits an S3 service VM only once
 // its host has enrolled in this boot and runs one, never a khold VM, and
-// builds its policy from the host's image, pins and provisioning file.
+// builds its policy from the host's image, pins and the PCR 15 the host
+// attested in this boot (task 16).
 BOOST_AUTO_TEST_CASE(the_registry_admits_a_service_vm_after_its_host) {
     using enum m::host_state;
     service_vm_world w;
@@ -633,13 +644,14 @@ BOOST_AUTO_TEST_CASE(the_registry_admits_a_service_vm_after_its_host) {
     // While the host itself enrolls, its service VMs may not: the PCRs
     // cannot tell them apart, the order does.
     BOOST_TEST(contains(w.policy(m::service_kind::s3_storage).error(), "has not enrolled"));
-    w.move(enrolling, checking, "0a");
+    w.move(enrolling, checking, "0a", m::bytes(32, 0x15));
+    BOOST_TEST((w.host().provisioning_pcr == m::bytes(32, 0x15)));
     auto p = w.policy(m::service_kind::s3_storage);
     BOOST_REQUIRE_MESSAGE(p.ok(), p.error());
     BOOST_TEST((p->image.at(m::image_pcr) == m::bytes(32, 0x11)));
     BOOST_TEST((p->image.at(m::extra_files_pcr) == m::bytes(32, 0x13)));
     BOOST_TEST(p->pinned.size() == 3U);
-    BOOST_TEST(p->provisioning.has_value());
+    BOOST_TEST((p->provisioning == m::bytes(32, 0x15)));
     BOOST_TEST(contains(w.policy(m::service_kind::khold).error(), "cert_request"));
 
     // A layout without S3 admits no S3 VM.
@@ -650,4 +662,46 @@ BOOST_AUTO_TEST_CASE(the_registry_admits_a_service_vm_after_its_host) {
     BOOST_TEST(contains(m::service_vm_enrollment_fault(h, m::service_kind::s3_storage).value_or(""),
                         "runs no s3_storage"));
     BOOST_TEST(m::service_vm_registered_host(h).ek_hash == m::bytes(32, 7));
+}
+
+// Task 16: an antikythera host boots from the AKPV frame its helm builds,
+// never from metal's text file. With helm on a card its quote is the
+// card's secure element's and covers no PCR 15; with helm's keys in the
+// host's TPM the quote takes PCR 15 as hull-init measured it.
+BOOST_AUTO_TEST_CASE(an_antikythera_hosts_policy_never_expects_metals_file_in_pcr15) {
+    using enum m::host_state;
+    service_vm_world w;
+    w.move(registered, discovered);
+    w.move(discovered, booting);
+    auto policy = [&] {
+        std::optional<t2::decoded<m::pcr_policy>> out;
+        BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
+            out = m::enrollment_policy(sm, *sm.host(w.id));
+        }));
+        return *out;
+    };
+    auto card = policy();
+    BOOST_REQUIRE_MESSAGE(card.ok(), card.error());
+    BOOST_TEST(!card->provisioning.has_value());
+    BOOST_TEST(!card->attest_provisioning);
+    const auto card_pcrs = card->selection();
+    BOOST_TEST((std::ranges::find(card_pcrs, m::provisioning_pcr) == card_pcrs.end()));
+
+    service_vm_world kvm;
+    kvm.put(m::update_host_command{.host_id = kvm.id, .custody = m::key_custody::tpm});
+    kvm.move(registered, discovered);
+    kvm.move(discovered, booting);
+    BOOST_TEST_REQUIRE(kvm.registry.read([&](const m::registry_state_machine<>& sm) {
+        BOOST_TEST(
+            contains(m::enrollment_policy(sm, *sm.host(kvm.id)).error(), "records no PCR 13"));
+    }));
+
+    m::pcr_policy hosted;
+    hosted.image[m::image_pcr] = m::bytes(32, 0x11);
+    hosted.attest_provisioning = true;
+    BOOST_TEST(hosted.fault().empty());
+    const auto hosted_pcrs = hosted.selection();
+    BOOST_TEST((std::ranges::find(hosted_pcrs, m::provisioning_pcr) != hosted_pcrs.end()));
+    hosted.provisioning = m::bytes(32, 0x15);
+    BOOST_TEST(contains(hosted.fault(), "takes it as the host measured it"));
 }

@@ -890,8 +890,10 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // revoked serials, wipe token or wipe report (9), no role change (1),
     // no attestation key or enrollment session (5), no certificate issuer
     // (4), no service VM credentials (4), no key custody, trust or hosted
-    // software flag (3) and five empty counts (20), all zero bytes.
-    // Version 12 has no custody, trust or flag, version 11 no service VM
+    // software flag (3), no window confirmation or fingerprint (5), no
+    // attested PCR 15 (4) and five empty counts (20), all zero bytes.
+    // Version 14 has no attested PCR 15, version 13 no window
+    // confirmation, version 12 has no custody, trust or flag, version 11 no service VM
     // credentials, version 10 no
     // issuer, version 9 no attestation key or session,
     // version 8 no role change, version 7 no revocations or wipe,
@@ -903,11 +905,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 84U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 84, current.end(),
+    BOOST_TEST_REQUIRE(current.size() > 88U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 88, current.end(),
                                    [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 84);
+        std::vector<std::byte> out(current.begin(), current.end() - 88);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -915,13 +917,14 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     auto v1 = older(1, 16);
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
-          older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79)}) {
+          older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79),
+          older(14, 84)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{15};
+    v1[0] = std::byte{16};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1035,11 +1038,19 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                            .pinned_pcrs = {{0, hash_of(0)}, {7, hash_of(7)}},
                                            .ak_public = hash_of(4),
                                            .certificate_issuer = hash_of(6)});
+    ops.emplace_back(m::transition_command{.host_id = 3,  // task 16's attested PCR 15
+                                           .from = enrolling,
+                                           .to = checking,
+                                           .certificate_serial = "ab",
+                                           .ak_public = hash_of(4),
+                                           .provisioning_pcr = hash_of(15)});
     ops.emplace_back(m::transition_command{
         .host_id = 3, .from = drained, .to = wiping, .wipe_token = hash_of(9)});
     ops.emplace_back(m::set_certificate_command{.host_id = 3, .certificate_serial = "cd"});
     ops.emplace_back(m::set_certificate_command{
         .host_id = 3, .certificate_serial = "ef", .certificate_issuer = hash_of(6)});
+    ops.emplace_back(m::set_certificate_command{
+        .host_id = 3, .certificate_serial = "ef", .provisioning_pcr = hash_of(15)});
     ops.emplace_back(m::put_image_command{.name = "i",
                                           .role = m::host_role::vm_host,
                                           .kind = m::host_kind::antikythera,
@@ -1136,7 +1147,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                         .ak_public = hash_of(3),
                                                         .certificate_issuer = hash_of(6)});
     ops.emplace_back(m::confirm_window_command{.host_id = 3, .fingerprint = std::string(64, 'a')});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 8);
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 10);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1182,18 +1193,24 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             older = {bytes.size() - 9};  // before task 11's force and window
         } else if (const auto* t = std::get_if<m::transition_command>(&op)) {
             // Before task 12's wipe token flag, before task 8b's
-            // attestation key, and before task 14a-2's issuer.
-            const bool ak_written = !t->ak_public.empty() || !t->certificate_issuer.empty();
+            // attestation key, before task 14a-2's issuer and before task
+            // 16's attested PCR 15.
+            const bool pcr = !t->provisioning_pcr.empty();
+            const bool issuer_written = !t->certificate_issuer.empty() || pcr;
+            const bool ak_written = !t->ak_public.empty() || issuer_written;
+            const auto before_pcr = bytes.size() - (pcr ? 4 + t->provisioning_pcr.size() : 0);
             const auto before_issuer =
-                bytes.size() -
-                (t->certificate_issuer.empty() ? 0 : 4 + t->certificate_issuer.size());
+                before_pcr - (issuer_written ? 4 + t->certificate_issuer.size() : 0);
             const auto before_ak = before_issuer - (ak_written ? 4 + t->ak_public.size() : 0);
             older = {before_ak - 1 - (t->wipe_token.empty() ? 0 : 4 + t->wipe_token.size())};
             if (ak_written) {
                 older.insert(before_ak);
             }
-            if (!t->certificate_issuer.empty()) {
+            if (issuer_written) {
                 older.insert(before_issuer);
+            }
+            if (pcr) {
+                older.insert(before_pcr);
             }
         } else if (const auto* pi = std::get_if<m::put_image_command>(&op)) {
             if (!pi->pcr13.empty()) {  // before task 7c's PCR 13
@@ -1202,8 +1219,14 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         } else if (std::holds_alternative<m::open_window_command>(op)) {
             older = {bytes.size() - 1};  // before task 21b's confirmation flag
         } else if (const auto* sc = std::get_if<m::set_certificate_command>(&op)) {
-            if (!sc->certificate_issuer.empty()) {  // before task 14a-2's issuer
-                older = {bytes.size() - 4 - sc->certificate_issuer.size()};
+            // Before task 14a-2's issuer, and before task 16's PCR 15.
+            const bool pcr = !sc->provisioning_pcr.empty();
+            const auto before_pcr = bytes.size() - (pcr ? 4 + sc->provisioning_pcr.size() : 0);
+            if (!sc->certificate_issuer.empty() || pcr) {
+                older.insert(before_pcr - 4 - sc->certificate_issuer.size());
+            }
+            if (pcr) {
+                older.insert(before_pcr);
             }
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {

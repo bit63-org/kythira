@@ -239,11 +239,15 @@ inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment
 /// What the PCRs of `h`'s current boot must hold: PCR 11 from its image's
 /// record, the firmware PCRs it pinned (pinning those it has not), and
 /// PCR 15 from the provisioning file its boot node served this boot. A
-/// `linux` host must have that file; an antikythera host boots without
-/// one (helm). A host whose helm keeps its keys in the host's TPM
-/// (`hosted_tpm`, task 21, Requirement 6.7) quotes PCRs 0-7, 11, 13 and
-/// 15: all the firmware PCRs pinned at its first attested boot, and PCR
-/// 13 (the helm guest image) from its image's record.
+/// `linux` host must have that file. An antikythera host boots from the
+/// AKPV frame its helm builds, never from that file (task 16): with helm
+/// on a card or backplane the quote is the card's secure element's and
+/// covers no PCR 15 at all. A host whose helm keeps its keys in the
+/// host's TPM (`hosted_tpm`, task 21, Requirement 6.7) quotes PCRs 0-7,
+/// 11, 13 and 15: all the firmware PCRs pinned at its first attested
+/// boot, PCR 13 (the helm guest image) from its image's record, and PCR
+/// 15 taken as hull-init measured the frame (`attest_provisioning`),
+/// recorded for the boot and the bar its service VMs are held to.
 [[nodiscard]] inline auto enrollment_policy(const registry_state_machine<>& sm,
                                             const host_record& h) -> tpm2::decoded<pcr_policy> {
     using result = tpm2::decoded<pcr_policy>;
@@ -282,9 +286,13 @@ inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment
             pin(pcr);
         }
     }
-    p.provisioning = provisioning_pcr_for(sm, h.host_id);
-    if (!p.provisioning && h.kind == host_kind::linux_host) {
-        return result::fail("no provisioning file was served to the host in this state");
+    if (h.kind == host_kind::antikythera) {
+        p.attest_provisioning = hosted;
+    } else {
+        p.provisioning = provisioning_pcr_for(sm, h.host_id);
+        if (!p.provisioning) {
+            return result::fail("no provisioning file was served to the host in this state");
+        }
     }
     if (auto why = p.fault(); !why.empty()) {
         return result::fail(why);
@@ -441,8 +449,8 @@ inline auto commit_service_session(registry_access& registry, std::uint64_t host
 /// moves the host nowhere: the host's own renewal answers for its PCRs.
 inline auto finish_service_session(registry_access& registry, const host_certificate_issuer& issuer,
                                    const service_view& v, std::string_view service_name,
-                                   const tpm_evidence& evidence, bool renewal, std::string actor,
-                                   std::int64_t now_ms) -> enrollment_answer {
+                                   const tpm_evidence& evidence, byte_view host_frame, bool renewal,
+                                   std::string actor, std::int64_t now_ms) -> enrollment_answer {
     const auto service = service_of(service_name);
     const auto* cred = v.credential(service);
     if (cred == nullptr || !cred->enrollment || cred->enrollment->renewal != renewal) {
@@ -452,6 +460,13 @@ inline auto finish_service_session(registry_access& registry, const host_certifi
     }
     if (!v.policy) {
         return refuse(409, "not_allowed", v.policy_fault);
+    }
+    // The layout hull runs (task 16): sent with every enrollment, and
+    // checked at a renewal that sends it too.
+    if (!renewal || !host_frame.empty()) {
+        if (auto why = service_vm_frame_fault(v.host, host_frame)) {
+            return refuse(403, "attestation_failed", *why);
+        }
     }
     const auto verdict =
         finish_tpm_enrollment(session_from(v.host.host_id, *cred->enrollment, service_name),
@@ -540,8 +555,9 @@ inline auto service_enroll_finish(registry_access& registry, const host_certific
     if (boot_node && v->host.boot_node != *boot_node) {
         return refuse(403, "not_allowed", "the host is not this boot node's");
     }
-    return finish_service_session(registry, issuer, *v, req.service, req.evidence, false,
-                                  service_actor(req.host_id, req.service, boot_node), now_ms);
+    return finish_service_session(registry, issuer, *v, req.service, req.evidence, req.host_frame,
+                                  false, service_actor(req.host_id, req.service, boot_node),
+                                  now_ms);
 }
 
 /// The service view for a renewal by `caller`, or the refusal.
@@ -719,6 +735,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     }
     t.ak_public = verdict.ak_public;
     t.certificate_issuer = issued->issuer_key_sha256;
+    t.provisioning_pcr = verdict.attested_provisioning;
     const auto r = registry.propose({.now_ms = now_ms, .actor = actor, .op = std::move(t)});
     if (!r) {
         return detail::unavailable();
@@ -821,7 +838,7 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
             return *refused;
         }
         return detail::finish_service_session(
-            registry, issuer, *sv, caller.service, req->evidence, true,
+            registry, issuer, *sv, caller.service, req->evidence, req->host_frame, true,
             detail::service_actor(caller.host_id, caller.service, std::nullopt), now_ms);
     }
     std::optional<detail::enrollment_view> v;
@@ -874,7 +891,8 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
          .actor = actor,
          .op = set_certificate_command{.host_id = h.host_id,
                                        .certificate_serial = issued->serial_hex,
-                                       .certificate_issuer = issued->issuer_key_sha256}});
+                                       .certificate_issuer = issued->issuer_key_sha256,
+                                       .provisioning_pcr = verdict.attested_provisioning}});
     if (!r) {
         return detail::unavailable();
     }

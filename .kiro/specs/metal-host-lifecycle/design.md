@@ -198,6 +198,23 @@ it, the bus addresses, EIDs and controller keys from the image's
 service.env (`image_khold_vm.hpp`). ak-khold, not the init, beats hull,
 and only while the node runs.
 
+As built (task 16a): metal never expects its own text file in an
+antikythera host's PCR 15, since helm builds that host's frame. With helm
+on a card or backplane the enrollment quote is the card's secure
+element's and covers no PCR 15. With helm's keys in the host's TPM
+(custody `tpm`) the quote covers PCR 15 and the data layer takes the
+value as quoted (`pcr_policy::attest_provisioning`), recording it on the
+host (`provisioning_pcr`, cleared whenever the host boots again) at
+enrollment and at every renewal. An S3 service VM's policy expects that
+value, so it enrolls only after its host attested this boot, and the VM
+sends the frame it read (`host_frame` in the finish request): it must
+measure to that PCR 15, name the host, and carry `render_service_vm_lines`
+of the host record's running layout byte for byte. That is how metal
+knows the layout hull runs is the one it asked for, with no report
+carrying the frame back. A kvm host's helm reboots with the host, so it
+must renew (or enroll) in each host boot before that boot's service VMs
+can enroll.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come

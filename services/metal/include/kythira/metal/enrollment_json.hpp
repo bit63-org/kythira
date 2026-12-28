@@ -35,6 +35,11 @@
 ///          "certify_signature": "<TPMT_SIGNATURE>"},
 ///  "csr": "-----BEGIN CERTIFICATE REQUEST-----\n..."}
 /// ```
+/// A service VM adds `"service": "s3_storage"` to begin and finish, and to
+/// finish `"host_frame": "<the AKPV frame hull gave it>"` (task 16), which
+/// the data layer checks against the PCR 15 its host attested and the
+/// layout the host record says it runs.
+///
 /// answered with `{"certificate": "<PEM>", "chain": "<PEM>", "not_after":
 /// "<RFC 3339>"}`, or an error object `{"error": "<code>", "message":
 /// "<text>"}` with the verdict's reason.
@@ -384,14 +389,25 @@ struct finish_request {
     tpm_evidence evidence;
     /// As `begin_request::service`.
     std::string service;
+    /// A service VM's only (task 16): the AKPV frame hull gave it, exactly
+    /// as hull-init measured it into the host's PCR 15, so the data layer
+    /// can check the layout hull runs against the host record.
+    tpm2::bytes host_frame;
 };
 
+/// The largest AKPV frame: its head and a 2 KiB layout (akpv_frame.hpp).
+inline constexpr std::size_t max_host_frame = 0x28 + 2048;
+
 [[nodiscard]] inline auto encode_finish_request(std::uint64_t host_id, const tpm_evidence& e,
-                                                std::string_view service = {}) -> std::string {
+                                                std::string_view service = {},
+                                                tpm2::byte_view host_frame = {}) -> std::string {
     boost::json::object o;
     o["host_id"] = host_id;
     if (!service.empty()) {
         o["service"] = service;
+    }
+    if (!host_frame.empty()) {
+        o["host_frame"] = base64_encode(host_frame);
     }
     if (!e.credential.empty()) {
         o["credential"] = base64_encode(e.credential);
@@ -459,11 +475,18 @@ struct finish_request {
     }
     r.evidence.csr_pem = f.string("csr");
     r.service = f.string("service", false);
+    r.host_frame = f.b64("host_frame", false);
     if (auto e = f.finish(); !e.empty()) {
         return result::fail(e);
     }
     if (service_name_fault(r.service)) {
         return result::fail("service is not one whose VM enrolls with metal (s3_storage)");
+    }
+    if (!r.host_frame.empty() && r.service.empty()) {
+        return result::fail("host_frame comes only from a service VM");
+    }
+    if (r.host_frame.size() > max_host_frame) {
+        return result::fail("host_frame is longer than an AKPV frame can be");
     }
     return r;
 }

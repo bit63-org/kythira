@@ -784,6 +784,12 @@ struct host_record {
     trust trust_level = trust::none;
     /// The operator lets `hosted_software` work run here (Requirement 6.9).
     bool allow_hosted_software = false;
+    /// PCR 15 as the host quoted it at its latest attested enrollment or
+    /// renewal in its current boot (task 16): on an antikythera host whose
+    /// helm quotes with the host's TPM, the AKPV frame hull-init measured,
+    /// which metal cannot predict. Its service VMs are held to it. Empty
+    /// otherwise, and cleared whenever the host boots again.
+    bytes provisioning_pcr;
 
     /// The layout the host runs from its next boot on: a role change's,
     /// else a staged one, else its own.
@@ -982,6 +988,10 @@ struct transition_command {
     /// (task 14a-2), appended after the key (which is then written even
     /// when empty).
     bytes certificate_issuer;
+    /// `enrolling → checking` only: PCR 15 as the quote attested it
+    /// (task 16), appended after the issuer (which is then written even
+    /// when empty).
+    bytes provisioning_pcr;
 
     friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
 };
@@ -993,6 +1003,9 @@ struct set_certificate_command {
     /// SHA-256 of the issuing CA's public key (task 14a-2); appended, and
     /// empty from a caller that does not know it.
     bytes certificate_issuer;
+    /// PCR 15 as the renewal's quote attested it (task 16); appended after
+    /// the issuer, empty when the policy does not take it.
+    bytes provisioning_pcr;
 
     friend auto operator==(const set_certificate_command&, const set_certificate_command&)
         -> bool = default;
@@ -1456,16 +1469,23 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 if (!c.wipe_token.empty()) {
                     w.octets(c.wipe_token);
                 }
-                if (!c.ak_public.empty() || !c.certificate_issuer.empty()) {
+                const bool pcr = !c.provisioning_pcr.empty();
+                if (!c.ak_public.empty() || !c.certificate_issuer.empty() || pcr) {
                     w.octets(c.ak_public);
                 }
-                if (!c.certificate_issuer.empty()) {
+                if (!c.certificate_issuer.empty() || pcr) {
                     w.octets(c.certificate_issuer);
+                }
+                if (pcr) {
+                    w.octets(c.provisioning_pcr);
                 }
             } else if constexpr (std::is_same_v<T, set_certificate_command>) {
                 w.u64(c.host_id).str(c.certificate_serial);
-                if (!c.certificate_issuer.empty()) {
+                if (!c.certificate_issuer.empty() || !c.provisioning_pcr.empty()) {
                     w.octets(c.certificate_issuer);
+                }
+                if (!c.provisioning_pcr.empty()) {
+                    w.octets(c.provisioning_pcr);
                 }
             } else if constexpr (std::is_same_v<T, put_image_command>) {
                 w.str(c.name)
@@ -1638,6 +1658,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             if (!r.rest().empty()) {
                 c.certificate_issuer = r.octets(registry_limits::hash);
             }
+            if (!r.rest().empty()) {
+                c.provisioning_pcr = r.octets(registry_limits::hash);
+            }
             return c;
         }
         case 4: {
@@ -1646,6 +1669,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.certificate_serial = r.str(registry_limits::certificate_serial);
             if (!r.rest().empty()) {
                 c.certificate_issuer = r.octets(registry_limits::hash);
+            }
+            if (!r.rest().empty()) {
+                c.provisioning_pcr = r.octets(registry_limits::hash);
             }
             return c;
         }
@@ -2085,7 +2111,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 14;
+    static constexpr std::uint8_t snapshot_version = 15;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2516,8 +2542,9 @@ private:
             return fail(registry_status::invalid_parameter, "a failure needs a reason");
         }
         const bool enrolled = h.state == host_state::enrolling && op.to == host_state::checking;
-        if (!enrolled && (!op.certificate_serial.empty() || !op.pinned_pcrs.empty() ||
-                          !op.ak_public.empty() || !op.certificate_issuer.empty())) {
+        if (!enrolled &&
+            (!op.certificate_serial.empty() || !op.pinned_pcrs.empty() || !op.ak_public.empty() ||
+             !op.certificate_issuer.empty() || !op.provisioning_pcr.empty())) {
             return fail(registry_status::invalid_parameter,
                         "a certificate, pinned PCRs and an attestation key come only with "
                         "enrolling to checking");
@@ -2571,6 +2598,7 @@ private:
             }
             h.ak_public = op.ak_public;
             h.certificate_issuer = op.certificate_issuer;
+            h.provisioning_pcr = op.provisioning_pcr;
             // By a TPM when it brought an attestation key, and always for
             // an antikythera host whose helm keys are not in software: no
             // window opens for one (Requirement 6.3).
@@ -2637,8 +2665,10 @@ private:
         if (op.to == host_state::booting || op.to == host_state::wiping ||
             op.to == host_state::lost || op.to == host_state::retired) {
             // hull starts the service VMs again after the host enrolls in
-            // its new boot, and they enroll after it (task 7c).
+            // its new boot, and they enroll after it (task 7c), held to
+            // the PCR 15 that enrollment attests (task 16).
             h.service_credentials.clear();
+            h.provisioning_pcr.clear();
         }
         h.wipe_token = op.wipe_token;  // empty unless into wiping
         if (op.to == host_state::wiping) {
@@ -2720,6 +2750,9 @@ private:
         }
         h.certificate_serial = op.certificate_serial;
         h.certificate_issuer = op.certificate_issuer;
+        if (!op.provisioning_pcr.empty()) {
+            h.provisioning_pcr = op.provisioning_pcr;
+        }
         h.enrollment.reset();
         append_event(h, c, event_kind::certificate, h.state, h.state,
                      "certificate " + op.certificate_serial);
@@ -3687,6 +3720,7 @@ private:
             .u8(static_cast<std::uint8_t>(h.trust_level))
             .boolean(h.allow_hosted_software);
         w.boolean(h.window_confirm).str(h.window_fingerprint);
+        w.octets(h.provisioning_pcr);
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3811,6 +3845,9 @@ private:
         if (version >= 14) {
             h.window_confirm = r.boolean();
             h.window_fingerprint = r.str(registry_limits::hash * 2);
+        }
+        if (version >= 15) {
+            h.provisioning_pcr = r.octets(registry_limits::hash);
         }
         return h;
     }

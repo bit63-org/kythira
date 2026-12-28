@@ -28,14 +28,19 @@ TPM proxy gives them:
    a storage `vm_host` with an S3 service VM in its layout, provisions
    it (confirming its manual power tasks and sending the discovery
    report its netboot would), fetches its provisioning file
-   from the boot surface as hull's helm would, and enrolls the host with
-   the init itself (`--enroll-only` over swtpm's TCP port), which
-   measures the file into PCR 15 first. The host is then `checking`.
+   from the boot surface as hull's helm would, builds the AKPV v3 frame
+   helm would give hull for this boot (the host as its server, its
+   service-vm lines as the layout) and extends PCR 15 with it as
+   hull-init does. The host's helm keeps its keys in the host's TPM
+   (`KeyCustody` tpm), so the init enrolls the host (`--enroll-only
+   --measured` over swtpm's TCP port, PCR 15 left as it is) quoting PCRs
+   0-7, 11, 13 and 15, and the host record keeps the PCR 15 it attested
+   (task 16). The host is then `checking`.
 4. The TPM's volatile state is stored and handed to QEMU, which
    boots the image through its PVH entry with hull's hand-off as its
-   initrd: antikythera's binary AKPV v3 frame at
-   /kythira/host-provisioning, naming the host as its server and
-   carrying the host's service-vm lines as its layout. Also an NVMe
+   initrd: that frame at /kythira/host-provisioning, which the VM sends
+   with its enrollment for metal to check against the PCR 15 its host
+   attested and the layout the record says it runs. Also an NVMe
    drive and a user network. The init finds its marker, prints PCRs 11,
    13 and 15 without extending any, enrolls as the host's S3 service VM
    (`CN=kythira-metal-host-<id>-service-s3_storage`), formats and
@@ -388,6 +393,9 @@ def main():
             "Class": "storage", "Role": "vm_host", "Kind": "antikythera",
             "Identity": {"Macs": [MAC], "Serial": SERIAL, "EkHash": ek_hash},
             "Power": {"Driver": "manual"}, "ImageId": image_id, "BootNode": "bn-1",
+            # helm in KVM guests with the host's TPM (task 21): its quote
+            # takes PCR 15 as hull-init measured the frame (task 16).
+            "KeyCustody": "tpm",
             "Layout": {"ServiceVms": [{"Service": "s3_storage", "Drives": [DRIVE_SERIAL],
                                        "Cpus": "0-1", "MemoryMiB": 1024,
                                        "NetworkFunction": "port 0000:00:03.0"}]}})["HostId"]
@@ -421,10 +429,17 @@ def main():
         prov_file = os.path.join(d, "provisioning")
         with open(prov_file, "w") as f:
             f.write(provisioning)
+        # hull-init's measurement of the frame helm built for this boot,
+        # with the host's service-vm lines as its layout.
+        layout = "".join(line + "\n" for line in provisioning.splitlines()
+                         if line.startswith("service-vm "))
+        frame = akpv_frame(host_id, 1, layout)
+        tpm.extend(15, hashlib.sha256(frame).hexdigest())
         r = subprocess.run([a.init, "--provisioning", prov_file, "--ca", ca,
                             "--tpm", f"tcp:127.0.0.1:{tpm.port}", "--state",
                             os.path.join(d, "host-state"), "--boot-url", local_boot,
-                            "--enroll-only", "--root", os.path.join(d, "no-root")],
+                            "--enroll-only", "--measured", "--root",
+                            os.path.join(d, "no-root")],
                            capture_output=True, text=True, timeout=300)
         say("the host's enrollment:\n" + r.stdout.strip())
         if r.returncode != 0:
@@ -432,6 +447,9 @@ def main():
         h = node.host(host_id)
         if h["State"] != "checking" or not h.get("CertificateSerial"):
             return fail(f"the host is not enrolled: {h}", node=node)
+        if h.get("ProvisioningPcr") != tpm.read(15):
+            return fail(f"the host record holds PCR 15 {h.get('ProvisioningPcr')}, the TPM "
+                        f"{tpm.read(15)}", node=node)
         host_serial = h["CertificateSerial"]
 
         # 4. The VM, on the same TPM.
@@ -439,10 +457,8 @@ def main():
         tpm.start_for_qemu()
         initrd_root = os.path.join(d, "initrd")
         os.makedirs(os.path.join(initrd_root, "kythira"))
-        layout = "".join(line + "\n" for line in provisioning.splitlines()
-                         if line.startswith("service-vm "))
         with open(os.path.join(initrd_root, "kythira", "host-provisioning"), "wb") as f:
-            f.write(akpv_frame(host_id, 1, layout))
+            f.write(frame)
         initrd = os.path.join(d, "host-provisioning.cpio")
         mkcpio = os.path.join(os.path.dirname(os.path.abspath(a.uki_build)), "mkcpio.py")
         lc.run([sys.executable, "-I", mkcpio, "--root", initrd_root, "--out", initrd])

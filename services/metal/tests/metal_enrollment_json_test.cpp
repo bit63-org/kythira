@@ -144,3 +144,27 @@ BOOST_AUTO_TEST_CASE(window_bodies_round_trip_and_refuse_malformed_ones) {
     BOOST_TEST(!m::decode_window_renew_request(R"({})").ok());
     BOOST_TEST(!m::decode_window_renew_request(R"({"csr":1})").ok());
 }
+
+// Task 16: a service VM's finish carries the AKPV frame hull gave it; a
+// host's never does, and no frame is longer than an AKPV frame can be.
+BOOST_AUTO_TEST_CASE(a_service_vms_finish_carries_its_hosts_frame) {
+    m::tpm_evidence e;
+    e.quote_attest = {1};
+    e.quote_signature = {1};
+    e.key_public = {1};
+    e.certify_attest = {1};
+    e.certify_signature = {1};
+    e.csr_pem = "x";
+    const m::bytes frame{'A', 'K', 'P', 'V', 3, 0};
+    auto f = m::decode_finish_request(m::encode_finish_request(9, e, "s3_storage", frame));
+    BOOST_REQUIRE_MESSAGE(f.ok(), f.error());
+    BOOST_TEST((f->host_frame == frame));
+    BOOST_TEST(
+        m::decode_finish_request(m::encode_finish_request(9, e, "s3_storage"))->host_frame.empty());
+    BOOST_TEST(!m::decode_finish_request(m::encode_finish_request(9, e, {}, frame)).ok());
+    const m::bytes huge(m::max_host_frame + 1, 0x20);
+    BOOST_TEST(!m::decode_finish_request(m::encode_finish_request(9, e, "s3_storage", huge)).ok());
+    const m::bytes largest(m::max_host_frame, 0x20);
+    BOOST_TEST(
+        m::decode_finish_request(m::encode_finish_request(9, e, "s3_storage", largest)).ok());
+}
