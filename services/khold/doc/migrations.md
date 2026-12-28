@@ -71,6 +71,14 @@ replica names it, then returns (`server_returned`). Facts arrive once per
 change and are acted on once, so a drain or cordon set on khold directly
 is not undone by metal's later passes.
 
+`khold_testctl controller --metal-listen PORT` serves this link (`POST
+/kythira-metal/v1/host`, mutual TLS with the storage CA, or
+`--metal-plaintext 1`), and `khold_testctl metal` makes metal's calls
+(`--call join|refresh|drain|absence --host ID --state STATE`, `--until
+done` to poll). `docker/cluster/run.sh evacuate` drains a member's host
+that way under load, and checks that a second drain with no target left
+is refused.
+
 Proved by: `khold_sim` cases `follower_replaced`, `leader_moved`,
 `drive_loss`, `server_loss`, `follower_moved_there_and_back`,
 `leader_moved_there_and_back`; `khold_controller_test` drains, lost

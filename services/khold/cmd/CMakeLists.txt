@@ -67,4 +67,17 @@ if(OpenSSL_FOUND AND Boost_FOUND)
     target_compile_features(khold_testctl PRIVATE cxx_std_23)
     target_link_libraries(khold_testctl PRIVATE kythira_khold OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     set_target_properties(khold_testctl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    # Task 33: with the metal module in the build, `controller
+    # --metal-listen` serves metal's host link and `metal` plays metal's
+    # side (khold_testctl/metal_link.hpp, the one place khold includes a
+    # metal header; boundary-allow.txt). The metal module is entered before
+    # this one, so its target exists here when it is on.
+    # metal's headers reach the Raft types, so the future backend
+    # (network_simulator) and the node ID kind come too.
+    if(TARGET kythira_metal AND TARGET kythira_https AND TARGET network_simulator
+       AND TARGET kythira_host_node_id AND KYTHIRA_FUTURE_BACKEND_AVAILABLE)
+        target_link_libraries(khold_testctl PRIVATE
+            kythira_metal kythira_https network_simulator kythira_host_node_id)
+        target_compile_definitions(khold_testctl PRIVATE KYTHIRA_KHOLD_TESTCTL_METAL=1)
+    endif()
 endif()

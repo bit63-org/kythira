@@ -19,16 +19,25 @@
 //                a mismatch or when the cluster stops answering
 //   bench        measurement rows (task 23)
 //   controller   the controller library for one volume: placement,
-//                attach, replacements of lost or drained servers (task 11)
+//                attach, replacements of lost or drained servers (task 11);
+//                with --metal-listen it also serves metal's host link
+//                (task 33)
+//   metal        metal's registry leader's calls to khold over that link:
+//                join, refresh, drain (polled), absence (task 33)
 //
 // Every command prints what it did, one line, so a scenario's log reads as
 // a transcript.
 
 #include <kythira/khold/controller/controller.hpp>
+#include <kythira/khold/controller/host_link.hpp>
 #include <kythira/khold/gateway.hpp>
 #include <kythira/khold/khold_proto.hpp>
 #include <kythira/khold/node/dev_pki.hpp>
 #include <kythira/khold/node/ed25519.hpp>
+
+#if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
+#include "metal_link.hpp"
+#endif
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -432,6 +441,7 @@ auto cmd_layout(const Args& a) -> int {
 //   <reports>/<server>/*.rpt       read in name order, then deleted
 //   <commands>/lost-<id>           declare server <id> lost
 //   <commands>/drain-<id>          drain it
+//   <commands>/undrain-<id>        take it back
 //   <commands>/stop                exit 0
 class TestTransport final : public kc::Transport {
 public:
@@ -539,6 +549,39 @@ auto cmd_controller(const Args& a) -> int {
     auto now = [&] {
         return std::chrono::duration_cast<kc::Time>(std::chrono::steady_clock::now() - t0);
     };
+    // The loop and metal's calls (connection threads) take turns.
+    // Declared before the lock, so that on the way out the lock goes first
+    // and the listener's stop() is not left joining a handler that waits
+    // for it.
+    std::mutex mu;
+    kc::HostLink host_link{c, inv};
+#if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
+    std::unique_ptr<khold_testctl::MetalHostService> metal_service;
+    std::unique_ptr<khold_testctl::MetalListener> metal_listener;
+    if (const auto listen = a.num<std::uint16_t>("metal-listen", 0); listen != 0) {
+        metal_service = std::make_unique<khold_testctl::MetalHostService>(
+            mu, host_link, now, [&] { t.commit(c, now()); });
+        kythira::https::server_config sc;
+        sc.bind_address = "*";
+        sc.port = listen;
+        if (a.get("metal-plaintext", "0") == "1") {
+            sc.insecure_plaintext = true;
+        } else {
+            sc.tls_cert_path = a.get("metal-cert");
+            sc.tls_key_path = a.get("metal-key");
+            sc.client_ca_path = a.get("metal-ca");
+        }
+        metal_listener = std::make_unique<khold_testctl::MetalListener>(sc, *metal_service);
+        metal_listener->start();
+        std::cout << "controller: metal host link on port " << metal_listener->port() << "\n"
+                  << std::flush;
+    }
+#else
+    if (a.num<std::uint16_t>("metal-listen", 0) != 0) {
+        fail("--metal-listen: this build has no metal module");
+    }
+#endif
+    std::unique_lock loop_lock(mu);
 
     kc::VolumeSpec spec;
     spec.volume_id = volume;
@@ -605,6 +648,8 @@ auto cmd_controller(const Args& a) -> int {
                 r = c.declare_lost(id, now());
             } else if (verb == "drain") {
                 r = c.drain(id, now());
+            } else if (verb == "undrain") {
+                r = c.undrain(id, now());
             } else {
                 continue;
             }
@@ -612,6 +657,8 @@ auto cmd_controller(const Args& a) -> int {
                       << (r ? "accepted" : kc::to_string(r.error())) << "\n"
                       << std::flush;
         }
+        t.commit(c, now());
+        host_link.tick(now());
         t.commit(c, now());
         c.tick(now());
         t.commit(c, now());
@@ -646,10 +693,99 @@ auto cmd_controller(const Args& a) -> int {
             write_atomic(out / "status", bytes);
             std::cout << "controller: " << status << "\n" << std::flush;
         }
+        loop_lock.unlock();
         std::this_thread::sleep_for(50ms);
+        loop_lock.lock();
     }
     fail("ran out of time");
 }
+
+#if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
+// Plays metal's registry leader against `controller --metal-listen`: one
+// call, or with --until a call repeated each second (as the service agent
+// does on every pass) until the answer has that status. Exits 0 on the
+// wanted answer, 3 on an unwanted refusal, 1 when time runs out.
+auto cmd_metal(const Args& a) -> int {
+    namespace km = kythira::metal;
+    const auto url = a.get("url");
+    kythira::mtls::client_config cc;
+    cc.plaintext = url.starts_with("http://");
+    if (!cc.plaintext) {
+        cc.cert_path = a.get("cert");
+        cc.key_path = a.get("key");
+        cc.ca_path = a.get("ca");
+    }
+    cc.timeout = 10s;
+    const kythira::mtls::client client{cc};
+    const auto khold = khold_testctl::remote_khold(client, url);
+    const auto call = a.get("call");
+    km::service_host_view host;
+    host.host_id = a.num<std::uint64_t>("host");
+    host.cls = km::host_class::storage;
+    host.role = km::host_role::khold;
+    host.kind = km::host_kind::linux_host;
+    host.rack = a.get("rack", "");
+    host.spine = a.get("spine", "");
+    host.power_domain = a.get("power-domain", "");
+    const auto state_name = a.get("state", "in_service");
+    const auto state = [&]() -> std::optional<km::host_state> {
+        for (auto v = km::first_host_state; v <= km::last_host_state; ++v) {
+            const auto st = static_cast<km::host_state>(v);
+            if (km::to_string(st) == state_name) {
+                return st;
+            }
+        }
+        return std::nullopt;
+    }();
+    if (!state) {
+        fail("--state '" + state_name + "' is not a metal host state");
+    }
+    host.state = *state;
+    km::drain_request request;
+    request.force = a.get("force", "0") == "1";
+    const auto until = a.get("until", "");
+    const auto limit = std::chrono::seconds{a.num<std::uint32_t>("seconds", 600)};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string last;
+    while (true) {
+        km::link_answer r;
+        if (call == "join") {
+            r = khold->join(host);
+        } else if (call == "refresh") {
+            r = khold->refresh(host);
+        } else if (call == "drain") {
+            r = khold->drain(host, request);
+        } else if (call == "absence") {
+            r = khold->absence(host, request);
+        } else {
+            fail("--call must be join, refresh, drain or absence");
+        }
+        std::string line = "metal: " + call + " host " + std::to_string(host.host_id) + " " +
+                           std::string(km::to_string(r.status));
+        if (!r.detail.empty()) {
+            line += " (" + r.detail + ")";
+        }
+        for (const auto& d : r.degraded) {
+            line += " degraded: " + d;
+        }
+        if (line != last) {
+            last = line;
+            std::cout << line << "\n" << std::flush;
+        }
+        if (until.empty() || km::to_string(r.status) == until) {
+            return 0;
+        }
+        if (r.status == km::link_status::refused) {
+            return 3;
+        }
+        if (std::chrono::steady_clock::now() - t0 >= limit) {
+            std::cout << "metal: no '" << until << "' within " << limit.count() << " s\n";
+            return 1;
+        }
+        std::this_thread::sleep_for(1s);
+    }
+}
+#endif
 
 // ---- load -------------------------------------------------------------------
 
@@ -1356,7 +1492,13 @@ auto usage() -> const char* {
            "  controller --key SEEDFILE [--key-id N] --volume ID --capacity-blocks N\n"
            "            --server ID=HOST... --attach ATTACHMENT=SERVER --out DIR\n"
            "            --reports DIR --commands DIR [--link-mbps 25000] [--drive-gib 64]\n"
-           "            [--seconds 1800]   runs the controller library for one volume\n";
+           "            [--seconds 1800]   runs the controller library for one volume\n"
+           "            [--metal-listen PORT (--metal-plaintext 1 | --metal-cert PEM\n"
+           "             --metal-key PEM --metal-ca PEM)]   also serves metal's host link\n"
+           "  metal     --url http(s)://HOST:PORT [--cert PEM --key PEM --ca PEM] --host ID\n"
+           "            --call join|refresh|drain|absence [--state in_service] [--force 0|1]\n"
+           "            [--rack R --spine S --power-domain P] [--until done|refused|pending]\n"
+           "            [--seconds 600]   metal's calls to khold; 3 on an unwanted refusal\n";
 }
 
 }  // namespace
@@ -1390,6 +1532,11 @@ auto main(int argc, char** argv) -> int {
         if (cmd == "controller") {
             return cmd_controller(a);
         }
+#if defined(KYTHIRA_KHOLD_TESTCTL_METAL) && KYTHIRA_KHOLD_TESTCTL_METAL
+        if (cmd == "metal") {
+            return cmd_metal(a);
+        }
+#endif
         std::cerr << "khold_testctl: unknown command '" << cmd << "'\n" << usage();
         return 2;
     } catch (const std::exception& e) {

@@ -5,7 +5,7 @@
 # A co-located khold cluster under load (.kiro/specs/khold-block-service/
 # task 13; Requirements 1.2, 2.2, 6.3, 14.1 and 16.1-16.3).
 #
-#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller]
+#   run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate]
 #
 # BIN_DIR holds khold_node and khold_testctl. Three khold_node containers
 # (khold-1 and khold-2 data members, khold-3 the log-only witness) serve
@@ -52,6 +52,16 @@
 # that held it gets the server it did not use, the load follows the new
 # layouts, and everything reads back.
 #
+# Evacuate (task 33; metal-host-lifecycle Requirements 10.1, 10.5 and
+# 10.6) runs the same controller with metal's host link on (`controller
+# --metal-listen`, mutual TLS with the storage CA) and plays metal's
+# registry leader with `khold_testctl metal`: every host is refreshed
+# in_service, one member's host may be absent for a reboot, and under load
+# metal drains it, polling until khold says it is empty; no group keeps it
+# and the load reads back what it wrote. A second drain then has no server
+# left to take its replicas and is refused, and a refresh in_service
+# cancels it.
+#
 # Container rules (CLAUDE.md): the runtime comes from
 # KYTHIRA_CONTAINER_RUNTIME (default docker; rootless podman works the
 # same), nothing has a static IP (Raft peers and certificates use the
@@ -72,14 +82,14 @@
 
 set -euo pipefail
 
-bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller]}" && pwd)
+bin=$(cd "${1:?usage: run.sh BIN_DIR [colocated|split|migrate|reattach|bench|controller|evacuate]}" && pwd)
 mode=${2:-colocated}
 case "$mode" in
     colocated) nodes=(1 2 3); member_roles=gateway,data ;;
     split) nodes=(1 2 3 4); member_roles=data ;;
     migrate | reattach | bench) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    controller) nodes=(1 2 3 4); member_roles=gateway,data ;;
-    *) echo "run.sh: mode must be colocated, split, migrate, reattach, bench or controller" >&2
+    controller | evacuate) nodes=(1 2 3 4); member_roles=gateway,data ;;
+    *) echo "run.sh: mode must be colocated, split, migrate, reattach, bench, controller or evacuate" >&2
        exit 2 ;;
 esac
 runtime=${KYTHIRA_CONTAINER_RUNTIME:-docker}
@@ -114,7 +124,7 @@ cleanup() {
             "$runtime" logs "${prefix}-$n" 2>&1 | tail -n 60 || true
         done
     fi
-    if ((rc != 0)) && [[ "$mode" == controller ]]; then
+    if ((rc != 0)) && [[ "$mode" == controller || "$mode" == evacuate ]]; then
         log "---- ${prefix}-ctl log (last 60 lines)"
         "$runtime" logs "${prefix}-ctl" 2>&1 | tail -n 60 || true
     fi
@@ -143,10 +153,11 @@ peers="1=${prefix}-1:7100,2=${prefix}-2:7100,3=${prefix}-3:7100"
 if [[ "$mode" != colocated ]]; then
     peers+=",4=${prefix}-4:7100"
 fi
-# In controller mode node 4 is a storage server like the others: the
+# In controller and evacuate modes node 4 is a storage server like the others: the
 # controller decides who holds what.
 gateway_only=4
-if [[ "$mode" == controller || "$mode" == migrate || "$mode" == reattach || "$mode" == bench ]]; then
+if [[ "$mode" == controller || "$mode" == evacuate || "$mode" == migrate || "$mode" == reattach ||
+      "$mode" == bench ]]; then
     gateway_only=0
 fi
 
@@ -226,22 +237,32 @@ layout() {
 }
 if [[ "$mode" == split || "$mode" == reattach ]]; then
     layout 1 --gateway "4=${prefix}-4"
-elif [[ "$mode" != controller ]]; then
+elif [[ "$mode" != controller && "$mode" != evacuate ]]; then
     layout 1
 fi
 
-if [[ "$mode" == controller ]]; then
+if [[ "$mode" == controller || "$mode" == evacuate ]]; then
     # Task 11: the controller library places the volume on three of the
     # four servers per group, attaches the initiator, and when a member
     # is lost for good replaces it with the server the group does not
     # use, while the load runs.
+    metal_args=()
+    if [[ "$mode" == evacuate ]]; then
+        # Metal's link: the controller's listener and metal's client
+        # each hold a storage-CA certificate; the client checks the
+        # listener's DNS name.
+        testctl pki-issue --dir /work/pki --name ctl --server 200 --dns "${prefix}-ctl"
+        testctl pki-issue --dir /work/pki --name metal --server 300 --dns metal
+        metal_args=(--metal-listen 7470 --metal-cert /work/pki/ctl.pem
+                    --metal-key /work/pki/ctl.key --metal-ca /work/pki/ca.pem)
+    fi
     "$runtime" run -d --name "${prefix}-ctl" --network "$net" --user "$uid:$uid" \
         -v "$bin:/opt/khold:ro,z" -v "$work:/work:z" \
         "$image" /opt/khold/khold_testctl controller --key /work/pki/controller.seed --key-id 1 \
         --volume "$volume" --capacity-blocks 262144 --stripe-unit 1048576 \
         --server "1=${prefix}-1" --server "2=${prefix}-2" --server "3=${prefix}-3" \
         --server "4=${prefix}-4" --attach "$attachment=$initiator" --out /work/layouts \
-        --reports /work/reports --commands /work/commands >/dev/null
+        --reports /work/reports --commands /work/commands "${metal_args[@]}" >/dev/null
     status() { cat "$work/layouts/status" 2>/dev/null || true; }
     wait_status() {  # PATTERN SECONDS
         local i
@@ -264,6 +285,56 @@ if [[ "$mode" == controller ]]; then
     sleep 6
     members=$(status | sed -n 's/.* members \([0-9,]*\) .*/\1/p')
     victim=${members%%,*}
+    if [[ "$mode" == evacuate ]]; then
+        # Metal's registry leader, as metal_node's service agent calls it
+        # (each container is its own host: host ID = server ID).
+        metal() {
+            testctl metal --url "https://${prefix}-ctl:7470" --ca /work/pki/ca.pem \
+                --cert /work/pki/metal.pem --key /work/pki/metal.key "$@"
+        }
+        for n in "${nodes[@]}"; do
+            metal --call join --host "$n" --state in_service --until done --seconds 60
+            metal --call refresh --host "$n" --state in_service --rack "rack-$n" \
+                --power-domain "pdu-$n"
+        done
+        metal --call absence --host "$victim" --state in_service --until done --seconds 60
+        log "step 2: metal drains ${prefix}-$victim under load (members $members)"
+        metal --call refresh --host "$victim" --state draining
+        metal --call drain --host "$victim" --state draining --until done --seconds 600
+        if [[ "$(status)" =~ members[^r]*$victim ]]; then
+            log "drain done but server $victim is still a member: $(status)"
+            exit 1
+        fi
+        log "controller: $(status)"
+        rc=$("$runtime" wait "${prefix}-load")
+        out=$("$runtime" logs "${prefix}-load" 2>&1)
+        printf '%s\n' "$out"
+        if [[ "$rc" != 0 ]]; then
+            log "the load under the drain failed ($rc)"
+            exit 1
+        fi
+        log "step 3: read everything back"
+        testctl load "${load_args[@]}" --rounds 8 --mode read
+        # Three servers left for three-member groups: a second drain has
+        # nowhere to put its replicas (Requirement 10.5).
+        members=$(status | sed -n 's/.* members \([0-9,]*\) .*/\1/p')
+        second=${members%%,*}
+        log "step 4: a second drain (${prefix}-$second) has no target"
+        metal --call refresh --host "$second" --state draining
+        rc=0
+        metal --call drain --host "$second" --state draining --until done --seconds 60 || rc=$?
+        if [[ "$rc" != 3 ]]; then
+            log "the second drain was not refused (exit $rc)"
+            exit 1
+        fi
+        metal --call refresh --host "$second" --state in_service
+        # Still whole after the refusal and its cancel (pass 8 is the last
+        # the load wrote).
+        testctl load "${load_args[@]}" --rounds 8 --mode read
+        touch "$work/commands/stop"
+        log "passed ($mode)"
+        exit 0
+    fi
     log "step 2: ${prefix}-$victim lost for good under load (members $members)"
     "$runtime" rm -f "${prefix}-$victim" >/dev/null
     # The controller only reads the name and removes the file, which the

@@ -185,9 +185,16 @@ current list of outstanding work, see [TODO.md](TODO.md).
   data kept. A drain is refused when a replica has no server left that
   could take it; a forced drain declares the server lost and lists what
   it left degraded. A host metal declared lost comes back only once no
-  layout names it. The composition root that serves metal's wire, and
-  the EC2 module that runs the controller in production (khold task
-  21), are still to come.
+  layout names it. The EC2 module that runs the controller in
+  production (khold task 21) is still to come.
+
+- **Metal can drain a khold server in a test cluster.** `khold_testctl
+  controller --metal-listen` serves metal's host link over mutual TLS,
+  and `khold_testctl metal` plays metal's side. The new `evacuate`
+  container scenario (Docker and rootless Podman) drains a member's host
+  under load with every block read back, then has a second drain, with
+  no server left to take its replicas, refused and cancelled (khold task
+  33).
 
 - **Metal can reach S3.** A blob node reports its metal host on its
   internal listener, and a metadata node serves metal's host link on

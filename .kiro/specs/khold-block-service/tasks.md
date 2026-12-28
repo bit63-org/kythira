@@ -754,6 +754,13 @@ start at once). 30-31 close the spec.
   - Done so far (controller library): `controller/host_link.hpp`
     (`HostLink`) and the controller's `cordon`/`uncordon`,
     `server_returned`, `drain_progress` and `absence`, cordons committed
-    and exported; `khold_host_link_test`. Left: the wire in
-    `khold_testctl controller`, and a container scenario that drains a
-    node under load through it
+    and exported; `khold_host_link_test`. The wire for tests:
+    `khold_testctl controller --metal-listen` serves `POST
+    /kythira-metal/v1/host` over mutual TLS (`cmd/khold_testctl/
+    metal_link.hpp`, the module-adapter line in `boundary-allow.txt`) and
+    `khold_testctl metal` plays metal's registry leader;
+    `docker/cluster/run.sh evacuate` drains a member's host under load
+    with no mismatch, then a second drain with nowhere to go is refused
+    and cancelled. Left: the production listener with the controller in
+    the EC2 module (task 21), and metal_node itself on the other end
+    (metal-host-lifecycle task 20b)
