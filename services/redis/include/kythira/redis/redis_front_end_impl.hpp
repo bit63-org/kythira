@@ -414,6 +414,7 @@ redis_front_end<Host, Logger, Metrics>::redis_front_end(Host& host, redis_acl& a
         return catalog().write(b, /*wait_for_peers=*/false);
     };
     jobs._now_ms = [this] { return now_ms(); };
+    jobs._absent = [this] { return catalog().known_absent(); };
     _migration_jobs = std::make_shared<redis_migration_catalog_store>(std::move(jobs));
 }
 

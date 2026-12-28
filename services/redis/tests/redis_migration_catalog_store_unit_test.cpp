@@ -237,6 +237,41 @@ BOOST_AUTO_TEST_CASE(a_catalog_read_before_and_unreachable_now_is_an_error_not_n
     BOOST_CHECK_EQUAL(store.get("member")->_job._position, 0U);
 }
 
+// A job created while the node could not read a catalog the cluster has
+// went to this node's memory and stayed there: its puts always succeeded,
+// no other node ever saw it, so a member joined that way had no takeover
+// when its gateway died and the other gateways served its slots.
+BOOST_AUTO_TEST_CASE(a_new_job_waits_for_a_catalog_the_cluster_has) {
+    auto cat = std::make_shared<fake_catalog>();
+    cat->_exists = false;  // there, but out of this node's reach
+    fake_node node{cat};
+    bool absent = false;
+    auto h = node.hooks();
+    h._absent = [&absent] { return absent; };
+    redis_migration_catalog_store store(std::move(h));
+    BOOST_CHECK_THROW((void)redis_migration_create(store, make_job("member"), 1000),
+                      std::runtime_error);
+    BOOST_CHECK(store.list().empty());
+
+    cat->_exists = true;  // reachable: the job goes where every node reads it
+    BOOST_REQUIRE(redis_migration_create(store, make_job("member"), 1000));
+    BOOST_CHECK(cat->_leader.get(redis_catalog::section::migration, "member"));
+    fake_node other{cat};
+    redis_migration_catalog_store elsewhere(other.hooks());
+    BOOST_CHECK_EQUAL(elsewhere.list().size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(a_cluster_with_no_catalog_keeps_new_jobs_in_memory) {
+    auto cat = std::make_shared<fake_catalog>();
+    cat->_exists = false;
+    fake_node node{cat};
+    auto h = node.hooks();
+    h._absent = [] { return true; };
+    redis_migration_catalog_store store(std::move(h));
+    BOOST_REQUIRE(redis_migration_create(store, make_job("copy"), 1000));
+    BOOST_CHECK(store.get("copy"));
+}
+
 BOOST_AUTO_TEST_CASE(an_entry_this_build_cannot_read_is_never_overwritten) {
     auto cat = std::make_shared<fake_catalog>();
     redis_catalog::batch b;
