@@ -57,6 +57,8 @@ kythira_khold_test(khold_block_store_cut_test khold_block_store_cut_test.cpp)
 # append sink: writes, layouts, a cut follower and a new leader's
 # reconcile before it serves.
 kythira_khold_test(khold_stripe_group_test khold_stripe_group_test.cpp)
+# Task 27d: cut and cut_done through a stripe group's log.
+kythira_khold_test(khold_stripe_group_cut_test khold_stripe_group_cut_test.cpp)
 kythira_khold_test(khold_stripe_group_raft_test khold_stripe_group_raft_test.cpp)
 set_tests_properties(khold_stripe_group_raft_test PROPERTIES TIMEOUT 300)
 
