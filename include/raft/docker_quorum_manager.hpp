@@ -24,6 +24,7 @@
 // - an unsigned integer (numeric mode): the manager allocates max + 1 over the
 //   kythira.node_id labels and names the container kythira-{cluster_name}-{id}.
 
+#include <raft/bounded_resolver.hpp>
 #include <raft/composite_node_id.hpp>
 #include <raft/future_default.hpp>
 #include <raft/generated_node_name.hpp>
@@ -900,10 +901,55 @@ private:
         } else {
             host = rest;
         }
-        auto cli = std::make_unique<httplib::Client>(host, port);
+        // Dial the daemon by the address net_resolve remembers for it, not by
+        // name. cpp-httplib resolves the host afresh on every request (it
+        // keeps no connection open between calls), and under rootless Podman
+        // that lookup fails for half a minute or more exactly when the
+        // manager is needed: once a peer is killed, aardvark-dns forwards its
+        // dead name upstream and answers that container nothing else
+        // meanwhile (see bounded_resolver.hpp). The leader's create of the
+        // replacement went through and its start, one lookup later, did not,
+        // leaving a created-but-never-started container; every assessment
+        // after it failed with "Could not establish connection" until
+        // aardvark recovered ~60 s on, and the healing test timed out.
+        // net_resolve keeps the last address through a transient failure, so
+        // the API endpoint that resolved before the kill is still dialled
+        // during the stall, and a definite answer still replaces it.
+        auto dial_host = host;
+        if (auto addresses =
+                net_resolve::resolve(host, std::to_string(port), SOCK_STREAM, _cfg.api_timeout);
+            addresses && !addresses->empty()) {
+            if (auto literal = address_literal(addresses->front())) {
+                dial_host = *literal;
+            }
+        }
+        auto cli = std::make_unique<httplib::Client>(dial_host, port);
+        if (dial_host != host) {
+            // The Host the daemon (or proxy) would have seen had we dialled
+            // the name.
+            cli->set_default_headers({{"Host", host + ":" + std::to_string(port)}});
+        }
         cli->set_connection_timeout(timeout_sec, timeout_ms);
         cli->set_read_timeout(timeout_sec, timeout_ms);
         return cli;
+    }
+
+    // The numeric text of a resolved address, for dialling it as a host.
+    static auto address_literal(const net_resolve::resolved_address& a)
+        -> std::optional<std::string> {
+        char buf[INET6_ADDRSTRLEN] = {};
+        const void* bytes = nullptr;
+        if (a.family == AF_INET) {
+            bytes = &reinterpret_cast<const sockaddr_in&>(a.addr).sin_addr;
+        } else if (a.family == AF_INET6) {
+            bytes = &reinterpret_cast<const sockaddr_in6&>(a.addr).sin6_addr;
+        } else {
+            return std::nullopt;
+        }
+        if (::inet_ntop(a.family, bytes, buf, sizeof(buf)) == nullptr) {
+            return std::nullopt;
+        }
+        return std::string{buf};
     }
 };
 

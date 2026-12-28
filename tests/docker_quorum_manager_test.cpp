@@ -12,6 +12,7 @@
 
 #include <concepts>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -763,6 +764,83 @@ BOOST_FIXTURE_TEST_CASE(provision_node_start_failure_removes_by_container_id, Mo
     BOOST_CHECK_THROW(mgr.provision_node("default", std::nullopt).get(), std::runtime_error);
     BOOST_REQUIRE_EQUAL(deletes.size(), 1u);
     BOOST_CHECK_EQUAL(deletes[0], "/containers/deadbeef");
+}
+
+// ── DNS stalls (rootless Podman's aardvark-dns) ──────────────────────────────
+//
+// Once a peer is killed, aardvark-dns answers the leader's container nothing
+// for half a minute or more. The weekly Podman run's follower kill created
+// the replacement and then could not resolve the API proxy for its start, or
+// for any assessment after it, until the healing test had timed out. The
+// manager must keep dialling the address the daemon's name resolved to.
+
+BOOST_FIXTURE_TEST_CASE(provision_dials_the_last_address_through_a_dns_stall, MockDockerServer) {
+    namespace nr = kythira::net_resolve;
+    const std::string name = "dqm-dns-stall-daemon";
+    std::atomic<bool> stalled{false};
+    std::atomic<int> lookups{0};
+    nr::testing::scoped_lookup stand_in(
+        [&](const std::string& host, const std::string& service, int socktype) {
+            if (host != name) {
+                return nr::detail::run_getaddrinfo(host, service, socktype, 0);
+            }
+            ++lookups;
+            if (stalled) {
+                return nr::lookup_outcome{std::nullopt, /*transient=*/true};
+            }
+            return nr::detail::run_getaddrinfo("127.0.0.1", service, socktype, AI_NUMERICHOST);
+        });
+
+    std::vector<std::string> hosts;
+    std::mutex hosts_mu;
+    auto note_host = [&](const httplib::Request& req) {
+        std::lock_guard lock(hosts_mu);
+        hosts.push_back(req.get_header_value("Host"));
+    };
+    serve_container_state("1", "running");
+    server.Get("/containers/json", [&](const httplib::Request& req, httplib::Response& res) {
+        note_host(req);
+        res.set_content("[]", "application/json");
+    });
+    server.Post("/containers/create", [&](const httplib::Request& req, httplib::Response& res) {
+        note_host(req);
+        res.status = 201;
+        res.set_content(R"({"Id":"abc123"})", "application/json");
+    });
+    server.Post(R"(/containers/kythira-test-cluster-2/start)",
+                [&](const httplib::Request& req, httplib::Response& res) {
+                    note_host(req);
+                    res.status = 204;
+                });
+
+    auto cfg = make_cfg();
+    cfg.daemon_url = "http://" + name + ":" + std::to_string(port);
+    docker_quorum_manager<std::uint64_t> mgr(cfg);
+
+    // Before the kill the name resolves.
+    Cluster cluster{{1u, "default"}};
+    BOOST_REQUIRE_NO_THROW(mgr.assess_quorum(cluster).get());
+    BOOST_REQUIRE_GE(lookups.load(), 1);
+
+    // Then every lookup fails transiently, and the answer is old enough
+    // that each call starts one.
+    stalled = true;
+    std::this_thread::sleep_for(nr::default_max_age + 200ms);
+
+    auto peer = mgr.provision_node("default", std::nullopt).get();
+    BOOST_CHECK_EQUAL(peer.node_id, 2u);
+    // The stall was exercised: a refresh ran and failed (it runs detached).
+    for (int i = 0; i < 100 && lookups.load() < 2; ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    BOOST_CHECK_GE(lookups.load(), 2);
+
+    // The daemon still sees the name it was configured by.
+    std::lock_guard lock(hosts_mu);
+    BOOST_REQUIRE_EQUAL(hosts.size(), 3u);
+    for (const auto& h : hosts) {
+        BOOST_CHECK_EQUAL(h, name + ":" + std::to_string(port));
+    }
 }
 
 // ── Composite and string mode (cloud-composite-node-ids Requirement 5) ───────
