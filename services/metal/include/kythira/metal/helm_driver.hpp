@@ -49,6 +49,7 @@
 /// results when it records a new sanitize, so a result read after the
 /// order answers it.
 
+#include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
 #include <kythira/metal/service_layout.hpp>
 #include <kythira/metal/service_link.hpp>
@@ -133,6 +134,10 @@ struct helm_status {
     std::vector<helm_outcome> outcomes;
     /// helm's hardware identity, when it reported one.
     std::optional<std::string> profile;
+    key_custody custody = key_custody::none;
+    std::uint8_t service_vms = 0;
+    std::uint8_t split = 0;
+    std::vector<helm_service_vm> vms;
     std::vector<helm_sanitized_drive> sanitized;
 
     [[nodiscard]] auto outcome(std::string_view origin) const -> const helm_outcome* {
@@ -263,11 +268,46 @@ using tpm2::failed;
                                 .status = static_cast<std::uint16_t>(*status)});
     }
     if (identity->is_object()) {
-        auto profile = d::string_at(identity->get_object(), "Profile");
-        if (!profile) {
-            return d::failed("an Identity without a Profile");
+        const auto& id = identity->get_object();
+        auto profile = d::string_at(id, "Profile");
+        const auto* custody = id.if_contains("KeyCustody");
+        const auto vms = d::u64_at(id, "ServiceVms");
+        const auto split = d::u64_at(id, "Split");
+        if (!profile || custody == nullptr || !vms || *vms > 0xFF || !split || *split > 0xFF) {
+            return d::failed("an Identity needs Profile, KeyCustody, ServiceVms and Split");
+        }
+        if (custody->is_string() && custody->get_string() == "tpm") {
+            out.custody = key_custody::tpm;
+        } else if (custody->is_string() && custody->get_string() == "software") {
+            out.custody = key_custody::software;
+        } else if (!custody->is_null()) {
+            return d::failed("an Identity's KeyCustody is tpm, software or null");
         }
         out.profile = std::move(*profile);
+        out.service_vms = static_cast<std::uint8_t>(*vms);
+        out.split = static_cast<std::uint8_t>(*split);
+    }
+    if (const auto* vms = d::array_at(*o, "ServiceVms")) {
+        for (const auto& v : *vms) {
+            const auto* j = v.if_object();
+            const auto service = j == nullptr ? std::nullopt : d::string_at(*j, "Service");
+            const auto state = j == nullptr ? std::nullopt : d::string_at(*j, "State");
+            const auto restarts = j == nullptr ? std::nullopt : d::u64_at(*j, "Restarts");
+            const auto kind = service ? d::parse_service(*service) : std::nullopt;
+            std::optional<helm_vm_state> st;
+            for (const auto s : {helm_vm_state::running, helm_vm_state::restarting,
+                                 helm_vm_state::stopped, helm_vm_state::sanitizing}) {
+                if (state && *state == to_string(s)) {
+                    st = s;
+                }
+            }
+            if (!kind || !st || !restarts || *restarts > 0xFFFF) {
+                return d::failed("a service VM needs Service, State and Restarts");
+            }
+            out.vms.push_back({.service = *kind,
+                               .state = *st,
+                               .restarts = static_cast<std::uint16_t>(*restarts)});
+        }
     }
     for (const auto& v : *sanitized) {
         const auto* j = v.if_object();
@@ -555,6 +595,79 @@ private:
     }
 
     helm_relay& _relay;
+};
+
+/// What a relay status says helm reported, as the registry keeps it, or
+/// nothing when helm reported no identity yet.
+[[nodiscard]] inline auto helm_report_of(const helm_status& s) -> std::optional<helm_report> {
+    if (!s.profile) {
+        return std::nullopt;
+    }
+    helm_report r{.profile = *s.profile,
+                  .custody = s.custody,
+                  .service_vms = s.service_vms,
+                  .split = s.split,
+                  .vms = s.vms,
+                  .changed_ms = 0};
+    std::ranges::sort(r.vms, {}, &helm_service_vm::service);
+    return r;
+}
+
+/// Brings what each antikythera host's helm reports into its record (task
+/// 16c-2), on the registry leader: each host is asked at most once per
+/// `interval_ms`, and a report is proposed only when it changed. A host the
+/// EC2 module does not know, or whose helm reported no identity yet, is
+/// left as it is.
+class helm_report_agent {
+public:
+    helm_report_agent(registry_access& registry, helm_relay& relay, std::string actor,
+                      std::int64_t interval_ms = 60'000)
+        : _registry(registry), _relay(relay), _actor(std::move(actor)), _interval(interval_ms) {}
+
+    /// One pass at `now_ms`; the number of reports proposed.
+    auto tick(std::int64_t now_ms) -> std::size_t {
+        std::vector<host_record> hosts;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                for (const auto& [id, h] : sm.hosts()) {
+                    if (h.kind == host_kind::antikythera && h.state != host_state::retired) {
+                        hosts.push_back(h);
+                    }
+                }
+            })) {
+            return 0;
+        }
+        std::size_t proposed = 0;
+        for (const auto& h : hosts) {
+            auto& last = _asked[h.host_id];
+            if (last != 0 && now_ms - last < _interval) {
+                continue;
+            }
+            last = now_ms;
+            auto s = _relay.status(h.host_id, helm_origin_prefix(h.host_id));
+            if (!s) {
+                continue;
+            }
+            auto r = helm_report_of(*s);
+            if (!r || (h.helm && h.helm->same_facts(*r)) || helm_report_fault(*r)) {
+                continue;
+            }
+            const auto res = _registry.propose(
+                {.now_ms = now_ms,
+                 .actor = _actor,
+                 .op = report_helm_command{.host_id = h.host_id, .report = std::move(*r)}});
+            if (res && res->ok()) {
+                ++proposed;
+            }
+        }
+        return proposed;
+    }
+
+private:
+    registry_access& _registry;
+    helm_relay& _relay;
+    std::string _actor;
+    std::int64_t _interval;
+    std::map<std::uint64_t, std::int64_t> _asked;
 };
 
 }  // namespace kythira::metal

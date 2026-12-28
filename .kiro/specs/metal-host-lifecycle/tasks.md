@@ -685,10 +685,17 @@ is one PR unless noted.
     leader (task 19 built it but nothing ran it). Nothing answers the
     relay until `ec2_node`'s data layer hosts the server groups, so helm
     steps fail and sanitize steps wait in a running region until then
-  - [ ] 16c-2. helm's reports into the host record: the key custody,
-    service VM count and socket split helm reports, each service VM's
-    state, checked against the record (custody, layout) and shown in
-    `DescribeHosts`
+  - [x] 16c-2. helm's reports into the host record. The leader's
+    `helm_report_agent` asks the relay about each antikythera host at
+    most once a minute and records what changed (`report_helm_command`,
+    kind 26; host record `helm`, snapshot v16): helm's profile, key
+    custody, service VM count, socket split byte and each service VM's
+    state and restarts, each change an event in the host's history.
+    `helm_faults` says where helm and the record disagree (custody; once
+    the host is past booting, the layout's service VMs, a refused split
+    on a mixed layout, a service VM not running), and `DescribeHosts`
+    shows both as `Helm`. Nothing acts on a fault yet: task 21c is where
+    custody from helm decides trust
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

@@ -495,6 +495,29 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (!h.provisioning_pcr.empty()) {
         o["ProvisioningPcr"] = hex(h.provisioning_pcr);
     }
+    // Task 16c-2: what the host's helm last reported, and where it
+    // disagrees with the record.
+    if (h.helm) {
+        boost::json::object helm;
+        helm["Profile"] = h.helm->profile;
+        helm["KeyCustody"] = to_string(h.helm->custody);
+        helm["ServiceVms"] = h.helm->service_vms;
+        helm["Split"] = h.helm->split;
+        boost::json::array vms;
+        for (const auto& vm : h.helm->vms) {
+            vms.push_back({{"Service", to_string(vm.service)},
+                           {"State", to_string(vm.state)},
+                           {"Restarts", vm.restarts}});
+        }
+        helm["ServiceVmStates"] = std::move(vms);
+        helm["ChangedMs"] = h.helm->changed_ms;
+        boost::json::array faults;
+        for (auto& f : helm_faults(h)) {
+            faults.emplace_back(std::move(f));
+        }
+        helm["Faults"] = std::move(faults);
+        o["Helm"] = std::move(helm);
+    }
     if (h.checks) {
         // The last self-check report (task 9), so an operator sees what a
         // failed check saw.
