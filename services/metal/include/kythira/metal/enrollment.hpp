@@ -171,6 +171,12 @@ struct pcr_policy {
     /// The value PCR 15 must hold: `provisioning_pcr_value` of the file the
     /// boot layer served. Empty for a host booted without one (helm).
     std::optional<bytes> provisioning;
+    /// PCR 15 is quoted and taken as the host measured it (task 16): an
+    /// antikythera host whose helm quotes with the host's TPM, where PCR
+    /// 15 is the AKPV frame hull-init measured, with a boot epoch and
+    /// sequence floor metal cannot predict. The quoted value is recorded
+    /// for the host's current boot, and its service VMs are held to it.
+    bool attest_provisioning = false;
 
     /// Every PCR the quote must cover, ascending.
     [[nodiscard]] auto selection() const -> std::vector<unsigned> {
@@ -182,7 +188,7 @@ struct pcr_policy {
             s.insert(pcr);
         }
         s.insert(pin_on_first_boot.begin(), pin_on_first_boot.end());
-        if (provisioning) {
+        if (provisioning || attest_provisioning) {
             s.insert(provisioning_pcr);
         }
         return {s.begin(), s.end()};
@@ -205,6 +211,10 @@ struct pcr_policy {
         }
         if (provisioning && image.contains(provisioning_pcr)) {
             return "PCR policy expects PCR 15 from both the image and the provisioning file";
+        }
+        if (attest_provisioning && (provisioning || image.contains(provisioning_pcr) ||
+                                    pinned.contains(provisioning_pcr))) {
+            return "PCR policy both expects PCR 15 and takes it as the host measured it";
         }
         if (selection().empty()) {
             return "PCR policy selects no PCR";
@@ -438,6 +448,9 @@ struct quote_result {
     std::map<unsigned, bytes> measurements;
     /// Firmware PCRs seen for the first time, to pin in the host record.
     std::map<unsigned, bytes> newly_pinned;
+    /// PCR 15 as quoted, when the policy takes it as the host measured it
+    /// (`attest_provisioning`); empty otherwise.
+    bytes attested_provisioning;
     tpm2::clock_info clock;
     std::uint64_t firmware_version = 0;
 
@@ -527,11 +540,15 @@ struct quote_result {
             out.newly_pinned.emplace(pcr, pcr_values.at(pcr));
         }
     }
+    if (policy.attest_provisioning) {
+        out.attested_provisioning = pcr_values.at(provisioning_pcr);
+    }
     std::ranges::sort(out.mismatches, {}, &pcr_mismatch::pcr);
     if (!out.mismatches.empty()) {
         out.failure = "quote: " + std::to_string(out.mismatches.size()) +
                       " PCR(s) differ from the expected measurements";
         out.newly_pinned.clear();
+        out.attested_provisioning.clear();
     }
     return out;
 }
@@ -635,6 +652,9 @@ struct enrollment_verdict {
     std::vector<pcr_mismatch> mismatches;
     std::map<unsigned, bytes> measurements;
     std::map<unsigned, bytes> newly_pinned;
+    /// PCR 15 as the host quoted it, to record for its current boot
+    /// (`pcr_policy::attest_provisioning`); empty otherwise.
+    bytes attested_provisioning;
     tpm2::clock_info clock;
     std::string csr_pem;
     bytes ak_public;
@@ -863,12 +883,15 @@ struct enrollment_verdict {
         out.failure = why;
         return out;
     }
-    if (!session.service.empty() && !quote.newly_pinned.empty()) {
-        // A service VM pins nothing: its host already did.
+    if (!session.service.empty() &&
+        (!quote.newly_pinned.empty() || !quote.attested_provisioning.empty())) {
+        // A service VM pins nothing: its host already did, and the VM is
+        // held to the PCR 15 its host attested.
         out.failure = "a service VM's policy must not pin PCRs";
         return out;
     }
     out.newly_pinned = quote.newly_pinned;
+    out.attested_provisioning = quote.attested_provisioning;
     out.csr_pem = csr->pem;
     out.ak_public = session.ak_public;
     out.key_public = evidence.key_public;

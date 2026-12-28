@@ -633,7 +633,28 @@ is one PR unless noted.
     layout the frame carries against the host record's
   - Required by every storage `vm_host` with a service layout, so it
     comes before tasks 18-20
-  - _Requirements: 5.4, 6.3_
+  - Split in building it: 16a PCR 15, 16b the EC2 half of the link
+    (`host_power` through the outbox, helm's identity and service VM
+    reports kept, an endpoint metal calls), 16c the metal half (the
+    `helm` driver, the reports into the registry, sanitize through
+    helm). EC2 had neither `host_power` nor anything metal could call
+  - [x] 16a. PCR 15 from the host's attested quote. An antikythera
+    host's policy never expects metal's text file in PCR 15: a card
+    host's quote (helm's secure element) covers none, and a host whose
+    helm keeps its keys in the host's TPM quotes PCR 15 and has the value
+    recorded for the boot (`attest_provisioning`, host record
+    `provisioning_pcr`, set at enrollment and renewal, cleared on every
+    new boot, snapshot v15, `ProvisioningPcr` in the API). The S3 service
+    VM's policy expects that value, and the VM sends the frame hull gave
+    it (`host_frame`), which must measure to it, name the host and carry
+    the record's running layout exactly (`service_vm_frame_fault`). The
+    frame decoder moved to `akpv_frame.hpp` for the data layer to share.
+    `service_vm_boot_check.py` now registers the host with custody `tpm`
+    and extends PCR 15 with the frame itself before the init enrolls the
+    host (`--measured`). Open on antikythera's side: a cardless `kvm`
+    host has no source for hull's frame yet (hull boots before helm),
+    and its helm must renew in each host boot before that boot's service
+    VMs can enroll
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

@@ -40,12 +40,14 @@
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
 //                       [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR]
 //                       [--service PATH] [--dev DIR] [--provider SO]
-//                       [--data DIR] [--mkfs PATH] [--enroll-only]
+//                       [--data DIR] [--mkfs PATH] [--enroll-only] [--measured]
 //                       [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]
 //
 // `--tpm tcp:HOST:PORT` is swtpm's raw command port, `--enroll-only`
 // stops a role image once it has enrolled and written its state, before
-// the checks and the service, and `--boot-url` sends to the boot node
+// the checks and the service, `--measured` leaves PCR 15 as it is (an
+// antikythera host's hull-init already measured its frame there), and
+// `--boot-url` sends to the boot node
 // there instead of at the file's `boot_url` (or the command line's), and
 // `--heartbeat` sends a service VM's heartbeat elsewhere than the command
 // line's or hull's vsock:2:2051: what a harness playing hull's host needs
@@ -131,6 +133,10 @@ struct options {
     std::string heartbeat;
     bool provisioning_given = false;
     bool enroll_only = false;
+    /// PCR 15 already holds the host's provisioning (`--measured`, tests
+    /// only): an antikythera host's hull-init measured its AKPV frame, and
+    /// the QEMU check plays helm enrolling the host with that boot's PCRs.
+    bool measured = false;
 };
 
 auto send_with(const options& o) -> init::sender {
@@ -253,7 +259,11 @@ auto run(options o) -> int {
         }
         return run_service_vm(o, tpm, file, service_vm);
     }
-    if (tpm) {
+    if (tpm && o.measured) {
+        print_pcr(tpm, m::image_pcr);
+        print_pcr(tpm, m::provisioning_pcr);
+        say("PCR 15 already holds the host's provisioning (--measured): not extended");
+    } else if (tpm) {
         print_pcr(tpm, m::image_pcr);
         auto measured = init::measure_provisioning(tpm, file);
         if (!measured.ok()) {
@@ -620,8 +630,12 @@ auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const s
     // The host enrolls first in each boot and hull starts this VM after:
     // a begin refused with 409 while the host's enrollment lands is
     // retried, as any 409.
+    // hull's frame goes with the finish, so the data layer sees the layout
+    // hull runs (task 16); metal's own text file, which only the QEMU
+    // check hands a VM, does not.
+    const std::string_view frame = init::is_akpv_frame(file) ? std::string_view(file) : "";
     auto e = init::enroll_host(m::host_tpm::retrying(tpm), *p, send_with(o), pause_for,
-                               init::enrollment_attempts, service);
+                               init::enrollment_attempts, service, frame);
     if (!e.ok()) {
         say(e.error());
         return 1;
@@ -836,13 +850,15 @@ auto main(int argc, char** argv) -> int {
             o.provisioning_given = o.provisioning_given || a == "--provisioning";
         } else if (a == "--enroll-only" && ::getpid() != 1) {
             o.enroll_only = true;
+        } else if (a == "--measured" && ::getpid() != 1) {
+            o.measured = true;
         } else if (::getpid() != 1) {
             std::fprintf(
                 stderr,
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
                 "[--ca FILE] [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR] [--service PATH] "
                 "[--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH] [--enroll-only] "
-                "[--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]\n");
+                "[--measured] [--boot-url URL] [--heartbeat vsock:CID:PORT|tcp:HOST:PORT|none]\n");
             return 2;
         }
     }

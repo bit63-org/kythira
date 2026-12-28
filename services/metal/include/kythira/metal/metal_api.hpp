@@ -490,6 +490,11 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (h.allow_hosted_software) {
         o["AllowHostedSoftware"] = true;
     }
+    // Task 16: the PCR 15 the host attested in this boot (its AKPV frame),
+    // which its service VMs are held to.
+    if (!h.provisioning_pcr.empty()) {
+        o["ProvisioningPcr"] = hex(h.provisioning_pcr);
+    }
     if (h.checks) {
         // The last self-check report (task 9), so an operator sees what a
         // failed check saw.

@@ -149,6 +149,15 @@ struct world {
         }
     }
 
+    /// As `boot_role_image` for an antikythera host whose hull-init
+    /// measured `frame`, the AKPV frame its helm built, into PCR 15.
+    auto boot_with_frame(std::uint64_t id, std::string_view frame) -> void {
+        BOOST_TEST_REQUIRE(
+            put(m::set_goal_command{.host_id = id, .goal = m::host_goal::in_service}).ok());
+        BOOST_TEST_REQUIRE(until([&] { return host(id).state == booting; }));
+        tpm.extend(m::provisioning_pcr, bytes_of(frame));
+    }
+
     auto begin(std::uint64_t id, const std::optional<std::string>& via = "bn-1")
         -> m::enrollment_answer {
         return m::accept_enroll_begin(
@@ -184,6 +193,28 @@ struct world {
         return serial->to_hex();
     }
 };
+
+/// antikythera's AKPV frame, version 3, as helm builds it for one boot.
+auto akpv_v3(std::uint64_t server, std::uint64_t epoch, std::string_view layout) -> std::string {
+    std::string f;
+    auto le = [&f](std::uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) {
+            f.push_back(static_cast<char>((v >> (8 * i)) & 0xFFU));
+        }
+    };
+    f = "AKPV";
+    le(3, 2);       // version
+    le(1, 1);       // mailbox
+    le(0, 1);       // reserved
+    le(server, 8);  // server_id
+    le(epoch, 8);   // boot_epoch
+    le(1, 8);       // sequence_floor
+    le(0, 4);       // cell_id
+    le(layout.size(), 2);
+    le(0, 2);  // flags, reserved
+    f += layout;
+    return f;
+}
 
 auto error_of(const m::enrollment_answer& a) -> std::string {
     const auto o = boost::json::parse(a.body).as_object();
@@ -667,7 +698,13 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
                          .memory_mib = 4096,
                          .net = "vf 0000:41:00.0/2"}},
                 .mixed = false};
+    // Service VMs run on a kvm host, where helm's keys are in the host's
+    // TPM (task 21): its quote takes PCR 15 as hull-init measured the
+    // frame (task 16).
+    c.custody = m::key_custody::tpm;
     const auto id = w.put(c).id;
+    const auto frame = akpv_v3(id, 5, m::render_service_vm_lines(c.layout));
+    const m::bytes frame_bytes(frame.begin(), frame.end());
 
     // The VM's own attestation key; the EK is the host's, through hull's
     // TPM proxy, and so are the PCRs.
@@ -681,21 +718,24 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
                                      .service = std::string(service)}),
             "bn-1", ++w.now);
     };
-    auto vm_finish_body = [&](const m::enrollment_answer& challenge) {
+    auto vm_finish_body = [&](const m::enrollment_answer& challenge, const m::bytes& sent = {}) {
         BOOST_TEST_REQUIRE(challenge.status == 200U, challenge.body);
         auto ch = m::decode_challenge(challenge.body);
         BOOST_TEST_REQUIRE(ch.ok(), ch.error());
         return m::encode_finish_request(id, w.tpm.evidence(ch.value(), id, "s3_storage"),
-                                        "s3_storage");
+                                        "s3_storage", sent);
     };
 
     // Not before the host has enrolled in this boot.
-    w.boot_role_image(id);
+    w.boot_with_frame(id, frame);
     auto a = vm_begin();
     BOOST_TEST(a.status == 409U, a.body);
     BOOST_TEST(has(error_of(a), "has not enrolled"), error_of(a));
     const auto host_serial = w.enroll(id);
     BOOST_TEST(w.host(id).state == checking);
+    // The host's own quote took PCR 15 as hull-init measured the frame.
+    BOOST_TEST((w.host(id).provisioning_pcr == w.tpm.pcr(m::provisioning_pcr)));
+    BOOST_TEST((w.host(id).provisioning_pcr == m::provisioning_pcr_value(frame_bytes)));
 
     // A khold service VM enrolls through ak-khold, never here.
     a = vm_begin("khold");
@@ -709,7 +749,7 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
     BOOST_TEST_REQUIRE(h.service_credentials.contains(m::service_kind::s3_storage));
     const auto& session = h.service_credentials.at(m::service_kind::s3_storage).enrollment;
     BOOST_TEST_REQUIRE(session.has_value());
-    BOOST_TEST((session->pcrs == std::vector<std::uint32_t>{0, 2, 7, 11, 13, 15}));
+    BOOST_TEST((session->pcrs == std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 11, 13, 15}));
 
     // The session survives a snapshot.
     BOOST_TEST_REQUIRE(w.registry.read([&](const m::registry_state_machine<>& sm) {
@@ -719,7 +759,38 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
         BOOST_TEST((copy.image(image)->pcr13 == expected13));
     }));
 
+    // The VM sends the frame hull gave it (task 16): none, one for another
+    // layout or server, or one its host did not attest, is refused.
     a = m::accept_enroll_finish(w.registry, w.issuer, vm_finish_body(challenge), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "sent no host frame"), error_of(a));
+    const auto refused_frame = [&](const std::string& f, std::string_view why) {
+        const auto r = m::accept_enroll_finish(
+            w.registry, w.issuer, vm_finish_body(challenge, {f.begin(), f.end()}), "bn-1", ++w.now);
+        BOOST_TEST(r.status == 403U, r.body);
+        BOOST_TEST(has(error_of(r), why), error_of(r));
+    };
+    refused_frame(akpv_v3(id, 6, m::render_service_vm_lines(c.layout)), "attested in PCR 15");
+    refused_frame(akpv_v3(id, 5, "service-vm-mixed\n"), "attested in PCR 15");
+    BOOST_TEST(
+        w.host(id).service_credentials.at(m::service_kind::s3_storage).enrollment.has_value());
+    {
+        // Attested but not what the record runs, or not this host's.
+        auto h2 = w.host(id);
+        const auto other = akpv_v3(id, 5, "service-vm-mixed\n");
+        h2.provisioning_pcr = m::provisioning_pcr_value(m::bytes(other.begin(), other.end()));
+        BOOST_TEST(
+            has(m::service_vm_frame_fault(h2, m::bytes(other.begin(), other.end())).value_or(""),
+                "is not the one its record says it runs"));
+        const auto stranger = akpv_v3(id + 1, 5, m::render_service_vm_lines(c.layout));
+        h2.provisioning_pcr = m::provisioning_pcr_value(m::bytes(stranger.begin(), stranger.end()));
+        BOOST_TEST(has(
+            m::service_vm_frame_fault(h2, m::bytes(stranger.begin(), stranger.end())).value_or(""),
+            "names server"));
+        BOOST_TEST(!m::service_vm_frame_fault(w.host(id), frame_bytes).has_value());
+    }
+    a = m::accept_enroll_finish(w.registry, w.issuer, vm_finish_body(challenge, frame_bytes),
+                                "bn-1", ++w.now);
     BOOST_TEST_REQUIRE(a.status == 200U, a.body);
     const auto vm_serial = world::serial_in(a.body);
     const auto pem =
@@ -785,6 +856,7 @@ BOOST_AUTO_TEST_CASE(an_s3_service_vm_enrolls_after_its_host_and_renews_apart_fr
     }));
     h = w.host(id);
     BOOST_TEST(h.service_credentials.empty());
+    BOOST_TEST(h.provisioning_pcr.empty());  // the next boot attests its own
     BOOST_TEST((std::ranges::find(h.revoked_serials, vm_renewed) != h.revoked_serials.end()));
     BOOST_TEST((std::ranges::find(h.revoked_serials, host_serial) != h.revoked_serials.end()));
 }
