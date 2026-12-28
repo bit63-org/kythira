@@ -281,6 +281,27 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      # antikythera's harbor builds both service VM images itself (its
+      # run's own CAs and keys go into them) with this repository's
+      # images/uki/build.sh, the init and the TPM key provider compiled
+      # from source as the jobs below do. The node binaries need this
+      # job's vcpkg tree, so they are kept here for it: the khold one and
+      # the S3 storage node, which no job below runs (antikythera
+      # hull-host-agent task 12f). Kept 30 days from main, 3 from a pull
+      # request, which harbor may name while both sides are in review.
+      - name: Build the S3 storage node
+        run: cmake --build build -j"$(nproc)" --target s3_gateway_node
+
+      - name: Keep the service VM node binaries for antikythera's harbor
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-vm-nodes
+          path: |
+            build/khold_node
+            build/s3_gateway_node
+          retention-days: ${{ github.event_name == 'push' && 30 || 3 }}
+          if-no-files-found: error
+
       - name: Configure (module off, ci_no_metal_defconfig, strict)
         run: |
           cmake -B build-off -G Ninja \
