@@ -13,8 +13,9 @@ Order: 1-5 first (2 and 3-5 in parallel); 6 and 7 need 3-5; 8 needs 2
 and 7; 9-12 need 8; 13 needs 9 and 11; 14-15 need 13; 16-17 need 2 and
 can start at once in antikythera; 18-20 need 11, 13 and 16; 21 needs
 `ec2-compatible-api` task 9; 22 needs 13, 16 and 17; 23-24 need 13; 25
-and 26 run alongside. Phase 2 (27-29) follows phase 1. 30-31 close the
-spec.
+and 26 run alongside. Phase 2 (27-29) follows phase 1; within it 27a
+then 27b, 27c, then 27d-27f in order, and 28a-28d after 27d (28a can
+start at once). 30-31 close the spec.
 
 ## Phase 1: khold serves network volumes
 
@@ -575,12 +576,93 @@ spec.
     marker entry per stripe group; changed-chunk tracking per group;
     upload in image format v2 from the leaders; multi-volume cuts;
     deletion freeing unreferenced chunks
+  - Split into 27a-27f (amendment 2026-12-28, design "Phase 2:
+    snapshots")
+  - _Requirements: 17.1_
+
+- [ ] 27a. **(antikythera)** Object store listing and deletion
+  - `ObjectStore::list(prefix, after)` and `remove(key)`; S3
+    ListObjectsV2 (response parsed strictly with ak::wire-style bounds, a
+    fuzz target) and DELETE in `S3ObjectStore`; the loopback emulator
+    answers both
+  - `report.hpp` `group_status` entry: `unhydrated_chunks u32` in its
+    reserved word (0 for an unsourced volume)
+  - _Requirements: 17.1_
+
+- [ ] 27b. Port bump and snapshot geometry
+  - `antikythera-proto` port at 27a's merge; installs `src/objstore/`
+    (manifest, `ObjectStore`, `Fetcher`, `ChunkCache`, S3 client, SigV4,
+    HTTP response parser) as sources the khold module compiles
+  - `snapshot_geometry.hpp`: chunk size from `SU`, volume chunk ↔ group
+    column chunk, column part codec (`KHPART`) with vectors and a fuzz
+    target
+  - _Requirements: 17.1_
+
+- [ ] 27c. Block store: changed chunks and frozen views
+  - `changes` bitmap set by applied writes, zeros and reconciles (not
+    hydrates), synced with `data` and `meta`; per-cut side files that
+    preserve a pending chunk before its first change; crash tests at
+    every bitmap and side-file step
+  - _Requirements: 17.1_
+
+- [ ] 27d. Stripe group cut and barrier
+  - `CommandKind::cut` and `cut_done`; the leader's held
+    acknowledgements; `VolumeOp` snapshot_prepare / commit / abort
+    intake in `Server`, `op_outcome` reports; timeout release; sim cases
+    for leader loss during a prepare and crash between marker and
+    `cut_done`
+  - _Requirements: 17.1_
+
+- [ ] 27e. Column upload
+  - Leader reads the frozen view, hashes, `HEAD`/`PUT`s chunks, writes the
+    part from the group's base, proposes `cut_done(ok)`;
+    `snapshot_progress` reports; restart of an upload under a new leader
+  - _Requirements: 17.1_
+
+- [ ] 27f. Controller snapshots and deletion
+  - Snapshot records in `ControllerState` (export/restore), single and
+    multi-volume cuts, retry after abort, one cut per volume, upload,
+    `Transport::assemble_manifest`, deletion and
+    `Transport::sweep_lineage` (one per lineage, uploads wait);
+    `khold_testctl` implements both against an S3 store; a container
+    scenario snapshots under load (Docker and rootless Podman) and
+    checks each snapshot against the blocks acknowledged at the cut
   - _Requirements: 17.1_
 
 - [ ] 28. Restore, hydration and clones
   - Volumes from snapshots and public images, hydrated on first read and
     in the background through `hydrate` writes; fast snapshot restore;
     clones of the same lineage
+  - Split into 28a-28d (amendment 2026-12-28, design "Phase 2: restore,
+    hydration and clones")
+  - _Requirements: 17.1, 17.2_
+
+- [ ] 28a. **(antikythera)** Layout source
+  - `layout_flags::sourced` and the `source` section of `VolumeLayout`
+    (kind, store, manifest name, chunk shift, rate, fast, source volume
+    and cut); vectors; oar-blk's khold initiator ignores it; port bump
+  - _Requirements: 17.1_
+
+- [ ] 28b. Block store hydration state
+  - `hydration` bitmap created from the source manifest's holes;
+    `hydrate` with `completes`; the read and zero wait rules' queries;
+    `unhydrated_chunks` and `hydrated_bytes`; crash tests
+  - _Requirements: 17.1, 17.2_
+
+- [ ] 28c. Hydration on the leader
+  - On-demand fetch for reads and zeros of unhydrated chunks, the
+    background walker at `hydrate_mib_per_s / G`, `not_hydrated` for
+    foreign-key sources, `read_cut` on the peer channel for clones;
+    `group_status` progress; sim cases (leader loss mid-fetch, guest
+    write racing a hydrate)
+  - _Requirements: 17.1, 17.2_
+
+- [ ] 28d. Controller restores and clones
+  - Create from snapshot, image or a clone cut; fast restore keeps the
+    volume `creating` until hydrated; clone cut ends when every clone
+    group is hydrated; volume `hydrated` state for the EC2 module;
+    container scenario: snapshot, restore and clone under load, each
+    read back against the snapshot
   - _Requirements: 17.1, 17.2_
 
 - [ ] 29. Re-striping

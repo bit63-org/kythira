@@ -245,7 +245,7 @@ VolumeLayout {
   gateways [] { server_id, endpoint, port }      // empty: co-located
   attachments [] { attachment_id u64, generation u32, server_id u64, mode u8 }
   mirror { peer_backend u8, peer_volume u64, phase u8 }   // during a migration
-  source { ... }                                 // phase 2: snapshot or image
+  source { ... }                                 // phase 2: snapshot, image or clone
   signature [64]
 }
 ```
@@ -431,6 +431,204 @@ many-to-many, so `T` for a 1 TiB volume at 25 GbE is under 30 minutes
 Correlated failures (a rack, a power domain, a firmware bug) dominate
 both in practice; failure-domain placement is the defence, and the
 design states the numbers only for independent failures, as hold's does.
+
+### Phase 2: snapshots (amendment, 2026-12-28)
+
+khold builds block-volume Requirement 11 on its own stripe groups. It
+reuses antikythera's image manifest version 2 and object keys unchanged
+(`src/objstore/image_manifest.hpp`, `object_store.hpp`), so a khold
+snapshot is a block-volume snapshot that oar-blk, hold and the EC2 module
+already know how to name and read, and it reuses the `VolumeOp`
+snapshot ops and the `op_outcome` and `snapshot_progress` reports
+(`src/proto/volume_op.hpp`, `report.hpp`), sent straight to khold nodes
+like layouts. hold's snapshots (block-volume tasks 21-22) stay unbuilt:
+EC2 snapshots come from khold.
+
+**Chunks and columns.** A volume's snapshot chunk size is
+`min(1 MiB, SU)`, fixed when the volume is created (a volume restored or
+cloned from a snapshot takes the snapshot's chunk size, and placement
+gives it an `SU` at least that large). Both are powers of two, so every
+chunk lies inside one stripe unit and therefore inside one stripe
+group's column: each group snapshots its own chunks and no chunk needs
+two groups. Chunk `c` of the volume is column chunk `c'` of group
+`g = (c × chunk / SU) mod G`, and the mapping is the layout's.
+
+**Changed chunks.** Every data replica keeps a `changes` bitmap (one bit
+per column chunk) beside `meta`, set when an applied write, zero or
+reconcile touches the chunk and durable at the same sync. Hydrate writes
+(mirror copy and restore) do not set it: they put back what the base
+already has. A new empty volume starts with no base and every written
+chunk counts as changed; a restored or cloned volume starts with its
+source as base and an empty bitmap. Because every replica applies the
+same entries, every replica holds the same bitmap, so a leader change
+loses nothing.
+
+**The cut.** A cut is one consistent point across one or more volumes
+(Requirements 11.1, 11.2):
+
+1. *Prepare.* The controller sends `snapshot_prepare(cut, timeout)` to
+   the server leading each stripe group of each volume (from the latest
+   `group_status`). Each such leader stops acknowledging writes for that
+   volume (it still appends, commits and applies them), then proposes a
+   `cut` entry (`CommandKind::cut`, the cut ID and kind in the entry)
+   into each group of the volume it leads, and answers
+   `op_outcome(snapshot_prepare, ok, detail = the marker's index)` once
+   all of them have committed. A leader that is not leader (any more)
+   answers `stale_epoch`.
+2. *Commit.* When every group of every volume has answered, the
+   controller sends `snapshot_commit(cut)`; leaders release the held
+   acknowledgements. A missing answer at `timeout` (default 100 ms,
+   Requirement 11.9), any refusal, or a group whose term changed during
+   the prepare makes the controller send `snapshot_abort(cut)` instead; a
+   leader also releases by itself at `timeout`. The cut is retried with
+   a new cut ID after a back-off.
+
+Writes acknowledged before the prepare reached their leader were
+committed before its marker, so they are in. Writes issued after the
+commit go after every marker, so they are out. Writes in between were
+in flight and are in or out per group, which a crash could also give;
+and no acknowledged write can depend on one that is out, because nothing
+was acknowledged between the first marker and the release. The pause is
+one controller round trip plus a commit: inside 100 ms on a healthy
+cluster.
+
+Applying a `cut` entry, every data replica of the group takes the
+current `changes` bitmap as the cut's *pending* chunks (for a clone cut:
+every written chunk), clears the bitmap, and starts a *frozen view* of
+those chunks: before it applies anything that would change a pending
+chunk not yet preserved, it copies the chunk's current blocks and
+entries to the cut's side file (`cuts/<cut>/frozen`) and marks it
+preserved. The frozen view of a chunk is the side file's copy if there
+is one, else the live store. This is copy-on-write by the stripe group,
+so it needs no reflink file system, and it costs space only for pending
+chunks written during the upload. Every replica keeps the same frozen
+view, so any leader can upload. A `cut_done(cut, outcome)` entry ends the
+cut: the side file goes, and on failure the pending chunks are or-ed back
+into `changes` so the next cut uploads them again.
+
+**Upload.** `snapshot_upload(cut, store)` asks each group's leader to
+upload its column. For each pending chunk in order it reads the frozen
+view (CRC-checked as any read; a bad block is repaired from a peer first,
+and a lost block fails the upload with `io_error`), hashes the chunk,
+`HEAD`s `lineage-<id>/chunks/<sha256>` and `PUT`s it if missing. A
+chunk whose frozen blocks are all unwritten is a hole and is not stored.
+It then writes the column's *part*
+`lineage-<id>/parts/<volume>/<cut>/<group>`: the digest of every column
+chunk, taking unchanged ones from the group's base. A group's base is
+the part of the last cut this group completed, recorded by the
+`cut_done(ok)` entry, so a snapshot that failed in another group still
+leaves this group's part valid as the next base. For a restored volume
+whose group has no part yet, the base is the source manifest's digests
+for the column. Progress goes up as `snapshot_progress(uploading)`; the
+leader proposes `cut_done(ok, part)` once the part is stored and answers
+`op_outcome(snapshot_upload, ok)` when it commits. A new leader of a
+group mid-upload starts the column again; the `HEAD`s make that cheap.
+
+**Manifest.** When every group has answered the upload, the controller
+asks its host (`Transport::assemble_manifest`) to read the parts,
+interleave them in volume order and store the version 2 manifest
+(lineage, parent = the volume's previous completed snapshot, block size,
+chunk shift) at `snapshot_manifest_key`. Its SHA-256 is the snapshot's
+name, committed with the snapshot as `completed`. The controller never
+holds digests: a 1 TiB volume's manifest is 32 MiB. The host is the
+EC2 module's volume group leader in production and `khold_testctl` in
+tests; it needs the store's credentials, khold nodes need them only to
+write chunks and parts of the lineages they serve.
+
+**Deletion and garbage collection** (Requirement 11.8). Deleting a
+snapshot deletes its manifest; then the controller asks its host to
+sweep the lineage (`Transport::sweep_lineage`): list
+`lineage-<id>/chunks/`, mark every digest named by a remaining manifest
+or by a part that is still some group's base, delete the rest, and
+delete parts that are nobody's base and named by no manifest being
+assembled. One sweep per lineage at a time, and no cut of that lineage
+uploads while it runs (the controller queues them), so a `HEAD` that
+found a chunk cannot race its deletion. This needs `list` and `remove`
+on antikythera's `ObjectStore` and the S3 client (ListObjectsV2, parsed
+strictly with a fuzz target, and DELETE).
+
+**Several snapshots.** At most one cut per volume is between prepare and
+`cut_done`; further `CreateSnapshot` calls queue in the controller in
+order. A multi-volume cut waits until none of its volumes has one.
+
+### Phase 2: restore, hydration and clones (amendment, 2026-12-28)
+
+**Source.** A volume made from a snapshot, an image or another volume
+names its source in its layout: a `source` section (flag
+`layout_flags::sourced`) with the kind (`snapshot`, `image`,
+`volume_cut`), the store, the manifest name, the chunk shift,
+`hydrate_mib_per_s`, a `fast` flag, and for `volume_cut` the source
+volume and cut. This is an antikythera codec change (`volume_layout.hpp`;
+frames without the flag are unchanged, so existing vectors hold).
+
+**Hydration state.** Each data replica of a sourced volume keeps a
+`hydration` bitmap (one bit per column chunk, set = hydrated), created
+with every chunk that the source holds as a non-hole unhydrated and
+durable at sync. A hole in the source is hydrated from the start. A
+chunk becomes hydrated when a `hydrate` entry flagged `completes`
+covering the whole column chunk applies; the existing `hydrate` rule
+(fill only blocks never written) means a guest write that raced the
+fetch always wins. Rules on the leader, before it appends:
+
+- a read touching an unwritten block of an unhydrated chunk waits for
+  that chunk's hydration (the leader starts it if nobody has), then
+  reads;
+- a zero (DISCARD, WRITE_ZEROES) touching an unhydrated chunk waits for
+  the chunk's hydration first, because a zeroed block is unwritten and a
+  later hydrate would otherwise fill it with old data;
+- a write needs no wait.
+
+**Fetch.** For `snapshot` and `image` sources under the same lineage key
+the leader fetches the chunk object itself (antikythera's `Fetcher`,
+digest checked), cuts out its column's blocks, drops all-zero blocks
+(they read as zeros anyway), and proposes the `hydrate(completes)`
+entry, which replicates to the other data members like any write. For a
+`volume_cut` source (a clone) it reads the corresponding column of the
+source volume's frozen view from the source group's leader over the
+peer channel (`peer_wire.hpp`, a new `read_cut` request answered only by
+the source group's leader in its term). A clone keeps its source's `G`,
+`SU` and block size, so column `g` of the clone hydrates from column `g`
+of the source; a clone into another shape is a clone then a re-stripe
+(task 29). The source's cut stays open until every clone group reports
+itself hydrated, then the controller ends it with `cut_done`.
+
+**Foreign keys** (public images and a new `KmsKeyId`, Requirements 11.7
+and 12.5). khold cannot re-encrypt, so the leader never fetches: a read
+of an unwritten block of an unhydrated chunk is answered `not_hydrated`
+(hold wire version 2 status), and oar-blk's `HydratingBackend` fetches,
+re-encrypts and sends `hydrate` writes, which complete a chunk when they
+cover it. A background walk runs only while attached, in oar-blk, as it
+does for hold.
+
+**Background walker.** For same-key sources each group's leader hydrates
+its unhydrated column chunks in order from the start, paced at
+`hydrate_mib_per_s / G` with one chunk of burst, skipping chunks already
+hydrated. It runs attached or not. Progress (`hydrated_bytes` against
+`total_bytes`) goes into `group_status` (antikythera adds the field),
+and the controller adds the groups up into the volume's `hydrated`
+state for the EC2 module (ec2-compatible-api task 13a).
+
+**Fast restore** (Requirement 11.5). A `fast` source keeps the volume
+`creating` in the controller, walked at the fast rate (default
+1,000 MiB/s per volume), until every group reports itself hydrated; only
+then can it be attached, so reads never wait.
+
+**Clones** (Requirement 11.6). A clone is a cut of kind `clone` on the
+source (prepare and commit as above, no upload) and a new volume of the
+same lineage with a `volume_cut` source. It is attachable at once: reads
+of chunks not yet copied wait for one peer read. A clone cut's pending
+set is every written chunk, and the source keeps preserving chunks the
+guest overwrites until the cut ends, so a long clone of a busy volume
+costs up to the volume's size in side files; the capacity report counts
+side files as allocated.
+
+**Crash safety.** `changes` and `hydration` are written with `data` and
+`meta` and synced with them. Replaying entries past the apply mark
+after a crash sets bits again, which is idempotent; a `cut` entry
+replayed finds its side file and keeps the chunks it preserved, and
+re-copies any chunk whose copy was not durable before it applies a write
+to it. The block store's crash tests cover each bitmap and side-file
+step.
 
 ## Failure cases
 
