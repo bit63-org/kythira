@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# The antikythera commit kythira builds against
+# (.kiro/specs/image-release-pipeline/ design "Which repository owns
+# what"): the Metal Module workflow's AK_REF reads it, and a release
+# builds antikythera's images and ak-khold from it, so a release and the
+# CI that tested it use the same antikythera. Move it with an ordinary PR,
+# together with vcpkg-overlays/antikythera-proto's REF when that moves.
+# The one line that is 40 hex digits is the commit.
+68b7afc7608e43d8a6c90ad76fa0bfd9855aa129

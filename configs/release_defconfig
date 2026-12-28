@@ -1,0 +1,40 @@
+# Copyright (c) 2026 Clark Rawlins
+# SPDX-License-Identifier: Apache-2.0
+
+# release_defconfig — the feature set the image release pipeline builds the
+# node binaries its images carry from (.kiro/specs/image-release-pipeline/
+# Requirement 5.1, releases/build-images.sh).
+#
+# nightly_defconfig (every server a snapshot ships) plus the three modules
+# the boot images need: metal (the images' init, kythira-metal-image, and
+# the TPM key provider kythira-metal-tpm.so), khold (khold_node, for khold
+# hosts and the khold service VM) and S3 (s3_gateway_node, for S3 storage
+# hosts and the S3 service VM). Same vcpkg tree as nightly_defconfig: the
+# three add only OpenSSL, Boost and the antikythera-proto overlay port.
+# Written against -DKYTHIRA_KCONFIG_STRICT=ON. When nightly_defconfig gains
+# or loses a symbol, mirror it here.
+CONFIG_ION_SERIALIZER=y
+CONFIG_LEDGER=y
+CONFIG_ENGINE_ROCKSDB=y
+CONFIG_REDIS_GATEWAY=y
+CONFIG_REDIS_GATEWAY_TRANSACTIONS=y
+CONFIG_REDIS_MIGRATION=y
+CONFIG_REDIS_GATEWAY_ENGINE=y
+CONFIG_EDHOC=y
+CONFIG_STDEXEC_BACKEND=y
+CONFIG_BOOST_FUTURE_BACKEND=y
+CONFIG_BOOST_BEAST_TRANSPORT=y
+CONFIG_PROXYGEN_TRANSPORT=y
+CONFIG_PROTOBUF_SERIALIZER=y
+# CONFIG_GCP_SDK is not set
+# CONFIG_GCP_PRIVATECA is not set
+# CONFIG_GCP_STORAGE is not set
+# CONFIG_GCP_STORAGE_PERSISTENCE is not set
+# CONFIG_DNS_DISCOVERY is not set
+# CONFIG_POCO_DISCOVERY is not set
+CONFIG_IAM=y
+CONFIG_KINESIS=y
+CONFIG_DYNAMODB=y
+CONFIG_S3=y
+CONFIG_METAL=y
+CONFIG_KHOLD=y

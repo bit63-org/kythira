@@ -303,6 +303,36 @@ and is the signal to revoke the key (Requirement 9).
   `/etc/kythira/service-vm` there. Built without libzstd it refuses
   such an image rather than pass it unchecked.
 
+- **Fleet profiles carry public material only.** Certificates are
+  `pem-b64:` values (one line each), and the parser refuses any value
+  holding `PRIVATE KEY`, unknown or repeated keys, a signing key that is
+  not in `image-keys` or is retired, and test key IDs (`0xFF00` and up)
+  outside the test fleet. Only the test fleet may say `@run`: its keys
+  are made per run (`make-run-keys`, IDs `0xFF01` image, `0xFF02`
+  controller, `0xFF03` khold controller) and substituted by `resolve`,
+  whose output carries a digest of the resolved profile that the build
+  manifest records.
+- **The wipe image is the discovery image.** Both kinds boot the same
+  file (discovery wipes when told to), so `build-images.sh` builds it
+  once and lists it under both kinds rather than building twice.
+- **Reproducible kernels need more than `SOURCE_DATE_EPOCH`.**
+  `build-images.sh` also pins `KBUILD_BUILD_TIMESTAMP`, `_USER`, `_HOST`
+  and `_VERSION`, which otherwise leak the build machine into
+  `/proc/version` and the image digest.
+- **One antikythera pin.** `releases/antikythera.ref` replaces the Metal
+  Module job's inline `AK_REF`, so the release and the khold service VM
+  job can never build against different antikythera trees.
+
+- **One antikythera host image for every server model** (Clark,
+  12-28). Today the hull image carries the host's PCI allow-list
+  (`/etc/hull/hull.conf`: mailbox, slot ports, SR-IOV boards), the helm
+  guest its `helm.conf` and the card image its `--init-extra` lines and
+  overlay, all inside the measured image, so an image fits one server
+  model. Rather than build one image per model, the per-model
+  configuration moves out of the image into a signed record of its own,
+  still verified and measured before hull uses it; antikythera specs
+  that change first, and task 1 builds one image per kind once it lands.
+
 ## Open questions
 
 1. Clark alone approves releases today (his 2026-12-28 choice: "CI

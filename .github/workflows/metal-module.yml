@@ -51,6 +51,7 @@ on:
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/metal-module.yml"
+      - "releases/antikythera.ref"
   pull_request:
     branches: ['**']
     # Keep in step with the push list above.
@@ -66,6 +67,7 @@ on:
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/metal-module.yml"
+      - "releases/antikythera.ref"
   workflow_dispatch:
 
 permissions:
@@ -842,15 +844,20 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      # antikythera main with #362 (ak-khold --sideband vsock:PORT and
-      # --heartbeat). Move it with the overlay port's REF when either moves.
-      AK_REF: 68b7afc7608e43d8a6c90ad76fa0bfd9855aa129
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # releases/antikythera.ref pins the antikythera commit (main with
+      # #362: ak-khold --sideband vsock:PORT and --heartbeat) for this job
+      # and for image releases alike.
+      - name: Read the antikythera pin
+        run: |
+          ref="$(grep -E '^[0-9a-f]{40}$' releases/antikythera.ref)"
+          [[ "$(wc -l <<<"${ref}")" -eq 1 ]] || { echo "::error::releases/antikythera.ref holds no single commit" >&2; exit 1; }
+          echo "AK_REF=${ref}" >> "$GITHUB_ENV"
 
       - name: Checkout antikythera
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

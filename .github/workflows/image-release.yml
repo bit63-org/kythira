@@ -4,11 +4,12 @@
 name: Image release
 
 # The image release pipeline (.kiro/specs/image-release-pipeline/). This
-# first part tests the sign stage's tools (tasks 3-4) on every change to
-# them: releases/kms_sign.py against a local stand-in for AWS KMS
-# (releases/tests/fake_aws.py), releases/sb_sign.py byte for byte against
-# sbsign and through sbverify, releases/make_db_cert.py, and shellcheck on
-# the KMS provisioning script. No job here holds a credential or reaches
+# first part tests the fleet profile parser (task 2) and the sign stage's
+# tools (tasks 3-4) on every change to them: releases/kms_sign.py against
+# a local stand-in for AWS KMS (releases/tests/fake_aws.py),
+# releases/sb_sign.py byte for byte against sbsign and through sbverify,
+# releases/make_db_cert.py, and shellcheck on the KMS provisioning script
+# and releases/build-images.sh. No job here holds a credential or reaches
 # AWS; the build, sign and publish stages (tasks 6-8) add their jobs to
 # this workflow.
 
@@ -16,12 +17,14 @@ on:
   pull_request:
     paths:
       - 'releases/**'
+      - 'configs/release_defconfig'
       - 'scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh'
       - '.github/workflows/image-release.yml'
   push:
     branches: [main]
     paths:
       - 'releases/**'
+      - 'configs/release_defconfig'
       - 'scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh'
       - '.github/workflows/image-release.yml'
 
@@ -49,9 +52,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             sbsigntool systemd-boot-efi systemd-ukify shellcheck
+      - name: Fleet profiles
+        run: |
+          python3 -I releases/tests/test_fleet_profile.py -v
+          python3 -I releases/fleet_profile.py check releases/fleets/test.conf
       - name: kms_sign.py against the KMS stand-in
         run: python3 -I releases/tests/test_kms_sign.py -v
       - name: sb_sign.py and make_db_cert.py against sbsign and sbverify
         run: python3 -I releases/tests/test_sb_sign.py -v
       - name: shellcheck
-        run: shellcheck -x scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh
+        run: |
+          shellcheck -x scripts/ci-cloud-credentials/aws/provision-image-release-keys.sh \
+            releases/build-images.sh
