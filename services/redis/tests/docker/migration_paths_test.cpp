@@ -70,6 +70,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -1302,16 +1303,30 @@ BOOST_AUTO_TEST_CASE(a_worker_and_a_data_node_die_mid_job, *boost::unit_test::ti
     seed("valkey", 4000);
     cli("redis", "SAVE");
     sh("redis", "chmod 0644 /data/dump.rdb");
+    // A job starts with a catalog write. After the layer case's merge the
+    // catalog can still be electing on a node, which answers "no leader
+    // yet, retry": send it again, as a client does with any retry hint.
+    const auto start_job = [](const std::function<std::string()>& send) {
+        std::string r;
+        (void)await(
+            [&] {
+                r = send();
+                return !r.starts_with('-') || r.find("retry") == std::string::npos;
+            },
+            120s);
+        return kythira::parse_resp2_reply(r)->_text;
+    };
     // The import runs on kv1 (the file is there), the copy on kv2.
     const auto import_id =
-        kythira::parse_resp2_reply(s.call({"KYTHIRA.RDB", "IMPORT", "redis/dump.rdb", "DB", "0"}))
-            ->_text;
+        start_job([&] { return s.call({"KYTHIRA.RDB", "IMPORT", "redis/dump.rdb", "DB", "0"}); });
+    BOOST_REQUIRE_MESSAGE(import_id.starts_with("rdb-import"), "IMPORT: " << import_id);
     std::string copy_id;
     {
         resp_client kv2(s.port2());
-        copy_id = kythira::parse_resp2_reply(kv2.call({"KYTHIRA.MIGRATE", "FROM", "valkey:6379",
-                                                       "RATE", "4000", "COUNT", "200"}))
-                      ->_text;
+        copy_id = start_job([&] {
+            return kv2.call(
+                {"KYTHIRA.MIGRATE", "FROM", "valkey:6379", "RATE", "4000", "COUNT", "200"});
+        });
     }
     BOOST_REQUIRE_MESSAGE(copy_id.starts_with("copy-in"), "FROM: " << copy_id);
     std::this_thread::sleep_for(3s);
