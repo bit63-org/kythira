@@ -393,6 +393,46 @@ is one PR unless noted.
     permissions
   - _Requirements: 8.1-8.4, 9.1, 9.6_
 
+- [ ] 12a. The data and fleet layers in `ec2_node`
+  - Added December 28, 2026. Tasks 5-11 built the state machines, the
+    fleet link, signing and the volume master as libraries with
+    in-process tests, and `ec2_node` served them from in-process stores
+    (or not at all), so nothing built on them (khold volumes, metal's
+    host power through helm) could run in a deployment. This task hosts
+    them co-located (Requirement 15.6); task 16 splits the layers.
+    It needs no images, snapshots or instances, so it comes before 13.
+  - 12a-1. The data groups on the node's multi-raft host: `ec2_node`
+    with `KYTHIRA_NODE_ID` set runs the module on `kythira_node`'s Raft
+    transport (as `metal_node` does); without it, the in-process stores
+    as before. One group per kind to begin with, the kind in the local
+    group ID's top byte, so a kind can grow to many groups later without
+    renumbering: catalog (the catalog; the signing key table from
+    12a-2), account (key pairs, account settings), network (VPCs,
+    subnets, ENIs); server and volume follow in 12a-2 and 12a-3. A group
+    is one state machine of tagged parts, so a kind gains a part without
+    a new group. A member that does not lead a group forwards the
+    command to the leader's EC2 listener (HMAC under
+    `EC2_FORWARD_SECRET`, as SNS and SQS forward) and answers once its
+    own replica has applied that far; describes read the local replica,
+    which is EC2's own eventual consistency. Built under
+    `KYTHIRA_EC2_FLEET` only, so every replica of a group has the same
+    parts. In-process three-node tests: writes on a follower, reads on
+    another member, a leader stopped, a member restarted from its data
+    directory.
+  - 12a-2. The fleet layer in the daemon: the server group on the host,
+    the mutual-TLS link listener (`ec2_link_listener.hpp`) over
+    `server_group_backend`, the leader workers (`sign_pending` through a
+    PKCS#11 Ed25519 key, so Kythira's HSM or a YubiHSM signs and the key
+    never enters the process; the enrollment worker with the storage CA),
+    an admin call to register servers, and metal's helm relay
+    (`ec2_helm_relay.hpp`) on its own mutual-TLS listener.
+  - 12a-3. The volume groups: volume records and the master's committed
+    state on the host, the router's backends (hold through the master,
+    khold through its hosted controller) ticked on the leader, the
+    volume operations served instead of refused, replica status and
+    lease requests from the fleet to the volume group's leader.
+  - _Requirements: 5.1-5.7, 6.1-6.4, 9.3-9.5, 15.5, 15.6_
+
 - [ ] 13. Instances
   - `RunInstances` (placement, root from the image, `Ebs` and
     `ephemeralN` mappings, NICs), `TerminateInstances`, `StopInstances`,

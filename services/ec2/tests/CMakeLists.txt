@@ -179,6 +179,29 @@ if(KYTHIRA_EC2_FLEET)
     # lost answers converge without duplicates.
     kythira_ec2_test(ec2_network_publisher_test ec2_network_publisher_test.cpp)
     target_link_libraries(ec2_network_publisher_test PRIVATE kythira_ec2_fleet)
+
+    # Task 12a-1, Requirement 15.6: the data groups' kinds and IDs, the
+    # state machine of parts (routing, snapshots whole or refused), the
+    # services through the replicated stores, and the forward scheme.
+    kythira_ec2_test(ec2_data_groups_test ec2_data_groups_test.cpp)
+    target_link_libraries(ec2_data_groups_test PRIVATE kythira_ec2_fleet)
+endif()
+
+# Task 12a-1: the data layer as whole in-process members over
+# kythira_node's Beast Raft transport (cmd/ec2_node/ec2_module.hpp): writes
+# on each member forwarded to the groups' leaders, read back on another,
+# a leader stopped, every member restarted from its data directory, and
+# the settings a member refuses. Built where the daemon has the data layer
+# (KYTHIRA_EC2_DATA_LAYER_AVAILABLE, cmd/); add_beast_test is tests/'s
+# helper, defined before this directory, and pools the compile in heavy_tu.
+if(KYTHIRA_EC2_DATA_LAYER_AVAILABLE)
+    add_beast_test(ec2_module_test ec2_module_test.cpp)
+    target_link_libraries(ec2_module_test PRIVATE kythira_ec2_node_common kythira_test_support)
+    set_target_properties(ec2_module_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+    set_tests_properties(ec2_module_test PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "integration;ec2;ec2-module" TIMEOUT 300)
 endif()
 
 kythira_scale_test_timeouts()

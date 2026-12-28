@@ -74,7 +74,10 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_lineage_keys.hpp` | per-lineage KMS keys: the `kms_client` calls the controller makes, the lineage records (provisioning, ready, retiring, retired) kept in the volume-record group, provisioning with the tenant layer through a grant, the VolumeKey sealed to a helm by KMS, retirement with the shortest deletion window | 11 |
 | `tests/ec2_volumes_test.cpp` | the volume operations over a fake master and a fake KMS, lineage keys and grants, the record group's codec and snapshot | 11 |
 | `include/kythira/ec2/ec2_volume_backend.hpp` | the volume operations' backend over a volume group's master (`KYTHIRA_EC2_FLEET`); its test is a case of `ec2_volume_master_test` | 11 |
-| `cmd/ec2_node/` | the daemon: serves the region describes behind the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`), every other operation `UnsupportedOperation` until the data layer is hosted; `--self-test` checks the operation table | 1, 4 |
+| `include/kythira/ec2/ec2_data_groups.hpp`, `ec2_forward.hpp`, `ec2_raft.hpp` | the data groups (`KYTHIRA_EC2_FLEET`): one Raft group per kind (catalog, account, network; the kind in the top byte of the group id), the state machine holding that kind's parts with a versioned snapshot, the replicated stores the services run over, proposals forwarded to the leader with an HMAC (`EC2_FORWARD_SECRET`) and read-your-writes on the local replica | 12a |
+| `tests/ec2_data_groups_test.cpp` | group ids, which parts a command reaches, the services over the groups, snapshots, the forward codec and signature | 12a |
+| `cmd/ec2_node/` | the daemon: the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`); with `KYTHIRA_NODE_ID` set (and a `KYTHIRA_EC2_FLEET` build) it hosts the data groups on a multi-raft host (`ec2_module.hpp`) and every member serves the API, otherwise the same operations run over in-process stores; operations without a service answer `UnsupportedOperation`; `--self-test` checks the operation table | 1, 4, 12a |
+| `tests/ec2_module_test.cpp` | three in-process `ec2_node` members: writes on any member reach every member, leader loss, a full restart, page tokens across members, refused settings | 12a |
 
 ## Upgrading the authorization reference
 
@@ -106,12 +109,36 @@ fleet, volume-master and network-frame code of tasks 5, 6, 9 and 10) build
 only where the top level sets `KYTHIRA_EC2_FLEET`; Clang 18 builds (the
 clang legs and clang-tidy) leave them out with a status line.
 `kythira_ec2_fleet` is the target those parts link. The g++-14 x64 and
-g++-13 arm64 legs of ci.yml run them.
+g++-13 arm64 legs of ci.yml run them. The data groups and `ec2_node`'s
+data layer are fleet parts too: a Clang 18 `ec2_node` always runs over
+in-process stores, and refuses to start with `KYTHIRA_NODE_ID` set.
+
+## Running the data layer
+
+`ec2_node` hosts the data groups when `KYTHIRA_NODE_ID` is set. It takes
+the node settings every Kythira daemon takes (`KYTHIRA_NODE_ID`,
+`KYTHIRA_NODE_PEERS`, `KYTHIRA_NODE_RAFT_PORT`, `KYTHIRA_NODE_DATA_DIR`,
+`KYTHIRA_NODE_TLS_*`, the Raft timeouts) and:
+
+| Variable | Meaning |
+|---|---|
+| `EC2_FORWARD_SECRET` | at least 16 characters, the same on every member; signs proposals forwarded to a group's leader and derives the page-token key, so a page token from one member pages on another. Required with more than one voter. |
+| `EC2_PEER_URLS` | `id=https://host:port,...`, where each member's API listens; default each peer's host on the port `EC2_LISTEN` names |
+| `EC2_FORWARD_CA` | the CA a forward's server certificate is checked against; default the node CA |
+| `EC2_PROPOSE_TIMEOUT_MS` | how long a write waits for its commit (default 5000, at least 100) |
+
+Every member serves the whole API. Writes go to the group's leader
+(forwarded when this member does not lead) and answer once this member's
+replica has applied them; describes read the local replica, so another
+member may lag a moment, as EC2's own reads do. `/health` is unhealthy
+while a group has no leader this member knows; `/metrics` shows each
+group's leader, applied index and forwards.
 
 ## What a split into its own repository would still need
 
 Nothing beyond the other modules' list (services/README.md): the module
-includes only core public headers, and the boundary list is empty.
+includes only core public headers, and the boundary list names only the
+daemon's composition root (`cmd/ec2_node/ec2_module.hpp`).
 
 ## Tests
 

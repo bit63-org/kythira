@@ -4,17 +4,29 @@
 // ec2_node: the Amazon EC2-compatible daemon and antikythera's controller
 // (.kiro/specs/ec2-compatible-api/).
 //
-// With no argument it serves the EC2 API on one node: the full front end
-// (SigV4 through static keys, the query codec, authorization, DryRun) with
-// the region describes (DescribeRegions, DescribeAvailabilityZones,
-// DescribeInstanceTypes) answered from its settings, and every other
-// modelled operation refused with UnsupportedOperation until the data and
-// fleet layers are hosted here. Settings come from the environment
-// (ec2_node_options.hpp).
+// With no argument it serves the EC2 API: the full front end (SigV4
+// through static keys, the query codec, authorization, DryRun) with the
+// region describes (DescribeRegions, DescribeAvailabilityZones,
+// DescribeInstanceTypes) answered from its settings, the VPC, key pair and
+// EBS default operations, and every other modelled operation refused with
+// UnsupportedOperation until its task is built. Settings come from the
+// environment (ec2_node_options.hpp).
+//
+// With KYTHIRA_NODE_ID set (task 12a-1) those operations' state is the
+// data layer's Raft groups on kythira_node's transport, replicated across
+// KYTHIRA_NODE_PEERS and kept in KYTHIRA_NODE_DATA_DIR (ec2_module.hpp);
+// without it, in-process stores that a restart forgets.
 //
 // --self-test checks the generated operation table and exits.
 
 #include <kythira/ec2/model/operations.hpp>
+
+#ifdef KYTHIRA_EC2_DATA_LAYER
+#include "ec2_module.hpp"
+
+#include <raft/kythira_node_host.hpp>
+#include <raft/process_init.hpp>
+#endif
 
 #ifdef KYTHIRA_EC2_NODE_SERVE
 #include <kythira/ec2/ec2_listener.hpp>
@@ -52,12 +64,18 @@ constexpr std::string_view usage =
     "The Kythira Amazon EC2-compatible daemon (antikythera's controller). With no\n"
     "argument it serves the EC2 API on EC2_LISTEN until SIGINT or SIGTERM: the\n"
     "region describes (DescribeRegions, DescribeAvailabilityZones,\n"
-    "DescribeInstanceTypes) from its settings, every other operation refused\n"
-    "as UnsupportedOperation until the data and fleet layers are hosted.\n"
-    "Settings come from the environment: EC2_LISTEN, EC2_TLS_CERT, EC2_TLS_KEY,\n"
-    "EC2_ALLOW_PLAINTEXT, EC2_STATIC_KEYS_FILE (required), EC2_REGION,\n"
-    "EC2_PARTITION, EC2_ENDPOINT, EC2_ZONES, EC2_INSTANCE_TYPES_FILE,\n"
+    "DescribeInstanceTypes) from its settings, VPCs, key pairs and EBS\n"
+    "defaults, every other operation refused as UnsupportedOperation until it\n"
+    "is built. Settings come from the environment: EC2_LISTEN, EC2_TLS_CERT,\n"
+    "EC2_TLS_KEY, EC2_ALLOW_PLAINTEXT, EC2_STATIC_KEYS_FILE (required),\n"
+    "EC2_REGION, EC2_PARTITION, EC2_ENDPOINT, EC2_ZONES, EC2_INSTANCE_TYPES_FILE,\n"
     "EC2_MAX_BODY_BYTES (services/ec2/include/kythira/ec2/ec2_node_options.hpp).\n"
+    "\n"
+    "With KYTHIRA_NODE_ID set the state is the data layer's, replicated over\n"
+    "Raft across KYTHIRA_NODE_PEERS and kept in KYTHIRA_NODE_DATA_DIR, with the\n"
+    "other KYTHIRA_NODE_* settings and EC2_FORWARD_SECRET, EC2_PEER_URLS,\n"
+    "EC2_FORWARD_CA, EC2_PROPOSE_TIMEOUT_MS (cmd/ec2_node/ec2_module.hpp);\n"
+    "without it, in-process state a restart forgets.\n"
     "\n"
     "  --help       print this text\n"
     "  --self-test  check the generated operation table, then exit\n";
@@ -203,6 +221,64 @@ auto serve() -> int {
 
 #endif
 
+#ifdef KYTHIRA_EC2_DATA_LAYER
+
+auto process_env(std::string_view name) -> std::optional<std::string> {
+    const char* v = std::getenv(std::string(name).c_str());  // NOLINT(concurrency-mt-unsafe)
+    return v == nullptr ? std::nullopt : std::optional<std::string>(v);
+}
+
+/// The data layer: the module on kythira_node's transport and host, in a
+/// stand-alone group space.
+auto serve_data() -> int {
+    namespace sn = kythira::service_node;
+    using host_type = sn::kythira_node_host;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    (void)std::signal(SIGPIPE, SIG_IGN);  // NOLINT(cppcoreguidelines-pro-type-cstyle-cast)
+
+    auto parsed = sn::node_config_from_env(process_env);
+    if (const auto* refused = std::get_if<std::string>(&parsed)) {
+        std::cerr << "ec2_node: " << *refused << std::endl;
+        return 2;
+    }
+    const auto config = std::get<sn::node_config>(parsed);
+    int status = 0;
+    try {
+        sn::kythira_node_stack stack(config);
+        host_type host(config, sn::kythira_node_stack::parse_id(config.node_id), stack.client(),
+                       stack.server());
+        sn::module_plan<host_type> plan;
+        plan.modules.push_back(std::make_unique<kythira::ec2_node::ec2_module<host_type>>());
+        plan.spaces.push_back(sn::group_space::standalone(sn::module_numbers::ec2));
+        sn::node_runner<host_type> runner(
+            std::move(plan), config, [](bool error, std::string_view line) {
+                std::cerr << "ec2_node: " << (error ? "error: " : "") << line << std::endl;
+            });
+        try {
+            runner.start(host, process_env);
+            int sig = 0;
+            (void)sigwait(&set, &sig);
+        } catch (const std::invalid_argument& ex) {
+            std::cerr << "ec2_node: " << ex.what() << std::endl;
+            status = 2;
+        } catch (const std::exception& ex) {
+            std::cerr << "ec2_node: " << ex.what() << std::endl;
+            status = 1;
+        }
+        runner.stop([&stack] { stack.shutdown(); });
+    } catch (const std::exception& ex) {
+        std::cerr << "ec2_node: " << ex.what() << std::endl;
+        return 1;
+    }
+    return status;
+}
+
+#endif
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -210,8 +286,22 @@ auto main(int argc, char** argv) -> int {
     if (argc == 2 && arg == "--self-test") {
         return self_test();
     }
+#ifdef KYTHIRA_EC2_DATA_LAYER
+    if (argc == 1 && std::getenv("KYTHIRA_NODE_ID") != nullptr) {  // NOLINT(concurrency-mt-unsafe)
+        const kythira::process_init process_init(argv[0]);
+        return serve_data();
+    }
+#endif
 #ifdef KYTHIRA_EC2_NODE_SERVE
     if (argc == 1) {
+#ifndef KYTHIRA_EC2_DATA_LAYER
+        if (std::getenv("KYTHIRA_NODE_ID") != nullptr) {  // NOLINT(concurrency-mt-unsafe)
+            std::cerr << "ec2_node: KYTHIRA_NODE_ID is set, but this build has no data layer (it "
+                         "needs the fleet toolchain, a future backend and the Beast transport)"
+                      << std::endl;
+            return 2;
+        }
+#endif
         return serve();
     }
 #endif
