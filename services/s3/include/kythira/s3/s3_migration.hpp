@@ -14,6 +14,8 @@
 ///
 /// - `GET placement`: the catalog's map, `{"epoch":1,"rule":"pool",
 ///   "nodes":[{"id":"b1","group":"r1","weight":1}],"copies":3,
+///   (a node on a metal host also shows `host_id`, `domain` and
+///   `cordoned`, task 24, and keeps them across a `POST placement`)
 ///   "write_quorum":2,"moving":true,"previous":{...},"set_ms":...}`.
 /// - `POST placement` `{"rule":"pool","pool":"b1@r1,b2@r2,b3@r3",
 ///   "copies":3,"write_quorum":2}` or `{"rule":"co_located"}`, with an
@@ -50,6 +52,7 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -166,8 +169,18 @@ namespace migration_detail {
     if (m.rule == placement_rule::rendezvous) {
         boost::json::array nodes;
         for (const auto& n : m.nodes) {
-            nodes.push_back(
-                boost::json::object{{"id", n.id}, {"group", n.group}, {"weight", n.weight}});
+            boost::json::object node{{"id", n.id}, {"group", n.group}, {"weight", n.weight}};
+            // Metal's facts (task 24), shown only where a node has them.
+            if (n.host_id != 0) {
+                node["host_id"] = n.host_id;
+            }
+            if (!n.domain.empty()) {
+                node["domain"] = n.domain;
+            }
+            if (n.cordoned) {
+                node["cordoned"] = true;
+            }
+            nodes.push_back(std::move(node));
         }
         o["nodes"] = std::move(nodes);
         o["copies"] = m.copies;
@@ -401,6 +414,18 @@ private:
             }
         }
         const auto st = _meta.placement();
+        // A pool node the current map already has keeps what metal told
+        // the host link of it (host, power domain, cordon; task 24): the
+        // pool syntax names only ids, groups and weights. Its group is the
+        // operator's.
+        for (auto& n : r->map.nodes) {
+            const auto it = std::ranges::find(st.current.nodes, n.id, &blob_node::id);
+            if (it != st.current.nodes.end()) {
+                n.host_id = it->host_id;
+                n.domain = it->domain;
+                n.cordoned = it->cordoned;
+            }
+        }
         index_command c;
         c.op = index_command::kind::set_placement;
         c.document = codec::encode_placement_map(r->map);

@@ -280,6 +280,15 @@ struct index_command {
         /// (`s3_placement_mover.hpp` proposes it once every chunk is on
         /// its new nodes).
         finish_placement_move = 20,
+        /// Cordon blob node `key` (task 24, Requirement 19.4) in the
+        /// current map, and in the old one while a move is under way, in
+        /// place: no epoch change and no move, so it applies at once, even
+        /// during a move. The node takes no new chunks and keeps serving
+        /// the copies it holds. `change_seq` is the current epoch, compared.
+        /// Lifting a cordon is a new map (`set_placement`), so that chunks
+        /// written elsewhere meanwhile are read through the old map until
+        /// the move puts them back.
+        cordon_blob_node = 21,
     };
 
     kind op = kind::put_object;
@@ -470,7 +479,7 @@ inline void write_opt_u64(detail::writer& w, const std::optional<std::uint64_t>&
     r.expect_format(command_format, "command");
     index_command c;
     const auto op = r.u8();
-    if (op < 1 || op > 20) {
+    if (op < 1 || op > 21) {
         throw index_format_error("s3 index: unknown command");
     }
     c.op = static_cast<index_command::kind>(op);
@@ -1277,6 +1286,8 @@ private:
                 return set_placement(t, c);
             case k::finish_placement_move:
                 return finish_placement_move(t, c);
+            case k::cordon_blob_node:
+                return cordon_blob_node(t, c);
         }
         return fail(400, "InvalidRequest", "Unknown index command");
     }
@@ -1335,6 +1346,23 @@ private:
             return index_result{};
         }
         st.previous.reset();
+        t.put(std::string(keys::placement), codec::encode_placement(st));
+        return index_result{};
+    }
+
+    auto cordon_blob_node(txn& t, const index_command& c) -> index_result {
+        auto st = placement_in(t);
+        if (c.change_seq != st.current.epoch) {
+            return placement_conflict("The placement map changed: epoch " +
+                                      std::to_string(st.current.epoch) + " is current.");
+        }
+        bool found = set_cordon(st.current, c.key, true);
+        if (st.previous) {
+            found = set_cordon(*st.previous, c.key, true) || found;
+        }
+        if (!found) {
+            return fail(400, "InvalidRequest", "No blob node " + c.key + " in the placement map.");
+        }
         t.put(std::string(keys::placement), codec::encode_placement(st));
         return index_result{};
     }

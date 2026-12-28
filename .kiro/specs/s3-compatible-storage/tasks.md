@@ -815,6 +815,27 @@ builds it to that design). Each task is one PR unless noted.
   - Migration tests bare metal ↔ service VM (with metal-host-lifecycle
     task 20)
   - _Requirements: 19.1-19.5_
+  - [x] 24a. The placement and the link, in the library. Blob nodes in the
+    map carry `host_id`, `domain` (metal's power domain) and `cordoned`;
+    `validate` refuses two nodes on one host; copies spread across
+    domains before groups; a cordoned node takes no new chunks (writes,
+    read repairs and sweeper repairs go to the next node in the ranking)
+    and keeps and serves what it holds (`chunk_placement::keep`, never
+    released), unless that would leave fewer accepting nodes than the
+    write quorum. `cordon_blob_node` (index command 21) cordons in place,
+    during a move too; lifting a cordon is a new map. The map codec writes
+    format 2 only when a node has the new fields. `POST placement` keeps
+    them for nodes the current map has. `s3_host_link.hpp` is S3's half
+    of metal's link (join on a reported host, in service as a new map,
+    cordon, drain by the move, refused below the copy count, forced
+    drains, `lost`/`retired`, absence), on the metadata leader;
+    `s3_host_link_test` covers it on real chunk stores, including a host
+    moved to a service VM and back with every object readable.
+  - [ ] 24b. Serving it: blob nodes answer their host on the internal
+    listener; the metadata leader serves metal's
+    `POST /kythira-metal/v1/host`; a container run drains a blob node
+    through it under load (Docker and rootless Podman), which metal task
+    20b then runs with real hosts
 
 ### Phase 5: operations added to S3 after the spec
 
