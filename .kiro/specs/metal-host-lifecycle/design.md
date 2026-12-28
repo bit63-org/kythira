@@ -940,8 +940,24 @@ revoked, booted to wipe, and `retired` with its report. QEMU's NVMe has
 no Sanitize, so that drive is listed for destruction; the TPM is
 cleared. Its first run found that the image could not read the
 SecureBoot variable (task 7b-1 now mounts efivarfs). User networking
-stands in for the design's bridge and dnsmasq, which task 15 still owes,
-with a diskless host and the storage `vm_host` with service VMs.
+stands in for the design's bridge and dnsmasq there.
+
+As built (task 15b), `tests/tools/network_boot_check.py` boots on the
+design's network instead. As root it makes a network namespace of its
+own holding a bridge, one tap per machine, and a router namespace (joined
+by a veth) whose dnsmasq gives addresses and nothing else. The boot node
+is `metal_node` with `KYTHIRA_METAL_DNSMASQ` on the bridge: its child
+offers no address, only proxyDHCP and the iPXE binary over TFTP
+(Requirements 4.1, 4.2). A storage `khold` host and a diskless `vm_host`
+with an Intel IOMMU and no drive boot there at once and go from discovery
+to retirement; the diskless one joins and drains EC2 (16.6) and its wipe
+clears the TPM only. Two things the run showed: a `vm_host`'s self-checks
+need the IOMMU on, so `metal.config` now sets
+`CONFIG_INTEL_IOMMU_DEFAULT_ON` (AMD's IOMMU is on by default already);
+and dnsmasq run as root drops to its own user before it serves TFTP, so
+the directories above `<data>/tftp` must let that user through. The
+storage `vm_host` with service VMs (task 15c) waits for hull task 12, the
+helm driver (task 16) and khold's evacuate.
 
 ### Reprovisioning and role changes
 

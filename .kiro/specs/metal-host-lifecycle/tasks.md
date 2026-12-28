@@ -550,10 +550,25 @@ is one PR unless noted.
     retired, a `manual` host whose operator the harness plays. Still
     open in 15: the network-namespace bridge with dnsmasq, a diskless
     host, and the storage `vm_host` with service VMs
-  - A storage `vm_host` with khold and S3 service VMs (nested, emulated
-    NVMe, `swtpm`): both enroll and join, survive a host reboot with no
-    controller, drain, change layout and retire; `linux` khold to a
-    khold service VM and back with no acknowledged write lost
+  - [x] 15b. The boot network and a diskless host
+    (`tests/tools/network_boot_check.py`, Metal Module job `network`):
+    a bridge in the harness's own network namespace, a router namespace
+    whose dnsmasq gives addresses, and the boot node's dnsmasq child
+    answering proxyDHCP and TFTP only. A storage `khold` host and a
+    diskless `vm_host` (Intel IOMMU, no drive) netboot through it at once
+    and go from discovery to retirement, the diskless host joined to and
+    drained from EC2 and wiped of its TPM only. The metal kernel now
+    turns the Intel IOMMU on by default, since a `vm_host`'s checks need
+    IOMMU groups
+  - [ ] 15c. A storage `vm_host` with khold and S3 service VMs (nested,
+    emulated NVMe, `swtpm`): both enroll and join, survive a host reboot
+    with no controller, drain, change layout and retire; `linux` khold to
+    a khold service VM and back with no acknowledged write lost. Blocked:
+    hull starting the service VMs is AntiKythera hull task 12 (unbuilt),
+    a `vm_host` boots through the helm driver (task 16), and the
+    no-lost-writes move needs khold's evacuate (as task 20b). The S3
+    service VM's own boot and enrollment on its host's TPM is covered by
+    task 7c-2's check
   - _Requirements: 16.4, 16.6_
 
 - [ ] 16. Helm driver and antikythera hosts
