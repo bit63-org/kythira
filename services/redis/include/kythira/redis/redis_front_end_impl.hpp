@@ -5889,6 +5889,10 @@ auto redis_front_end<Host, Logger, Metrics>::handle_catalog(session& s, const re
         const auto st = cat.read(_config._catalog_max_age);
         out << "version:" << (st ? st->_version : 0) << "\r\n";
         out << "settings:" << (st ? st->list(redis_catalog::section::setting).size() : 0) << "\r\n";
+        if (const auto age = cat.cache_age()) {
+            out << "cache-age-ms:" << age->first.count() << "\r\n"
+                << "cache-leader:" << (age->second.empty() ? "-" : age->second) << "\r\n";
+        }
         return s._writer.bulk(out.str());
     }
     if (sub == "VERSION" && cmd._argv.size() == 2) {
