@@ -46,6 +46,9 @@ kythira_khold_test(khold_block_store_test khold_block_store_test.cpp)
 kythira_khold_test(khold_block_store_crash_test khold_block_store_crash_test.cpp)
 set_tests_properties(khold_block_store_crash_test PROPERTIES TIMEOUT 600)
 kythira_khold_test(khold_block_store_fuzz_test khold_block_store_fuzz_test.cpp)
+# Task 27c: the block store's changed-chunk bitmap and copy-on-write cut
+# views, with a crash at every step of a cut workload.
+kythira_khold_test(khold_block_store_cut_test khold_block_store_cut_test.cpp)
 
 # Task 7, Requirements 1.2, 3.1 to 3.6, 5.1, 6.1, 7.2, 8.1 to 8.4 and 12.1:
 # the stripe group's command codec, geometry, admission, QoS share,

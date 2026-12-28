@@ -81,6 +81,13 @@
 // reading one block's data is a *bad block*: read() reports it with the
 // CRC mismatches, and the leader repairs it from a peer (repair()).
 //
+// **Snapshot tracking** (task 27c; design "Phase 2: snapshots"). Once
+// the stripe group turns it on, the store also keeps a `changes` bitmap
+// of the column chunks changed since the last cut, and for each open cut
+// a copy-on-write side copy of the chunks the cut still has to upload,
+// so a cut reads as it stood while later writes go on (see
+// snapshot_format and "Snapshot tracking" below).
+//
 // Not thread-safe: the stripe group serializes calls.
 
 #include <kythira/khold/file_layer.hpp>
@@ -90,6 +97,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -398,6 +406,205 @@ inline auto remove_range(std::vector<BlockRange>& ranges, BlockRange r) -> void 
 
 }  // namespace block_store_format
 
+// ── Snapshot tracking files (task 27c, design "Phase 2: snapshots") ─────────
+//
+// Beside `data` and `meta`, once the stripe group turns tracking on:
+//
+//   changes   one bit per column chunk, set before a write, a zero or a
+//             lost record first changes the chunk since the last cut
+//             (durable before the change itself is made):
+//     [0, 64)       magic u64 "KHCHANGE" | version u16 = 1 |
+//                   chunk_shift u8 (log2 of the chunk's blocks) | 0 u8 |
+//                   0 u32 | chunk_count u64 | 0 [32] | crc32c u32 at 60
+//     [4096, ...)   the bitmap, bit c % 8 of byte c / 8
+//   cut<slot>/  an open cut (slot 0 to max_open_cuts - 1):
+//     state         written last, once, durable before the cut is used:
+//       [0, 64)     magic u64 "KHCUTSTA" | version u16 = 1 | kind u8 |
+//                   0 u8 | 0 u32 | cut_id u64 | index u64 |
+//                   chunk_count u64 | 0 [20] | crc32c u32 at 60 over the
+//                   header's first 60 bytes and the bitmap
+//       [64, ...)   the pending bitmap: the chunks the cut must upload
+//     preserved     bitmap of the pending chunks copied aside
+//     frozen.data   the copies, at the same offsets as `data` and `meta`
+//     frozen.meta   (sparse: only preserved chunks hold anything)
+//
+// A cut directory missing a file, or with a state that does not decode,
+// is one begin_cut() never finished or end_cut() was removing: open()
+// removes it.
+namespace snapshot_format {
+
+inline constexpr std::uint64_t changes_magic = 0x4547'4E41'4843'484B;  // "KHCHANGE"
+inline constexpr std::uint64_t cut_magic = 0x4154'5354'5543'484B;      // "KHCUTSTA"
+inline constexpr std::uint16_t version = 1;
+inline constexpr std::size_t header_size = 64;
+inline constexpr std::size_t crc_at = 60;
+inline constexpr std::uint64_t changes_bitmap_offset = 4096;
+inline constexpr std::size_t max_open_cuts = 4;
+inline constexpr std::uint8_t max_chunk_shift = 22 - 9;  // 4 MiB of 512-byte blocks
+inline constexpr std::uint8_t kind_snapshot = 1;
+inline constexpr std::uint8_t kind_clone = 2;
+
+[[nodiscard]] inline auto bitmap_bytes(std::uint64_t chunks) noexcept -> std::size_t {
+    return static_cast<std::size_t>((chunks + 7) / 8);
+}
+[[nodiscard]] inline auto bit(std::span<const std::uint8_t> map, std::uint64_t c) noexcept -> bool {
+    return (map[c / 8] & (1U << (c % 8))) != 0;
+}
+inline auto set_bit(std::span<std::uint8_t> map, std::uint64_t c) noexcept -> void {
+    map[c / 8] = static_cast<std::uint8_t>(map[c / 8] | (1U << (c % 8)));
+}
+// Chunks of `capacity` blocks in chunks of 2^shift blocks.
+[[nodiscard]] constexpr auto chunk_count(std::uint64_t capacity, std::uint8_t shift) noexcept
+    -> std::uint64_t {
+    return (capacity + (std::uint64_t{1} << shift) - 1) >> shift;
+}
+// Whether any bit past `chunks` is set (they must not be).
+[[nodiscard]] inline auto stray_bits(std::span<const std::uint8_t> map,
+                                     std::uint64_t chunks) noexcept -> bool {
+    return chunks % 8 != 0 && !map.empty() && (map.back() >> (chunks % 8)) != 0;
+}
+
+inline auto put_crc(std::span<std::byte> header, std::uint32_t crc) noexcept -> void {
+    for (std::size_t i = 0; i < 4; ++i) {
+        header[crc_at + i] = static_cast<std::byte>((crc >> (8U * i)) & 0xFFU);
+    }
+}
+[[nodiscard]] inline auto get_crc(std::span<const std::byte> header) noexcept -> std::uint32_t {
+    std::uint32_t crc = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        crc |= std::to_integer<std::uint32_t>(header[crc_at + i]) << (8U * i);
+    }
+    return crc;
+}
+[[nodiscard]] inline auto all_zero(std::span<const std::byte> b) noexcept -> bool {
+    return std::ranges::all_of(b, [](std::byte x) { return x == std::byte{0}; });
+}
+
+[[nodiscard]] inline auto encode_changes_header(std::uint8_t chunk_shift, std::uint64_t chunks)
+    -> std::array<std::byte, header_size> {
+    std::array<std::byte, header_size> h{};
+    std::vector<std::byte> buf;
+    ak::wire::Writer w{buf};
+    w.le64(changes_magic);
+    w.le16(version);
+    w.u8(chunk_shift);
+    w.u8(0);
+    w.le32(0);
+    w.le64(chunks);
+    std::memcpy(h.data(), buf.data(), buf.size());
+    put_crc(h, ak::crc32c::of(std::span{h}.first(crc_at)));
+    return h;
+}
+
+// The chunk shift, if the header is valid for a store of `capacity`
+// blocks. Strict: every reserved byte zero.
+[[nodiscard]] inline auto decode_changes_header(std::span<const std::byte> h,
+                                                std::uint64_t capacity)
+    -> std::optional<std::uint8_t> {
+    if (h.size() != header_size || ak::crc32c::of(h.first(crc_at)) != get_crc(h)) {
+        return std::nullopt;
+    }
+    ak::wire::Reader r{h.first(crc_at)};
+    const auto m = r.le64();
+    const auto v = r.le16();
+    const auto shift = r.u8();
+    const auto z0 = r.u8();
+    const auto z1 = r.le32();
+    const auto n = r.le64();
+    if (!m || !v || !shift || !z0 || !z1 || !n || *m != changes_magic || *v != version ||
+        *z0 != 0 || *z1 != 0 || *shift > max_chunk_shift || *n != chunk_count(capacity, *shift) ||
+        !all_zero(r.rest())) {
+        return std::nullopt;
+    }
+    return *shift;
+}
+
+// A state file's CRC: over its header's first 60 bytes and its bitmap.
+[[nodiscard]] inline auto state_crc(std::span<const std::byte> s) noexcept -> std::uint32_t {
+    namespace c = ak::crc32c;
+    return c::finish(c::extend(c::extend(c::init, s.first(crc_at)), s.subspan(header_size)));
+}
+
+// A cut's state file: its header, then its pending bitmap.
+[[nodiscard]] inline auto encode_cut_state(std::uint8_t kind, std::uint64_t cut_id,
+                                           std::uint64_t index,
+                                           std::span<const std::uint8_t> pending,
+                                           std::uint64_t chunks) -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    ak::wire::Writer w{out};
+    w.le64(cut_magic);
+    w.le16(version);
+    w.u8(kind);
+    w.u8(0);
+    w.le32(0);
+    w.le64(cut_id);
+    w.le64(index);
+    w.le64(chunks);
+    out.resize(header_size);
+    const auto bits = std::as_bytes(pending);
+    out.insert(out.end(), bits.begin(), bits.end());
+    put_crc(out, state_crc(out));
+    return out;
+}
+
+struct CutState {
+    std::uint8_t kind{0};
+    std::uint64_t cut_id{0};
+    std::uint64_t index{0};
+    std::vector<std::uint8_t> pending;
+};
+
+// Strict, for a store with `chunks` chunks.
+[[nodiscard]] inline auto decode_cut_state(std::span<const std::byte> s, std::uint64_t chunks)
+    -> std::optional<CutState> {
+    if (s.size() != header_size + bitmap_bytes(chunks)) {
+        return std::nullopt;
+    }
+    if (state_crc(s) != get_crc(s)) {
+        return std::nullopt;
+    }
+    ak::wire::Reader r{s.first(crc_at)};
+    const auto m = r.le64();
+    const auto v = r.le16();
+    const auto kind = r.u8();
+    const auto z0 = r.u8();
+    const auto z1 = r.le32();
+    const auto id = r.le64();
+    const auto index = r.le64();
+    const auto n = r.le64();
+    if (!m || !v || !kind || !z0 || !z1 || !id || !index || !n || *m != cut_magic ||
+        *v != version || (*kind != kind_snapshot && *kind != kind_clone) || *z0 != 0 || *z1 != 0 ||
+        *id == 0 || *n != chunks || !all_zero(r.rest())) {
+        return std::nullopt;
+    }
+    CutState out{*kind, *id, *index, {}};
+    const auto bits = s.subspan(header_size);
+    out.pending.resize(bits.size());
+    std::memcpy(out.pending.data(), bits.data(), bits.size());
+    if (stray_bits(out.pending, chunks)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+}  // namespace snapshot_format
+
+// The kinds of cut (design "The cut"): a snapshot cut uploads the chunks
+// changed since the last one; a clone cut keeps every written chunk for
+// a clone to hydrate from.
+enum class CutKind : std::uint8_t {
+    snapshot = snapshot_format::kind_snapshot,
+    clone = snapshot_format::kind_clone,
+};
+
+// An open cut as the store knows it.
+struct CutInfo {
+    std::uint64_t cut_id{0};
+    std::uint64_t index{0};  // the log index of its `cut` entry
+    CutKind kind{CutKind::snapshot};
+    friend constexpr auto operator==(const CutInfo&, const CutInfo&) -> bool = default;
+};
+
 class BlockStore {
 public:
     // What read() found: the blocks it could not vouch for, by LBA (an EIO
@@ -471,6 +678,9 @@ public:
         if (auto r = store->count_written(); !r) {
             return std::unexpected(r.error());
         }
+        if (auto r = store->load_tracking(); !r) {
+            return std::unexpected(r.error());
+        }
         return store;
     }
 
@@ -501,7 +711,9 @@ public:
     }
     [[nodiscard]] auto failed() const noexcept -> bool { return _failed_errno != 0; }
     // Whether sync() has anything to make durable.
-    [[nodiscard]] auto needs_sync() const noexcept -> bool { return _dirty || _header_dirty; }
+    [[nodiscard]] auto needs_sync() const noexcept -> bool {
+        return _dirty || _header_dirty || _changes_dirty;
+    }
     // The errno of the failure; 0 while the store is healthy.
     [[nodiscard]] auto failure() const noexcept -> int { return _failed_errno; }
     // Blocks holding written data (allocated bytes = this * block size).
@@ -514,7 +726,23 @@ public:
         if (!d || !m) {
             return std::unexpected(StoreError::failed);
         }
-        return *d + *m;
+        auto total = *d + *m;
+        std::vector<const File*> more;
+        if (_changes) {
+            more.push_back(_changes.get());
+        }
+        for (const auto& c : _cuts) {
+            more.insert(more.end(),
+                        {c.preserved_file.get(), c.frozen_data.get(), c.frozen_meta.get()});
+        }
+        for (const auto* f : more) {
+            auto b = f->allocated_bytes();
+            if (!b) {
+                return std::unexpected(StoreError::failed);
+            }
+            total += *b;
+        }
+        return total;
     }
 
     // Records a failure the store did not see itself (the Raft log's
@@ -566,32 +794,7 @@ public:
     [[nodiscard]] auto write(std::uint64_t lba, std::span<const std::byte> data,
                              std::span<const std::uint32_t> crcs)
         -> std::expected<void, StoreError> {
-        if (auto r = check_payload(lba, data, crcs); !r) {
-            return r;
-        }
-        const auto blocks = crcs.size();
-        auto entries = read_entries(lba, blocks);
-        if (!entries) {
-            return std::unexpected(entries.error());
-        }
-        std::uint64_t fresh = 0;
-        std::vector<std::byte> raw(blocks * block_store_format::entry_size);
-        for (std::size_t i = 0; i < blocks; ++i) {
-            fresh += ((*entries)[i].flags & block_store_format::flag_written) != 0 ? 0 : 1;
-            block_store_format::store_entry(
-                std::span{raw}.subspan(i * block_store_format::entry_size,
-                                       block_store_format::entry_size),
-                {crcs[i], block_store_format::flag_written});
-        }
-        if (auto r = _data->pwrite(lba * block_size(), data); !r) {
-            return fail(r.error());
-        }
-        if (auto r = _meta->pwrite(entry_offset(lba), raw); !r) {
-            return fail(r.error());
-        }
-        _written_blocks += fresh;
-        _dirty = true;
-        return {};
+        return store_blocks(lba, data, crcs, true);
     }
 
     // Fills the blocks of [lba, ...) that were never written (or were
@@ -607,10 +810,24 @@ public:
         if (!entries) {
             return std::unexpected(entries.error());
         }
+        const auto fills = [&](std::size_t i) { return (*entries)[i].flags == 0; };
+        std::optional<std::size_t> lo;
+        std::size_t hi = 0;
+        for (std::size_t i = 0; i < crcs.size(); ++i) {
+            if (fills(i)) {
+                lo = lo.value_or(i);
+                hi = i;
+            }
+        }
+        if (lo) {
+            if (auto r = before_change(lba + *lo, hi - *lo + 1, true, false); !r) {
+                return std::unexpected(r.error());
+            }
+        }
         std::uint64_t filled = 0;
         std::array<std::byte, block_store_format::entry_size> raw{};
         for (std::size_t i = 0; i < crcs.size(); ++i) {
-            if ((*entries)[i].flags != 0) {
+            if (!fills(i)) {
                 continue;
             }
             const auto b = lba + i;
@@ -638,8 +855,8 @@ public:
         if (auto r = usable(lba, blocks); !r) {
             return r;
         }
-        // In chunks, so a large range never holds its entries in memory.
-        static constexpr std::uint64_t chunk_blocks = std::uint64_t{1} << 16U;
+        // In pieces, so a large range never holds its entries in memory.
+        static constexpr std::uint64_t piece_blocks = std::uint64_t{1} << 16U;
         for (std::uint64_t at = lba; at < lba + blocks;) {
             // Skip what holds no entry at all: nothing to clear or free.
             auto next = _meta->next_data(entry_offset(at));
@@ -651,7 +868,7 @@ public:
             }
             const auto from = std::max(
                 at, (**next - block_store_format::entries_offset) / block_store_format::entry_size);
-            const auto n = std::min(chunk_blocks, lba + blocks - from);
+            const auto n = std::min(piece_blocks, lba + blocks - from);
             auto entries = read_entries(from, n);
             if (!entries) {
                 return std::unexpected(entries.error());
@@ -660,8 +877,17 @@ public:
             for (const auto& e : *entries) {
                 gone += (e.flags & block_store_format::flag_written) != 0 ? 1 : 0;
             }
-            if (std::ranges::any_of(*entries,
-                                    [](const auto& e) { return e.flags != 0 || e.crc != 0; })) {
+            const auto held = [](const auto& e) { return e.flags != 0 || e.crc != 0; };
+            const auto first = std::ranges::find_if(*entries, held);
+            if (first != entries->end()) {
+                // Only the chunks this clears change (a DISCARD of what
+                // was never written changes nothing).
+                const auto last = std::find_if(entries->rbegin(), entries->rend(), held);
+                const auto lo = from + static_cast<std::uint64_t>(first - entries->begin());
+                const auto hi = from + n - 1 - static_cast<std::uint64_t>(last - entries->rbegin());
+                if (auto r = before_change(lo, hi - lo + 1, false, true); !r) {
+                    return r;
+                }
                 if (auto r = _meta->punch(entry_offset(from), n * block_store_format::entry_size);
                     !r) {
                     return fail(r.error());
@@ -682,52 +908,7 @@ public:
     // not to be served. A never-written block reads as zeros with CRC 0.
     [[nodiscard]] auto read(std::uint64_t lba, std::span<std::byte> out,
                             std::span<std::uint32_t> crcs) -> std::expected<BadBlocks, StoreError> {
-        const auto bs = block_size();
-        if (out.size() % bs != 0 || crcs.size() != out.size() / bs) {
-            return std::unexpected(StoreError::bad_request);
-        }
-        const auto blocks = crcs.size();
-        if (auto r = usable(lba, blocks); !r) {
-            return std::unexpected(r.error());
-        }
-        auto entries = read_entries(lba, blocks);
-        if (!entries) {
-            return std::unexpected(entries.error());
-        }
-        BadBlocks bad;
-        // One read for the whole range; on a media error, block by block,
-        // so only the blocks that fail are bad.
-        auto whole = _data->pread(lba * bs, out);
-        if (!whole && !media_error(whole.error())) {
-            return fail(whole.error());
-        }
-        for (std::size_t i = 0; i < blocks; ++i) {
-            const auto e = (*entries)[i];
-            auto block = out.subspan(i * bs, bs);
-            crcs[i] = 0;
-            if (e.flags == 0 && e.crc == 0) {
-                std::ranges::fill(block, std::byte{0});
-                continue;
-            }
-            crcs[i] = e.crc;
-            if (e.flags != block_store_format::flag_written) {
-                bad.push_back(lba + i);
-                continue;
-            }
-            if (!whole) {
-                if (auto r = _data->pread((lba + i) * bs, block); !r) {
-                    if (!media_error(r.error())) {
-                        return fail(r.error());
-                    }
-                    bad.push_back(lba + i);
-                    continue;
-                }
-            }
-            if (ak::crc32c::of(block) != e.crc) {
-                bad.push_back(lba + i);
-            }
-        }
-        return bad;
+        return read_from(*_data, *_meta, lba, out, crcs);
     }
 
     // Records blocks as lost (command_flags::lost): their bytes are freed
@@ -741,6 +922,9 @@ public:
         auto entries = read_entries(lba, blocks);
         if (!entries) {
             return std::unexpected(entries.error());
+        }
+        if (auto r = before_change(lba, blocks, false, true); !r) {
+            return r;
         }
         std::array<std::byte, block_store_format::entry_size> raw{};
         block_store_format::store_entry(raw, {0, block_store_format::flag_lost});
@@ -787,7 +971,7 @@ public:
     [[nodiscard]] auto repair(std::uint64_t lba, std::span<const std::byte> block,
                               std::uint32_t crc) -> std::expected<void, StoreError> {
         const std::array<std::uint32_t, 1> crcs{crc};
-        if (auto r = write(lba, block, crcs); !r) {
+        if (auto r = store_blocks(lba, block, crcs, false); !r) {
             return r;
         }
         return sync();
@@ -799,6 +983,12 @@ public:
     [[nodiscard]] auto sync() -> std::expected<void, StoreError> {
         if (failed()) {
             return std::unexpected(StoreError::failed);
+        }
+        if (_changes_dirty) {
+            if (auto r = _changes->sync(); !r) {
+                return fail(r.error());
+            }
+            _changes_dirty = false;
         }
         if (_header_dirty) {
             if (auto r = write_header(); !r) {
@@ -954,9 +1144,304 @@ public:
         return std::optional<std::uint64_t>{};
     }
 
+    // ── Snapshot tracking (task 27c; design "Phase 2: snapshots") ──────────
+    //
+    // Once enable_changes() has been called, the store keeps a bitmap of
+    // the column chunks changed since the last cut, and copies a chunk
+    // aside before the first change after a cut that still has to upload
+    // it, so the cut can be read as it stood for as long as it is open.
+    //
+    // Both are durable before the change they guard is made: the changes
+    // bit before the first write, zero or lost record in its chunk since
+    // the last cut, and a cut's copy (data, entries, then its preserved
+    // bit) before the change that would overwrite it. So a durable change
+    // always implies a durable bit and a durable copy, whatever a crash
+    // keeps. Each costs one or three fsyncs on the first change to a chunk
+    // in a cut interval, not on every write.
+    //
+    // What counts as after a cut is the log's order, not the call's: the
+    // stripe group stores payloads at append, so it sets the entry index
+    // before each command (set_entry_index), and only a change for an
+    // entry past a cut's index copies the chunk aside for that cut.
+    // hydrate() always copies (it has no entry), and is no change for
+    // `changes`: it fills what the source already held. repair() neither
+    // copies nor marks: it puts back the committed content (a chunk no
+    // later entry changed holds that content already as of the cut).
+
+    // Turns tracking on with column chunks of `chunk_blocks` blocks (a
+    // power of two, at most max_chunk_shift). A volume with no base (made
+    // empty) starts with every chunk changed, so its first cut uploads
+    // everything; one made from a snapshot or a clone starts with none.
+    // Durable on return; again with the same size it does nothing.
+    [[nodiscard]] auto enable_changes(std::uint64_t chunk_blocks, bool all_changed)
+        -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (failed()) {
+            return std::unexpected(StoreError::failed);
+        }
+        if (!std::has_single_bit(chunk_blocks) ||
+            std::countr_zero(chunk_blocks) > s::max_chunk_shift) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        const auto shift = static_cast<std::uint8_t>(std::countr_zero(chunk_blocks));
+        if (_changes) {
+            if (shift != _chunk_shift) {
+                return std::unexpected(StoreError::bad_request);
+            }
+            return {};
+        }
+        const auto chunks = s::chunk_count(capacity_blocks(), shift);
+        auto file = _files->open(_dir / changes_name, true);
+        if (!file) {
+            return fail(file.error());
+        }
+        std::vector<std::uint8_t> bits(s::bitmap_bytes(chunks), all_changed ? 0xFF : 0);
+        if (all_changed && chunks % 8 != 0) {
+            bits.back() = static_cast<std::uint8_t>((1U << (chunks % 8)) - 1);
+        }
+        // The bitmap, then the header: a file without a valid header (a
+        // crash in between) is not tracking yet, and is started again.
+        const auto header = s::encode_changes_header(shift, chunks);
+        if (auto r = (*file)->truncate(0); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->pwrite(s::changes_bitmap_offset, std::as_bytes(std::span{bits}));
+            !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->pwrite(0, header); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*file)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(_dir); !r) {
+            return fail(r.error());
+        }
+        _chunk_shift = shift;
+        _changes_bits = std::move(bits);
+        _changes = std::move(*file);
+        return {};
+    }
+
+    [[nodiscard]] auto tracking() const noexcept -> bool { return _changes != nullptr; }
+    // Blocks per column chunk (1 until tracking is on).
+    [[nodiscard]] auto chunk_blocks() const noexcept -> std::uint64_t {
+        return std::uint64_t{1} << _chunk_shift;
+    }
+    [[nodiscard]] auto chunk_count() const noexcept -> std::uint64_t {
+        return snapshot_format::chunk_count(capacity_blocks(), _chunk_shift);
+    }
+    // Whether chunk `c` changed since the last cut.
+    [[nodiscard]] auto changed(std::uint64_t c) const noexcept -> bool {
+        return _changes && c < chunk_count() && snapshot_format::bit(_changes_bits, c);
+    }
+
+    // The log index of the entry whose command the next calls store (see
+    // above). Left alone, every change counts as after every open cut,
+    // which is safe: it only copies more.
+    auto set_entry_index(std::uint64_t index) noexcept -> void { _entry_index = index; }
+
+    // Opens a cut for the `cut` entry at log index `index`. Its pending
+    // chunks are the changed ones for a snapshot cut, every written one
+    // for a clone cut; `changes` starts again empty. Durable on return
+    // (the cleared bitmap at the next sync: until then a crash keeps the
+    // old bits, a superset, which only uploads more). A cut already open
+    // under `cut_id` (its entry stored again) is left as it is.
+    [[nodiscard]] auto begin_cut(std::uint64_t cut_id, std::uint64_t index, CutKind kind)
+        -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (failed()) {
+            return std::unexpected(StoreError::failed);
+        }
+        if (!_changes || cut_id == 0 || (kind != CutKind::snapshot && kind != CutKind::clone)) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        if (find_cut(cut_id) != nullptr) {
+            return {};
+        }
+        std::size_t slot = 0;
+        while (slot < s::max_open_cuts &&
+               std::ranges::any_of(_cuts, [&](const Cut& c) { return c.slot == slot; })) {
+            ++slot;
+        }
+        if (slot == s::max_open_cuts) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        const auto chunks = chunk_count();
+        Cut cut{.info = {cut_id, index, kind},
+                .slot = slot,
+                .pending = _changes_bits,
+                .preserved = std::vector<std::uint8_t>(s::bitmap_bytes(chunks), 0),
+                .preserved_file = nullptr,
+                .frozen_data = nullptr,
+                .frozen_meta = nullptr};
+        if (kind == CutKind::clone) {
+            std::ranges::fill(cut.pending, std::uint8_t{0});
+            for (std::uint64_t at = 0; at < capacity_blocks();) {
+                auto next = next_written(at);
+                if (!next) {
+                    return std::unexpected(next.error());
+                }
+                if (!*next) {
+                    break;
+                }
+                const auto c = **next >> _chunk_shift;
+                s::set_bit(cut.pending, c);
+                at = (c + 1) << _chunk_shift;
+            }
+        }
+        if (auto r = make_cut_files(cut); !r) {
+            return r;
+        }
+        _cuts.push_back(std::move(cut));
+        if (std::ranges::any_of(_changes_bits, [](std::uint8_t b) { return b != 0; })) {
+            std::ranges::fill(_changes_bits, std::uint8_t{0});
+            if (auto r = _changes->pwrite(s::changes_bitmap_offset,
+                                          std::as_bytes(std::span{_changes_bits}));
+                !r) {
+                return fail(r.error());
+            }
+            _changes_dirty = true;
+        }
+        return {};
+    }
+
+    // The open cuts, by log index.
+    [[nodiscard]] auto cuts() const -> std::vector<CutInfo> {
+        std::vector<CutInfo> out;
+        out.reserve(_cuts.size());
+        for (const auto& c : _cuts) {
+            out.push_back(c.info);
+        }
+        std::ranges::sort(out, {}, &CutInfo::index);
+        return out;
+    }
+
+    // The chunks an open cut must upload, in order.
+    [[nodiscard]] auto pending_chunks(std::uint64_t cut_id) const
+        -> std::expected<std::vector<std::uint64_t>, StoreError> {
+        const auto* cut = find_cut(cut_id);
+        if (cut == nullptr) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        std::vector<std::uint64_t> out;
+        for (std::uint64_t c = 0; c < chunk_count(); ++c) {
+            if (snapshot_format::bit(cut->pending, c)) {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+    // Closes a cut and frees its copies. One that did not complete (`ok`
+    // false) gives its pending chunks back to `changes` first, durably,
+    // so the next cut uploads them. Durable on return; a cut not open
+    // (closed already) is fine.
+    [[nodiscard]] auto end_cut(std::uint64_t cut_id, bool ok) -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (failed()) {
+            return std::unexpected(StoreError::failed);
+        }
+        const auto it =
+            std::ranges::find_if(_cuts, [&](const Cut& c) { return c.info.cut_id == cut_id; });
+        if (it == _cuts.end()) {
+            return {};
+        }
+        if (!ok) {
+            bool more = false;
+            for (std::size_t i = 0; i < _changes_bits.size(); ++i) {
+                const auto merged = static_cast<std::uint8_t>(_changes_bits[i] | it->pending[i]);
+                more = more || merged != _changes_bits[i];
+                _changes_bits[i] = merged;
+            }
+            if (more || _changes_dirty) {
+                if (auto r = _changes->pwrite(s::changes_bitmap_offset,
+                                              std::as_bytes(std::span{_changes_bits}));
+                    !r) {
+                    return fail(r.error());
+                }
+                if (auto r = _changes->sync(); !r) {
+                    return fail(r.error());
+                }
+                _changes_dirty = false;
+            }
+        }
+        const auto dir = cut_dir(it->slot);
+        _cuts.erase(it);
+        if (auto r = _files->remove_all(dir); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(_dir); !r) {
+            return fail(r.error());
+        }
+        return {};
+    }
+
+    // Closes, as not completed, every cut at or after log index `index`:
+    // its entry was truncated, or never reached the log before a crash.
+    [[nodiscard]] auto drop_cuts_from(std::uint64_t index) -> std::expected<void, StoreError> {
+        for (const auto& c : cuts()) {
+            if (c.index >= index) {
+                if (auto r = end_cut(c.cut_id, false); !r) {
+                    return r;
+                }
+            }
+        }
+        return {};
+    }
+
+    // Reads [lba, lba + out / block_size) as it stood at the cut: a chunk
+    // copied aside from its copy, any other from the live store, as read()
+    // does (bad blocks reported, never served). Every block must be in a
+    // pending chunk: the rest are the base's, or never written.
+    [[nodiscard]] auto read_frozen(std::uint64_t cut_id, std::uint64_t lba,
+                                   std::span<std::byte> out, std::span<std::uint32_t> crcs)
+        -> std::expected<BadBlocks, StoreError> {
+        namespace s = snapshot_format;
+        const auto* cut = find_cut(cut_id);
+        const auto bs = block_size();
+        if (cut == nullptr || out.size() % bs != 0 || crcs.size() != out.size() / bs) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        const auto blocks = crcs.size();
+        if (auto r = usable(lba, blocks); !r) {
+            return std::unexpected(r.error());
+        }
+        for (auto c = lba >> _chunk_shift; c <= (lba + blocks - 1) >> _chunk_shift; ++c) {
+            if (!s::bit(cut->pending, c)) {
+                return std::unexpected(StoreError::bad_request);
+            }
+        }
+        BadBlocks bad;
+        for (std::uint64_t at = lba; at < lba + blocks;) {
+            const auto c = at >> _chunk_shift;
+            const auto end = std::min(lba + blocks, (c + 1) << _chunk_shift);
+            const auto part = out.subspan((at - lba) * bs, (end - at) * bs);
+            const auto part_crcs = crcs.subspan(at - lba, end - at);
+            auto r = s::bit(cut->preserved, c)
+                         ? read_from(*cut->frozen_data, *cut->frozen_meta, at, part, part_crcs)
+                         : read_from(*_data, *_meta, at, part, part_crcs);
+            if (!r) {
+                return std::unexpected(r.error());
+            }
+            bad.insert(bad.end(), r->begin(), r->end());
+            at = end;
+        }
+        return bad;
+    }
+
 private:
     static constexpr const char* data_name = "data";
     static constexpr const char* meta_name = "meta";
+    static constexpr const char* changes_name = "changes";
+    static constexpr const char* state_name = "state";
+    static constexpr const char* preserved_name = "preserved";
+    static constexpr const char* frozen_data_name = "frozen.data";
+    static constexpr const char* frozen_meta_name = "frozen.meta";
 
     BlockStore(FileLayer& files, std::filesystem::path dir, BlockStoreHeader header,
                std::unique_ptr<File> data, std::unique_ptr<File> meta, std::uint64_t fs_block)
@@ -1019,8 +1504,12 @@ private:
 
     [[nodiscard]] auto read_entries(std::uint64_t lba, std::uint64_t blocks)
         -> std::expected<std::vector<block_store_format::Entry>, StoreError> {
+        return read_entries_from(*_meta, lba, blocks);
+    }
+    [[nodiscard]] auto read_entries_from(File& meta, std::uint64_t lba, std::uint64_t blocks)
+        -> std::expected<std::vector<block_store_format::Entry>, StoreError> {
         std::vector<std::byte> raw(blocks * block_store_format::entry_size);
-        if (auto r = _meta->pread(entry_offset(lba), raw); !r) {
+        if (auto r = meta.pread(entry_offset(lba), raw); !r) {
             return fail(r.error());
         }
         std::vector<block_store_format::Entry> out(blocks);
@@ -1029,6 +1518,96 @@ private:
                 i * block_store_format::entry_size, block_store_format::entry_size));
         }
         return out;
+    }
+
+    // write(), and repair() with `track` false (see "Snapshot tracking").
+    [[nodiscard]] auto store_blocks(std::uint64_t lba, std::span<const std::byte> data,
+                                    std::span<const std::uint32_t> crcs, bool track)
+        -> std::expected<void, StoreError> {
+        if (auto r = check_payload(lba, data, crcs); !r) {
+            return r;
+        }
+        const auto blocks = crcs.size();
+        if (track) {
+            if (auto r = before_change(lba, blocks, false, true); !r) {
+                return r;
+            }
+        }
+        auto entries = read_entries(lba, blocks);
+        if (!entries) {
+            return std::unexpected(entries.error());
+        }
+        std::uint64_t fresh = 0;
+        std::vector<std::byte> raw(blocks * block_store_format::entry_size);
+        for (std::size_t i = 0; i < blocks; ++i) {
+            fresh += ((*entries)[i].flags & block_store_format::flag_written) != 0 ? 0 : 1;
+            block_store_format::store_entry(
+                std::span{raw}.subspan(i * block_store_format::entry_size,
+                                       block_store_format::entry_size),
+                {crcs[i], block_store_format::flag_written});
+        }
+        if (auto r = _data->pwrite(lba * block_size(), data); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _meta->pwrite(entry_offset(lba), raw); !r) {
+            return fail(r.error());
+        }
+        _written_blocks += fresh;
+        _dirty = true;
+        return {};
+    }
+
+    // read() over a pair of data and meta files: the live ones or a cut's
+    // copies.
+    [[nodiscard]] auto read_from(File& data, File& meta, std::uint64_t lba,
+                                 std::span<std::byte> out, std::span<std::uint32_t> crcs)
+        -> std::expected<BadBlocks, StoreError> {
+        const auto bs = block_size();
+        if (out.size() % bs != 0 || crcs.size() != out.size() / bs) {
+            return std::unexpected(StoreError::bad_request);
+        }
+        const auto blocks = crcs.size();
+        if (auto r = usable(lba, blocks); !r) {
+            return std::unexpected(r.error());
+        }
+        auto entries = read_entries_from(meta, lba, blocks);
+        if (!entries) {
+            return std::unexpected(entries.error());
+        }
+        BadBlocks bad;
+        // One read for the whole range; on a media error, block by block,
+        // so only the blocks that fail are bad.
+        auto whole = data.pread(lba * bs, out);
+        if (!whole && !media_error(whole.error())) {
+            return fail(whole.error());
+        }
+        for (std::size_t i = 0; i < blocks; ++i) {
+            const auto e = (*entries)[i];
+            auto block = out.subspan(i * bs, bs);
+            crcs[i] = 0;
+            if (e.flags == 0 && e.crc == 0) {
+                std::ranges::fill(block, std::byte{0});
+                continue;
+            }
+            crcs[i] = e.crc;
+            if (e.flags != block_store_format::flag_written) {
+                bad.push_back(lba + i);
+                continue;
+            }
+            if (!whole) {
+                if (auto r = data.pread((lba + i) * bs, block); !r) {
+                    if (!media_error(r.error())) {
+                        return fail(r.error());
+                    }
+                    bad.push_back(lba + i);
+                    continue;
+                }
+            }
+            if (ak::crc32c::of(block) != e.crc) {
+                bad.push_back(lba + i);
+            }
+        }
+        return bad;
     }
 
     [[nodiscard]] auto write_header() -> std::expected<void, StoreError> {
@@ -1073,6 +1652,330 @@ private:
         return {};
     }
 
+    // An open cut and its files.
+    struct Cut {
+        CutInfo info;
+        std::size_t slot{0};
+        std::vector<std::uint8_t> pending;
+        std::vector<std::uint8_t> preserved;
+        std::unique_ptr<File> preserved_file;
+        std::unique_ptr<File> frozen_data;
+        std::unique_ptr<File> frozen_meta;
+    };
+
+    [[nodiscard]] auto cut_dir(std::size_t slot) const -> std::filesystem::path {
+        return _dir / ("cut" + std::to_string(slot));
+    }
+    [[nodiscard]] auto find_cut(std::uint64_t cut_id) const -> const Cut* {
+        const auto it =
+            std::ranges::find_if(_cuts, [&](const Cut& c) { return c.info.cut_id == cut_id; });
+        return it == _cuts.end() ? nullptr : &*it;
+    }
+    [[nodiscard]] auto meta_size() const noexcept -> std::uint64_t {
+        return block_store_format::entries_offset +
+               capacity_blocks() * block_store_format::entry_size;
+    }
+
+    // Creates a cut's directory: the copies' files and the preserved
+    // bitmap, durable, then the state last, so a valid state means the
+    // rest is there.
+    [[nodiscard]] auto make_cut_files(Cut& cut) -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        const auto dir = cut_dir(cut.slot);
+        if (_files->exists(dir)) {
+            if (auto r = _files->remove_all(dir); !r) {
+                return fail(r.error());
+            }
+        }
+        if (auto r = _files->make_dir(dir); !r) {
+            return fail(r.error());
+        }
+        const auto make = [&](const char* name,
+                              std::uint64_t size) -> std::expected<std::unique_ptr<File>, int> {
+            auto f = _files->open(dir / name, true);
+            if (!f) {
+                return std::unexpected(f.error());
+            }
+            if (auto r = (*f)->truncate(size); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = (*f)->sync(); !r) {
+                return std::unexpected(r.error());
+            }
+            return std::move(*f);
+        };
+        auto preserved = make(preserved_name, cut.preserved.size());
+        if (!preserved) {
+            return fail(preserved.error());
+        }
+        auto fdata = make(frozen_data_name, capacity_blocks() * block_size());
+        if (!fdata) {
+            return fail(fdata.error());
+        }
+        auto fmeta = make(frozen_meta_name, meta_size());
+        if (!fmeta) {
+            return fail(fmeta.error());
+        }
+        auto state = _files->open(dir / state_name, true);
+        if (!state) {
+            return fail(state.error());
+        }
+        const auto bytes =
+            s::encode_cut_state(static_cast<std::uint8_t>(cut.info.kind), cut.info.cut_id,
+                                cut.info.index, cut.pending, chunk_count());
+        if (auto r = (*state)->pwrite(0, bytes); !r) {
+            return fail(r.error());
+        }
+        if (auto r = (*state)->sync(); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(dir); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _files->sync_dir(_dir); !r) {
+            return fail(r.error());
+        }
+        cut.preserved_file = std::move(*preserved);
+        cut.frozen_data = std::move(*fdata);
+        cut.frozen_meta = std::move(*fmeta);
+        return {};
+    }
+
+    // Loads `changes` and the open cuts (open()), removing what a crash
+    // left half made.
+    [[nodiscard]] auto load_tracking() -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (_files->exists(_dir / changes_name)) {
+            auto file = _files->open(_dir / changes_name, false);
+            if (!file) {
+                return fail(file.error());
+            }
+            std::array<std::byte, s::header_size> header{};
+            auto size = (*file)->size();
+            if (!size) {
+                return fail(size.error());
+            }
+            if (*size >= s::changes_bitmap_offset) {
+                if (auto r = (*file)->pread(0, header); !r) {
+                    return fail(r.error());
+                }
+            }
+            if (auto shift = s::decode_changes_header(header, capacity_blocks())) {
+                const auto chunks = s::chunk_count(capacity_blocks(), *shift);
+                std::vector<std::uint8_t> bits(s::bitmap_bytes(chunks));
+                if (*size != s::changes_bitmap_offset + bits.size()) {
+                    return std::unexpected(StoreError::bad_meta);
+                }
+                if (auto r = (*file)->pread(s::changes_bitmap_offset,
+                                            std::as_writable_bytes(std::span{bits}));
+                    !r) {
+                    return fail(r.error());
+                }
+                if (s::stray_bits(bits, chunks)) {
+                    return std::unexpected(StoreError::bad_meta);
+                }
+                _chunk_shift = *shift;
+                _changes_bits = std::move(bits);
+                _changes = std::move(*file);
+            }
+        }
+        for (std::size_t slot = 0; slot < s::max_open_cuts; ++slot) {
+            const auto dir = cut_dir(slot);
+            if (!_files->exists(dir)) {
+                continue;
+            }
+            auto cut = load_cut(slot);
+            if (!cut) {
+                return std::unexpected(cut.error());
+            }
+            if (*cut && _changes && find_cut((*cut)->info.cut_id) == nullptr) {
+                _cuts.push_back(std::move(**cut));
+                continue;
+            }
+            if (auto r = _files->remove_all(dir); !r) {
+                return fail(r.error());
+            }
+            if (auto r = _files->sync_dir(_dir); !r) {
+                return fail(r.error());
+            }
+        }
+        return {};
+    }
+
+    // One cut directory, if it is whole.
+    [[nodiscard]] auto load_cut(std::size_t slot) -> std::expected<std::optional<Cut>, StoreError> {
+        namespace s = snapshot_format;
+        const auto dir = cut_dir(slot);
+        const auto chunks = chunk_count();
+        for (const char* name : {state_name, preserved_name, frozen_data_name, frozen_meta_name}) {
+            if (!_files->exists(dir / name)) {
+                return std::optional<Cut>{};
+            }
+        }
+        auto state = _files->open(dir / state_name, false);
+        auto preserved = _files->open(dir / preserved_name, false);
+        auto fdata = _files->open(dir / frozen_data_name, false);
+        auto fmeta = _files->open(dir / frozen_meta_name, false);
+        if (!state || !preserved || !fdata || !fmeta) {
+            return fail(EIO);
+        }
+        auto state_size = (*state)->size();
+        auto preserved_size = (*preserved)->size();
+        auto data_size = (*fdata)->size();
+        auto fmeta_size = (*fmeta)->size();
+        if (!state_size || !preserved_size || !data_size || !fmeta_size) {
+            return fail(EIO);
+        }
+        if (*state_size != s::header_size + s::bitmap_bytes(chunks) ||
+            *preserved_size != s::bitmap_bytes(chunks) ||
+            *data_size != capacity_blocks() * block_size() || *fmeta_size != meta_size()) {
+            return std::optional<Cut>{};
+        }
+        std::vector<std::byte> raw(*state_size);
+        if (auto r = (*state)->pread(0, raw); !r) {
+            return fail(r.error());
+        }
+        auto decoded = s::decode_cut_state(raw, chunks);
+        if (!decoded) {
+            return std::optional<Cut>{};
+        }
+        std::vector<std::uint8_t> bits(s::bitmap_bytes(chunks));
+        if (auto r = (*preserved)->pread(0, std::as_writable_bytes(std::span{bits})); !r) {
+            return fail(r.error());
+        }
+        // A preserved bit outside the pending set is never written; one
+        // there is anyway (a bad sector) is not trusted.
+        for (std::size_t i = 0; i < bits.size(); ++i) {
+            bits[i] = static_cast<std::uint8_t>(bits[i] & decoded->pending[i]);
+        }
+        return std::optional<Cut>{
+            Cut{.info = {decoded->cut_id, decoded->index, static_cast<CutKind>(decoded->kind)},
+                .slot = slot,
+                .pending = std::move(decoded->pending),
+                .preserved = std::move(bits),
+                .preserved_file = std::move(*preserved),
+                .frozen_data = std::move(*fdata),
+                .frozen_meta = std::move(*fmeta)}};
+    }
+
+    // Before a change to [lba, lba + blocks): copies each chunk an open
+    // cut still needs, as it stands, aside for that cut (for every open
+    // cut when `any_cut`, else only those before the entry index), and
+    // sets the chunks' changes bits when `mark`. Each durable on return.
+    // A copy that finds no room ends its cut as not completed (it is cut
+    // again later) rather than refusing the tenant's write.
+    [[nodiscard]] auto before_change(std::uint64_t lba, std::uint64_t blocks, bool any_cut,
+                                     bool mark) -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
+        if (!_changes || blocks == 0) {
+            return {};
+        }
+        const auto first = lba >> _chunk_shift;
+        const auto last = (lba + blocks - 1) >> _chunk_shift;
+        std::vector<std::uint64_t> out_of_room;
+        for (auto& cut : _cuts) {
+            if (!any_cut && _entry_index <= cut.info.index) {
+                continue;
+            }
+            for (auto c = first; c <= last; ++c) {
+                if (!s::bit(cut.pending, c) || s::bit(cut.preserved, c)) {
+                    continue;
+                }
+                auto r = preserve(cut, c);
+                if (!r && r.error() == ENOSPC) {
+                    out_of_room.push_back(cut.info.cut_id);
+                    break;
+                }
+                if (!r) {
+                    return fail(r.error());
+                }
+            }
+        }
+        for (const auto id : out_of_room) {
+            if (auto r = end_cut(id, false); !r) {
+                return r;
+            }
+        }
+        if (!mark) {
+            return {};
+        }
+        std::optional<std::uint64_t> lo;
+        std::uint64_t hi = 0;
+        for (auto c = first; c <= last; ++c) {
+            if (!s::bit(_changes_bits, c)) {
+                s::set_bit(_changes_bits, c);
+                lo = lo.value_or(c);
+                hi = c;
+            }
+        }
+        if (!lo) {
+            return {};
+        }
+        const auto from = *lo / 8;
+        const auto bytes = std::as_bytes(std::span{_changes_bits}.subspan(from, hi / 8 - from + 1));
+        if (auto r = _changes->pwrite(s::changes_bitmap_offset + from, bytes); !r) {
+            return fail(r.error());
+        }
+        if (auto r = _changes->sync(); !r) {
+            return fail(r.error());
+        }
+        return {};
+    }
+
+    // Copies chunk `c` (its data and entries, as they stand) into the
+    // cut's frozen files, then sets its preserved bit; durable on return.
+    // An errno on failure (ENOSPC: the cut has no room).
+    [[nodiscard]] auto preserve(Cut& cut, std::uint64_t c) -> std::expected<void, int> {
+        namespace f = block_store_format;
+        const auto bs = block_size();
+        const auto lba = c << _chunk_shift;
+        const auto n = std::min(chunk_blocks(), capacity_blocks() - lba);
+        std::vector<std::byte> entries(n * f::entry_size);
+        if (auto r = _meta->pread(entry_offset(lba), entries); !r) {
+            return std::unexpected(r.error());
+        }
+        if (!snapshot_format::all_zero(entries)) {
+            std::vector<std::byte> data(n * bs);
+            if (auto r = _data->pread(lba * bs, data); !r) {
+                if (!media_error(r.error())) {
+                    return std::unexpected(r.error());
+                }
+                // Block by block; a block that cannot be read copies as
+                // zeros under its CRC, so it reads bad from the copy too.
+                for (std::uint64_t i = 0; i < n; ++i) {
+                    auto block = std::span{data}.subspan(i * bs, bs);
+                    if (auto b = _data->pread((lba + i) * bs, block); !b) {
+                        if (!media_error(b.error())) {
+                            return std::unexpected(b.error());
+                        }
+                        std::ranges::fill(block, std::byte{0});
+                    }
+                }
+            }
+            if (auto r = cut.frozen_data->pwrite(lba * bs, data); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = cut.frozen_meta->pwrite(entry_offset(lba), entries); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = cut.frozen_data->sync(); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = cut.frozen_meta->sync(); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+        snapshot_format::set_bit(cut.preserved, c);
+        const auto byte = std::as_bytes(std::span{cut.preserved}.subspan(c / 8, 1));
+        if (auto r = cut.preserved_file->pwrite(c / 8, byte); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = cut.preserved_file->sync(); !r) {
+            return std::unexpected(r.error());
+        }
+        return {};
+    }
+
     FileLayer* _files;
     std::filesystem::path _dir;
     BlockStoreHeader _header;
@@ -1084,6 +1987,13 @@ private:
     int _failed_errno{0};
     bool _dirty{false};         // data or meta changed since the last sync
     bool _header_dirty{false};  // the header differs from the newest slot
+    // Snapshot tracking (null and empty until enable_changes()).
+    std::unique_ptr<File> _changes;
+    std::vector<std::uint8_t> _changes_bits;
+    std::uint8_t _chunk_shift{0};
+    bool _changes_dirty{false};  // begin_cut's clear, durable at sync()
+    std::vector<Cut> _cuts;
+    std::uint64_t _entry_index{std::numeric_limits<std::uint64_t>::max()};
 };
 
 }  // namespace kythira::khold
