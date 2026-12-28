@@ -322,6 +322,12 @@ kythira_metal_test(metal_image_drives_test metal_image_drives_test.cpp)
 set_tests_properties(metal_image_drives_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 60)
 
+# khold-block-service task 32, Requirement 22.1: the khold service VM
+# image's settings and the ak-khold command its init runs.
+kythira_metal_test(metal_image_khold_vm_test metal_image_khold_vm_test.cpp)
+set_tests_properties(metal_image_khold_vm_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+
 # Task 7b-2a, Requirements 4.4 and 6.1: the TPM key provider. The key
 # file and configuration codecs always; the swtpm suite loads the module
 # into a library context pointed at swtpm and runs the certificate check,

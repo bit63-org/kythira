@@ -704,4 +704,27 @@ start at once). 30-31 close the spec.
     `Capacity` report (and a port `REF` bump); the self-test in the VM
     and `ak-khold` over vsock are antikythera's; the bare metal <->
     service VM migration tests wait for metal-host-lifecycle task 20
+  - [x] 32a. The khold service VM image (the image hull task 12f boots):
+    metal's service-vm kernel and init with `khold_node` and
+    antikythera's `ak-khold` (`images/uki/build.sh --image service_vm
+    --service-vm khold --ak-khold BIN --service-env FILE`). With the
+    `khold` marker the init takes the host from hull's AKPV frame, needs
+    no TPM and no boot node (helm enrolls the node through ak-khold),
+    formats and mounts the drives hull passed, picks the storage address
+    (the `KYTHIRA_KHOLD_VM_LINK_IF` interface's, else the first routable
+    one `ip=dhcp` brought up) and runs `ak-khold --sideband vsock:2050
+    --heartbeat ... -- khold_node`, the node's TLS files the ones
+    ak-khold keeps and its layout and report directories ak-khold's.
+    The bus addresses and EIDs, which must match helm.conf's `slot S
+    vsock:1057 ...` line, and the controller keys are the image's
+    service.env (`image_khold_vm.hpp`, measured into the host's PCR 13
+    with the image). The init does not beat hull itself: ak-khold beats
+    only while the node runs. The service VM kernel gains virtio-vsock,
+    which the S3 image's heartbeat needed too. Checked by
+    `metal_image_khold_vm_test` and `khold_vm_boot_check.py` (the Metal
+    Module workflow's khold-vm job: QEMU with vhost-vsock, beats on port
+    2051, a connection on 2050, the node's TLS with the certificate
+    ak-khold keeps, placed in the initrd where helm's enrollment would
+    leave it). Left for the release pipeline (none packs images yet):
+    `ak-image-pack --host --kind service-vm --service khold`
   - _Requirements: 22.1-22.9_

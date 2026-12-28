@@ -482,8 +482,10 @@ inline constexpr std::string_view service_vm_marker = "/etc/kythira/service-vm";
 /// only this path, which the kernel unpacks over the built-in root.
 inline constexpr std::string_view service_vm_provisioning = "/kythira/host-provisioning";
 
-/// The service a marker names: only one whose VM enrolls here (S3); a
-/// khold service VM is antikythera's `ak-khold` image.
+/// The service a marker names: one whose VM enrolls here (S3), or khold,
+/// whose VM gets its certificate through helm instead and runs
+/// antikythera's `ak-khold` over its node (image_khold_vm.hpp, khold
+/// task 32).
 [[nodiscard]] inline auto parse_service_vm_marker(std::string_view text)
     -> tpm2::decoded<std::string> {
     using result = tpm2::decoded<std::string>;
@@ -491,9 +493,9 @@ inline constexpr std::string_view service_vm_provisioning = "/kythira/host-provi
         return result::fail("the service VM marker is not one line");
     }
     text.remove_suffix(1);
-    if (!enrolls_here(text)) {
+    if (!enrolls_here(text) && text != "khold") {
         return result::fail("the service VM marker names \"" + std::string(text) +
-                            "\", not a service whose VM enrolls with metal (s3_storage)");
+                            "\", not a service VM this image runs (s3_storage or khold)");
     }
     return std::string(text);
 }
@@ -678,7 +680,11 @@ inline constexpr std::string_view heartbeat_word = "kythira.heartbeat=";
 /// antikythera's server id), its boot the frame's epoch, its `service-vm`
 /// lines the frame's layout, and its boot node the one at `boot_url`. A
 /// frame with no layout runs no service VMs.
-[[nodiscard]] inline auto service_vm_host_from_frame(const akpv_frame& f, std::string_view boot_url)
+///
+/// A khold service VM enrolls through helm, not a boot node, so it passes
+/// `needs_boot_url` false and an empty URL.
+[[nodiscard]] inline auto service_vm_host_from_frame(const akpv_frame& f, std::string_view boot_url,
+                                                     bool needs_boot_url = true)
     -> tpm2::decoded<host_provisioning> {
     using result = tpm2::decoded<host_provisioning>;
     if (f.layout.empty()) {
@@ -686,10 +692,11 @@ inline constexpr std::string_view heartbeat_word = "kythira.heartbeat=";
                             ") carries no service VM layout");
     }
     if (boot_url.empty()) {
-        return result::fail("no boot node to enroll through: the image's command line has no " +
-                            std::string(boot_url_word));
-    }
-    if (auto u = image_https::parse_url(boot_url); !u) {
+        if (needs_boot_url) {
+            return result::fail("no boot node to enroll through: the image's command line has no " +
+                                std::string(boot_url_word));
+        }
+    } else if (auto u = image_https::parse_url(boot_url); !u) {
         return result::fail(u.error());
     }
     host_provisioning p;

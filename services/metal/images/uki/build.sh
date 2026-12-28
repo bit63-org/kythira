@@ -20,6 +20,11 @@
 #              Hypervisor from the helm disk slot (measured into PCR 13
 #              there), with the host's provisioning file as its initrd. The
 #              root adds /etc/kythira/service-vm naming the service.
+#              `--service-vm khold` (khold-block-service task 32) builds
+#              the khold one: antikythera's ak-khold beside the node
+#              binary, no TPM key provider (its certificate comes through
+#              helm, not metal), the storage CA instead of the boot CA,
+#              and no boot node on its command line.
 #
 #   1. stage the root: kythira-metal-image as /init and the shared
 #      libraries it needs, the CA the image trusts boot nodes by as
@@ -49,24 +54,31 @@
 #            [--service BIN --provider SO [--mkfs BIN] [--service-env FILE]]
 #            [--service-vm SERVICE --kernel-src LINUX_TREE --boot-url URL
 #             [--heartbeat tcp:HOST:PORT] [-j N]]
+#            [--service-vm khold --ak-khold BIN --service-env FILE
+#             --kernel-src LINUX_TREE [-j N]]
 #            [--console DEV] [--stub EFI_STUB]
 #   --image    which image: discovery (task 6b, which also wipes, 12c),
 #              host (task 7b-2b) or service_vm (task 7c-2)
 #   --service  host, service_vm: the node binary the image runs
 #              (khold_node, the S3 storage node, ...)
-#   --service-vm service_vm: the service it is a VM of [s3_storage]; a
-#              khold service VM is antikythera's ak-khold image
+#   --service-vm service_vm: the service it is a VM of, s3_storage or
+#              khold [s3_storage]
+#   --ak-khold service_vm khold: antikythera's ak-khold, which runs the
+#              node, gets its certificate through helm and beats hull
 #   --kernel-src service_vm: the Linux tree images/kernel/build.sh builds
 #              the service-vm kernel from, with this root built in; --kernel,
 #              --key, --cert and --unsigned do not apply (the release signs
 #              the image's antikythera descriptor with the helm image keys)
 #   --provider host: the build's kythira-metal-tpm.so
 #   --mkfs     host: mke2fs to format blank data drives [/usr/sbin/mke2fs]
-#   --service-env host: KEY=VALUE settings every host of the image shares
+#   --service-env host: KEY=VALUE settings every host of the image shares;
+#              for the khold VM required, with its KYTHIRA_KHOLD_VM_*
+#              settings (image_khold_vm.hpp)
 #   --init     the build's kythira-metal-image
 #   --kernel   images/kernel/build.sh --build's arch/x86/boot/bzImage
 #   --ca       the CA boot nodes' certificates chain to (the one the iPXE
-#              binary trusts, images/ipxe/build.sh --ca)
+#              binary trusts, images/ipxe/build.sh --ca); for the khold
+#              VM, the controller's storage CA its certificate chains to
 #   --unsigned for tests only: Secure Boot refuses the image
 #
 # Output in --out: <image>.efi (the image), initramfs.cpio.zst, cmdline,
@@ -103,6 +115,7 @@ service_vm="s3_storage"
 kernel_src=""
 boot_url=""
 heartbeat=""
+ak_khold=""
 jobs="$(nproc)"
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -125,6 +138,7 @@ while [[ $# -gt 0 ]]; do
         --kernel-src) kernel_src="$2"; shift 2 ;;
         --boot-url) boot_url="$2"; shift 2 ;;
         --heartbeat) heartbeat="$2"; shift 2 ;;
+        --ak-khold) ak_khold="$2"; shift 2 ;;
         -j) jobs="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
@@ -146,8 +160,18 @@ case "${image}" in
         ;;
     host | service_vm)
         [[ -f "${service}" ]] || die "--service BIN (the node binary) is required for --image ${image}"
-        [[ -f "${provider}" ]] ||
-            die "--provider SO (kythira-metal-tpm.so) is required for --image ${image}"
+        if [[ "${image}" == service_vm && "${service_vm}" == khold ]]; then
+            [[ -z "${provider}" ]] ||
+                die "--provider is not for the khold VM: its key is not in a TPM"
+            [[ -f "${ak_khold}" ]] ||
+                die "--ak-khold BIN (antikythera's ak-khold) is required for --service-vm khold"
+            [[ -f "${service_env}" ]] ||
+                die "--service-env FILE is required for --service-vm khold (its controller keys and helm slot)"
+        else
+            [[ -f "${provider}" ]] ||
+                die "--provider SO (kythira-metal-tpm.so) is required for --image ${image}"
+            [[ -z "${ak_khold}" ]] || die "--ak-khold is for --service-vm khold"
+        fi
         [[ -f "${mkfs}" ]] || die "mke2fs not found: ${mkfs} (e2fsprogs)"
         [[ -z "${service_env}" || -f "${service_env}" ]] || die "no service.env at ${service_env}"
         ;;
@@ -158,24 +182,32 @@ esac
 [[ -f "${ca}" ]] || die "--ca CA_PEM is required"
 [[ -n "${out}" ]] || die "--out DIR is required"
 if [[ "${image}" == service_vm ]]; then
-    # Only S3's VM enrolls with metal (image_init.hpp parse_service_vm_marker).
-    [[ "${service_vm}" == s3_storage ]] ||
-        die "--service-vm ${service_vm}: only s3_storage is built here (khold's is ak-khold)"
+    # The services image_init.hpp parse_service_vm_marker runs.
+    [[ "${service_vm}" == s3_storage || "${service_vm}" == khold ]] ||
+        die "--service-vm ${service_vm}: s3_storage or khold"
     [[ -n "${kernel_src}" && -f "${kernel_src}/Makefile" ]] ||
         die "--kernel-src LINUX_TREE is required for --image service_vm"
     [[ -z "${kernel}${key}${cert}" && "${unsigned}" -eq 0 ]] ||
         die "--kernel, --key, --cert and --unsigned are for the UKIs, not --image service_vm"
-    # The init parses it again (image_https::parse_url); here it only has
-    # to be one word the kernel's command line carries unchanged.
-    [[ "${boot_url}" =~ ^https://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] ||
-        die "--boot-url https://HOST[:PORT] is required for --image service_vm"
-    [[ -z "${heartbeat}" || "${heartbeat}" =~ ^(tcp:[A-Za-z0-9._-]+|vsock:[0-9]+):[0-9]+$ ]] ||
-        die "--heartbeat is tcp:HOST:PORT or vsock:CID:PORT"
+    if [[ "${service_vm}" == khold ]]; then
+        # It enrolls through helm and ak-khold beats hull: neither word
+        # would be read.
+        [[ -z "${boot_url}${heartbeat}" ]] ||
+            die "--boot-url and --heartbeat are not for the khold VM (helm enrolls it, ak-khold beats)"
+    else
+        # The init parses it again (image_https::parse_url); here it only
+        # has to be one word the kernel's command line carries unchanged.
+        [[ "${boot_url}" =~ ^https://[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]] ||
+            die "--boot-url https://HOST[:PORT] is required for --image service_vm"
+        [[ -z "${heartbeat}" || "${heartbeat}" =~ ^(tcp:[A-Za-z0-9._-]+|vsock:[0-9]+):[0-9]+$ ]] ||
+            die "--heartbeat is tcp:HOST:PORT or vsock:CID:PORT"
+    fi
     for tool in readelf sha256sum python3 openssl make; do
         command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
     done
 else
     [[ -z "${boot_url}${heartbeat}" ]] || die "--boot-url and --heartbeat are for --image service_vm"
+    [[ -z "${ak_khold}" ]] || die "--ak-khold is for --image service_vm --service-vm khold"
     [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
     if [[ "${unsigned}" -eq 0 ]]; then
         [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
@@ -228,19 +260,34 @@ copy_libs() {
 [[ "$(readelf -h "${init}")" == *"Advanced Micro Devices X86-64"* ]] || die "${init} is not an x86-64 ELF"
 install -m 0755 "${init}" "${root}/init"
 copy_libs "${init}"
-install -m 0644 "${ca}" "${root}/etc/kythira/boot-ca.pem"
+khold_vm=0
+[[ "${image}" == service_vm && "${service_vm}" == khold ]] && khold_vm=1
+if [[ "${khold_vm}" -eq 1 ]]; then
+    # ak-khold checks the certificate helm brings it against this
+    # (image_khold_vm.hpp storage_ca_path); the VM talks to no boot node.
+    install -m 0644 "${ca}" "${root}/etc/kythira/storage-ca.pem"
+else
+    install -m 0644 "${ca}" "${root}/etc/kythira/boot-ca.pem"
+fi
 ln -s /proc/net/pnp "${root}/etc/resolv.conf"
 if [[ "${image}" == host || "${image}" == service_vm ]]; then
-    for elf in "${service}" "${provider}" "${mkfs}"; do
+    for elf in "${service}" "${provider:-${ak_khold}}" "${mkfs}"; do
         [[ "$(readelf -h "${elf}")" == *"Advanced Micro Devices X86-64"* ]] ||
             die "${elf} is not an x86-64 ELF"
     done
     install -D -m 0755 "${service}" "${root}/usr/libexec/kythira/service"
     copy_libs "${service}"
-    # OpenSSL loads the provider by the path openssl.cnf names
-    # (tpm_key_provider.hpp module_path).
-    install -D -m 0644 "${provider}" "${root}/usr/lib/kythira/kythira-metal-tpm.so"
-    copy_libs "${provider}"
+    if [[ "${khold_vm}" -eq 1 ]]; then
+        # image_khold_vm.hpp ak_khold_path: the init runs it, and it runs
+        # the node.
+        install -D -m 0755 "${ak_khold}" "${root}/usr/libexec/kythira/ak-khold"
+        copy_libs "${ak_khold}"
+    else
+        # OpenSSL loads the provider by the path openssl.cnf names
+        # (tpm_key_provider.hpp module_path).
+        install -D -m 0644 "${provider}" "${root}/usr/lib/kythira/kythira-metal-tpm.so"
+        copy_libs "${provider}"
+    fi
     install -D -m 0755 "${mkfs}" "${root}/usr/sbin/mke2fs"
     copy_libs "${mkfs}"
     if [[ -n "${service_env}" ]]; then
@@ -267,6 +314,7 @@ while IFS= read -r f; do
     if [[ "${image}" == host || "${image}" == service_vm ]]; then
         case "${f}" in
             "${root}/usr/libexec/kythira/service" | "${root}/usr/sbin/mke2fs") continue ;;
+            "${root}/usr/libexec/kythira/ak-khold") [[ "${khold_vm}" -eq 1 ]] && continue ;;
         esac
     fi
     case "${f}" in
@@ -284,10 +332,14 @@ python3 -I "${here}/mkcpio.py" --root "${root}" --out "${cpio}" \
 if [[ "${image}" == service_vm ]]; then
     # --- 3. the kernel with the root built in, which is the image -----------
     log "initramfs ${cpio}: $(stat -c %s "${cpio}") bytes"
-    words="kythira.boot_url=${boot_url}"
-    [[ -z "${heartbeat}" ]] || words+=" kythira.heartbeat=${heartbeat}"
+    words=()
+    if [[ "${khold_vm}" -eq 0 ]]; then
+        extra="kythira.boot_url=${boot_url}"
+        [[ -z "${heartbeat}" ]] || extra+=" kythira.heartbeat=${heartbeat}"
+        words=(--cmdline-extra "${extra}")
+    fi
     "${here}/../kernel/build.sh" --src "${kernel_src}" --out "${out}/kernel" \
-        --variant service-vm --initramfs "${cpio}" --cmdline-extra "${words}" --build -j "${jobs}"
+        --variant service-vm --initramfs "${cpio}" "${words[@]}" --build -j "${jobs}"
     cp "${out}/kernel/vmlinux" "${out}/service-vm.raw"
     # --- 4. the measurement: what systemd-stub extends PCR 13 with ----------
     sha256sum "${out}/service-vm.raw" | cut -d' ' -f1 >"${out}/service-vm.sha256"

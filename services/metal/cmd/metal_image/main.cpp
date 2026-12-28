@@ -59,14 +59,19 @@
 #include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_data_drives.hpp>
 #include <kythira/metal/image_heartbeat.hpp>
+#include <kythira/metal/image_khold_vm.hpp>
 #include <kythira/metal/image_wipe.hpp>
 
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -151,10 +156,15 @@ auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const st
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int;
 auto start_service(const options& o, const init::host_provisioning& p, bool heartbeat = false)
     -> int;
+auto run_service(const std::vector<std::string>& argv,
+                 const std::vector<std::pair<std::string, std::string>>& env, const options& o,
+                 bool heartbeat) -> int;
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
     -> int;
 auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
                     const std::string& service) -> int;
+auto run_khold_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
+    -> int;
 
 /// A role image's provisioning file, its boot node reached at
 /// `--boot-url` when the harness gives one (the file is measured as
@@ -225,6 +235,10 @@ auto run(options o) -> int {
             return 1;
         }
         tpm = tpm_device->as_transport();
+    }
+    if (service_vm == m::khold_vm::service) {
+        // No virtual TPM: its certificate comes through helm (task 32).
+        return run_khold_vm(o, tpm, file);
     }
     if (!service_vm.empty()) {
         if (!tpm) {
@@ -399,7 +413,9 @@ auto ready_drives(const options& o, const init::host_provisioning& p)
 /// Everything the service starts with: the image's service.env, then this
 /// host's id, drives and TLS identity (its key in the TPM, task 7b-2a),
 /// which win.
-auto service_settings(const options& o, const init::host_provisioning& p)
+/// The image's service.env (none: no settings), or nothing after saying
+/// why it is refused.
+auto image_settings(const options& o)
     -> std::optional<std::vector<std::pair<std::string, std::string>>> {
     namespace dd = m::image_drives;
     std::vector<std::pair<std::string, std::string>> image;
@@ -414,6 +430,16 @@ auto service_settings(const options& o, const init::host_provisioning& p)
         }
         image = std::move(parsed).value();
     }
+    return image;
+}
+
+auto service_settings(const options& o, const init::host_provisioning& p)
+    -> std::optional<std::vector<std::pair<std::string, std::string>>> {
+    namespace dd = m::image_drives;
+    auto image = image_settings(o);
+    if (!image) {
+        return std::nullopt;
+    }
     auto mounts = ready_drives(o, p);
     if (!mounts) {
         return std::nullopt;
@@ -425,7 +451,7 @@ auto service_settings(const options& o, const init::host_provisioning& p)
     }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(o.state) / "data", ec);
-    return dd::merge_environment(image, host);
+    return dd::merge_environment(*image, host);
 }
 
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int {
@@ -481,13 +507,26 @@ auto start_service(const options& o, const init::host_provisioning& p, bool hear
     if (!env) {
         return 1;
     }
-    say("starting " + o.service);
+    return run_service({o.service}, *env, o, heartbeat);
+}
+
+/// Runs `argv` with `env` added until it exits, reaping orphans as PID 1
+/// must, and beating to hull meanwhile when `heartbeat`: its exit status.
+auto run_service(const std::vector<std::string>& argv,
+                 const std::vector<std::pair<std::string, std::string>>& env, const options& o,
+                 bool heartbeat) -> int {
+    say("starting " + argv.front());
+    std::vector<char*> args;
+    for (const auto& a : argv) {
+        args.push_back(const_cast<char*>(a.c_str()));
+    }
+    args.push_back(nullptr);
     const pid_t child = ::fork();
     if (child == 0) {
-        for (const auto& [name, value] : *env) {
+        for (const auto& [name, value] : env) {
             ::setenv(name.c_str(), value.c_str(), 1);
         }
-        ::execl(o.service.c_str(), o.service.c_str(), static_cast<char*>(nullptr));
+        ::execv(args[0], args.data());
         say(std::string("cannot run the service: ") + std::strerror(errno));
         ::_exit(127);
     }
@@ -607,6 +646,126 @@ auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const s
     auto as_service = *p;
     as_service.role = service;
     return start_service(o, as_service, true);
+}
+
+/// Every address of every interface that is up, numeric.
+auto interface_addresses() -> std::vector<m::khold_vm::interface_address> {
+    std::vector<m::khold_vm::interface_address> out;
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) != 0) {
+        return out;
+    }
+    for (const ifaddrs* i = list; i != nullptr; i = i->ifa_next) {
+        if (i->ifa_addr == nullptr || (i->ifa_flags & IFF_UP) == 0 ||
+            (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) {
+            continue;
+        }
+        const bool v6 = i->ifa_addr->sa_family == AF_INET6;
+        std::array<char, NI_MAXHOST> host{};
+        if (::getnameinfo(i->ifa_addr, v6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in), host.data(),
+                          host.size(), nullptr, 0, NI_NUMERICHOST) != 0) {
+            continue;
+        }
+        std::string a = host.data();
+        if (const auto pct = a.find('%'); pct != std::string::npos) {
+            a.resize(pct);  // a link-local's zone
+        }
+        out.push_back({.name = i->ifa_name,
+                       .address = a,
+                       .ipv6 = v6,
+                       .loopback = (i->ifa_flags & IFF_LOOPBACK) != 0});
+    }
+    ::freeifaddrs(list);
+    return out;
+}
+
+/// A khold service VM (khold task 32, image_khold_vm.hpp): the host from
+/// hull's frame, the drives readied, then antikythera's ak-khold, which
+/// gets the node's certificate through helm and beats hull itself, with
+/// the image's khold_node under it.
+auto run_khold_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
+    -> int {
+    namespace kv = m::khold_vm;
+    namespace dd = m::image_drives;
+    if (tpm) {
+        // hull gives a khold VM none; a harness may. Nothing is extended.
+        for (const auto pcr : {m::image_pcr, m::extra_files_pcr, m::provisioning_pcr}) {
+            print_pcr(tpm, pcr);
+        }
+    }
+    m::tpm2::decoded<init::host_provisioning> p = m::tpm2::failed("no frame");
+    if (init::is_akpv_frame(file)) {
+        auto frame = init::decode_akpv_frame(file);
+        if (!frame.ok()) {
+            say("the host's provisioning: " + frame.error());
+            return 1;
+        }
+        p = init::service_vm_host_from_frame(*frame, "", false);
+    } else {
+        p = host_file(o, file);
+    }
+    if (!p) {
+        say("the host's provisioning: " + p.error());
+        return 1;
+    }
+    if (!p->wipe_token.empty()) {
+        say("the host is being wiped; its service VMs do not run");
+        return 1;
+    }
+    auto line = init::service_vm_line(*p, kv::service);
+    if (!line.ok()) {
+        say(line.error());
+        return 1;
+    }
+    auto image = image_settings(o);
+    if (!image) {
+        return 1;
+    }
+    auto settings = kv::parse_settings(*image);
+    if (!settings.ok()) {
+        say(settings.error());
+        return 1;
+    }
+    say("service VM khold of host " + std::to_string(p->host_id) + " (" + *line + ")");
+    auto address = kv::storage_address(interface_addresses(), settings->link_if);
+    if (!address.ok()) {
+        say(address.error());
+        return 1;
+    }
+    auto as_service = *p;
+    as_service.role = std::string(kv::service);
+    auto mounts = ready_drives(o, as_service);
+    if (!mounts) {
+        return 1;
+    }
+    if (mounts->empty()) {
+        // ak-khold keeps replicas on drives only; hull passed it none.
+        say("no data drives: hull passed the VM none");
+        return 1;
+    }
+    std::vector<std::string> dirs;
+    for (const auto& mnt : *mounts) {
+        dirs.push_back(mnt.string());
+    }
+    const auto run = kv::command(*settings, {.host_id = p->host_id,
+                                             .address = *address,
+                                             .state_dir = o.state,
+                                             .mounts = dirs,
+                                             .node = o.service});
+    std::error_code ec;
+    for (const auto* sub : {"khold/layouts", "khold/reports", "data"}) {
+        std::filesystem::create_directories(std::filesystem::path(o.state) / sub, ec);
+    }
+    auto host = dd::role_environment(
+        {.host_id = p->host_id, .role = as_service.role, .state_dir = o.state, .mounts = *mounts});
+    for (const auto& v : run.env) {
+        host.push_back(v);
+    }
+    const auto env = kv::without_init_settings(dd::merge_environment(*image, host));
+    say("storage address " + *address + ", " + std::to_string(dirs.size()) + " drives; " +
+        "ak-khold enrolls through helm on " + settings->sideband);
+    // ak-khold beats hull while its node runs; the init does not.
+    return run_service(run.argv, env, o, false);
 }
 
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)

@@ -376,9 +376,10 @@ is one PR unless noted.
       - Release packing: antikythera #362 makes each image's signed
         descriptor name its service, so whatever packs a Kythira
         service VM image with `ak-image-pack --host --kind service-vm`
-        must pass `--service s3_storage`. Kythira has no release pipeline
-        that packs images yet (fleet-cells task 9 is antikythera's); the
-        one that does must
+        must pass `--service s3_storage` (and the khold service VM
+        image of khold task 32, `--service khold`). Kythira has no
+        release pipeline that packs images yet (fleet-cells task 9 is
+        antikythera's); the one that does must
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11
