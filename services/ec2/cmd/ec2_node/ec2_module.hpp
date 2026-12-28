@@ -1,0 +1,552 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+/// @file ec2_module.hpp
+/// @brief The EC2 module, number 11, on kythira_node's host: the data layer
+///        (`.kiro/specs/ec2-compatible-api/` task 12a-1, Requirement 15.6).
+///
+/// `ec2_node` runs it when `KYTHIRA_NODE_ID` is set. The data groups
+/// (ec2_data_groups.hpp: catalog, account, network) are Raft groups on the
+/// node's multi-raft host, voted by every member of `KYTHIRA_NODE_PEERS`
+/// (this node alone without it), their logs and snapshots under the data
+/// directory's raft/<group>/. The EC2 API is served on `EC2_LISTEN` by the
+/// same front end as without a data layer, its stores over the groups. A
+/// member that does not lead a group forwards each command for it to the
+/// leader's listener (ec2_forward.hpp) and answers once its own replica has
+/// caught up; describes read this member's replica.
+///
+/// Settings: the `KYTHIRA_NODE_*` of every node daemon, the `EC2_*` of
+/// ec2_node_options.hpp, and:
+///   EC2_FORWARD_SECRET      the secret forwarded commands are signed with,
+///                           the same on every member (required with more
+///                           than one member)
+///   EC2_PEER_URLS           id=scheme://host:port of each member's EC2
+///                           listener [each member's Raft host, this
+///                           member's EC2 port]
+///   EC2_FORWARD_CA          the CA the members' EC2 listener certificates
+///                           chain to [KYTHIRA_NODE_TLS_CA]
+///   EC2_PROPOSE_TIMEOUT_MS  how long a command waits to commit [5000]
+///   KYTHIRA_ELECTION_TIMEOUT_MIN_MS / _MAX_MS, KYTHIRA_HEARTBEAT_INTERVAL_MS,
+///   KYTHIRA_RPC_TIMEOUT_MS  the groups' Raft timing [500 / 1000 / 100 / 1000]
+///   KYTHIRA_LOG_LEVEL       trace|debug|info|warning|error|critical [warning]
+///
+/// Built only under `KYTHIRA_EC2_FLEET` (every data group's parts must be
+/// the same on every member) with a future backend and the Beast transport.
+
+#include <kythira/ec2/ec2_data_groups.hpp>
+#include <kythira/ec2/ec2_forward.hpp>
+#include <kythira/ec2/ec2_listener.hpp>
+#include <kythira/ec2/ec2_node_options.hpp>
+#include <kythira/ec2/ec2_raft.hpp>
+#include <kythira/ec2/ec2_region.hpp>
+
+#include <raft/beast_https_server.hpp>
+#include <raft/host_node_id.hpp>
+#include <raft/mtls_https_client.hpp>
+#include <raft/multi_raft_impl.hpp>
+#include <raft/multi_raft_transport_handles.hpp>
+#include <raft/node_core.hpp>
+#include <raft/service_module.hpp>
+#include <raft/static_keys_file.hpp>
+
+#include <openssl/sha.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace kythira::ec2_node {
+
+namespace sn = kythira::service_node;
+namespace e = kythira::ec2;
+
+namespace module_detail {
+
+[[nodiscard]] inline auto read_file(const std::string& path, std::string_view what) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::invalid_argument("cannot read " + std::string(what) + " " + path);
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    return buf.str();
+}
+
+[[nodiscard]] inline auto millis(std::string_view name, const std::string& v, long long min)
+    -> std::chrono::milliseconds {
+    const auto n = e::node_options_detail::parse_u64(v);
+    if (!n || static_cast<long long>(*n) < min || *n > 3'600'000) {
+        throw std::invalid_argument(std::string(name) + ": expected milliseconds from " +
+                                    std::to_string(min) + ", got '" + v + "'");
+    }
+    return std::chrono::milliseconds(static_cast<long long>(*n));
+}
+
+[[nodiscard]] inline auto parse_level(const std::string& text) -> kythira::log_level {
+    using kythira::log_level;
+    for (const auto& [name, level] :
+         {std::pair{"trace", log_level::trace}, std::pair{"debug", log_level::debug},
+          std::pair{"info", log_level::info}, std::pair{"warning", log_level::warning},
+          std::pair{"error", log_level::error}, std::pair{"critical", log_level::critical}}) {
+        if (text == name) {
+            return level;
+        }
+    }
+    throw std::invalid_argument("KYTHIRA_LOG_LEVEL: unknown level '" + text + "'");
+}
+
+/// `id=url,...`
+[[nodiscard]] inline auto id_urls(std::string_view name, std::string_view v)
+    -> std::map<std::string, std::string, std::less<>> {
+    std::map<std::string, std::string, std::less<>> out;
+    while (!v.empty()) {
+        const auto comma = v.find(',');
+        const auto item = v.substr(0, comma);
+        const auto eq = item.find('=');
+        const auto url = eq == std::string_view::npos ? std::string_view() : item.substr(eq + 1);
+        if (eq == 0 || eq == std::string_view::npos ||
+            !(url.starts_with("http://") || url.starts_with("https://"))) {
+            throw std::invalid_argument(std::string(name) +
+                                        ": expected id=http(s)://host:port, got '" +
+                                        std::string(item) + "'");
+        }
+        out.insert_or_assign(std::string(item.substr(0, eq)), std::string(url));
+        v = comma == std::string_view::npos ? std::string_view() : v.substr(comma + 1);
+    }
+    return out;
+}
+
+}  // namespace module_detail
+
+/// The data layer's settings beyond ec2_node_options.
+struct data_settings {
+    kythira::host_node_id node_id{};
+    std::vector<kythira::host_node_id> voters;
+    std::filesystem::path data_dir;
+    std::string forward_secret;
+    std::string forward_ca;
+    std::string tls_cert;
+    std::string tls_key;
+    bool plaintext = false;
+    /// Each member's EC2 listener, by node id text.
+    std::map<std::string, std::string, std::less<>> peer_urls;
+    std::chrono::milliseconds propose_timeout{5000};
+    e::ec2_raft_timing timing;
+    kythira::log_level log_level = kythira::log_level::warning;
+};
+
+/// The settings from the node's variables and the module's, with
+/// `api_port` the port EC2_LISTEN names.
+[[nodiscard]] inline auto data_settings_from_env(const sn::env_lookup& env, std::uint16_t api_port)
+    -> data_settings {
+    namespace md = module_detail;
+    auto parsed = sn::node_config_from_env(env);
+    if (const auto* refused = std::get_if<std::string>(&parsed)) {
+        throw std::invalid_argument(*refused);
+    }
+    const auto node = std::get<sn::node_config>(parsed);
+    data_settings s;
+    auto self = kythira::parse_host_peer_node_id(node.node_id);
+    if (!self) {
+        throw std::invalid_argument("KYTHIRA_NODE_ID: " + self.error());
+    }
+    s.node_id = *self;
+    s.data_dir = node.data_dir;
+    s.plaintext = node.insecure_plaintext;
+    s.tls_cert = node.tls_cert;
+    s.tls_key = node.tls_key;
+    s.forward_secret = env("EC2_FORWARD_SECRET").value_or("");
+    s.forward_ca = env("EC2_FORWARD_CA").value_or(node.tls_ca);
+    if (auto v = env("EC2_PROPOSE_TIMEOUT_MS")) {
+        s.propose_timeout = md::millis("EC2_PROPOSE_TIMEOUT_MS", *v, 100);
+    }
+    if (auto v = env("KYTHIRA_ELECTION_TIMEOUT_MIN_MS")) {
+        s.timing.election_timeout_min = md::millis("KYTHIRA_ELECTION_TIMEOUT_MIN_MS", *v, 10);
+    }
+    if (auto v = env("KYTHIRA_ELECTION_TIMEOUT_MAX_MS")) {
+        s.timing.election_timeout_max = md::millis("KYTHIRA_ELECTION_TIMEOUT_MAX_MS", *v, 10);
+    }
+    if (auto v = env("KYTHIRA_HEARTBEAT_INTERVAL_MS")) {
+        s.timing.heartbeat_interval = md::millis("KYTHIRA_HEARTBEAT_INTERVAL_MS", *v, 1);
+    }
+    if (auto v = env("KYTHIRA_RPC_TIMEOUT_MS")) {
+        s.timing.rpc_timeout = md::millis("KYTHIRA_RPC_TIMEOUT_MS", *v, 10);
+    }
+    if (s.timing.election_timeout_max < s.timing.election_timeout_min) {
+        throw std::invalid_argument(
+            "KYTHIRA_ELECTION_TIMEOUT_MAX_MS is below KYTHIRA_ELECTION_TIMEOUT_MIN_MS");
+    }
+    if (auto v = env("KYTHIRA_LOG_LEVEL")) {
+        s.log_level = md::parse_level(*v);
+    }
+    const auto urls = md::id_urls("EC2_PEER_URLS", env("EC2_PEER_URLS").value_or(""));
+    const std::string scheme = s.plaintext ? "http://" : "https://";
+    for (const auto& p : node.peers) {
+        auto pid = kythira::parse_host_peer_node_id(p.id);
+        if (!pid) {
+            throw std::invalid_argument("KYTHIRA_NODE_PEERS: " + pid.error());
+        }
+        s.voters.push_back(*pid);
+        const bool v6 = p.host.find(':') != std::string::npos;
+        const auto host = v6 ? "[" + p.host + "]" : p.host;
+        const auto url = urls.find(p.id);
+        s.peer_urls[p.id] =
+            url != urls.end() ? url->second : scheme + host + ":" + std::to_string(api_port);
+    }
+    if (s.voters.empty()) {
+        s.voters.push_back(s.node_id);
+    }
+    if (s.voters.size() > 1 && s.forward_secret.size() < 16) {
+        throw std::invalid_argument(
+            "EC2_FORWARD_SECRET (at least 16 characters, the same on every member) is required "
+            "with more than one member: a member forwards commands for the groups it does not "
+            "lead to their leader");
+    }
+    return s;
+}
+
+/// The module's multi_raft types on a node whose transport is `Host`'s.
+template<typename Host>
+using module_host_types = e::ec2_host_types<typename Host::client_type, typename Host::view_type>;
+
+template<typename Host> class ec2_module final : public sn::service_module<Host> {
+public:
+    using types = module_host_types<Host>;
+    using raft_host = kythira::multi_raft<types, std::string, std::uint64_t>;
+    using group_node_type = typename raft_host::group_node_type;
+    using group_type = e::raft_data_group<group_node_type>;
+
+    ec2_module() = default;
+    ec2_module(const ec2_module&) = delete;
+    auto operator=(const ec2_module&) -> ec2_module& = delete;
+    ec2_module(ec2_module&&) = delete;
+    auto operator=(ec2_module&&) -> ec2_module& = delete;
+    ~ec2_module() override { stop(); }
+
+    [[nodiscard]] auto name() const -> std::string_view override { return "ec2"; }
+    [[nodiscard]] auto number() const -> std::uint8_t override { return sn::module_numbers::ec2; }
+    [[nodiscard]] auto env_prefix() const -> std::string_view override { return "EC2_"; }
+    /// ec2_node's own data directory (no kythira_node registration yet).
+    [[nodiscard]] auto data_subdir() const -> std::string override { return {}; }
+
+    [[nodiscard]] auto configure(const sn::env_lookup& env) -> std::optional<std::string> override {
+        try {
+            auto parsed = e::ec2_node_options_from_env(env);
+            if (const auto* refused = std::get_if<std::string>(&parsed)) {
+                return *refused;
+            }
+            _options = std::get<e::ec2_node_options>(parsed);
+            _settings = data_settings_from_env(env, _options._listen_port);
+            _keys = kythira::aws_auth::parse_static_keys(
+                module_detail::read_file(_options._static_keys_file, "EC2_STATIC_KEYS_FILE"));
+            _types = e::instance_type_catalog::defaults();
+            if (!_options._instance_types_file.empty()) {
+                std::string bad;
+                auto read = e::instance_type_catalog::parse(
+                    module_detail::read_file(_options._instance_types_file,
+                                             "EC2_INSTANCE_TYPES_FILE"),
+                    &bad);
+                if (!read) {
+                    return "EC2_INSTANCE_TYPES_FILE: " + bad;
+                }
+                _types = std::move(*read);
+            }
+        } catch (const std::exception& ex) {
+            return std::string(ex.what());
+        }
+        return std::nullopt;
+    }
+
+    /// One group of each kind, voted by every member.
+    void register_groups(Host& host, const sn::group_space& space) override {
+        _space = space;
+        for (const auto k : e::k_data_group_kinds) {
+            _kinds.insert_or_assign(space.to_host(e::data_group_id(k)), k);
+        }
+        _raft = std::make_unique<raft_host>(e::ec2_raft_config<types>(
+            host.node_id(), typename types::network_client_type{host.client()},
+            host.server_for(space), _settings.data_dir, _settings.timing, _settings.log_level,
+            [kinds = _kinds](std::uint64_t group) {
+                const auto it = kinds.find(group);
+                return it == kinds.end() ? e::group_kind::none : it->second;
+            }));
+        kythira::mtls::client_config cc;
+        cc.ca_path = _settings.forward_ca;
+        cc.plaintext = _settings.plaintext;
+        cc.client_certificate = false;  // the HMAC authenticates
+        cc.timeout = _settings.propose_timeout + std::chrono::seconds(2);
+        _forward_client = std::make_unique<kythira::mtls::client>(cc);
+        for (const auto k : e::k_data_group_kinds) {
+            const auto local = e::data_group_id(k);
+            const auto id = space.to_host(local);
+            if (!_raft->has_group(id)) {
+                const auto r = e::kind_range(k);
+                _raft->create_group(e::data_group_descriptor(
+                    id,
+                    kythira::shard_range<std::string>{._start = space.to_host_key(*r._start),
+                                                      ._end = space.to_host_key(*r._end)},
+                    _settings.voters));
+            }
+            auto* node = _raft->group_node(id);
+            if (node == nullptr) {
+                throw std::runtime_error("ec2: the " + std::string(e::group_kind_name(k)) +
+                                         " group did not open on this node");
+            }
+            _groups.insert_or_assign(k, std::make_unique<group_type>(
+                                            *node, local, _settings.propose_timeout,
+                                            [this](const std::string& leader, std::uint64_t group,
+                                                   const std::vector<std::byte>& command) {
+                                                return forward(leader, group, command);
+                                            }));
+        }
+        _network_store = std::make_unique<e::replicated_network_store>(
+            *_groups.at(e::group_kind::catalog), *_groups.at(e::group_kind::network));
+        _key_pair_store =
+            std::make_unique<e::replicated_key_pair_store>(*_groups.at(e::group_kind::account));
+        _settings_store =
+            std::make_unique<e::replicated_settings_store>(*_groups.at(e::group_kind::account));
+    }
+
+    void start(sn::module_registry& /*registry*/) override {
+        _raft->start();
+        _raft_running = true;
+        _driving = true;
+        _driver = std::thread([this] { drive(); });
+
+        kythira::https::server_config hc;
+        hc.bind_address = _options._listen_host;
+        hc.port = _options._listen_port;
+        hc.tls_cert_path = _options._tls_cert_path;
+        hc.tls_key_path = _options._tls_key_path;
+        hc.insecure_plaintext = _options._allow_plaintext;
+        hc.max_body_bytes = _options._max_body_bytes;
+        _server = std::make_unique<kythira::https::server>(
+            hc,
+            [this](const kythira::https::request& req, const kythira::https::request_context& ctx) {
+                return handle(req, ctx);
+            },
+            [](bool warning, std::string_view message) {
+                std::cerr << "ec2: listener: " << (warning ? "warning: " : "") << message
+                          << std::endl;
+            });
+        // The stack needs the endpoint, which needs the port an ephemeral
+        // listener knows only once started; requests wait for the stack.
+        if (_options._listen_port == 0) {
+            _server->start();
+        }
+        const auto port = _options._listen_port == 0 ? _server->port() : _options._listen_port;
+        const auto endpoint =
+            _options._endpoint.empty() ? "localhost:" + std::to_string(port) : _options._endpoint;
+        {
+            const std::scoped_lock lock(_stack_mutex);
+            _stack = std::make_unique<e::ec2_region_stack>(
+                e::ec2_stores{*_network_store, *_key_pair_store, *_settings_store}, _options, _keys,
+                _types, endpoint, [] { return std::chrono::system_clock::now(); }, page_key());
+        }
+        if (_options._listen_port != 0) {
+            _server->start();
+        }
+        _api_port = port;
+        _started = true;
+        std::cout << "ec2 " << kythira::host_node_id_text(_settings.node_id)
+                  << " ready: region=" << _options._region << " api=" << port
+                  << " members=" << _settings.voters.size() << " groups=" << _groups.size()
+                  << std::endl;
+    }
+
+    void drain() override {
+        if (_server) {
+            _server->stop();
+        }
+    }
+
+    void stop() override {
+        _started = false;
+        drain();
+        _driving.store(false, std::memory_order_release);
+        if (_driver.joinable()) {
+            _driver.join();
+        }
+        // The groups stop before what reads them: stopping rejects every
+        // proposal a handler may still wait on.
+        if (_raft && _raft_running) {
+            _raft->stop();
+            _raft_running = false;
+        }
+    }
+
+    [[nodiscard]] auto health() const -> sn::module_health override {
+        if (!_started) {
+            return {false, "not started"};
+        }
+        for (const auto& [k, g] : _groups) {
+            if (!g->leader()) {
+                return {false, std::string(e::group_kind_name(k)) + " group has no leader"};
+            }
+        }
+        return {true, {}};
+    }
+
+    [[nodiscard]] auto metrics() const -> std::vector<sn::module_metric> override {
+        std::vector<sn::module_metric> out;
+        for (const auto& [k, g] : _groups) {
+            const std::vector<std::pair<std::string, std::string>> labels{
+                {"group", std::string(e::group_kind_name(k))}};
+            out.push_back({"group_leader", g->leads() ? 1.0 : 0.0, labels});
+            out.push_back({"group_applied_index", static_cast<double>(g->applied()), labels});
+            out.push_back({"proposals_forwarded", static_cast<double>(g->forwarded()), labels});
+            out.push_back(
+                {"forwarded_not_applied_in_time", static_cast<double>(g->lagging()), labels});
+        }
+        return out;
+    }
+
+    // ---- for tests -----------------------------------------------------------
+
+    [[nodiscard]] auto api_port() const -> std::uint16_t { return _api_port; }
+    [[nodiscard]] auto group(e::group_kind k) -> group_type& { return *_groups.at(k); }
+
+private:
+    /// Every member derives the same page-token key from the shared secret,
+    /// so a NextToken from one member pages on another; alone, any key.
+    [[nodiscard]] auto page_key() const -> std::optional<e::page_token_key> {
+        if (_settings.forward_secret.empty()) {
+            return std::nullopt;
+        }
+        const std::string text = "kythira-ec2 page tokens\n" + _settings.forward_secret;
+        e::page_token_key key{};
+        SHA256(reinterpret_cast<const unsigned char*>(text.data()),  // NOLINT
+               text.size(), key.data());
+        return key;
+    }
+
+    auto drive() -> void {
+        while (_driving.load(std::memory_order_acquire)) {
+            try {
+                (void)_raft->tick();
+            } catch (const std::exception& ex) {
+                std::cerr << "ec2: raft tick failed: " << ex.what() << std::endl;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    [[nodiscard]] auto forward(const std::string& leader, std::uint64_t group,
+                               const std::vector<std::byte>& command)
+        -> std::optional<e::forward::committed> {
+        const auto url = _settings.peer_urls.find(leader);
+        if (url == _settings.peer_urls.end() || _settings.forward_secret.empty()) {
+            return std::nullopt;
+        }
+        auto body = e::forward::encode_proposal(group, command);
+        const auto header = e::forward::sign(_settings.forward_secret, e::forward::k_propose_path,
+                                             body, std::chrono::system_clock::now());
+        const auto answer =
+            _forward_client->request("POST", url->second, std::string(e::forward::k_propose_path),
+                                     std::move(body), "application/octet-stream", "kythira-ec2",
+                                     {{std::string(e::forward::k_header), header}});
+        if (!answer || answer->first != 200U) {
+            return std::nullopt;
+        }
+        return e::forward::decode_committed(answer->second);
+    }
+
+    [[nodiscard]] auto handle(const kythira::https::request& req,
+                              const kythira::https::request_context& ctx)
+        -> kythira::https::response {
+        if (req.target() == e::forward::k_propose_path) {
+            return handle_forward(req);
+        }
+        e::ec2_region_stack* stack = nullptr;
+        {
+            const std::scoped_lock lock(_stack_mutex);
+            stack = _stack.get();
+        }
+        if (stack == nullptr) {
+            return plain(503, "starting\n", req.version());
+        }
+        return (*stack)(req, ctx);
+    }
+
+    [[nodiscard]] auto handle_forward(const kythira::https::request& req)
+        -> kythira::https::response {
+        if (req.method() != boost::beast::http::verb::post) {
+            return plain(405, "POST only\n", req.version());
+        }
+        const auto header = req[std::string(e::forward::k_header)];
+        if (!e::forward::verify(_settings.forward_secret, header, e::forward::k_propose_path,
+                                req.body(), std::chrono::system_clock::now())) {
+            return plain(403, "bad forward signature\n", req.version());
+        }
+        const auto p = e::forward::decode_proposal(req.body());
+        if (!p) {
+            return plain(400, "bad proposal\n", req.version());
+        }
+        const auto kind = e::kind_of_group(p->_group);
+        const auto it = _groups.find(kind);
+        if (it == _groups.end() || e::data_group_id(kind) != p->_group) {
+            return plain(404, "no such group\n", req.version());
+        }
+        auto done = it->second->propose_forwarded(p->_command);
+        if (!done) {
+            return plain(503, "not committed here\n", req.version());
+        }
+        kythira::https::response out{boost::beast::http::status::ok, req.version()};
+        out.set(boost::beast::http::field::content_type, "application/octet-stream");
+        out.body() = e::forward::encode_committed(*done);
+        out.prepare_payload();
+        return out;
+    }
+
+    [[nodiscard]] static auto plain(unsigned status, std::string body, unsigned version)
+        -> kythira::https::response {
+        kythira::https::response out{static_cast<boost::beast::http::status>(status), version};
+        out.set(boost::beast::http::field::content_type, "text/plain");
+        out.body() = std::move(body);
+        out.prepare_payload();
+        return out;
+    }
+
+    e::ec2_node_options _options;
+    data_settings _settings;
+    std::vector<kythira::aws_auth::static_key> _keys;
+    e::instance_type_catalog _types = e::instance_type_catalog::defaults();
+    sn::group_space _space = sn::group_space::standalone(sn::module_numbers::ec2);
+    std::map<std::uint64_t, e::group_kind> _kinds;
+    std::unique_ptr<raft_host> _raft;
+    bool _raft_running = false;
+    std::atomic<bool> _driving{false};
+    std::thread _driver;
+    std::unique_ptr<kythira::mtls::client> _forward_client;
+    std::map<e::group_kind, std::unique_ptr<group_type>> _groups;
+    std::unique_ptr<e::replicated_network_store> _network_store;
+    std::unique_ptr<e::replicated_key_pair_store> _key_pair_store;
+    std::unique_ptr<e::replicated_settings_store> _settings_store;
+    std::mutex _stack_mutex;
+    std::unique_ptr<e::ec2_region_stack> _stack;
+    std::unique_ptr<kythira::https::server> _server;
+    std::uint16_t _api_port = 0;
+    std::atomic<bool> _started{false};
+};
+
+}  // namespace kythira::ec2_node

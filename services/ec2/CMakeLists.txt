@@ -53,7 +53,8 @@ if(KYTHIRA_EC2_FLEET)
 endif()
 
 # ec2_node (task 1 placeholder; the daemon grows from task 3 on), before the
-# tests, which run it.
+# tests, which run it. cmd/ sets KYTHIRA_EC2_DATA_LAYER_AVAILABLE in this
+# scope for tests/ (task 12a-1).
 add_subdirectory(cmd)
 
 # The tests, under the guard the top level enters tests/ with. tests/
