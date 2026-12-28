@@ -451,6 +451,24 @@ bool member_address_settled() {
     return true;
 }
 
+/// A `done` for kill_holder_until: true once `moved()` (slots moved so far)
+/// has grown by `by` since its first call. kill_holder_until first calls it
+/// once another gateway holds the member, seconds after the kill, when every
+/// slot the killed holder finished is already counted: what moves after
+/// that is the new holder's work. The rest of the move is awaited apart: a
+/// whole third in small steps takes the bit63 runners 5 to 10 minutes after
+/// a takeover, with every step still moving (runs 52059317418,
+/// 52192031207), and a limit on "takeover" cannot tell that from a stall.
+std::function<bool()> moved_on(std::function<std::size_t()> moved, std::size_t by) {
+    return [moved = std::move(moved), by, from = std::optional<std::size_t>{}]() mutable {
+        const auto now = moved();
+        if (!from) {
+            from = now;
+        }
+        return now >= *from + by;
+    };
+}
+
 /// Kill the gateway holding the member, wait for `done` (another gateway
 /// carries on), then start it again.
 void kill_holder_until(const std::string& why, const std::function<bool()>& done,
@@ -697,8 +715,26 @@ void run_version(const server& srv) {
               300s),
         members_from_any());
     kill_holder_until(
-        "import 0-" + std::to_string(first_to), [&] { return all_see(member, 0, first_to, true); },
+        "import 0-" + std::to_string(first_to),
+        moved_on([&] { return slots_of(cli(first, {"CLUSTER", "NODES"}), member).size(); }, 32),
         300s);
+    // The new holder carries on; the rest goes in bigger steps (the
+    // running import takes the new STEP at its next renewal).
+    std::string imported;
+    BOOST_REQUIRE_MESSAGE(
+        await(
+            [&] {
+                imported = kythira_call(
+                    1, {"KYTHIRA.CLUSTER", "IMPORT", "0-" + std::to_string(first_to), "AUTH-USER",
+                        "ops", "AUTH-PASSWORD-ENV", "KYTHIRA_MIGRATE_OPS", "STEP", "256"});
+                return imported.starts_with("$");
+            },
+            60s),
+        imported);
+    BOOST_REQUIRE_MESSAGE(await([&] { return all_see(member, 0, first_to, true); }, 600s),
+                          "import 0-" << first_to << ": not finished after the takeover\n"
+                                      << members_from_any() << "\n"
+                                      << cli(first, {"CLUSTER", "NODES"}));
     BOOST_REQUIRE(await([] { return cluster_ok(); }, 60s));
 
     // A Redis primary fails; its replica is elected with the member voting.
@@ -795,7 +831,22 @@ void run_version(const server& srv) {
                     return slots_of(cli(1, {"CLUSTER", "NODES"}), primaries.at(t)).size() >= 500;
                 },
                 300s));
-            kill_holder_until("export " + range, back, 300s);
+            kill_holder_until(
+                "export " + range,
+                moved_on(
+                    [&] { return slots_of(cli(1, {"CLUSTER", "NODES"}), primaries.at(t)).size(); },
+                    32),
+                300s);
+            // The rest of the third in bigger steps, as for the import.
+            BOOST_REQUIRE_MESSAGE(await(
+                                      [&] {
+                                          exported = kythira_call(
+                                              1, {"KYTHIRA.CLUSTER", "EXPORT", range, "TO",
+                                                  primaries.at(t), "STEP", "256"});
+                                          return exported.starts_with("$");
+                                      },
+                                      60s),
+                                  exported);
         }
         BOOST_REQUIRE_MESSAGE(await(back, 600s), members_from_any()
                                                      << "\n"
