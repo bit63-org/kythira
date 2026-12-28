@@ -23,6 +23,8 @@
 
 #include <boost/json.hpp>
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -489,6 +491,26 @@ BOOST_AUTO_TEST_CASE(enrollment_goes_through_the_boot_surface_and_the_uplink) {
     const auto h = w2.host(id2);
     BOOST_TEST(h.state == checking);
     BOOST_TEST(h.certificate_serial == world::serial_in(r.body));
+
+    // Enrollment through a window is relayed the same way (task 21b).
+    w2.tpm = m::simulated_tpm("window host");
+    m::register_host_command c;
+    c.role = m::host_role::khold;
+    c.identity = {.ek_hash = m::bytes(32, 0x55), .macs = {"02:00:00:00:0c:05"}, .serial = "SN-5"};
+    c.power.driver = m::power_driver::simulated;
+    c.image_id = w2.image;
+    c.boot_node = "bn-1";
+    const auto id3 = w2.put(c).id;
+    w2.put(m::open_window_command{
+        .host_id = id3, .duration_ms = 60'000, .confirm_fingerprint = false});
+    w2.boot_role_image(id3);
+    r = post(apart, "window",
+             m::encode_window_request({.host_id = id3,
+                                       .mac = "02:00:00:00:0c:05",
+                                       .csr_pem = w2.tpm.csr(m::host_common_name(id3))}));
+    BOOST_TEST_REQUIRE(r.status == 200U, r.body);
+    BOOST_TEST((w2.host(id3).trust_level == m::trust::window));
+    BOOST_TEST(post(apart, "other", "{}").status == 404U);
 }
 
 // Renewal on the uplink listener (task 8b-3): the caller is the one host
@@ -892,4 +914,179 @@ BOOST_AUTO_TEST_CASE(a_kvm_hosts_key_custody_decides_how_it_enrolls_and_its_trus
     h = w.host(plain);
     BOOST_TEST((h.trust_level == m::trust::tpm));
     BOOST_TEST(m::service_view(h, nullptr).eligible(true));
+}
+
+// Task 21b: a host the operator opened a window for enrolls with only a
+// CSR from one of its MACs, the window is used up, and the certificate's
+// trust says how it enrolled; it renews over mutual TLS for the same key.
+BOOST_AUTO_TEST_CASE(a_host_enrolls_through_its_window_and_renews_for_the_same_key) {
+    world w;
+    const auto id = w.add_host();
+    const auto cn = m::host_common_name(id);
+    const auto body = [&](std::string mac, std::string csr) {
+        return m::encode_window_request({.host_id = id, .mac = std::move(mac), .csr_pem = csr});
+    };
+    const auto mac = std::string("02:00:00:00:0c:01");
+
+    // No window: refused, whatever the host's state.
+    w.boot_role_image(id);
+    auto a =
+        m::accept_window_enroll(w.registry, w.issuer, body(mac, w.tpm.csr(cn)), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "no enrollment window"), error_of(a));
+    BOOST_TEST(w.host(id).state == booting);
+
+    w.put(m::open_window_command{id, 60'000});
+    // Another MAC, another host's name, another boot node: refused, and
+    // nothing moves.
+    a = m::accept_window_enroll(w.registry, w.issuer, body("02:00:00:00:0c:99", w.tpm.csr(cn)),
+                                "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    a = m::accept_window_enroll(w.registry, w.issuer,
+                                body(mac, w.tpm.csr(m::host_common_name(id + 1))), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 400U, a.body);
+    a = m::accept_window_enroll(w.registry, w.issuer, body(mac, w.tpm.csr(cn)), "bn-2", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(w.host(id).state == booting);
+
+    // The operator has not confirmed the key yet (Requirement 6.2): the
+    // host is told its fingerprint, to show on its console, and nothing
+    // moves.
+    auto spki = m::check_csr(w.tpm.csr(cn), cn);
+    BOOST_TEST_REQUIRE(spki.ok(), spki.error());
+    const auto fingerprint = m::key_fingerprint(spki.value().spki);
+    a = m::accept_window_enroll(w.registry, w.issuer, body(mac, w.tpm.csr(cn)), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 409U, a.body);
+    BOOST_TEST(has(error_of(a), "awaiting_confirmation"), error_of(a));
+    BOOST_TEST(has(error_of(a), fingerprint), error_of(a));
+    BOOST_TEST(w.host(id).state == booting);
+
+    // A fingerprint confirmed for another key keeps this one out: a
+    // machine that only claims the MAC gets nothing.
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> other(EVP_EC_gen("P-256"),
+                                                                    &EVP_PKEY_free);
+    w.put(m::confirm_window_command{.host_id = id, .fingerprint = fingerprint});
+    a = m::accept_window_enroll(w.registry, w.issuer, body(mac, w.tpm.csr(cn, other.get())), "bn-1",
+                                ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    BOOST_TEST(has(error_of(a), "not the one the operator confirmed"), error_of(a));
+    BOOST_TEST(w.host(id).state == booting);
+    BOOST_TEST(w.host(id).window_fingerprint == fingerprint);
+
+    // Through the boot surface's handler, as a boot node relays it.
+    const auto handler = m::make_enrollment_handler(w.registry, w.issuer);
+    auto relayed = handler("window", body(mac, w.tpm.csr(cn)), "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(relayed.has_value());
+    BOOST_TEST_REQUIRE(relayed->first == 200U, relayed->second);
+    auto h = w.host(id);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST((h.trust_level == m::trust::window));
+    BOOST_TEST(h.window_expires_ms == 0);
+    BOOST_TEST(!h.window_confirm);
+    BOOST_TEST(h.window_fingerprint.empty());
+    BOOST_TEST(h.ak_public.empty());
+    const auto serial = world::serial_in(relayed->second);
+    BOOST_TEST(m::same_serial(h.certificate_serial, serial));
+
+    // Renewal: the CSR must be for the key the presented certificate holds.
+    const std::vector<std::string> sans{"urn:kythira:metal:host:" + std::to_string(id)};
+    auto renew = [&](const std::string& csr, std::string_view key, std::string_view presented) {
+        return m::serve_host_renewal(w.registry, w.issuer, "POST", m::host_renew_window_path,
+                                     m::encode_window_renew_request(csr), sans, presented, ++w.now,
+                                     key);
+    };
+    auto r = renew(w.tpm.csr(cn, other.get()), fingerprint, serial);
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(r->status == 403U, r->body);
+    BOOST_TEST(has(error_of(*r), "Requirement 6.8"), error_of(*r));
+    r = renew(w.tpm.csr(cn), fingerprint, "01");
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(r->status == 403U, r->body);
+    r = renew(w.tpm.csr(cn), fingerprint, serial);
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST_REQUIRE(r->status == 200U, r->body);
+    h = w.host(id);
+    BOOST_TEST(m::same_serial(h.certificate_serial, world::serial_in(r->body)));
+    BOOST_TEST((h.trust_level == m::trust::window));
+
+    // The window was used up: the host enrolls through it again only once
+    // the operator opens another.
+    a = m::accept_window_enroll(w.registry, w.issuer, body(mac, w.tpm.csr(cn)), "bn-1", ++w.now);
+    BOOST_TEST(a.status == 403U, a.body);
+    auto late = w.registry.propose(
+        {.now_ms = ++w.now,
+         .actor = "operator",
+         .op = m::confirm_window_command{.host_id = id, .fingerprint = fingerprint}});
+    BOOST_TEST_REQUIRE(late.has_value());
+    BOOST_TEST((late->status == m::registry_status::wrong_state), late->detail);
+
+    // A TPM-enrolled host renews with a quote, never through the window path.
+    w.tpm = m::simulated_tpm("tpm host");
+    for (const unsigned pcr : {0U, 2U, 7U}) {
+        w.tpm.extend(pcr, bytes_of("firmware"));
+    }
+    w.tpm.extend(m::image_pcr, bytes_of("role image"));
+    m::register_host_command c;
+    c.role = m::host_role::khold;
+    c.identity = {
+        .ek_hash = m::ek_hash(w.tpm.ek_public()), .macs = {"02:00:00:00:0c:02"}, .serial = "SN-2"};
+    c.power.driver = m::power_driver::simulated;
+    c.image_id = w.image;
+    c.boot_node = "bn-1";
+    const auto quoted = w.put(c).id;
+    w.boot_role_image(quoted);
+    const auto quoted_serial = w.enroll(quoted);
+    const auto quoted_cn = m::host_common_name(quoted);
+    auto quoted_spki = m::check_csr(w.tpm.csr(quoted_cn), quoted_cn);
+    BOOST_TEST_REQUIRE(quoted_spki.ok());
+    r = m::serve_host_renewal(w.registry, w.issuer, "POST", m::host_renew_window_path,
+                              m::encode_window_renew_request(w.tpm.csr(quoted_cn)),
+                              {"urn:kythira:metal:host:" + std::to_string(quoted)}, quoted_serial,
+                              ++w.now, m::key_fingerprint(quoted_spki.value().spki));
+    BOOST_TEST_REQUIRE(r.has_value());
+    BOOST_TEST(r->status == 403U, r->body);
+    BOOST_TEST(has(error_of(*r), "fresh quote"), error_of(*r));
+}
+
+// An antikythera host whose helm keeps its keys in software enrolls only
+// through a window, and is hosted_software, which placement asks for.
+BOOST_AUTO_TEST_CASE(a_software_custody_kvm_host_enrolls_through_a_window_as_hosted_software) {
+    world w;
+    w.tpm.extend(m::extra_files_pcr, bytes_of("helm guest image"));
+    const auto image = w.put(m::put_image_command{.name = "hull-1",
+                                                  .role = m::host_role::vm_host,
+                                                  .kind = m::host_kind::antikythera,
+                                                  .s3_bucket = "images",
+                                                  .s3_key = "hull-1.efi",
+                                                  .digest = m::bytes(32, 8),
+                                                  .pcr11 = w.tpm.pcr(m::image_pcr),
+                                                  .pcr13 = w.tpm.pcr(m::extra_files_pcr)})
+                           .id;
+    m::register_host_command c;
+    c.cls = m::host_class::diskless;
+    c.role = m::host_role::vm_host;
+    c.kind = m::host_kind::antikythera;
+    c.identity = {.ek_hash = m::bytes(32, 0x44), .macs = {"02:00:00:00:21:04"}, .serial = "SN-4"};
+    c.power.driver = m::power_driver::simulated;
+    c.image_id = image;
+    c.boot_node = "bn-1";
+    c.custody = m::key_custody::software;
+    const auto id = w.put(c).id;
+    // The operator may open a window that needs no confirmation.
+    w.put(
+        m::open_window_command{.host_id = id, .duration_ms = 60'000, .confirm_fingerprint = false});
+    w.boot_role_image(id);
+    const auto cn = m::host_common_name(id);
+    const auto a = m::accept_window_enroll(
+        w.registry, w.issuer,
+        m::encode_window_request(
+            {.host_id = id, .mac = "02:00:00:00:21:04", .csr_pem = w.tpm.csr(cn)}),
+        "bn-1", ++w.now);
+    BOOST_TEST_REQUIRE(a.status == 200U, a.body);
+    const auto h = w.host(id);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST((h.trust_level == m::trust::hosted_software));
+    const auto view = m::service_view(h, nullptr);
+    BOOST_TEST(!view.eligible(false));  // until the operator allows it
+    BOOST_TEST(!view.eligible(true));
 }

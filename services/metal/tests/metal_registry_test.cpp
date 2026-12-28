@@ -903,11 +903,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 79U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 79, current.end(),
+    BOOST_TEST_REQUIRE(current.size() > 84U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 84, current.end(),
                                    [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 79);
+        std::vector<std::byte> out(current.begin(), current.end() - 84);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -915,13 +915,13 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     auto v1 = older(1, 16);
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
-          older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76)}) {
+          older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{14};
+    v1[0] = std::byte{15};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1135,6 +1135,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                         .certificate_serial = "a1",
                                                         .ak_public = hash_of(3),
                                                         .certificate_issuer = hash_of(6)});
+    ops.emplace_back(m::confirm_window_command{.host_id = 3, .fingerprint = std::string(64, 'a')});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 8);
 
     std::mt19937_64 rng(42);
@@ -1198,6 +1199,8 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             if (!pi->pcr13.empty()) {  // before task 7c's PCR 13
                 older = {bytes.size() - 4 - pi->pcr13.size()};
             }
+        } else if (std::holds_alternative<m::open_window_command>(op)) {
+            older = {bytes.size() - 1};  // before task 21b's confirmation flag
         } else if (const auto* sc = std::get_if<m::set_certificate_command>(&op)) {
             if (!sc->certificate_issuer.empty()) {  // before task 14a-2's issuer
                 older = {bytes.size() - 4 - sc->certificate_issuer.size()};

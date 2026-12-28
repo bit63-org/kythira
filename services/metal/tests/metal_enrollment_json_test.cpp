@@ -123,3 +123,24 @@ BOOST_AUTO_TEST_CASE(decoders_refuse_malformed_bodies) {
     // Deeply nested input is refused before it costs anything.
     BOOST_TEST(!m::decode_begin_request(std::string(100, '[') + std::string(100, ']')).ok());
 }
+
+// Task 21b: the window bodies round-trip, and refuse what they must.
+BOOST_AUTO_TEST_CASE(window_bodies_round_trip_and_refuse_malformed_ones) {
+    const m::window_request w{.host_id = 7, .mac = "02:00:00:00:00:07", .csr_pem = "PEM"};
+    const auto decoded = m::decode_window_request(m::encode_window_request(w));
+    BOOST_TEST_REQUIRE(decoded.ok(), decoded.error());
+    BOOST_TEST((decoded.value() == w));
+    BOOST_TEST(!m::decode_window_request(R"({"host_id":0,"mac":"m","csr":"c"})").ok());
+    BOOST_TEST(!m::decode_window_request(R"({"host_id":7,"csr":"c"})").ok());
+    BOOST_TEST(!m::decode_window_request(R"({"host_id":7,"mac":"m","csr":"c","x":1})").ok());
+    BOOST_TEST(
+        !m::decode_window_request(
+             m::encode_window_request(
+                 {.host_id = 7, .mac = "m", .csr_pem = std::string(m::max_csr_pem + 1, 'a')}))
+             .ok());
+    const auto renew = m::decode_window_renew_request(m::encode_window_renew_request("PEM"));
+    BOOST_TEST_REQUIRE(renew.ok(), renew.error());
+    BOOST_TEST(renew.value() == "PEM");
+    BOOST_TEST(!m::decode_window_renew_request(R"({})").ok());
+    BOOST_TEST(!m::decode_window_renew_request(R"({"csr":1})").ok());
+}

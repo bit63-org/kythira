@@ -76,6 +76,9 @@ enum class api_operation : std::uint8_t {
     // Requirement 14.3, task 14a-2: whether every host holds a
     // certificate from a region's own CA, before its link is cut.
     verify_region_cutover,
+    // Requirement 6.2, task 21b: the operator confirms the key
+    // fingerprint a host in an enrollment window shows on its console.
+    confirm_enrollment_window,
 };
 
 struct api_operation_info {
@@ -87,7 +90,7 @@ struct api_operation_info {
     bool on_host;
 };
 
-inline constexpr std::array<api_operation_info, 30> api_operations = {{
+inline constexpr std::array<api_operation_info, 31> api_operations = {{
     {api_operation::register_host, "RegisterHost", true, false},
     {api_operation::update_host, "UpdateHost", true, true},
     {api_operation::describe_hosts, "DescribeHosts", false, false},
@@ -118,6 +121,7 @@ inline constexpr std::array<api_operation_info, 30> api_operations = {{
     {api_operation::remove_registry_member, "RemoveRegistryMember", true, false},
     {api_operation::describe_registry_members, "DescribeRegistryMembers", false, false},
     {api_operation::verify_region_cutover, "VerifyRegionCutover", false, false},
+    {api_operation::confirm_enrollment_window, "ConfirmEnrollmentWindow", true, true},
 }};
 
 // `info` indexes the table by the enum: every entry sits at its own value.
@@ -171,11 +175,11 @@ inline constexpr std::string_view host_arn_template =
     aws_auth::static_role_table t;
     t.service_prefix = std::string(api_service);
     t.read_only = {"Describe*"};
-    t.read_write = {"RegisterHost",     "UpdateHost",      "OpenEnrollmentWindow",
-                    "ProvisionHost",    "ReprovisionHost", "CordonHost",
-                    "UncordonHost",     "DrainHost",       "DeprovisionHost",
-                    "DeclareHostLost",  "RetireHost",      "DiscardUnclaimedHost",
-                    "UpdateHostLayout", "ConfirmPowerTask"};
+    t.read_write = {"RegisterHost",     "UpdateHost",       "OpenEnrollmentWindow",
+                    "ProvisionHost",    "ReprovisionHost",  "CordonHost",
+                    "UncordonHost",     "DrainHost",        "DeprovisionHost",
+                    "DeclareHostLost",  "RetireHost",       "DiscardUnclaimedHost",
+                    "UpdateHostLayout", "ConfirmPowerTask", "ConfirmEnrollmentWindow"};
     return t;
 }
 

@@ -221,8 +221,11 @@ BOOST_AUTO_TEST_CASE(json_bodies) {
     c.pcrs = {0, 2, 7, 11, 15};
     const auto challenge = as_bytes(m::encode_challenge(c, m::session_lifetime));
     const auto renew = as_bytes(std::string(R"({"host_id":7})"));
+    const auto window = as_bytes(m::encode_window_request(
+        {.host_id = 7, .mac = "02:00:00:00:00:07", .csr_pem = std::string(sw::csr_pem)}));
+    const auto window_renew = as_bytes(m::encode_window_renew_request(sw::csr_pem));
     for (int i = 0; i < iterations(); ++i) {
-        switch (i % 4) {
+        switch (i % 6) {
             case 0: {
                 const auto r = m::decode_finish_request(as_string(mutate(finish, rng)));
                 if (r) {
@@ -238,6 +241,16 @@ BOOST_AUTO_TEST_CASE(json_bodies) {
                 break;
             case 2:
                 (void)m::decode_renew_begin_request(as_string(mutate(renew, rng)));
+                break;
+            case 3: {
+                const auto r = m::decode_window_request(as_string(mutate(window, rng)));
+                if (r) {
+                    BOOST_TEST(m::decode_window_request(m::encode_window_request(*r)).ok());
+                }
+                break;
+            }
+            case 4:
+                (void)m::decode_window_renew_request(as_string(mutate(window_renew, rng)));
                 break;
             default:
                 (void)m::decode_challenge(as_string(mutate(challenge, rng)));

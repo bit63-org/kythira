@@ -1162,7 +1162,8 @@ public:
                     .content_type = "application/json",
                     .body = std::move(r->second)};
         }
-        if (path == "/v1/enroll/begin" || path == "/v1/enroll/finish") {
+        if (path == "/v1/enroll/begin" || path == "/v1/enroll/finish" ||
+            path == "/v1/enroll/window") {
             // A host's enrollment (task 8b), relayed unchanged: the data
             // layer answers it from the registry.
             if (req.method != "POST") {

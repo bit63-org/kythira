@@ -490,4 +490,76 @@ struct finish_request {
     return boost::json::serialize(o);
 }
 
+// ---- enrollment through a window (task 21b, Requirements 6.2, 6.7, 6.8) ----------------
+
+/// `POST /v1/enroll/window`: a host the operator opened a window for sends
+/// the MAC it boots from and a CSR naming it; answered as
+/// `/v1/enroll/finish` is.
+///
+///     {"host_id": 7, "mac": "02:00:00:00:00:07",
+///      "csr": "-----BEGIN CERTIFICATE REQUEST-----\n..."}
+struct window_request {
+    std::uint64_t host_id = 0;
+    std::string mac;
+    std::string csr_pem;
+
+    friend auto operator==(const window_request&, const window_request&) -> bool = default;
+};
+
+[[nodiscard]] inline auto encode_window_request(const window_request& r) -> std::string {
+    return boost::json::serialize(
+        boost::json::object{{"host_id", r.host_id}, {"mac", r.mac}, {"csr", r.csr_pem}});
+}
+
+[[nodiscard]] inline auto decode_window_request(std::string_view body)
+    -> tpm2::decoded<window_request> {
+    using result = tpm2::decoded<window_request>;
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields f(*o, "");
+    window_request r;
+    r.host_id = f.u64("host_id");
+    r.mac = f.string("mac");
+    r.csr_pem = f.string("csr");
+    if (auto e = f.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (r.host_id == 0) {
+        return result::fail("host_id must be positive");
+    }
+    if (r.csr_pem.size() > max_csr_pem) {
+        return result::fail("csr is larger than 16 KiB");
+    }
+    return r;
+}
+
+/// `POST /kythira-metal/v1/host/renew/window` over mutual TLS: a host that
+/// enrolled through a window renews with a CSR for the key its current
+/// certificate holds (Requirement 6.8), with no quote.
+///
+///     {"csr": "-----BEGIN CERTIFICATE REQUEST-----\n..."}
+[[nodiscard]] inline auto encode_window_renew_request(std::string_view csr_pem) -> std::string {
+    return boost::json::serialize(boost::json::object{{"csr", csr_pem}});
+}
+
+[[nodiscard]] inline auto decode_window_renew_request(std::string_view body)
+    -> tpm2::decoded<std::string> {
+    using result = tpm2::decoded<std::string>;
+    auto o = detail::parse_object(body);
+    if (!o) {
+        return result::fail(o.error());
+    }
+    detail::fields f(*o, "");
+    auto csr = f.string("csr");
+    if (auto e = f.finish(); !e.empty()) {
+        return result::fail(e);
+    }
+    if (csr.size() > max_csr_pem) {
+        return result::fail("csr is larger than 16 KiB");
+    }
+    return csr;
+}
+
 }  // namespace kythira::metal
