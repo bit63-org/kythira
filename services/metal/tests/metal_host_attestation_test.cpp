@@ -222,7 +222,11 @@ BOOST_AUTO_TEST_CASE(a_service_vm_reads_its_marker_and_its_hosts_line) {
     auto s = init::parse_service_vm_marker("s3_storage\n");
     BOOST_TEST_REQUIRE(s.ok());
     BOOST_TEST(*s == "s3_storage");
-    for (const auto* bad : {"s3_storage", "khold\n", "s3_storage\n\n", "\n", ""}) {
+    // khold's VM runs here too (khold task 32), enrolled through helm.
+    auto k = init::parse_service_vm_marker("khold\n");
+    BOOST_TEST_REQUIRE(k.ok());
+    BOOST_TEST(*k == "khold");
+    for (const auto* bad : {"s3_storage", "khold", "vm_host\n", "s3_storage\n\n", "\n", ""}) {
         BOOST_TEST(!init::parse_service_vm_marker(bad).ok(), bad);
     }
     const std::string file =

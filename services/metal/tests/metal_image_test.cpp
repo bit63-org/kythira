@@ -744,6 +744,14 @@ BOOST_AUTO_TEST_CASE(a_service_vm_takes_its_host_from_the_frame) {
 
     BOOST_TEST(!init::service_vm_host_from_frame(*f, "").ok());
     BOOST_TEST(!init::service_vm_host_from_frame(*f, "http://boot.lan").ok());
+    // khold's VM enrolls through helm: no boot node, but a bad one given
+    // is still refused.
+    auto k = init::service_vm_host_from_frame(*f, "", false);
+    BOOST_TEST_REQUIRE(k.ok(), (k.ok() ? "" : k.error()));
+    BOOST_TEST(k->host_id == 7U);
+    BOOST_TEST(k->boot_url.empty());
+    BOOST_TEST(init::service_vm_line(*k, "khold").ok());
+    BOOST_TEST(!init::service_vm_host_from_frame(*f, "http://boot.lan", false).ok());
     auto none = init::decode_akpv_frame(frame(2, 7, 9, 5, ""));
     BOOST_TEST_REQUIRE(none.ok());
     auto r = init::service_vm_host_from_frame(*none, "https://boot.lan:8471");

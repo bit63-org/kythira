@@ -533,6 +533,13 @@ This document lists the dependencies required to build and use the network simul
   `swtpm-tools` and `tpm2-tools`, but no OVMF. `images/uki/pcr13.py`
   predicts PCR 13 for systemd-stub's measurement of a slot's `*.raw`
   extra files.
+- **The khold service VM image** (khold task 32, `build.sh --image
+  service_vm --service-vm khold`) adds antikythera's `ak-khold`, built
+  from an antikythera checkout with `g++-14` (or Clang 19), `cmake` and
+  `ninja-build`; it needs only OpenSSL beside the C++ runtime. Its QEMU
+  check (`khold_vm_boot_check.py`, the Metal Module workflow's khold-vm
+  job) also needs `/dev/vhost-vsock` (`modprobe vhost_vsock`), but no
+  TPM tools.
 
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every

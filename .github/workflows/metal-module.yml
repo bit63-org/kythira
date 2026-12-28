@@ -805,3 +805,101 @@ jobs:
             --kernel-src "$RUNNER_TEMP/linux" \
             --service "$RUNNER_TEMP/metal-bin/khold_node" \
             --provider "$RUNNER_TEMP/kythira-metal-tpm.so"
+
+  khold-vm:
+    # khold-block-service task 32 (Requirement 22.1): the khold service VM
+    # image built (the init, the build job's khold_node and antikythera's
+    # ak-khold in the service-vm kernel's vmlinux) and booted in QEMU
+    # through its PVH entry with hull's frame as its initrd and a
+    # vhost-vsock device, as Cloud Hypervisor gives hull's VMs. The init
+    # readies its NVMe drive and starts ak-khold over the node; ak-khold
+    # beats the harness's vsock port 2051 while the node runs and listens
+    # for helm on port 2050, and the node serves TLS with the certificate
+    # ak-khold keeps (tests/tools/khold_vm_boot_check.py). helm's
+    # enrollment itself is harbor's (antikythera hull task 12f).
+    name: Metal khold service VM in QEMU
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # antikythera main with #362 (ak-khold --sideband vsock:PORT and
+      # --heartbeat). Move it with the overlay port's REF when either moves.
+      AK_REF: 68b7afc7608e43d8a6c90ad76fa0bfd9855aa129
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout antikythera
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: bit63-org/antikythera
+          ref: ${{ env.AK_REF }}
+          path: antikythera
+
+      - name: Fetch khold_node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metal-node
+          path: ${{ runner.temp }}/metal-bin
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 900 sudo apt-get install -y --no-install-recommends \
+                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 g++-13 g++-14 cmake ninja-build libboost-json-dev liblzma-dev libatomic1 \
+                 zstd qemu-system-x86; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Let the runner use KVM and vhost-vsock
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # The check needs it (it skips, and so fails here, without it).
+          sudo modprobe vhost_vsock
+          sudo chmod 0666 /dev/vhost-vsock
+          ls -l /dev/vhost-vsock
+
+      - name: Unpack the kernel source
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+
+      - name: Build the image's init
+        run: |
+          g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
+            -DKYTHIRA_HAS_OPENSSL \
+            services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
+            -lboost_json -lssl -lcrypto
+
+      - name: Build ak-khold
+        # antikythera needs GCC 14 or Clang 19 (std::expected, std::println).
+        run: |
+          cmake -S antikythera -B "$RUNNER_TEMP/ak-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DAK_TESTS=OFF -DCMAKE_CXX_COMPILER=g++-14
+          ninja -C "$RUNNER_TEMP/ak-build" ak-khold
+
+      - name: Boot the khold service VM
+        run: |
+          chmod +x "$RUNNER_TEMP/metal-bin/khold_node"
+          python3 services/metal/tests/tools/khold_vm_boot_check.py \
+            --init "$RUNNER_TEMP/kythira-metal-image" \
+            --uki-build services/metal/images/uki/build.sh \
+            --kernel-src "$RUNNER_TEMP/linux" \
+            --service "$RUNNER_TEMP/metal-bin/khold_node" \
+            --ak-khold "$RUNNER_TEMP/ak-build/src/ak-khold"

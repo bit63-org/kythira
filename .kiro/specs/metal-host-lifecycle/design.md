@@ -185,6 +185,19 @@ beats after its first 60 s. The init reconnects after any failed beat,
 so a hull restart costs a beat, not the VM. The text file is still read
 when the initrd holds no frame.
 
+The khold service VM (khold-block-service task 32) is built from the
+same kernel and init with `--service-vm khold`: its root holds
+`khold_node` and antikythera's `ak-khold`, the controller's storage CA
+and no TPM key provider. Its node is not enrolled by metal: hull gives
+it no vTPM, and ak-khold asks the storage CA for the node's certificate
+through helm's sideband, which hull joins from the helm guest to the
+VM's vsock port 2050, exactly as on a storage board. So the init, with
+the `khold` marker, needs no TPM and no boot node; it takes the host
+from the frame, readies the drives and runs ak-khold with the node under
+it, the bus addresses, EIDs and controller keys from the image's
+service.env (`image_khold_vm.hpp`). ak-khold, not the init, beats hull,
+and only while the node runs.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come
