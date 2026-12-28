@@ -4,14 +4,14 @@
 name: Image release
 
 # The image release pipeline (.kiro/specs/image-release-pipeline/). This
-# first part tests the fleet profile parser (task 2) and the sign stage's
-# tools (tasks 3-4) on every change to them: releases/kms_sign.py against
-# a local stand-in for AWS KMS (releases/tests/fake_aws.py),
-# releases/sb_sign.py byte for byte against sbsign and through sbverify,
-# releases/make_db_cert.py, and shellcheck on the KMS provisioning script
-# and releases/build-images.sh. No job here holds a credential or reaches
-# AWS; the build, sign and publish stages (tasks 6-8) add their jobs to
-# this workflow.
+# first part tests the fleet profile parser (task 2), the sign stage's
+# tools (tasks 3-4) and the publisher (task 8) on every change to them:
+# releases/kms_sign.py against a local stand-in for AWS KMS
+# (releases/tests/fake_aws.py), releases/sb_sign.py byte for byte against
+# sbsign and through sbverify, releases/make_db_cert.py, and shellcheck on
+# the KMS provisioning script and releases/build-images.sh. No job here
+# holds a credential or reaches AWS; the build, sign and publish stages
+# (tasks 6-8) add their jobs to this workflow.
 
 on:
   pull_request:
@@ -56,6 +56,8 @@ jobs:
         run: |
           python3 -I releases/tests/test_fleet_profile.py -v
           python3 -I releases/fleet_profile.py check releases/fleets/test.conf
+      - name: publish.py against store and metal stand-ins
+        run: python3 -I releases/tests/test_publish.py -v
       - name: kms_sign.py against the KMS stand-in
         run: python3 -I releases/tests/test_kms_sign.py -v
       - name: sb_sign.py and make_db_cert.py against sbsign and sbverify
