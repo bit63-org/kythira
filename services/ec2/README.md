@@ -78,6 +78,8 @@ Built when `CONFIG_EC2=y` (`services/ec2/Kconfig`, off by default).
 | `include/kythira/ec2/ec2_volume_backend.hpp` | the volume operations' backend over a volume group's master (`KYTHIRA_EC2_FLEET`); its test is a case of `ec2_volume_master_test` | 11 |
 | `include/kythira/ec2/ec2_data_groups.hpp`, `ec2_forward.hpp`, `ec2_raft.hpp` | the data groups (`KYTHIRA_EC2_FLEET`): one Raft group per kind (catalog, account, network; the kind in the top byte of the group id), the state machine holding that kind's parts with a versioned snapshot, the replicated stores the services run over, proposals forwarded to the leader with an HMAC (`EC2_FORWARD_SECRET`) and read-your-writes on the local replica | 12a |
 | `tests/ec2_data_groups_test.cpp` | group ids, which parts a command reaches, the services over the groups, snapshots, the forward codec and signature | 12a |
+| `include/kythira/ec2/ec2_fleet_layer.hpp` | the fleet layer over the data groups (`KYTHIRA_EC2_FLEET`): the server group (`server` kind) and the signing key table (a catalog part) as the link listener and workers reach them, the PKCS#11 Ed25519 signer (`CKM_EDDSA`; the key stays on the token), the admin calls (servers, signing keys), the leader's fleet pass (signing the outbox, answering role certificate requests) | 12a |
+| `tests/ec2_fleet_layer_test.cpp` | the admin calls, key rotation checks, the fleet pass, and the PKCS#11 signer on a SoftHSM2 token where one is installed | 12a |
 | `cmd/ec2_node/` | the daemon: the full front end on core's Beast server (settings from `EC2_*`, `ec2_node_options.hpp`); with `KYTHIRA_NODE_ID` set (and a `KYTHIRA_EC2_FLEET` build) it hosts the data groups on a multi-raft host (`ec2_module.hpp`) and every member serves the API, otherwise the same operations run over in-process stores; operations without a service answer `UnsupportedOperation`; `--self-test` checks the operation table | 1, 4, 12a |
 | `tests/ec2_module_test.cpp` | three in-process `ec2_node` members: writes on any member reach every member, leader loss, a full restart, page tokens across members, refused settings | 12a |
 | `include/kythira/ec2/ec2_volume_classes.hpp`, `include/kythira/ec2/ec2_volume_router.hpp` | each volume class's block backend (`EC2_VOLUME_BACKENDS`, `hold` by default), and the router that sends new volumes to their class's backend and every other call to the backend holding the volume; khold's backend is the khold module's, reached through core's `raft/block_volume_backend.hpp` | khold 21 |
@@ -130,6 +132,11 @@ the node settings every Kythira daemon takes (`KYTHIRA_NODE_ID`,
 | `EC2_PEER_URLS` | `id=https://host:port,...`, where each member's API listens; default each peer's host on the port `EC2_LISTEN` names |
 | `EC2_FORWARD_CA` | the CA a forward's server certificate is checked against; default the node CA |
 | `EC2_PROPOSE_TIMEOUT_MS` | how long a write waits for its commit (default 5000, at least 100) |
+| `EC2_LINK_PORT` | helm's management link (TLS 1.3, mutual), on `EC2_LISTEN`'s host; needs `EC2_LINK_CA` (the CA helm's link certificates chain to); serves `EC2_LINK_CERT` / `EC2_LINK_KEY` (default the node's) |
+| `EC2_ADMIN_PORT` | the internal mutual-TLS listener for the admin calls (`POST /kythira-ec2/v1/admin`), answering only the URI SANs in `EC2_ADMIN_CLIENTS` whose certificates chain to `EC2_ADMIN_CA` (default the node CA) |
+| `EC2_SIGNER_PKCS11_URI` | the token holding the controller's Ed25519 keys, e.g. `pkcs11:token=ec2?module-path=/usr/lib/softhsm/libsofthsm2.so&pin-source=/run/ec2-pin`; a key's `Ref` is its label. Without it nothing is signed |
+| `EC2_STORAGE_CA_CERT`, `EC2_STORAGE_CA_KEY` | the storage CA that answers storage roles' certificate requests; without it none are answered |
+| `EC2_FLEET_INTERVAL_MS` | how often the server group's leader signs and answers (default 500) |
 
 Every member serves the whole API. Writes go to the group's leader
 (forwarded when this member does not lead) and answer once this member's
@@ -137,6 +144,14 @@ replica has applied them; describes read the local replica, so another
 member may lag a moment, as EC2's own reads do. `/health` is unhealthy
 while a group has no leader this member knows; `/metrics` shows each
 group's leader, applied index and forwards.
+
+To bring a server under the controller: generate an Ed25519 key on the
+token, `AddSigningKey` with its public key and label, `UseSigningKey`
+(refused unless this member's signer can sign with it), then
+`RegisterServer` for each server (metal does this for the hosts it
+enrolls). helm then links to any member's `EC2_LINK_PORT`; the server
+group's leader signs every command recorded for it, and the link sends
+them in order.
 
 ## What a split into its own repository would still need
 

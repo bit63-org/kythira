@@ -19,12 +19,12 @@
 ///
 /// | Kind | Parts | Holds |
 /// |---|---|---|
-/// | catalog | catalog | allocators, ClientTokens, default VPCs |
-/// | account | settings, key pairs | per-account defaults and key pairs |
-/// | network | network | VPCs, subnets, route tables, ENIs |
+/// | catalog | catalog, key table | allocators, ClientTokens, default VPCs; the controller's
+/// signing keys | | account | settings, key pairs | per-account defaults and key pairs | | network
+/// | network | VPCs, subnets, route tables, ENIs | | server | server group | each antikythera
+/// server: registration, link, reports, outbox |
 ///
-/// The server and volume kinds (tasks 12a-2 and 12a-3) and the catalog's
-/// signing key table join the table with their parts.
+/// The volume kind (task 12a-3) joins the table with its parts.
 ///
 /// ### One state machine of parts
 ///
@@ -52,6 +52,8 @@
 #include <kythira/ec2/ec2_codec.hpp>
 #include <kythira/ec2/ec2_key_pairs.hpp>
 #include <kythira/ec2/ec2_network_group.hpp>
+#include <kythira/ec2/ec2_server_group.hpp>
+#include <kythira/ec2/ec2_signer.hpp>
 #include <kythira/ec2/ec2_vpc_service.hpp>
 
 #include <array>
@@ -73,6 +75,7 @@ enum class group_kind : std::uint8_t {
     catalog = 1,
     account = 2,
     network = 3,
+    server = 4,
 };
 
 /// The state machines a group may hold. Numbers are on the wire and in
@@ -82,6 +85,8 @@ enum class data_part : std::uint8_t {
     settings = 2,
     key_pairs = 3,
     network = 4,
+    server_group = 5,
+    key_table = 6,
 };
 
 inline constexpr unsigned k_group_kind_shift = 48;
@@ -96,7 +101,7 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
 /// The kind of a local group ID; `none` for one the data layer never made.
 [[nodiscard]] constexpr auto kind_of_group(std::uint64_t local_group) -> group_kind {
     const auto k = local_group >> k_group_kind_shift;
-    return k >= 1 && k <= 3 ? static_cast<group_kind>(k) : group_kind::none;
+    return k >= 1 && k <= 4 ? static_cast<group_kind>(k) : group_kind::none;
 }
 
 [[nodiscard]] constexpr auto group_kind_name(group_kind k) -> std::string_view {
@@ -107,6 +112,8 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
             return "account";
         case group_kind::network:
             return "network";
+        case group_kind::server:
+            return "server";
         case group_kind::none:
             break;
     }
@@ -114,18 +121,20 @@ inline constexpr std::uint64_t k_group_index_mask = (std::uint64_t{1} << k_group
 }
 
 /// The groups the data layer opens, in the order it opens them.
-inline constexpr std::array<group_kind, 3> k_data_group_kinds{
-    group_kind::catalog, group_kind::account, group_kind::network};
+inline constexpr std::array<group_kind, 4> k_data_group_kinds{
+    group_kind::catalog, group_kind::account, group_kind::network, group_kind::server};
 
 /// The parts each kind holds.
 [[nodiscard]] constexpr auto holds_part(group_kind k, data_part p) -> bool {
     switch (k) {
         case group_kind::catalog:
-            return p == data_part::catalog;
+            return p == data_part::catalog || p == data_part::key_table;
         case group_kind::account:
             return p == data_part::settings || p == data_part::key_pairs;
         case group_kind::network:
             return p == data_part::network;
+        case group_kind::server:
+            return p == data_part::server_group;
         case group_kind::none:
             break;
     }
@@ -175,6 +184,10 @@ public:
                 return _key_pairs.apply(inner, index);
             case data_part::network:
                 return _network.apply(inner, index);
+            case data_part::server_group:
+                return _servers.apply(inner, index);
+            case data_part::key_table:
+                return _key_table.apply(inner, index);
         }
         return {};
     }
@@ -230,10 +243,13 @@ public:
     [[nodiscard]] auto settings() const -> const settings_state_machine& { return _settings; }
     [[nodiscard]] auto key_pairs() const -> const key_pair_state_machine& { return _key_pairs; }
     [[nodiscard]] auto network() const -> const network_state_machine& { return _network; }
+    [[nodiscard]] auto servers() const -> const server_group_state_machine& { return _servers; }
+    [[nodiscard]] auto key_table() const -> const key_table_state_machine& { return _key_table; }
 
 private:
-    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 4> {
-        return {data_part::catalog, data_part::settings, data_part::key_pairs, data_part::network};
+    [[nodiscard]] static constexpr auto all_parts() -> std::array<data_part, 6> {
+        return {data_part::catalog, data_part::settings,     data_part::key_pairs,
+                data_part::network, data_part::server_group, data_part::key_table};
     }
 
     [[nodiscard]] auto part_state(data_part p) const -> std::vector<std::byte> {
@@ -246,6 +262,10 @@ private:
                 return _key_pairs.get_state();
             case data_part::network:
                 return _network.get_state();
+            case data_part::server_group:
+                return _servers.get_state();
+            case data_part::key_table:
+                return _key_table.get_state();
         }
         return {};
     }
@@ -265,6 +285,12 @@ private:
             case data_part::network:
                 _network.restore_from_snapshot(bytes, index);
                 return;
+            case data_part::server_group:
+                _servers.restore_from_snapshot(bytes, index);
+                return;
+            case data_part::key_table:
+                _key_table.restore_from_snapshot(bytes, index);
+                return;
         }
         throw ec2_codec_error("ec2 codec: unknown part in a data group snapshot");
     }
@@ -275,6 +301,8 @@ private:
     settings_state_machine _settings;
     key_pair_state_machine _key_pairs;
     network_state_machine _network;
+    server_group_state_machine _servers;
+    key_table_state_machine _key_table;
 };
 
 // ---- access ---------------------------------------------------------------------

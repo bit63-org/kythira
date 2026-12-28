@@ -19,6 +19,20 @@
 
 #include "ec2_module.hpp"
 
+#include <kythira/ec2/ec2_fleet_layer.hpp>
+
+#include <raft/certificate_authority.hpp>
+#include <raft/mtls_https_client.hpp>
+#include <raft/pkcs11_module.hpp>
+
+#include "helm/mailbox.hpp"
+#include "proto/link.hpp"
+#include "proto/report.hpp"
+#include "proto/server_identity.hpp"
+
+#include <boost/asio/ssl.hpp>
+#include <boost/json.hpp>
+
 #include <raft/kythira_node_host.hpp>
 #include <raft/node_core.hpp>
 #include <raft/sigv4_verifier.hpp>
@@ -29,8 +43,10 @@
 
 #include "test_ports.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -299,7 +315,9 @@ struct cluster {
     temp_dir dir;
     std::vector<std::unique_ptr<member>> members;
 
-    explicit cluster(std::size_t n) {
+    using env_hook = std::function<void(std::size_t, env_map&)>;
+
+    explicit cluster(std::size_t n, const env_hook& extra = {}) {
         const auto raft = kythira::testing::free_port_block(static_cast<std::uint16_t>(n));
         const auto api = kythira::testing::free_port_block(static_cast<std::uint16_t>(n));
         std::string peers;
@@ -316,6 +334,9 @@ struct cluster {
                 env["KYTHIRA_NODE_PEERS"] = peers;
                 env["EC2_PEER_URLS"] = urls;
                 env["EC2_FORWARD_SECRET"] = std::string(k_forward_secret);
+            }
+            if (extra) {
+                extra(i, env);
             }
             members.push_back(std::make_unique<member>(std::move(env)));
         }
@@ -536,4 +557,275 @@ BOOST_AUTO_TEST_CASE(refused_settings) {
     BOOST_TEST(refusal([](env_map& env) {
                    env["EC2_STATIC_KEYS_FILE"] = "/nonexistent";
                }).find("EC2_STATIC_KEYS_FILE") != std::string::npos);
+    // The fleet layer's settings.
+    BOOST_TEST(refusal([](env_map& env) { env["EC2_LINK_PORT"] = "7443"; }).find("EC2_LINK_CA") !=
+               std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_LINK_PORT"] = "99999";
+               }).find("EC2_LINK_PORT") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_ADMIN_PORT"] = "7444";
+               }).find("EC2_ADMIN_CLIENTS") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_STORAGE_CA_CERT"] = "/x";
+               }).find("EC2_STORAGE_CA_KEY") != std::string::npos);
+    BOOST_TEST(refusal([](env_map& env) {
+                   env["EC2_SIGNER_PKCS11_URI"] = "pkcs11:token=ec2";
+               }).find("module-path") != std::string::npos);
+}
+
+namespace {
+
+/// The certificates the fleet test uses: one CA issues the members' node
+/// certificate, the admin client's, another client's and helm's.
+struct fleet_pki {
+    raft::testing::certificate_authority ca;
+    std::filesystem::path dir;
+
+    explicit fleet_pki(const std::filesystem::path& d) : dir(d / "pki") {
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "ca.pem") << ca.root_certificate_pem();
+        write("node", leaf("node", {"urn:kythira:node:ops"}, true));
+        write("other", leaf("other", {"urn:kythira:node:other"}, false));
+    }
+
+    auto leaf(const std::string& cn, std::vector<std::string> uris, bool server)
+        -> raft::testing::pem_material {
+        raft::testing::leaf_certificate_options o;
+        o.subject.common_name = cn;
+        o.uri_names = std::move(uris);
+        if (server) {
+            o.ip_addresses = {"127.0.0.1"};
+        }
+        o.server_auth = server;
+        o.client_auth = true;
+        return ca.issue(o);
+    }
+
+    auto write(const std::string& name, const raft::testing::pem_material& m) -> void {
+        std::ofstream(dir / (name + ".pem")) << m.chain_pem;
+        std::ofstream(dir / (name + ".key")) << m.private_key_pem;
+    }
+
+    [[nodiscard]] auto path(const std::string& file) const -> std::string {
+        return (dir / file).string();
+    }
+};
+
+/// One admin call to `port` as the client `name` names.
+auto admin_call(const fleet_pki& pki, const std::string& name, std::uint16_t port,
+                const std::string& body) -> std::pair<unsigned, std::string> {
+    kythira::mtls::client_config cc;
+    cc.cert_path = pki.path(name + ".pem");
+    cc.key_path = pki.path(name + ".key");
+    cc.ca_path = pki.path("ca.pem");
+    cc.pooled_per_endpoint = 0;
+    const kythira::mtls::client client(cc);
+    const auto r =
+        client.request("POST", "https://127.0.0.1:" + std::to_string(port),
+                       std::string(e::k_admin_path), body, "application/json", "ec2_module_test");
+    if (!r) {
+        return {0, {}};
+    }
+    return *r;
+}
+
+/// A blocking TLS client standing in for helm.
+struct helm_link {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx{boost::asio::ssl::context::tls_client};
+    std::unique_ptr<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> stream;
+    ak::proto::RecordDecoder decoder;
+
+    helm_link(const raft::testing::pem_material& cert, const std::string& ca_pem,
+              std::uint16_t port) {
+        SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION);
+        ctx.use_certificate_chain(boost::asio::buffer(cert.chain_pem));
+        ctx.use_private_key(boost::asio::buffer(cert.private_key_pem),
+                            boost::asio::ssl::context::pem);
+        ctx.add_certificate_authority(boost::asio::buffer(ca_pem));
+        ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+        stream = std::make_unique<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>(io, ctx);
+        stream->lowest_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port});
+        stream->handshake(boost::asio::ssl::stream_base::client);
+    }
+
+    auto send(ak::proto::RecordType type, const std::vector<std::byte>& payload) -> void {
+        const auto framed = ak::proto::encode_record(type, payload);
+        BOOST_REQUIRE(framed.has_value());
+        boost::asio::write(*stream, boost::asio::buffer(framed->data(), framed->size()));
+    }
+
+    /// The next record, or nullopt once the listener closed.
+    auto next() -> std::optional<ak::proto::Record> {
+        for (;;) {
+            auto r = decoder.next();
+            if (r && r->has_value()) {
+                return **r;
+            }
+            std::array<char, 4096> buf{};
+            boost::system::error_code ec;
+            const auto n = stream->read_some(boost::asio::buffer(buf), ec);
+            if (ec) {
+                return std::nullopt;
+            }
+            decoder.feed(
+                std::span<const std::byte>{reinterpret_cast<const std::byte*>(buf.data()), n});
+        }
+    }
+};
+
+/// The servers DescribeServers lists on `port`, as JSON.
+auto described(const fleet_pki& pki, std::uint16_t port) -> boost::json::array {
+    const auto r = admin_call(pki, "node", port, R"({"Op":"DescribeServers"})");
+    if (r.first != 200U) {
+        return {};
+    }
+    return boost::json::parse(r.second).as_object().at("Servers").as_array();
+}
+
+template<typename Pred> auto eventually(Pred pred) -> bool {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < end) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return pred();
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(the_fleet_layer_registers_links_and_signs) {
+    temp_dir certs;
+    fleet_pki pki(certs.path);
+    constexpr std::uint64_t s7 = 7;
+    constexpr std::uint64_t boot = 0x5151;
+#if defined(KYTHIRA_SOFTHSM2_LIBRARY) && defined(KYTHIRA_SOFTHSM2_UTIL)
+    // Every member signs with the same token key, as members do with one HSM.
+    const auto token_dir = certs.path / "softhsm";
+    std::filesystem::create_directories(token_dir / "tokens");
+    std::ofstream(token_dir / "softhsm2.conf")
+        << "directories.tokendir = " << (token_dir / "tokens").string() << "\n"
+        << "objectstore.backend = file\nlog.level = ERROR\n";
+    ::setenv("SOFTHSM2_CONF", (token_dir / "softhsm2.conf").c_str(), 1);  // NOLINT
+    BOOST_REQUIRE(std::system((std::string(KYTHIRA_SOFTHSM2_UTIL) +       // NOLINT
+                               " --init-token --free --label ec2 --so-pin 5678 --pin 1234"
+                               " > /dev/null")
+                                  .c_str()) == 0);
+    const std::string signer_uri =
+        std::string("pkcs11:token=ec2?module-path=") + KYTHIRA_SOFTHSM2_LIBRARY + "&pin-value=1234";
+    std::string public_hex;
+    {
+        namespace p11 = kythira::pkcs11;
+        auto s = p11::module::load(KYTHIRA_SOFTHSM2_LIBRARY).open(p11::uri::parse(signer_uri));
+        const std::array<std::uint8_t, 1> id{1};
+        const auto [pub, priv] = s.generate_ed25519_key_pair("controller-1", id);
+        std::vector<std::byte> point;
+        for (const auto b : s.ed25519_public_key(pub)) {
+            point.push_back(static_cast<std::byte>(b));
+        }
+        public_hex = e::admin_detail::hex(point);
+    }
+    const bool can_sign = true;
+#else
+    const std::string signer_uri;
+    const std::string public_hex(64, '1');
+    const bool can_sign = false;
+#endif
+    cluster c(3, [&](std::size_t, env_map& env) {
+        env["KYTHIRA_NODE_TLS_CERT"] = pki.path("node.pem");
+        env["KYTHIRA_NODE_TLS_KEY"] = pki.path("node.key");
+        env["KYTHIRA_NODE_TLS_CA"] = pki.path("ca.pem");
+        env["EC2_LINK_PORT"] = "0";
+        env["EC2_LINK_CA"] = pki.path("ca.pem");
+        env["EC2_ADMIN_PORT"] = "0";
+        env["EC2_ADMIN_CLIENTS"] = "urn:kythira:node:ops,urn:kythira:node:metal";
+        env["EC2_FLEET_INTERVAL_MS"] = "50";
+        if (!signer_uri.empty()) {
+            env["EC2_SIGNER_PKCS11_URI"] = signer_uri;
+        }
+    });
+    c.settle();
+    auto& m0 = c.members[0]->module();
+    auto& m1 = c.members[1]->module();
+    auto& m2 = c.members[2]->module();
+
+    // Only a listed client identity may call.
+    BOOST_TEST(admin_call(pki, "other", m0.admin_port(), R"({"Op":"DescribeServers"})").first ==
+               403U);
+
+    // Registered on one member, seen on another.
+    const auto reg =
+        admin_call(pki, "node", m0.admin_port(),
+                   R"({"Op":"RegisterServer","Server":7,"Cell":1,"Spine":1,"Rack":1})");
+    BOOST_TEST_INFO(reg.second);
+    BOOST_TEST(reg.first == 200U);
+    BOOST_TEST(eventually([&] { return described(pki, m2.admin_port()).size() == 1U; }));
+
+    // helm connects to a third member and reports: the ack comes once the
+    // report committed, and every member sees the link.
+    helm_link helm(pki.leaf("helm", {ak::proto::server_uri(s7)}, false),
+                   pki.ca.root_certificate_pem(), m1.link_port());
+    helm.send(ak::proto::RecordType::hello,
+              *ak::proto::encode_hello({.server_id = s7, .boot_id = boot}));
+    ak::proto::Inventory inv;
+    inv.boot_id = boot;
+    inv.cores_total = 8;
+    inv.cores_free = 8;
+    helm.send(ak::proto::RecordType::report,
+              *ak::proto::encode_report({.server_id = s7, .report_seq = 1, .body = inv}));
+    const auto ack = helm.next();
+    BOOST_REQUIRE(ack.has_value());
+    BOOST_TEST((ack->type == ak::proto::RecordType::report_ack));
+    BOOST_TEST(eventually([&] {
+        const auto list = described(pki, m0.admin_port());
+        return list.size() == 1U && list[0].at("Connected").as_bool() &&
+               list[0].at("BootId").to_number<std::uint64_t>() == boot;
+    }));
+
+    // The controller key: added on one member, made the signing key on
+    // another, which signs a probe through its own signer first.
+    const auto add = admin_call(
+        pki, "node", m2.admin_port(),
+        R"({"Op":"AddSigningKey","KeyId":1,"Backend":"hsm","Ref":"controller-1","PublicKey":")" +
+            public_hex + R"("})");
+    BOOST_TEST_INFO(add.second);
+    BOOST_TEST(add.first == 200U);
+    const auto use =
+        admin_call(pki, "node", m1.admin_port(), R"({"Op":"UseSigningKey","KeyId":1})");
+    BOOST_TEST_INFO(use.second);
+    if (!can_sign) {
+        BOOST_TEST(use.first == 409U);
+        BOOST_TEST(use.second.find("KeyCannotSign") != std::string::npos);
+        return;
+    }
+    BOOST_TEST(use.first == 200U);
+
+    // A command recorded for server 7 is signed by the server group's
+    // leader and reaches helm over its link, whichever member it is on.
+    const auto rec =
+        m0.group(e::group_kind::server)
+            .propose(e::part_command(
+                e::data_part::server_group,
+                e::encode_command(e::record_command_command{
+                    ._server_id = s7,
+                    ._type = static_cast<std::uint16_t>(ak::helm::mailbox::Type::create_vm),
+                    ._body = ak::helm::mailbox::encode_body(
+                        ak::helm::mailbox::CreateVm{.vm_id = 100, .vcpus = 1, .memory_mib = 256}),
+                    ._origin = "test/100"})));
+    BOOST_REQUIRE(rec.has_value());
+    std::optional<ak::proto::Record> envelope;
+    while (auto r = helm.next()) {
+        if (r->type == ak::proto::RecordType::envelope) {
+            envelope = std::move(r);
+            break;
+        }
+    }
+    BOOST_REQUIRE(envelope.has_value());
+    BOOST_TEST(eventually([&] {
+        const auto list = described(pki, m2.admin_port());
+        return list.size() == 1U && list[0].at("UnsignedCommands").to_number<std::uint64_t>() == 0U;
+    }));
 }

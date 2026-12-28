@@ -183,6 +183,55 @@ BOOST_AUTO_TEST_CASE(commands_reach_only_their_kinds_parts) {
     BOOST_TEST(none.apply(ec2::part_command(ec2::data_part::settings, set), 1).empty());
 }
 
+BOOST_AUTO_TEST_CASE(the_server_group_and_key_table_have_their_kinds) {
+    // The server kind holds the server group; the catalog holds the
+    // signing key table beside the catalog.
+    BOOST_TEST(ec2::holds_part(ec2::group_kind::server, ec2::data_part::server_group));
+    BOOST_TEST(ec2::holds_part(ec2::group_kind::catalog, ec2::data_part::key_table));
+    BOOST_TEST(!ec2::holds_part(ec2::group_kind::server, ec2::data_part::key_table));
+    BOOST_TEST(!ec2::holds_part(ec2::group_kind::network, ec2::data_part::server_group));
+    BOOST_TEST(ec2::group_kind_name(ec2::group_kind::server) == "server");
+
+    ec2::data_state_machine servers(ec2::group_kind::server);
+    const auto reg = ec2::encode_command(ec2::register_server_command{._server_id = 7});
+    const auto r = servers.apply(ec2::part_command(ec2::data_part::server_group, reg), 1);
+    BOOST_TEST((ec2::decode_server_result(r)._status == ec2::server_group_status::ok));
+    BOOST_TEST(servers.servers().server(7) != nullptr);
+
+    ec2::data_state_machine catalog(ec2::group_kind::catalog);
+    const auto add = ec2::encode_command(ec2::key_table_command{ec2::add_signing_key_command{
+        ._key_id = 1, ._backend = ec2::key_backend::hsm, ._ref = "controller-1"}});
+    BOOST_TEST(
+        (ec2::key_table_state_machine::decode_result(catalog.apply(
+             ec2::part_command(ec2::data_part::key_table, add), 1)) == ec2::key_table_status::ok));
+    BOOST_TEST(catalog.key_table().keys().size() == 1U);
+    BOOST_TEST(servers.apply(ec2::part_command(ec2::data_part::key_table, add), 2).empty());
+
+    // Both survive a snapshot; a catalog snapshot from before the key
+    // table existed (catalog part alone) restores with an empty table.
+    ec2::data_state_machine s2;
+    s2.restore_from_snapshot(servers.get_state(), 5);
+    BOOST_TEST(s2.servers().server(7) != nullptr);
+    ec2::data_state_machine c2;
+    c2.restore_from_snapshot(catalog.get_state(), 5);
+    BOOST_TEST(c2.key_table().keys().size() == 1U);
+    ec2::data_state_machine old_catalog(ec2::group_kind::catalog);
+    const auto cat_state = ec2::catalog_state_machine{}.get_state();
+    std::vector<std::byte> snap{std::byte{1},
+                                static_cast<std::byte>(ec2::group_kind::catalog),
+                                std::byte{0},
+                                std::byte{0},
+                                std::byte{0},
+                                std::byte{1},
+                                static_cast<std::byte>(ec2::data_part::catalog)};
+    ec2::codec::writer w;
+    w.bytes(cat_state);
+    const auto tail = w.take();
+    snap.insert(snap.end(), tail.begin(), tail.end());
+    old_catalog.restore_from_snapshot(snap, 3);
+    BOOST_TEST(old_catalog.key_table().keys().empty());
+}
+
 BOOST_AUTO_TEST_CASE(services_run_over_the_groups) {
     services s;
     const auto vpc = element(s.ok("Action=CreateVpc&CidrBlock=10.4.0.0/16"), "vpcId");

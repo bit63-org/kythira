@@ -425,13 +425,25 @@ is one PR unless noted.
     parts. In-process three-node tests: writes on a follower, reads on
     another member, a leader stopped, a member restarted from its data
     directory.
-  - 12a-2. The fleet layer in the daemon: the server group on the host,
-    the mutual-TLS link listener (`ec2_link_listener.hpp`) over
-    `server_group_backend`, the leader workers (`sign_pending` through a
-    PKCS#11 Ed25519 key, so Kythira's HSM or a YubiHSM signs and the key
-    never enters the process; the enrollment worker with the storage CA),
-    an admin call to register servers, and metal's helm relay
-    (`ec2_helm_relay.hpp`) on its own mutual-TLS listener.
+  - 12a-2a. The fleet layer in the daemon (`ec2_fleet_layer.hpp`): the
+    server group as the `server` kind and the signing key table as a
+    part of the catalog; the mutual-TLS link listener
+    (`ec2_link_listener.hpp`, `EC2_LINK_PORT`) over `server_group_backend`
+    on every member; the leader's fleet pass (`sign_pending` through a
+    PKCS#11 Ed25519 key, `EC2_SIGNER_PKCS11_URI`, so Kythira's HSM, a
+    YubiHSM 2 or SoftHSM2 signs and the key never enters the process;
+    role certificate answers with the storage CA, `EC2_STORAGE_CA_*`);
+    the admin calls (register, lose, reinstate and describe servers; add,
+    use, retire and describe signing keys; a key becomes the signing key
+    only once this member's signer signed a probe that verifies) on an
+    internal mutual-TLS listener (`EC2_ADMIN_PORT`) to the URI SANs
+    `EC2_ADMIN_CLIENTS` lists. Core's PKCS#11 session gains Ed25519
+    (`CKM_EDDSA`, key generation, the public point). In-process
+    three-member test: register on one member, helm links to another,
+    a recorded command signed on a SoftHSM2 key reaches helm.
+  - 12a-2b. Metal's helm relay (`ec2_helm_relay.hpp`, metal task 16b,
+    kythira #1381) served on the admin listener to metal's identity, once
+    that PR lands.
   - 12a-3. The volume groups: volume records and the master's committed
     state on the host, the router's backends (hold through the master,
     khold through its hosted controller) ticked on the leader, the
