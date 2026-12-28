@@ -333,10 +333,22 @@ is one PR unless noted.
       credentials and a wipe or loss revokes them with the host's
       (`metal_enrollment_service_test`, `metal_registry_test`,
       `metal_api_test`)
-    - [ ] 7c-2. The `service_vm` image: the same init and node binary as
+    - [x] 7c-2. The `service_vm` image: the same init and node binary as
       a PVH kernel with its initramfs built in, the host's provisioning
       file from hull, enrollment as the service VM, and the PCR 13 a slot
       carrying it leaves predicted for `PutImage`
+      - Done as `images/uki/build.sh --image service_vm` (the host
+        image's root plus the `/etc/kythira/service-vm` marker, built
+        into `images/kernel/service-vm.config`'s vmlinux),
+        `images/uki/pcr13.py`, the init's service-VM mode (marker found:
+        the provisioning file from `/kythira/host-provisioning` in the
+        initrd hull hands it, PCRs printed but none extended, enrollment
+        with the service, then the drives and node as the host image) and
+        `--enroll-only`/`--boot-url`/`--tpm tcp:` for harnesses;
+        `metal_host_attestation_test`'s swtpm case and
+        `tests/tools/service_vm_boot_check.py` (the Metal Module
+        workflow's service-vm job) cover it. Hull's half (AntiKythera
+        hull task 12) is unbuilt, so the check plays the host
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11

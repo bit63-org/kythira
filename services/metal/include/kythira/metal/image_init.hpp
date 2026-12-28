@@ -312,14 +312,17 @@ inline constexpr int enrollment_attempts = 6;
 
 /// Enrolls host `p.host_id` through its boot node: makes the keys, POSTs
 /// `/v1/enroll/begin` with the EK and AK, answers the challenge in the TPM
-/// and POSTs `/v1/enroll/finish`. An attempt that got no answer or a 5xx,
-/// or a finish whose session the data layer no longer holds (409), begins
-/// again after 2, 4, 8 ... seconds, with the same keys; any other refusal
-/// is final (a quote of an unexpected boot will not change by retrying).
+/// and POSTs `/v1/enroll/finish`. With `service` (task 7c-2) it enrolls
+/// that service VM of the host instead: the same calls naming the
+/// service, a CSR for `kythira-metal-host-<id>-service-<service>`, and
+/// keys of its own made in the host's TPM through hull's proxy. An attempt that got no answer or a
+/// 5xx, or a finish whose session the data layer no longer holds (409), begins again after 2, 4, 8
+/// ... seconds, with the same keys; any other refusal is final (a quote of an unexpected boot will
+/// not change by retrying).
 [[nodiscard]] inline auto enroll_host(const host_tpm::transport& tpm, const host_provisioning& p,
                                       const sender& send, const sleeper& sleep,
-                                      int attempts = enrollment_attempts)
-    -> tpm2::decoded<enrolled> {
+                                      int attempts = enrollment_attempts,
+                                      std::string_view service = {}) -> tpm2::decoded<enrolled> {
     using result = tpm2::decoded<enrolled>;
     auto keys = host_tpm::load_enrollment_keys(tpm);
     if (!keys.ok()) {
@@ -342,7 +345,7 @@ inline constexpr int enrollment_attempts = 6;
     begin.body = encode_begin_request({.host_id = p.host_id,
                                        .ek_public = tpm2b_public(keys->ek.public_area),
                                        .ak_public = tpm2b_public(keys->ak.public_area),
-                                       .service = {}});
+                                       .service = std::string(service)});
     std::string last;
     for (int i = 0; i < attempts; ++i) {
         if (i > 0) {
@@ -367,12 +370,14 @@ inline constexpr int enrollment_attempts = 6;
         if (!challenge.ok()) {
             return result::fail("the challenge: " + challenge.error());
         }
-        auto e = host_tpm::evidence(tpm, *keys, *challenge, host_common_name(p.host_id));
+        const auto common_name =
+            service.empty() ? host_common_name(p.host_id) : service_common_name(p.host_id, service);
+        auto e = host_tpm::evidence(tpm, *keys, *challenge, common_name);
         if (!e.ok()) {
             return result::fail(e.error());
         }
         image_https::request finish;
-        finish.body = encode_finish_request(p.host_id, *e);
+        finish.body = encode_finish_request(p.host_id, *e, service);
         auto f = send(p.boot_url + "/v1/enroll/finish", finish);
         if (!f || f->status != 200) {
             if (again(f)) {
@@ -463,6 +468,50 @@ struct key_provider_setting {
         {"KYTHIRA_NODE_TLS_KEY", dir + "/tls.key"},
         {"KYTHIRA_NODE_TLS_CA", dir + "/chain.pem"},
     };
+}
+
+// ---- the service VM image (task 7c-2) ----------------------------------------------------
+
+/// The file that makes an image a service VM image: the service's name
+/// and a newline, built into the measured root. hull boots the image as a
+/// PVH kernel under Cloud Hypervisor; the image never boots a machine.
+inline constexpr std::string_view service_vm_marker = "/etc/kythira/service-vm";
+
+/// Where a service VM finds its host's provisioning file: hull passes the
+/// file the host measured into PCR 15 as the VM's initrd, a cpio holding
+/// only this path, which the kernel unpacks over the built-in root.
+inline constexpr std::string_view service_vm_provisioning = "/kythira/host-provisioning";
+
+/// The service a marker names: only one whose VM enrolls here (S3); a
+/// khold service VM is antikythera's `ak-khold` image.
+[[nodiscard]] inline auto parse_service_vm_marker(std::string_view text)
+    -> tpm2::decoded<std::string> {
+    using result = tpm2::decoded<std::string>;
+    if (!text.ends_with('\n') || text.find('\n') + 1 != text.size()) {
+        return result::fail("the service VM marker is not one line");
+    }
+    text.remove_suffix(1);
+    if (!enrolls_here(text)) {
+        return result::fail("the service VM marker names \"" + std::string(text) +
+                            "\", not a service whose VM enrolls with metal (s3_storage)");
+    }
+    return std::string(text);
+}
+
+/// The host's `service-vm` line for `service`, as the provisioning file
+/// carries it; an error when the host's layout runs no such VM, so a VM
+/// hull started from a stale file does not enroll.
+[[nodiscard]] inline auto service_vm_line(const host_provisioning& p, std::string_view service)
+    -> tpm2::decoded<std::string> {
+    using result = tpm2::decoded<std::string>;
+    const auto prefix = "service-vm " + std::string(service) + " ";
+    for (const auto& line : p.service_vm_lines) {
+        if (line.starts_with(prefix)) {
+            return line;
+        }
+    }
+    return result::fail("host " + std::to_string(p.host_id) + "'s provisioning file runs no " +
+                        std::string(service) + " service VM");
 }
 
 }  // namespace kythira::metal::image_init

@@ -156,6 +156,22 @@ renewal answers for the PCRs both quote. The host entering `booting`
 clears the credentials (hull starts the VMs again after the host
 enrolls), and entering `wiping` or `lost` also revokes their serials.
 
+As built (task 7c-2), the service VM image is the host image's root (the
+init, the node binary, the TPM key provider, `mke2fs` and `service.env`)
+plus a marker, `/etc/kythira/service-vm`, naming the one service it runs,
+built into a PVH vmlinux (`images/kernel/service-vm.config`: the guest
+options and a fixed command line) that Cloud Hypervisor and QEMU boot
+with `-kernel`. It is no UKI: it is a file in the hull UKI's extra-file
+slot, so systemd-stub measures it into PCR 13 at the host's boot and
+`images/uki/pcr13.py` predicts that PCR for `PutImage`. hull hands the
+VM the host's provisioning file as its initrd (`/kythira/host-
+provisioning`), the one Kythira-side choice AntiKythera hull task 12
+leaves open. With the marker the init extends nothing (PCR 15 holds the
+host's file already), enrolls as the host's service VM through the
+host's boot node, and refuses a file without a `service-vm` line for
+its service or with a wipe token. The rest of the boot (drives in serial
+order, the node under the VM's own certificate) is the host image's.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come

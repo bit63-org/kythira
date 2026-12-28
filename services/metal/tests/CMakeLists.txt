@@ -393,6 +393,36 @@ if(KYTHIRA_METAL_IMAGE_KERNEL AND KYTHIRA_METAL_QEMU AND KYTHIRA_METAL_SWTPM
     endif()
 endif()
 
+# Task 7c-2, Requirements 17.4-17.5: the S3 service VM image built from a
+# kernel tree and booted in QEMU on the software TPM its host enrolled
+# with; the VM enrolls after the host and serves TLS with its own
+# certificate. The image build compiles a kernel, so the check is
+# registered only when KYTHIRA_METAL_KERNEL_SRC names a tree and
+# KYTHIRA_METAL_SERVICE_VM_NODE a node binary to put in the image (any
+# that serves TLS from KYTHIRA_NODE_TLS_*, e.g. khold_node, which is
+# another module's and so named by path); the Metal Module workflow's
+# service-vm job runs it directly.
+set(KYTHIRA_METAL_KERNEL_SRC "" CACHE PATH
+    "Linux source tree for metal_service_vm_boot (images/kernel/build.sh --src)")
+set(KYTHIRA_METAL_SERVICE_VM_NODE "" CACHE FILEPATH
+    "Node binary for metal_service_vm_boot's image")
+if(KYTHIRA_METAL_KERNEL_SRC AND KYTHIRA_METAL_SERVICE_VM_NODE AND KYTHIRA_METAL_QEMU
+   AND KYTHIRA_METAL_SWTPM AND TARGET metal_node AND TARGET kythira-metal
+   AND TARGET kythira-metal-tpm)
+    add_test(NAME metal_service_vm_boot
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/service_vm_boot_check.py"
+                --node $<TARGET_FILE:metal_node>
+                --cli $<TARGET_FILE:kythira-metal>
+                --init $<TARGET_FILE:kythira-metal-image>
+                --uki-build "${CMAKE_CURRENT_SOURCE_DIR}/../images/uki/build.sh"
+                --kernel-src "${KYTHIRA_METAL_KERNEL_SRC}"
+                --service "${KYTHIRA_METAL_SERVICE_VM_NODE}"
+                --provider $<TARGET_FILE:kythira-metal-tpm>
+                --build-dir "${CMAKE_CURRENT_BINARY_DIR}/service-vm-image")
+    set_tests_properties(metal_service_vm_boot PROPERTIES
+        LABELS "unit;metal;metal-module" TIMEOUT 3600 SKIP_RETURN_CODE 77)
+endif()
+
 kythira_scale_test_timeouts()
 
 # Task 4b: the module as whole in-process nodes over kythira_node's Beast

@@ -524,6 +524,15 @@ This document lists the dependencies required to build and use the network simul
 - **The boot network check** (task 15b, `network_boot_check.py`, the Metal
   Module workflow's network job) adds `dnsmasq-base` and `iproute2`, and
   runs as root for its own network namespace.
+- **The service VM image** (task 7c-2) is no UKI: `images/uki/build.sh
+  --image service_vm` builds the same kernel tree with
+  `images/kernel/service-vm.config` (a PVH entry, the root built in) and
+  needs neither the stub nor `ukify`. Its QEMU check
+  (`service_vm_boot_check.py`, the Metal Module workflow's service-vm job)
+  boots it with `-kernel` and needs `qemu-system-x86`, `swtpm`,
+  `swtpm-tools` and `tpm2-tools`, but no OVMF. `images/uki/pcr13.py`
+  predicts PCR 13 for systemd-stub's measurement of a slot's `*.raw`
+  extra files.
 
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every
