@@ -675,6 +675,20 @@ is one PR unless noted.
     groups yet, so neither the relay nor the outbox runs in a daemon
     until it does. The
     antikythera-proto pin moved to AK 68b7afc for the new reports
+  - [x] 16c-1. The `helm` driver and sanitize through helm
+    (`helm_driver.hpp`): power orders through the relay named by step and
+    action, helm's refusals as the step's error, `read_state` from helm's
+    link, `set_next_boot` a no-op; `helm_drive_sanitizer` orders a
+    `SERVICE_VM` sanitize per service VM holding a released drive and
+    finishes on hull's results. `metal_node` builds both from
+    `KYTHIRA_METAL_HELM_RELAY` and now ticks a `sanitize_agent` on the
+    leader (task 19 built it but nothing ran it). Nothing answers the
+    relay until `ec2_node`'s data layer hosts the server groups, so helm
+    steps fail and sanitize steps wait in a running region until then
+  - [ ] 16c-2. helm's reports into the host record: the key custody,
+    service VM count and socket split helm reports, each service VM's
+    state, checked against the record (custody, layout) and shown in
+    `DescribeHosts`
 
 - [ ] 17. Real hardware run
   - One Redfish host through the whole lifecycle on Clark's go

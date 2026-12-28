@@ -152,6 +152,12 @@ kythira_metal_test(metal_bmc_drivers_test metal_bmc_drivers_test.cpp)
 set_tests_properties(metal_bmc_drivers_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 120)
 
+# Task 16c, Requirements 5.1, 5.4, 17.7: the helm power driver and the helm
+# drive sanitizer over the EC2 module's helm relay.
+kythira_metal_test(metal_helm_driver_test metal_helm_driver_test.cpp)
+set_tests_properties(metal_helm_driver_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 120)
+
 # Task 12b, Requirements 11.2, 11.4: the wipe report's JSON, through the
 # boot surface beside the data layer and over the uplink from apart.
 kythira_metal_test(metal_wipe_wire_test metal_wipe_wire_test.cpp)

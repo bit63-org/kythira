@@ -75,6 +75,13 @@
 ///                                   service with none is simulated when
 ///                                   simulated hosts are on, else its joins
 ///                                   and drains wait                [none]
+///   KYTHIRA_METAL_HELM_RELAY        https://host:port of the EC2 module's helm
+///                                   relay (task 16c, helm_driver.hpp),
+///                                   dialled with the node's certificate
+///                                   and CA: the `helm` power driver on boot
+///                                   nodes and the drive sanitizer on the
+///                                   leader. [none: helm steps fail saying
+///                                   so, sanitize steps wait]
 ///   KYTHIRA_METAL_WORKFLOW_INTERVAL_MS  the leader's pass interval [1000]
 ///   KYTHIRA_METAL_STEP_DEADLINE_MS  a step's deadline            [1800000]
 ///   KYTHIRA_METAL_PROPOSE_TIMEOUT_MS    how long a proposal waits [5000]
@@ -145,6 +152,7 @@
 #include <kythira/metal/boot_uplink_wire.hpp>
 #include <kythira/metal/registry_link.hpp>
 #include <kythira/metal/dnsmasq_child.hpp>
+#include <kythira/metal/helm_driver.hpp>
 #if defined(KYTHIRA_METAL_HAS_HOST_CA) && KYTHIRA_METAL_HAS_HOST_CA
 #include <kythira/metal/enrollment_service.hpp>
 #endif
@@ -231,6 +239,8 @@ struct metal_settings {
     bool plaintext = false;
     /// Each owning service's metal link (task 11).
     std::map<m::owning_service, std::string> service_endpoints;
+    /// The EC2 module's helm relay (task 16c).
+    std::string helm_relay;
     std::string static_keys_file;
     std::string partition = "aws";
     std::string region = "us-east-1";
@@ -572,6 +582,7 @@ inline auto s3_key_file(const std::string& path, m::s3_image_source& into) -> vo
         }
         s.service_endpoints[*which] = item.substr(eq + 1);
     }
+    s.helm_relay = get("KYTHIRA_METAL_HELM_RELAY");
     if (auto v = env("KYTHIRA_METAL_SIMULATED_HOSTS")) {
         if (*v != "0" && *v != "1") {
             throw std::invalid_argument("KYTHIRA_METAL_SIMULATED_HOSTS: expected 0 or 1");
@@ -889,6 +900,41 @@ public:
             },
             m::service_agent_config{.actor = "services@" +
                                              kythira::host_node_id_text(_settings.node_id)});
+        // Released drives are sanitized through the host's helm (task 16c);
+        // without a relay a sanitize step waits and its deadline fails it.
+        _sanitize_agent = std::make_unique<m::sanitize_agent>(
+            *_registry,
+            [this](const m::host_record& h) -> m::drive_sanitizer* {
+                if (h.kind != m::host_kind::antikythera || helm() == nullptr) {
+                    return nullptr;
+                }
+                return _helm_sanitizer.get();
+            },
+            "sanitize@" + kythira::host_node_id_text(_settings.node_id));
+    }
+
+    /// The `helm` drivers over the EC2 module's helm relay, made on first
+    /// use; null without KYTHIRA_METAL_HELM_RELAY.
+    auto helm() -> m::helm_drivers* {
+        if (_settings.helm_relay.empty()) {
+            return nullptr;
+        }
+        if (!_helm) {
+            kythira::mtls::client_config cc;
+            cc.cert_path = _settings.tls_cert;
+            cc.key_path = _settings.tls_key;
+            cc.ca_path = _settings.tls_ca;
+            cc.plaintext = _settings.plaintext;
+            cc.timeout = std::chrono::milliseconds(10'000);
+            _helm_client = std::make_unique<kythira::mtls::client>(cc);
+            _helm = std::make_unique<m::helm_drivers>([this](std::string body) {
+                return _helm_client->request("POST", _settings.helm_relay,
+                                             std::string(m::helm_relay_path), std::move(body),
+                                             "application/json", "kythira-metal");
+            });
+            _helm_sanitizer = std::make_unique<m::helm_drive_sanitizer>(_helm->relay());
+        }
+        return _helm.get();
     }
 
     void start(sn::module_registry& registry) override {
@@ -1109,8 +1155,8 @@ private:
 
     /// Each host's power driver on this boot node: simulated hosts' from
     /// the simulated fleet, Redfish and IPMI hosts' built from their power
-    /// settings with the login unsealed here (task 10d); `manual` needs
-    /// none, and `helm` none yet (it arrives with the EC2 fleet layer).
+    /// settings with the login unsealed here (task 10d), `helm` hosts'
+    /// over the EC2 module's helm relay (task 16c); `manual` needs none.
     auto power_drivers() -> m::boot_agent::driver_lookup {
         m::ipmi_settings ipmi;
         ipmi.ipmitool = _settings.ipmitool;
@@ -1132,6 +1178,10 @@ private:
         return [this, simulated = std::move(simulated)](const m::host_record& h) -> m::host_power* {
             if (h.power.driver == m::power_driver::simulated) {
                 return simulated ? simulated(h) : nullptr;
+            }
+            if (h.power.driver == m::power_driver::helm) {
+                auto* helm_drivers = helm();
+                return helm_drivers == nullptr ? nullptr : helm_drivers->lookup(h);
             }
             return _bmc->lookup(h);
         };
@@ -1533,6 +1583,7 @@ private:
                     (void)_environment->tick(now);
                 }
                 (void)_service_agent->tick(now);
+                (void)_sanitize_agent->tick(now);
                 ++_passes;
             } catch (const std::exception& e) {
                 std::cerr << "metal: workflow pass failed: " << e.what() << std::endl;
@@ -1571,6 +1622,10 @@ private:
     std::map<m::owning_service, std::unique_ptr<m::remote_host_service>> _links;
     std::unique_ptr<m::simulated_services> _simulated_services;
     std::unique_ptr<m::service_agent> _service_agent;
+    std::unique_ptr<m::sanitize_agent> _sanitize_agent;
+    std::unique_ptr<kythira::mtls::client> _helm_client;
+    std::unique_ptr<m::helm_drivers> _helm;
+    std::unique_ptr<m::helm_drive_sanitizer> _helm_sanitizer;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;
     // The boot layer (task 5b-2).
