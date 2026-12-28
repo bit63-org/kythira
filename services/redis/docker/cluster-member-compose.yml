@@ -47,6 +47,13 @@
 
 x-redis: &redis
   image: ${KYTHIRA_CM_SERVER_IMAGE:?set by the test}
+  # Every line kept under rootless Podman too: its default log driver
+  # there is journald, whose rate limit dropped most of the gateways' and
+  # Redis nodes' lines in run 52318590598 (one gateway kept 70 lines of a
+  # takeover), so the logs saved for a failed version could not say what
+  # the takeover did. Podman reads json-file as its k8s-file driver.
+  logging: &logging
+    driver: json-file
   networks:
     cluster_member_net: {}
   entrypoint: ["redis-server"]
@@ -83,6 +90,7 @@ x-redis: &redis
 
 x-kythira: &kythira
   image: kythira-txn-chaos:dev
+  logging: *logging
   networks:
     cluster_member_net: {}
   volumes:
@@ -182,6 +190,7 @@ services:
   # /tmp/stop exists, then checks every counter and prints RESULT lines.
   workload:
     image: kythira-cluster-member-workload:dev
+    logging: *logging
     networks:
       cluster_member_net: {}
     environment:
