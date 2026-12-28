@@ -307,3 +307,86 @@ BOOST_AUTO_TEST_CASE(no_catalog_is_known_only_once_every_data_node_says_so) {
         BOOST_TEST(!a.known_absent());
     }
 }
+
+namespace {
+
+/// Three replicas answering SINCE from their own copies, the way a data
+/// node does: one that lags can only say it has nothing newer. Records
+/// which gateways were asked.
+struct replicas {
+    struct one {
+        cat::state _state;
+        std::string _leader;  ///< the leader this replica knows, by id
+    };
+    std::map<std::string, one> _nodes;
+    std::vector<std::string> _asked;
+
+    static auto at(std::uint64_t version) -> cat::state {
+        cat::state s;
+        for (std::uint64_t i = 0; i < version; ++i) {
+            (void)s.apply(
+                cat::batch{0, {cat::put_op{cat::section::setting, "k" + std::to_string(i), "v"}}});
+        }
+        return s;
+    }
+
+    auto access() -> cat::access {
+        cat::access::hooks h;
+        h._data_nodes = [] {
+            return std::vector<std::string>{"kd-1:6379", "kd-2:6379", "kd-3:6379"};
+        };
+        h._endpoint_of = [](const std::string& id) -> std::optional<std::string> {
+            return "kd-" + id + ":6379";
+        };
+        h._call = [this](const std::string& node,
+                         const std::vector<std::string>& argv) -> std::optional<std::string> {
+            _asked.push_back(node);
+            const auto& n = _nodes.at(node);
+            cat::answer a{cat::answer_status::unchanged, n._leader, {}, {}, {}};
+            if (n._state._version > std::stoull(argv.at(3))) {
+                a._status = cat::answer_status::state;
+                a._state = n._state;
+            }
+            const auto body = cat::encode(a);
+            return "$" + std::to_string(body.size()) + "\r\n" + body + "\r\n";
+        };
+        return cat::access(std::move(h));
+    }
+};
+
+}  // namespace
+
+// A gateway that first asked a lagging replica knowing no leader took its
+// copy, or its "nothing newer", as the answer on every read after, and
+// kept serving the old catalog. Found while looking for why two gateways
+// sat on one catalog version for five minutes after a member's holder was
+// killed (cluster_member_chaos_test "export 0-5460: no takeover", run
+// 52318590598); not shown to be that run's cause.
+BOOST_AUTO_TEST_CASE(a_lagging_replica_that_knows_no_leader_does_not_end_a_read) {
+    replicas r;
+    r._nodes["kd-1:6379"] = {replicas::at(5), ""};
+    r._nodes["kd-2:6379"] = {replicas::at(5), ""};
+    r._nodes["kd-3:6379"] = {replicas::at(10), "3"};
+    auto a = r.access();
+    BOOST_REQUIRE(a.read(0ms).has_value());
+    BOOST_TEST(a.version() == 10U);
+    r._nodes["kd-3:6379"]._state = replicas::at(12);
+    BOOST_TEST(a.read(0ms)->_version == 12U);
+}
+
+BOOST_AUTO_TEST_CASE(a_lagging_replica_naming_the_leader_sends_the_read_there_next) {
+    replicas r;
+    r._nodes["kd-1:6379"] = {replicas::at(5), "3"};
+    r._nodes["kd-2:6379"] = {replicas::at(5), "3"};
+    r._nodes["kd-3:6379"] = {replicas::at(10), "3"};
+    auto a = r.access();
+    BOOST_REQUIRE(a.read(0ms).has_value());
+    BOOST_TEST(a.version() == 10U);
+    // kd-1 first (no leader known yet), then the leader it named, not kd-2.
+    BOOST_TEST((r._asked == std::vector<std::string>{"kd-1:6379", "kd-3:6379"}));
+
+    // The leader is known now: a read asks it alone.
+    r._asked.clear();
+    BOOST_TEST(a.read(0ms)->_version == 10U);
+    BOOST_TEST((r._asked == std::vector<std::string>{"kd-3:6379"}));
+}

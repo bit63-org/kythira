@@ -285,7 +285,9 @@ public:
             }
             std::size_t data_absent = 0;
             bool other_holds = false;
-            for (const auto& node : candidates()) {
+            auto nodes = candidates();
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                const auto node = nodes[i];
                 const auto have = cached_version();
                 if (want != 0 && have >= want) {
                     return have;
@@ -304,13 +306,24 @@ public:
                     continue;
                 }
                 other_holds = true;
+                // A replica answers from its own copy, which may lag the
+                // leader's. Without a version to reach (want 0) only the
+                // leader's answer ends the read: otherwise the leader it
+                // names is asked next, and one that names none (it knows no
+                // leader) leaves the rest to be asked. Taking a follower's
+                // "nothing newer" kept a gateway on an old catalog for as
+                // long as that follower lagged and came first.
+                const bool settles = want != 0 || from_leader(node, a->_leader, nodes, i);
                 if (a->_status == answer_status::state && a->_state) {
                     remember(*a->_state, a->_leader);
-                    return cached_version();
+                    if (settles) {
+                        return cached_version();
+                    }
+                    continue;
                 }
                 if (a->_status == answer_status::unchanged) {
                     touch(a->_leader);
-                    if (want == 0 || have >= want) {
+                    if (settles && (want == 0 || have >= want)) {
                         return have;
                     }
                 }
@@ -584,6 +597,34 @@ private:
             }
         }
         return out;
+    }
+
+    /// Whether `node`'s answer, naming `leader`, is the leader's own. When
+    /// it names another node, that node's gateway is put next in `nodes`
+    /// (after `at`) unless it is there already. With no way to find a
+    /// leader's gateway every answer counts as the leader's, as before.
+    auto from_leader(const std::string& node, const std::string& leader,
+                     std::vector<std::string>& nodes, std::size_t at) -> bool {
+        if (!_hooks._endpoint_of) {
+            return true;
+        }
+        if (leader.empty()) {
+            return false;
+        }
+        auto ep = _hooks._endpoint_of(leader);
+        if (!ep) {
+            return false;
+        }
+        if (*ep == node) {
+            return true;
+        }
+        const auto next = nodes.begin() + static_cast<std::ptrdiff_t>(at + 1);
+        if (auto it = std::find(next, nodes.end(), *ep); it != nodes.end()) {
+            std::rotate(next, it, it + 1);
+        } else if (std::find(nodes.begin(), next, *ep) == next) {
+            nodes.insert(next, std::move(*ep));
+        }
+        return false;
     }
 
     [[nodiscard]] auto cached_version() -> std::uint64_t {
