@@ -5332,9 +5332,23 @@ auto redis_front_end<Host, Logger, Metrics>::run_maintenance() -> std::size_t {
 
         // Eviction: only when the shard is over its budget. Over-budget is a
         // metric and a log line; it is never a reason to refuse a write.
+        // A replica leaves eviction to its primary, as it leaves expiry
+        // (Redis's replica-ignore-maxmemory, on by default): a key it
+        // dropped on its own would differ from the primary's until the
+        // primary next wrote it.
+        if (replica) {
+            continue;
+        }
+        // The multi-version store counts live values only (its
+        // `live_size_bytes`): versions waiting for garbage collection are
+        // not what evicting a key frees.
         auto [bytes, key_count] = node->with_state_machine([](auto& sm) {
-            return std::pair{redis_gateway_detail::kv_of(sm).approximate_size_bytes(),
-                             redis_gateway_detail::kv_of(sm).approximate_key_count()};
+            const auto& kv = redis_gateway_detail::kv_of(sm);
+            if constexpr (requires { kv.live_size_bytes(); }) {
+                return std::pair{kv.live_size_bytes(), kv.approximate_key_count()};
+            } else {
+                return std::pair{kv.approximate_size_bytes(), kv.approximate_key_count()};
+            }
         });
         // The node disk budget (Requirement 6.1): bytes the fullest voter of
         // this shard holds over it, to be freed from this shard.
