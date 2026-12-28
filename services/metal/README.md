@@ -92,14 +92,14 @@ beside the image as a systemd credential (task 6b-2).
 | Path | What | Task |
 |---|---|---|
 | `include/kythira/metal/metal_roles.hpp` | `KYTHIRA_METAL_ROLES`, the per-layer plan and the start-time check | 1 |
-| `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node, rack and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens | 2, 2b |
+| `include/kythira/metal/registry.hpp` | the host registry: host, image, boot-node, rack, power domain and unclaimed records, the transition table, the never-reused `host_id`, event history, tombstones, client tokens; each host's power-on tier, slot and policy and its BMC's report (az-cold-start 2a) | 2, 2b |
 | `include/kythira/metal/service_layout.hpp` | a storage `vm_host`'s service layout: its rules, codec and the provisioning file's `service-vm` lines; what a layout change drains and releases, and the socket split against a reported topology | 18, 19a |
 | `include/kythira/metal/service_link.hpp` | joins, refreshes, drains and reboot checks (`absence`) with the owning services (EC2, khold, S3): `host_service`, the leader's `service_agent`, the JSON wire with its strict decoders, and the `sanitize_agent` for drives a layout change released; each host's trust and hosted_software flag, and `eligible` for placement | 11, 19a, 21a |
 | `include/kythira/metal/host_checks.hpp` | checks before service: the self-check report, its codec and validity, the role minimums, and every check a report misses against its role and service layout | 9a |
 | `include/kythira/metal/host_checks_wire.hpp` | the self-check report's JSON, signed by the host and verified by the data layer (`checks_verifier`, `accept_checks`) | 9b-1 |
 | `include/kythira/metal/registry_codec.hpp` | the registry's command, result and snapshot byte codec | 2 |
 | `include/kythira/metal/metal_actions.hpp` | the admin API's operations, the `metal:` IAM action table and static-key roles | 3 |
-| `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry | 3 |
+| `include/kythira/metal/metal_api.hpp` | the admin API: SigV4, authorization, client tokens, BMC credentials sealed with KMS, every call of Requirement 2.2 against the registry; `SetHostPowerOn`, `PutPowerDomain`, `DescribePowerDomains` and each host's `PowerOn` (az-cold-start 2a) | 3 |
 | `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
 | `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` over a `power_step_link` (the registry, or the uplink) | 4a, 5b-2a |
 | `include/kythira/metal/wipe_report.hpp` | the wipe image's per-drive report (sanitize method and status, the TPM cleared), its rules and codec, and the drives it lists for destruction | 12a |
