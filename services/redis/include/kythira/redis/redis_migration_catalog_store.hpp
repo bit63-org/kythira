@@ -153,6 +153,10 @@ public:
             _write;
         /// The clock prunes go by.
         std::function<std::uint64_t()> _now_ms;
+        /// Whether the cluster is known to have no catalog at all (every
+        /// data node holds no replica). Unset: a failed first read is
+        /// taken to mean no catalog, as before.
+        std::function<bool()> _absent;
     };
 
     explicit redis_migration_catalog_store(hooks h,
@@ -220,6 +224,15 @@ public:
         for (int attempt = 0; attempt < k_attempts; ++attempt) {
             auto st = read();
             if (!st) {
+                // A new job goes to memory only where the cluster has no
+                // catalog. Where it has one this node cannot read yet (it
+                // just started, or the catalog was just founded), a job
+                // kept here would be seen by no other node: no gateway
+                // takes a member over when this one dies, and the others
+                // serve the member's slots as plain Kythira.
+                if (_hooks._absent && !_hooks._absent()) {
+                    throw std::runtime_error("the catalog cannot be read yet; retry");
+                }
                 return _before->put(job, expected);
             }
             std::uint64_t current = 0;
