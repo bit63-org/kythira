@@ -142,6 +142,12 @@ current list of outstanding work, see [TODO.md](TODO.md).
   the EC2 module that runs the controller in production (khold task
   21), are still to come.
 
+- **Metal can reach S3.** A blob node reports its metal host on its
+  internal listener, and a metadata node serves metal's host link on
+  `KYTHIRA_S3_METAL_LISTEN` over mutual TLS. A daemon test drains a blob
+  node through the link while a writer keeps writing, and every
+  acknowledged object reads back (s3-compatible-storage task 24b).
+
 - **The S3 service VM takes what hull hands it.** The service VM init
   reads antikythera's binary AKPV v3 frame from its initrd (the host's
   server id and service VM layout, as hull-init measured it), enrolls

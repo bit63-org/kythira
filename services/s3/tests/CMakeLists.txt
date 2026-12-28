@@ -359,8 +359,9 @@ set_tests_properties(
     s3_gateway_test
     PROPERTIES LABELS "unit;s3;s3-module" TIMEOUT 60)
 if(TARGET s3_gateway_node)
-    # Up to four daemons, certificates, and nodes stopped mid-test.
-    set_tests_properties(s3_gateway_node_test PROPERTIES TIMEOUT 300)
+    # Up to five daemons, certificates, and nodes stopped mid-test; the
+    # metal case (task 24) waits out six placement moves of about 35 s.
+    set_tests_properties(s3_gateway_node_test PROPERTIES TIMEOUT 900)
 endif()
 
 kythira_scale_test_timeouts()

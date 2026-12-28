@@ -181,6 +181,16 @@ struct node_config {
     /// A PUT waits for every copy of each chunk, not just the write quorum
     /// (the quorum is still what decides success).
     bool wait_all_copies = false;
+
+    /// The metal host this node runs on (task 24): what a blob node
+    /// reports on its internal listener so that metal's host link can find
+    /// it. 0: not on a metal host.
+    std::uint64_t host_id = 0;
+    /// Metal's host link (`POST /kythira-metal/v1/host`, task 24) on a
+    /// metadata node: mutual TLS with the internal listener's certificate,
+    /// metal's node certificates checked against `metal_ca`.
+    std::optional<listen_address> metal;
+    std::string metal_ca;
 };
 
 inline constexpr std::string_view node_env_help =
@@ -248,6 +258,12 @@ inline constexpr std::string_view node_env_help =
     "                                 background)\n"
     "  KYTHIRA_S3_BLOB_ENDPOINTS      id=https://host:port,... of the blob\n"
     "                                 nodes' internal listeners\n"
+    "  KYTHIRA_S3_HOST_ID             the metal host this node runs on, which a\n"
+    "                                 blob node reports (KYTHIRA_METAL_HOST_ID,\n"
+    "                                 which a metal image's init sets; none: 0)\n"
+    "  KYTHIRA_S3_METAL_LISTEN        metal's host link on a metadata node,\n"
+    "                                 host:port (none); internal TLS material\n"
+    "  KYTHIRA_S3_METAL_TLS_CA        the CA metal's node certificates chain to\n"
     "  KYTHIRA_S3_WORKER_INTERVAL_SECONDS  how often each worker runs (60)\n"
     "  KYTHIRA_S3_SWEEP_GRACE_SECONDS      unreferenced chunk grace (3600)\n"
     "  KYTHIRA_S3_DRAIN_SECONDS            on stop, how long requests in flight\n"
@@ -552,6 +568,24 @@ template<typename Get>
     }
     c.account_namespaces = d::truthy(get("KYTHIRA_S3_ACCOUNT_NAMESPACES"));
     c.wait_all_copies = d::truthy(get("KYTHIRA_S3_WAIT_ALL_COPIES"));
+    for (const char* name : {"KYTHIRA_S3_HOST_ID", "KYTHIRA_METAL_HOST_ID"}) {
+        if (auto v = get(name)) {
+            auto n = d::parse_count(*v);
+            if (!n) {
+                return std::string(name) + ": expected a host id, got '" + *v + "'";
+            }
+            c.host_id = *n;
+            break;
+        }
+    }
+    if (auto v = get("KYTHIRA_S3_METAL_LISTEN")) {
+        auto a = d::parse_listen(*v);
+        if (!a) {
+            return "KYTHIRA_S3_METAL_LISTEN: expected host:port, got '" + *v + "'";
+        }
+        c.metal = *a;
+    }
+    c.metal_ca = get("KYTHIRA_S3_METAL_TLS_CA").value_or("");
     if (auto path = get("KYTHIRA_S3_SSE_PASSPHRASE_FILE")) {
         auto text = d::read_file(*path);
         if (!text) {
@@ -699,6 +733,14 @@ template<typename Get>
     if (!gateway && !c.internal) {
         return "KYTHIRA_S3_INTERNAL_LISTEN: a node without the gateway serves only internal "
                "calls, so it needs the internal listener";
+    }
+    if (c.metal && !meta) {
+        return "KYTHIRA_S3_METAL_LISTEN: metal's host link is served by a metadata node";
+    }
+    if (c.metal &&
+        (c.metal_ca.empty() || c.internal_tls.cert.empty() || c.internal_tls.key.empty())) {
+        return "KYTHIRA_S3_METAL_LISTEN: needs KYTHIRA_S3_METAL_TLS_CA and the internal "
+               "listener's certificate and key";
     }
     return c;
 }

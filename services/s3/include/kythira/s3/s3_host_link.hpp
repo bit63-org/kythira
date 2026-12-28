@@ -69,6 +69,9 @@
 #include <kythira/s3/s3_index_state_machine.hpp>
 #include <kythira/s3/s3_metadata.hpp>
 #include <kythira/s3/s3_placement.hpp>
+#include <kythira/s3/s3_roles.hpp>
+
+#include <boost/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -76,6 +79,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -412,6 +416,116 @@ private:
     blob_reports _reports;
     std::function<std::uint64_t()> _clock;
     std::function<std::vector<std::string>()> _replicas;
+};
+
+// ---- what a blob node reports ----------------------------------------------------
+
+/// `GET` on a blob node's internal listener: the metal host it runs on.
+inline constexpr std::string_view blob_host_path = "/_kythira/s3/blob/v1/host";
+static_assert(blob_host_path.starts_with(blob_route_prefix));
+
+struct blob_report {
+    std::string node;
+    std::uint64_t host_id = 0;
+
+    friend auto operator==(const blob_report&, const blob_report&) -> bool = default;
+};
+
+[[nodiscard]] inline auto encode_blob_report(const blob_report& r) -> std::string {
+    return boost::json::serialize(boost::json::object{{"node", r.node}, {"host_id", r.host_id}});
+}
+
+/// The report in `body`, or nothing: exactly `node` (a non-empty string)
+/// and `host_id` (an unsigned integer), nothing else.
+[[nodiscard]] inline auto decode_blob_report(std::string_view body) -> std::optional<blob_report> {
+    boost::system::error_code ec;
+    const auto v = boost::json::parse(body, ec);
+    if (ec || !v.is_object()) {
+        return std::nullopt;
+    }
+    const auto& o = v.as_object();
+    if (o.size() != 2) {
+        return std::nullopt;
+    }
+    const auto* node = o.if_contains("node");
+    const auto* host = o.if_contains("host_id");
+    if (node == nullptr || host == nullptr || !node->is_string() || node->as_string().empty()) {
+        return std::nullopt;
+    }
+    blob_report r;
+    r.node = std::string(node->as_string());
+    if (host->is_uint64()) {
+        r.host_id = host->as_uint64();
+    } else if (host->is_int64() && host->as_int64() >= 0) {
+        r.host_id = static_cast<std::uint64_t>(host->as_int64());
+    } else {
+        return std::nullopt;
+    }
+    return r;
+}
+
+/// The metadata node's `blob_reports` over the blob nodes it knows: asks
+/// each one's `GET host` and keeps which node runs on which host for
+/// `retry_ms`, then asks them all again, so a node that stops answering
+/// (its host wiped for a move) stops counting as reported. Metal asks
+/// about every host on each pass, so the answers are shared. Thread-safe.
+class blob_report_cache {
+public:
+    /// One `GET blob_host_path` to the node's listener: the status and
+    /// body, or nothing when the exchange failed.
+    using fetch_fn = std::function<std::optional<std::pair<unsigned, std::string>>(
+        const std::string& node, const std::string& url)>;
+
+    blob_report_cache(std::vector<std::pair<std::string, std::string>> endpoints, fetch_fn fetch,
+                      std::uint64_t retry_ms = 5000, std::function<std::uint64_t()> clock = {})
+        : _endpoints(std::move(endpoints)),
+          _fetch(std::move(fetch)),
+          _retry_ms(retry_ms),
+          _clock(std::move(clock)) {}
+
+    /// The node on `host_id`, or none.
+    [[nodiscard]] auto operator()(std::uint64_t host_id) -> std::optional<std::string> {
+        const std::scoped_lock lock(_mutex);
+        const auto t = now();
+        if (!_asked || t >= _asked_ms + _retry_ms) {
+            _asked = true;
+            _asked_ms = t;
+            _hosts.clear();
+            for (const auto& [node, url] : _endpoints) {
+                const auto res = _fetch(node, url);
+                if (!res || res->first != 200) {
+                    continue;
+                }
+                const auto r = decode_blob_report(res->second);
+                // A node must report itself: a listener that answers with
+                // another node's id is a configuration error, not that node.
+                if (r && r->node == node && r->host_id != 0) {
+                    _hosts.insert_or_assign(r->host_id, node);
+                }
+            }
+        }
+        const auto it = _hosts.find(host_id);
+        return it == _hosts.end() ? std::nullopt : std::optional{it->second};
+    }
+
+private:
+    [[nodiscard]] auto now() const -> std::uint64_t {
+        if (_clock) {
+            return _clock();
+        }
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    std::vector<std::pair<std::string, std::string>> _endpoints;
+    fetch_fn _fetch;
+    std::uint64_t _retry_ms;
+    std::function<std::uint64_t()> _clock;
+    std::mutex _mutex;
+    std::map<std::uint64_t, std::string> _hosts;
+    bool _asked = false;
+    std::uint64_t _asked_ms = 0;
 };
 
 }  // namespace kythira::s3

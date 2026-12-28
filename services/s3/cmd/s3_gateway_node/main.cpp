@@ -171,6 +171,14 @@ auto main(int argc, char** argv) -> int {
             "KYTHIRA_S3_RAFT_PEERS is refused.\n",
             out);
 #endif
+#if defined(KYTHIRA_S3_NODE_METAL)
+        std::fputs("This build serves metal's host link (KYTHIRA_S3_METAL_LISTEN).\n", out);
+#else
+        std::fputs(
+            "This build has no metal module, so it cannot serve metal's host link: "
+            "KYTHIRA_S3_METAL_LISTEN is refused.\n",
+            out);
+#endif
         return help ? 0 : 2;
     }
 

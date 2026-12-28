@@ -699,3 +699,48 @@ BOOST_AUTO_TEST_CASE(a_new_map_waits_for_the_move_under_way) {
     BOOST_TEST((c.link->refresh(f).status == link_status::done));
     BOOST_TEST(!node_on_host(c.meta.placement().current, 11)->cordoned);
 }
+
+// ---- what blob nodes report (task 24b) -----------------------------------------
+
+BOOST_AUTO_TEST_CASE(a_blob_report_decodes_strictly) {
+    const blob_report r{"13", 13};
+    BOOST_TEST((decode_blob_report(encode_blob_report(r)) == r));
+    BOOST_TEST(!decode_blob_report("not json"));
+    BOOST_TEST(!decode_blob_report(R"({"node":"13"})"));
+    BOOST_TEST(!decode_blob_report(R"({"node":"","host_id":13})"));
+    BOOST_TEST(!decode_blob_report(R"({"node":"13","host_id":-1})"));
+    BOOST_TEST(!decode_blob_report(R"({"node":"13","host_id":"13"})"));
+    BOOST_TEST(!decode_blob_report(R"({"node":"13","host_id":13,"extra":1})"));
+}
+
+BOOST_AUTO_TEST_CASE(the_report_cache_asks_every_node_and_forgets_after_a_while) {
+    std::uint64_t now = 0;
+    int asks = 0;
+    std::map<std::string, std::optional<std::pair<unsigned, std::string>>> answers{
+        {"11", std::pair{200U, encode_blob_report({"11", 11})}},
+        {"12", std::pair{200U, encode_blob_report({"99", 12})}},  // not itself
+        {"13", std::nullopt},                                     // down
+        {"14", std::pair{200U, encode_blob_report({"14", 0})}},   // not on metal
+    };
+    blob_report_cache cache(
+        {{"11", "u11"}, {"12", "u12"}, {"13", "u13"}, {"14", "u14"}},
+        [&](const std::string& node, const std::string&) {
+            ++asks;
+            return answers.at(node);
+        },
+        1000, [&] { return now; });
+    BOOST_TEST((cache(11) == std::optional<std::string>{"11"}));
+    BOOST_TEST(asks == 4);
+    BOOST_TEST(!cache(12));
+    BOOST_TEST(!cache(13));
+    BOOST_TEST(asks == 4);  // one round answers them all
+    answers["13"] = std::pair{200U, encode_blob_report({"13", 13})};
+    BOOST_TEST(!cache(13));
+    now += 1000;
+    BOOST_TEST((cache(13) == std::optional<std::string>{"13"}));
+    BOOST_TEST(asks == 8);
+    // A node that stops answering stops counting as reported.
+    answers["11"] = std::nullopt;
+    now += 1000;
+    BOOST_TEST(!cache(11));
+}

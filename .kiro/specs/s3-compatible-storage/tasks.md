@@ -831,11 +831,24 @@ builds it to that design). Each task is one PR unless noted.
     drains, `lost`/`retired`, absence), on the metadata leader;
     `s3_host_link_test` covers it on real chunk stores, including a host
     moved to a service VM and back with every object readable.
-  - [ ] 24b. Serving it: blob nodes answer their host on the internal
-    listener; the metadata leader serves metal's
-    `POST /kythira-metal/v1/host`; a container run drains a blob node
-    through it under load (Docker and rootless Podman), which metal task
-    20b then runs with real hosts
+  - [x] 24b. Serving it. A blob node answers `GET
+    /_kythira/s3/blob/v1/host` on its internal listener (metadata nodes
+    only) with its node id and `KYTHIRA_S3_HOST_ID` (default
+    `KYTHIRA_METAL_HOST_ID`, which metal's image init sets);
+    `blob_report_cache` asks every blob endpoint at most every 5 s. A
+    metadata node with `KYTHIRA_S3_METAL_LISTEN` serves metal's
+    `POST /kythira-metal/v1/host` over mutual TLS (metal's certificates
+    checked against `KYTHIRA_S3_METAL_TLS_CA`) through
+    `cmd/s3_gateway_node/metal_link.hpp`, the module-adapter that maps
+    metal's states onto `host_link`; built only with the metal module,
+    which `--help` reports. `s3_gateway_node_test.py`'s metal case runs
+    real daemons: four blob nodes on hosts 11-14, joins, in service with
+    racks and power domains, a cordon, an absence check and a drain
+    through the link while a writer keeps writing, every acknowledged
+    object read back, and a drain below the copy count refused.
+  - [ ] 24c. Left for metal-host-lifecycle task 20b: the same moves with
+    metal_node driving the link (its service agent), under load in Docker
+    and rootless Podman, bare metal to service VM and back
 
 ### Phase 5: operations added to S3 after the spec
 
