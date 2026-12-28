@@ -15,6 +15,14 @@
 // - a wipe boot's (the same header, with `wipe_token`): sanitize every
 //   drive, clear the TPM and report to the boot node (image_wipe.hpp).
 //
+// A service VM image (task 7c-2) is marked by /etc/kythira/service-vm,
+// which names its service. It reads its host's provisioning file from the
+// initrd hull passes (/kythira/host-provisioning), does not measure it
+// (the host did, into PCR 15, and a VM cannot extend the host's PCRs
+// through hull's TPM proxy), enrolls as that service VM of the host once
+// the host has, readies its drives and runs the service. It posts no
+// self-checks: the host's are the host's.
+//
 // As PID 1 it mounts /proc, /sys and /dev, reads the provisioning file
 // (/.extra/credentials/provisioning.cred, from systemd-stub), does that,
 // and powers the machine off. The kernel has already brought the network
@@ -22,8 +30,16 @@
 // tests, the flags below point it elsewhere and it exits instead:
 //
 //   kythira-metal-image [--root DIR] [--provisioning FILE] [--ca FILE]
-//                       [--tpm DEVICE|none] [--state DIR] [--service PATH]
-//                       [--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH]
+//                       [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR]
+//                       [--service PATH] [--dev DIR] [--provider SO]
+//                       [--data DIR] [--mkfs PATH] [--enroll-only]
+//                       [--boot-url URL]
+//
+// `--tpm tcp:HOST:PORT` is swtpm's raw command port, `--enroll-only`
+// stops a role image once it has enrolled and written its state, before
+// the checks and the service, and `--boot-url` sends to the boot node
+// there instead of at the file's `boot_url`: what a harness playing
+// hull's host needs (services/metal/tests/tools/service_vm_boot_check.py).
 //
 // It exits (or powers off) 0 once the boot node accepted the report (the
 // discovery or the wipe report), or the service ran and exited 0; 1
@@ -92,6 +108,9 @@ struct options {
     std::string provider = std::string(m::tpm_key::module_path);
     std::string data = std::string(m::image_drives::mount_base);
     std::string mkfs = std::string(m::image_drives::mkfs_path);
+    std::string boot_url;
+    bool provisioning_given = false;
+    bool enroll_only = false;
 };
 
 auto send_with(const options& o) -> init::sender {
@@ -115,32 +134,97 @@ auto write_file(const std::filesystem::path& p, std::string_view text, mode_t mo
 auto run_discovery(const options& o, const m::host_tpm::transport& tpm, const std::string& file)
     -> int;
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int;
+auto start_service(const options& o, const init::host_provisioning& p) -> int;
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
     -> int;
+auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
+                    const std::string& service) -> int;
 
-auto run(const options& o) -> int {
-    std::ifstream f(o.provisioning, std::ios::binary);
+/// A role image's provisioning file, its boot node reached at
+/// `--boot-url` when the harness gives one (the file is measured as
+/// served; only where the requests go changes).
+auto host_file(const options& o, const std::string& file)
+    -> m::tpm2::decoded<init::host_provisioning> {
+    auto p = init::parse_host_provisioning(file);
+    if (!p || o.boot_url.empty()) {
+        return p;
+    }
+    auto out = *p;
+    out.boot_url = o.boot_url;
+    return out;
+}
+
+auto slurp(const std::filesystem::path& p) -> std::optional<std::string> {
+    std::ifstream f(p, std::ios::binary);
     if (!f) {
+        return std::nullopt;
+    }
+    return std::string{std::istreambuf_iterator<char>(f), {}};
+}
+
+auto print_pcr(const m::host_tpm::transport& tpm, std::uint32_t pcr) -> void {
+    if (auto v = m::host_tpm::read_pcr(tpm, pcr); v.ok()) {
+        say("PCR " + std::to_string(pcr) + " sha256 " + hex(*v));
+    } else {
+        say("cannot read PCR " + std::to_string(pcr) + ": " + v.error());
+    }
+}
+
+auto run(options o) -> int {
+    // A service VM image says so in its root, and its host's file is where
+    // hull put it (task 7c-2).
+    std::string service_vm;
+    if (auto marker =
+            slurp(std::filesystem::path(o.root) / std::string(init::service_vm_marker).substr(1))) {
+        auto service = init::parse_service_vm_marker(*marker);
+        if (!service.ok()) {
+            say(service.error());
+            return 1;
+        }
+        service_vm = *service;
+        if (!o.provisioning_given) {
+            o.provisioning = (std::filesystem::path(o.root) /
+                              std::string(init::service_vm_provisioning).substr(1))
+                                 .string();
+        }
+    }
+    const auto read = slurp(o.provisioning);
+    if (!read) {
         say("no provisioning file at " + o.provisioning);
         return 1;
     }
-    const std::string file{std::istreambuf_iterator<char>(f), {}};
+    const std::string& file = *read;
 
     // The TPM first: PCR 15 takes the file before anything reads it.
     std::optional<m::host_tpm::device> tpm_device;
+    std::optional<m::tpm_key::channel> tpm_channel;
     m::host_tpm::transport tpm;
-    if (o.tpm != "none" && std::filesystem::exists(o.tpm)) {
+    if (o.tpm.starts_with("tcp:")) {
+        tpm_channel.emplace(o.tpm);
+        tpm = tpm_channel->as_transport();
+    } else if (o.tpm != "none" && std::filesystem::exists(o.tpm)) {
         tpm_device.emplace(o.tpm);
         if (!tpm_device->ok()) {
             say(tpm_device->error());
             return 1;
         }
         tpm = tpm_device->as_transport();
-        if (auto pcr11 = m::host_tpm::read_pcr(tpm, m::image_pcr); pcr11.ok()) {
-            say("PCR 11 sha256 " + hex(*pcr11));
-        } else {
-            say("cannot read PCR 11: " + pcr11.error());
+    }
+    if (!service_vm.empty()) {
+        if (!tpm) {
+            say("a service VM needs its virtual TPM to enroll");
+            return 1;
         }
+        // What the host's boot left, which this VM's quote covers: its
+        // image, the slot's extra files (this image among them) and its
+        // provisioning file.
+        for (const auto pcr : {m::image_pcr, m::extra_files_pcr, m::provisioning_pcr}) {
+            print_pcr(tpm, pcr);
+        }
+        return run_service_vm(o, tpm, file, service_vm);
+    }
+    if (tpm) {
+        print_pcr(tpm, m::image_pcr);
         auto measured = init::measure_provisioning(tpm, file);
         if (!measured.ok()) {
             // A file the TPM did not take is one nothing can vouch for.
@@ -329,7 +413,7 @@ auto service_settings(const options& o, const init::host_provisioning& p)
 }
 
 auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::string& file) -> int {
-    auto p = init::parse_host_provisioning(file);
+    auto p = host_file(o, file);
     if (!p) {
         say(p.error());
         return 1;
@@ -360,14 +444,24 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
             return 1;
         }
     }
+    if (o.enroll_only) {
+        say("enrolled only (--enroll-only): no checks, no service");
+        return 0;
+    }
     if (!run_checks(o, tpm, *p, *e)) {
         return 1;
     }
+    return start_service(o, *p);
+}
+
+/// Readies the drives and runs the image's service until it exits: its
+/// exit status (0 when the image has none).
+auto start_service(const options& o, const init::host_provisioning& p) -> int {
     if (!std::filesystem::exists(o.service)) {
         say("no service at " + o.service + "; nothing to run");
         return 0;
     }
-    auto env = service_settings(o, *p);
+    auto env = service_settings(o, p);
     if (!env) {
         return 1;
     }
@@ -397,6 +491,55 @@ auto run_host(const options& o, const m::host_tpm::transport& tpm, const std::st
     const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     say("the service exited " + std::to_string(code));
     return code;
+}
+
+auto run_service_vm(const options& o, const m::host_tpm::transport& tpm, const std::string& file,
+                    const std::string& service) -> int {
+    auto p = host_file(o, file);
+    if (!p) {
+        say("the host's provisioning file: " + p.error());
+        return 1;
+    }
+    if (!p->wipe_token.empty()) {
+        say("the host is being wiped; its service VMs do not run");
+        return 1;
+    }
+    auto line = init::service_vm_line(*p, service);
+    if (!line.ok()) {
+        say(line.error());
+        return 1;
+    }
+    say("service VM " + service + " of host " + std::to_string(p->host_id) + " (" + *line +
+        ") enrolling through " + p->boot_node + " at " + p->boot_url);
+    // The host enrolls first in each boot and hull starts this VM after:
+    // a begin refused with 409 while the host's enrollment lands is
+    // retried, as any 409.
+    auto e = init::enroll_host(m::host_tpm::retrying(tpm), *p, send_with(o), pause_for,
+                               init::enrollment_attempts, service);
+    if (!e.ok()) {
+        say(e.error());
+        return 1;
+    }
+    say("enrolled as " + m::service_common_name(p->host_id, service) + ": certificate until " +
+        e->not_after);
+    const std::filesystem::path dir = o.state;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (const auto& f : init::state_files(*e, file, {.module = o.provider, .tpm = o.tpm})) {
+        if (!write_file(dir / f.name, f.text, f.mode)) {
+            say("cannot write " + f.name + " under " + o.state);
+            return 1;
+        }
+    }
+    if (o.enroll_only) {
+        say("enrolled only (--enroll-only): no service");
+        return 0;
+    }
+    // The drives and node settings are the service's, as on a host of
+    // that role; the identity is the host's (Requirement 17.6).
+    auto as_service = *p;
+    as_service.role = service;
+    return start_service(o, as_service);
 }
 
 auto run_wipe(const options& o, const m::host_tpm::transport& tpm, const init::host_provisioning& p)
@@ -447,9 +590,10 @@ auto main(int argc, char** argv) -> int {
     options o;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (i + 1 < argc && (a == "--root" || a == "--provisioning" || a == "--ca" ||
-                             a == "--tpm" || a == "--state" || a == "--service" || a == "--dev" ||
-                             a == "--provider" || a == "--data" || a == "--mkfs")) {
+        if (i + 1 < argc &&
+            (a == "--root" || a == "--provisioning" || a == "--ca" || a == "--tpm" ||
+             a == "--state" || a == "--service" || a == "--dev" || a == "--provider" ||
+             a == "--data" || a == "--mkfs" || a == "--boot-url")) {
             std::string& slot = a == "--root"           ? o.root
                                 : a == "--provisioning" ? o.provisioning
                                 : a == "--ca"           ? o.ca
@@ -459,14 +603,19 @@ auto main(int argc, char** argv) -> int {
                                 : a == "--provider"     ? o.provider
                                 : a == "--data"         ? o.data
                                 : a == "--mkfs"         ? o.mkfs
+                                : a == "--boot-url"     ? o.boot_url
                                                         : o.dev;
             slot = argv[++i];
+            o.provisioning_given = o.provisioning_given || a == "--provisioning";
+        } else if (a == "--enroll-only" && ::getpid() != 1) {
+            o.enroll_only = true;
         } else if (::getpid() != 1) {
             std::fprintf(
                 stderr,
                 "usage: kythira-metal-image [--root DIR] [--provisioning FILE] "
-                "[--ca FILE] [--tpm DEVICE|none] [--state DIR] [--service PATH] [--dev DIR] "
-                "[--provider SO] [--data DIR] [--mkfs PATH]\n");
+                "[--ca FILE] [--tpm DEVICE|tcp:HOST:PORT|none] [--state DIR] [--service PATH] "
+                "[--dev DIR] [--provider SO] [--data DIR] [--mkfs PATH] [--enroll-only] "
+                "[--boot-url URL]\n");
             return 2;
         }
     }

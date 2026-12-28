@@ -29,6 +29,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/x509v3.h>
 
 #include <chrono>
 #include <cstdint>
@@ -214,6 +215,32 @@ BOOST_AUTO_TEST_CASE(a_role_images_provisioning_file_is_read_strictly) {
     BOOST_TEST((init::provisioning_kind_of("hello\n") == init::provisioning_kind::unknown));
 }
 
+// Task 7c-2: what makes an image a service VM image, and the host's line
+// for its service that it must find before it enrolls.
+BOOST_AUTO_TEST_CASE(a_service_vm_reads_its_marker_and_its_hosts_line) {
+    namespace init = kythira::metal::image_init;
+    auto s = init::parse_service_vm_marker("s3_storage\n");
+    BOOST_TEST_REQUIRE(s.ok());
+    BOOST_TEST(*s == "s3_storage");
+    for (const auto* bad : {"s3_storage", "khold\n", "s3_storage\n\n", "\n", ""}) {
+        BOOST_TEST(!init::parse_service_vm_marker(bad).ok(), bad);
+    }
+    const std::string file =
+        "kythira-metal-provisioning 1\nhost_id 7\nrole vm_host\nkind antikythera\nimage 2\n"
+        "boot 9\nboot_node bn-1\nboot_url https://boot.lan:8471\n"
+        "service-vm khold cpus 8-9 mem 4096M drives D1 net vf 0000:41:00.0/1\n"
+        "service-vm s3_storage cpus 10-11 mem 4096M drives D2 net vf 0000:41:00.0/2\n";
+    auto p = init::parse_host_provisioning(file);
+    BOOST_TEST_REQUIRE(p.ok(), (p.ok() ? "" : p.error()));
+    auto line = init::service_vm_line(*p, "s3_storage");
+    BOOST_TEST_REQUIRE(line.ok());
+    BOOST_TEST(*line ==
+               "service-vm s3_storage cpus 10-11 mem 4096M drives D2 net vf 0000:41:00.0/2");
+    auto without = *p;
+    without.service_vm_lines.pop_back();
+    BOOST_TEST(!init::service_vm_line(without, "s3_storage").ok());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---- against swtpm -------------------------------------------------------------
@@ -238,8 +265,9 @@ struct world {
     m::host_certificate_issuer issuer = m::ca_issuer(ca);
     std::int64_t now = 1'000'000;
     std::uint64_t image = 0;
+    std::uint64_t hull_image = 0;
 
-    explicit world(const t2::bytes& pcr11) {
+    explicit world(const t2::bytes& pcr11, const t2::bytes& pcr13 = {}) {
         env.play_enrollment = false;
         env.play_checks = false;
         put(m::put_boot_node_command{
@@ -251,6 +279,35 @@ struct world {
                                          .digest = m::bytes(32, 9),
                                          .pcr11 = pcr11})
                     .id;
+        if (!pcr13.empty()) {
+            hull_image = put(m::put_image_command{.name = "hull-1",
+                                                  .role = m::host_role::vm_host,
+                                                  .kind = m::host_kind::antikythera,
+                                                  .s3_bucket = "images",
+                                                  .s3_key = "hull-1.efi",
+                                                  .digest = m::bytes(32, 8),
+                                                  .pcr11 = pcr11,
+                                                  .pcr13 = pcr13})
+                             .id;
+        }
+    }
+
+    /// A storage vm_host with an S3 service VM (task 7c-2).
+    auto add_vm_host(const t2::public_area& ek) -> std::uint64_t {
+        m::register_host_command c;
+        c.role = m::host_role::vm_host;
+        c.kind = m::host_kind::antikythera;
+        c.identity = {.ek_hash = m::ek_hash(ek), .macs = {"02:00:00:00:0c:02"}, .serial = "SN-2"};
+        c.power.driver = m::power_driver::simulated;
+        c.image_id = hull_image;
+        c.boot_node = "bn-1";
+        c.layout = {.vms = {{.service = m::service_kind::s3_storage,
+                             .drives = {"D2"},
+                             .cpus = "10-11",
+                             .memory_mib = 4096,
+                             .net = "vf 0000:41:00.0/2"}},
+                    .mixed = false};
+        return put(c).id;
     }
 
     auto put(m::registry_operation op) -> m::registry_result {
@@ -493,6 +550,90 @@ BOOST_AUTO_TEST_CASE(the_role_image_enrolls_through_its_boot_node) {
                refused.error());
     BOOST_TEST(urls.size() == 1U);
     BOOST_TEST(slept.empty());
+}
+
+// Task 7c-2: an S3 service VM's init enrolls through the host's TPM, as
+// hull's proxy gives it: refused while its host has not enrolled, then,
+// once the host has with the same TPM, quoted over the host's PCRs and the
+// slot's PCR 13 with keys of its own, its certificate naming the service
+// only, the host's left as it was.
+BOOST_AUTO_TEST_CASE(a_service_vm_enrolls_through_its_hosts_tpm_after_the_host) {
+    namespace init = kythira::metal::image_init;
+    namespace https = kythira::metal::image_https;
+    kythira::metal::testing::swtpm tpm;
+    auto t = ht::retrying(tpm.transport());
+    BOOST_TEST_REQUIRE(
+        ht::extend(t, m::image_pcr, t2::digest(t2::alg::sha256, t2::bytes{'h', 'u', 'l', 'l'}))
+            .ok());
+    BOOST_TEST_REQUIRE(
+        ht::extend(t, m::extra_files_pcr, t2::digest(t2::alg::sha256, t2::bytes{'s', 'v', 'm'}))
+            .ok());
+    auto pcr11 = ht::read_pcr(t, m::image_pcr);
+    auto pcr13 = ht::read_pcr(t, m::extra_files_pcr);
+    BOOST_TEST_REQUIRE((pcr11.ok() && pcr13.ok()));
+    world w(*pcr11, *pcr13);
+    auto ek = ht::endorsement_key(t);
+    BOOST_TEST_REQUIRE(ek.ok());
+    const auto id = w.add_vm_host(*ek);
+    const auto file = w.boot_role(id);
+    BOOST_TEST_REQUIRE(init::measure_provisioning(t, file).ok());  // the host's, by hull
+    auto p = init::parse_host_provisioning(file);
+    BOOST_TEST_REQUIRE(p.ok(), (p.ok() ? "" : p.error()));
+    BOOST_TEST_REQUIRE(init::service_vm_line(*p, "s3_storage").ok());
+
+    auto send = [&](std::string_view url, const https::request& r) -> t2::decoded<https::response> {
+        const auto a = url.ends_with("/v1/enroll/begin")
+                           ? m::accept_enroll_begin(w.registry, r.body, "bn-1", ++w.now)
+                           : m::accept_enroll_finish(w.registry, w.issuer, r.body, "bn-1", ++w.now);
+        return https::response{static_cast<int>(a.status), a.body};
+    };
+    const auto no_sleep = [](std::chrono::seconds) {};
+
+    auto early = init::enroll_host(t, *p, send, no_sleep, 1, "s3_storage");
+    BOOST_TEST_REQUIRE(!early.ok());
+    BOOST_TEST(early.error().find("has not enrolled") != std::string::npos, early.error());
+
+    auto host = init::enroll_host(t, *p, send, no_sleep);
+    BOOST_TEST_REQUIRE(host.ok(), (host.ok() ? "" : host.error()));
+    const auto host_serial = w.host(id).certificate_serial;
+    BOOST_TEST(w.host(id).state == checking);
+
+    auto vm = init::enroll_host(t, *p, send, no_sleep, init::enrollment_attempts, "s3_storage");
+    BOOST_TEST_REQUIRE(vm.ok(), (vm.ok() ? "" : vm.error()));
+    BOOST_TEST(vm->ak_unique != host->ak_unique);
+    BOOST_TEST(vm->tls_unique != host->tls_unique);
+    const auto h = w.host(id);
+    BOOST_TEST(h.state == checking);
+    BOOST_TEST(h.certificate_serial == host_serial);
+    const auto& cred = h.service_credentials.at(m::service_kind::s3_storage);
+    auto vm_serial = raft::testing::serial_from_certificate_pem(vm->certificate_pem);
+    BOOST_TEST_REQUIRE(vm_serial.has_value());
+    BOOST_TEST(m::same_serial(cred.certificate_serial, vm_serial->to_hex()));
+
+    // The certificate: the service's common name and its one URI.
+    BIO* bio =
+        BIO_new_mem_buf(vm->certificate_pem.data(), static_cast<int>(vm->certificate_pem.size()));
+    X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    BOOST_TEST_REQUIRE(cert != nullptr);
+    char cn[128] = {};
+    X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName, cn, sizeof(cn));
+    BOOST_TEST(std::string(cn) == m::service_common_name(id, "s3_storage"));
+    auto* names =
+        static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
+    BOOST_TEST_REQUIRE(names != nullptr);
+    std::vector<std::string> uris;
+    for (int i = 0; i < sk_GENERAL_NAME_num(names); ++i) {
+        const auto* n = sk_GENERAL_NAME_value(names, i);
+        if (n->type == GEN_URI) {
+            const auto* u = n->d.uniformResourceIdentifier;
+            uris.emplace_back(reinterpret_cast<const char*>(ASN1_STRING_get0_data(u)),
+                              static_cast<std::size_t>(ASN1_STRING_length(u)));
+        }
+    }
+    GENERAL_NAMES_free(names);
+    X509_free(cert);
+    BOOST_TEST((uris == std::vector<std::string>{m::service_vm_uri(id, "s3_storage")}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

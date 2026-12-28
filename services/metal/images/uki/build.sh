@@ -7,12 +7,19 @@
 # images/kernel/, an initramfs that is the image's whole root, and the
 # command line, the way antikythera's hull/build-image.sh builds hull's.
 #
-# Two images:
+# Three images:
 #   discovery  the init alone: it reports a machine, and also wipes one
 #   host       the Kythira host image (task 7b-2b): the init, one node
 #              binary as its service (khold or S3 storage), the TPM key
 #              provider its TLS signs through, mke2fs for its data drives,
 #              and the image's service.env
+#   service_vm the same content as a service VM image (task 7c-2), for
+#              antikythera's host image kind `service_vm`: no UKI, but the
+#              images/kernel/ service-vm kernel's vmlinux with the root
+#              built in, which hull boots through its PVH entry under Cloud
+#              Hypervisor from the helm disk slot (measured into PCR 13
+#              there), with the host's provisioning file as its initrd. The
+#              root adds /etc/kythira/service-vm naming the service.
 #
 #   1. stage the root: kythira-metal-image as /init and the shared
 #      libraries it needs, the CA the image trusts boot nodes by as
@@ -34,14 +41,22 @@
 # per-host settings come in the measured provisioning file instead
 # (boot_layer.hpp), so the image is the same for every machine.
 #
-# Usage: services/metal/images/uki/build.sh --image discovery|host
+# Usage: services/metal/images/uki/build.sh --image discovery|host|service_vm
 #            --init BIN --kernel BZIMAGE --ca CA_PEM --out DIR
 #            (--key KEY --cert CERT | --unsigned)
 #            [--service BIN --provider SO [--mkfs BIN] [--service-env FILE]]
+#            [--service-vm SERVICE --kernel-src LINUX_TREE [-j N]]
 #            [--console DEV] [--stub EFI_STUB]
-#   --image    which image: discovery (task 6b, which also wipes, 12c)
-#              or host (task 7b-2b)
-#   --service  host: the node binary the image runs (khold_node, ...)
+#   --image    which image: discovery (task 6b, which also wipes, 12c),
+#              host (task 7b-2b) or service_vm (task 7c-2)
+#   --service  host, service_vm: the node binary the image runs
+#              (khold_node, the S3 storage node, ...)
+#   --service-vm service_vm: the service it is a VM of [s3_storage]; a
+#              khold service VM is antikythera's ak-khold image
+#   --kernel-src service_vm: the Linux tree images/kernel/build.sh builds
+#              the service-vm kernel from, with this root built in; --kernel,
+#              --key, --cert and --unsigned do not apply (the release signs
+#              the image's antikythera descriptor with the helm image keys)
 #   --provider host: the build's kythira-metal-tpm.so
 #   --mkfs     host: mke2fs to format blank data drives [/usr/sbin/mke2fs]
 #   --service-env host: KEY=VALUE settings every host of the image shares
@@ -52,7 +67,9 @@
 #   --unsigned for tests only: Secure Boot refuses the image
 #
 # Output in --out: <image>.efi (the image), initramfs.cpio.zst, cmdline,
-# pcr11 and SHA256SUMS. The same inputs and SOURCE_DATE_EPOCH give the
+# pcr11 and SHA256SUMS. For service_vm: service-vm.raw (the image),
+# initramfs.cpio, service-vm.sha256 (the digest systemd-stub extends PCR
+# 13 with; pcr13.py folds a whole slot's) and SHA256SUMS. The same inputs and SOURCE_DATE_EPOCH give the
 # same initramfs, the same unsigned UKI and so the same PCR 11; only the
 # signature differs between builds (sbsign's PKCS#7 carries a signing
 # time), and the stub does not measure it.
@@ -79,6 +96,9 @@ service=""
 provider=""
 mkfs="/usr/sbin/mke2fs"
 service_env=""
+service_vm="s3_storage"
+kernel_src=""
+jobs="$(nproc)"
 console="ttyS0,115200"
 stub="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 
@@ -96,6 +116,9 @@ while [[ $# -gt 0 ]]; do
         --provider) provider="$2"; shift 2 ;;
         --mkfs) mkfs="$2"; shift 2 ;;
         --service-env) service_env="$2"; shift 2 ;;
+        --service-vm) service_vm="$2"; shift 2 ;;
+        --kernel-src) kernel_src="$2"; shift 2 ;;
+        -j) jobs="$2"; shift 2 ;;
         --console) console="$2"; shift 2 ;;
         --stub) stub="$2"; shift 2 ;;
         -h | --help)
@@ -114,27 +137,41 @@ case "${image}" in
         [[ -z "${service}${provider}${service_env}" ]] ||
             die "--service, --provider and --service-env are for --image host"
         ;;
-    host)
-        [[ -f "${service}" ]] || die "--service BIN (the node binary) is required for --image host"
-        [[ -f "${provider}" ]] || die "--provider SO (kythira-metal-tpm.so) is required for --image host"
+    host | service_vm)
+        [[ -f "${service}" ]] || die "--service BIN (the node binary) is required for --image ${image}"
+        [[ -f "${provider}" ]] ||
+            die "--provider SO (kythira-metal-tpm.so) is required for --image ${image}"
         [[ -f "${mkfs}" ]] || die "mke2fs not found: ${mkfs} (e2fsprogs)"
         [[ -z "${service_env}" || -f "${service_env}" ]] || die "no service.env at ${service_env}"
         ;;
-    "") die "--image is required (discovery or host)" ;;
-    *) die "unknown image ${image}: discovery or host" ;;
+    "") die "--image is required (discovery, host or service_vm)" ;;
+    *) die "unknown image ${image}: discovery, host or service_vm" ;;
 esac
 [[ -f "${init}" ]] || die "--init BIN (kythira-metal-image) is required"
-[[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
 [[ -f "${ca}" ]] || die "--ca CA_PEM is required"
 [[ -n "${out}" ]] || die "--out DIR is required"
-if [[ "${unsigned}" -eq 0 ]]; then
-    [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
+if [[ "${image}" == service_vm ]]; then
+    # Only S3's VM enrolls with metal (image_init.hpp parse_service_vm_marker).
+    [[ "${service_vm}" == s3_storage ]] ||
+        die "--service-vm ${service_vm}: only s3_storage is built here (khold's is ak-khold)"
+    [[ -n "${kernel_src}" && -f "${kernel_src}/Makefile" ]] ||
+        die "--kernel-src LINUX_TREE is required for --image service_vm"
+    [[ -z "${kernel}${key}${cert}" && "${unsigned}" -eq 0 ]] ||
+        die "--kernel, --key, --cert and --unsigned are for the UKIs, not --image service_vm"
+    for tool in readelf sha256sum python3 openssl make; do
+        command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
+    done
+else
+    [[ -f "${kernel}" ]] || die "--kernel BZIMAGE is required"
+    if [[ "${unsigned}" -eq 0 ]]; then
+        [[ -f "${key}" && -f "${cert}" ]] || die "--key and --cert are required (or --unsigned)"
+    fi
+    [[ -f "${stub}" ]] || die "EFI stub not found: ${stub} (systemd-boot-efi)"
+    for tool in ukify zstd readelf sha256sum python3 openssl; do
+        command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
+    done
+    [[ "${unsigned}" -eq 1 ]] || command -v sbsign >/dev/null || die "sbsign not found (sbsigntool)"
 fi
-[[ -f "${stub}" ]] || die "EFI stub not found: ${stub} (systemd-boot-efi)"
-for tool in ukify zstd readelf sha256sum python3 openssl; do
-    command -v "${tool}" >/dev/null || die "${tool} not found (DEPENDENCIES.md, metal boot images)"
-done
-[[ "${unsigned}" -eq 1 ]] || command -v sbsign >/dev/null || die "sbsign not found (sbsigntool)"
 openssl x509 -in "${ca}" -noout 2>/dev/null || die "${ca} is not a PEM certificate"
 
 mkdir -p "${out}"
@@ -179,7 +216,7 @@ install -m 0755 "${init}" "${root}/init"
 copy_libs "${init}"
 install -m 0644 "${ca}" "${root}/etc/kythira/boot-ca.pem"
 ln -s /proc/net/pnp "${root}/etc/resolv.conf"
-if [[ "${image}" == host ]]; then
+if [[ "${image}" == host || "${image}" == service_vm ]]; then
     for elf in "${service}" "${provider}" "${mkfs}"; do
         [[ "$(readelf -h "${elf}")" == *"Advanced Micro Devices X86-64"* ]] ||
             die "${elf} is not an x86-64 ELF"
@@ -197,6 +234,13 @@ if [[ "${image}" == host ]]; then
     fi
     mkdir -p "${root}/var/lib/kythira" "${root}/run" "${root}/tmp"
 fi
+if [[ "${image}" == service_vm ]]; then
+    # What makes the init a service VM's (image_init.hpp service_vm_marker),
+    # and the directory hull's initrd puts the host's provisioning file in.
+    printf '%s\n' "${service_vm}" >"${root}/etc/kythira/service-vm"
+    chmod 0644 "${root}/etc/kythira/service-vm"
+    mkdir -p "${root}/kythira"
+fi
 
 # Nothing to run but /init: no shell, remote login or package manager
 # made it in, checked rather than trusted.
@@ -206,7 +250,7 @@ for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash bin/busybox usr/bin/bus
 done
 while IFS= read -r f; do
     [[ "${f}" == "${root}/init" ]] && continue
-    if [[ "${image}" == host ]]; then
+    if [[ "${image}" == host || "${image}" == service_vm ]]; then
         case "${f}" in
             "${root}/usr/libexec/kythira/service" | "${root}/usr/sbin/mke2fs") continue ;;
         esac
@@ -222,6 +266,20 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 cpio="${out}/initramfs.cpio"
 python3 -I "${here}/mkcpio.py" --root "${root}" --out "${cpio}" \
     --node dev/console:0600:c:5:1 --node dev/null:0666:c:1:3
+
+if [[ "${image}" == service_vm ]]; then
+    # --- 3. the kernel with the root built in, which is the image -----------
+    log "initramfs ${cpio}: $(stat -c %s "${cpio}") bytes"
+    "${here}/../kernel/build.sh" --src "${kernel_src}" --out "${out}/kernel" \
+        --variant service-vm --initramfs "${cpio}" --build -j "${jobs}"
+    cp "${out}/kernel/vmlinux" "${out}/service-vm.raw"
+    # --- 4. the measurement: what systemd-stub extends PCR 13 with ----------
+    sha256sum "${out}/service-vm.raw" | cut -d' ' -f1 >"${out}/service-vm.sha256"
+    (cd "${out}" && sha256sum service-vm.raw initramfs.cpio service-vm.sha256 >SHA256SUMS)
+    log "service VM image ${out}/service-vm.raw ($(stat -c %s "${out}/service-vm.raw") bytes)," \
+        "SHA-256 $(cat "${out}/service-vm.sha256")"
+    exit 0
+fi
 rm -f "${cpio}.zst"
 zstd -q -19 --rm "${cpio}" -o "${cpio}.zst"
 log "initramfs ${cpio}.zst: $(stat -c %s "${cpio}.zst") bytes"
