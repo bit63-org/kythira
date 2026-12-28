@@ -131,10 +131,12 @@ def secure_boot_key(d, name):
 
 
 class KholdLink:
-    """The khold service's metal link: every call answered done."""
+    """The khold service's metal link: every call answered done. (Task 15b
+    serves EC2's link from it too; `requests` keeps every call whole.)"""
 
     def __init__(self, cert, key, ca):
         self.calls = []
+        self.requests = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -142,6 +144,7 @@ class KholdLink:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 req = json.loads(body)
                 outer.calls.append((req["Call"], req["Host"].get("State", "")))
+                outer.requests.append(req)
                 out = json.dumps({"Status": "done", "Detail": "", "Degraded": []}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -172,16 +175,24 @@ class Machine:
     """One VM whose TPM state, firmware variables and drives outlive its
     boots, powered as an operator would."""
 
-    def __init__(self, d, ipxe_dir, vars_fd, forwards=()):
+    def __init__(self, d, ipxe_dir, vars_fd, forwards=(), mac=MAC, serial=SERIAL, tap="",
+                 drive=True, iommu=False):
+        """`tap` puts the NIC on that tap device instead of QEMU's user
+        network (whose TFTP serves `ipxe_dir`); `drive` gives it an NVMe
+        drive; `iommu` an Intel IOMMU (task 15b)."""
         self.d = d
         self.ipxe_dir = ipxe_dir
         # (host port, guest port) pairs QEMU's user network forwards.
         self.forwards = list(forwards)
+        self.mac, self.serial, self.tap = mac, serial, tap
+        self.drive, self.iommu = drive, iommu
+        os.makedirs(d, exist_ok=True)
         self.vars = os.path.join(d, "vars-machine.fd")
         shutil.copyfile(vars_fd, self.vars)
         self.tpm_dir = os.path.join(d, "tpm")
         os.makedirs(self.tpm_dir)
-        run(["truncate", "-s", "32M", os.path.join(d, "nvme.img")])
+        if drive:
+            run(["truncate", "-s", "32M", os.path.join(d, "nvme.img")])
         self.qemu = None
         self.tpm = None
         self.text = bytearray()
@@ -222,21 +233,28 @@ class Machine:
             time.sleep(0.1)
         accel = (["-accel", "kvm"] if os.access("/dev/kvm", os.R_OK | os.W_OK)
                  else ["-accel", "tcg"])
+        if self.tap:
+            netdev = f"tap,id=n0,ifname={self.tap},script=no,downscript=no"
+        else:
+            netdev = (f"user,id=n0,tftp={self.ipxe_dir},bootfile=snponly.efi"
+                      + "".join(f",hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in self.forwards))
+        machine = "q35,smm=on" + (",kernel-irqchip=split" if self.iommu else "")
         cmd = [
-            "qemu-system-x86_64", *accel, "-machine", "q35,smm=on", "-cpu", "max",
+            "qemu-system-x86_64", *accel, "-machine", machine, "-cpu", "max",
             "-m", "1024", "-smp", "2", "-nographic", "-no-reboot",
             "-global", "driver=cfi.pflash01,property=secure,value=on",
             "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF_CODE}",
             "-drive", f"if=pflash,format=raw,unit=1,file={self.vars}",
             "-chardev", f"socket,id=chrtpm,path={sock}",
             "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-crb,tpmdev=tpm0",
-            "-smbios", f"type=1,serial={SERIAL}",
-            "-netdev", f"user,id=n0,tftp={self.ipxe_dir},bootfile=snponly.efi"
-            + "".join(f",hostfwd=tcp:127.0.0.1:{h}-:{g}" for h, g in self.forwards),
+            "-smbios", f"type=1,serial={self.serial}",
+            *(["-device", "intel-iommu,intremap=on"] if self.iommu else []),
+            "-netdev", netdev,
             "-device",
-            f"virtio-net-pci,netdev=n0,mac={MAC},romfile=,bootindex=1,speed=25000,duplex=full",
-            "-drive", f"file={os.path.join(self.d, 'nvme.img')},format=raw,if=none,id=nvme",
-            "-device", "nvme,drive=nvme,serial=NVME-LIFE-1",
+            f"virtio-net-pci,netdev=n0,mac={self.mac},romfile=,bootindex=1,speed=25000,"
+            "duplex=full",
+            *(["-drive", f"file={os.path.join(self.d, 'nvme.img')},format=raw,if=none,id=nvme",
+               "-device", "nvme,drive=nvme,serial=NVME-LIFE-1"] if self.drive else []),
             "-serial", "mon:stdio", "-monitor", "none",
         ]
         self.qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

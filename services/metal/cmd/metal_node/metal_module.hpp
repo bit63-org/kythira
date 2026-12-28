@@ -126,7 +126,9 @@
 ///   KYTHIRA_METAL_DNSMASQ           the dnsmasq binary the boot node runs
 ///                                   for proxyDHCP and TFTP, with
 ///                                   <data>/dnsmasq.conf and <data>/tftp
-///                                   [none: no dnsmasq]
+///                                   (run as root, dnsmasq serves TFTP as
+///                                   its own user, so <data>'s parents
+///                                   must let it through) [none: no dnsmasq]
 ///   KYTHIRA_METAL_DNSMASQ_SUBNET    the LAN's IPv4 network address
 ///                                   (required with dnsmasq)
 ///   KYTHIRA_METAL_DNSMASQ_INTERFACE the LAN interface [every interface]

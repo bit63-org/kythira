@@ -618,3 +618,103 @@ jobs:
             --service "$RUNNER_TEMP/metal-bin/khold_node" \
             --provider "$RUNNER_TEMP/kythira-metal-tpm.so"
 
+
+  network:
+    # Task 15b (Requirements 4.1, 4.2, 16.4, 16.6): the design's boot
+    # network in place of QEMU's user network. The harness runs as root in
+    # a network namespace of its own: a bridge with one tap per machine, a
+    # router namespace whose dnsmasq gives addresses, and the build job's
+    # metal_node as the boot node with its dnsmasq child answering
+    # proxyDHCP and TFTP only. A storage host (khold) and a diskless host
+    # (vm_host, Intel IOMMU) netboot through it together and go from
+    # discovery to retirement (tests/tools/network_boot_check.py).
+    name: Metal boot network in QEMU
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch metal_node and kythira-metal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metal-node
+          path: ${{ runner.temp }}/metal-bin
+
+      - name: Install system dependencies
+        run: |
+          ./scripts/drop-unused-apt-repos.sh
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update -q \
+                 && timeout 900 sudo apt-get install -y --no-install-recommends \
+                 linux-source-6.8.0 flex bison bc libelf-dev libssl-dev build-essential \
+                 g++-13 libboost-json-dev liblzma-dev libatomic1 \
+                 systemd-ukify systemd-boot-efi sbsigntool zstd dnsmasq-base iproute2 \
+                 qemu-system-x86 ovmf swtpm swtpm-tools tpm2-tools python3-virt-firmware; then
+              exit 0
+            fi
+            echo "::warning::apt-get install failed (attempt ${attempt}/3), retrying in 30s..."
+            timeout 600 sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null || true
+            sleep 30
+          done
+          echo "::error::apt-get install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+      - name: Cache the kernel
+        id: kernel-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/metal-kernel/arch/x86/boot/bzImage
+          key: metal-kernel-${{ hashFiles('services/metal/images/kernel/**') }}-${{ runner.os }}-linux-source-6.8.0
+
+      - name: Build the kernel
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar -xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2 \
+            -C "$RUNNER_TEMP/linux" --strip-components=1
+          services/metal/images/kernel/build.sh --src "$RUNNER_TEMP/linux" \
+            --out "$RUNNER_TEMP/metal-kernel" --build
+
+      - name: Build the image's init
+        run: |
+          g++-13 -std=c++23 -O2 -Iinclude -Igenerated -Iservices/metal/include \
+            -DKYTHIRA_HAS_OPENSSL \
+            services/metal/cmd/metal_image/main.cpp -o "$RUNNER_TEMP/kythira-metal-image" \
+            -lboost_json -lssl -lcrypto
+
+      # The harness runs in a network namespace with no route out, so
+      # iPXE's source is fetched here, at the commit build.sh pins, and
+      # handed to it. Fetched as root because build.sh runs git on it as
+      # root, and git refuses a repository another user owns.
+      - name: Fetch iPXE at the pinned commit
+        run: |
+          commit="$(sed -n 's/^IPXE_COMMIT=//p' services/metal/images/ipxe/build.sh)"
+          repo="$(sed -n 's/^IPXE_REPO=//p' services/metal/images/ipxe/build.sh)"
+          sudo git init -q "$RUNNER_TEMP/ipxe-src"
+          sudo git -C "$RUNNER_TEMP/ipxe-src" fetch -q --depth 1 "$repo" "$commit"
+          sudo git -C "$RUNNER_TEMP/ipxe-src" checkout -q --force FETCH_HEAD
+
+      - name: Take a storage and a diskless host through the boot network
+        run: |
+          chmod +x "$RUNNER_TEMP/metal-bin/metal_node" "$RUNNER_TEMP/metal-bin/kythira-metal"
+          # Root for the harness's own network namespace only; the runner's
+          # network is never touched.
+          sudo --preserve-env=PATH python3 services/metal/tests/tools/network_boot_check.py \
+            --node "$RUNNER_TEMP/metal-bin/metal_node" \
+            --cli "$RUNNER_TEMP/metal-bin/kythira-metal" \
+            --kernel "$RUNNER_TEMP/metal-kernel/arch/x86/boot/bzImage" \
+            --init "$RUNNER_TEMP/kythira-metal-image" \
+            --uki-build services/metal/images/uki/build.sh \
+            --ipxe-build services/metal/images/ipxe/build.sh \
+            --ipxe-src "$RUNNER_TEMP/ipxe-src"

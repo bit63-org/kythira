@@ -376,6 +376,20 @@ if(KYTHIRA_METAL_IMAGE_KERNEL AND KYTHIRA_METAL_QEMU AND KYTHIRA_METAL_SWTPM
                     --ipxe-build "${_ipxe_build}")
         set_tests_properties(metal_lifecycle_boot PROPERTIES
             LABELS "unit;metal;metal-module" TIMEOUT 2400 SKIP_RETURN_CODE 77)
+        # Task 15b: a storage and a diskless host together on a bridged
+        # network whose boot node runs dnsmasq for proxyDHCP and TFTP. It
+        # makes its own network namespace, so it skips (77) unless run as
+        # root; the workflow's network job runs it under sudo.
+        add_test(NAME metal_network_boot
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/network_boot_check.py"
+                    --node $<TARGET_FILE:metal_node>
+                    --cli $<TARGET_FILE:kythira-metal>
+                    --kernel "${KYTHIRA_METAL_IMAGE_KERNEL}"
+                    --init $<TARGET_FILE:kythira-metal-image>
+                    --uki-build "${CMAKE_CURRENT_SOURCE_DIR}/../images/uki/build.sh"
+                    --ipxe-build "${_ipxe_build}")
+        set_tests_properties(metal_network_boot PROPERTIES
+            LABELS "unit;metal;metal-module" TIMEOUT 3000 SKIP_RETURN_CODE 77)
     endif()
 endif()
 

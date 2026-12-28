@@ -521,6 +521,9 @@ This document lists the dependencies required to build and use the network simul
       systemd-ukify systemd-boot-efi sbsigntool zstd qemu-system-x86 ovmf \
       swtpm swtpm-tools tpm2-tools python3-virt-firmware
   ```
+- **The boot network check** (task 15b, `network_boot_check.py`, the Metal
+  Module workflow's network job) adds `dnsmasq-base` and `iproute2`, and
+  runs as root for its own network namespace.
 
 ### kconfiglib — build configuration tooling (Kconfig)
 - **Status**: Optional Python *tooling*, not a C++ library — distinct from every
