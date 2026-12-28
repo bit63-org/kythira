@@ -372,8 +372,72 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
            h.step.status == step_status::running && !h.step.powered;
 }
 
+/// A host's place in the power-on order and what its BMC holds
+/// (az-cold-start task 2), worked out by the registry for `host_json`.
+struct power_on_view {
+    std::string power_domain;
+    std::optional<std::uint32_t> slot;
+    power_on_policy policy;
+    std::optional<std::string> fault;
+};
+
+[[nodiscard]] inline auto power_on_policy_json(const power_on_policy& p) -> json::object {
+    return {{"Restore", to_string(p.restore)}, {"DelaySeconds", p.delay_s}};
+}
+
+/// `PowerOn`: the operator's settings, the slot and policy they give, and
+/// the BMC's last report with whether it holds that policy (Requirement
+/// 5.7). `Fault` is the first thing that keeps the host from coming back
+/// as the policy says.
+[[nodiscard]] inline auto power_on_json(const host_record& h, const power_on_view& v)
+    -> json::object {
+    json::object o{{"Tier", h.power_on.tier},
+                   {"PowerDomain", v.power_domain},
+                   {"InrushWatts", h.power_on.inrush_w},
+                   {"Policy", power_on_policy_json(v.policy)}};
+    if (!h.power_on.power_domain.empty()) {
+        o["OwnPowerDomain"] = true;
+    }
+    if (v.slot) {
+        o["Slot"] = *v.slot;
+    }
+    std::optional<std::string> fault = v.fault;
+    if (h.power_policy) {
+        const auto& r = *h.power_policy;
+        json::object b{{"Policy", power_on_policy_json(r.policy)},
+                       {"CheckedAtMs", r.at_ms},
+                       {"InSync", r.policy == v.policy && !r.fault()}};
+        if (r.state) {
+            if (r.state->restore) {
+                b["Restore"] = to_string(*r.state->restore);
+            }
+            if (r.state->delay_s) {
+                b["DelaySeconds"] = *r.state->delay_s;
+            } else {
+                b["DelaySeconds"] = nullptr;  // the BMC has no delay
+            }
+        }
+        if (!r.error.empty()) {
+            b["Error"] = r.error;
+        }
+        if (!fault) {
+            if (auto f = r.fault()) {
+                fault = f;
+            } else if (r.policy != v.policy) {
+                fault = "the BMC holds an older policy; the boot node pushes the new one";
+            }
+        }
+        o["Bmc"] = std::move(b);
+    }
+    if (fault) {
+        o["Fault"] = *fault;
+    }
+    return o;
+}
+
 [[nodiscard]] inline auto host_json(const host_record& h, std::string_view arn,
-                                    const rack_record* rack = nullptr) -> json::object {
+                                    const rack_record* rack = nullptr,
+                                    const power_on_view* power_on = nullptr) -> json::object {
     json::array macs;
     for (const auto& m : h.identity.macs) {
         macs.emplace_back(m);
@@ -591,7 +655,22 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
         }
         o["FailureDomain"] = std::move(fd);
     }
+    if (power_on != nullptr) {
+        o["PowerOn"] = power_on_json(h, *power_on);
+    }
     return o;
+}
+
+[[nodiscard]] inline auto power_domain_json(const power_domain_record& d, std::size_t hosts,
+                                            std::uint32_t slots) -> json::object {
+    return {{"PowerDomainId", d.id},
+            {"BudgetWatts", d.budget_w},
+            {"HostsPerSlot",
+             d.hosts_per_slot != 0 ? d.hosts_per_slot : default_power_on_timing.hosts_per_slot},
+            {"Hosts", hosts},
+            {"Slots", slots},
+            {"Version", d.version},
+            {"CreatedAtMs", d.created_ms}};
 }
 
 [[nodiscard]] inline auto error_body(std::string_view code, std::string_view message)
@@ -992,6 +1071,12 @@ private:
                 return confirm_power_task(c);
             case api_operation::confirm_enrollment_window:
                 return confirm_window(c);
+            case api_operation::set_host_power_on:
+                return set_host_power_on(c);
+            case api_operation::put_power_domain:
+                return put_power_domain(c);
+            case api_operation::describe_power_domains:
+                return describe_power_domains(c);
         }
         return error(400, "UnknownOperationException", "unknown operation");
     }
@@ -1174,7 +1259,13 @@ private:
                         h.state == host_state::retired) {
                         continue;  // tombstones only when asked for
                     }
-                    hosts.emplace_back(api_detail::host_json(h, arn(c, id), sm.rack(h.rack)));
+                    const api_detail::power_on_view power{
+                        .power_domain = sm.effective_power_domain(h),
+                        .slot = sm.power_on_slot(id),
+                        .policy = sm.power_on_policy_for(h),
+                        .fault = sm.power_on_fault(h)};
+                    hosts.emplace_back(
+                        api_detail::host_json(h, arn(c, id), sm.rack(h.rack), &power));
                 }
             })) {
             return error(503, "ServiceUnavailableException", "the registry is unreachable");
@@ -1691,6 +1782,99 @@ private:
         }
         return commit(c, set_goal_command{.host_id = id, .goal = host_goal::in_service}, ":g",
                       host_answer);
+    }
+
+    /// SetHostPowerOn (az-cold-start task 2): `Tier` 0-3, `PowerDomain`
+    /// (empty: the rack's), `InrushWatts`; an absent field is left alone.
+    [[nodiscard]] auto set_host_power_on(call& c) -> api_response {
+        std::optional<api_response> failure;
+        const auto id = host_id(c, failure);
+        if (failure) {
+            return *failure;
+        }
+        set_power_on_command op{.host_id = id};
+        op.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        if (c.in.has("Tier")) {
+            const auto t = c.in.u64("Tier");
+            if (t > max_power_on_tier) {
+                return invalid("Tier is 0 to 3");
+            }
+            op.tier = static_cast<std::uint8_t>(t);
+        }
+        if (c.in.has("PowerDomain")) {
+            op.power_domain = c.in.string("PowerDomain");
+        }
+        if (c.in.has("InrushWatts")) {
+            const auto w = c.in.u64("InrushWatts");
+            if (w > max_inrush_w) {
+                return invalid("InrushWatts is at most 1000000");
+            }
+            op.inrush_w = static_cast<std::uint32_t>(w);
+        }
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        return commit(c, std::move(op), "", host_answer);
+    }
+
+    /// PutPowerDomain (task 2, Requirement 5.5): `BudgetWatts` (0 for
+    /// none) and `HostsPerSlot` (0 for the default 4).
+    [[nodiscard]] auto put_power_domain(call& c) -> api_response {
+        put_power_domain_command op;
+        op.id = c.in.string("PowerDomainId");
+        op.expected_version = c.in.has("ExpectedVersion") ? c.in.u64("ExpectedVersion") : 0;
+        const auto budget = c.in.has("BudgetWatts") ? c.in.u64("BudgetWatts") : 0;
+        const auto per_slot = c.in.has("HostsPerSlot") ? c.in.u64("HostsPerSlot") : 0;
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        if (budget > 0xFFFF'FFFFULL) {
+            return invalid("BudgetWatts is at most 4294967295");
+        }
+        if (per_slot > max_hosts_per_slot) {
+            return invalid("HostsPerSlot is at most 1024");
+        }
+        op.budget_w = static_cast<std::uint32_t>(budget);
+        op.hosts_per_slot = static_cast<std::uint32_t>(per_slot);
+        auto pid = op.id;
+        return commit(c, std::move(op), "", [&](const registry_result& r) {
+            return boost::json::object{
+                {"PowerDomainId", pid}, {"Version", r.version}, {"Existing", r.existing}};
+        });
+    }
+
+    /// DescribePowerDomains: every record, and every domain hosts name
+    /// without one (no budget, the default slot size), with its host and
+    /// slot counts.
+    [[nodiscard]] auto describe_power_domains(call& c) -> api_response {
+        if (auto e = c.in.finish(); !e.empty()) {
+            return invalid(e);
+        }
+        boost::json::array out;
+        if (!_registry.read([&](const registry_state_machine<>& sm) {
+                std::map<std::string, std::pair<std::size_t, std::uint32_t>> use;
+                for (const auto& [id, rec] : sm.power_domains()) {
+                    use[id];
+                }
+                for (const auto& [id, h] : sm.hosts()) {
+                    const auto slot = sm.power_on_slot(id);
+                    if (!slot) {
+                        continue;
+                    }
+                    auto& u = use[sm.effective_power_domain(h)];
+                    ++u.first;
+                    u.second = std::max(u.second, *slot + 1);
+                }
+                for (const auto& [id, u] : use) {
+                    const auto* rec = sm.power_domain(id);
+                    const power_domain_record none{.id = id};
+                    out.emplace_back(api_detail::power_domain_json(rec != nullptr ? *rec : none,
+                                                                   u.first, u.second));
+                }
+            })) {
+            return error(503, "ServiceUnavailableException", "the registry is unreachable");
+        }
+        return ok({{"PowerDomains", std::move(out)}});
     }
 
     [[nodiscard]] auto register_rack(call& c) -> api_response {

@@ -20,6 +20,28 @@ noted.
     budget; policy push to helm and BMCs; settings check for BMC
     power-restore
   - _Requirements: 5.1, 5.2, 5.5, 5.6, 5.7_
+  - [x] 2a. Registry and admin API (December 28, 2026). Each host has
+    a tier (storage roles 1, `vm_host` 3 by default), its own power
+    domain or its rack's, and an inrush (`SetHostPowerOn`); power domain
+    records carry a watt budget and hosts per slot (`PutPowerDomain`,
+    catalog). Slots are not stored: the registry works them out from
+    the state alone, hosts of one domain and tier in id order, each in
+    the lowest slot with room for one more host and its inrush, so every
+    replica and every restored snapshot holds the same slots; a host
+    leaving moves those after it up. `SetHostPowerOn` and
+    `PutPowerDomain` refuse a host drawing more than its domain's
+    budget alone; a rack moved into such a domain gets its own slot per
+    host and is flagged instead. The policy is `tier_delay[tier] + slot
+    × 5 s + jitter` (jitter 0-2 s from the host id, whole seconds),
+    `always_off` once retired or lost. `report_power_policy_command`
+    keeps what the BMC holds, and `DescribeHosts` shows the slot, the
+    policy, the BMC's report and the settings check's fault. The
+    Requirement 5.2 timings are the defaults, not yet settable
+  - [ ] 2b. Push and re-check: the boot node sets each changed policy
+    through the host's driver (over the boot uplink for a boot node
+    apart) and re-reads every BMC on a schedule for the settings check;
+    helm hosts get theirs over the fleet link (antikythera link 24
+    `power_policy`) once metal 16's helm relay is on main
 
 - [x] 3. Delayed power-on in the Redfish and IPMI drivers
   - Power-restore setting plus delayed power-on where the BMC offers it;

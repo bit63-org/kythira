@@ -17,7 +17,8 @@
 /// Host operations act on `arn:<partition>:metal:<region>:<account>:host/<id>`
 /// (the caller's account: hosts belong to the provider, so the account is
 /// whose policy decides, not an owner). `RegisterHost`, `DescribeHosts`
-/// and the catalog operations (images, boot nodes, racks) act on `*`.
+/// and the catalog operations (images, boot nodes, racks, power domains)
+/// act on `*`.
 
 #include <raft/aws_request_authorizer.hpp>
 #include <raft/static_key_authorizer.hpp>
@@ -79,6 +80,11 @@ enum class api_operation : std::uint8_t {
     // Requirement 6.2, task 21b: the operator confirms the key
     // fingerprint a host in an enrollment window shows on its console.
     confirm_enrollment_window,
+    // az-cold-start task 2 (Requirements 5.1, 5.5): a host's power-on
+    // tier, domain and inrush, and the power domains' budgets (catalog).
+    set_host_power_on,
+    put_power_domain,
+    describe_power_domains,
 };
 
 struct api_operation_info {
@@ -90,7 +96,7 @@ struct api_operation_info {
     bool on_host;
 };
 
-inline constexpr std::array<api_operation_info, 31> api_operations = {{
+inline constexpr std::array<api_operation_info, 34> api_operations = {{
     {api_operation::register_host, "RegisterHost", true, false},
     {api_operation::update_host, "UpdateHost", true, true},
     {api_operation::describe_hosts, "DescribeHosts", false, false},
@@ -122,6 +128,9 @@ inline constexpr std::array<api_operation_info, 31> api_operations = {{
     {api_operation::describe_registry_members, "DescribeRegistryMembers", false, false},
     {api_operation::verify_region_cutover, "VerifyRegionCutover", false, false},
     {api_operation::confirm_enrollment_window, "ConfirmEnrollmentWindow", true, true},
+    {api_operation::set_host_power_on, "SetHostPowerOn", true, true},
+    {api_operation::put_power_domain, "PutPowerDomain", true, false},
+    {api_operation::describe_power_domains, "DescribePowerDomains", false, false},
 }};
 
 // `info` indexes the table by the enum: every entry sits at its own value.
@@ -169,8 +178,8 @@ inline constexpr std::string_view host_arn_template =
 }
 
 /// Static-key roles: `read_only` describes; `read_write` also runs the
-/// host lifecycle (naming a host's rack included); the catalog (images,
-/// boot nodes, racks) needs `admin`.
+/// host lifecycle (naming a host's rack and power-on tier included); the
+/// catalog (images, boot nodes, racks, power domains) needs `admin`.
 [[nodiscard]] inline auto metal_static_roles() -> aws_auth::static_role_table {
     aws_auth::static_role_table t;
     t.service_prefix = std::string(api_service);
@@ -179,7 +188,8 @@ inline constexpr std::string_view host_arn_template =
                     "ProvisionHost",    "ReprovisionHost",  "CordonHost",
                     "UncordonHost",     "DrainHost",        "DeprovisionHost",
                     "DeclareHostLost",  "RetireHost",       "DiscardUnclaimedHost",
-                    "UpdateHostLayout", "ConfirmPowerTask", "ConfirmEnrollmentWindow"};
+                    "UpdateHostLayout", "ConfirmPowerTask", "ConfirmEnrollmentWindow",
+                    "SetHostPowerOn"};
     return t;
 }
 

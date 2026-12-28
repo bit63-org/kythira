@@ -369,6 +369,103 @@ struct power_policy_state {
     return std::nullopt;
 }
 
+/// A host's place in the zone's power-on order (az-cold-start task 2,
+/// Requirements 5.1, 5.2 and 5.5). The tier is the cold-start graph's
+/// (0 bootstrap, 1 storage, 2 the rest of the control plane, 3
+/// customers); the power domain is the host's own when set, else its
+/// rack's; the inrush is the operator's measured or rated figure, in
+/// watts, 0 for none known. The slot is not kept: the registry works it
+/// out from these (`registry_state_machine::power_on_slot`).
+struct host_power_on {
+    std::uint8_t tier = 3;
+    std::string power_domain;
+    std::uint32_t inrush_w = 0;
+
+    friend auto operator==(const host_power_on&, const host_power_on&) -> bool = default;
+};
+
+inline constexpr std::uint8_t max_power_on_tier = 3;
+/// The largest inrush the registry takes for one host.
+inline constexpr std::uint32_t max_inrush_w = 1'000'000;
+/// The most hosts a power domain may start in one slot.
+inline constexpr std::uint32_t max_hosts_per_slot = 1024;
+
+/// Requirement 5.2's defaults: tier delays 0, 60, 180 and 300 s, a slot
+/// every 5 s, jitter 0-2 s, and at most 4 hosts per slot (5.1). The
+/// jitter is whole seconds, as the delay a BMC keeps is, and drawn from
+/// the host id, so every replica works out the same delay and it never
+/// changes under a host; it stays below the slot interval, so slots never
+/// overlap.
+struct power_on_timing {
+    std::array<std::uint32_t, max_power_on_tier + 1> tier_delay_s{0, 60, 180, 300};
+    std::uint32_t slot_interval_s = 5;
+    std::uint32_t jitter_max_s = 2;
+    std::uint32_t hosts_per_slot = 4;
+};
+inline constexpr power_on_timing default_power_on_timing{};
+
+/// A new host's tier from its role: storage hosts are tier 1, `vm_host`
+/// tier 3. The operator moves a host to tier 0 (pinned instances, the
+/// bootstrap khold nodes) or 2.
+[[nodiscard]] constexpr auto default_power_on_tier(host_role r) noexcept -> std::uint8_t {
+    return r == host_role::vm_host ? 3 : 1;
+}
+
+/// The host's jitter, whole seconds from 0 to `jitter_max_s`.
+[[nodiscard]] constexpr auto power_on_jitter_s(std::uint64_t host_id,
+                                               const power_on_timing& t = default_power_on_timing)
+    -> std::uint32_t {
+    // splitmix64's finaliser, so neighbouring ids spread.
+    std::uint64_t z = host_id + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+    z ^= z >> 31U;
+    return static_cast<std::uint32_t>(z % (static_cast<std::uint64_t>(t.jitter_max_s) + 1));
+}
+
+/// Requirement 5.5: a power domain's budget, and how many hosts it starts
+/// per slot. A domain hosts name without a record has no budget and the
+/// default slot size.
+struct power_domain_record {
+    std::string id;
+    /// Watts that may start at once (one slot); 0 for no budget.
+    std::uint32_t budget_w = 0;
+    /// Hosts per slot; 0 for the default (4).
+    std::uint32_t hosts_per_slot = 0;
+    std::uint64_t version = 0;
+    std::int64_t created_ms = 0;
+
+    friend auto operator==(const power_domain_record&, const power_domain_record&)
+        -> bool = default;
+};
+
+/// What a host's BMC was last set to and read back (Requirements 5.6 and
+/// 5.7), or the driver's error.
+struct power_policy_report {
+    power_on_policy policy;
+    std::optional<power_policy_state> state;
+    std::string error;
+    /// The registry clock of the newest report, a re-check included.
+    std::int64_t at_ms = 0;
+
+    /// Why the BMC does not carry out `policy`, or nothing.
+    [[nodiscard]] auto fault() const -> std::optional<std::string> {
+        if (!error.empty()) {
+            return error;
+        }
+        if (!state) {
+            return "the BMC was not read";
+        }
+        return power_policy_fault(policy, *state);
+    }
+    [[nodiscard]] auto same_facts(const power_policy_report& o) const -> bool {
+        return policy == o.policy && state == o.state && error == o.error;
+    }
+
+    friend auto operator==(const power_policy_report&, const power_policy_report&)
+        -> bool = default;
+};
+
 /// Where an antikythera host's helm keeps its keys (task 21, Requirement
 /// 6.7), from the host's hardware identity: `none` for a card or
 /// backplane (helm off the host), else what helm in KVM guests on the
@@ -963,6 +1060,10 @@ struct host_record {
     trust trust_level = trust::none;
     /// The operator lets `hosted_software` work run here (Requirement 6.9).
     bool allow_hosted_software = false;
+    /// Where it comes in the power-on order (az-cold-start task 2), and
+    /// what its BMC last held (none yet, or a host with no BMC driver).
+    host_power_on power_on;
+    std::optional<power_policy_report> power_policy;
     /// PCR 15 as the host quoted it at its latest attested enrollment or
     /// renewal in its current boot (task 16): on an antikythera host whose
     /// helm quotes with the host's TPM, the AKPV frame hull-init measured,
@@ -1297,6 +1398,48 @@ struct report_helm_command {
         -> bool = default;
 };
 
+/// SetHostPowerOn (az-cold-start task 2): a host's tier, own power domain
+/// (empty: its rack's) and inrush; an absent field is left as it is.
+/// Refused when the inrush is more than the host's power domain's budget
+/// (Requirement 5.5), since no slot could take it.
+struct set_power_on_command {
+    std::uint64_t host_id = 0;
+    std::uint64_t expected_version = 0;
+    std::optional<std::uint8_t> tier;
+    std::optional<std::string> power_domain;
+    std::optional<std::uint32_t> inrush_w;
+
+    friend auto operator==(const set_power_on_command&, const set_power_on_command&)
+        -> bool = default;
+};
+
+/// PutPowerDomain (task 2): creates a power domain record or changes its
+/// budget and slot size. Refused when a host in the domain draws more
+/// than the budget on its own.
+struct put_power_domain_command {
+    std::string id;
+    /// 0 for any; else the record must be at it (a new record is at 0).
+    std::uint64_t expected_version = 0;
+    std::uint32_t budget_w = 0;
+    std::uint32_t hosts_per_slot = 0;
+
+    friend auto operator==(const put_power_domain_command&, const put_power_domain_command&)
+        -> bool = default;
+};
+
+/// What a host's BMC holds after the boot node set or re-read its
+/// power-on policy (task 2, Requirements 5.6-5.7); `error` is the
+/// driver's when it could not.
+struct report_power_policy_command {
+    std::uint64_t host_id = 0;
+    power_on_policy policy;
+    std::optional<power_policy_state> state;
+    std::string error;
+
+    friend auto operator==(const report_power_policy_command&, const report_power_policy_command&)
+        -> bool = default;
+};
+
 /// The engine begins `kind` for the host's current state entry. Applying
 /// it again (a replay, a new leader) answers `existing`.
 struct begin_step_command {
@@ -1503,7 +1646,8 @@ using registry_operation = std::variant<
     open_window_command, begin_step_command, step_power_command, report_step_command,
     register_rack_command, update_rack_command, report_topology_command, report_checks_command,
     report_wipe_command, begin_enrollment_command, begin_service_enrollment_command,
-    set_service_certificate_command, confirm_window_command, report_helm_command>;
+    set_service_certificate_command, confirm_window_command, report_helm_command,
+    set_power_on_command, put_power_domain_command, report_power_policy_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1632,6 +1776,44 @@ inline auto put(rc::writer& w, const helm_report& h) -> void {
         w.u32(vm.restarts);
     }
     w.i64(h.changed_ms);
+}
+inline auto put(rc::writer& w, const power_on_policy& p) -> void {
+    w.u8(static_cast<std::uint8_t>(p.restore)).u32(p.delay_s);
+}
+inline auto get_power_on_policy(rc::reader& r) -> power_on_policy {
+    power_on_policy p;
+    p.restore =
+        r.enumeration<power_restore>(1, static_cast<std::uint8_t>(power_restore::last_state));
+    p.delay_s = r.u32();
+    return p;
+}
+inline auto put(rc::writer& w, const std::optional<power_policy_state>& s) -> void {
+    w.boolean(s.has_value());
+    if (!s) {
+        return;
+    }
+    w.boolean(s->restore.has_value());
+    if (s->restore) {
+        w.u8(static_cast<std::uint8_t>(*s->restore));
+    }
+    w.boolean(s->delay_s.has_value());
+    if (s->delay_s) {
+        w.u32(*s->delay_s);
+    }
+}
+inline auto get_power_policy_state(rc::reader& r) -> std::optional<power_policy_state> {
+    if (!r.boolean()) {
+        return std::nullopt;
+    }
+    power_policy_state s;
+    if (r.boolean()) {
+        s.restore =
+            r.enumeration<power_restore>(1, static_cast<std::uint8_t>(power_restore::last_state));
+    }
+    if (r.boolean()) {
+        s.delay_s = r.u32();
+    }
+    return s;
 }
 inline auto get_helm_report(rc::reader& r) -> helm_report {
     helm_report h;
@@ -1806,6 +1988,26 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
             } else if constexpr (std::is_same_v<T, report_helm_command>) {
                 w.u64(c.host_id);
                 put(w, c.report);
+            } else if constexpr (std::is_same_v<T, set_power_on_command>) {
+                w.u64(c.host_id).u64(c.expected_version).boolean(c.tier.has_value());
+                if (c.tier) {
+                    w.u8(*c.tier);
+                }
+                w.boolean(c.power_domain.has_value());
+                if (c.power_domain) {
+                    w.str(*c.power_domain);
+                }
+                w.boolean(c.inrush_w.has_value());
+                if (c.inrush_w) {
+                    w.u32(*c.inrush_w);
+                }
+            } else if constexpr (std::is_same_v<T, put_power_domain_command>) {
+                w.str(c.id).u64(c.expected_version).u32(c.budget_w).u32(c.hosts_per_slot);
+            } else if constexpr (std::is_same_v<T, report_power_policy_command>) {
+                w.u64(c.host_id);
+                put(w, c.policy);
+                put(w, c.state);
+                w.str(c.error);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
                 w.u64(c.host_id);
                 put_state(w, c.state);
@@ -2125,6 +2327,37 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.report = get_helm_report(r);
             return c;
         }
+        case 27: {
+            set_power_on_command c;
+            c.host_id = r.u64();
+            c.expected_version = r.u64();
+            if (r.boolean()) {
+                c.tier = r.u8();
+            }
+            if (r.boolean()) {
+                c.power_domain = r.str(registry_limits::name);
+            }
+            if (r.boolean()) {
+                c.inrush_w = r.u32();
+            }
+            return c;
+        }
+        case 28: {
+            put_power_domain_command c;
+            c.id = r.str(registry_limits::name);
+            c.expected_version = r.u64();
+            c.budget_w = r.u32();
+            c.hosts_per_slot = r.u32();
+            return c;
+        }
+        case 29: {
+            report_power_policy_command c;
+            c.host_id = r.u64();
+            c.policy = get_power_on_policy(r);
+            c.state = get_power_policy_state(r);
+            c.error = r.str(registry_limits::reason);
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -2266,8 +2499,11 @@ public:
                 return it->second.result;
             }
         }
-        auto result =
-            encode_result(std::visit([&](const auto& op) { return this->apply_one(c, op); }, c.op));
+        auto res = std::visit([&](const auto& op) { return this->apply_one(c, op); }, c.op);
+        if (res.ok()) {
+            after_apply(c, res);
+        }
+        auto result = encode_result(res);
         if (!c.client_token.empty()) {
             _tokens.insert_or_assign(c.client_token, token_entry{.digest = std::move(token_digest),
                                                                  .result = result,
@@ -2332,6 +2568,10 @@ public:
         for (const auto& [id, rk] : _racks) {
             w.str(rk.id).str(rk.spine).str(rk.power_domain).u64(rk.version).i64(rk.created_ms);
         }
+        w.u32(static_cast<std::uint32_t>(_power_domains.size()));
+        for (const auto& [id, d] : _power_domains) {
+            w.str(d.id).u32(d.budget_w).u32(d.hosts_per_slot).u64(d.version).i64(d.created_ms);
+        }
         return w.take();
     }
 
@@ -2392,6 +2632,63 @@ public:
     [[nodiscard]] auto unclaimed() const -> const std::map<std::string, unclaimed_report>& {
         return _unclaimed;
     }
+
+    // ---- the power-on order (az-cold-start task 2) -----------------------
+
+    [[nodiscard]] auto power_domain(const std::string& id) const -> const power_domain_record* {
+        auto it = _power_domains.find(id);
+        return it == _power_domains.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] auto power_domains() const -> const std::map<std::string, power_domain_record>& {
+        return _power_domains;
+    }
+    /// The power domain `h` is in: its own, else its rack's, else none
+    /// (empty), which is one domain of its own for slots.
+    [[nodiscard]] auto effective_power_domain(const host_record& h) const -> std::string {
+        if (!h.power_on.power_domain.empty()) {
+            return h.power_on.power_domain;
+        }
+        if (const auto* rk = rack(h.rack)) {
+            return rk->power_domain;
+        }
+        return {};
+    }
+    /// Its power-on slot within its power domain and tier; nothing for a
+    /// retired or lost host, which takes none.
+    [[nodiscard]] auto power_on_slot(std::uint64_t host_id) const -> std::optional<std::uint32_t> {
+        auto it = _slots.find(host_id);
+        if (it == _slots.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+    /// What its BMC (or helm) should hold (Requirement 5.2): power on
+    /// after `tier_delay[tier] + slot × slot_interval + jitter`, and stay
+    /// off once retired or lost.
+    [[nodiscard]] auto power_on_policy_for(const host_record& h) const -> power_on_policy {
+        const auto slot = power_on_slot(h.host_id);
+        if (!slot) {
+            return {.restore = power_restore::always_off, .delay_s = 0};
+        }
+        const auto& t = default_power_on_timing;
+        const auto tier = std::min<std::uint8_t>(h.power_on.tier, max_power_on_tier);
+        return {.restore = power_restore::always_on,
+                .delay_s = t.tier_delay_s.at(tier) + (*slot * t.slot_interval_s) +
+                           power_on_jitter_s(h.host_id, t)};
+    }
+    /// Why `h`'s slot cannot keep to its domain's budget, or nothing: a
+    /// host that draws more than the budget alone, which a rack moved into
+    /// the domain can bring (SetHostPowerOn and PutPowerDomain refuse it).
+    [[nodiscard]] auto power_on_fault(const host_record& h) const -> std::optional<std::string> {
+        const auto* d = power_domain(effective_power_domain(h));
+        if (d != nullptr && d->budget_w != 0 && h.power_on.inrush_w > d->budget_w &&
+            power_on_slot(h.host_id)) {
+            return "inrush " + std::to_string(h.power_on.inrush_w) +
+                   " W is more than power domain " + d->id + "'s budget of " +
+                   std::to_string(d->budget_w) + " W";
+        }
+        return std::nullopt;
+    }
     [[nodiscard]] auto client_token_count() const noexcept -> std::size_t { return _tokens.size(); }
 
 private:
@@ -2401,7 +2698,10 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 16;
+    /// 17 added each host's power-on tier, domain, inrush and BMC report
+    /// (az-cold-start task 2) after its helm report, and the power domain
+    /// section after the racks; older hosts take their role's tier.
+    static constexpr std::uint8_t snapshot_version = 17;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2619,6 +2919,7 @@ private:
         h.rack = op.rack;
         h.layout = op.layout;
         h.custody = op.custody;
+        h.power_on.tier = default_power_on_tier(op.role);
         if (auto f = record_fault(h)) {
             return fail(registry_status::invalid_parameter, *f);
         }
@@ -3879,6 +4180,269 @@ private:
         return std::nullopt;
     }
 
+    auto apply_one(const registry_command& c, const set_power_on_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (op.expected_version != 0 && op.expected_version != h.version) {
+            auto r = fail(registry_status::version_mismatch,
+                          "host is at version " + std::to_string(h.version));
+            r.id = h.host_id;
+            r.version = h.version;
+            return r;
+        }
+        if (h.state == host_state::retired) {
+            return wrong_state_result(h, "a retired host takes no power-on slot");
+        }
+        auto next = h.power_on;
+        if (op.tier) {
+            if (*op.tier > max_power_on_tier) {
+                return fail(registry_status::invalid_parameter, "a tier is 0 to 3");
+            }
+            next.tier = *op.tier;
+        }
+        if (op.power_domain) {
+            if (auto f = domain_fault("power domain", *op.power_domain)) {
+                return *f;
+            }
+            next.power_domain = *op.power_domain;
+        }
+        if (op.inrush_w) {
+            if (*op.inrush_w > max_inrush_w) {
+                return fail(registry_status::invalid_parameter, "an inrush is at most 1000000 W");
+            }
+            next.inrush_w = *op.inrush_w;
+        }
+        if (next == h.power_on) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        auto probe = h;
+        probe.power_on = next;
+        if (const auto* d = power_domain(effective_power_domain(probe));
+            d != nullptr && d->budget_w != 0 && next.inrush_w > d->budget_w) {
+            return fail(registry_status::invalid_parameter,
+                        "inrush " + std::to_string(next.inrush_w) +
+                            " W is more than power domain " + d->id + "'s budget of " +
+                            std::to_string(d->budget_w) + " W");
+        }
+        h.power_on = std::move(next);
+        append_event(h, c, event_kind::updated, h.state, h.state,
+                     "power-on tier " + std::to_string(h.power_on.tier) + ", power domain " +
+                         (h.power_on.power_domain.empty() ? std::string("from the rack")
+                                                          : h.power_on.power_domain) +
+                         ", inrush " + std::to_string(h.power_on.inrush_w) + " W");
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const put_power_domain_command& op)
+        -> registry_result {
+        (void)c;
+        if (!valid_node_id(op.id)) {
+            return fail(registry_status::invalid_parameter,
+                        "a power domain id is lower-case letters, digits, '-' and '.'");
+        }
+        if (op.hosts_per_slot > max_hosts_per_slot) {
+            return fail(registry_status::invalid_parameter, "at most 1024 hosts per slot");
+        }
+        const auto* cur = power_domain(op.id);
+        const std::uint64_t at = cur == nullptr ? 0 : cur->version;
+        if (op.expected_version != 0 && op.expected_version != at) {
+            auto r = fail(registry_status::version_mismatch,
+                          "power domain is at version " + std::to_string(at));
+            r.version = at;
+            return r;
+        }
+        if (cur != nullptr && cur->budget_w == op.budget_w &&
+            cur->hosts_per_slot == op.hosts_per_slot) {
+            return {.version = cur->version, .existing = true};
+        }
+        if (op.budget_w != 0) {
+            for (const auto& [id, h] : _hosts) {
+                if (_slots.contains(id) && h.power_on.inrush_w > op.budget_w &&
+                    effective_power_domain(h) == op.id) {
+                    return fail(registry_status::invalid_parameter,
+                                "host " + std::to_string(id) + " draws " +
+                                    std::to_string(h.power_on.inrush_w) +
+                                    " W on its own, more than the budget");
+                }
+            }
+        }
+        auto& d = _power_domains[op.id];
+        if (cur == nullptr) {
+            d.id = op.id;
+            d.created_ms = _clock_ms;
+        }
+        d.budget_w = op.budget_w;
+        d.hosts_per_slot = op.hosts_per_slot;
+        ++d.version;
+        return {.version = d.version};
+    }
+
+    auto apply_one(const registry_command& c, const report_power_policy_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (h.state == host_state::retired) {
+            return wrong_state_result(h, "a retired host reports nothing");
+        }
+        if (op.error.empty() && !op.state) {
+            return fail(registry_status::invalid_parameter,
+                        "a power policy report carries what the BMC holds or the error");
+        }
+        power_policy_report next{
+            .policy = op.policy, .state = op.state, .error = op.error, .at_ms = _clock_ms};
+        const auto before = h.power_policy ? h.power_policy->fault() : std::nullopt;
+        const bool same = h.power_policy && h.power_policy->same_facts(next);
+        h.power_policy = std::move(next);
+        if (same) {
+            // A re-check that found the same: only its time moves, so the
+            // host's version does not.
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        const auto after = h.power_policy->fault();
+        if (after != before || !after) {
+            append_event(h, c, event_kind::updated, h.state, h.state,
+                         after ? "power-on policy not held: " + *after
+                               : "power-on policy held: " +
+                                     std::string(to_string(h.power_policy->policy.restore)) +
+                                     " after " + std::to_string(h.power_policy->policy.delay_s) +
+                                     " s");
+        }
+        return host_result(h);
+    }
+
+    /// After every command that applied: keep each host in its power-on
+    /// group (domain, tier) and the slots of the groups that changed.
+    auto after_apply(const registry_command& c, registry_result& res) -> void {
+        std::visit(
+            [&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, register_host_command>) {
+                    regroup(res.id);
+                } else if constexpr (std::is_same_v<T, update_rack_command>) {
+                    for (const auto& [id, h] : _hosts) {
+                        if (h.rack == op.id) {
+                            regroup(id);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, put_power_domain_command>) {
+                    for (const auto& [key, ids] : _power_groups) {
+                        if (key.first == op.id) {
+                            _dirty_groups.insert(key);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, set_power_on_command>) {
+                    regroup(op.host_id);
+                    // An inrush change keeps the group but not its slots.
+                    if (auto g = _power_group_of.find(op.host_id); g != _power_group_of.end()) {
+                        _dirty_groups.insert(g->second);
+                    }
+                } else if constexpr (requires { op.host_id; }) {
+                    regroup(op.host_id);
+                }
+            },
+            c.op);
+        place_dirty();
+    }
+
+    using power_group_key = std::pair<std::string, std::uint8_t>;
+
+    /// Moves `host_id` to the group it belongs in now; a retired or lost
+    /// host leaves its group.
+    auto regroup(std::uint64_t host_id) -> void {
+        auto it = _hosts.find(host_id);
+        std::optional<power_group_key> want;
+        if (it != _hosts.end() && it->second.state != host_state::retired &&
+            it->second.state != host_state::lost) {
+            want = power_group_key{effective_power_domain(it->second), it->second.power_on.tier};
+        }
+        auto cur = _power_group_of.find(host_id);
+        if (cur != _power_group_of.end() && want == cur->second) {
+            return;
+        }
+        if (cur != _power_group_of.end()) {
+            auto g = _power_groups.find(cur->second);
+            g->second.erase(host_id);
+            _dirty_groups.insert(cur->second);
+            if (g->second.empty()) {
+                _power_groups.erase(g);
+            }
+            _power_group_of.erase(cur);
+            _slots.erase(host_id);
+        }
+        if (want) {
+            _power_groups[*want].insert(host_id);
+            _power_group_of.emplace(host_id, *want);
+            _dirty_groups.insert(*want);
+        }
+    }
+
+    /// Works out the slots of every changed group (Requirements 5.1 and
+    /// 5.5): hosts in id order, each in the lowest slot that has room for
+    /// one more host and for its inrush in the domain's budget. A host that
+    /// alone draws more than the budget gets a slot of its own and is
+    /// flagged (`power_on_fault`). The order is the state's alone, so every
+    /// replica, and a replica restored from a snapshot, holds the same
+    /// slots; a host leaving a group moves the hosts after it up.
+    auto place_dirty() -> void {
+        for (const auto& key : _dirty_groups) {
+            auto g = _power_groups.find(key);
+            if (g == _power_groups.end()) {
+                continue;
+            }
+            const auto* d = power_domain(key.first);
+            const std::uint32_t cap = d != nullptr && d->hosts_per_slot != 0
+                                          ? d->hosts_per_slot
+                                          : default_power_on_timing.hosts_per_slot;
+            const std::uint64_t budget = d == nullptr ? 0 : d->budget_w;
+            struct use {
+                std::uint32_t hosts = 0;
+                std::uint64_t watts = 0;
+            };
+            std::vector<use> slots;
+            for (const auto id : g->second) {
+                const std::uint64_t w = _hosts.at(id).power_on.inrush_w;
+                std::uint32_t s = 0;
+                for (;; ++s) {
+                    if (s == slots.size()) {
+                        slots.emplace_back();
+                    }
+                    const auto& u = slots[s];
+                    if (u.hosts < cap &&
+                        (budget == 0 || u.watts + w <= budget || (u.hosts == 0 && w > budget))) {
+                        break;
+                    }
+                }
+                ++slots[s].hosts;
+                slots[s].watts += w;
+                _slots[id] = s;
+            }
+        }
+        _dirty_groups.clear();
+    }
+
+    /// Every host into its group and every group's slots, from the state
+    /// alone (a restore).
+    auto rebuild_power_groups() -> void {
+        _power_groups.clear();
+        _power_group_of.clear();
+        _slots.clear();
+        _dirty_groups.clear();
+        for (const auto& [id, h] : _hosts) {
+            regroup(id);
+        }
+        place_dirty();
+    }
+
     auto apply_one(const registry_command& c, const register_rack_command& op) -> registry_result {
         (void)c;
         if (!valid_node_id(op.id)) {
@@ -4079,6 +4643,13 @@ private:
         if (h.helm) {
             detail::put(w, *h.helm);
         }
+        w.u8(h.power_on.tier).str(h.power_on.power_domain).u32(h.power_on.inrush_w);
+        w.boolean(h.power_policy.has_value());
+        if (h.power_policy) {
+            detail::put(w, h.power_policy->policy);
+            detail::put(w, h.power_policy->state);
+            w.str(h.power_policy->error).i64(h.power_policy->at_ms);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -4210,6 +4781,23 @@ private:
         if (version >= 16 && r.boolean()) {
             h.helm = detail::get_helm_report(r);
         }
+        h.power_on.tier = default_power_on_tier(h.role);
+        if (version >= 17) {
+            h.power_on.tier = r.u8();
+            if (h.power_on.tier > max_power_on_tier) {
+                throw registry_codec_error("metal registry: power-on tier past 3");
+            }
+            h.power_on.power_domain = r.str(registry_limits::name);
+            h.power_on.inrush_w = r.u32();
+            if (r.boolean()) {
+                power_policy_report p;
+                p.policy = detail::get_power_on_policy(r);
+                p.state = detail::get_power_policy_state(r);
+                p.error = r.str(registry_limits::reason);
+                p.at_ms = r.i64();
+                h.power_policy = std::move(p);
+            }
+        }
         return h;
     }
 
@@ -4309,7 +4897,23 @@ private:
                 }
             }
         }
+        if (version >= 17) {
+            n = r.count(28, any);
+            for (std::uint32_t k = 0; k < n; ++k) {
+                power_domain_record d;
+                d.id = r.str(registry_limits::name);
+                d.budget_w = r.u32();
+                d.hosts_per_slot = r.u32();
+                d.version = r.u64();
+                d.created_ms = r.i64();
+                auto id = d.id;
+                if (!_power_domains.emplace(std::move(id), std::move(d)).second) {
+                    throw registry_codec_error("metal registry: duplicate power domain");
+                }
+            }
+        }
         r.expect_end("snapshot");
+        rebuild_power_groups();
     }
 
     LogIndex _last_applied{0};
@@ -4323,6 +4927,13 @@ private:
     std::map<std::string, unclaimed_report> _unclaimed;
     std::map<std::string, token_entry> _tokens;
     std::map<std::string, rack_record> _racks;
+    std::map<std::string, power_domain_record> _power_domains;
+    // Derived from _hosts, _racks and _power_domains (az-cold-start task
+    // 2), rebuilt on restore: each host's power-on group and slot.
+    std::map<power_group_key, std::set<std::uint64_t>> _power_groups;
+    std::map<std::uint64_t, power_group_key> _power_group_of;
+    std::map<std::uint64_t, std::uint32_t> _slots;
+    std::set<power_group_key> _dirty_groups;
     // Rebuilt from _hosts on restore.
     std::map<bytes, std::uint64_t> _by_ek;
     std::map<std::string, std::uint64_t> _by_mac;

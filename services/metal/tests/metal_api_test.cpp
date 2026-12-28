@@ -1098,3 +1098,71 @@ BOOST_AUTO_TEST_CASE(registry_members_change_through_the_api) {
     BOOST_TEST(
         (members.asked == std::vector<std::string>{"add 4", "remove 1", "add 5", "remove 2"}));
 }
+
+// az-cold-start task 2: a host's power-on tier, domain and inrush (an
+// operator call), power domain budgets (catalog, admin only), and what a
+// host shows of its slot, policy and BMC.
+BOOST_AUTO_TEST_CASE(power_on_order_through_the_api) {
+    fixture f;
+    const auto a = f.register_host(1).body.at("HostId").to_number<std::uint64_t>();
+    const auto b = f.register_host(2).body.at("HostId").to_number<std::uint64_t>();
+    auto pa = f.host(a).at("PowerOn").as_object();
+    BOOST_TEST(pa.at("Tier").to_number<int>() == 1);
+    BOOST_TEST(pa.at("PowerDomain").as_string() == "");
+    BOOST_TEST(pa.at("Slot").to_number<int>() == 0);
+    BOOST_TEST(pa.at("Policy").as_object().at("Restore").as_string() == "always_on");
+    BOOST_TEST(!pa.contains("Bmc"));
+
+    auto r = f.send("PutPowerDomain", {{"PowerDomainId", "pdu-1"}, {"BudgetWatts", 1500}},
+                    "AKIAOPS", "ops-secret");
+    BOOST_TEST(r.status == 403);
+    r = f.send("PutPowerDomain", {{"PowerDomainId", "pdu-1"}, {"BudgetWatts", 1500}});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    BOOST_TEST(
+        f.send("PutPowerDomain", {{"PowerDomainId", "pdu-1"}, {"HostsPerSlot", 2000}}).status ==
+        400);
+    for (const auto id : {a, b}) {
+        r = f.send("SetHostPowerOn",
+                   {{"HostId", id}, {"Tier", 0}, {"PowerDomain", "pdu-1"}, {"InrushWatts", 1000}},
+                   "AKIAOPS", "ops-secret");
+        BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    }
+    // 1000 W each in a 1500 W budget: one host per slot.
+    pa = f.host(a).at("PowerOn").as_object();
+    const auto pb = f.host(b).at("PowerOn").as_object();
+    BOOST_TEST(pa.at("Tier").to_number<int>() == 0);
+    BOOST_TEST(pa.at("OwnPowerDomain").as_bool());
+    BOOST_TEST(pa.at("Slot").to_number<int>() == 0);
+    BOOST_TEST(pb.at("Slot").to_number<int>() == 1);
+    BOOST_TEST(pb.at("Policy").as_object().at("DelaySeconds").to_number<int>() ==
+               static_cast<int>(5 + m::power_on_jitter_s(b)));
+    BOOST_TEST(f.send("SetHostPowerOn", {{"HostId", a}, {"InrushWatts", 2000}}).status == 400);
+    BOOST_TEST(f.send("SetHostPowerOn", {{"HostId", a}, {"Tier", 7}}).status == 400);
+
+    r = f.send("DescribePowerDomains", {}, "AKIAREAD", "read-secret");
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto& ds = r.body.at("PowerDomains").as_array();
+    BOOST_TEST_REQUIRE(ds.size() == 1U);
+    BOOST_TEST(ds[0].as_object().at("Hosts").to_number<int>() == 2);
+    BOOST_TEST(ds[0].as_object().at("Slots").to_number<int>() == 2);
+    BOOST_TEST(ds[0].as_object().at("HostsPerSlot").to_number<int>() == 4);
+
+    // A BMC with no delay: the settings check's fault shows on the host.
+    const auto want =
+        m::power_on_policy{.restore = m::power_restore::always_on,
+                           .delay_s = static_cast<std::uint32_t>(
+                               pb.at("Policy").as_object().at("DelaySeconds").to_number<int>())};
+    const auto pr =
+        f.registry.propose({.now_ms = 1,
+                            .actor = "bn-1",
+                            .op = m::report_power_policy_command{
+                                .host_id = b,
+                                .policy = want,
+                                .state = m::power_policy_state{
+                                    .restore = m::power_restore::always_on, .delay_s = {}}}});
+    BOOST_TEST_REQUIRE(pr->ok());
+    const auto bmc = f.host(b).at("PowerOn").as_object();
+    BOOST_TEST(bmc.at("Bmc").as_object().at("DelaySeconds").is_null());
+    BOOST_TEST(!bmc.at("Bmc").as_object().at("InSync").as_bool());
+    BOOST_TEST(bmc.at("Fault").as_string().find("no delayed power-on") != std::string::npos);
+}

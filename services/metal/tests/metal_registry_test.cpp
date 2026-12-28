@@ -895,8 +895,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // no attestation key or enrollment session (5), no certificate issuer
     // (4), no service VM credentials (4), no key custody, trust or hosted
     // software flag (3), no window confirmation or fingerprint (5), no
-    // attested PCR 15 (4) and five empty counts (20), all zero bytes.
-    // Version 15 has no helm report, version 14 no attested PCR 15, version 13 no window
+    // attested PCR 15 (4), no helm report (1), the power-on tier (1, the
+    // khold role's tier 1), domain (4) and inrush (4), no BMC report (1),
+    // and six empty counts (24), all zero bytes but the tier. Version 16
+    // has no power-on fields or power domain count (and takes its role's
+    // tier), version 15 has no helm report, version 14 no attested PCR 15, version 13 no window
     // confirmation, version 12 has no custody, trust or flag, version 11 no service VM
     // credentials, version 10 no
     // issuer, version 9 no attestation key or session,
@@ -909,11 +912,14 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 89U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 89, current.end(),
-                                   [](std::byte b) { return b == std::byte{0}; }));
+    constexpr std::size_t tail_now = 103;
+    BOOST_TEST_REQUIRE(current.size() > tail_now);
+    for (std::size_t i = 1; i <= tail_now; ++i) {
+        const auto want = i == 34 ? std::byte{1} : std::byte{0};
+        BOOST_TEST_REQUIRE((current[current.size() - i] == want), "byte " << i << " from the end");
+    }
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 89);
+        std::vector<std::byte> out(current.begin(), current.end() - tail_now);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -922,13 +928,13 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
           older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79),
-          older(14, 84), older(15, 88)}) {
+          older(14, 84), older(15, 88), older(16, 89)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{17};
+    v1[0] = std::byte{18};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1167,7 +1173,25 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                    .state = m::helm_vm_state::sanitizing,
                                                    .restarts = 65535}},
                                           .changed_ms = 9}});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 12);
+    ops.emplace_back(m::set_power_on_command{.host_id = 3,
+                                             .expected_version = 2,
+                                             .tier = std::uint8_t{0},
+                                             .power_domain = "pdu-2",
+                                             .inrush_w = 900});
+    ops.emplace_back(m::set_power_on_command{.host_id = 3});
+    ops.emplace_back(m::put_power_domain_command{
+        .id = "pdu-2", .expected_version = 1, .budget_w = 4000, .hosts_per_slot = 2});
+    ops.emplace_back(m::report_power_policy_command{
+        .host_id = 3,
+        .policy = {.restore = m::power_restore::always_on, .delay_s = 67},
+        .state = m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = {}},
+        .error = {}});
+    ops.emplace_back(m::report_power_policy_command{
+        .host_id = 3,
+        .policy = {.restore = m::power_restore::last_state, .delay_s = 0},
+        .state = std::nullopt,
+        .error = "ipmitool exited 1"});
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 14);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1773,4 +1797,153 @@ BOOST_AUTO_TEST_CASE(random_operations_with_leader_changes) {
     BOOST_TEST(retired_hosts > 5U);
     BOOST_TEST(laid_out_total > 0U);
     BOOST_TEST(staged_total > 0U);
+}
+
+// az-cold-start task 2 (Requirements 5.1, 5.2 and 5.5): every host has a
+// tier, a power domain (its own, else its rack's) and a slot in that
+// domain and tier, at most 4 hosts to a slot by default, within the
+// domain's budget. The slots are the state's alone: a replica restored
+// from a snapshot holds the same ones, and a host leaving moves the hosts
+// after it up.
+BOOST_AUTO_TEST_CASE(power_on_tiers_domains_and_slots) {
+    harness h;
+    BOOST_TEST_REQUIRE(
+        h.run(m::register_rack_command{.id = "r1", .spine = "s", .power_domain = "pdu-1"}).ok());
+    std::vector<std::uint64_t> ids;
+    for (std::uint64_t i = 1; i <= 6; ++i) {
+        ids.push_back(h.register_machine(i).id);
+    }
+    const auto vm = h.register_machine(7, m::host_role::vm_host).id;
+    for (const auto id : ids) {
+        m::update_host_command u{.host_id = id};
+        u.rack = "r1";
+        BOOST_TEST_REQUIRE(h.run(u).ok());
+    }
+    // Storage hosts take tier 1, a vm_host tier 3; six in one domain and
+    // tier fill slot 0 with four and slot 1 with two.
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto* host = h.sm.host(ids[i]);
+        BOOST_TEST(host->power_on.tier == 1U);
+        BOOST_TEST(h.sm.effective_power_domain(*host) == "pdu-1");
+        BOOST_TEST((h.sm.power_on_slot(ids[i]) == std::optional<std::uint32_t>(i < 4 ? 0 : 1)));
+    }
+    BOOST_TEST(h.sm.host(vm)->power_on.tier == 3U);
+    BOOST_TEST(h.sm.effective_power_domain(*h.sm.host(vm)).empty());
+    BOOST_TEST((h.sm.power_on_slot(vm) == std::optional<std::uint32_t>(0)));
+    // The policy: tier delay + slot × 5 s + 0-2 s jitter.
+    const auto p5 = h.sm.power_on_policy_for(*h.sm.host(ids[4]));
+    BOOST_TEST((p5.restore == m::power_restore::always_on));
+    BOOST_TEST(p5.delay_s == 60 + 5 + m::power_on_jitter_s(ids[4]));
+    BOOST_TEST(h.sm.power_on_policy_for(*h.sm.host(vm)).delay_s == 300 + m::power_on_jitter_s(vm));
+    std::set<std::uint32_t> jitters;
+    for (std::uint64_t id = 1; id < 64; ++id) {
+        jitters.insert(m::power_on_jitter_s(id));
+    }
+    BOOST_TEST((jitters == std::set<std::uint32_t>{0, 1, 2}));
+
+    // A budget of 2000 W with 900 W hosts: two to a slot.
+    BOOST_TEST_REQUIRE(h.run(m::put_power_domain_command{.id = "pdu-1", .budget_w = 2000}).ok());
+    for (const auto id : ids) {
+        BOOST_TEST_REQUIRE(h.run(m::set_power_on_command{.host_id = id, .inrush_w = 900}).ok());
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        BOOST_TEST((h.sm.power_on_slot(ids[i]) == std::optional<std::uint32_t>(i / 2)));
+    }
+    // A host drawing more than the budget alone is refused; so is a
+    // budget below a host's own draw.
+    auto r = h.run(m::set_power_on_command{.host_id = ids[0], .inrush_w = 2500});
+    BOOST_TEST((r.status == m::registry_status::invalid_parameter));
+    BOOST_TEST(r.detail.find("budget of 2000 W") != std::string::npos, r.detail);
+    r = h.run(m::put_power_domain_command{.id = "pdu-1", .budget_w = 800});
+    BOOST_TEST((r.status == m::registry_status::invalid_parameter));
+    // Three hosts per slot under a 3000 W budget.
+    BOOST_TEST_REQUIRE(
+        h.run(m::put_power_domain_command{.id = "pdu-1", .budget_w = 3000, .hosts_per_slot = 3})
+            .ok());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        BOOST_TEST((h.sm.power_on_slot(ids[i]) == std::optional<std::uint32_t>(i / 3)));
+    }
+    // Moving one host to tier 0 takes it out of the tier-1 slots; a host
+    // of its own domain counts there only.
+    BOOST_TEST_REQUIRE(h.run(m::set_power_on_command{.host_id = ids[1], .tier = 0}).ok());
+    BOOST_TEST((h.sm.power_on_slot(ids[1]) == std::optional<std::uint32_t>(0)));
+    BOOST_TEST(h.sm.power_on_policy_for(*h.sm.host(ids[1])).delay_s ==
+               m::power_on_jitter_s(ids[1]));
+    BOOST_TEST((h.sm.power_on_slot(ids[3]) == std::optional<std::uint32_t>(0)));  // moved up
+    BOOST_TEST_REQUIRE(
+        h.run(m::set_power_on_command{.host_id = ids[2], .power_domain = "pdu-9"}).ok());
+    BOOST_TEST(h.sm.effective_power_domain(*h.sm.host(ids[2])) == "pdu-9");
+    BOOST_TEST((h.sm.power_on_slot(ids[2]) == std::optional<std::uint32_t>(0)));
+    BOOST_TEST((h.sm.power_on_slot(ids[5]) == std::optional<std::uint32_t>(1)));
+    BOOST_TEST((h.run(m::set_power_on_command{.host_id = ids[2], .tier = 4}).status ==
+                m::registry_status::invalid_parameter));
+    // The same setting again changes nothing.
+    r = h.run(m::set_power_on_command{.host_id = ids[2], .power_domain = "pdu-9"});
+    BOOST_TEST((r.ok() && r.existing));
+
+    // A rack moved to a domain with a small budget brings hosts over it:
+    // they get a slot each and are flagged, not refused.
+    BOOST_TEST_REQUIRE(h.run(m::put_power_domain_command{.id = "pdu-2", .budget_w = 500}).ok());
+    m::update_rack_command ur{.id = "r1"};
+    ur.power_domain = "pdu-2";
+    BOOST_TEST_REQUIRE(h.run(ur).ok());
+    BOOST_TEST(h.sm.effective_power_domain(*h.sm.host(ids[0])) == "pdu-2");
+    BOOST_TEST((h.sm.power_on_slot(ids[0]) == std::optional<std::uint32_t>(0)));
+    BOOST_TEST((h.sm.power_on_slot(ids[3]) == std::optional<std::uint32_t>(1)));
+    BOOST_TEST(h.sm.power_on_fault(*h.sm.host(ids[0])).has_value());
+
+    // A retired host takes no slot and stays off; the next moves up.
+    h.walk(ids[0], {discovered, booting, enrolling, checking, lost, retired});
+    BOOST_TEST(!h.sm.power_on_slot(ids[0]).has_value());
+    BOOST_TEST(
+        (h.sm.power_on_policy_for(*h.sm.host(ids[0])).restore == m::power_restore::always_off));
+    BOOST_TEST((h.sm.power_on_slot(ids[3]) == std::optional<std::uint32_t>(0)));
+
+    // A replica restored from a snapshot holds the same slots.
+    sm_type copy;
+    copy.restore_from_snapshot(h.sm.get_state(), h.index);
+    BOOST_TEST((copy.get_state() == h.sm.get_state()));
+    for (const auto& [id, host] : h.sm.hosts()) {
+        BOOST_TEST((copy.power_on_slot(id) == h.sm.power_on_slot(id)));
+        BOOST_TEST((copy.power_on_policy_for(*copy.host(id)) == h.sm.power_on_policy_for(host)));
+    }
+    BOOST_TEST(copy.power_domain("pdu-1")->hosts_per_slot == 3U);
+}
+
+// Requirements 5.6-5.7: what a host's BMC holds after a push or re-check.
+// A held policy and a fault are events; a re-check that found the same
+// moves only the report's time, not the host's version.
+BOOST_AUTO_TEST_CASE(power_policy_reports_and_the_settings_check) {
+    harness h;
+    const auto id = h.register_machine(1).id;
+    const auto want = h.sm.power_on_policy_for(*h.sm.host(id));
+    const auto held = m::power_policy_state{.restore = want.restore, .delay_s = want.delay_s};
+    auto r = h.run(m::report_power_policy_command{.host_id = id, .policy = want, .state = held});
+    BOOST_TEST_REQUIRE(r.ok(), r.detail);
+    const auto v = h.sm.host(id)->version;
+    BOOST_TEST(!h.sm.host(id)->power_policy->fault().has_value());
+    BOOST_TEST(h.sm.host(id)->events.back().detail.find("policy held") != std::string::npos);
+    r = h.run(m::report_power_policy_command{.host_id = id, .policy = want, .state = held});
+    BOOST_TEST((r.ok() && r.existing));
+    BOOST_TEST(h.sm.host(id)->version == v);
+    BOOST_TEST(h.sm.host(id)->power_policy->at_ms == h.now);
+
+    // Someone set the BMC by hand: the re-check reports it.
+    r = h.run(m::report_power_policy_command{
+        .host_id = id,
+        .policy = want,
+        .state = m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = 0U}});
+    BOOST_TEST_REQUIRE(r.ok());
+    const auto f = h.sm.host(id)->power_policy->fault();
+    BOOST_TEST_REQUIRE(f.has_value());
+    BOOST_TEST(h.sm.host(id)->events.back().detail.find("not held") != std::string::npos);
+    // A driver error, and a report with neither.
+    BOOST_TEST_REQUIRE(
+        h.run(m::report_power_policy_command{.host_id = id, .policy = want, .error = "BMC down"})
+            .ok());
+    BOOST_TEST(*h.sm.host(id)->power_policy->fault() == "BMC down");
+    BOOST_TEST((h.run(m::report_power_policy_command{.host_id = id, .policy = want}).status ==
+                m::registry_status::invalid_parameter));
+    BOOST_TEST((h.run(m::report_power_policy_command{.host_id = 99, .policy = want}).status ==
+                m::registry_status::not_found));
 }
