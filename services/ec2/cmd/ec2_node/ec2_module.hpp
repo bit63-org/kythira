@@ -3,11 +3,12 @@
 #pragma once
 
 /// @file ec2_module.hpp
-/// @brief The EC2 module, number 11, on kythira_node's host: the data layer
-///        (`.kiro/specs/ec2-compatible-api/` task 12a-1, Requirement 15.6).
+/// @brief The EC2 module, number 11, on kythira_node's host: the data and
+///        fleet layers (`.kiro/specs/ec2-compatible-api/` tasks 12a-1 and
+///        12a-2, Requirements 5.1-5.7, 6.1-6.4, 15.6).
 ///
 /// `ec2_node` runs it when `KYTHIRA_NODE_ID` is set. The data groups
-/// (ec2_data_groups.hpp: catalog, account, network) are Raft groups on the
+/// (ec2_data_groups.hpp: catalog, account, network, server) are Raft groups on the
 /// node's multi-raft host, voted by every member of `KYTHIRA_NODE_PEERS`
 /// (this node alone without it), their logs and snapshots under the data
 /// directory's raft/<group>/. The EC2 API is served on `EC2_LISTEN` by the
@@ -31,11 +32,32 @@
 ///   KYTHIRA_RPC_TIMEOUT_MS  the groups' Raft timing [500 / 1000 / 100 / 1000]
 ///   KYTHIRA_LOG_LEVEL       trace|debug|info|warning|error|critical [warning]
 ///
+/// The fleet layer (task 12a-2, ec2_fleet_layer.hpp), each part off unless
+/// set:
+///   EC2_LINK_PORT           helm's management link (ec2_link_listener.hpp),
+///                           on EC2_LISTEN's host; needs EC2_LINK_CA, the CA
+///                           helm's link certificates chain to, and serves
+///                           EC2_LINK_CERT / EC2_LINK_KEY [KYTHIRA_NODE_TLS_*]
+///   EC2_ADMIN_PORT          the internal mutual-TLS listener for the admin
+///                           calls, to the URI SANs EC2_ADMIN_CLIENTS lists
+///                           (comma-separated) whose certificates chain to
+///                           EC2_ADMIN_CA [KYTHIRA_NODE_TLS_CA]
+///   EC2_SIGNER_PKCS11_URI   the PKCS#11 token of the controller's Ed25519
+///                           keys (module-path, token, pin-value or
+///                           pin-source); without it nothing is signed
+///   EC2_STORAGE_CA_CERT / _KEY  the storage CA that answers role
+///                           certificate requests; without it none are
+///   EC2_FLEET_INTERVAL_MS   how often the server group's leader signs and
+///                           answers [500]
+///
 /// Built only under `KYTHIRA_EC2_FLEET` (every data group's parts must be
 /// the same on every member) with a future backend and the Beast transport.
 
 #include <kythira/ec2/ec2_data_groups.hpp>
+#include <kythira/ec2/ec2_fleet.hpp>
+#include <kythira/ec2/ec2_fleet_layer.hpp>
 #include <kythira/ec2/ec2_forward.hpp>
+#include <kythira/ec2/ec2_link_listener.hpp>
 #include <kythira/ec2/ec2_listener.hpp>
 #include <kythira/ec2/ec2_node_options.hpp>
 #include <kythira/ec2/ec2_raft.hpp>
@@ -115,6 +137,27 @@ namespace module_detail {
     throw std::invalid_argument("KYTHIRA_LOG_LEVEL: unknown level '" + text + "'");
 }
 
+[[nodiscard]] inline auto port(std::string_view name, const std::string& v) -> std::uint16_t {
+    const auto n = e::node_options_detail::parse_u64(v);
+    if (!n || *n > 65535) {
+        throw std::invalid_argument(std::string(name) + ": expected a port, got '" + v + "'");
+    }
+    return static_cast<std::uint16_t>(*n);
+}
+
+/// `a,b,c`, empty items dropped.
+[[nodiscard]] inline auto list(std::string_view v) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    while (!v.empty()) {
+        const auto comma = v.find(',');
+        if (const auto item = v.substr(0, comma); !item.empty()) {
+            out.emplace_back(item);
+        }
+        v = comma == std::string_view::npos ? std::string_view() : v.substr(comma + 1);
+    }
+    return out;
+}
+
 /// `id=url,...`
 [[nodiscard]] inline auto id_urls(std::string_view name, std::string_view v)
     -> std::map<std::string, std::string, std::less<>> {
@@ -153,6 +196,19 @@ struct data_settings {
     std::chrono::milliseconds propose_timeout{5000};
     e::ec2_raft_timing timing;
     kythira::log_level log_level = kythira::log_level::warning;
+
+    // The fleet layer (task 12a-2).
+    std::optional<std::uint16_t> link_port;  ///< helm's management link; unset: none
+    std::string link_cert;
+    std::string link_key;
+    std::string link_ca;                      ///< the CA helm's link certificates chain to
+    std::optional<std::uint16_t> admin_port;  ///< the internal mutual-TLS listener
+    std::string admin_ca;
+    std::vector<std::string> admin_clients;  ///< URI SANs allowed to call it
+    std::string signer_uri;                  ///< PKCS#11 token of the controller keys
+    std::string storage_ca_cert;
+    std::string storage_ca_key;
+    std::chrono::milliseconds fleet_interval{500};
 };
 
 /// The settings from the node's variables and the module's, with
@@ -216,6 +272,37 @@ struct data_settings {
     if (s.voters.empty()) {
         s.voters.push_back(s.node_id);
     }
+    if (auto v = env("EC2_LINK_PORT")) {
+        s.link_port = md::port("EC2_LINK_PORT", *v);
+        s.link_cert = env("EC2_LINK_CERT").value_or(node.tls_cert);
+        s.link_key = env("EC2_LINK_KEY").value_or(node.tls_key);
+        s.link_ca = env("EC2_LINK_CA").value_or("");
+        if (s.link_ca.empty() || s.link_cert.empty() || s.link_key.empty()) {
+            throw std::invalid_argument(
+                "EC2_LINK_PORT needs EC2_LINK_CA (the CA helm's link certificates chain to) and "
+                "a certificate (EC2_LINK_CERT / EC2_LINK_KEY, default KYTHIRA_NODE_TLS_*)");
+        }
+    }
+    if (auto v = env("EC2_ADMIN_PORT")) {
+        s.admin_port = md::port("EC2_ADMIN_PORT", *v);
+        s.admin_ca = env("EC2_ADMIN_CA").value_or(node.tls_ca);
+        s.admin_clients = md::list(env("EC2_ADMIN_CLIENTS").value_or(""));
+        if (s.admin_clients.empty() || s.admin_ca.empty() || s.tls_cert.empty()) {
+            throw std::invalid_argument(
+                "EC2_ADMIN_PORT needs EC2_ADMIN_CLIENTS (the URI SANs allowed to call it), a CA "
+                "their certificates chain to (EC2_ADMIN_CA, default KYTHIRA_NODE_TLS_CA) and "
+                "KYTHIRA_NODE_TLS_CERT");
+        }
+    }
+    s.signer_uri = env("EC2_SIGNER_PKCS11_URI").value_or("");
+    s.storage_ca_cert = env("EC2_STORAGE_CA_CERT").value_or("");
+    s.storage_ca_key = env("EC2_STORAGE_CA_KEY").value_or("");
+    if (s.storage_ca_cert.empty() != s.storage_ca_key.empty()) {
+        throw std::invalid_argument("EC2_STORAGE_CA_CERT and EC2_STORAGE_CA_KEY go together");
+    }
+    if (auto v = env("EC2_FLEET_INTERVAL_MS")) {
+        s.fleet_interval = md::millis("EC2_FLEET_INTERVAL_MS", *v, 10);
+    }
     if (s.voters.size() > 1 && s.forward_secret.size() < 16) {
         throw std::invalid_argument(
             "EC2_FORWARD_SECRET (at least 16 characters, the same on every member) is required "
@@ -271,6 +358,15 @@ public:
                 }
                 _types = std::move(*read);
             }
+            if (!_settings.signer_uri.empty()) {
+                _signer = std::make_unique<e::pkcs11_ed25519_signer>(_settings.signer_uri);
+            }
+            if (!_settings.storage_ca_cert.empty()) {
+                _storage_ca = std::make_unique<raft::testing::certificate_authority>(
+                    raft::testing::certificate_authority::from_existing(
+                        module_detail::read_file(_settings.storage_ca_cert, "EC2_STORAGE_CA_CERT"),
+                        module_detail::read_file(_settings.storage_ca_key, "EC2_STORAGE_CA_KEY")));
+            }
         } catch (const std::exception& ex) {
             return std::string(ex.what());
         }
@@ -325,6 +421,9 @@ public:
             std::make_unique<e::replicated_key_pair_store>(*_groups.at(e::group_kind::account));
         _settings_store =
             std::make_unique<e::replicated_settings_store>(*_groups.at(e::group_kind::account));
+        auto& servers = *_groups.at(e::group_kind::server);
+        _fleet_backend = std::make_unique<e::server_group_backend>(
+            e::server_group_proposer(servers), e::server_group_reader(servers));
     }
 
     void start(sn::module_registry& /*registry*/) override {
@@ -367,6 +466,7 @@ public:
             _server->start();
         }
         _api_port = port;
+        start_fleet();
         _started = true;
         std::cout << "ec2 " << kythira::host_node_id_text(_settings.node_id)
                   << " ready: region=" << _options._region << " api=" << port
@@ -378,6 +478,12 @@ public:
         if (_server) {
             _server->stop();
         }
+        if (_admin) {
+            _admin->stop();
+        }
+        if (_link) {
+            _link->stop();
+        }
     }
 
     void stop() override {
@@ -386,6 +492,9 @@ public:
         _driving.store(false, std::memory_order_release);
         if (_driver.joinable()) {
             _driver.join();
+        }
+        if (_fleet.joinable()) {
+            _fleet.join();
         }
         // The groups stop before what reads them: stopping rejects every
         // proposal a handler may still wait on.
@@ -418,6 +527,12 @@ public:
             out.push_back(
                 {"forwarded_not_applied_in_time", static_cast<double>(g->lagging()), labels});
         }
+        if (_link) {
+            out.push_back({"link_connections", static_cast<double>(_link->connections()), {}});
+        }
+        out.push_back({"envelopes_signed", static_cast<double>(_signed.load()), {}});
+        out.push_back(
+            {"role_certificates_answered", static_cast<double>(_certificates.load()), {}});
         return out;
     }
 
@@ -425,6 +540,8 @@ public:
 
     [[nodiscard]] auto api_port() const -> std::uint16_t { return _api_port; }
     [[nodiscard]] auto group(e::group_kind k) -> group_type& { return *_groups.at(k); }
+    [[nodiscard]] auto link_port() const -> std::uint16_t { return _link ? _link->port() : 0; }
+    [[nodiscard]] auto admin_port() const -> std::uint16_t { return _admin ? _admin->port() : 0; }
 
 private:
     /// Every member derives the same page-token key from the shared secret,
@@ -438,6 +555,113 @@ private:
         SHA256(reinterpret_cast<const unsigned char*>(text.data()),  // NOLINT
                text.size(), key.data());
         return key;
+    }
+
+    /// The link listener, the admin listener and the leader's fleet pass.
+    auto start_fleet() -> void {
+        const auto now_ms = [] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        };
+        if (_settings.link_port) {
+            e::link_listener_config lc;
+            lc._bind = _options._listen_host;
+            lc._port = *_settings.link_port;
+            lc._cert_pem = module_detail::read_file(_settings.link_cert, "EC2_LINK_CERT");
+            lc._key_pem = module_detail::read_file(_settings.link_key, "EC2_LINK_KEY");
+            lc._client_ca_pem = module_detail::read_file(_settings.link_ca, "EC2_LINK_CA");
+            _link = std::make_unique<e::link_listener>(std::move(lc), *_fleet_backend, now_ms);
+            _link->start();
+        }
+        if (_settings.admin_port) {
+            kythira::https::server_config ac;
+            ac.bind_address = _options._listen_host;
+            ac.port = *_settings.admin_port;
+            ac.tls_cert_path = _settings.tls_cert;
+            ac.tls_key_path = _settings.tls_key;
+            ac.client_ca_path = _settings.admin_ca;
+            _admin = std::make_unique<kythira::https::server>(
+                ac,
+                [this](const kythira::https::request& req,
+                       const kythira::https::request_context& ctx) {
+                    return handle_admin(req, ctx);
+                },
+                [](bool warning, std::string_view message) {
+                    std::cerr << "ec2: admin listener: " << (warning ? "warning: " : "") << message
+                              << std::endl;
+                });
+            _admin->start();
+        }
+        _fleet = std::thread([this] { fleet_loop(); });
+    }
+
+    /// On the server group's leader: certificate answers and signatures.
+    auto fleet_loop() -> void {
+        auto& servers = *_groups.at(e::group_kind::server);
+        auto& catalog = *_groups.at(e::group_kind::catalog);
+        while (_driving.load(std::memory_order_acquire)) {
+            if (servers.leads()) {
+                try {
+                    const auto n =
+                        e::run_fleet_pass(servers, catalog, _signer.get(), _storage_ca.get());
+                    _signed += n._signed;
+                    _certificates += n._certificates;
+                } catch (const std::exception& ex) {
+                    std::cerr << "ec2: fleet pass failed: " << ex.what() << std::endl;
+                }
+            }
+            const auto until = std::chrono::steady_clock::now() + _settings.fleet_interval;
+            while (_driving.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    }
+
+    [[nodiscard]] auto handle_admin(const kythira::https::request& req,
+                                    const kythira::https::request_context& ctx)
+        -> kythira::https::response {
+        const bool listed =
+            ctx.client_verified &&
+            std::ranges::any_of(ctx.client_uri_sans, [this](const std::string& uri) {
+                return std::ranges::find(_settings.admin_clients, uri) !=
+                       _settings.admin_clients.end();
+            });
+        if (!listed) {
+            return json_reply(
+                403, R"({"Error":"AccessDenied","Message":"no listed client certificate"})",
+                req.version());
+        }
+        const auto target = std::string_view(req.target());
+        if (target.substr(0, target.find('?')) != e::k_admin_path) {
+            return json_reply(404, R"({"Error":"NotFound","Message":"no such path"})",
+                              req.version());
+        }
+        if (req.method() != boost::beast::http::verb::post) {
+            return json_reply(405, R"({"Error":"InvalidRequest","Message":"POST only"})",
+                              req.version());
+        }
+        const e::admin_context ac{
+            ._servers = _groups.at(e::group_kind::server).get(),
+            ._catalog = _groups.at(e::group_kind::catalog).get(),
+            ._signer = _signer.get(),
+            ._now_ms = [] {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            }};
+        auto a = e::serve_admin(ac, req.body());
+        return json_reply(a._status, std::move(a._body), req.version());
+    }
+
+    [[nodiscard]] static auto json_reply(unsigned status, std::string body, unsigned version)
+        -> kythira::https::response {
+        kythira::https::response out{static_cast<boost::beast::http::status>(status), version};
+        out.set(boost::beast::http::field::content_type, "application/json");
+        out.body() = std::move(body);
+        out.prepare_payload();
+        return out;
     }
 
     auto drive() -> void {
@@ -547,6 +771,15 @@ private:
     std::unique_ptr<kythira::https::server> _server;
     std::uint16_t _api_port = 0;
     std::atomic<bool> _started{false};
+
+    std::unique_ptr<e::signer> _signer;
+    std::unique_ptr<raft::testing::certificate_authority> _storage_ca;
+    std::unique_ptr<e::server_group_backend> _fleet_backend;
+    std::unique_ptr<e::link_listener> _link;
+    std::unique_ptr<kythira::https::server> _admin;
+    std::thread _fleet;
+    std::atomic<std::uint64_t> _signed{0};
+    std::atomic<std::uint64_t> _certificates{0};
 };
 
 }  // namespace kythira::ec2_node

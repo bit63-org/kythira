@@ -739,6 +739,8 @@ namespace detail {
 inline constexpr std::array<std::uint8_t, 10> p256_params{0x06, 0x08, 0x2a, 0x86, 0x48,
                                                           0xce, 0x3d, 0x03, 0x01, 0x07};
 inline constexpr std::array<std::uint8_t, 7> p384_params{0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22};
+/// id-Ed25519 (1.3.101.112, RFC 8410), as CKM_EC_EDWARDS_KEY_PAIR_GEN takes it.
+inline constexpr std::array<std::uint8_t, 5> ed25519_params{0x06, 0x03, 0x2b, 0x65, 0x70};
 
 [[nodiscard]] inline auto der_length(std::size_t n) -> bytes {
     if (n < 0x80) {
@@ -939,6 +941,65 @@ public:
             }
         }
         throw error("sign_digest: unknown scheme", CKR_MECHANISM_INVALID);
+    }
+
+    // ---- Ed25519 -----------------------------------------------------------
+    //
+    // Outside the common subset above: PKCS#11 3.0's CKM_EDDSA, which
+    // SoftHSM2 2.6, the YubiHSM 2 and Kythira's virtual HSM have and AWS
+    // CloudHSM does not. Antikythera's helm and hull accept only Ed25519
+    // controller keys, so the EC2 module signs with these
+    // (.kiro/specs/ec2-compatible-api/ task 12a-2).
+
+    /// Generates a token Ed25519 key pair (CKM_EC_EDWARDS_KEY_PAIR_GEN,
+    /// curve OID 1.3.101.112), sensitive and never extractable, usable only
+    /// to sign. Returns {public, private}.
+    auto generate_ed25519_key_pair(std::string_view label, std::span<const std::uint8_t> id)
+        -> std::pair<CK_OBJECT_HANDLE, CK_OBJECT_HANDLE> {
+        CK_MECHANISM m{CKM_EC_EDWARDS_KEY_PAIR_GEN, nullptr, 0};
+        const std::vector<attribute> pub{
+            attribute::of_bool(CKA_TOKEN, true), attribute::of_string(CKA_LABEL, label),
+            attribute::of_bytes(CKA_ID, id), attribute::of_bool(CKA_VERIFY, true),
+            attribute::of_bytes(CKA_EC_PARAMS, detail::ed25519_params)};
+        const std::vector<attribute> priv{
+            attribute::of_bool(CKA_TOKEN, true),     attribute::of_bool(CKA_PRIVATE, true),
+            attribute::of_bool(CKA_SENSITIVE, true), attribute::of_bool(CKA_EXTRACTABLE, false),
+            attribute::of_string(CKA_LABEL, label),  attribute::of_bytes(CKA_ID, id),
+            attribute::of_bool(CKA_SIGN, true),      attribute::of_bool(CKA_DERIVE, false)};
+        const std::lock_guard lock(*_mutex);
+        return _b->generate_key_pair(_s, m, pub, priv);
+    }
+
+    /// Pure Ed25519 over `message` itself (CKM_EDDSA without parameters):
+    /// the 64-byte signature R || S.
+    [[nodiscard]] auto sign_eddsa(CK_OBJECT_HANDLE key, std::span<const std::uint8_t> message)
+        -> bytes {
+        CK_MECHANISM m{CKM_EDDSA, nullptr, 0};
+        const std::lock_guard lock(*_mutex);
+        return _b->sign(_s, m, key, message);
+    }
+
+    /// The 32-byte public key of an Ed25519 public-key object: its
+    /// CKA_EC_POINT, which tokens give either raw or DER-wrapped in an
+    /// OCTET STRING (04 20 ...).
+    [[nodiscard]] auto ed25519_public_key(CK_OBJECT_HANDLE public_key) -> bytes {
+        static constexpr std::array<CK_ATTRIBUTE_TYPE, 1> types{CKA_EC_POINT};
+        std::vector<std::optional<bytes>> v;
+        {
+            const std::lock_guard lock(*_mutex);
+            v = _b->get_attributes(_s, public_key, types);
+        }
+        if (v.empty() || !v[0]) {
+            throw error("ed25519_public_key: no CKA_EC_POINT", CKR_KEY_TYPE_INCONSISTENT);
+        }
+        auto& point = *v[0];
+        if (point.size() == 34 && point[0] == 0x04 && point[1] == 0x20) {
+            return {point.begin() + 2, point.end()};
+        }
+        if (point.size() != 32) {
+            throw error("ed25519_public_key: not an Ed25519 point", CKR_KEY_TYPE_INCONSISTENT);
+        }
+        return std::move(point);
     }
 
     /// RSA-OAEP decryption, MGF1 with `hash`, no label.

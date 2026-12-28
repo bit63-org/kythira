@@ -27,24 +27,26 @@ set_target_properties(ec2_node PROPERTIES
 # stores only and refuses KYTHIRA_NODE_ID.
 set(KYTHIRA_EC2_DATA_LAYER_AVAILABLE OFF PARENT_SCOPE)
 if(KYTHIRA_EC2_FLEET AND TARGET network_simulator AND TARGET kythira_host_node_id
-   AND KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_FUTURE_BACKEND_AVAILABLE
+   AND TARGET certificate_authority AND KYTHIRA_BUILD_BOOST_BEAST_TRANSPORT AND KYTHIRA_FUTURE_BACKEND_AVAILABLE
    AND NOT ENABLE_COVERAGE)
     add_library(kythira_ec2_node_common INTERFACE)
     target_include_directories(kythira_ec2_node_common INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/ec2_node")
     target_link_libraries(kythira_ec2_node_common INTERFACE
-        kythira_ec2
+        kythira_ec2_fleet       # the server group, key table, link and signer
+        certificate_authority   # the storage CA (role certificates)
         network_simulator       # the future backend, Boost.Thread
         kythira_host_node_id    # KYTHIRA_NODE_ID_KIND
         boost_json
         OpenSSL::SSL
-        Threads::Threads)
+        Threads::Threads
+        ${CMAKE_DL_LIBS})       # the PKCS#11 signer dlopens its module
     target_link_libraries(ec2_node PRIVATE kythira_ec2_node_common)
     target_compile_definitions(ec2_node PRIVATE KYTHIRA_EC2_DATA_LAYER=1)
     set_target_properties(ec2_node PROPERTIES JOB_POOL_COMPILE heavy_tu)
     set(KYTHIRA_EC2_DATA_LAYER_AVAILABLE ON PARENT_SCOPE)
-    message(STATUS "ec2_node: the data layer (multi_raft data groups)")
+    message(STATUS "ec2_node: the data and fleet layers (multi_raft data groups)")
 else()
     message(STATUS "ec2_node: in-process stores only (the data layer needs the fleet "
-                   "toolchain, a future backend, the Beast transport and a non-coverage build)")
+                   "toolchain, certificate_authority, a future backend, the Beast transport and a non-coverage build)")
 endif()

@@ -197,13 +197,27 @@ if(KYTHIRA_EC2_FLEET)
     # services through the replicated stores, and the forward scheme.
     kythira_ec2_test(ec2_data_groups_test ec2_data_groups_test.cpp)
     target_link_libraries(ec2_data_groups_test PRIVATE kythira_ec2_fleet)
+
+    # Task 12a-2a: the fleet layer over the data groups (admin calls, key
+    # rotation checks, the leader's fleet pass) and the PKCS#11 Ed25519
+    # signer, on a SoftHSM2 token where one is installed.
+    if(TARGET certificate_authority)
+        kythira_ec2_test(ec2_fleet_layer_test ec2_fleet_layer_test.cpp)
+        target_link_libraries(ec2_fleet_layer_test PRIVATE kythira_ec2_fleet
+            certificate_authority ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
-# Task 12a-1: the data layer as whole in-process members over
+# SoftHSM2, where installed, gives the signer tests a real token.
+find_library(KYTHIRA_EC2_SOFTHSM2_LIBRARY NAMES softhsm2 PATH_SUFFIXES softhsm)
+find_program(KYTHIRA_EC2_SOFTHSM2_UTIL softhsm2-util)
+
+# Tasks 12a-1 and 12a-2a: the data and fleet layers as whole in-process members over
 # kythira_node's Beast Raft transport (cmd/ec2_node/ec2_module.hpp): writes
 # on each member forwarded to the groups' leaders, read back on another,
-# a leader stopped, every member restarted from its data directory, and
-# the settings a member refuses. Built where the daemon has the data layer
+# a leader stopped, every member restarted from its data directory, the
+# settings a member refuses; servers registered over the admin listener,
+# helm linking to another member, a command signed on the token. Built where the daemon has the data layer
 # (KYTHIRA_EC2_DATA_LAYER_AVAILABLE, cmd/); add_beast_test is tests/'s
 # helper, defined before this directory, and pools the compile in heavy_tu.
 if(KYTHIRA_EC2_DATA_LAYER_AVAILABLE)
@@ -215,6 +229,14 @@ if(KYTHIRA_EC2_DATA_LAYER_AVAILABLE)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         LABELS "integration;ec2;ec2-module" TIMEOUT 300)
 endif()
+
+foreach(t ec2_fleet_layer_test ec2_module_test)
+    if(TARGET ${t} AND KYTHIRA_EC2_SOFTHSM2_LIBRARY AND KYTHIRA_EC2_SOFTHSM2_UTIL)
+        target_compile_definitions(${t} PRIVATE
+            KYTHIRA_SOFTHSM2_LIBRARY="${KYTHIRA_EC2_SOFTHSM2_LIBRARY}"
+            KYTHIRA_SOFTHSM2_UTIL="${KYTHIRA_EC2_SOFTHSM2_UTIL}")
+    endif()
+endforeach()
 
 # The controller-scale spec (.kiro/specs/ec2-controller-scale/): the scale
 # harness, its CI baseline and the spec's tests, listed in ../scale/.
