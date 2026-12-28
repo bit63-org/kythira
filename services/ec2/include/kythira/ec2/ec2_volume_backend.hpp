@@ -129,7 +129,7 @@ public:
         c._replicas = v->spec.volume_class.replicas;
         c._attachments = v->attachments.size();
         c._capacity_blocks = v->spec.capacity_blocks;
-        c._primary_leased = primary && !v->failover;
+        c._serving = primary && !v->failover;
         c._io_suspended = (v->flags & ak::proto::replica_flags::io_suspended) != 0;
         c._impaired = (v->flags & ak::proto::replica_flags::impaired) != 0;
         c._loss_possible = v->loss_possible;

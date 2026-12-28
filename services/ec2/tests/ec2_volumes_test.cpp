@@ -88,7 +88,7 @@ struct fake_backend final : ec2::volume_backend {
                               ._in_sync = n,
                               ._replicas = n,
                               ._capacity_blocks = s._capacity_blocks,
-                              ._primary_leased = true};
+                              ._serving = true};
         return ec2::volume_refusal::none;
     }
     auto destroy(std::uint64_t id) -> ec2::volume_refusal override {

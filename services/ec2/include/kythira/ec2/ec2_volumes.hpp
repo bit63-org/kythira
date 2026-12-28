@@ -75,6 +75,7 @@
 
 #include <raft/aws_ec2_protocol.hpp>
 #include <raft/aws_query_protocol.hpp>
+#include <raft/block_volume_backend.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -544,64 +545,17 @@ private:
     std::uint64_t _last_applied = 0;
 };
 
-// ---- the master, as the service sees it -----------------------------------------
+// ---- the backend, as the service sees it ----------------------------------------
 
-/// What the service asks of the volume master (EC2 values already turned
-/// into the master's: blocks, class, QoS).
-struct volume_spec {
-    std::uint64_t _id = 0;
-    std::uint64_t _lineage = 0;
-    std::uint64_t _capacity_blocks = 0;
-    bool _provisioned = false;  ///< class provisioned (3 replicas), else general (2)
-    std::uint32_t _iops = 0;
-    std::uint32_t _mib_per_s = 0;
-    bool _multi_attach = false;
-};
-
-/// The master's view of one volume.
-struct volume_condition {
-    std::size_t _members = 0;
-    std::size_t _reported = 0;  ///< members that reported replica_status at the current epoch
-    std::size_t _in_sync = 0;
-    std::size_t _replicas = 0;  ///< the class's replication factor
-    std::size_t _attachments = 0;
-    std::uint64_t _capacity_blocks = 0;
-    bool _primary_leased = false;
-    bool _io_suspended = false;
-    bool _impaired = false;
-    bool _loss_possible = false;
-};
-
-/// The master's refusals, as the service maps them to EC2's errors.
-enum class volume_refusal : std::uint8_t {
-    none,
-    no_placement,  ///< InsufficientVolumeCapacity
-    attached,      ///< VolumeInUse
-    unknown,       ///< InvalidVolume.NotFound
-    busy,          ///< IncorrectModificationState
-    shrink,        ///< InvalidParameterValue
-    no_candidate,  ///< nothing to resume I/O from
-    unavailable,   ///< not leading, or the commit was lost: retry
-    other,
-};
-
-class volume_backend {
-public:
-    volume_backend() = default;
-    volume_backend(const volume_backend&) = delete;
-    volume_backend(volume_backend&&) = delete;
-    auto operator=(const volume_backend&) -> volume_backend& = delete;
-    auto operator=(volume_backend&&) -> volume_backend& = delete;
-    virtual ~volume_backend() = default;
-
-    virtual auto create(const volume_spec& spec) -> volume_refusal = 0;
-    virtual auto destroy(std::uint64_t id) -> volume_refusal = 0;
-    /// Size, QoS and class in one change (each part only when it differs).
-    virtual auto modify(const volume_spec& spec) -> volume_refusal = 0;
-    virtual auto enable_io(std::uint64_t id) -> volume_refusal = 0;
-    [[nodiscard]] virtual auto condition(std::uint64_t id) const
-        -> std::optional<volume_condition> = 0;
-};
+/// What the service asks of a volume's backend, its view of a volume, its
+/// refusals and the backend itself are the core concept the EC2 module
+/// shares with khold (raft/block_volume_backend.hpp): hold's backend is
+/// ec2_volume_backend.hpp's, khold's lives in the khold module, and
+/// ec2_volume_router.hpp picks one per volume class.
+using volume_spec = kythira::block_volume_spec;
+using volume_condition = kythira::block_volume_condition;
+using volume_refusal = kythira::block_volume_refusal;
+using volume_backend = kythira::block_volume_backend;
 
 /// The volume-record group, as the service reaches it.
 class volume_record_store : public lineage_store {
@@ -968,7 +922,7 @@ private:
         if (c->_io_suspended || c->_impaired) {
             return "impaired";
         }
-        if (!c->_primary_leased) {
+        if (!c->_serving) {
             return "insufficient-data";
         }
         if (c->_in_sync < c->_replicas) {
