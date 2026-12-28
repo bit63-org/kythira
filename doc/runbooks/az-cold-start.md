@@ -47,22 +47,24 @@ direct needs only.
 | 1 | `helm` | locally | power only | antikythera | Server management controller; applies the power-on policy, boots hull from the last-known-good image and keeps the sealed store |
 | 2 | `time_sources` | locally | power only | core | **planned.** At least two local time sources (GNSS or PTP grandmasters, or trusted RTC NTP servers) in different power domains (Requirement 10.1) |
 | 3 | `hull` | locally | `helm` | antikythera | Host agent; starts the pinned instances of the standing set with no controller link |
-| 4 | `khold_storage_bootstrap` | locally | `hull` | core | **planned.** khold replicas holding the pinned instances' volumes; elect from durable state and honour standing attachments with no controller (Requirement 6) |
-| 5 | `hsm` | locally | `hull`, `khold_storage_bootstrap` | `services/hsm` | Virtual HSM in pinned instances; unseals itself from instance secrets (node unseal, Requirement 3.3) |
-| 6 | `kms` | locally | `hull`, `khold_storage_bootstrap`, `hsm` | `services/kms` | Key management; unwraps keys through the HSM |
-| 7 | `ca` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `time_sources` | core | Certificate authority Raft group (cmd/ca_cluster_node); members use bootstrap identity certificates among themselves (Requirement 9.4) |
-| 8 | `iam` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca` | `services/iam` | Identity and access management |
-| 9 | `ec2_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam` | `services/ec2` | EC2 data layer; servers, instances, standing sets and the recovery-mode state |
-| 10 | `metal_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam`, `time_sources` | `services/metal` | Metal registry data layer; tiers, power domains and slots; commits the time floor every 10 minutes (Requirement 10.2) |
-| 11 | `ec2_fleet` | locally | `hull`, `khold_storage_bootstrap`, `ca`, `ec2_data` | `services/ec2` | EC2 fleet layer (the controller, with khold's controller library); starts in recovery mode |
+| 4 | `service_vm_images` | locally | `helm` | antikythera | **planned.** The signed service VM images in a storage host's last-known-good set (az-cold-start Requirement 4.6), so hull can start its khold and S3 VMs with no boot server and no controller |
+| 5 | `hull_tpm_proxy` | locally | `hull` | antikythera | hull's filtering proxy that gives a service VM the host TPM (host EK, no extend or reset), which the VM's certificate renewal quotes through |
+| 6 | `khold_storage_bootstrap` | locally | `hull` | core | **planned.** khold replicas holding the pinned instances' volumes; elect from durable state and honour standing attachments with no controller (Requirement 6) |
+| 7 | `hsm` | locally | `hull`, `khold_storage_bootstrap` | `services/hsm` | Virtual HSM in pinned instances; unseals itself from instance secrets (node unseal, Requirement 3.3) |
+| 8 | `kms` | locally | `hull`, `khold_storage_bootstrap`, `hsm` | `services/kms` | Key management; unwraps keys through the HSM |
+| 9 | `ca` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `time_sources` | core | Certificate authority Raft group (cmd/ca_cluster_node); members use bootstrap identity certificates among themselves (Requirement 9.4) |
+| 10 | `iam` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca` | `services/iam` | Identity and access management |
+| 11 | `ec2_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam` | `services/ec2` | EC2 data layer; servers, instances, standing sets and the recovery-mode state |
+| 12 | `metal_data` | locally | `hull`, `khold_storage_bootstrap`, `kms`, `ca`, `iam`, `time_sources` | `services/metal` | Metal registry data layer; tiers, power domains and slots; commits the time floor every 10 minutes (Requirement 10.2) |
+| 13 | `ec2_fleet` | locally | `hull`, `khold_storage_bootstrap`, `ca`, `ec2_data` | `services/ec2` | EC2 fleet layer (the controller, with khold's controller library); starts in recovery mode |
 
 ### Tier 1: storage
 
 | # | Component | Restarts | Needs | Owner | Notes |
 |---|-----------|----------|-------|-------|-------|
-| 1 | `s3_service_vm` | locally | `hull`, `kms`, `ca` | core | **planned.** S3 storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set and its certificate renews through hull's TPM proxy |
+| 1 | `s3_service_vm` | locally | `hull`, `hull_tpm_proxy`, `service_vm_images`, `kms`, `ca` | core | **planned.** **service VM.** S3 storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set and its certificate renews through hull's TPM proxy |
 | 2 | `s3_storage` | locally | `helm`, `kms`, `ca` | `services/s3` | S3 storage nodes; boot LKG and serve the objects they hold, including the boot layer's images |
-| 3 | `khold_service_vm` | locally | `hull`, `helm`, `kms`, `ca`, `ec2_fleet` | core | **planned.** khold storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set, it talks to helm over vsock as a khold storage board does |
+| 3 | `khold_service_vm` | locally | `hull`, `helm`, `service_vm_images`, `kms`, `ca`, `ec2_fleet` | core | **planned.** **service VM.** khold storage node in a service VM on a storage vm_host; hull starts it from the host's LKG set, it talks to helm over vsock as a khold storage board does |
 | 4 | `khold_storage` | locally | `helm`, `kms`, `ca`, `ec2_fleet` | core | **planned.** khold storage nodes for every other volume; boot LKG and serve the data they hold, with membership from the fleet layer |
 
 ### Tier 2: rest of the control plane
@@ -92,6 +94,8 @@ flowchart BT
     helm["helm"]
     time_sources["time_sources (planned)"]
     hull["hull"]
+    service_vm_images["service_vm_images (planned)"]
+    hull_tpm_proxy["hull_tpm_proxy"]
     khold_storage_bootstrap["khold_storage_bootstrap (planned)"]
     hsm["hsm"]
     kms["kms"]
@@ -123,6 +127,8 @@ flowchart BT
     customer_instances["customer_instances"]
   end
   hull --> helm
+  service_vm_images --> helm
+  hull_tpm_proxy --> hull
   khold_storage_bootstrap --> hull
   hsm --> hull
   hsm --> khold_storage_bootstrap
@@ -153,6 +159,8 @@ flowchart BT
   ec2_fleet --> ca
   ec2_fleet --> ec2_data
   s3_service_vm --> hull
+  s3_service_vm --> hull_tpm_proxy
+  s3_service_vm --> service_vm_images
   s3_service_vm --> kms
   s3_service_vm --> ca
   s3_storage --> helm
@@ -160,6 +168,7 @@ flowchart BT
   s3_storage --> ca
   khold_service_vm --> hull
   khold_service_vm --> helm
+  khold_service_vm --> service_vm_images
   khold_service_vm --> kms
   khold_service_vm --> ca
   khold_service_vm --> ec2_fleet

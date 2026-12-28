@@ -33,6 +33,15 @@ annotation when GITHUB_ACTIONS is set):
                        graph's.
   stale-planned        a component is `planned` but its module already
                        declares it.
+  service-vm           a service VM component (`service_vm: true`,
+                       metal-host-lifecycle Requirement 17) does not restart
+                       locally, or does not need `hull` and
+                       `service_vm_images`, the images hull starts it from
+                       (Requirements 1.6 and 4.6); or a tier-0 service VM
+                       has no `opt_in: true` (a tier-0 khold node runs on a
+                       `linux` host unless the operator opts in; tier0-local
+                       already holds it to local-state needs); or `opt_in`
+                       is set where it means nothing.
   rendered-stale       with --check-rendered, the runbook's generated section
                        is not what the graph renders to (Requirement 1.5).
 
@@ -41,6 +50,8 @@ The exit status is 1 if there is any violation, 0 otherwise.
     check_cold_start_graph.py                    check the tree
     check_cold_start_graph.py --check-rendered   also check the runbook
     check_cold_start_graph.py --render           rewrite the runbook section
+    check_cold_start_graph.py --simulate [--dead NAME ...]
+                                                 print a simulated cold start
 """
 
 from __future__ import annotations
@@ -71,7 +82,9 @@ TIER_NAMES = {
 }
 RESTARTS = ("local", "controller")
 COMPONENT_FIELDS = {"tier", "restart", "needs", "module", "repo", "planned",
-                    "description"}
+                    "description", "service_vm", "opt_in"}
+# What every service VM is started from (az-cold-start Requirement 1.6).
+SERVICE_VM_NEEDS = ("hull", "service_vm_images")
 REQUIRED_FIELDS = ("tier", "restart", "needs")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 NUMBER_RE = re.compile(
@@ -101,6 +114,8 @@ class Component:
     repo: str | None = None
     planned: bool = False
     description: str = ""
+    service_vm: bool = False
+    opt_in: bool = False
 
 
 def load_yaml(path: Path) -> tuple[object, dict[str, int]]:
@@ -211,12 +226,14 @@ class Checker:
                     ok = False
                 else:
                     setattr(c, key, body[key])
-        if "planned" in body:
-            if not isinstance(body["planned"], bool):
-                self.report(g, line, "schema", f"`{name}`: planned must be true or false")
-                ok = False
-            else:
-                c.planned = body["planned"]
+        for key in ("planned", "service_vm", "opt_in"):
+            if key in body:
+                if not isinstance(body[key], bool):
+                    self.report(g, line, "schema",
+                                f"`{name}`: {key} must be true or false")
+                    ok = False
+                else:
+                    setattr(c, key, body[key])
         if c.module and c.repo:
             self.report(g, line, "schema",
                         f"`{name}` names both a module and another repository")
@@ -261,6 +278,40 @@ class Checker:
                                 f"`{worse}` does not restart from local state; "
                                 f"the bootstrap tier must need only power and "
                                 f"itself")
+
+    def check_service_vms(self) -> None:
+        """az-cold-start task 19 (Requirement 1.6). hull starts a service
+        VM from the host's signed configuration and its LKG set, so it
+        restarts locally and needs hull and the images, never the
+        controller; and a tier-0 one is accepted only on the operator's
+        word (the tier-0 khold node runs on a `linux` host by default).
+        That everything a tier-0 one needs restarts from local state is
+        the tier0-local rule's, which holds for any tier-0 component."""
+        g = self.graph_path
+        for c in self.components.values():
+            if not c.service_vm:
+                if c.opt_in:
+                    self.report(g, c.line, "service-vm",
+                                f"`{c.name}`: opt_in is for a tier-0 service VM")
+                continue
+            if c.restart != "local":
+                self.report(g, c.line, "service-vm",
+                            f"`{c.name}` is a service VM, which hull starts with "
+                            f"no controller: restart must be `local`")
+            for n in SERVICE_VM_NEEDS:
+                if n not in c.needs:
+                    self.report(g, c.line, "service-vm",
+                                f"`{c.name}` is a service VM, so it needs `{n}`")
+            if c.tier != 0:
+                if c.opt_in:
+                    self.report(g, c.line, "service-vm",
+                                f"`{c.name}`: opt_in is for a tier-0 service VM")
+                continue
+            if not c.opt_in:
+                self.report(g, c.line, "service-vm",
+                            f"`{c.name}` is a tier-0 service VM without `opt_in: "
+                            f"true`; tier-0 storage runs on a linux host unless "
+                            f"the operator opts in")
 
     def check_cycles(self) -> None:
         # Iterative depth-first search; reports each cycle once, at the
@@ -399,6 +450,7 @@ class Checker:
     def run(self) -> list[Violation]:
         if self.load_graph():
             self.check_edges()
+            self.check_service_vms()
             self.check_cycles()
             self.check_modules()
         return sorted(set(self.violations))
@@ -427,6 +479,72 @@ def start_order(components: dict[str, Component]) -> list[Component]:
                   key=lambda c: (c.tier, depth_of(c.name, frozenset()), c.name))
 
 
+# What Requirement 5.2's power-on policy gives each tier: the moment its
+# hosts start, in seconds after power returns.
+TIER_DELAY_S = {0: 0, 1: 60, 2: 180, 3: 300}
+# How long a component takes to serve once it starts and its needs serve.
+START_S = 10
+# Requirement 6.5: a component waiting on a dependency retries with
+# exponential backoff from 1 s, capped at 30 s (jitter left out).
+RETRY_FIRST_S = 1
+RETRY_CAP_S = 30
+
+
+def next_retry(waited: int) -> int:
+    """The first retry at or after `waited` seconds of waiting."""
+    at, step = 0, RETRY_FIRST_S
+    while at < waited:
+        at += step
+        step = min(step * 2, RETRY_CAP_S)
+    return at
+
+
+def simulate(components: dict[str, Component],
+             dead: frozenset[str] = frozenset()) -> dict[str, int | None]:
+    """A cold start of the graph: every component starts at its tier's
+    power-on delay and serves `START_S` after its first retry that finds
+    every need serving. Nothing waits on a tier being healthy
+    (Requirement 5.4), only on what it needs. `dead` components never
+    serve, nor does anything that needs one, directly or not. Returns the
+    second each component serves, or None. Assumes no cycle."""
+    out: dict[str, int | None] = {}
+
+    def serves(name: str) -> int | None:
+        if name in out:
+            return out[name]
+        c = components[name]
+        if name in dead:
+            out[name] = None
+            return None
+        start = TIER_DELAY_S[c.tier]
+        ready = start
+        for n in c.needs:
+            if n not in components:
+                continue
+            t = serves(n)
+            if t is None:
+                out[name] = None
+                return None
+            ready = max(ready, t)
+        out[name] = start + next_retry(ready - start) + START_S
+        return out[name]
+
+    for name in sorted(components):
+        serves(name)
+    return out
+
+
+def render_simulation(components: dict[str, Component],
+                      times: dict[str, int | None]) -> str:
+    rows = sorted(components.values(),
+                  key=lambda c: (times[c.name] is None, times[c.name] or 0, c.name))
+    lines = ["| Serves at | Component | Tier |", "|---|---|---|"]
+    for c in rows:
+        t = times[c.name]
+        lines.append(f"| {'never' if t is None else f'{t} s'} | `{c.name}` | {c.tier} |")
+    return "\n".join(lines) + "\n"
+
+
 def render(components: dict[str, Component]) -> str:
     order = start_order(components)
     lines = [
@@ -448,6 +566,9 @@ def render(components: dict[str, Component]) -> str:
             owner = (f"`services/{c.module}`" if c.module else
                      c.repo if c.repo else "core")
             notes = c.description.replace("|", "\\|")
+            if c.service_vm:
+                notes = ("**service VM, operator opt-in.** " if c.opt_in
+                         else "**service VM.** ") + notes
             if c.planned:
                 notes = "**planned.** " + notes
             restart = "locally" if c.restart == "local" else "by the controller"
@@ -496,11 +617,25 @@ def main(argv: list[str] | None = None) -> int:
                       help="also fail if the runbook's generated section is stale")
     mode.add_argument("--render", action="store_true",
                       help="rewrite the runbook's generated section")
+    mode.add_argument("--simulate", action="store_true",
+                      help="print when each component serves in a simulated cold start")
+    ap.add_argument("--dead", action="append", default=[],
+                    help="with --simulate, a component that never comes back")
     args = ap.parse_args(argv)
 
     checker = Checker(args.root, args.graph)
     violations = checker.run()
     runbook = checker.root / args.runbook
+    if args.simulate and not violations:
+        unknown = sorted(set(args.dead) - set(checker.components))
+        if unknown:
+            print("check_cold_start_graph: no component " + ", ".join(unknown),
+                  file=sys.stderr)
+            return 2
+        print(render_simulation(checker.components,
+                                simulate(checker.components, frozenset(args.dead))),
+              end="")
+        return 0
     if not violations and (args.render or args.check_rendered):
         if not runbook.is_file():
             violations.append(Violation(checker.rel(runbook), 1, "rendered-stale",
