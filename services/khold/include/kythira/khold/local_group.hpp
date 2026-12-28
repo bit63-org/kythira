@@ -47,6 +47,11 @@
 //     stop waiting for it, a slow leader hands leadership to the other
 //     data member, and each verdict is reported as `fail_slow`.
 //
+//   - snapshot cuts (task 27d; design "The cut"): between a prepare and
+//     its commit, abort or timeout, the leader holds every `ok` answer
+//     (writes and reads) instead of giving it, while its `cut` marker
+//     commits; see prepare_cut().
+//
 // Threading: every member function runs on the owner's driving thread.
 // Raft futures complete on other threads; their callbacks hand their work
 // to `Post`, which must queue it for that thread and must stay callable
@@ -143,6 +148,21 @@ using Post = std::function<void(std::function<void()>)>;
 // What a member reports about its group (antikythera's `group_fault`
 // report; task 13's node sends it to helm, which fills `slot`).
 using FaultReport = std::function<void(proto::GroupFault)>;
+
+// How a leader answers the cut ops (prepare_cut, commit_cut, abort_cut).
+enum class CutStatus : std::uint8_t {
+    ok,
+    not_leader,  // not the leader, or no longer in the prepare's term
+    busy,        // another cut is being prepared
+    failed,      // the marker did not commit, the hold timed out, or the
+                 // cut was given up: the controller aborts and retries
+};
+struct CutAnswer {
+    CutStatus status{CutStatus::failed};
+    std::uint64_t term{0};
+    std::uint64_t index{0};  // the marker's log index (prepare, ok)
+};
+using CutDone = std::function<void(CutAnswer)>;
 
 struct RaftLocalGroupOptions {
     // How long a proposal or a leadership check may take before the part
@@ -344,8 +364,8 @@ public:
         _node.submit_command(encode_command(c), _options.attempt_timeout)
             .thenValue([post = _post, self = this->weak_from_this(), done, term](auto&&) {
                 post([self, done, term] {
-                    if (self.lock()) {
-                        done(PartResult{proto::HoldV2Status::ok, term, {}, {}});
+                    if (auto s = self.lock()) {
+                        s->give(done, PartResult{proto::HoldV2Status::ok, term, {}, {}});
                     }
                 });
             })
@@ -363,6 +383,7 @@ public:
 
     auto tick() -> void override {
         check_store();
+        check_cut_hold();
         // Waiting reads first: an apply may have released them.
         auto waiting = std::move(_waiting);
         _waiting.clear();
@@ -374,6 +395,114 @@ public:
             lead();
             drive_membership();
         }
+    }
+
+    // ── snapshot cuts (task 27d) ────────────────────────────────────────────
+    //
+    // prepare_cut: this leader stops giving `ok` answers (it still
+    // proposes, commits and applies), proposes the `cut` marker, and
+    // answers `ok` with the marker's index once it has committed and
+    // applied. The hold lasts until commit_cut or abort_cut, or until
+    // `timeout`, when the leader releases by itself and gives the cut up
+    // (a `cut_done(failed)`, and commit_cut answers `failed` from then
+    // on): a commit arriving after answers went out could no longer
+    // promise that nothing acknowledged after a marker depends on
+    // something before another group's. Losing leadership turns the held
+    // answers into `io_suspended` (the initiator resends; those writes
+    // are committed or not, never acknowledged early) and ends the hold;
+    // commit_cut then answers `not_leader`, and the controller aborts.
+    // A prepare for the cut being prepared waits with it; for a cut this
+    // group already has or gave up, `failed`.
+    auto prepare_cut(std::uint64_t cut_id, CutCommandKind kind, std::chrono::milliseconds timeout,
+                     CutDone done) -> void {
+        const auto term = _node.get_current_term();
+        if (!_node.is_leader() || _group->is_witness() || _store_failed || _group->failed()) {
+            done({CutStatus::not_leader, term, 0});
+            return;
+        }
+        if (_hold) {
+            if (_hold->cut_id != cut_id || _hold->term != term) {
+                done({CutStatus::busy, term, 0});
+            } else if (_hold->marked) {
+                done({CutStatus::ok, term, _hold->index});
+            } else {
+                _hold->waiting.push_back(std::move(done));
+            }
+            return;
+        }
+        if (cut_id == 0 || _given_up.contains(cut_id) || _committed.contains(cut_id) ||
+            _group->open_cuts().contains(cut_id)) {
+            done({CutStatus::failed, term, 0});
+            return;
+        }
+        _hold = CutHold{};
+        _hold->cut_id = cut_id;
+        _hold->term = term;
+        _hold->deadline = clock::now() + timeout;
+        _hold->waiting.push_back(std::move(done));
+        _node
+            .submit_command(encode_command(cut_command({cut_id, kind})),
+                            std::min(timeout, _options.attempt_timeout))
+            .thenValue([post = _post, self = this->weak_from_this(), cut_id, term](auto&&) {
+                post([self, cut_id, term] {
+                    if (auto s = self.lock()) {
+                        s->on_marker(cut_id, term, true);
+                    }
+                });
+            })
+            .thenError([post = _post, self = this->weak_from_this(), cut_id,
+                        term](const std::exception_ptr&) {
+                post([self, cut_id, term] {
+                    if (auto s = self.lock()) {
+                        s->on_marker(cut_id, term, false);
+                    }
+                });
+            })
+            .detach();
+    }
+
+    // Releases the held answers of a prepared cut: `ok` only if this
+    // leader still holds it in the prepare's term.
+    auto commit_cut(std::uint64_t cut_id) -> CutAnswer {
+        const auto term = _node.get_current_term();
+        if (!_node.is_leader() || _group->is_witness()) {
+            return {CutStatus::not_leader, term, 0};
+        }
+        if (_committed.contains(cut_id)) {
+            return {CutStatus::ok, term, 0};  // sent again
+        }
+        if (!_hold || _hold->cut_id != cut_id) {
+            return {CutStatus::failed, term, 0};
+        }
+        if (!_hold->marked || !still_leading(_hold->term)) {
+            return {CutStatus::failed, term, 0};
+        }
+        _committed.insert(cut_id);
+        release(false);
+        return {CutStatus::ok, term, 0};
+    }
+
+    // Gives a cut up: releases a hold on it and, on the leader, ends it
+    // with `cut_done(failed)` if its marker is in the log.
+    auto abort_cut(std::uint64_t cut_id) -> CutAnswer {
+        const auto term = _node.get_current_term();
+        if (_hold && _hold->cut_id == cut_id) {
+            for (auto& w : std::exchange(_hold->waiting, {})) {
+                w({CutStatus::failed, term, 0});
+            }
+            release(false);
+        }
+        _committed.erase(cut_id);
+        give_up(cut_id);
+        if (!_node.is_leader() || _group->is_witness()) {
+            return {CutStatus::not_leader, term, 0};
+        }
+        return {CutStatus::ok, term, 0};
+    }
+
+    // Whether this leader holds answers for a cut now.
+    [[nodiscard]] auto holding_cut() const -> std::optional<std::uint64_t> {
+        return _hold ? std::optional{_hold->cut_id} : std::nullopt;
     }
 
     // The members fail-slow detection holds lagging now (on a leader).
@@ -500,7 +629,111 @@ private:
             answer(proto::HoldV2Status::not_leader);
             return;
         }
-        r.done(std::move(out));
+        give(r.done, std::move(out));
+    }
+
+    // A part's answer: held while a cut holds `ok` answers.
+    auto give(const PartDone& done, PartResult r) -> void {
+        if (_hold && r.status == proto::HoldV2Status::ok) {
+            _hold->held.emplace_back(done, std::move(r));
+            return;
+        }
+        done(std::move(r));
+    }
+
+    // Ends the hold, giving every held answer (as io_suspended when
+    // `suspend`: the leader lost the term they were given in).
+    auto release(bool suspend) -> void {
+        if (!_hold) {
+            return;
+        }
+        auto hold = std::move(*_hold);
+        _hold.reset();
+        for (auto& w : hold.waiting) {
+            w({suspend ? CutStatus::not_leader : CutStatus::failed, _node.get_current_term(), 0});
+        }
+        for (auto& [done, r] : hold.held) {
+            if (suspend) {
+                r = PartResult{proto::HoldV2Status::io_suspended, r.term, {}, {}};
+            }
+            done(std::move(r));
+        }
+    }
+
+    // The marker's proposal settled.
+    auto on_marker(std::uint64_t cut_id, std::uint64_t term, bool committed) -> void {
+        if (!_hold || _hold->cut_id != cut_id || _hold->term != term) {
+            // Released meanwhile (timeout, abort, a lost term): the marker
+            // that committed anyway is ended.
+            if (committed) {
+                give_up(cut_id);
+            }
+            return;
+        }
+        const auto open = _group->open_cuts();
+        const auto it = open.find(cut_id);
+        if (!committed || it == open.end() || !still_leading(term)) {
+            release(!still_leading(term));
+            give_up(cut_id);
+            return;
+        }
+        _hold->marked = true;
+        _hold->index = it->second.index;
+        for (auto& w : std::exchange(_hold->waiting, {})) {
+            w({CutStatus::ok, term, _hold->index});
+        }
+    }
+
+    // Timeouts and lost terms (each tick).
+    auto check_cut_hold() -> void {
+        // Bookkeeping for cuts the group has ended goes with them.
+        const auto open = _group->open_cuts();
+        std::erase_if(_committed, [&](std::uint64_t id) { return !open.contains(id); });
+        std::erase_if(_given_up, [&](std::uint64_t id) {
+            return !open.contains(id) && !(_hold && _hold->cut_id == id) && !_ending.contains(id);
+        });
+        if (!_hold) {
+            return;
+        }
+        if (!still_leading(_hold->term)) {
+            release(true);
+            return;
+        }
+        if (clock::now() >= _hold->deadline) {
+            const auto id = _hold->cut_id;
+            release(false);
+            give_up(id);
+        }
+    }
+
+    // Refuses later commits of `cut_id` and, on the leader, proposes its
+    // `cut_done(failed)` once its marker is in the group.
+    auto give_up(std::uint64_t cut_id) -> void {
+        _given_up.insert(cut_id);
+        if (!_node.is_leader() || _group->is_witness() || !_group->open_cuts().contains(cut_id) ||
+            _ending.contains(cut_id)) {
+            return;
+        }
+        _ending.insert(cut_id);
+        _node
+            .submit_command(encode_command(cut_done_command({cut_id, CutOutcome::failed, {}})),
+                            _options.attempt_timeout)
+            .thenValue([post = _post, self = this->weak_from_this(), cut_id](auto&&) {
+                post([self, cut_id] {
+                    if (auto s = self.lock()) {
+                        s->_ending.erase(cut_id);
+                    }
+                });
+            })
+            .thenError(
+                [post = _post, self = this->weak_from_this(), cut_id](const std::exception_ptr&) {
+                    post([self, cut_id] {
+                        if (auto s = self.lock()) {
+                            s->_ending.erase(cut_id);  // the controller's abort retries
+                        }
+                    });
+                })
+            .detach();
     }
 
     auto report(proto::GroupFaultKind kind, std::uint64_t suspect) -> void {
@@ -918,6 +1151,22 @@ private:
     clock::time_point _next_membership{};
     std::map<std::uint64_t, bool> _member_clean;
     std::map<std::uint64_t, clock::time_point> _corrupt_since;  // blocks no copy of reads clean
+    // Snapshot cuts: the hold of the cut being prepared, cuts committed
+    // or given up here (while the group has them open), and cut_done
+    // proposals in flight.
+    struct CutHold {
+        std::uint64_t cut_id{0};
+        std::uint64_t term{0};
+        clock::time_point deadline{};
+        bool marked{false};
+        std::uint64_t index{0};
+        std::vector<CutDone> waiting;
+        std::vector<std::pair<PartDone, PartResult>> held;
+    };
+    std::optional<CutHold> _hold;
+    std::set<std::uint64_t> _committed;
+    std::set<std::uint64_t> _given_up;
+    std::set<std::uint64_t> _ending;
 };
 
 }  // namespace kythira::khold

@@ -819,3 +819,150 @@ BOOST_AUTO_TEST_CASE(a_version_1_initiator_is_served_by_translation) {
     BOOST_TEST(
         (proto::decode_hold_frame(call(far))->header.status == proto::HoldStatus::bad_request));
 }
+
+namespace {
+
+auto snapshot_op(std::uint64_t server, std::uint64_t op_id, proto::VolumeOpArgs args)
+    -> proto::VolumeOp {
+    return proto::VolumeOp{.key_id = 1,
+                           .server_id = server,
+                           .volume_id = khold_test::volume_id,
+                           .epoch = 1,
+                           .op_id = op_id,
+                           .args = std::move(args),
+                           .signature = {}};
+}
+
+// The outcomes reported for `op_id`, in order.
+auto outcomes(Cluster& c, std::uint64_t op_id) -> std::vector<proto::OpOutcome> {
+    const std::lock_guard lock{c.mu};
+    std::vector<proto::OpOutcome> out;
+    for (const auto& r : c.reports) {
+        if (const auto* o = std::get_if<proto::OpOutcome>(&r); o != nullptr && o->op_id == op_id) {
+            out.push_back(*o);
+        }
+    }
+    return out;
+}
+
+auto outcome(Cluster& c, std::uint64_t op_id) -> std::optional<proto::OpOutcome> {
+    std::optional<proto::OpOutcome> got;
+    krg::wait_until([&] {
+        const auto all = outcomes(c, op_id);
+        if (!all.empty()) {
+            got = all.front();
+        }
+        return got.has_value();
+    });
+    return got;
+}
+
+// A write part served on `id` whose answer arrives later.
+auto start_write(Cluster& c, std::uint64_t id, std::uint64_t lba, std::byte fill)
+    -> std::shared_ptr<std::promise<kh::PartResult>> {
+    auto p = std::make_shared<std::promise<kh::PartResult>>();
+    c.servers[id]->post([&c, id, lba, fill, p] {
+        auto l = c.servers[id]->local(group);
+        kh::Part part;
+        part.header.opcode = proto::HoldV2Opcode::write;
+        part.header.volume_id = khold_test::volume_id;
+        part.header.epoch = 1;
+        part.header.attachment_id = khold_test::attachment_id;
+        part.header.generation = khold_test::generation;
+        part.header.group_id = group;
+        part.header.lba = lba;
+        part.header.blocks = 1;
+        part.data.assign(bs, fill);
+        part.crcs = kh::block_crcs(part.data, bs);
+        l->serve(std::move(part), [p](kh::PartResult r) { p->set_value(std::move(r)); });
+    });
+    return p;
+}
+
+}  // namespace
+
+// Task 27d: snapshot_prepare holds the leader's answers while its marker
+// commits; commit releases them, abort and a timeout end the cut.
+BOOST_AUTO_TEST_CASE(snapshot_ops_cut_the_group_and_hold_answers_until_commit) {
+    Cluster c;
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.start(id);
+    }
+    const auto l = base_layout(1);
+    for (std::uint64_t id = 1; id <= 3; ++id) {
+        c.send_layout(id, l);
+    }
+    BOOST_REQUIRE(krg::wait_until([&] { return c.leader().has_value(); }));
+    BOOST_REQUIRE(c.write_ok(3, std::byte{0x11}, 1));
+    const auto leader = *c.leader();
+    const auto follower = leader == 1 ? 2U : 1U;
+    const auto open = [&](std::uint64_t id) {
+        return c.on(id, [&] { return c.servers[id]->local(group)->group()->open_cuts(); });
+    };
+
+    // A server that leads none of the volume's groups, and one that does
+    // not host the volume at all.
+    c.servers[follower]->accept_volume_op(
+        snapshot_op(follower, 1, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 2000}));
+    const auto stale = outcome(c, 1);
+    BOOST_REQUIRE(stale.has_value());
+    BOOST_TEST((stale->status == proto::OpStatus::stale_epoch));
+    auto other = snapshot_op(leader, 2, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 2000});
+    other.volume_id = khold_test::volume_id + 1;
+    c.servers[leader]->accept_volume_op(other);
+    const auto unknown = outcome(c, 2);
+    BOOST_REQUIRE(unknown.has_value());
+    BOOST_TEST((unknown->status == proto::OpStatus::unknown_volume));
+
+    // Prepare: the marker commits, then a write gets no answer.
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 3, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 3000}));
+    const auto prepared = outcome(c, 3);
+    BOOST_REQUIRE(prepared.has_value());
+    BOOST_TEST((prepared->status == proto::OpStatus::ok));
+    BOOST_TEST(prepared->detail == 1U);
+    BOOST_TEST(open(leader).contains(7));
+    BOOST_REQUIRE(krg::wait_until([&] { return open(follower).contains(7); }));
+    BOOST_TEST(
+        c.on(follower, [&] { return c.servers[follower]->local(group)->group()->holds_cut(7); }));
+    auto held = start_write(c, leader, 4, std::byte{0x22});
+    auto answer = held->get_future();
+    BOOST_TEST((answer.wait_for(300ms) == std::future_status::timeout));
+
+    // Commit releases it; a resent op gets its outcome again.
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 4, proto::SnapshotCommit{.cut_id = 7, .uploader = leader}));
+    const auto committed = outcome(c, 4);
+    BOOST_REQUIRE(committed.has_value());
+    BOOST_TEST((committed->status == proto::OpStatus::ok));
+    BOOST_REQUIRE((answer.wait_for(5s) == std::future_status::ready));
+    BOOST_TEST((answer.get().status == proto::HoldV2Status::ok));
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 3, proto::SnapshotPrepare{.cut_id = 7, .timeout_ms = 3000}));
+    BOOST_REQUIRE(krg::wait_until([&] { return outcomes(c, 3).size() == 2; }));
+
+    // Abort ends the cut on every member.
+    c.servers[leader]->accept_volume_op(snapshot_op(leader, 5, proto::SnapshotAbort{.cut_id = 7}));
+    const auto aborted = outcome(c, 5);
+    BOOST_REQUIRE(aborted.has_value());
+    BOOST_TEST((aborted->status == proto::OpStatus::ok));
+    BOOST_REQUIRE(krg::wait_until([&] { return open(leader).empty() && open(follower).empty(); }));
+
+    // A hold that times out releases by itself, gives the cut up, and
+    // refuses the late commit.
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 6, proto::SnapshotPrepare{.cut_id = 8, .timeout_ms = 400}));
+    const auto second = outcome(c, 6);
+    BOOST_REQUIRE(second.has_value());
+    BOOST_TEST((second->status == proto::OpStatus::ok));
+    auto late = start_write(c, leader, 5, std::byte{0x33})->get_future();
+    BOOST_REQUIRE((late.wait_for(5s) == std::future_status::ready));
+    BOOST_TEST((late.get().status == proto::HoldV2Status::ok));
+    c.servers[leader]->accept_volume_op(
+        snapshot_op(leader, 7, proto::SnapshotCommit{.cut_id = 8, .uploader = leader}));
+    const auto refused = outcome(c, 7);
+    BOOST_REQUIRE(refused.has_value());
+    BOOST_TEST((refused->status != proto::OpStatus::ok));
+    BOOST_REQUIRE(krg::wait_until([&] { return open(leader).empty() && open(follower).empty(); }));
+    BOOST_REQUIRE(c.reads(4, std::byte{0x22}, 1));
+}
