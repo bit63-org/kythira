@@ -375,9 +375,23 @@ std::string node_logs() {
 /// copy (`KYTHIRA.CATALOG STATUS`), the members it lists, and its whole
 /// log's member and migration lines (the tail in node_logs() is too short
 /// to reach back to the kill). A gateway that cannot read the catalog
-/// lists no member and claims none.
+/// lists no member and claims none. kd-1 comes first: it holds a replica,
+/// so its answers are the catalog's own, and a gateway listing another
+/// record (with a large cache-age-ms) serves a stale copy. Run 52318590598
+/// had both gateways up list the killed holder's record and catalog
+/// version for five minutes while another gateway finished the export,
+/// with nothing to say which side was wrong.
 std::string gateway_report(const std::set<int>& down) {
     std::ostringstream out;
+    out << "── kd-1 (catalog replica) ──\n";
+    for (const auto& c : std::vector<std::vector<std::string>>{{"KYTHIRA.CATALOG", "STATUS"},
+                                                               {"KYTHIRA.CLUSTER", "MEMBERS"}}) {
+        try {
+            out << kythira_call(0, c) << "\n";
+        } catch (const std::exception& e) {
+            out << c.front() << ": " << e.what() << "\n";
+        }
+    }
     for (int i = 1; i <= k_kythira; ++i) {
         if (down.contains(i)) {
             continue;
