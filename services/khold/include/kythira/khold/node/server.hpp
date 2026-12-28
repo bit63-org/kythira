@@ -44,6 +44,13 @@
 //     of every hosted group every `status_interval`, and the drives'
 //     capacity (allocated, reserved, replicas) as often.
 //   - Scrub: one ScrubScheduler per drive, paced by this node (task 12).
+//   - Snapshot ops (task 27d): a verified VolumeOp (accept_volume_op)
+//     goes to every hosted group of its volume this server leads
+//     (snapshot_prepare, commit, abort; RaftLocalGroup::prepare_cut), and
+//     one `op_outcome` per op reports how they answered: `ok` only if all
+//     did, `detail` the number of groups covered (prepare: so the
+//     controller can tell whether every group's leader was reached). An
+//     op is executed at most once; a resent op gets its outcome again.
 //
 // Threading: one driving thread owns the groups, the gateway and every
 // table here. Everything else (peer requests, gateway sessions, layouts)
@@ -66,6 +73,7 @@
 #include <kythira/khold/stripe_group.hpp>
 
 #include <proto/report.hpp>
+#include <proto/volume_op.hpp>
 #include <proto/volume_layout.hpp>
 
 #include <raft/append_sink.hpp>
@@ -284,6 +292,12 @@ public:
         });
     }
 
+    // A VolumeOp addressed to this server whose signature the caller
+    // verified (the daemon's op inbox, as for layouts).
+    auto accept_volume_op(proto::VolumeOp op) -> void {
+        post([this, op = std::move(op)]() mutable { on_volume_op(std::move(op)); });
+    }
+
     // A request from peer server `from` (TLS identity checked by the
     // transport); `done` gets the answer bytes, on the driving thread.
     auto peer_request(std::uint64_t from, std::vector<std::byte> bytes,
@@ -443,6 +457,13 @@ private:
         bool founder{false};
     };
 
+    // An op's outcome while its groups answer, and after (resends).
+    struct OpRecord {
+        proto::OpOutcome outcome;
+        std::size_t outstanding{0};
+        bool done{false};
+    };
+
     // ── the driving loop ────────────────────────────────────────────────────
 
     auto run() -> void {
@@ -560,6 +581,138 @@ private:
     }
 
     // ── layouts ─────────────────────────────────────────────────────────────
+
+    // ── snapshot ops ────────────────────────────────────────────────────────
+
+    static constexpr std::size_t max_op_records = 256;
+
+    [[nodiscard]] static auto op_status(CutStatus s) -> proto::OpStatus {
+        switch (s) {
+            case CutStatus::ok:
+                return proto::OpStatus::ok;
+            case CutStatus::not_leader:
+                return proto::OpStatus::stale_epoch;
+            case CutStatus::busy:
+                return proto::OpStatus::unsupported;
+            case CutStatus::failed:
+                return proto::OpStatus::timed_out;
+        }
+        return proto::OpStatus::io_error;
+    }
+
+    auto send_outcome(const proto::OpOutcome& o) -> void {
+        if (_o.report) {
+            _o.report(proto::ReportBody{o});
+        }
+    }
+
+    // One group's answer to op `op_id`: the first refusal decides.
+    auto op_answered(std::uint64_t op_id, CutStatus s) -> void {
+        const auto it = _ops.find(op_id);
+        if (it == _ops.end() || it->second.done) {
+            return;
+        }
+        auto& rec = it->second;
+        if (s != CutStatus::ok && rec.outcome.status == proto::OpStatus::ok) {
+            rec.outcome.status = op_status(s);
+        }
+        if (--rec.outstanding == 0) {
+            rec.done = true;
+            send_outcome(rec.outcome);
+        }
+    }
+
+    auto on_volume_op(proto::VolumeOp op) -> void {
+        if (op.server_id != _o.server_id) {
+            return;
+        }
+        if (const auto it = _ops.find(op.op_id); it != _ops.end()) {
+            if (it->second.done) {
+                send_outcome(it->second.outcome);  // the controller resends freely
+            }
+            return;
+        }
+        const auto kind = proto::volume_op_kind(op.args);
+        proto::OpOutcome out{.volume_id = op.volume_id,
+                             .op_id = op.op_id,
+                             .epoch = op.epoch,
+                             .detail = 0,
+                             .kind = kind,
+                             .status = proto::OpStatus::ok,
+                             .slot = 0};
+        std::vector<std::shared_ptr<RaftLocalGroup<node_type>>> led;
+        bool known = false;
+        bool stale = false;
+        for (auto& [id, h] : _hosted) {
+            if (h.volume != op.volume_id) {
+                continue;
+            }
+            known = true;
+            stale = stale || h.group->layout_epoch() > op.epoch;
+            if (h.local->leadership().leading) {
+                led.push_back(h.local);
+            }
+        }
+        const auto finish = [&](proto::OpStatus st) {
+            out.status = st;
+            remember(op.op_id, OpRecord{out, 0, true});
+            send_outcome(out);
+        };
+        if (!known) {
+            finish(proto::OpStatus::unknown_volume);
+            return;
+        }
+        if (stale) {
+            finish(proto::OpStatus::stale_epoch);  // the volume moved on
+            return;
+        }
+        if (kind != proto::VolumeOpKind::snapshot_prepare &&
+            kind != proto::VolumeOpKind::snapshot_commit &&
+            kind != proto::VolumeOpKind::snapshot_abort) {
+            finish(proto::OpStatus::unsupported);  // upload and clone: tasks 27e, 28
+            return;
+        }
+        if (led.empty()) {
+            finish(proto::OpStatus::stale_epoch);  // leads none of them now
+            return;
+        }
+        out.detail = led.size();
+        if (const auto* p = std::get_if<proto::SnapshotPrepare>(&op.args)) {
+            remember(op.op_id, OpRecord{out, led.size(), false});
+            const auto timeout = std::chrono::milliseconds{p->timeout_ms};
+            for (const auto& l : led) {
+                l->prepare_cut(
+                    p->cut_id, CutCommandKind::snapshot, timeout,
+                    [this, op_id = op.op_id](CutAnswer a) { op_answered(op_id, a.status); });
+            }
+            return;
+        }
+        auto status = proto::OpStatus::ok;
+        for (const auto& l : led) {
+            const auto a = std::holds_alternative<proto::SnapshotCommit>(op.args)
+                               ? l->commit_cut(std::get<proto::SnapshotCommit>(op.args).cut_id)
+                               : l->abort_cut(std::get<proto::SnapshotAbort>(op.args).cut_id);
+            if (a.status != CutStatus::ok && status == proto::OpStatus::ok) {
+                status = op_status(a.status);
+            }
+        }
+        finish(status);
+    }
+
+    auto remember(std::uint64_t op_id, OpRecord rec) -> void {
+        _ops[op_id] = std::move(rec);
+        _op_order.push_back(op_id);
+        while (_op_order.size() > max_op_records) {
+            const auto old = _op_order.front();
+            _op_order.pop_front();
+            if (auto it = _ops.find(old); it != _ops.end() && it->second.done) {
+                _ops.erase(it);
+            } else {
+                _op_order.push_back(old);  // still answering: keep it
+                break;
+            }
+        }
+    }
 
     [[nodiscard]] auto self_in(const proto::StripeGroup& g) const -> const proto::LayoutMember* {
         const auto it = std::ranges::find(g.members, _o.server_id, &proto::LayoutMember::server_id);
@@ -1394,6 +1547,9 @@ private:
     std::map<std::uint8_t, ScrubScheduler> _scrub;
     clock::time_point _next_suspect{};
     clock::time_point _next_status{};
+    // Snapshot ops by op_id, the oldest first in _op_order.
+    std::map<std::uint64_t, OpRecord> _ops;
+    std::deque<std::uint64_t> _op_order;
 
     // Handed to the host's factories during create_group().
     std::optional<std::pair<log_engine, std::shared_ptr<sink_type>>> _opening;
