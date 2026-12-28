@@ -231,6 +231,26 @@ public:
         return _cache ? _cache->_version : 0;
     }
 
+    /// How long ago a replica last confirmed this node's cached copy (sent
+    /// it, or said it has nothing newer), and the leader the last answer
+    /// named; nullopt for a node that holds a replica or has nothing
+    /// cached. A copy that stays old while reads go on means no replica
+    /// answers this node: it then serves that copy, so `KYTHIRA.CATALOG
+    /// STATUS` shows the age to tell a stale copy from a quiet catalog.
+    [[nodiscard]] auto cache_age()
+        -> std::optional<std::pair<std::chrono::milliseconds, std::string>> {
+        if (holds_replica()) {
+            return std::nullopt;
+        }
+        const std::scoped_lock lock(_mu);
+        if (!_cache) {
+            return std::nullopt;
+        }
+        return std::pair{std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - _fetched),
+                         _leader};
+    }
+
     /// Whether the last refresh showed that the cluster has no catalog:
     /// this node holds no replica and has none cached, every data node
     /// answered that it holds none (true at once with no data nodes), and

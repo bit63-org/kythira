@@ -564,6 +564,9 @@ BOOST_AUTO_TEST_CASE(the_upgrade_founds_it_and_every_node_sees_a_write_before_it
     const auto st = four->call({"KYTHIRA.CATALOG", "STATUS"});
     BOOST_TEST(st.find("replica:no") != std::string::npos, st);
     BOOST_TEST(st.find("version:6") != std::string::npos, st);
+    // Node 4's copy is a cached one: STATUS says how fresh it is.
+    BOOST_TEST(st.find("cache-age-ms:") != std::string::npos, st);
+    BOOST_TEST(st.find("cache-leader:") != std::string::npos, st);
 }
 
 BOOST_AUTO_TEST_CASE(a_new_leader_takes_writes_after_the_old_one_is_cut_off,
