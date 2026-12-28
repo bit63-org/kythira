@@ -57,6 +57,26 @@ components:
       controller link
     needs: [helm]
 
+  service_vm_images:
+    tier: 0
+    restart: local
+    repo: antikythera
+    planned: true
+    description: >-
+      The signed service VM images in a storage host's last-known-good set
+      (az-cold-start Requirement 4.6), so hull can start its khold and S3
+      VMs with no boot server and no controller
+    needs: [helm]
+
+  hull_tpm_proxy:
+    tier: 0
+    restart: local
+    repo: antikythera
+    description: >-
+      hull's filtering proxy that gives a service VM the host TPM (host EK,
+      no extend or reset), which the VM's certificate renewal quotes through
+    needs: [hull]
+
   time_sources:
     tier: 0
     restart: local
@@ -156,8 +176,9 @@ components:
 
   # Service VMs on storage vm_hosts (metal-host-lifecycle Requirement 17.10):
   # the same storage nodes in a VM hull starts from the host's LKG set, with
-  # the tier of their service. az-cold-start task 19 adds the check rules
-  # for a tier-0 service VM.
+  # the tier of their service. `service_vm: true` holds them to the
+  # service-vm rule (az-cold-start Requirement 1.6): restart locally, need
+  # hull and service_vm_images, and at tier 0 only with `opt_in: true`.
   khold_service_vm:
     tier: 1
     restart: local
@@ -166,7 +187,8 @@ components:
       khold storage node in a service VM on a storage vm_host; hull starts
       it from the host's LKG set, it talks to helm over vsock as a khold
       storage board does
-    needs: [hull, helm, kms, ca, ec2_fleet]
+    service_vm: true
+    needs: [hull, helm, service_vm_images, kms, ca, ec2_fleet]
 
   s3_service_vm:
     tier: 1
@@ -176,7 +198,8 @@ components:
       S3 storage node in a service VM on a storage vm_host; hull starts it
       from the host's LKG set and its certificate renews through hull's
       TPM proxy
-    needs: [hull, kms, ca]
+    service_vm: true
+    needs: [hull, hull_tpm_proxy, service_vm_images, kms, ca]
 
   # ---- tier 2: the rest of the control plane -------------------------------
 

@@ -390,6 +390,180 @@ class Rendering(Base):
                 self.assertLess(order.index(n), order.index(c.name), (n, c.name))
 
 
+# hull, its images and a TPM proxy, for the service VM cases.
+HULL = """\
+  hull:
+    tier: 0
+    restart: local
+    needs: [power_box]
+  service_vm_images:
+    tier: 0
+    restart: local
+    needs: [power_box]
+  remote_thing:
+    tier: 0
+    restart: controller
+    needs: []
+"""
+
+
+class ServiceVms(Base):
+    def graph(self, vm: str) -> str:
+        return with_component(GOOD + HULL, vm)
+
+    def violations(self, vm: str) -> list[ccg.Violation]:
+        return self.tree(graph=self.graph(vm)).check()
+
+    def test_tier_1_service_vm_passes(self) -> None:
+        self.assertEqual(self.violations("""\
+            vm_store:
+              tier: 1
+              restart: local
+              service_vm: true
+              needs: [hull, service_vm_images, alpha]
+            """), [])
+
+    def test_service_vm_needs_hull_and_its_images(self) -> None:
+        v = self.violations("""\
+            vm_store:
+              tier: 1
+              restart: local
+              service_vm: true
+              needs: [alpha]
+            """)
+        self.assertEqual(rules(v), ["service-vm", "service-vm"])
+        self.assertIn("needs `hull`", v[0].message)
+        self.assertIn("needs `service_vm_images`", v[1].message)
+
+    def test_service_vm_restarts_locally(self) -> None:
+        v = self.violations("""\
+            vm_store:
+              tier: 1
+              restart: controller
+              service_vm: true
+              needs: [hull, service_vm_images]
+            """)
+        self.assertEqual(rules(v), ["service-vm"])
+        self.assertIn("restart must be `local`", v[0].message)
+
+    def test_tier_0_service_vm_needs_the_operators_opt_in(self) -> None:
+        v = self.violations("""\
+            vm_boot_store:
+              tier: 0
+              restart: local
+              service_vm: true
+              needs: [hull, service_vm_images]
+            """)
+        self.assertEqual(rules(v), ["service-vm"])
+        self.assertIn("without `opt_in: true`", v[0].message)
+
+    def test_tier_0_service_vm_with_opt_in_and_local_needs_passes(self) -> None:
+        self.assertEqual(self.violations("""\
+            vm_boot_store:
+              tier: 0
+              restart: local
+              service_vm: true
+              opt_in: true
+              needs: [hull, service_vm_images, power_box]
+            """), [])
+
+    def test_tier_0_service_vm_needs_only_local_state(self) -> None:
+        v = self.violations("""\
+            vm_boot_store:
+              tier: 0
+              restart: local
+              service_vm: true
+              opt_in: true
+              needs: [hull, service_vm_images, remote_thing]
+            """)
+        # Requirement 1.6's "only when every dependency restarts from
+        # local state" is the tier0-local rule, as for any tier 0.
+        self.assertEqual(rules(v), ["tier0-local"])
+        self.assertIn("`remote_thing` does not restart", v[0].message)
+
+    def test_opt_in_only_on_a_tier_0_service_vm(self) -> None:
+        for body in ("tier: 1\n  restart: local\n  service_vm: true\n"
+                     "  needs: [hull, service_vm_images]\n",
+                     "tier: 0\n  restart: local\n  needs: [power_box]\n"):
+            with self.subTest(body=body):
+                v = self.violations("odd:\n  opt_in: true\n  " + body)
+                self.assertEqual(rules(v), ["service-vm"])
+                self.assertIn("opt_in is for a tier-0 service VM", v[0].message)
+
+    def test_flags_are_booleans(self) -> None:
+        v = self.violations("""\
+            vm_store:
+              tier: 1
+              restart: local
+              service_vm: "yes"
+              needs: [hull, service_vm_images]
+            """)
+        self.assertEqual(rules(v), ["schema"])
+
+    def test_runbook_names_service_vms(self) -> None:
+        t = self.tree(graph=self.graph("""\
+            vm_store:
+              tier: 1
+              restart: local
+              service_vm: true
+              needs: [hull, service_vm_images]
+            """))
+        rc, _ = t.main("--render")
+        self.assertEqual(rc, 0)
+        self.assertIn("**service VM.**", t.read("doc/runbooks/az-cold-start.md"))
+
+
+class Simulation(Base):
+    def components(self, graph: str = GOOD) -> dict[str, ccg.Component]:
+        checker = ccg.Checker(self.tree(graph=graph).root)
+        self.assertEqual(checker.run(), [])
+        return checker.components
+
+    def test_next_retry_backs_off_to_the_cap(self) -> None:
+        self.assertEqual([ccg.next_retry(w) for w in (0, 1, 2, 3, 4, 31, 32, 62)],
+                         [0, 1, 3, 3, 7, 31, 61, 91])
+
+    def test_a_component_serves_after_its_tier_delay_and_its_needs(self) -> None:
+        t = ccg.simulate(self.components())
+        self.assertEqual(t["power_box"], ccg.START_S)
+        for c in self.components().values():
+            self.assertGreaterEqual(t[c.name], ccg.TIER_DELAY_S[c.tier] + ccg.START_S)
+            for n in c.needs:
+                self.assertGreater(t[c.name], t[n], (n, c.name))
+
+    def test_a_dead_component_stops_everything_above_it_and_nothing_else(self) -> None:
+        t = ccg.simulate(self.components(), frozenset({"store"}))
+        self.assertEqual({n for n, v in t.items() if v is None},
+                         {"store", "beta_front", "beta_back", "delta"})
+
+    def test_storage_in_service_vms_on_tier_1(self) -> None:
+        # Task 19: storage in service VMs on tier 1 comes up once hull,
+        # its images and the tier-0 services it needs serve, and nothing
+        # on tier 0 waits on it; losing the images loses only the VMs and
+        # what sits on them.
+        graph = GOOD.replace("store:\n    tier: 1\n    restart: local\n"
+                             "    needs: [alpha]",
+                             "store:\n    tier: 1\n    restart: local\n"
+                             "    service_vm: true\n"
+                             "    needs: [hull, service_vm_images, alpha]") + HULL
+        comps = self.components(graph)
+        t = ccg.simulate(comps)
+        self.assertGreaterEqual(t["store"], ccg.TIER_DELAY_S[1] + ccg.START_S)
+        self.assertTrue(all(t[c.name] < t["store"] for c in comps.values()
+                            if c.tier == 0))
+        dead = ccg.simulate(comps, frozenset({"service_vm_images"}))
+        self.assertEqual({n for n, v in dead.items() if v is None},
+                         {"service_vm_images", "store", "beta_front", "beta_back",
+                          "delta"})
+
+    def test_simulate_prints_and_refuses_unknown_names(self) -> None:
+        t = self.tree()
+        rc, out = t.main("--simulate", "--dead", "store")
+        self.assertEqual(rc, 0)
+        self.assertIn("| never | `store` | 1 |", out)
+        self.assertEqual(t.main("--simulate", "--dead", "nope")[0], 2)
+
+
 class ThisRepository(unittest.TestCase):
     def test_repository_graph_passes(self) -> None:
         v = ccg.Checker(REPO).run()
@@ -410,6 +584,23 @@ class ThisRepository(unittest.TestCase):
                      "ec2_data", "ec2_fleet", "metal_data"):
             c = checker.components[name]
             self.assertEqual((c.tier, c.restart), (0, "local"), name)
+
+
+    def test_repository_cold_start_with_storage_in_service_vms(self) -> None:
+        # Task 19 on the real graph: the service VMs serve, the bootstrap
+        # tier is serving well inside Requirement 3.6's 10 minutes, and
+        # without hull's TPM proxy only the S3 service VM is lost.
+        checker = ccg.Checker(REPO)
+        self.assertEqual(checker.run(), [])
+        comps = checker.components
+        t = ccg.simulate(comps)
+        for name in ("khold_service_vm", "s3_service_vm"):
+            self.assertTrue(comps[name].service_vm, name)
+            self.assertIsNotNone(t[name], name)
+        self.assertLess(max(t[c.name] for c in comps.values() if c.tier == 0), 600)
+        dead = ccg.simulate(comps, frozenset({"hull_tpm_proxy"}))
+        self.assertEqual({n for n, v in dead.items() if v is None},
+                         {"hull_tpm_proxy", "s3_service_vm"})
 
 
 if __name__ == "__main__":

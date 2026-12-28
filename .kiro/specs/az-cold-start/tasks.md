@@ -146,10 +146,29 @@ noted.
   - `doc/runbooks/az-cold-start.md`; the drill runs only on Clark's go
   - _Requirements: 14.4, 14.6_
 
-- [ ] 19. Service VM nodes in the cold-start graph
+- [x] 19. Service VM nodes in the cold-start graph
   - Graph entries and CI check rules for khold and S3 service VMs
     (`metal-host-lifecycle` Requirement 17); tier-0 service VM accepted
     only with an operator opt-in and local-state dependencies; service VM
     images in the hull LKG set; a simulated cold-start case with storage
     in service VMs on tier 1
   - _Requirements: 1.6, 4.6, 6.6_
+  - Done (December 28, 2026): components take `service_vm: true` and,
+    at tier 0 only, `opt_in: true`. The new `service-vm` rule holds a
+    service VM to restarting locally and needing `hull` and the new
+    `service_vm_images` component (Requirement 4.6, planned until
+    antikythera packs the images into the LKG set), and refuses a tier-0
+    one without the opt-in; the existing `tier0-local` rule already holds
+    any tier-0 component to local-state needs, so it covers the rest of
+    Requirement 1.6. The S3 service VM now needs the new
+    `hull_tpm_proxy` component. Both service VMs stay `planned`: no
+    production host gets a service VM layout yet.
+  - The checker's `--simulate [--dead NAME]` runs a graph-level cold
+    start: each tier starts at its Requirement 5.2 power-on delay, a
+    component serves 10 s after its first retry (Requirement 6.5's 1 s
+    to 30 s backoff, no jitter) that finds its needs serving, and a dead
+    component takes down only what needs it. The tests run it on the
+    repository's graph, with storage in service VMs on tier 1: both VMs
+    serve, tier 0 is serving within Requirement 3.6's 10 minutes, and
+    losing the TPM proxy loses only the S3 service VM. Running real
+    containers through a cold start stays task 15's.
