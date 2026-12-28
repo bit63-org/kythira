@@ -22,6 +22,9 @@
 /// and `PowerCycle` where the BMC allows it, else `ForceRestart` | | next boot | `PATCH <system>`
 /// `Boot`: `Pxe` once in UEFI mode, or `Hdd` once | | inventory | `GET <system>`: `SerialNumber`,
 /// `TrustedModules`; `GET` its `SecureBoot`: `SecureBootEnable` |
+/// | power-on policy (az-cold-start task 3) | `PATCH <system>` `PowerRestorePolicy` (`AlwaysOn`,
+/// `AlwaysOff`, `LastState`) and `PowerOnDelaySeconds` where the system shows it, then `GET
+/// <system>` to read back what the BMC holds |
 ///
 /// Every call is one exchange with no retry (Requirement 5.7: the engine
 /// reads the state before it acts again), and a BMC that does not answer
@@ -41,6 +44,7 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -336,7 +340,91 @@ public:
         return out;
     }
 
+    /// az-cold-start task 3 (Requirements 5.2-5.3). `PowerRestorePolicy`
+    /// dates from `ComputerSystem` v1.6 and `PowerOnDelaySeconds` from
+    /// v1.13; many BMCs show the first and not the second. The delay is
+    /// sent only when the system shows the property (a BMC refuses a
+    /// PATCH naming one it lacks), and only with `AlwaysOn` or
+    /// `LastState`: with `AlwaysOff` nothing powers on by itself, so the
+    /// delay is left as the BMC has it.
+    [[nodiscard]] auto apply_power_policy(const power_on_policy& policy)
+        -> tpm2::decoded<power_policy_state> override {
+        using result = tpm2::decoded<power_policy_state>;
+        auto sys = system();
+        if (!sys) {
+            return result::fail(sys.error());
+        }
+        if (!sys.value().contains("PowerRestorePolicy")) {
+            return result::fail("Redfish: the system has no PowerRestorePolicy");
+        }
+        boost::json::object body{{"PowerRestorePolicy", redfish_restore(policy.restore)}};
+        if (policy.restore != power_restore::always_off &&
+            sys.value().contains("PowerOnDelaySeconds")) {
+            body["PowerOnDelaySeconds"] = policy.delay_s;
+        }
+        if (auto e = expect_ok("power-on policy",
+                               call("PATCH", *_system, boost::json::serialize(body)))) {
+            return result::fail(*e);
+        }
+        return read_power_policy();
+    }
+
+    [[nodiscard]] auto read_power_policy() -> tpm2::decoded<power_policy_state> override {
+        using result = tpm2::decoded<power_policy_state>;
+        auto sys = system();
+        if (!sys) {
+            return result::fail(sys.error());
+        }
+        power_policy_state out;
+        if (const auto p = redfish_detail::string_at(sys.value(), "PowerRestorePolicy")) {
+            if (*p == "AlwaysOn") {
+                out.restore = power_restore::always_on;
+            } else if (*p == "AlwaysOff") {
+                out.restore = power_restore::always_off;
+            } else if (*p == "LastState") {
+                out.restore = power_restore::last_state;
+            } else {
+                return result::fail("Redfish: PowerRestorePolicy " + *p +
+                                    " is not one Redfish names");
+            }
+        }
+        if (const auto* d = sys.value().if_contains("PowerOnDelaySeconds");
+            d != nullptr && !d->is_null()) {
+            // A number, possibly fractional; anything that is not a
+            // whole number of seconds from 0 to a day is not a delay we
+            // set, so it is shown rounded and the check flags it.
+            double v = -1;
+            if (d->is_int64()) {
+                v = static_cast<double>(d->as_int64());
+            } else if (d->is_uint64()) {
+                v = static_cast<double>(d->as_uint64());
+            } else if (d->is_double()) {
+                v = d->as_double();
+            }
+            if (std::isnan(v) || v < 0 || v > max_power_on_delay_s) {
+                return result::fail("Redfish: PowerOnDelaySeconds is not a delay");
+            }
+            out.delay_s = static_cast<std::uint32_t>(std::lround(v));
+        }
+        return out;
+    }
+
+    /// The longest delay the driver reads as one (a day).
+    static constexpr double max_power_on_delay_s = 86'400;
+
 private:
+    static auto redfish_restore(power_restore r) -> std::string_view {
+        switch (r) {
+            case power_restore::always_on:
+                return "AlwaysOn";
+            case power_restore::always_off:
+                return "AlwaysOff";
+            case power_restore::last_state:
+                return "LastState";
+        }
+        return "AlwaysOn";
+    }
+
     auto call(std::string_view method, std::string_view path, std::string_view body)
         -> std::optional<std::pair<unsigned, std::string>> {
         return _transport(method, path, body, _login);

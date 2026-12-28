@@ -97,6 +97,11 @@ enum class boot_source : std::uint8_t {
 
 /// What every power driver offers (Requirement 5.1). Each call returns
 /// nothing on success, else the driver's error (a timeout included).
+///
+/// The power-on policy calls (az-cold-start task 3) have defaults that
+/// refuse, for drivers with no BMC to hold one: `manual`, and `helm`,
+/// whose helm keeps the policy itself (antikythera `cold-start`
+/// Requirement 3) and is sent it over the fleet link instead.
 class host_power {
 public:
     host_power() = default;
@@ -111,6 +116,21 @@ public:
     [[nodiscard]] virtual auto power_off() -> std::optional<std::string> = 0;
     [[nodiscard]] virtual auto power_cycle() -> std::optional<std::string> = 0;
     [[nodiscard]] virtual auto set_next_boot(boot_source source) -> std::optional<std::string> = 0;
+
+    /// Sets the BMC's power-restore setting and, where it has one, its
+    /// power-on delay to `policy`, then reads back what it holds: the
+    /// caller judges that with `power_policy_fault`, since a BMC with no
+    /// delay still takes the restore setting.
+    [[nodiscard]] virtual auto apply_power_policy(const power_on_policy& /*policy*/)
+        -> tpm2::decoded<power_policy_state> {
+        return tpm2::decoded<power_policy_state>::fail(
+            "this power driver keeps no power-on policy");
+    }
+    /// What the BMC holds now.
+    [[nodiscard]] virtual auto read_power_policy() -> tpm2::decoded<power_policy_state> {
+        return tpm2::decoded<power_policy_state>::fail(
+            "this power driver keeps no power-on policy");
+    }
 };
 
 // ---- the engine ----------------------------------------------------------------

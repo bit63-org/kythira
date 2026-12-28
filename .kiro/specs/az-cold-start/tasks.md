@@ -21,10 +21,22 @@ noted.
     power-restore
   - _Requirements: 5.1, 5.2, 5.5, 5.6, 5.7_
 
-- [ ] 3. Delayed power-on in the Redfish and IPMI drivers
+- [x] 3. Delayed power-on in the Redfish and IPMI drivers
   - Power-restore setting plus delayed power-on where the BMC offers it;
     the `simulated` driver applies the same policy
   - _Requirements: 5.3, 5.4_
+  - Done (December 28, 2026): `host_power::apply_power_policy` and
+    `read_power_policy` (metal `workflow.hpp`; the policy types and the
+    check in `registry.hpp`, where task 2 keeps them). Redfish PATCHes
+    `PowerRestorePolicy` and, where the system shows it,
+    `PowerOnDelaySeconds`; IPMI runs `chassis policy` and has no delay;
+    `simulated` holds both and `simulated_fleet::restore_power` applies
+    them. `power_policy_fault` is the Requirement 5.7 settings check: a
+    host that should wait behind a BMC with no delay is reported, not
+    held off (holding it off would need the control plane). The delay is
+    whole seconds, jitter included, worked out by task 2. Dell iDRAC's
+    BIOS `AcPwrRcvryDelay` attributes are not used: a vendor path for
+    BMCs without `PowerOnDelaySeconds` can follow if real hosts need it
 
 - [ ] 4. LKG boot for Kythira host image hosts
   - Boot-cache partition, LKG promotion after quote and checks, keep two;

@@ -294,6 +294,81 @@ enum class power_driver : std::uint8_t {
     return k == host_kind::antikythera ? "antikythera" : "linux";
 }
 
+// ---- power-on policy (az-cold-start) ------------------------------------------
+
+/// What a host does by itself when mains power returns after a loss
+/// (.kiro/specs/az-cold-start/ Requirement 5.3): the BMC's power-restore
+/// setting, Redfish `PowerRestorePolicy` and IPMI `chassis policy`.
+enum class power_restore : std::uint8_t {
+    always_on = 1,
+    always_off,
+    last_state,
+};
+
+[[nodiscard]] constexpr auto to_string(power_restore r) noexcept -> std::string_view {
+    switch (r) {
+        case power_restore::always_on:
+            return "always_on";
+        case power_restore::always_off:
+            return "always_off";
+        case power_restore::last_state:
+            return "last_state";
+    }
+    return "unknown";
+}
+
+/// A host's power-on policy as its BMC is to hold it (az-cold-start
+/// Requirements 5.2-5.3): what it does when power returns, and how long it
+/// waits first. The wait is whole seconds (`tier_delay[tier] + slot ×
+/// slot_interval + jitter`, worked out by the registry, task 2), since
+/// that is what BMCs keep.
+struct power_on_policy {
+    power_restore restore = power_restore::always_on;
+    std::uint32_t delay_s = 0;
+
+    friend auto operator==(const power_on_policy&, const power_on_policy&) -> bool = default;
+};
+
+/// What a BMC holds, as read back from it: nothing for a setting the BMC
+/// does not expose. A `delay_s` of nothing means the BMC has no delayed
+/// power-on at all, so a host that should wait powers on at once.
+struct power_policy_state {
+    std::optional<power_restore> restore;
+    std::optional<std::uint32_t> delay_s;
+
+    friend auto operator==(const power_policy_state&, const power_policy_state&) -> bool = default;
+};
+
+/// Why what the BMC holds does not carry out `want`, or nothing
+/// (az-cold-start Requirement 5.7, the settings check): a power-restore
+/// setting other than the one asked for, or a host that should wait and
+/// whose BMC restores power at once or after another delay. A BMC with no
+/// delay is no fault when the policy asks for none.
+[[nodiscard]] inline auto power_policy_fault(const power_on_policy& want,
+                                             const power_policy_state& got)
+    -> std::optional<std::string> {
+    if (!got.restore) {
+        return "the BMC exposes no power-restore setting";
+    }
+    if (*got.restore != want.restore) {
+        return "the BMC restores power " + std::string(to_string(*got.restore)) + ", not " +
+               std::string(to_string(want.restore));
+    }
+    if (want.restore == power_restore::always_off) {
+        return std::nullopt;  // nothing powers on by itself, so no delay matters
+    }
+    const auto delay = got.delay_s.value_or(0);
+    if (delay != want.delay_s) {
+        if (!got.delay_s) {
+            return "the BMC has no delayed power-on: the host powers on at once, not after " +
+                   std::to_string(want.delay_s) + " s";
+        }
+        return "the BMC waits " + std::to_string(delay) + " s before powering on, not " +
+               std::to_string(want.delay_s) + " s";
+    }
+    return std::nullopt;
+}
+
 /// Where an antikythera host's helm keeps its keys (task 21, Requirement
 /// 6.7), from the host's hardware identity: `none` for a card or
 /// backplane (helm off the host), else what helm in KVM guests on the

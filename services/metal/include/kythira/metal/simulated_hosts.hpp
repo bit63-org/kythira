@@ -60,10 +60,25 @@ struct simulated_machine {
     std::uint64_t booted_step = 0;
     /// Power-on and power-cycle actions, the ones a step must not repeat.
     std::uint64_t power_actions = 0;
+    /// What the machine's BMC holds (az-cold-start task 3): its
+    /// power-restore setting and power-on delay, as the driver set them.
+    /// A machine whose BMC has no delay (`delay_supported` false) powers
+    /// on at once whatever `policy.delay_s` says, as an IPMI-only BMC does.
+    power_on_policy policy;
+    bool delay_supported = true;
+    /// The machine was on when mains power went (for `last_state`).
+    bool on_at_loss = false;
+    /// When the machine's BMC powers it on by itself after mains power
+    /// returned (the fleet clock, ms); nothing when it will not.
+    std::optional<std::int64_t> restore_at_ms;
+    /// Times the BMC powered it on by itself, kept apart from
+    /// `power_actions`, which counts the driver's.
+    std::uint64_t restored_boots = 0;
 };
 
 /// The operations a test can make fail: "read_state", "power_on",
-/// "power_off", "power_cycle", "set_next_boot".
+/// "power_off", "power_cycle", "set_next_boot", "apply_power_policy",
+/// "read_power_policy".
 using simulated_fault =
     std::function<std::optional<std::string>(std::uint64_t host_id, std::string_view operation)>;
 
@@ -93,6 +108,65 @@ public:
         if (_on_power_action) {
             _on_power_action(host_id, action);
         }
+    }
+
+    /// Mains power goes for every machine at once (az-cold-start task 3):
+    /// all are off, and none has a power-on pending.
+    auto lose_power() -> void {
+        for (auto& [id, m] : _machines) {
+            m.on_at_loss = m.power == power_state::on;
+            m.power = power_state::off;
+            m.restore_at_ms.reset();
+        }
+    }
+
+    /// Mains power returns at `now_ms`: each machine's BMC applies its
+    /// policy, `always_on` (and `last_state` for a machine that was on)
+    /// after its delay, or at once when the BMC has no delay.
+    auto restore_power(std::int64_t now_ms) -> void {
+        for (auto& [id, m] : _machines) {
+            const bool on = m.policy.restore == power_restore::always_on ||
+                            (m.policy.restore == power_restore::last_state && m.on_at_loss);
+            if (!on) {
+                m.restore_at_ms.reset();
+                continue;
+            }
+            const std::int64_t delay =
+                m.delay_supported ? static_cast<std::int64_t>(m.policy.delay_s) * 1000 : 0;
+            m.restore_at_ms = now_ms + delay;
+        }
+    }
+
+    /// Powers on, as their BMCs do, the machines whose wait has passed by
+    /// `now_ms`; the ids powered on, in the order they came up (by time,
+    /// then id).
+    auto advance(std::int64_t now_ms) -> std::vector<std::uint64_t> {
+        std::vector<std::pair<std::int64_t, std::uint64_t>> due;
+        for (auto& [id, m] : _machines) {
+            if (m.restore_at_ms && *m.restore_at_ms <= now_ms) {
+                due.emplace_back(*m.restore_at_ms, id);
+            }
+        }
+        std::ranges::sort(due);
+        std::vector<std::uint64_t> out;
+        for (const auto& [at, id] : due) {
+            auto& m = _machines[id];
+            m.restore_at_ms.reset();
+            if (m.power == power_state::on) {
+                continue;  // the boot node got there first
+            }
+            m.power = power_state::on;
+            ++m.restored_boots;
+            // Not a driver action, so not `power_acted`. It boots what the
+            // BMC would: a pending one-time network boot, else the local
+            // disk, the LKG image (az-cold-start Requirement 4).
+            if (m.next_boot == boot_source::network_once) {
+                ++m.network_boots;
+                m.next_boot = boot_source::local;
+            }
+            out.push_back(id);
+        }
+        return out;
     }
 
 private:
@@ -150,6 +224,31 @@ public:
         }
         machine().next_boot = source;
         return std::nullopt;
+    }
+    /// The same policy as a BMC holds it (az-cold-start task 3): the
+    /// fleet's `restore_power` applies it.
+    [[nodiscard]] auto apply_power_policy(const power_on_policy& policy)
+        -> tpm2::decoded<power_policy_state> override {
+        if (auto e = _fleet.fault(_host_id, "apply_power_policy")) {
+            return tpm2::decoded<power_policy_state>::fail(*e);
+        }
+        auto& m = machine();
+        m.policy = policy;
+        if (!m.delay_supported) {
+            m.policy.delay_s = 0;
+        }
+        return read_power_policy();
+    }
+    [[nodiscard]] auto read_power_policy() -> tpm2::decoded<power_policy_state> override {
+        if (auto e = _fleet.fault(_host_id, "read_power_policy")) {
+            return tpm2::decoded<power_policy_state>::fail(*e);
+        }
+        const auto& m = machine();
+        power_policy_state out{.restore = m.policy.restore, .delay_s = std::nullopt};
+        if (m.delay_supported) {
+            out.delay_s = m.policy.delay_s;
+        }
+        return out;
     }
 
 private:

@@ -239,3 +239,57 @@ BOOST_AUTO_TEST_CASE(the_driver_over_a_stand_in_ipmitool) {
     BOOST_TEST_REQUIRE(e.has_value());
     BOOST_TEST(*e == "ipmitool exited 1: unknown: chassis power off");
 }
+
+// az-cold-start task 3: IPMI's Set Power Restore Policy, read back from
+// `chassis status`. IPMI has no power-on delay, so a host that should
+// wait is the settings check's fault (Requirement 5.7).
+BOOST_AUTO_TEST_CASE(the_power_restore_policy_through_chassis_policy) {
+    const std::string status =
+        "System Power         : on\n"
+        "Power Overload       : false\n"
+        "Power Restore Policy : always-on\n"
+        "Last Power Event     : \n";
+    recording rec;
+    rec.answers = {said("Supported chassis power policy:  always-off always-on previous\n"),
+                   said(status), said("\n"), said("Power Restore Policy : previous\r\n"),
+                   said("Power Restore Policy : always-off\n")};
+    m::ipmi_driver d("10.1.0.7", login, {}, rec.runner());
+    const m::power_on_policy want{.restore = m::power_restore::always_on, .delay_s = 65};
+    auto got = d.apply_power_policy(want);
+    BOOST_TEST_REQUIRE(got.ok(), got.error());
+    BOOST_TEST((got.value() ==
+                m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = {}}));
+    const auto fault = m::power_policy_fault(want, got.value());
+    BOOST_TEST_REQUIRE(fault.has_value());
+    BOOST_TEST(fault->find("no delayed power-on") != std::string::npos, *fault);
+    // Tier 0 slot 0 waits nothing: an IPMI host carries that out.
+    BOOST_TEST(
+        !m::power_policy_fault({.restore = m::power_restore::always_on, .delay_s = 0}, got.value())
+             .has_value());
+
+    // No policy line, then `previous` (with a CR) and `always-off`.
+    BOOST_TEST(!d.read_power_policy().ok());
+    auto p = d.read_power_policy();
+    BOOST_TEST_REQUIRE(p.ok(), p.error());
+    BOOST_TEST((p.value().restore == m::power_restore::last_state));
+    p = d.read_power_policy();
+    BOOST_TEST_REQUIRE(p.ok(), p.error());
+    BOOST_TEST((p.value().restore == m::power_restore::always_off));
+
+    const std::string base =
+        "/usr/bin/ipmitool -I lanplus -C 17 -H 10.1.0.7 -U ADMIN -E -N 2 -R 1 ";
+    BOOST_TEST_REQUIRE(rec.argvs.size() == 5U);
+    BOOST_TEST(joined(rec.argvs[0]) == base + "chassis policy always-on");
+    BOOST_TEST(joined(rec.argvs[1]) == base + "chassis status");
+
+    // The other two settings, and a refusal.
+    for (const auto& [restore, arg] : {std::pair{m::power_restore::always_off, "always-off"},
+                                       std::pair{m::power_restore::last_state, "previous"}}) {
+        recording r2;
+        r2.answers = {said("\n", 1)};
+        m::ipmi_driver d2("10.1.0.7", login, {}, r2.runner());
+        auto e = d2.apply_power_policy({.restore = restore, .delay_s = 0});
+        BOOST_TEST(!e.ok());
+        BOOST_TEST(joined(r2.argvs.at(0)) == base + "chassis policy " + arg);
+    }
+}

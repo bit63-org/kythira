@@ -636,3 +636,77 @@ BOOST_AUTO_TEST_CASE(random_faults_then_every_host_reaches_service) {
     BOOST_TEST(failures > 5U);
     BOOST_TEST(retries > 5U);
 }
+
+// az-cold-start task 3 (Requirements 5.2-5.4): the `simulated` driver
+// holds a power-on policy as a BMC does, and the fleet applies it when
+// mains power returns: every host that should come back does, after its
+// own delay and in that order, with no driver action and without anything
+// waiting on another host. A BMC with no delay powers on at once.
+BOOST_AUTO_TEST_CASE(the_simulated_fleet_powers_on_by_policy_after_an_outage) {
+    m::simulated_fleet fleet;
+    m::simulated_drivers drivers(fleet);
+    auto lookup = drivers.lookup();
+    auto host = [](std::uint64_t id) {
+        m::host_record h;
+        h.host_id = id;
+        h.power.driver = m::power_driver::simulated;
+        return h;
+    };
+    // Hosts 1-3 wait 0, 65 and 185 s; 4 stays off; 5 comes back only if it
+    // was on; 6's BMC has no delay.
+    const std::vector<std::pair<std::uint64_t, m::power_on_policy>> policies{
+        {1, {.restore = m::power_restore::always_on, .delay_s = 0}},
+        {2, {.restore = m::power_restore::always_on, .delay_s = 65}},
+        {3, {.restore = m::power_restore::always_on, .delay_s = 185}},
+        {4, {.restore = m::power_restore::always_off, .delay_s = 0}},
+        {5, {.restore = m::power_restore::last_state, .delay_s = 10}},
+        {6, {.restore = m::power_restore::always_on, .delay_s = 300}},
+    };
+    fleet.add(6).delay_supported = false;
+    for (const auto& [id, p] : policies) {
+        auto* d = lookup(host(id));
+        BOOST_TEST_REQUIRE(d != nullptr);
+        auto got = d->apply_power_policy(p);
+        BOOST_TEST_REQUIRE(got.ok(), got.error());
+        BOOST_TEST(m::power_policy_fault(p, got.value()).has_value() == (id == 6));
+        BOOST_TEST(!lookup(host(id))->power_on().has_value());
+    }
+    BOOST_TEST(!lookup(host(5))->power_off().has_value());  // 5 off before the outage
+
+    fleet.lose_power();
+    for (auto& [id, mm] : fleet.machines()) {
+        BOOST_TEST((mm.power == m::power_state::off));
+    }
+    const std::int64_t t0 = 1'000'000;
+    fleet.restore_power(t0);
+    BOOST_TEST((fleet.advance(t0) == std::vector<std::uint64_t>{1, 6}));
+    BOOST_TEST(fleet.advance(t0 + 64'999).empty());
+    BOOST_TEST((fleet.advance(t0 + 65'000) == std::vector<std::uint64_t>{2}));
+    BOOST_TEST((fleet.advance(t0 + 600'000) == std::vector<std::uint64_t>{3}));
+    for (const auto& [id, want_on] : std::vector<std::pair<std::uint64_t, bool>>{
+             {1, true}, {2, true}, {3, true}, {4, false}, {5, false}, {6, true}}) {
+        const auto& mm = *fleet.machine(id);
+        BOOST_TEST(((mm.power == m::power_state::on) == want_on), "host " << id);
+        BOOST_TEST(mm.restored_boots == (want_on ? 1U : 0U), "host " << id);
+        // The driver powered each on once before the outage, never after.
+        BOOST_TEST(mm.power_actions == 1U, "host " << id);
+    }
+
+    // A second outage while 5 is on: `last_state` brings it back.
+    BOOST_TEST(!lookup(host(5))->power_on().has_value());
+    fleet.lose_power();
+    fleet.restore_power(t0);
+    BOOST_TEST((fleet.advance(t0 + 10'000) == std::vector<std::uint64_t>{1, 6, 5}));
+    // Power lost again before 2 and 3 came back: nothing is left pending.
+    fleet.lose_power();
+    BOOST_TEST(fleet.advance(t0 + 600'000).empty());
+
+    // A failing BMC call is the driver's error.
+    fleet.set_fault([](std::uint64_t, std::string_view op) -> std::optional<std::string> {
+        if (op == "apply_power_policy") {
+            return "BMC busy";
+        }
+        return std::nullopt;
+    });
+    BOOST_TEST(!lookup(host(1))->apply_power_policy({}).ok());
+}
