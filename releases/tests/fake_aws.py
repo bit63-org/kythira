@@ -12,6 +12,11 @@ can check what was asked. FAKE_KMS_MODE bends the reply: "wrong-alg"
 reports another SigningAlgorithm, "short" truncates the signature,
 "other-key" signs with another key than the public key it reports.
 
+`aws s3api get-object` / `put-object` are faked too, over the directory
+FAKE_S3_DIR (one subdirectory per bucket), with put-object's
+--if-none-match * refused as S3 refuses it (PreconditionFailed) when the
+key exists. FAKE_S3_FAIL_PUT=KEY makes the put of that key fail.
+
 Real KMS semantics kept: ED25519_SHA_512 with MessageType RAW is pure
 Ed25519 over the message; RSASSA_PKCS1_V1_5_SHA_256 with MessageType
 DIGEST signs a 32-byte SHA-256 digest; any other pairing is refused.
@@ -36,11 +41,54 @@ def opt(argv, name):
     return argv[argv.index(name) + 1]
 
 
+def s3api(argv):
+    root = os.environ["FAKE_S3_DIR"]
+    bucket, key = opt(argv, "--bucket"), opt(argv, "--key")
+    if not bucket or not key or ".." in key.split("/"):
+        fail("--bucket and --key")
+    path = os.path.join(root, bucket, key)
+    if argv[1] == "get-object":
+        if not os.path.isfile(path):
+            print("An error occurred (NoSuchKey) when calling the GetObject operation: "
+                  "The specified key does not exist.", file=sys.stderr)
+            sys.exit(254)
+        # The outfile is the one positional argument; every option takes a value.
+        rest, outfile = argv[2:], None
+        while rest:
+            if rest[0].startswith("--"):
+                rest = rest[2:]
+            else:
+                outfile, rest = rest[0], rest[1:]
+        with open(path, "rb") as f, open(outfile, "wb") as out:
+            out.write(f.read())
+        print(json.dumps({"ContentLength": os.path.getsize(path)}))
+        return
+    if argv[1] != "put-object":
+        fail(f"s3api {argv[1]} is not faked")
+    if os.environ.get("FAKE_S3_FAIL_PUT") == key:
+        print("An error occurred (InternalError) when calling the PutObject operation",
+              file=sys.stderr)
+        sys.exit(254)
+    if opt(argv, "--if-none-match") == "*" and os.path.exists(path):
+        print("An error occurred (PreconditionFailed) when calling the PutObject operation: "
+              "At least one of the pre-conditions you specified did not hold", file=sys.stderr)
+        sys.exit(254)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(opt(argv, "--body"), "rb") as f, open(path, "wb") as out:
+        out.write(f.read())
+    print(json.dumps({"ETag": '"x"'}))
+
+
 def main(argv):
-    with open(os.environ["FAKE_KMS_LOG"], "a") as log:
-        log.write(json.dumps(argv) + "\n")
+    log_path = os.environ.get("FAKE_KMS_LOG") or os.environ.get("FAKE_AWS_LOG")
+    if log_path:
+        with open(log_path, "a") as log:
+            log.write(json.dumps(argv) + "\n")
+    if argv[:1] == ["s3api"] and len(argv) > 1:
+        s3api(argv)
+        return
     if argv[:1] != ["kms"] or len(argv) < 2:
-        fail("only kms is faked")
+        fail("only kms and s3api are faked")
     with open(os.environ["FAKE_KMS_KEYS"]) as f:
         keys = json.load(f)
     key_id = opt(argv, "--key-id")

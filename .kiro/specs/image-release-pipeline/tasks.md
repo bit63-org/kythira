@@ -102,6 +102,17 @@ still need Clark's go to create.
   `image-publish-<fleet>` environment on the fleet runner; test fleet
   publishes as a GitHub release `images-test-<N>`. Test against a local
   Kythira S3 and metal node in the job. _Requirements: 7, 8.1-8.3_
+  - [x] 8a. `releases/publish.py`: checks the signed release directory
+    (every object, every digest, optionally every signature with
+    `ak-image-sign` and the fleet's public image keys), the number
+    against the ledger, then writes objects, ledger entry (conditional
+    put) and `PutImage`; idempotent re-runs. Stores `s3://` through the
+    `aws s3api` CLI or `dir:`; metal through its SigV4 admin API.
+    Tested against `fake_aws.py`'s `s3api` and a local metal stand-in,
+    and locally on real signed images.
+  - [ ] 8b. The workflow's publish job on the fleet runner against a
+    local Kythira S3 and metal node, the `image-publish-<fleet>`
+    environment (Clark applies it) and the test fleet's GitHub release.
 
 - [ ] 9. Audit job: weekly CloudTrail `Sign` events per fleet key against
   the ledger; read-only role; fails on an unmatched signature.

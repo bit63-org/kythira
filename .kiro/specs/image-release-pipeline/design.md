@@ -333,6 +333,23 @@ and is the signal to revoke the key (Requirement 9).
   still verified and measured before hull uses it; antikythera specs
   that change first, and task 1 builds one image per kind once it lands.
 
+- **Metal learns three kinds three ways.** `PutImage` takes a role
+  (`khold`, `s3_storage`, `vm_host`) and a PCR 11, so the publisher
+  registers each Kythira host image by role (name
+  `<fleet>-<number>-<role>`, the S3 location under `v1/images/`).
+  The discovery and wipe images are metal node settings
+  (`KYTHIRA_METAL_DISCOVERY_IMAGE` / `_WIPE_IMAGE`, `<sha256>
+  <bucket>/<key>`), not registry entries, so the publisher prints those
+  lines for the operator rather than changing a running node. Service
+  VM images need no registration: helm fetches them by digest. This
+  differs from Requirement 7.3's list (it named all four kinds).
+- **The publisher signs its metal calls itself** (SigV4 in the Python
+  standard library, checked against AWS's documented example) and uses
+  the `aws` CLI for the store, so the publish job needs no Python
+  packages either. The ledger entry is the sign stage's `release.json`
+  as is; publishing refuses a number that is not the ledger's next and
+  accepts the same entry again, so a failed run is re-run, not repaired.
+
 ## Open questions
 
 1. Clark alone approves releases today (his 2026-12-28 choice: "CI
@@ -345,3 +362,10 @@ and is the signal to revoke the key (Requirement 9).
    server-provisioning has the Redfish Secure Boot steps for BF2 hosts,
    but metal's Kythira host image hosts have no `db` enrollment step
    yet. Task 11 records it rather than builds it.
+4. Discovery and wipe are one file (task 2), but `v1/images/<digest>/`
+   is keyed by the data's digest, so a `discovery` and a `wipe`
+   descriptor for the same file would collide there. Metal boots both
+   from its node settings and needs no descriptor, so task 7 packs the
+   file once, as `discovery`; if a helm-booted host ever boots the wipe
+   kind by descriptor, either the wipe image becomes its own file or
+   the store keys descriptors by kind as well. Decide before task 7.
