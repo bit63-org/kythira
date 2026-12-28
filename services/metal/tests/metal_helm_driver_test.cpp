@@ -31,6 +31,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,10 @@ struct fake_relay {
     bool connected = true;
     bool can_sign = true;
     std::optional<std::string> profile = "backplane";
+    std::string custody;  ///< empty: null
+    int service_vms = 0;
+    int split = 0;
+    std::vector<std::tuple<std::string, std::string, int>> vm_states;
     std::map<std::string, order> orders;                         ///< by origin
     std::vector<std::pair<std::string, std::string>> sanitized;  ///< (serial, result), s3_storage
     std::uint64_t next_seq = 1;
@@ -109,7 +114,14 @@ struct fake_relay {
             out["Outcomes"] = outcomes;
             boost::json::value identity;  // null: helm reported none
             if (profile) {
-                identity = boost::json::object{{"Profile", *profile}, {"KeyCustody", nullptr}};
+                boost::json::value custody_v;
+                if (!custody.empty()) {
+                    custody_v = custody;
+                }
+                identity = boost::json::object{{"Profile", *profile},
+                                               {"KeyCustody", custody_v},
+                                               {"ServiceVms", service_vms},
+                                               {"Split", split}};
             }
             out["Identity"] = identity;
             boost::json::array s;
@@ -120,7 +132,11 @@ struct fake_relay {
                              {"Serial", serial}});
             }
             out["Sanitized"] = s;
-            out["ServiceVms"] = boost::json::array{};
+            boost::json::array states;
+            for (const auto& [service, state, restarts] : vm_states) {
+                states.push_back({{"Service", service}, {"State", state}, {"Restarts", restarts}});
+            }
+            out["ServiceVms"] = states;
             return {200, boost::json::serialize(out)};
         }
         const std::string origin(o.at("Origin").as_string());
@@ -310,4 +326,177 @@ BOOST_AUTO_TEST_CASE(a_fresh_step_powers_an_off_card_host_on) {
     BOOST_TEST((st.value() == m::power_state::off));
     BOOST_TEST(!d->power_on().has_value());
     BOOST_TEST(relay.orders.at("metal:host:5:step:3:on").op == "Power");
+}
+
+// ---- helm's reports into the record (task 16c-2) -----------------------------------
+
+namespace {
+
+auto register_kvm(m::local_registry& r, std::int64_t& now) -> std::uint64_t {
+    m::register_host_command c;
+    c.role = m::host_role::vm_host;
+    c.kind = m::host_kind::antikythera;
+    c.identity = {.ek_hash = m::bytes(32, 7), .macs = {"02:00:00:00:00:07"}, .serial = "SN-7"};
+    c.power.driver = m::power_driver::helm;
+    c.custody = m::key_custody::tpm;
+    const auto res = r.propose({.now_ms = ++now, .actor = "operator", .op = c});
+    BOOST_TEST_REQUIRE(res.has_value());
+    BOOST_TEST_REQUIRE(res->ok(), res->detail);
+    return res->id;
+}
+
+auto kvm_report() -> m::helm_report {
+    return {.profile = "kvm",
+            .custody = m::key_custody::tpm,
+            .service_vms = 1,
+            .split = 0,
+            .vms = {{.service = m::service_kind::s3_storage,
+                     .state = m::helm_vm_state::running,
+                     .restarts = 0}},
+            .changed_ms = 0};
+}
+
+auto read_host(m::local_registry& r, std::uint64_t id) -> m::host_record {
+    m::host_record out;
+    BOOST_TEST_REQUIRE(r.read([&](const m::registry_state_machine<>& sm) {
+        BOOST_TEST_REQUIRE(sm.host(id) != nullptr);
+        out = *sm.host(id);
+    }));
+    return out;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(a_helm_report_is_recorded_once_per_change_and_survives_snapshots) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    const auto id = register_kvm(r, now);
+    const auto report = [&](m::helm_report rep) {
+        const auto res = r.propose({.now_ms = ++now,
+                                    .actor = "helm-reports",
+                                    .op = m::report_helm_command{.host_id = id, .report = rep}});
+        BOOST_TEST_REQUIRE(res.has_value());
+        return *res;
+    };
+    auto first = report(kvm_report());
+    BOOST_TEST(first.ok());
+    const auto h = read_host(r, id);
+    BOOST_REQUIRE(h.helm.has_value());
+    BOOST_TEST(h.helm->same_facts(kvm_report()));
+    BOOST_TEST(h.helm->changed_ms == now);
+    BOOST_TEST(h.events.back().detail.find("s3_storage service VM running") != std::string::npos);
+    // The same facts again change nothing.
+    const auto again = report(kvm_report());
+    BOOST_TEST(again.existing);
+    BOOST_TEST(read_host(r, id).version == h.version);
+    auto restarting = kvm_report();
+    restarting.vms[0].state = m::helm_vm_state::restarting;
+    restarting.vms[0].restarts = 2;
+    BOOST_TEST(report(restarting).ok());
+    // Refused: what helm cannot report.
+    auto bad = kvm_report();
+    bad.profile = "pdp11";
+    BOOST_TEST((report(bad).status == m::registry_status::invalid_parameter));
+    bad = kvm_report();
+    bad.custody = m::key_custody::none;
+    BOOST_TEST((report(bad).status == m::registry_status::invalid_parameter));
+    bad = kvm_report();
+    bad.split = 0x87;
+    BOOST_TEST((report(bad).status == m::registry_status::invalid_parameter));
+    bad = kvm_report();
+    bad.vms.push_back(bad.vms[0]);
+    BOOST_TEST((report(bad).status == m::registry_status::invalid_parameter));
+    const auto missing =
+        r.propose({.now_ms = ++now,
+                   .actor = "helm-reports",
+                   .op = m::report_helm_command{.host_id = 99, .report = kvm_report()}});
+    BOOST_TEST((missing->status == m::registry_status::not_found));
+    // The command and the record round-trip through their codecs.
+    const m::registry_command cmd{
+        .now_ms = 5,
+        .actor = "a",
+        .op = m::report_helm_command{.host_id = id, .report = restarting}};
+    BOOST_TEST((m::decode_command(m::encode_command(cmd)) == cmd));
+    BOOST_TEST_REQUIRE(r.read([&](const m::registry_state_machine<>& sm) {
+        m::registry_state_machine<> copy;
+        copy.restore_from_snapshot(sm.get_state(), 1);
+        BOOST_TEST((copy.host(id)->helm == sm.host(id)->helm));
+        BOOST_TEST(copy.host(id)->helm->vms[0].restarts == 2U);
+    }));
+}
+
+BOOST_AUTO_TEST_CASE(only_an_antikythera_host_has_a_helm_to_report) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    m::register_host_command c;
+    c.role = m::host_role::khold;
+    c.kind = m::host_kind::linux_host;
+    c.identity = {.ek_hash = m::bytes(32, 8), .macs = {"02:00:00:00:00:08"}, .serial = "SN-8"};
+    const auto host = r.propose({.now_ms = ++now, .actor = "operator", .op = c});
+    BOOST_TEST_REQUIRE(host->ok(), host->detail);
+    const auto res =
+        r.propose({.now_ms = ++now,
+                   .actor = "helm-reports",
+                   .op = m::report_helm_command{.host_id = host->id, .report = kvm_report()}});
+    BOOST_TEST((res->status == m::registry_status::invalid_parameter));
+}
+
+BOOST_AUTO_TEST_CASE(helm_faults_name_where_helm_and_the_record_disagree) {
+    m::host_record h;
+    h.kind = m::host_kind::antikythera;
+    h.custody = m::key_custody::tpm;
+    h.state = m::host_state::booting;
+    h.layout.vms = {{.service = m::service_kind::khold, .drives = {"K0"}},
+                    {.service = m::service_kind::s3_storage, .drives = {"S0"}}};
+    h.layout.mixed = true;
+    BOOST_TEST(m::helm_faults(h).empty());  // nothing reported yet
+    auto rep = kvm_report();
+    rep.custody = m::key_custody::software;
+    rep.split = 0x83;
+    rep.vms[0].state = m::helm_vm_state::restarting;
+    rep.vms[0].restarts = 4;
+    h.helm = rep;
+    // While it boots only the custody is judged.
+    auto f = m::helm_faults(h);
+    BOOST_REQUIRE(f.size() == 1U);
+    BOOST_TEST(f[0].find("key custody software") != std::string::npos);
+    h.state = m::host_state::in_service;
+    f = m::helm_faults(h);
+    BOOST_REQUIRE(f.size() == 5U);
+    BOOST_TEST(f[1].find("1 service VMs, the layout has 2") != std::string::npos);
+    BOOST_TEST(f[2].find("check 3") != std::string::npos);
+    BOOST_TEST(f[3].find("no khold service VM") != std::string::npos);
+    BOOST_TEST(f[4].find("restarting (4 restarts)") != std::string::npos);
+    const auto j = m::api_detail::host_json(h, "arn:aws:metal:us-east-1:0:host/1");
+    BOOST_TEST(j.at("Helm").at("KeyCustody").as_string() == "software");
+    BOOST_TEST(j.at("Helm").at("Faults").as_array().size() == 5U);
+}
+
+BOOST_AUTO_TEST_CASE(the_report_agent_brings_helms_reports_in_when_they_change) {
+    m::local_registry r;
+    std::int64_t now = 1000;
+    fake_relay relay;
+    relay.server = register_kvm(r, now);
+    m::helm_relay client(relay.transport());
+    m::helm_report_agent agent(r, client, "helm-reports", 60'000);
+    relay.profile.reset();  // no identity yet
+    BOOST_TEST(agent.tick(now) == 0U);
+    BOOST_TEST(!read_host(r, relay.server).helm.has_value());
+    relay.profile = "kvm";
+    relay.custody = "tpm";
+    relay.service_vms = 1;
+    relay.vm_states = {{"s3_storage", "running", 0}};
+    BOOST_TEST(agent.tick(now + 1000) == 0U);  // asked a moment ago
+    BOOST_TEST(agent.tick(now + 61'000) == 1U);
+    const auto h = read_host(r, relay.server);
+    BOOST_REQUIRE(h.helm.has_value());
+    BOOST_TEST(h.helm->same_facts(kvm_report()));
+    BOOST_TEST(m::helm_faults(h).empty());
+    BOOST_TEST(agent.tick(now + 122'000) == 0U);  // unchanged
+    relay.vm_states = {{"s3_storage", "stopped", 1}};
+    BOOST_TEST(agent.tick(now + 183'000) == 1U);
+    BOOST_TEST((read_host(r, relay.server).helm->vms[0].state == m::helm_vm_state::stopped));
+    // A relay that is away leaves the record as it is.
+    relay.force_answer = std::pair<unsigned, std::string>{0, ""};
+    BOOST_TEST(agent.tick(now + 244'000) == 0U);
 }

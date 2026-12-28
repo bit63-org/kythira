@@ -803,7 +803,12 @@ and helm boots a host that is not running when told to cycle it. A
 fails and names the BMC driver. Released drives are sanitized the same
 way, with one `SERVICE_VM` sanitize per service VM holding one, finished
 on hull's `drive_sanitized` results (`helm_drive_sanitizer`, ticked by
-the leader's `sanitize_agent`).
+the leader's `sanitize_agent`). What helm reports of the host (task
+16c-2) comes back the same way: the leader's `helm_report_agent` reads
+each antikythera host's relay status at most once a minute and records
+helm's profile, key custody, service VM count, socket split and service
+VM states on the host when they change, and `helm_faults` names where
+they disagree with the record.
 
 As built (task 10c): for a `manual` host the boot node acts on nothing.
 It marks the power step started with the operator's task ("power on host

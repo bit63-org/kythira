@@ -896,7 +896,7 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // (4), no service VM credentials (4), no key custody, trust or hosted
     // software flag (3), no window confirmation or fingerprint (5), no
     // attested PCR 15 (4) and five empty counts (20), all zero bytes.
-    // Version 14 has no attested PCR 15, version 13 no window
+    // Version 15 has no helm report, version 14 no attested PCR 15, version 13 no window
     // confirmation, version 12 has no custody, trust or flag, version 11 no service VM
     // credentials, version 10 no
     // issuer, version 9 no attestation key or session,
@@ -909,11 +909,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 88U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 88, current.end(),
+    BOOST_TEST_REQUIRE(current.size() > 89U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 89, current.end(),
                                    [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 88);
+        std::vector<std::byte> out(current.begin(), current.end() - 89);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -922,13 +922,13 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
           older(8, 62), older(9, 63), older(10, 68), older(11, 72), older(12, 76), older(13, 79),
-          older(14, 84)}) {
+          older(14, 84), older(15, 88)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{16};
+    v1[0] = std::byte{17};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1157,6 +1157,16 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                         .ak_public = hash_of(3),
                                                         .certificate_issuer = hash_of(6)});
     ops.emplace_back(m::confirm_window_command{.host_id = 3, .fingerprint = std::string(64, 'a')});
+    ops.emplace_back(
+        m::report_helm_command{.host_id = 3,
+                               .report = {.profile = "kvm",
+                                          .custody = m::key_custody::tpm,
+                                          .service_vms = 1,
+                                          .split = 1,
+                                          .vms = {{.service = m::service_kind::khold,
+                                                   .state = m::helm_vm_state::sanitizing,
+                                                   .restarts = 65535}},
+                                          .changed_ms = 9}});
     BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 12);
 
     std::mt19937_64 rng(42);

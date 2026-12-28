@@ -682,6 +682,92 @@ struct enrollment_session_record {
 };
 
 /// A service VM's credentials on its host (task 7c, Requirement 17.5):
+/// A service VM's state as hull reports it through helm (antikythera
+/// `ServiceVmState`, the same numbers).
+enum class helm_vm_state : std::uint8_t {
+    running = 1,
+    restarting,
+    stopped,
+    sanitizing,
+};
+
+[[nodiscard]] constexpr auto to_string(helm_vm_state s) noexcept -> std::string_view {
+    switch (s) {
+        case helm_vm_state::running:
+            return "running";
+        case helm_vm_state::restarting:
+            return "restarting";
+        case helm_vm_state::stopped:
+            return "stopped";
+        case helm_vm_state::sanitizing:
+            return "sanitizing";
+    }
+    return "unknown";
+}
+
+struct helm_service_vm {
+    service_kind service = service_kind::khold;
+    helm_vm_state state = helm_vm_state::running;
+    std::uint16_t restarts = 0;
+
+    friend auto operator==(const helm_service_vm&, const helm_service_vm&) -> bool = default;
+};
+
+/// The socket split byte (antikythera proto/service_vm.hpp): 0 not mixed,
+/// 1 held, `0x80 | check` refused by hull's check 1-6.
+inline constexpr std::uint8_t helm_split_held = 1;
+inline constexpr std::uint8_t helm_split_refused = 0x80;
+inline constexpr std::uint8_t helm_max_split_check = 6;
+
+/// What a host's helm last reported of it through the EC2 module (task
+/// 16c-2): its hardware identity's profile, key custody, service VM count
+/// and socket split, and each service VM's newest state.
+struct helm_report {
+    std::string profile;                      ///< harbor, backplane, bluefield2, bluefield3 or kvm
+    key_custody custody = key_custody::none;  ///< none: helm reports none (a card)
+    std::uint8_t service_vms = 0;
+    std::uint8_t split = 0;
+    std::vector<helm_service_vm> vms;  ///< strictly increasing service
+    /// The registry clock when it last changed.
+    std::int64_t changed_ms = 0;
+
+    /// The same facts, whenever they were recorded.
+    [[nodiscard]] auto same_facts(const helm_report& o) const -> bool {
+        return profile == o.profile && custody == o.custody && service_vms == o.service_vms &&
+               split == o.split && vms == o.vms;
+    }
+
+    friend auto operator==(const helm_report&, const helm_report&) -> bool = default;
+};
+
+/// Why a helm report cannot be recorded, or nothing.
+[[nodiscard]] inline auto helm_report_fault(const helm_report& r) -> std::optional<std::string> {
+    static constexpr std::array<std::string_view, 5> profiles{"harbor", "backplane", "bluefield2",
+                                                              "bluefield3", "kvm"};
+    if (std::ranges::find(profiles, r.profile) == profiles.end()) {
+        return "a helm profile is harbor, backplane, bluefield2, bluefield3 or kvm";
+    }
+    if ((r.custody != key_custody::none) != (r.profile == "kvm")) {
+        return "helm reports key custody exactly on a kvm host";
+    }
+    const bool split_ok =
+        r.split == 0 || r.split == helm_split_held ||
+        (r.split > helm_split_refused && r.split <= (helm_split_refused | helm_max_split_check));
+    if (r.service_vms > 2 || (r.service_vms != 0 && r.profile != "kvm") || !split_ok ||
+        (r.split != 0 && r.service_vms == 0)) {
+        return "a helm report's service VM count or socket split does not fit its profile";
+    }
+    if (r.vms.size() > 2) {
+        return "a host runs at most one service VM per service";
+    }
+    for (std::size_t i = 1; i < r.vms.size(); ++i) {
+        if (r.vms[i - 1].service >= r.vms[i].service) {
+            return "a helm report's service VMs are in increasing service order";
+        }
+    }
+    return std::nullopt;
+}
+
 /// what an S3 service VM enrolled with in the host's current boot, kept
 /// apart from the host's own so neither renews as the other. Cleared when
 /// the host boots again, revoked with the host's.
@@ -808,6 +894,8 @@ struct host_record {
     /// which metal cannot predict. Its service VMs are held to it. Empty
     /// otherwise, and cleared whenever the host boots again.
     bytes provisioning_pcr;
+    /// What its helm last reported (task 16c-2); antikythera hosts only.
+    std::optional<helm_report> helm;
 
     /// The layout the host runs from its next boot on: a role change's,
     /// else a staged one, else its own.
@@ -833,6 +921,47 @@ struct host_record {
         }
     }
     return m;
+}
+
+/// Where what a host's helm reports disagrees with its record (task
+/// 16c-2), in words for an operator: the key custody, the service VMs its
+/// running layout has (once the host is past booting), a socket split
+/// hull refused on a mixed layout, and a service VM that is not running.
+[[nodiscard]] inline auto helm_faults(const host_record& h) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    if (!h.helm) {
+        return out;
+    }
+    const auto& r = *h.helm;
+    if (r.custody != h.custody) {
+        out.push_back("helm reports key custody " + std::string(to_string(r.custody)) +
+                      ", the record says " + std::string(to_string(h.custody)));
+    }
+    const bool booted = h.state == host_state::checking || h.state == host_state::ready ||
+                        h.state == host_state::in_service || h.state == host_state::cordoned ||
+                        h.state == host_state::draining || h.state == host_state::drained;
+    if (!booted) {
+        return out;
+    }
+    if (r.service_vms != h.layout.vms.size()) {
+        out.push_back("helm reports " + std::to_string(r.service_vms) +
+                      " service VMs, the layout has " + std::to_string(h.layout.vms.size()));
+    }
+    if (h.layout.mixed && (r.split & helm_split_refused) != 0) {
+        out.push_back("hull refused the socket split (check " +
+                      std::to_string(r.split & ~helm_split_refused) + "): the host runs dedicated");
+    }
+    for (const auto& vm : h.layout.vms) {
+        const auto it = std::ranges::find(r.vms, vm.service, &helm_service_vm::service);
+        if (it == r.vms.end()) {
+            out.push_back("hull reports no " + std::string(to_string(vm.service)) + " service VM");
+        } else if (it->state != helm_vm_state::running) {
+            out.push_back("the " + std::string(to_string(vm.service)) + " service VM is " +
+                          std::string(to_string(it->state)) + " (" + std::to_string(it->restarts) +
+                          " restarts)");
+        }
+    }
+    return out;
 }
 
 /// Requirement 1.7: a rack and the failure domains above the host it
@@ -1083,6 +1212,16 @@ struct confirm_window_command {
         -> bool = default;
 };
 
+/// What an antikythera host's helm reported through the EC2 module (task
+/// 16c-2), recorded by the leader's helm report agent when it changed.
+struct report_helm_command {
+    std::uint64_t host_id = 0;
+    helm_report report;
+
+    friend auto operator==(const report_helm_command&, const report_helm_command&)
+        -> bool = default;
+};
+
 /// The engine begins `kind` for the host's current state entry. Applying
 /// it again (a replay, a new leader) answers `existing`.
 struct begin_step_command {
@@ -1289,7 +1428,7 @@ using registry_operation = std::variant<
     open_window_command, begin_step_command, step_power_command, report_step_command,
     register_rack_command, update_rack_command, report_topology_command, report_checks_command,
     report_wipe_command, begin_enrollment_command, begin_service_enrollment_command,
-    set_service_certificate_command, confirm_window_command>;
+    set_service_certificate_command, confirm_window_command, report_helm_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1409,6 +1548,36 @@ inline auto get_kind(rc::reader& r) -> host_kind {
 }
 inline auto get_custody(rc::reader& r) -> key_custody {
     return r.enumeration<key_custody>(0, static_cast<std::uint8_t>(key_custody::software));
+}
+inline auto put(rc::writer& w, const helm_report& h) -> void {
+    w.str(h.profile).u8(static_cast<std::uint8_t>(h.custody)).u8(h.service_vms).u8(h.split);
+    w.u32(static_cast<std::uint32_t>(h.vms.size()));
+    for (const auto& vm : h.vms) {
+        w.u8(static_cast<std::uint8_t>(vm.service)).u8(static_cast<std::uint8_t>(vm.state));
+        w.u32(vm.restarts);
+    }
+    w.i64(h.changed_ms);
+}
+inline auto get_helm_report(rc::reader& r) -> helm_report {
+    helm_report h;
+    h.profile = r.str(registry_limits::name);
+    h.custody = get_custody(r);
+    h.service_vms = r.u8();
+    h.split = r.u8();
+    for (auto n = r.count(6, 2); n > 0; --n) {
+        helm_service_vm vm;
+        vm.service = get_service(r);
+        vm.state =
+            r.enumeration<helm_vm_state>(1, static_cast<std::uint8_t>(helm_vm_state::sanitizing));
+        const auto restarts = r.u32();
+        if (restarts > 0xFFFF) {
+            throw registry_codec_error("metal registry codec: restarts past 65535");
+        }
+        vm.restarts = static_cast<std::uint16_t>(restarts);
+        h.vms.push_back(vm);
+    }
+    h.changed_ms = r.i64();
+    return h;
 }
 inline auto get_state(rc::reader& r) -> host_state {
     return r.enumeration<host_state>(first_host_state, last_host_state);
@@ -1559,6 +1728,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 w.u64(c.host_id).i64(c.duration_ms).boolean(c.confirm_fingerprint);
             } else if constexpr (std::is_same_v<T, confirm_window_command>) {
                 w.u64(c.host_id).str(c.fingerprint);
+            } else if constexpr (std::is_same_v<T, report_helm_command>) {
+                w.u64(c.host_id);
+                put(w, c.report);
             } else if constexpr (std::is_same_v<T, begin_step_command>) {
                 w.u64(c.host_id);
                 put_state(w, c.state);
@@ -1872,6 +2044,12 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.fingerprint = r.str(registry_limits::hash * 2);
             return c;
         }
+        case 26: {
+            report_helm_command c;
+            c.host_id = r.u64();
+            c.report = get_helm_report(r);
+            return c;
+        }
         default:
             throw registry_codec_error("metal registry codec: unknown command");
     }
@@ -2148,7 +2326,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 15;
+    static constexpr std::uint8_t snapshot_version = 16;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -3420,6 +3598,43 @@ private:
         return host_result(h);
     }
 
+    auto apply_one(const registry_command& c, const report_helm_command& op) -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (h.kind != host_kind::antikythera) {
+            return fail(registry_status::invalid_parameter, "only an antikythera host has a helm");
+        }
+        if (h.state == host_state::retired) {
+            return wrong_state_result(h, "a retired host reports nothing");
+        }
+        if (auto f = helm_report_fault(op.report)) {
+            return fail(registry_status::invalid_parameter, *f);
+        }
+        if (h.helm && h.helm->same_facts(op.report)) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        h.helm = op.report;
+        h.helm->changed_ms = _clock_ms;
+        std::string detail = "helm: " + h.helm->profile;
+        if (h.helm->custody != key_custody::none) {
+            detail += ", key custody " + std::string(to_string(h.helm->custody));
+        }
+        for (const auto& vm : h.helm->vms) {
+            detail += ", " + std::string(to_string(vm.service)) + " service VM " +
+                      std::string(to_string(vm.state));
+        }
+        for (const auto& f : helm_faults(h)) {
+            detail += "; " + f;
+        }
+        append_event(h, c, event_kind::updated, h.state, h.state, std::move(detail));
+        return host_result(h);
+    }
+
     auto apply_one(const registry_command& c, const confirm_window_command& op) -> registry_result {
         auto it = _hosts.find(op.host_id);
         if (it == _hosts.end()) {
@@ -3785,6 +4000,10 @@ private:
             .boolean(h.allow_hosted_software);
         w.boolean(h.window_confirm).str(h.window_fingerprint);
         w.octets(h.provisioning_pcr);
+        w.boolean(h.helm.has_value());
+        if (h.helm) {
+            detail::put(w, *h.helm);
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3912,6 +4131,9 @@ private:
         }
         if (version >= 15) {
             h.provisioning_pcr = r.octets(registry_limits::hash);
+        }
+        if (version >= 16 && r.boolean()) {
+            h.helm = detail::get_helm_report(r);
         }
         return h;
     }

@@ -79,9 +79,11 @@
 ///                                   relay (task 16c, helm_driver.hpp),
 ///                                   dialled with the node's certificate
 ///                                   and CA: the `helm` power driver on boot
-///                                   nodes and the drive sanitizer on the
-///                                   leader. [none: helm steps fail saying
-///                                   so, sanitize steps wait]
+///                                   nodes, and on the leader the drive
+///                                   sanitizer and each antikythera host's
+///                                   helm report, read once a minute.
+///                                   [none: helm steps fail saying so,
+///                                   sanitize steps wait]
 ///   KYTHIRA_METAL_WORKFLOW_INTERVAL_MS  the leader's pass interval [1000]
 ///   KYTHIRA_METAL_STEP_DEADLINE_MS  a step's deadline            [1800000]
 ///   KYTHIRA_METAL_PROPOSE_TIMEOUT_MS    how long a proposal waits [5000]
@@ -911,6 +913,7 @@ public:
                 return _helm_sanitizer.get();
             },
             "sanitize@" + kythira::host_node_id_text(_settings.node_id));
+        (void)helm();  // and helm's reports into the records, on the leader
     }
 
     /// The `helm` drivers over the EC2 module's helm relay, made on first
@@ -933,6 +936,11 @@ public:
                                              "application/json", "kythira-metal");
             });
             _helm_sanitizer = std::make_unique<m::helm_drive_sanitizer>(_helm->relay());
+            if (_registry) {
+                _helm_reports = std::make_unique<m::helm_report_agent>(
+                    *_registry, _helm->relay(),
+                    "helm-reports@" + kythira::host_node_id_text(_settings.node_id));
+            }
         }
         return _helm.get();
     }
@@ -1584,6 +1592,9 @@ private:
                 }
                 (void)_service_agent->tick(now);
                 (void)_sanitize_agent->tick(now);
+                if (_helm_reports) {
+                    (void)_helm_reports->tick(now);
+                }
                 ++_passes;
             } catch (const std::exception& e) {
                 std::cerr << "metal: workflow pass failed: " << e.what() << std::endl;
@@ -1626,6 +1637,7 @@ private:
     std::unique_ptr<kythira::mtls::client> _helm_client;
     std::unique_ptr<m::helm_drivers> _helm;
     std::unique_ptr<m::helm_drive_sanitizer> _helm_sanitizer;
+    std::unique_ptr<m::helm_report_agent> _helm_reports;
     std::unique_ptr<api_type> _api;
     std::unique_ptr<kythira::https::server> _server;
     // The boot layer (task 5b-2).
