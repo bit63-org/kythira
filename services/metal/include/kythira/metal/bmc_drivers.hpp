@@ -46,6 +46,13 @@ public:
         -> std::optional<std::string> override {
         return _why;
     }
+    [[nodiscard]] auto apply_power_policy(const power_on_policy& /*policy*/)
+        -> tpm2::decoded<power_policy_state> override {
+        return tpm2::decoded<power_policy_state>::fail(_why);
+    }
+    [[nodiscard]] auto read_power_policy() -> tpm2::decoded<power_policy_state> override {
+        return tpm2::decoded<power_policy_state>::fail(_why);
+    }
 
 private:
     std::string _why;

@@ -340,3 +340,138 @@ BOOST_AUTO_TEST_CASE(credentials_unseal_through_kms) {
     BOOST_TEST(u.unseal(m::bytes(junk.begin(), junk.end())).error().find("HTTP 400") !=
                std::string::npos);
 }
+
+// az-cold-start task 3 (Requirements 5.2-5.3): a BMC that shows both
+// settings takes the restore policy and the delay in one PATCH, and what
+// it reads back carries the policy out.
+BOOST_AUTO_TEST_CASE(a_bmc_with_a_power_on_delay_takes_the_whole_policy) {
+    const std::string before = R"({"@odata.id": "/redfish/v1/Systems/system",
+      "PowerRestorePolicy": "AlwaysOff", "PowerOnDelaySeconds": 0})";
+    const std::string after = R"({"@odata.id": "/redfish/v1/Systems/system",
+      "PowerRestorePolicy": "AlwaysOn", "PowerOnDelaySeconds": 67})";
+    recording rec;
+    rec.exchanges = {
+        {"GET", "/redfish/v1/Systems", "", ok(openbmc_systems)},
+        {"GET", "/redfish/v1/Systems/system", "", ok(before)},
+        {"PATCH", "/redfish/v1/Systems/system",
+         R"({"PowerRestorePolicy":"AlwaysOn","PowerOnDelaySeconds":67})",
+         std::pair{204U, std::string()}},
+        {"GET", "/redfish/v1/Systems/system", "", ok(after)},
+    };
+    m::redfish_driver d(rec.transport(), login);
+    const m::power_on_policy want{.restore = m::power_restore::always_on, .delay_s = 67};
+    auto got = d.apply_power_policy(want);
+    BOOST_TEST_REQUIRE(got.ok(), got.error());
+    BOOST_TEST((got.value() ==
+                m::power_policy_state{.restore = m::power_restore::always_on, .delay_s = 67U}));
+    BOOST_TEST(!m::power_policy_fault(want, got.value()).has_value());
+    BOOST_TEST(rec.done());
+}
+
+// Most BMCs show PowerRestorePolicy and no PowerOnDelaySeconds: the PATCH
+// names only what the system shows, and the settings check says the host
+// will not wait (Requirement 5.7).
+BOOST_AUTO_TEST_CASE(a_bmc_without_a_delay_takes_the_restore_setting_and_is_flagged) {
+    recording rec;
+    const std::string sys = R"({"PowerState": "On", "PowerRestorePolicy": "LastState"})";
+    rec.exchanges = {
+        {"GET", "/redfish/v1/Systems", "", ok(idrac_systems)},
+        {"GET", idrac, "", ok(sys)},
+        {"PATCH", idrac, R"({"PowerRestorePolicy":"AlwaysOn"})", std::pair{200U, "{}"}},
+        {"GET", idrac, "", ok(R"({"PowerState": "On", "PowerRestorePolicy": "AlwaysOn"})")},
+        // A host with no wait in its policy (tier 0, slot 0) is no fault.
+        {"GET", idrac, "", ok(R"({"PowerState": "On", "PowerRestorePolicy": "AlwaysOn"})")},
+    };
+    m::redfish_driver d(rec.transport(), login);
+    const m::power_on_policy want{.restore = m::power_restore::always_on, .delay_s = 185};
+    auto got = d.apply_power_policy(want);
+    BOOST_TEST_REQUIRE(got.ok(), got.error());
+    BOOST_TEST(!got.value().delay_s.has_value());
+    const auto fault = m::power_policy_fault(want, got.value());
+    BOOST_TEST_REQUIRE(fault.has_value());
+    BOOST_TEST(fault->find("no delayed power-on") != std::string::npos, *fault);
+    auto now = d.read_power_policy();
+    BOOST_TEST_REQUIRE(now.ok(), now.error());
+    BOOST_TEST(
+        !m::power_policy_fault({.restore = m::power_restore::always_on, .delay_s = 0}, now.value())
+             .has_value());
+    BOOST_TEST(rec.done());
+}
+
+// With AlwaysOff nothing powers on by itself, so the delay is left alone;
+// a system with no PowerRestorePolicy at all, a refused PATCH and a value
+// Redfish does not name are the driver's errors.
+BOOST_AUTO_TEST_CASE(power_on_policy_refusals) {
+    {
+        recording rec;
+        const std::string sys = R"({"PowerRestorePolicy": "AlwaysOn", "PowerOnDelaySeconds": 5})";
+        rec.exchanges = {
+            {"GET", "/redfish/v1/Systems", "", ok(idrac_systems)},
+            {"GET", idrac, "", ok(sys)},
+            {"PATCH", idrac, R"({"PowerRestorePolicy":"AlwaysOff"})", std::pair{204U, ""}},
+            {"GET", idrac, "",
+             ok(R"({"PowerRestorePolicy": "AlwaysOff", "PowerOnDelaySeconds": 5})")},
+        };
+        m::redfish_driver d(rec.transport(), login);
+        const m::power_on_policy want{.restore = m::power_restore::always_off, .delay_s = 0};
+        auto got = d.apply_power_policy(want);
+        BOOST_TEST_REQUIRE(got.ok(), got.error());
+        BOOST_TEST(!m::power_policy_fault(want, got.value()).has_value());
+        BOOST_TEST(rec.done());
+    }
+    {
+        recording rec;
+        rec.exchanges = {{"GET", "/redfish/v1/Systems", "", ok(openbmc_systems)},
+                         {"GET", "/redfish/v1/Systems/system", "", ok(openbmc_system)}};
+        m::redfish_driver d(rec.transport(), login);
+        auto got = d.apply_power_policy({});
+        BOOST_TEST_REQUIRE(!got.ok());
+        BOOST_TEST(got.error().find("no PowerRestorePolicy") != std::string::npos, got.error());
+        BOOST_TEST(rec.done());
+    }
+    {
+        recording rec;
+        rec.exchanges = {
+            {"GET", "/redfish/v1/Systems", "", ok(idrac_systems)},
+            {"GET", idrac, "", ok(R"({"PowerRestorePolicy": "AlwaysOff"})")},
+            {"PATCH", idrac, R"({"PowerRestorePolicy":"AlwaysOn"})",
+             std::pair{400U, R"({"error": {"message": "Property is read-only"}})"}},
+        };
+        m::redfish_driver d(rec.transport(), login);
+        auto got = d.apply_power_policy({});
+        BOOST_TEST_REQUIRE(!got.ok());
+        BOOST_TEST(got.error().find("read-only") != std::string::npos, got.error());
+        BOOST_TEST(rec.done());
+    }
+    {
+        recording rec;
+        rec.exchanges = {
+            {"GET", "/redfish/v1/Systems", "", ok(idrac_systems)},
+            {"GET", idrac, "", ok(R"({"PowerRestorePolicy": "Sometimes"})")},
+            {"GET", idrac, "",
+             ok(R"({"PowerRestorePolicy": "AlwaysOn", "PowerOnDelaySeconds": -3})")},
+        };
+        m::redfish_driver d(rec.transport(), login);
+        BOOST_TEST(!d.read_power_policy().ok());
+        BOOST_TEST(!d.read_power_policy().ok());
+        BOOST_TEST(rec.done());
+    }
+}
+
+// The settings check's other faults: the wrong restore setting, a BMC
+// waiting a different time, and one that exposes no setting at all.
+BOOST_AUTO_TEST_CASE(the_settings_check_names_what_differs) {
+    const m::power_on_policy want{.restore = m::power_restore::always_on, .delay_s = 60};
+    auto f = m::power_policy_fault(want, {.restore = m::power_restore::last_state, .delay_s = 60U});
+    BOOST_TEST_REQUIRE(f.has_value());
+    BOOST_TEST(*f == "the BMC restores power last_state, not always_on");
+    f = m::power_policy_fault(want, {.restore = m::power_restore::always_on, .delay_s = 0U});
+    BOOST_TEST_REQUIRE(f.has_value());
+    BOOST_TEST(*f == "the BMC waits 0 s before powering on, not 60 s");
+    f = m::power_policy_fault(want, {});
+    BOOST_TEST_REQUIRE(f.has_value());
+    BOOST_TEST(*f == "the BMC exposes no power-restore setting");
+    BOOST_TEST(
+        !m::power_policy_fault(want, {.restore = m::power_restore::always_on, .delay_s = 60U})
+             .has_value());
+}

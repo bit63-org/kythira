@@ -19,6 +19,8 @@
 /// |---|---|---|
 /// | read power state | `chassis power status` | `Chassis Power is on` / `off` |
 /// | power on, off, cycle | `chassis power on` / `off` / `cycle` | the exit status |
+/// | power-on policy | `chassis policy always-on` / `always-off` / `previous`, then `chassis
+/// status` | `Power Restore Policy : always-on` (IPMI has no power-on delay) |
 /// | next boot | `chassis bootdev pxe options=efiboot` or `disk options=efiboot` | the exit status
 /// |
 ///
@@ -240,6 +242,66 @@ public:
         return status_of(
             run({"chassis", "bootdev", source == boot_source::network_once ? "pxe" : "disk",
                  "options=efiboot"}));
+    }
+
+    /// az-cold-start task 3: `chassis policy always-on|always-off|previous`
+    /// (IPMI Set Power Restore Policy). IPMI has no power-on delay, so the
+    /// state read back never has one, and `power_policy_fault` reports a
+    /// host that should wait (Requirement 5.7).
+    [[nodiscard]] auto apply_power_policy(const power_on_policy& policy)
+        -> tpm2::decoded<power_policy_state> override {
+        using result = tpm2::decoded<power_policy_state>;
+        std::string arg = "always-on";
+        if (policy.restore == power_restore::always_off) {
+            arg = "always-off";
+        } else if (policy.restore == power_restore::last_state) {
+            arg = "previous";
+        }
+        if (auto e = status_of(run({"chassis", "policy", arg}))) {
+            return result::fail(*e);
+        }
+        return read_power_policy();
+    }
+
+    /// `chassis status`'s `Power Restore Policy : always-on` line.
+    [[nodiscard]] auto read_power_policy() -> tpm2::decoded<power_policy_state> override {
+        using result = tpm2::decoded<power_policy_state>;
+        auto r = run({"chassis", "status"});
+        if (!r) {
+            return result::fail(r.error());
+        }
+        constexpr std::string_view key = "Power Restore Policy";
+        const auto& o = r->output;
+        const auto at = o.find(key);
+        if (at == std::string::npos) {
+            return result::fail("ipmitool: no power restore policy in its answer: " +
+                                first_line(o));
+        }
+        const auto colon = o.find(':', at + key.size());
+        const auto end = o.find('\n', at);
+        if (colon == std::string::npos || (end != std::string::npos && colon > end)) {
+            return result::fail("ipmitool: the power restore policy line has no value");
+        }
+        auto value = std::string_view(o).substr(
+            colon + 1, end == std::string::npos ? std::string_view::npos : end - colon - 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) {
+            value.remove_suffix(1);
+        }
+        power_policy_state out;
+        if (value == "always-on") {
+            out.restore = power_restore::always_on;
+        } else if (value == "always-off") {
+            out.restore = power_restore::always_off;
+        } else if (value == "previous") {
+            out.restore = power_restore::last_state;
+        } else if (value != "unknown") {
+            return result::fail("ipmitool: power restore policy " + std::string(value) +
+                                " is not one IPMI names");
+        }
+        return out;
     }
 
 private:

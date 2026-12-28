@@ -103,11 +103,11 @@ beside the image as a systemd credential (task 6b-2).
 | `include/kythira/metal/metal_signer.hpp` | signs an admin API request (the CLI and the tests) | 3 |
 | `include/kythira/metal/workflow.hpp` | the workflow engine (`plan`, `workflow_engine`), the `host_power` driver interface and the boot node's `boot_agent` over a `power_step_link` (the registry, or the uplink) | 4a, 5b-2a |
 | `include/kythira/metal/wipe_report.hpp` | the wipe image's per-drive report (sanitize method and status, the TPM cleared), its rules and codec, and the drives it lists for destruction | 12a |
-| `include/kythira/metal/redfish_driver.hpp` | the `redfish` power driver over a pinned-certificate transport, its inventory, and BMC logins unsealed with KMS | 10a |
-| `include/kythira/metal/ipmi_driver.hpp` | the `ipmi` power driver over `ipmitool` (cipher suite 17, the password in the environment), and `run_command` (a child without a shell, with a deadline) | 10b |
+| `include/kythira/metal/redfish_driver.hpp` | the `redfish` power driver over a pinned-certificate transport, its inventory, its power-on policy (`PowerRestorePolicy`, `PowerOnDelaySeconds`; az-cold-start 3), and BMC logins unsealed with KMS | 10a |
+| `include/kythira/metal/ipmi_driver.hpp` | the `ipmi` power driver over `ipmitool` (cipher suite 17, the password in the environment; `chassis policy` for the power-on policy, az-cold-start 3), and `run_command` (a child without a shell, with a deadline) | 10b |
 | `include/kythira/metal/bmc_drivers.hpp` | the boot node's per-host `redfish` and `ipmi` drivers, built from the host's power settings with the login unsealed once per setting | 10d |
 | `include/kythira/metal/wipe_wire.hpp` | the wipe image's report as JSON, and the data layer taking it from a boot node (`accept_wipe`) | 12b |
-| `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults, and the environment that plays the rest of the system for them | 4a |
+| `include/kythira/metal/simulated_hosts.hpp` | the `simulated` power driver, simulated hosts with injectable faults and a power-on policy the fleet applies after an outage (az-cold-start 3), and the environment that plays the rest of the system for them | 4a |
 | `cmd/kythira_metal/` | the `kythira-metal` CLI: one subcommand per operation | 3 |
 | `include/kythira/metal/tpm2_wire.hpp` | bounds-checked decoders for `TPM2B_PUBLIC`, `TPMS_ATTEST` (quote, certify) and `TPMT_SIGNATURE` | 8 |
 | `include/kythira/metal/tpm2_crypto.hpp` | object names, KDFa/KDFe, MakeCredential (RSA and ECC EKs), ActivateCredential in software, TPM signature checks | 8 |
