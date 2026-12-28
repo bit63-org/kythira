@@ -157,6 +157,24 @@ inline constexpr std::uint8_t last_host_state = static_cast<std::uint8_t>(host_s
     }
 }
 
+/// The states that hold the certificate an enrollment issued, in which a
+/// host renews and may enroll again without leaving its state
+/// (az-cold-start Requirement 9.2): after a power loss it boots, quotes
+/// and is issued a new certificate while staying, say, `in_service`.
+[[nodiscard]] constexpr auto holds_certificate(host_state s) noexcept -> bool {
+    switch (s) {
+        case host_state::checking:
+        case host_state::ready:
+        case host_state::in_service:
+        case host_state::cordoned:
+        case host_state::draining:
+        case host_state::drained:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /// Requirement 1.3, the whole table. `failed_from` is the state a `failed`
 /// host failed from; it is ignored for any other `from`.
 ///
@@ -996,7 +1014,9 @@ struct transition_command {
     friend auto operator==(const transition_command&, const transition_command&) -> bool = default;
 };
 
-/// A renewal's new certificate (Requirement 6.4).
+/// A renewal's new certificate (Requirement 6.4), or a re-enrollment's
+/// (az-cold-start task 10, Requirement 9.2): an enrolled host that booted
+/// again enrolled with a fresh quote and keeps its state.
 struct set_certificate_command {
     std::uint64_t host_id = 0;
     std::string certificate_serial;
@@ -1006,6 +1026,14 @@ struct set_certificate_command {
     /// PCR 15 as the renewal's quote attested it (task 16); appended after
     /// the issuer, empty when the policy does not take it.
     bytes provisioning_pcr;
+    /// A TPM re-enrollment: the new boot's attestation key, which must be
+    /// the key of the open enrollment session. Appended after PCR 15
+    /// (the issuer and PCR 15 then written even when empty), with
+    /// `by_window`.
+    bytes ak_public;
+    /// A re-enrollment through an enrollment window (Requirement 9.3):
+    /// uses the window up.
+    bool by_window = false;
 
     friend auto operator==(const set_certificate_command&, const set_certificate_command&)
         -> bool = default;
@@ -1481,11 +1509,16 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                 }
             } else if constexpr (std::is_same_v<T, set_certificate_command>) {
                 w.u64(c.host_id).str(c.certificate_serial);
-                if (!c.certificate_issuer.empty() || !c.provisioning_pcr.empty()) {
+                const bool again = !c.ak_public.empty() || c.by_window;
+                const bool pcr = !c.provisioning_pcr.empty() || again;
+                if (!c.certificate_issuer.empty() || pcr) {
                     w.octets(c.certificate_issuer);
                 }
-                if (!c.provisioning_pcr.empty()) {
+                if (pcr) {
                     w.octets(c.provisioning_pcr);
+                }
+                if (again) {
+                    w.octets(c.ak_public).boolean(c.by_window);
                 }
             } else if constexpr (std::is_same_v<T, put_image_command>) {
                 w.str(c.name)
@@ -1672,6 +1705,10 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             }
             if (!r.rest().empty()) {
                 c.provisioning_pcr = r.octets(registry_limits::hash);
+            }
+            if (!r.rest().empty()) {
+                c.ak_public = r.octets(registry_limits::tpm_object);
+                c.by_window = r.boolean();
             }
             return c;
         }
@@ -2722,23 +2759,13 @@ private:
             return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
         }
         host_record& h = it->second;
-        switch (h.state) {
-            case host_state::checking:
-            case host_state::ready:
-            case host_state::in_service:
-            case host_state::cordoned:
-            case host_state::draining:
-            case host_state::drained:
-                break;
-            default: {
-                auto r =
-                    fail(registry_status::wrong_state, "a " + std::string(to_string(h.state)) +
-                                                           " host does not renew its certificate");
-                r.id = h.host_id;
-                r.version = h.version;
-                r.state = h.state;
-                return r;
-            }
+        if (!holds_certificate(h.state)) {
+            auto r = fail(registry_status::wrong_state, "a " + std::string(to_string(h.state)) +
+                                                            " host does not renew its certificate");
+            r.id = h.host_id;
+            r.version = h.version;
+            r.state = h.state;
+            return r;
         }
         if (op.certificate_serial.empty()) {
             return fail(registry_status::invalid_parameter, "empty certificate serial");
@@ -2748,14 +2775,38 @@ private:
             r.existing = true;
             return r;
         }
+        if (!op.ak_public.empty() && op.by_window) {
+            return fail(registry_status::invalid_parameter,
+                        "a re-enrollment is by a TPM or through a window, not both");
+        }
+        if (!op.ak_public.empty() &&
+            (!h.enrollment || h.enrollment->renewal || h.enrollment->ak_public != op.ak_public)) {
+            // Only the finish of the session begun for this boot moves the
+            // host to a new attestation key.
+            return wrong_state_result(
+                h, "a re-enrollment's attestation key is the one its open session was begun with");
+        }
+        if (op.by_window && (h.window_expires_ms == 0 || _clock_ms >= h.window_expires_ms)) {
+            return wrong_state_result(h, "no enrollment window is open for the host");
+        }
         h.certificate_serial = op.certificate_serial;
         h.certificate_issuer = op.certificate_issuer;
         if (!op.provisioning_pcr.empty()) {
             h.provisioning_pcr = op.provisioning_pcr;
         }
         h.enrollment.reset();
-        append_event(h, c, event_kind::certificate, h.state, h.state,
-                     "certificate " + op.certificate_serial);
+        std::string detail = "certificate " + op.certificate_serial;
+        if (!op.ak_public.empty()) {
+            h.ak_public = op.ak_public;
+            detail = "enrolled again, " + detail;
+        }
+        if (op.by_window) {
+            h.window_expires_ms = 0;
+            h.window_confirm = false;
+            h.window_fingerprint.clear();
+            detail = "enrolled again through a window, " + detail;
+        }
+        append_event(h, c, event_kind::certificate, h.state, h.state, detail);
         return host_result(h);
     }
 
@@ -2791,8 +2842,11 @@ private:
                 return fail(registry_status::invalid_parameter,
                             "an enrollment needs the endorsement key and the credential's digest");
             }
-            if (h.state != host_state::enrolling) {
-                return wrong_state_result(h, "a host enrolls only while enrolling");
+            if (h.state != host_state::enrolling && !holds_certificate(h.state)) {
+                return wrong_state_result(
+                    h,
+                    "a host enrolls only while enrolling, or again once it holds a "
+                    "certificate (az-cold-start Requirement 9.2)");
             }
         }
         h.enrollment = e;
@@ -3345,7 +3399,17 @@ private:
             case host_state::enrolling:
                 break;
             default:
-                return wrong_state_result(h, "a window is for a host not yet enrolled");
+                // An enrolled host enrolls through a window again only if it
+                // enrolled through one (az-cold-start Requirement 9.3): its
+                // certificate expired while it was off, and it has no TPM
+                // to quote with.
+                if (h.state == effective && holds_certificate(h.state) &&
+                    (h.trust_level == trust::window || h.trust_level == trust::hosted_software)) {
+                    break;
+                }
+                return wrong_state_result(h,
+                                          "a window is for a host not yet enrolled, or one "
+                                          "that enrolled through a window");
         }
         h.window_expires_ms = _clock_ms + op.duration_ms;
         h.window_confirm = op.confirm_fingerprint;

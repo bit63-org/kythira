@@ -5,6 +5,15 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 28, 2026)
 
+- **Metal hosts in service enroll again after a reboot.** A host that
+  lost power and came back could not enroll, because only a host on its
+  way into service was allowed to; it now enrolls again by the same
+  attested path (a fresh quote and credential activation) and stays in
+  its state, with a new certificate and attestation key. A quote of
+  changed firmware cordons it, as at renewal. A host without a TPM that
+  enrolled through an enrollment window gets another window from the
+  operator and enrolls through it the same way.
+
 - **An SNS node that gains a replica mid-move no longer sends a message
   twice.** With topic groups placed apart, a data node reaches the
   groups it holds no replica of at the other data nodes, and switches to

@@ -605,8 +605,12 @@ BOOST_AUTO_TEST_CASE(enrollment_windows_close_at_enrollment) {
     BOOST_TEST(h.sm.host(id)->window_expires_ms == h.now + 600'000);
     h.walk(id, {booting, enrolling, checking});
     BOOST_TEST(h.sm.host(id)->window_expires_ms == 0);
-    BOOST_TEST((h.run(m::open_window_command{.host_id = id, .duration_ms = 600'000}).status ==
-                m::registry_status::wrong_state));
+    // It enrolled without a quote, so it is a window host: once enrolled it
+    // gets another window only to enroll again in place (az-cold-start
+    // Requirement 9.3), and from no state without a certificate.
+    BOOST_TEST((h.sm.host(id)->trust_level == m::trust::window));
+    BOOST_TEST_REQUIRE(h.run(m::open_window_command{.host_id = id, .duration_ms = 600'000}).ok());
+    BOOST_TEST(h.sm.host(id)->state == checking);
     // Antikythera hosts enroll only with a TPM.
     const auto vm = h.register_machine(2, m::host_role::vm_host).id;
     BOOST_TEST((h.run(m::open_window_command{.host_id = vm, .duration_ms = 600'000}).status ==
@@ -1051,6 +1055,12 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         .host_id = 3, .certificate_serial = "ef", .certificate_issuer = hash_of(6)});
     ops.emplace_back(m::set_certificate_command{
         .host_id = 3, .certificate_serial = "ef", .provisioning_pcr = hash_of(15)});
+    ops.emplace_back(m::set_certificate_command{.host_id = 3,
+                                                .certificate_serial = "f0",
+                                                .certificate_issuer = hash_of(6),
+                                                .ak_public = hash_of(8)});
+    ops.emplace_back(
+        m::set_certificate_command{.host_id = 3, .certificate_serial = "f1", .by_window = true});
     ops.emplace_back(m::put_image_command{.name = "i",
                                           .role = m::host_role::vm_host,
                                           .kind = m::host_kind::antikythera,
@@ -1147,7 +1157,7 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                         .ak_public = hash_of(3),
                                                         .certificate_issuer = hash_of(6)});
     ops.emplace_back(m::confirm_window_command{.host_id = 3, .fingerprint = std::string(64, 'a')});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 10);
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 12);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1219,14 +1229,20 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
         } else if (std::holds_alternative<m::open_window_command>(op)) {
             older = {bytes.size() - 1};  // before task 21b's confirmation flag
         } else if (const auto* sc = std::get_if<m::set_certificate_command>(&op)) {
-            // Before task 14a-2's issuer, and before task 16's PCR 15.
-            const bool pcr = !sc->provisioning_pcr.empty();
-            const auto before_pcr = bytes.size() - (pcr ? 4 + sc->provisioning_pcr.size() : 0);
-            if (!sc->certificate_issuer.empty() || pcr) {
-                older.insert(before_pcr - 4 - sc->certificate_issuer.size());
+            // Before task 14a-2's issuer, before task 16's PCR 15, and
+            // before az-cold-start task 10's re-enrollment fields.
+            const bool again = !sc->ak_public.empty() || sc->by_window;
+            const bool pcr = !sc->provisioning_pcr.empty() || again;
+            const auto before_again = bytes.size() - (again ? 4 + sc->ak_public.size() + 1 : 0);
+            const auto before_pcr = before_again - (pcr ? 4 + sc->provisioning_pcr.size() : 0);
+            if (again) {
+                older.insert(before_again);
             }
             if (pcr) {
                 older.insert(before_pcr);
+            }
+            if (!sc->certificate_issuer.empty() || pcr) {
+                older.insert(before_pcr - 4 - sc->certificate_issuer.size());
             }
         }
         for (std::size_t cut = 0; cut < bytes.size(); ++cut) {

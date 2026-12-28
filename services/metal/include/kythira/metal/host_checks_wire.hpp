@@ -228,6 +228,15 @@ struct checks_answer {
         return {.status = 403, .detail = sub.error()};
     }
     const auto seq = sub->seq;
+    if (h->state != host_state::checking && holds_certificate(h->state)) {
+        // A host that enrolled again in place after a reboot (az-cold-start
+        // task 10) took its checks when it entered service, and its state
+        // does not change: nothing is open to take them.
+        return {.status = 200,
+                .outcome = "done",
+                .detail = "the host is " + std::string(to_string(h->state)) +
+                          "; no checks step is open, so the report is not recorded"};
+    }
     // Only the host can sign, so only the host learns its step: a report
     // for another step is answered with the current one, and the host
     // signs again for it. The report stays bound to a step, so an old one

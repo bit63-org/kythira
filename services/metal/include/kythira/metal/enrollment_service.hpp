@@ -623,7 +623,11 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
             return detail::unavailable();
         }
     }
-    if (v->host.state != host_state::enrolling) {
+    // An enrolled host that booted again (a power loss, its copy on the
+    // drive) enrolls again in place (az-cold-start Requirement 9.2): the
+    // same attested path, and its state is left as it is.
+    const bool again = holds_certificate(v->host.state);
+    if (v->host.state != host_state::enrolling && !again) {
         return detail::refuse(409, "not_allowed",
                               "the host is " + std::string(to_string(v->host.state)) +
                                   "; it enrolls only once its role image boots");
@@ -635,6 +639,10 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
         const std::string why =
             "helm keeps this host's keys in software, yet it enrolled with a TPM; such a host "
             "enrolls only through an enrollment window (Requirement 6.7)";
+        if (again) {
+            // Refused, not failed: what it serves with now is unchanged.
+            return detail::refuse(403, "attestation_failed", why);
+        }
         (void)registry.propose({.now_ms = now_ms,
                                 .actor = actor,
                                 .op = transition_command{.host_id = v->host.host_id,
@@ -694,7 +702,8 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     if (boot_node && h.boot_node != *boot_node) {
         return detail::refuse(403, "not_allowed", "the host is not this boot node's");
     }
-    if (h.state != host_state::enrolling || !h.enrollment || h.enrollment->renewal) {
+    const bool again = holds_certificate(h.state);
+    if ((h.state != host_state::enrolling && !again) || !h.enrollment || h.enrollment->renewal) {
         return detail::refuse(409, "no_session", "no enrollment session is open; begin again");
     }
     if (!v->policy) {
@@ -704,6 +713,23 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
                                                detail::at_ms(now_ms));
     const auto actor = detail::actor_for(h.host_id, boot_node);
     if (!verdict.accepted()) {
+        if (!verdict.mismatches.empty() && again) {
+            // Firmware or image changed while the host was off: out of
+            // service at once, as at renewal (Requirement 9.2).
+            const auto why = detail::describe(verdict.mismatches, "at enrollment");
+            const auto to =
+                h.state == host_state::in_service ? host_state::cordoned : host_state::failed;
+            if (allowed_transition(h.state, to)) {
+                (void)registry.propose({.now_ms = now_ms,
+                                        .actor = actor,
+                                        .op = transition_command{.host_id = h.host_id,
+                                                                 .from = h.state,
+                                                                 .to = to,
+                                                                 .expected_version = h.version,
+                                                                 .reason = why}});
+            }
+            return detail::refuse(403, "attestation_failed", why);
+        }
         if (!verdict.mismatches.empty()) {
             // A genuine quote of a boot the registry does not expect.
             (void)registry.propose(
@@ -723,6 +749,27 @@ inline auto service_renewal_view(registry_access& registry, const renewal_caller
     auto issued = issuer({.host_id = h.host_id, .kind = h.kind, .csr_pem = verdict.csr_pem});
     if (!issued) {
         return detail::refuse(500, "unavailable", "the CA did not issue: " + issued.error());
+    }
+    if (again) {
+        // Its firmware PCRs were pinned at its first enrollment, so the
+        // quote matched them and pins nothing new.
+        const auto r = registry.propose(
+            {.now_ms = now_ms,
+             .actor = actor,
+             .op = set_certificate_command{.host_id = h.host_id,
+                                           .certificate_serial = issued->serial_hex,
+                                           .certificate_issuer = issued->issuer_key_sha256,
+                                           .provisioning_pcr = verdict.attested_provisioning,
+                                           .ak_public = verdict.ak_public}});
+        if (!r) {
+            return detail::unavailable();
+        }
+        if (!r->ok()) {
+            return detail::refuse(409, "no_session", r->detail + "; begin again");
+        }
+        return {.status = 200,
+                .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
+                                                 issued->not_after)};
     }
     transition_command t{.host_id = h.host_id,
                          .from = host_state::enrolling,
@@ -992,7 +1039,11 @@ inline constexpr std::string_view host_renew_window_path = "/kythira-metal/v1/ho
         return detail::refuse(403, "not_allowed",
                               "the window is for the host's registered MACs only");
     }
-    if (h->state != host_state::booting && h->state != host_state::enrolling) {
+    // A host that enrolled through a window and holds a certificate enrolls
+    // through the next window in place (az-cold-start Requirement 9.3);
+    // the registry opened that window only for such a host.
+    const bool again = holds_certificate(h->state);
+    if (h->state != host_state::booting && h->state != host_state::enrolling && !again) {
         return detail::refuse(409, "not_allowed",
                               "the host is " + std::string(to_string(h->state)) +
                                   "; it enrolls only once its role image boots");
@@ -1041,6 +1092,24 @@ inline constexpr std::string_view host_renew_window_path = "/kythira-metal/v1/ho
     auto issued = issuer({.host_id = h->host_id, .kind = h->kind, .csr_pem = csr->pem});
     if (!issued) {
         return detail::refuse(500, "unavailable", "the CA did not issue: " + issued.error());
+    }
+    if (again) {
+        const auto r = registry.propose(
+            {.now_ms = now_ms,
+             .actor = actor,
+             .op = set_certificate_command{.host_id = h->host_id,
+                                           .certificate_serial = issued->serial_hex,
+                                           .certificate_issuer = issued->issuer_key_sha256,
+                                           .by_window = true}});
+        if (!r) {
+            return detail::unavailable();
+        }
+        if (!r->ok()) {
+            return detail::refuse(409, "not_allowed", r->detail);
+        }
+        return {.status = 200,
+                .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
+                                                 issued->not_after)};
     }
     const auto r = registry.propose(
         {.now_ms = now_ms,
