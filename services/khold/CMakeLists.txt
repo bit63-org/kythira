@@ -21,6 +21,22 @@ target_include_directories(kythira_khold INTERFACE "${KYTHIRA_KHOLD_INCLUDE_DIR}
 target_link_libraries(kythira_khold INTERFACE kythira_core_headers antikythera::proto)
 target_compile_features(kythira_khold INTERFACE cxx_std_23)
 
+# antikythera's object store client (task 27b), compiled here from the
+# sources the overlay port installs, for the same reason as the EC2
+# module's mailbox codec: vcpkg would build it with the consumer's
+# compiler, and it needs std::expected, which every khold build has. The
+# snapshot upload (27e) and restore (28b) link it; the khold headers that
+# only use its types (snapshot_geometry.hpp) need just antikythera::proto.
+# antikythera's own tidy and fuzz legs check it.
+find_package(Threads REQUIRED)
+if(OpenSSL_FOUND AND ANTIKYTHERA_PROTO_OBJSTORE_SOURCES)
+    add_library(kythira_khold_ak_objstore STATIC ${ANTIKYTHERA_PROTO_OBJSTORE_SOURCES})
+    target_link_libraries(kythira_khold_ak_objstore
+        PUBLIC antikythera::proto OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    target_compile_features(kythira_khold_ak_objstore PUBLIC cxx_std_23)
+    set_target_properties(kythira_khold_ak_objstore PROPERTIES CXX_CLANG_TIDY "")
+endif()
+
 # khold_node (task 1 placeholder; the daemon grows from task 13 on), before
 # the tests, which run it.
 add_subdirectory(cmd)

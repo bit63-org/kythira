@@ -7,8 +7,9 @@
 # headers need C++23 (std::expected), which GCC 13+ and Clang 19+ provide
 # over libstdc++. ANTIKYTHERA_PROTO_MAILBOX_SOURCE names helm's mailbox
 # codec source, and ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES the hold volume
-# master's (hold/master/master.hpp), which a consumer compiles itself where
-# std::expected exists.
+# master's (hold/master/master.hpp), and ANTIKYTHERA_PROTO_OBJSTORE_SOURCES
+# the object store client's (objstore/, OpenSSL), which a consumer compiles
+# itself where std::expected exists.
 
 if(NOT TARGET antikythera::proto)
     get_filename_component(_ak_proto_prefix "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
@@ -22,4 +23,5 @@ set(ANTIKYTHERA_PROTO_MAILBOX_SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/helm/mailbox
 set(ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/src/hold/master/master.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/hold/master/master_state.cpp")
+file(GLOB ANTIKYTHERA_PROTO_OBJSTORE_SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/objstore/*.cpp")
 set(antikythera-proto_FOUND TRUE)

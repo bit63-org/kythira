@@ -31,6 +31,16 @@ controller signs, and helm's mailbox slot codec for the commands.
   (`.kiro/specs/ec2-compatible-api/` task 9) rather than porting the rules.
   Installed as source for the same reason as the mailbox codec, named in
   `ANTIKYTHERA_PROTO_HOLD_MASTER_SOURCES`.
+- `include/antikythera/objstore/*.hpp` and
+  `share/antikythera-proto/src/objstore/*.cpp`: antikythera's object store
+  client (image manifest versions 1 and 2, `ObjectStore` with list and
+  remove, the S3 client and SigV4 signer, the HTTP response and
+  ListObjectsV2 parsers, the streamed manifest reader, `Fetcher` and
+  `ChunkCache`). khold's snapshots
+  upload chunks and column parts with it and restores fetch them
+  (`.kiro/specs/khold-block-service/` tasks 27-28). Installed as source for
+  the same reason as the mailbox codec, named in
+  `ANTIKYTHERA_PROTO_OBJSTORE_SOURCES`; it needs OpenSSL.
 - `share/antikythera-proto/antikythera-proto-config.cmake`: the
   `antikythera::proto` interface target, whose include directory is
   `include/antikythera`, so a consumer writes `#include "proto/volume_layout.hpp"`
