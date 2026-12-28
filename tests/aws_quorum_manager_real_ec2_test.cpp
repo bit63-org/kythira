@@ -46,6 +46,7 @@
 #include <aws/ec2/model/DisassociateAddressRequest.h>
 #include <aws/ec2/model/DisassociateRouteTableRequest.h>
 #include <aws/ec2/model/Filter.h>
+#include <aws/ec2/model/InstanceStateName.h>
 #include <aws/ec2/model/IpPermission.h>
 #include <aws/ec2/model/IpRange.h>
 #include <aws/ec2/model/ModifyNetworkInterfaceAttributeRequest.h>
@@ -75,6 +76,7 @@
 #include "ordered_global_fixtures.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
@@ -1111,62 +1113,129 @@ struct RealEc2Fixture : signal_cleanup_target {
         return std::string(out.GetResult().GetOutput());
     }
 
-    // Stops an instance via the EC2 StopInstances API and polls until the instance
-    // reaches the "stopped" state (or until a 3-minute deadline).  Stopping an
-    // instance — rather than quarantining its SG — is the reliable way to make it
-    // appear as non-running to DescribeInstanceStatus.
+    // The instance's current state name ("pending", "running", "stopping",
+    // "stopped", ...), or "unknown" when DescribeInstances fails or has not
+    // caught up with the instance yet.
+    auto instance_state(const std::string& ec2_id) -> Aws::EC2::Model::InstanceStateName {
+        Aws::EC2::Model::DescribeInstancesRequest poll;
+        poll.AddInstanceIds(ec2_id);
+        auto p = ec2->DescribeInstances(poll);
+        if (!p.IsSuccess()) {
+            return Aws::EC2::Model::InstanceStateName::NOT_SET;
+        }
+        const auto& res = p.GetResult().GetReservations();
+        if (res.empty() || res[0].GetInstances().empty()) {
+            return Aws::EC2::Model::InstanceStateName::NOT_SET;
+        }
+        return res[0].GetInstances()[0].GetState().GetName();
+    }
+
+    static auto state_text(Aws::EC2::Model::InstanceStateName st) -> std::string {
+        if (st == Aws::EC2::Model::InstanceStateName::NOT_SET) {
+            return "unknown";
+        }
+        return std::string(
+            Aws::EC2::Model::InstanceStateNameMapper::GetNameForInstanceStateName(st));
+    }
+
+    // Polls every 5 s until the instance is in one of `wanted` or `budget`
+    // runs out, and returns the last state seen.
+    auto wait_for_state(const std::string& ec2_id,
+                        std::initializer_list<Aws::EC2::Model::InstanceStateName> wanted,
+                        std::chrono::seconds budget) -> Aws::EC2::Model::InstanceStateName {
+        auto deadline = std::chrono::steady_clock::now() + budget;
+        auto st = Aws::EC2::Model::InstanceStateName::NOT_SET;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::seconds{5});
+            st = instance_state(ec2_id);
+            if (std::ranges::find(wanted, st) != wanted.end()) {
+                return st;
+            }
+        }
+        return st;
+    }
+
+    // Stops an instance via the EC2 StopInstances API and waits until it is
+    // "stopped". Stopping an instance — rather than quarantining its SG — is
+    // the reliable way to make it appear as non-running to DescribeInstances.
+    //
+    // A guest that is slow to shut down can hold an instance in "stopping"
+    // for many minutes, so after three minutes the stop is re-sent with
+    // Force (EC2's "force stop", which skips the guest's flush) and the wait
+    // gets four more. If the instance is still not stopped the case fails
+    // here, naming the state, instead of carrying on. The old helpers gave
+    // up silently after three minutes each and ignored StartInstances'
+    // answer, so a slow stop or a refused start surfaced only as a bare
+    // "live_node_count 0 != 1" (Real Cloud Tests run 52328884605, x64, where
+    // the case spent the full six minutes in the two helpers).
     void stop_instance(const std::string& ec2_id) {
+        using S = Aws::EC2::Model::InstanceStateName;
         Aws::EC2::Model::StopInstancesRequest req;
         req.AddInstanceIds(ec2_id);
         auto out = ec2->StopInstances(req);
         BOOST_REQUIRE_MESSAGE(out.IsSuccess(), "StopInstances failed for " + ec2_id + ": " +
                                                    std::string(out.GetError().GetMessage()));
 
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
-        while (std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::seconds{5});
-            Aws::EC2::Model::DescribeInstancesRequest poll;
-            poll.AddInstanceIds(ec2_id);
-            auto p = ec2->DescribeInstances(poll);
-            if (!p.IsSuccess()) {
-                continue;
+        auto st = wait_for_state(ec2_id, {S::stopped, S::terminated}, std::chrono::minutes{3});
+        if (st != S::stopped && st != S::terminated) {
+            BOOST_TEST_MESSAGE("[aws-real-ec2] " + ec2_id + " still " + state_text(st) +
+                               " 3 min after StopInstances; forcing the stop");
+            Aws::EC2::Model::StopInstancesRequest force;
+            force.AddInstanceIds(ec2_id);
+            force.SetForce(true);
+            auto fout = ec2->StopInstances(force);
+            if (!fout.IsSuccess()) {
+                BOOST_TEST_MESSAGE("[aws-real-ec2] forced StopInstances failed for " + ec2_id +
+                                   ": " + std::string(fout.GetError().GetMessage()));
             }
-            const auto& res = p.GetResult().GetReservations();
-            if (res.empty() || res[0].GetInstances().empty()) {
-                continue;
-            }
-            auto st = res[0].GetInstances()[0].GetState().GetName();
-            if (st == Aws::EC2::Model::InstanceStateName::stopped ||
-                st == Aws::EC2::Model::InstanceStateName::terminated) {
-                break;
-            }
+            st = wait_for_state(ec2_id, {S::stopped, S::terminated}, std::chrono::minutes{4});
         }
+        BOOST_REQUIRE_MESSAGE(st == S::stopped || st == S::terminated,
+                              ec2_id + " did not stop within 7 min of StopInstances (last state " +
+                                  state_text(st) + ")");
     }
 
-    // Restarts a stopped instance and polls until running.
+    // Restarts a stopped instance and waits until it is "running".
+    //
+    // StartInstances is retried, not fired once and ignored: it answers
+    // IncorrectInstanceState while the instance is still finishing its stop,
+    // and InsufficientInstanceCapacity when the AZ has no room for the type
+    // right now; both clear on their own. Any other error, or no "running"
+    // within the budget, fails the case here with the reason.
     void start_instance(const std::string& ec2_id) {
-        Aws::EC2::Model::StartInstancesRequest req;
-        req.AddInstanceIds(ec2_id);
-        ec2->StartInstances(req);
-
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{3};
+        using S = Aws::EC2::Model::InstanceStateName;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        std::string last_error;
+        bool started = false;
         while (std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::seconds{5});
-            Aws::EC2::Model::DescribeInstancesRequest poll;
-            poll.AddInstanceIds(ec2_id);
-            auto p = ec2->DescribeInstances(poll);
-            if (!p.IsSuccess()) {
-                continue;
-            }
-            const auto& res = p.GetResult().GetReservations();
-            if (res.empty() || res[0].GetInstances().empty()) {
-                continue;
-            }
-            if (res[0].GetInstances()[0].GetState().GetName() ==
-                Aws::EC2::Model::InstanceStateName::running) {
+            Aws::EC2::Model::StartInstancesRequest req;
+            req.AddInstanceIds(ec2_id);
+            auto out = ec2->StartInstances(req);
+            if (out.IsSuccess()) {
+                started = true;
                 break;
             }
+            const std::string code(out.GetError().GetExceptionName());
+            last_error = code + ": " + std::string(out.GetError().GetMessage());
+            if (code != "IncorrectInstanceState" && code != "InsufficientInstanceCapacity" &&
+                !out.GetError().ShouldRetry()) {
+                break;
+            }
+            BOOST_TEST_MESSAGE("[aws-real-ec2] StartInstances " + ec2_id + " (state " +
+                               state_text(instance_state(ec2_id)) + "): " + last_error +
+                               "; retrying");
+            std::this_thread::sleep_for(std::chrono::seconds{10});
         }
+        BOOST_REQUIRE_MESSAGE(started, "StartInstances failed for " + ec2_id + ": " + last_error);
+
+        auto left = std::chrono::duration_cast<std::chrono::seconds>(
+            deadline - std::chrono::steady_clock::now());
+        auto st = wait_for_state(ec2_id, {S::running},
+                                 std::max(left, std::chrono::seconds{std::chrono::minutes{2}}));
+        BOOST_REQUIRE_MESSAGE(st == S::running, ec2_id +
+                                                    " did not reach running after StartInstances "
+                                                    "(last state " +
+                                                    state_text(st) + ")");
     }
 
     // Executes a command over SSH through the bastion using libssh2.
@@ -1641,8 +1710,8 @@ struct RealEc2Fixture : signal_cleanup_target {
 // instances and wait for them, then delete the NAT gateway (waiting for it to
 // actually vanish before releasing its EIP) and retry the network deletes
 // until the VPC is gone — which alone runs to several minutes on top of the
-// case's own provisioning and, for the stop/start cases, up to six minutes of
-// StopInstances/StartInstances polling.
+// case's own provisioning and, for the stop/start cases, up to fourteen minutes
+// of StopInstances/StartInstances polling.
 // The 9-node cases were already raised from 1200s to 1500s for this reason;
 // the lighter cases carried a stale 600s cap that only held while the suite was
 // aborting early on other failures. Once it ran end-to-end,
@@ -1694,9 +1763,16 @@ BOOST_AUTO_TEST_CASE(quarantine_sg_causes_unreachable, *boost::unit_test::timeou
     auto health = mgr.assess_quorum(cluster).get();
     BOOST_CHECK_EQUAL(health.unreachable_nodes.size(), 1u);
 
-    // Restart → running → live.
+    // Restart → running → live. start_instance has seen "running" by
+    // instance id; assess_quorum finds the instance by its kythira tags, a
+    // separate DescribeInstances query EC2 may answer from a slightly older
+    // view, so give it up to a minute to agree.
     start_instance(ec2_id);
     auto health2 = mgr.assess_quorum(cluster).get();
+    for (int i = 0; i < 12 && health2.live_node_count != 1u; ++i) {
+        std::this_thread::sleep_for(std::chrono::seconds{5});
+        health2 = mgr.assess_quorum(cluster).get();
+    }
     BOOST_CHECK_EQUAL(health2.live_node_count, 1u);
 }
 
