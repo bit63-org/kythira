@@ -9,3 +9,9 @@
 # file                                   allowed core *_impl.hpp       why
 cmd/khold_node/khold_module.hpp                multi_raft_impl.hpp           instantiates the module's multi-raft host
 tests/khold_node_server_test.cpp               multi_raft_impl.hpp           in-process node servers on the multi-raft fabric
+
+# The composition root wiring in another module's header
+# (scripts/check_module_boundaries.py, `module-adapter`): khold_testctl
+# serves metal's host link (task 33) when the metal module is built.
+# file                                   module-adapter  header                                why
+cmd/khold_testctl/metal_link.hpp         module-adapter  kythira/metal/service_link.hpp        metal's host_service, served over HostLink

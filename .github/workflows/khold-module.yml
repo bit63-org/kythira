@@ -55,6 +55,7 @@ on:
       - "vcpkg.json"
       - "vcpkg-configuration.json"
       - "vcpkg-overlays/antikythera-proto/**"
+      - "services/metal/include/kythira/metal/service_link.hpp"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/khold-module.yml"
@@ -73,6 +74,7 @@ on:
       - "vcpkg.json"
       - "vcpkg-configuration.json"
       - "vcpkg-overlays/antikythera-proto/**"
+      - "services/metal/include/kythira/metal/service_link.hpp"
       - "Kconfig"
       - "CMakeLists.txt"
       - ".github/workflows/khold-module.yml"
@@ -359,6 +361,14 @@ jobs:
         env:
           KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
         run: src/services/khold/docker/cluster/run.sh bin controller
+
+      # Task 33: metal drains a server through the controller's host link
+      # under load (no lost acknowledged write); a second drain with
+      # nowhere left to go is refused, then cancelled.
+      - name: A server drained through metal's host link (${{ matrix.runtime }})
+        env:
+          KYTHIRA_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: src/services/khold/docker/cluster/run.sh bin evacuate
 
       # Task 23: loopback measurement rows (no thresholds: numbers from a
       # shared runner only show trends), co-located and split, on the
