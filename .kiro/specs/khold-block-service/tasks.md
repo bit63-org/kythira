@@ -296,7 +296,7 @@ start at once). 30-31 close the spec.
     group commits it, because the controller now publishes to members
     first and to gateways and attachment servers once every group
     committed, as hold's master does). `evacuate` is the controller's
-    `drain` (task 11). Left: yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
+    `drain` (task 11), and metal asks for it through task 33. Left: yielding rebuild to tenant I/O, and `log_full`, which needs the Raft
     log engine to surface a full device to the group (today the binary
     log engine throws) and a log device model in the sim (its log is in
     memory).
@@ -728,3 +728,32 @@ start at once). 30-31 close the spec.
     leave it). Left for the release pipeline (none packs images yet):
     `ak-image-pack --host --kind service-vm --service khold`
   - _Requirements: 22.1-22.9_
+
+## Metal's host link (amendment, 2026-12-28)
+
+- [ ] 33. Evacuate for metal: khold's half of the host link
+  - metal-host-lifecycle task 11 asks each owning service `join`,
+    `refresh`, `drain` and `absence` (metal `service_link.hpp`) and
+    expects `done`, `pending` or `refused`; khold answers from the
+    controller library, finding a host's node by its `host_id` (task 32)
+  - `refresh`: rack, spine and power domain into placement; every state
+    but `in_service` cordons (place nothing new, move nothing); metal's
+    `lost` declares the server lost; a lost server handed back returns
+    only once nothing names it
+  - `drain`: asks once, then polls; `refused` when a replica has no
+    server that could take it (Requirement 10.6 with metal's 10.5); a
+    replica with no other in-sync copy waits; a forced drain declares the
+    server lost and answers `done` with every group it left degraded
+  - `absence` (metal Requirement 12.3): every group keeps a majority of
+    its voters and an in-sync data copy without the node
+  - A composition root serves metal's wire (`POST /kythira-metal/v1/host`
+    over mutual TLS) over this library: `khold_testctl controller` for
+    the container tests and metal-host-lifecycle task 20b; the EC2
+    module's (task 21) in production
+  - _Requirements: 10.5, 10.6, 22.1, 22.6_
+  - Done so far (controller library): `controller/host_link.hpp`
+    (`HostLink`) and the controller's `cordon`/`uncordon`,
+    `server_returned`, `drain_progress` and `absence`, cordons committed
+    and exported; `khold_host_link_test`. Left: the wire in
+    `khold_testctl controller`, and a container scenario that drains a
+    node under load through it

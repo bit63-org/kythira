@@ -511,7 +511,7 @@ is one PR unless noted.
     `in_service` + enrolled, background move on drain), EC2 tasks 7 and
     22 (placement exclusion, scheduled events, stop at the deadline,
     rack and spine on the server record), and khold's `evacuate`
-    (khold-block-service tasks 10-11 and 32). The "only once enrolled"
+    (khold-block-service tasks 10-11, 32 and 33). The "only once enrolled"
     check for a service VM is the service's: it sees the VM's own
     certificate (task 19).
 
@@ -791,7 +791,7 @@ Clark 2026-12-08). The merged registry already allows a storage
   - Real khold and S3 nodes on both sides of each move under write load,
     with no lost acknowledged write. Waits on the services' halves: S3
     task 24 (blob nodes join and re-place on drain) and khold's
-    `evacuate` (khold-block-service tasks 10-11 and 32)
+    `evacuate` (khold-block-service tasks 10-11, 32 and 33)
   - _Requirements: 12.4, 16.6_
 
 - [ ] 21. Hosted trust levels for antikythera `kvm` hosts
