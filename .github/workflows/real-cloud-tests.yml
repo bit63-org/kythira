@@ -2405,7 +2405,7 @@ jobs:
       # variable (cold vs. warm cache) duration.
       - name: Azure login (Workload Identity Federation)
         id: azure-login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2499,7 +2499,7 @@ jobs:
       # cached yet, so it cannot help after that much time.
       - name: Azure re-login before quorum-manager (fresh federated assertion)
         if: ${{ env.BUNDLE_QUORUM_MANAGER == 'true' && env.BUNDLE_OBJECT_PERSISTENCE == 'true' }}
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2585,7 +2585,7 @@ jobs:
       # a line to the pre-warm and does not need a re-login of its own.
       - name: Azure re-login before key-vault (fresh federated assertion)
         if: ${{ env.BUNDLE_KEY_VAULT == 'true' }}
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2651,7 +2651,7 @@ jobs:
         # A transient failure here would leave every step below without
         # credentials, so it gets one retry before they run.
         continue-on-error: true
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2663,7 +2663,7 @@ jobs:
 
       - name: Azure re-login before the leak audits (retry)
         if: ${{ always() && steps.azure-relogin-audits.outcome == 'failure' }}
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2829,7 +2829,7 @@ jobs:
         # A transient failure here would leave every step below without
         # credentials, so it gets one retry before they run.
         continue-on-error: true
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -2841,7 +2841,7 @@ jobs:
 
       - name: Azure re-login before the leak sweeps (retry)
         if: ${{ always() && steps.azure-relogin-sweeps.outcome == 'failure' }}
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
@@ -4530,7 +4530,7 @@ jobs:
           exit 1
 
       - name: Azure login (Workload Identity Federation)
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_CI_TENANT_ID }}
