@@ -143,6 +143,19 @@ its host, so the order does: a host's enrollment is begun only while it
 is `booting` or `enrolling`, before hull starts any service VM, and a
 service VM's only once the host has enrolled in this boot.
 
+As built (task 7c-1): PCR 13 is a property of a `vm_host` image, the
+hull UKI together with the extra files its helm disk slot carries
+(`hull-X.efi.extra.d/*.raw`, which systemd-stub measures into PCR 13 in
+name order), so the catalog records it on the image (`PutImage`
+`Pcr13`) rather than on the service VM image alone. A service VM's
+session, attestation key and certificate live in the host record's
+`service_credentials`, beside the host's own and never in place of
+them: enrolling or renewing a service VM moves the host nowhere, and a
+mismatched quote refuses only the VM's call, since the host's own
+renewal answers for the PCRs both quote. The host entering `booting`
+clears the credentials (hull starts the VMs again after the host
+enrolls), and entering `wiping` or `lost` also revokes their serials.
+
 Trade-offs the operator takes on by choosing a service VM over a `linux`
 host: hull and helm upgrades and faults now touch storage; a layout
 change needs a host reboot (open question 3); tier-0 storage would come

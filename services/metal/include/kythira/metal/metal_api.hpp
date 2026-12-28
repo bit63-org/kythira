@@ -418,6 +418,21 @@ inline constexpr std::array<power_driver, 5> drivers = {power_driver::helm, powe
     if (!h.certificate_issuer.empty()) {
         o["CertificateIssuer"] = hex(h.certificate_issuer);
     }
+    if (!h.service_credentials.empty()) {
+        json::array creds;
+        for (const auto& [service, cred] : h.service_credentials) {
+            json::object e{{"Service", to_string(service)}};
+            if (!cred.certificate_serial.empty()) {
+                e["CertificateSerial"] = cred.certificate_serial;
+            }
+            if (cred.enrollment) {
+                e["Enrolling"] = !cred.enrollment->renewal;
+                e["Renewing"] = cred.enrollment->renewal;
+            }
+            creds.push_back(std::move(e));
+        }
+        o["ServiceVmCertificates"] = std::move(creds);
+    }
     if (!h.pinned_pcrs.empty()) {
         json::object pcrs;
         for (const auto& [i, v] : h.pinned_pcrs) {
@@ -1339,6 +1354,7 @@ private:
         op.s3_key = c.in.string("S3Key");
         auto digest = api_detail::unhex(c.in.string("Digest"));
         auto pcr11 = api_detail::unhex(c.in.string("Pcr11"));
+        const auto pcr13_hex = c.in.string("Pcr13", false);
         if (auto e = c.in.finish(); !e.empty()) {
             return invalid(e);
         }
@@ -1359,6 +1375,13 @@ private:
         }
         op.digest = std::move(*digest);
         op.pcr11 = std::move(*pcr11);
+        if (!pcr13_hex.empty()) {
+            auto pcr13 = api_detail::unhex(pcr13_hex);
+            if (!pcr13 || pcr13->size() != 32) {
+                return invalid("Pcr13 is a SHA-256 PCR value in hex");
+            }
+            op.pcr13 = std::move(*pcr13);
+        }
         return commit(c, std::move(op), "", [](const registry_result& r) {
             return boost::json::object{{"ImageId", r.id}, {"Existing", r.existing}};
         });
@@ -1371,16 +1394,19 @@ private:
         boost::json::array out;
         if (!_registry.read([&](const registry_state_machine<>& sm) {
                 for (const auto& [id, i] : sm.images()) {
-                    out.push_back(
-                        boost::json::object{{"ImageId", id},
-                                            {"Name", i.name},
-                                            {"Role", to_string(i.role)},
-                                            {"Kind", to_string(i.kind)},
-                                            {"S3Bucket", i.s3_bucket},
-                                            {"S3Key", i.s3_key},
-                                            {"Digest", api_detail::hex(i.digest)},
-                                            {"Pcr11", api_detail::hex(i.pcr11)},
-                                            {"CreatedAt", api_detail::seconds(i.created_ms)}});
+                    boost::json::object o{{"ImageId", id},
+                                          {"Name", i.name},
+                                          {"Role", to_string(i.role)},
+                                          {"Kind", to_string(i.kind)},
+                                          {"S3Bucket", i.s3_bucket},
+                                          {"S3Key", i.s3_key},
+                                          {"Digest", api_detail::hex(i.digest)},
+                                          {"Pcr11", api_detail::hex(i.pcr11)},
+                                          {"CreatedAt", api_detail::seconds(i.created_ms)}};
+                    if (!i.pcr13.empty()) {
+                        o["Pcr13"] = api_detail::hex(i.pcr13);
+                    }
+                    out.push_back(std::move(o));
                 }
             })) {
             return error(503, "ServiceUnavailableException", "the registry is unreachable");

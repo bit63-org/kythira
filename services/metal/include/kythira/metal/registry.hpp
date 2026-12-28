@@ -606,6 +606,23 @@ struct enrollment_session_record {
         -> bool = default;
 };
 
+/// A service VM's credentials on its host (task 7c, Requirement 17.5):
+/// what an S3 service VM enrolled with in the host's current boot, kept
+/// apart from the host's own so neither renews as the other. Cleared when
+/// the host boots again, revoked with the host's.
+struct service_credential {
+    /// The current certificate's serial (hex).
+    std::string certificate_serial;
+    /// The VM's attestation key (`TPM2B_PUBLIC`), which signs its renewals.
+    bytes ak_public;
+    /// SHA-256 of the issuing CA's public key.
+    bytes certificate_issuer;
+    /// The enrollment or renewal begun and not finished.
+    std::optional<enrollment_session_record> enrollment;
+
+    friend auto operator==(const service_credential&, const service_credential&) -> bool = default;
+};
+
 struct host_record {
     std::uint64_t host_id = 0;
     /// Bumped by every change, for an update that names what it read.
@@ -693,6 +710,9 @@ struct host_record {
     /// `reprovision` goal, kept through the drain and the wipe, and applied
     /// when the host enters `booting` from `wiping`.
     std::optional<role_change> pending_role;
+    /// Its service VMs' credentials (task 7c), by service: only an S3
+    /// service VM enrolls here. Empty until one enrolls in this boot.
+    std::map<service_kind, service_credential> service_credentials;
 
     /// The layout the host runs from its next boot on: a role change's,
     /// else a staged one, else its own.
@@ -744,6 +764,11 @@ struct image_record {
     std::string s3_key;
     bytes digest;  ///< SHA-256 of the signed image
     bytes pcr11;   ///< expected PCR 11 (`systemd-measure`)
+    /// A `vm_host` image only (task 7c): the PCR 13 systemd-stub leaves
+    /// once it has measured the slot's extra files (the helm guest, storage
+    /// VM and service VM images), which an S3 service VM's quote covers.
+    /// Empty for none.
+    bytes pcr13;
     std::int64_t created_ms = 0;
 
     friend auto operator==(const image_record&, const image_record&) -> bool = default;
@@ -971,6 +996,9 @@ struct put_image_command {
     std::string s3_key;
     bytes digest;
     bytes pcr11;
+    /// As `image_record::pcr13`; appended after PCR 11 and written only
+    /// when set.
+    bytes pcr13;
 
     friend auto operator==(const put_image_command&, const put_image_command&) -> bool = default;
 };
@@ -1094,6 +1122,31 @@ struct begin_enrollment_command {
         -> bool = default;
 };
 
+/// The data layer began an S3 service VM's enrollment or renewal on
+/// `host_id` (task 7c): as `begin_enrollment_command`, for the service's
+/// own credentials.
+struct begin_service_enrollment_command {
+    std::uint64_t host_id = 0;
+    service_kind service = service_kind::s3_storage;
+    enrollment_session_record session;
+
+    friend auto operator==(const begin_service_enrollment_command&,
+                           const begin_service_enrollment_command&) -> bool = default;
+};
+
+/// An S3 service VM's certificate (task 7c), from its enrollment (which
+/// records `ak_public`) or a renewal (which must name the recorded one).
+struct set_service_certificate_command {
+    std::uint64_t host_id = 0;
+    service_kind service = service_kind::s3_storage;
+    std::string certificate_serial;
+    bytes ak_public;
+    bytes certificate_issuer;
+
+    friend auto operator==(const set_service_certificate_command&,
+                           const set_service_certificate_command&) -> bool = default;
+};
+
 using registry_operation =
     std::variant<register_host_command, update_host_command, transition_command,
                  set_certificate_command, put_image_command, delete_image_command,
@@ -1101,7 +1154,8 @@ using registry_operation =
                  report_unclaimed_command, discard_unclaimed_command, set_goal_command,
                  open_window_command, begin_step_command, step_power_command, report_step_command,
                  register_rack_command, update_rack_command, report_topology_command,
-                 report_checks_command, report_wipe_command, begin_enrollment_command>;
+                 report_checks_command, report_wipe_command, begin_enrollment_command,
+                 begin_service_enrollment_command, set_service_certificate_command>;
 
 struct registry_command {
     /// The leader's clock when it proposed.
@@ -1207,6 +1261,9 @@ inline auto get_session(rc::reader& r) -> enrollment_session_record {
     e.renewal = r.boolean();
     return e;
 }
+inline auto get_service(rc::reader& r) -> service_kind {
+    return r.enumeration<service_kind>(1, static_cast<std::uint8_t>(service_kind::s3_storage));
+}
 inline auto get_class(rc::reader& r) -> host_class {
     return r.enumeration<host_class>(1, static_cast<std::uint8_t>(host_class::diskless));
 }
@@ -1309,6 +1366,9 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
                     .str(c.s3_key)
                     .octets(c.digest)
                     .octets(c.pcr11);
+                if (!c.pcr13.empty()) {
+                    w.octets(c.pcr13);
+                }
             } else if constexpr (std::is_same_v<T, delete_image_command>) {
                 w.u64(c.image_id);
             } else if constexpr (std::is_same_v<T, put_boot_node_command>) {
@@ -1366,6 +1426,15 @@ inline auto put(rc::writer& w, const registry_operation& op) -> void {
             } else if constexpr (std::is_same_v<T, begin_enrollment_command>) {
                 w.u64(c.host_id);
                 put(w, c.session);
+            } else if constexpr (std::is_same_v<T, begin_service_enrollment_command>) {
+                w.u64(c.host_id).u8(static_cast<std::uint8_t>(c.service));
+                put(w, c.session);
+            } else if constexpr (std::is_same_v<T, set_service_certificate_command>) {
+                w.u64(c.host_id)
+                    .u8(static_cast<std::uint8_t>(c.service))
+                    .str(c.certificate_serial)
+                    .octets(c.ak_public)
+                    .octets(c.certificate_issuer);
             } else {
                 // boot_node_seen_command, remove_boot_node_command
                 w.str(c.id);
@@ -1467,6 +1536,9 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             c.s3_key = r.str(registry_limits::text);
             c.digest = r.octets(registry_limits::hash);
             c.pcr11 = r.octets(registry_limits::hash);
+            if (!r.rest().empty()) {
+                c.pcr13 = r.octets(registry_limits::hash);
+            }
             return c;
         }
         case 6:
@@ -1590,6 +1662,22 @@ inline auto get_operation(rc::reader& r) -> registry_operation {
             begin_enrollment_command c;
             c.host_id = r.u64();
             c.session = get_session(r);
+            return c;
+        }
+        case 23: {
+            begin_service_enrollment_command c;
+            c.host_id = r.u64();
+            c.service = get_service(r);
+            c.session = get_session(r);
+            return c;
+        }
+        case 24: {
+            set_service_certificate_command c;
+            c.host_id = r.u64();
+            c.service = get_service(r);
+            c.certificate_serial = r.str(registry_limits::certificate_serial);
+            c.ak_public = r.octets(registry_limits::tpm_object);
+            c.certificate_issuer = r.octets(registry_limits::hash);
             return c;
         }
         default:
@@ -1764,6 +1852,7 @@ public:
                 .str(i.s3_key)
                 .octets(i.digest)
                 .octets(i.pcr11)
+                .octets(i.pcr13)
                 .i64(i.created_ms);
         }
         w.u32(static_cast<std::uint32_t>(_boot_nodes.size()));
@@ -1867,7 +1956,7 @@ private:
     /// 4 added drain options (task 11) after the layout.
     /// 5 added the staged layout and the reported topology (task 19) after
     /// the drain options.
-    static constexpr std::uint8_t snapshot_version = 11;
+    static constexpr std::uint8_t snapshot_version = 12;
     static constexpr std::uint8_t first_snapshot_version = 1;
     static constexpr std::int64_t prune_interval_ms = 60'000;
 
@@ -2371,6 +2460,18 @@ private:
             // The next boot enrolls again with a fresh key (Requirement 12.2).
             h.ak_public.clear();
             h.certificate_issuer.clear();
+            // Its service VMs' certificates go with the host's.
+            for (auto& [service, cred] : h.service_credentials) {
+                if (!cred.certificate_serial.empty()) {
+                    h.revoked_serials.push_back(std::move(cred.certificate_serial));
+                }
+            }
+        }
+        if (op.to == host_state::booting || op.to == host_state::wiping ||
+            op.to == host_state::lost || op.to == host_state::retired) {
+            // hull starts the service VMs again after the host enrolls in
+            // its new boot, and they enroll after it (task 7c).
+            h.service_credentials.clear();
         }
         h.wipe_token = op.wipe_token;  // empty unless into wiping
         if (op.to == host_state::wiping) {
@@ -2494,6 +2595,109 @@ private:
         }
         h.enrollment = e;
         ++h.version;
+        return host_result(h);
+    }
+
+    /// Whether `h` may hold credentials for its `service` VM now: the
+    /// layout runs one, and the host enrolled in this boot and has not
+    /// left it (task 7c).
+    [[nodiscard]] static auto service_fault(const host_record& h, service_kind service)
+        -> std::optional<registry_result> {
+        if (h.layout.find(service) == nullptr) {
+            return fail(registry_status::invalid_parameter,
+                        "host " + std::to_string(h.host_id) + " runs no " +
+                            std::string(to_string(service)) + " service VM");
+        }
+        using enum host_state;
+        const bool running = h.state == checking || h.state == ready || h.state == in_service ||
+                             h.state == cordoned || h.state == draining || h.state == drained;
+        if (!running || h.certificate_serial.empty()) {
+            return wrong_state_result(h, "a service VM enrolls only after its host, in its boot");
+        }
+        return std::nullopt;
+    }
+
+    auto apply_one(const registry_command& c, const begin_service_enrollment_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto f = service_fault(h, op.service)) {
+            return *f;
+        }
+        const auto& e = op.session;
+        if (e.ak_public.empty() || e.nonce.size() != registry_limits::hash || e.pcrs.empty() ||
+            e.expires_ms <= c.now_ms) {
+            return fail(registry_status::invalid_parameter,
+                        "a session needs an attestation key, a 32-byte nonce, a PCR selection "
+                        "and an expiry after now");
+        }
+        auto found = h.service_credentials.find(op.service);
+        if (e.renewal) {
+            if (!e.ek_public.empty() || !e.credential_digest.empty()) {
+                return fail(registry_status::invalid_parameter,
+                            "a renewal carries no endorsement key or credential");
+            }
+            if (found == h.service_credentials.end() || found->second.certificate_serial.empty() ||
+                found->second.ak_public.empty()) {
+                return wrong_state_result(h, "the service VM has no certificate to renew");
+            }
+            if (e.ak_public != found->second.ak_public) {
+                return fail(registry_status::invalid_parameter,
+                            "a renewal is signed by the attestation key recorded at enrollment");
+            }
+        } else if (e.ek_public.empty() || e.credential_digest.size() != registry_limits::hash) {
+            return fail(registry_status::invalid_parameter,
+                        "an enrollment needs the endorsement key and the credential's digest");
+        }
+        h.service_credentials[op.service].enrollment = e;
+        ++h.version;
+        return host_result(h);
+    }
+
+    auto apply_one(const registry_command& c, const set_service_certificate_command& op)
+        -> registry_result {
+        auto it = _hosts.find(op.host_id);
+        if (it == _hosts.end()) {
+            return fail(registry_status::not_found, "no host " + std::to_string(op.host_id));
+        }
+        host_record& h = it->second;
+        if (auto f = service_fault(h, op.service)) {
+            return *f;
+        }
+        if (op.certificate_serial.empty() || op.ak_public.empty()) {
+            return fail(registry_status::invalid_parameter,
+                        "a service VM's certificate needs its serial and attestation key");
+        }
+        auto found = h.service_credentials.find(op.service);
+        if (found != h.service_credentials.end() &&
+            found->second.certificate_serial == op.certificate_serial) {
+            auto r = host_result(h);
+            r.existing = true;
+            return r;
+        }
+        if (found == h.service_credentials.end() || !found->second.enrollment) {
+            return wrong_state_result(h, "no enrollment of the service VM is open");
+        }
+        auto& cred = found->second;
+        if (cred.enrollment->renewal && op.ak_public != cred.ak_public) {
+            return fail(registry_status::invalid_parameter,
+                        "a renewal keeps the attestation key recorded at enrollment");
+        }
+        if (!cred.certificate_serial.empty() && !cred.enrollment->renewal) {
+            // Enrolled again in the same boot (the VM restarted): the
+            // certificate it held is no longer anyone's.
+            h.revoked_serials.push_back(cred.certificate_serial);
+        }
+        cred.certificate_serial = op.certificate_serial;
+        cred.ak_public = op.ak_public;
+        cred.certificate_issuer = op.certificate_issuer;
+        cred.enrollment.reset();
+        append_event(h, c, event_kind::certificate, h.state, h.state,
+                     std::string(to_string(op.service)) + " service VM certificate " +
+                         op.certificate_serial);
         return host_result(h);
     }
 
@@ -2954,13 +3158,18 @@ private:
             return fail(registry_status::invalid_parameter,
                         "an image needs its SHA-256 and expected PCR 11");
         }
+        if (!op.pcr13.empty() && (op.pcr13.size() != 32 || op.role != host_role::vm_host)) {
+            return fail(registry_status::invalid_parameter,
+                        "an expected PCR 13 is 32 bytes and only a vm_host image's");
+        }
         if (auto f = placement_fault(host_class::storage, op.role, op.kind)) {
             return fail(registry_status::invalid_parameter, *f);
         }
         for (const auto& [id, i] : _images) {
             if (i.name == op.name) {
                 if (i.role == op.role && i.kind == op.kind && i.s3_bucket == op.s3_bucket &&
-                    i.s3_key == op.s3_key && i.digest == op.digest && i.pcr11 == op.pcr11) {
+                    i.s3_key == op.s3_key && i.digest == op.digest && i.pcr11 == op.pcr11 &&
+                    i.pcr13 == op.pcr13) {
                     return {.id = id, .existing = true};
                 }
                 auto r = fail(registry_status::image_exists,
@@ -2977,6 +3186,7 @@ private:
                        .s3_key = op.s3_key,
                        .digest = op.digest,
                        .pcr11 = op.pcr11,
+                       .pcr13 = op.pcr13,
                        .created_ms = _clock_ms};
         const auto id = i.image_id;
         _images.emplace(id, std::move(i));
@@ -3256,6 +3466,17 @@ private:
             detail::put(w, *h.enrollment);
         }
         w.octets(h.certificate_issuer);
+        w.u32(static_cast<std::uint32_t>(h.service_credentials.size()));
+        for (const auto& [service, cred] : h.service_credentials) {
+            w.u8(static_cast<std::uint8_t>(service))
+                .str(cred.certificate_serial)
+                .octets(cred.ak_public)
+                .octets(cred.certificate_issuer);
+            w.boolean(cred.enrollment.has_value());
+            if (cred.enrollment) {
+                detail::put(w, *cred.enrollment);
+            }
+        }
     }
 
     static auto get_host(registry_codec::reader& r, std::uint8_t version) -> host_record {
@@ -3355,6 +3576,22 @@ private:
         if (version >= 11) {
             h.certificate_issuer = r.octets(registry_limits::hash);
         }
+        if (version >= 12) {
+            const auto n = r.count(2, 2);
+            for (std::uint32_t k = 0; k < n; ++k) {
+                const auto service = detail::get_service(r);
+                service_credential cred;
+                cred.certificate_serial = r.str(registry_limits::certificate_serial);
+                cred.ak_public = r.octets(registry_limits::tpm_object);
+                cred.certificate_issuer = r.octets(registry_limits::hash);
+                if (r.boolean()) {
+                    cred.enrollment = detail::get_session(r);
+                }
+                if (!h.service_credentials.emplace(service, std::move(cred)).second) {
+                    throw registry_codec_error("metal registry: duplicate service credential");
+                }
+            }
+        }
         return h;
     }
 
@@ -3392,6 +3629,9 @@ private:
             i.s3_key = r.str(registry_limits::text);
             i.digest = r.octets(registry_limits::hash);
             i.pcr11 = r.octets(registry_limits::hash);
+            if (version >= 12) {
+                i.pcr13 = r.octets(registry_limits::hash);
+            }
             i.created_ms = r.i64();
             const auto id = i.image_id;
             _images.emplace(id, std::move(i));
