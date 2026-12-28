@@ -314,6 +314,25 @@ is one PR unless noted.
       QEMU boot whose node serves TLS with the enrolled certificate
   - [ ] 7c. The `service_vm` build of the same content, its PCR 13
     recorded per image
+    - [x] 7c-1. The catalog's half: a `vm_host` image records the PCR 13
+      its slot's extra files leave (`PutImage` `Pcr13`, appended to the
+      command; registry snapshot v12), and an S3 service VM enrolls and
+      renews through the data layer's four calls instead of a 501:
+      admitted once its host has enrolled in this boot, quoted against
+      the host's PCRs plus that PCR 13, its session, attestation key and
+      certificate kept in the host's `service_credentials`
+      (`begin_service_enrollment_command` kind 23,
+      `set_service_certificate_command` kind 24) and never in the host's
+      own; renewal over mutual TLS under the VM's
+      `...:service:s3_storage` certificate; a mismatched quote refuses
+      the VM and moves the host nowhere; the host's next boot clears the
+      credentials and a wipe or loss revokes them with the host's
+      (`metal_enrollment_service_test`, `metal_registry_test`,
+      `metal_api_test`)
+    - [ ] 7c-2. The `service_vm` image: the same init and node binary as
+      a PVH kernel with its initramfs built in, the host's provisioning
+      file from hull, enrollment as the service VM, and the PCR 13 a slot
+      carrying it leaves predicted for `PutImage`
 
 - [x] 8. TPM enrollment and renewal
   - Credential activation, quote verification against per-image PCR 11
@@ -346,8 +365,8 @@ is one PR unless noted.
     and the attestation key, now kept on the record. A genuine quote of
     an unexpected boot fails the host with every mismatched PCR named
     (6.6); renewal under the current certificate replaces the serial, and
-    its mismatch cordons a host in service (9.2). Service VMs are refused
-    until the image catalog records PCR 13 (task 7)
+    its mismatch cordons a host in service (9.2). Service VMs were refused
+    until the image catalog recorded PCR 13 (task 7c-1 serves them)
     (`metal_enrollment_service_test`)
   - [x] 8b-2. On the wire: the boot surface's `POST /v1/enroll/begin` and
     `/finish` beside the data layer, relayed unchanged over the uplink

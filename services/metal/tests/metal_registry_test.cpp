@@ -889,7 +889,8 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     // (10), no self-check report (1), no storage link override (4), no
     // revoked serials, wipe token or wipe report (9), no role change (1),
     // no attestation key or enrollment session (5), no certificate issuer
-    // (4) and five empty counts (20), all zero bytes. Version 10 has no
+    // (4), no service VM credentials (4) and five empty counts (20), all
+    // zero bytes. Version 11 has no service VM credentials, version 10 no
     // issuer, version 9 no attestation key or session,
     // version 8 no role change, version 7 no revocations or wipe,
     // version 6 no override,
@@ -900,11 +901,11 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     const auto id = h.register_machine(1).id;
     h.walk(id, {discovered});
     const auto current = h.sm.get_state();
-    BOOST_TEST_REQUIRE(current.size() > 72U);
-    BOOST_TEST_REQUIRE(std::all_of(current.end() - 72, current.end(),
+    BOOST_TEST_REQUIRE(current.size() > 76U);
+    BOOST_TEST_REQUIRE(std::all_of(current.end() - 76, current.end(),
                                    [](std::byte b) { return b == std::byte{0}; }));
     auto older = [&](std::uint8_t version, std::size_t tail) {
-        std::vector<std::byte> out(current.begin(), current.end() - 72);
+        std::vector<std::byte> out(current.begin(), current.end() - 76);
         out.resize(out.size() + tail, std::byte{0});
         out[0] = std::byte{version};
         return out;
@@ -912,13 +913,13 @@ BOOST_AUTO_TEST_CASE(entries_and_snapshots_from_before_racks_still_decode) {
     auto v1 = older(1, 16);
     for (const auto& old_bytes :
          {v1, older(2, 24), older(3, 29), older(4, 38), older(5, 48), older(6, 49), older(7, 53),
-          older(8, 62), older(9, 63), older(10, 68)}) {
+          older(8, 62), older(9, 63), older(10, 68), older(11, 72)}) {
         sm_type old;
         old.restore_from_snapshot(old_bytes, h.index);
         BOOST_TEST((old.get_state() == current));
         BOOST_TEST(old.host(id)->state == discovered);
     }
-    v1[0] = std::byte{12};
+    v1[0] = std::byte{13};
     sm_type none;
     BOOST_CHECK_THROW(none.restore_from_snapshot(v1, h.index), m::registry_codec_error);
 }
@@ -1036,6 +1037,14 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                           .s3_key = "k",
                                           .digest = hash_of(1),
                                           .pcr11 = hash_of(2)});
+    ops.emplace_back(m::put_image_command{.name = "hull",
+                                          .role = m::host_role::vm_host,
+                                          .kind = m::host_kind::antikythera,
+                                          .s3_bucket = "b",
+                                          .s3_key = "h",
+                                          .digest = hash_of(1),
+                                          .pcr11 = hash_of(2),
+                                          .pcr13 = hash_of(3)});
     ops.emplace_back(m::delete_image_command{.image_id = 8});
     ops.emplace_back(m::put_boot_node_command{
         .id = "bn", .certificate_fingerprint = hash_of(5), .address = "a"});
@@ -1102,7 +1111,21 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
                                                              .pcrs = {0, 2, 7, 11, 15},
                                                              .expires_ms = 600'000,
                                                              .renewal = false}});
-    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 4);
+    ops.emplace_back(m::begin_service_enrollment_command{.host_id = 3,
+                                                         .service = m::service_kind::s3_storage,
+                                                         .session = {.ek_public = {},
+                                                                     .ak_public = hash_of(3),
+                                                                     .credential_digest = {},
+                                                                     .nonce = hash_of(5),
+                                                                     .pcrs = {0, 2, 7, 11, 13, 15},
+                                                                     .expires_ms = 600'000,
+                                                                     .renewal = true}});
+    ops.emplace_back(m::set_service_certificate_command{.host_id = 3,
+                                                        .service = m::service_kind::s3_storage,
+                                                        .certificate_serial = "a1",
+                                                        .ak_public = hash_of(3),
+                                                        .certificate_issuer = hash_of(6)});
+    BOOST_TEST(ops.size() == std::variant_size_v<m::registry_operation> + 5);
 
     std::mt19937_64 rng(42);
     sm_type a;
@@ -1149,6 +1172,10 @@ BOOST_AUTO_TEST_CASE(commands_round_trip_and_garbage_changes_nothing) {
             }
             if (!t->certificate_issuer.empty()) {
                 older.insert(before_issuer);
+            }
+        } else if (const auto* pi = std::get_if<m::put_image_command>(&op)) {
+            if (!pi->pcr13.empty()) {  // before task 7c's PCR 13
+                older = {bytes.size() - 4 - pi->pcr13.size()};
             }
         } else if (const auto* sc = std::get_if<m::set_certificate_command>(&op)) {
             if (!sc->certificate_issuer.empty()) {  // before task 14a-2's issuer

@@ -689,6 +689,42 @@ BOOST_AUTO_TEST_CASE(reprovision_host_takes_a_new_role) {
     BOOST_TEST(!f.host(id).contains("PendingRole"));
 }
 
+// Task 7c: a vm_host image records the PCR 13 its slot's extra files
+// leave, which DescribeImages shows; no other role's image carries one.
+BOOST_AUTO_TEST_CASE(a_vm_host_image_records_its_pcr13) {
+    fixture f;
+    const json::object hull{{"Name", "hull-1"},
+                            {"Role", "vm_host"},
+                            {"S3Bucket", "images"},
+                            {"S3Key", "hull/hull-1.efi"},
+                            {"Digest", std::string(64, 'd')},
+                            {"Pcr11", std::string(64, 'e')},
+                            {"Pcr13", std::string(64, 'f')}};
+    auto r = f.send("PutImage", hull);
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    const auto id = r.body.at("ImageId").to_number<std::uint64_t>();
+    auto bad = hull;
+    bad["Pcr13"] = "abcd";
+    BOOST_TEST(f.send("PutImage", bad).status == 400);
+    bad["Name"] = "khold-9";
+    bad["Role"] = "khold";
+    bad["Pcr13"] = std::string(64, 'f');
+    BOOST_TEST(f.send("PutImage", bad).status == 400);
+    r = f.send("DescribeImages", {});
+    BOOST_TEST_REQUIRE(r.status == 200, r.raw);
+    bool found = false;
+    for (const auto& v : r.body.at("Images").as_array()) {
+        const auto& o = v.as_object();
+        if (o.at("ImageId").to_number<std::uint64_t>() == id) {
+            found = true;
+            BOOST_TEST(o.at("Pcr13").as_string() == std::string(64, 'f'));
+        } else {
+            BOOST_TEST(!o.contains("Pcr13"));
+        }
+    }
+    BOOST_TEST(found);
+}
+
 BOOST_AUTO_TEST_CASE(authentication_and_authorization) {
     fixture f;
     f.put_boot_node();

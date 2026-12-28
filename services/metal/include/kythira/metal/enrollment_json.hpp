@@ -291,25 +291,31 @@ struct begin_request {
 }
 
 /// `POST /v1/enroll/renew/begin`: `{"host_id": 7}`, the host's own id
-/// (the caller is the host its mutual-TLS certificate names). A service
-/// VM's `service` is refused until its enrollment is served (task 8b).
+/// (the caller is the host its mutual-TLS certificate names), and the
+/// service VM renewing, when it is one (task 7c).
+struct renew_begin_request {
+    std::uint64_t host_id = 0;
+    std::string service;
+};
+
 [[nodiscard]] inline auto decode_renew_begin_request(std::string_view body)
-    -> tpm2::decoded<std::uint64_t> {
-    using result = tpm2::decoded<std::uint64_t>;
+    -> tpm2::decoded<renew_begin_request> {
+    using result = tpm2::decoded<renew_begin_request>;
     auto o = detail::parse_object(body);
     if (!o) {
         return result::fail(o.error());
     }
     detail::fields f(*o, "");
-    const auto id = f.u64("host_id");
-    const auto service = f.string("service", false);
+    renew_begin_request r;
+    r.host_id = f.u64("host_id");
+    r.service = f.string("service", false);
     if (auto e = f.finish(); !e.empty()) {
         return result::fail(e);
     }
-    if (!service.empty()) {
-        return result::fail("service: a service VM renews once it enrolls here");
+    if (service_name_fault(r.service)) {
+        return result::fail("service is not one whose VM enrolls with metal (s3_storage)");
     }
-    return id;
+    return r;
 }
 
 [[nodiscard]] inline auto encode_begin_request(const begin_request& r) -> std::string {

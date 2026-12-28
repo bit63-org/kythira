@@ -37,9 +37,15 @@
 /// call compare the serial on the record, so it is useless, and the host
 /// finishes again.
 ///
-/// Service VMs (task 19b's `"service": "s3_storage"`) are refused here
-/// for now: their policy needs PCR 13 from the image catalog, which
-/// task 7 records when it publishes a hull image with its extra files.
+/// An S3 service VM (task 19b's `"service": "s3_storage"`) enrolls and
+/// renews through the same four calls (task 7c): admitted only once its
+/// host has enrolled in this boot, against `service_vm_pcr_policy` with the
+/// PCR 13 its host's image records (`PutImage` `Pcr13`), and kept in the
+/// host's `service_credentials`, never in the host's own: it moves the
+/// host nowhere, and a mismatched quote fails the VM's call, not the host,
+/// since hull's proxy quotes PCRs the host's own renewal checks. Its
+/// renewal caller is the certificate's one
+/// `urn:kythira:metal:host:<id>:service:s3_storage` name.
 
 #include <kythira/metal/boot_layer.hpp>
 #include <kythira/metal/enrollment.hpp>
@@ -47,6 +53,7 @@
 #include <kythira/metal/enrollment_json.hpp>
 #include <kythira/metal/metal_api.hpp>
 #include <kythira/metal/registry.hpp>
+#include <kythira/metal/service_vm_enrollment.hpp>
 
 #include <raft/certificate_authority.hpp>
 
@@ -169,10 +176,11 @@ inline auto describe(const std::vector<pcr_mismatch>& mismatches, std::string_vi
     return out;
 }
 
-inline auto session_from(const host_record& h) -> tpm_session {
-    const auto& e = *h.enrollment;
+inline auto session_from(std::uint64_t host_id, const enrollment_session_record& e,
+                         std::string_view service = {}) -> tpm_session {
     tpm_session s;
-    s.host_id = h.host_id;
+    s.service = std::string(service);
+    s.host_id = host_id;
     s.ek_public = e.ek_public;
     s.ak_public = e.ak_public;
     s.credential_digest = e.credential_digest;
@@ -181,6 +189,10 @@ inline auto session_from(const host_record& h) -> tpm_session {
     s.expires = at_ms(e.expires_ms);
     s.renewal = e.renewal;
     return s;
+}
+
+inline auto session_from(const host_record& h) -> tpm_session {
+    return session_from(h.host_id, *h.enrollment);
 }
 
 inline auto record_from(const tpm_session& s, std::int64_t now_ms) -> enrollment_session_record {
@@ -269,6 +281,8 @@ struct enrollment_answer {
 struct renewal_caller {
     std::uint64_t host_id = 0;
     std::string serial_hex;
+    /// The service VM renewing (`s3_storage`, task 7c); empty for the host.
+    std::string service;
 };
 
 /// Whether two certificate serials in hex are the same number: the
@@ -303,11 +317,6 @@ inline auto unavailable() -> enrollment_answer {
     return refuse(503, "unavailable", "the registry is unreachable; try again");
 }
 
-inline auto service_refused() -> enrollment_answer {
-    return refuse(501, "not_allowed",
-                  "a service VM enrolls here once the image catalog records PCR 13 (task 7)");
-}
-
 inline auto actor_for(std::uint64_t host_id, const std::optional<std::string>& boot_node)
     -> std::string {
     auto a = "host/" + std::to_string(host_id);
@@ -339,6 +348,196 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     });
 }
 
+/// A service VM's host and, when it may enroll now, its policy (task 7c).
+struct service_view {
+    host_record host;
+    std::optional<pcr_policy> policy;
+    std::string policy_fault;
+
+    [[nodiscard]] auto credential(service_kind s) const -> const service_credential* {
+        const auto it = host.service_credentials.find(s);
+        return it == host.service_credentials.end() ? nullptr : &it->second;
+    }
+};
+
+inline auto read_service_view(registry_access& registry, std::uint64_t host_id,
+                              service_kind service, std::optional<service_view>& out) -> bool {
+    return registry.read([&](const registry_state_machine<>& sm) {
+        const auto* h = sm.host(host_id);
+        if (h == nullptr) {
+            return;
+        }
+        service_view v{.host = *h, .policy = std::nullopt, .policy_fault = {}};
+        const auto* image = h->image_id == 0 ? nullptr : sm.image(h->image_id);
+        if (image == nullptr || image->pcr13.empty()) {
+            v.policy_fault = "host " + std::to_string(host_id) +
+                             "'s image records no PCR 13 for its service VMs";
+        } else if (auto p = service_vm_pcr_policy(sm, host_id, service, image->pcr13)) {
+            v.policy = std::move(p).value();
+        } else {
+            v.policy_fault = p.error();
+        }
+        out = std::move(v);
+    });
+}
+
+/// The service named in a request that `decode_*` accepted, which is only
+/// ever one that enrolls here.
+inline auto service_of(std::string_view name) -> service_kind {
+    return parse_service_kind(name).value_or(service_kind::s3_storage);
+}
+
+inline auto challenge_answer(const tpm_challenge& challenge) -> enrollment_answer {
+    return {.status = 200,
+            .body = encode_challenge(
+                challenge, std::chrono::duration_cast<std::chrono::seconds>(session_lifetime))};
+}
+
+/// Proposes `session` as `service`'s on `host_id` and answers `challenge`.
+inline auto commit_service_session(registry_access& registry, std::uint64_t host_id,
+                                   service_kind service, const tpm_challenge& challenge,
+                                   const tpm_session& session, std::string actor,
+                                   std::int64_t now_ms) -> enrollment_answer {
+    const auto r = registry.propose(
+        {.now_ms = now_ms,
+         .actor = std::move(actor),
+         .op = begin_service_enrollment_command{
+             .host_id = host_id, .service = service, .session = record_from(session, now_ms)}});
+    if (!r) {
+        return unavailable();
+    }
+    if (!r->ok()) {
+        return refuse(409, "not_allowed", r->detail);
+    }
+    return challenge_answer(challenge);
+}
+
+/// Checks `evidence` against `service`'s open session, has the CA sign
+/// and records the certificate. A mismatched quote refuses the call and
+/// moves the host nowhere: the host's own renewal answers for its PCRs.
+inline auto finish_service_session(registry_access& registry, const host_certificate_issuer& issuer,
+                                   const service_view& v, std::string_view service_name,
+                                   const tpm_evidence& evidence, bool renewal, std::string actor,
+                                   std::int64_t now_ms) -> enrollment_answer {
+    const auto service = service_of(service_name);
+    const auto* cred = v.credential(service);
+    if (cred == nullptr || !cred->enrollment || cred->enrollment->renewal != renewal) {
+        return refuse(409, "no_session",
+                      renewal ? "no renewal session is open; begin again"
+                              : "no enrollment session is open; begin again");
+    }
+    if (!v.policy) {
+        return refuse(409, "not_allowed", v.policy_fault);
+    }
+    const auto verdict =
+        finish_tpm_enrollment(session_from(v.host.host_id, *cred->enrollment, service_name),
+                              evidence, *v.policy, at_ms(now_ms));
+    if (!verdict.accepted()) {
+        return refuse(403, "attestation_failed",
+                      verdict.mismatches.empty()
+                          ? verdict.failure
+                          : describe(verdict.mismatches, renewal ? "at service VM renewal"
+                                                                 : "at service VM enrollment"));
+    }
+    auto issued = issuer({.host_id = v.host.host_id,
+                          .kind = v.host.kind,
+                          .csr_pem = verdict.csr_pem,
+                          .validity = host_certificate_validity,
+                          .service = std::string(service_name)});
+    if (!issued) {
+        return refuse(500, "unavailable", "the CA did not issue: " + issued.error());
+    }
+    const auto r = registry.propose({.now_ms = now_ms,
+                                     .actor = std::move(actor),
+                                     .op = set_service_certificate_command{
+                                         .host_id = v.host.host_id,
+                                         .service = service,
+                                         .certificate_serial = issued->serial_hex,
+                                         .ak_public = renewal ? cred->ak_public : verdict.ak_public,
+                                         .certificate_issuer = issued->issuer_key_sha256}});
+    if (!r) {
+        return unavailable();
+    }
+    if (!r->ok()) {
+        return refuse(409, "no_session", r->detail + "; begin again");
+    }
+    return {.status = 200,
+            .body = encode_certificate_reply(issued->certificate_pem, issued->chain_pem,
+                                             issued->not_after)};
+}
+
+inline auto service_actor(std::uint64_t host_id, std::string_view service,
+                          const std::optional<std::string>& boot_node) -> std::string {
+    auto a = "host/" + std::to_string(host_id) + "/service/" + std::string(service);
+    return boot_node ? a + " via boot-node/" + *boot_node : a;
+}
+
+/// `begin` for a service VM (task 7c).
+inline auto service_enroll_begin(registry_access& registry, const begin_request& req,
+                                 const std::optional<std::string>& boot_node, std::int64_t now_ms,
+                                 const tpm2::random_fill& random) -> enrollment_answer {
+    const auto service = service_of(req.service);
+    std::optional<service_view> v;
+    if (!read_service_view(registry, req.host_id, service, v)) {
+        return unavailable();
+    }
+    if (!v) {
+        return refuse(404, "unknown_host", "no such host");
+    }
+    if (boot_node && v->host.boot_node != *boot_node) {
+        return refuse(403, "not_allowed", "the host is not this boot node's");
+    }
+    if (!v->policy) {
+        return refuse(409, "not_allowed", v->policy_fault);
+    }
+    auto begun =
+        begin_service_vm_enrollment(service_vm_registered_host(v->host), req.service, req.ek_public,
+                                    req.ak_public, *v->policy, at_ms(now_ms), random);
+    if (!begun) {
+        return refuse(403, "attestation_failed", begun.error());
+    }
+    const auto& [challenge, session] = *begun;
+    return commit_service_session(registry, req.host_id, service, challenge, session,
+                                  service_actor(req.host_id, req.service, boot_node), now_ms);
+}
+
+/// `finish` for a service VM (task 7c).
+inline auto service_enroll_finish(registry_access& registry, const host_certificate_issuer& issuer,
+                                  const finish_request& req,
+                                  const std::optional<std::string>& boot_node, std::int64_t now_ms)
+    -> enrollment_answer {
+    std::optional<service_view> v;
+    if (!read_service_view(registry, req.host_id, service_of(req.service), v)) {
+        return unavailable();
+    }
+    if (!v) {
+        return refuse(404, "unknown_host", "no such host");
+    }
+    if (boot_node && v->host.boot_node != *boot_node) {
+        return refuse(403, "not_allowed", "the host is not this boot node's");
+    }
+    return finish_service_session(registry, issuer, *v, req.service, req.evidence, false,
+                                  service_actor(req.host_id, req.service, boot_node), now_ms);
+}
+
+/// The service view for a renewal by `caller`, or the refusal.
+inline auto service_renewal_view(registry_access& registry, const renewal_caller& caller,
+                                 std::optional<service_view>& v)
+    -> std::optional<enrollment_answer> {
+    if (!read_service_view(registry, caller.host_id, service_of(caller.service), v)) {
+        return unavailable();
+    }
+    if (!v) {
+        return refuse(404, "unknown_host", "no such host");
+    }
+    const auto* cred = v->credential(service_of(caller.service));
+    if (cred == nullptr || !same_serial(cred->certificate_serial, caller.serial_hex)) {
+        return refuse(403, "not_allowed",
+                      "the certificate presented is not the service VM's current one");
+    }
+    return std::nullopt;
+}
+
 }  // namespace detail
 
 /// `POST /v1/enroll/begin`, from the host's boot node `boot_node` (none
@@ -353,7 +552,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
         return detail::refuse(400, "bad_request", req.error());
     }
     if (!req->service.empty()) {
-        return detail::service_refused();
+        return detail::service_enroll_begin(registry, *req, boot_node, now_ms, random);
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -426,7 +625,7 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
         return detail::refuse(400, "bad_request", req.error());
     }
     if (!req->service.empty()) {
-        return detail::service_refused();
+        return detail::service_enroll_finish(registry, issuer, *req, boot_node, now_ms);
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -497,15 +696,34 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
                                              const renewal_caller& caller, std::int64_t now_ms,
                                              const tpm2::random_fill& random = tpm2::os_random)
     -> enrollment_answer {
-    auto id = decode_renew_begin_request(body);
-    if (!id) {
-        return detail::refuse(400, "bad_request", id.error());
+    auto rb = decode_renew_begin_request(body);
+    if (!rb) {
+        return detail::refuse(400, "bad_request", rb.error());
     }
-    if (*id != caller.host_id) {
+    if (rb->host_id != caller.host_id || rb->service != caller.service) {
         return detail::refuse(403, "not_allowed", "a host renews only its own certificate");
     }
+    if (!caller.service.empty()) {
+        std::optional<detail::service_view> sv;
+        if (auto refused = detail::service_renewal_view(registry, caller, sv)) {
+            return *refused;
+        }
+        if (!sv->policy) {
+            return detail::refuse(409, "not_allowed", sv->policy_fault);
+        }
+        const auto service = detail::service_of(caller.service);
+        auto begun = begin_renewal(caller.host_id, sv->credential(service)->ak_public, *sv->policy,
+                                   detail::at_ms(now_ms), random, caller.service);
+        if (!begun) {
+            return detail::refuse(409, "not_allowed", begun.error());
+        }
+        const auto& [challenge, session] = *begun;
+        return detail::commit_service_session(
+            registry, caller.host_id, service, challenge, session,
+            detail::service_actor(caller.host_id, caller.service, std::nullopt), now_ms);
+    }
     std::optional<detail::enrollment_view> v;
-    if (!detail::read_view(registry, *id, v)) {
+    if (!detail::read_view(registry, rb->host_id, v)) {
         return detail::unavailable();
     }
     if (!v) {
@@ -554,11 +772,17 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
     if (!req) {
         return detail::refuse(400, "bad_request", req.error());
     }
-    if (!req->service.empty()) {
-        return detail::service_refused();
-    }
-    if (req->host_id != caller.host_id) {
+    if (req->host_id != caller.host_id || req->service != caller.service) {
         return detail::refuse(403, "not_allowed", "a host renews only its own certificate");
+    }
+    if (!caller.service.empty()) {
+        std::optional<detail::service_view> sv;
+        if (auto refused = detail::service_renewal_view(registry, caller, sv)) {
+            return *refused;
+        }
+        return detail::finish_service_session(
+            registry, issuer, *sv, caller.service, req->evidence, true,
+            detail::service_actor(caller.host_id, caller.service, std::nullopt), now_ms);
     }
     std::optional<detail::enrollment_view> v;
     if (!detail::read_view(registry, req->host_id, v)) {
@@ -627,29 +851,40 @@ inline auto read_view(registry_access& registry, std::uint64_t host_id,
 inline constexpr std::string_view host_renew_begin_path = "/kythira-metal/v1/host/renew/begin";
 inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/host/renew/finish";
 
-/// The host a mutual-TLS client certificate names: exactly one
-/// `urn:kythira:metal:host:<id>` URI SAN (a service VM's
-/// `...:service:<name>` is not a host), with its serial. Nothing for any
-/// other certificate.
+/// The host or service VM a mutual-TLS client certificate names: exactly
+/// one `urn:kythira:metal:host:<id>` URI SAN, or one
+/// `urn:kythira:metal:host:<id>:service:<service>` for a service VM whose
+/// service enrolls here (task 7c), with its serial. Nothing for any other
+/// certificate, nor for one naming two.
 [[nodiscard]] inline auto renewal_caller_from(const std::vector<std::string>& uri_sans,
                                               std::string_view serial_hex)
     -> std::optional<renewal_caller> {
+    constexpr std::string_view service_infix = ":service:";
     std::optional<renewal_caller> out;
     for (const auto& uri : uri_sans) {
         if (!uri.starts_with(host_uri_prefix)) {
             continue;
         }
-        const std::string_view digits = std::string_view(uri).substr(host_uri_prefix.size());
+        std::string_view digits = std::string_view(uri).substr(host_uri_prefix.size());
+        std::string service;
+        if (const auto at = digits.find(service_infix); at != std::string_view::npos) {
+            service = std::string(digits.substr(at + service_infix.size()));
+            digits = digits.substr(0, at);
+            if (!enrolls_here(service)) {
+                continue;
+            }
+        }
         std::uint64_t id = 0;
         const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
         if (ec != std::errc{} || end != digits.data() + digits.size() || id == 0 ||
             digits.front() == '0') {
-            continue;  // a service VM's, or not a host id
+            continue;  // not a host id
         }
         if (out) {
-            return std::nullopt;  // two hosts: neither
+            return std::nullopt;  // two names: neither
         }
-        out = renewal_caller{.host_id = id, .serial_hex = std::string(serial_hex)};
+        out = renewal_caller{
+            .host_id = id, .serial_hex = std::string(serial_hex), .service = std::move(service)};
     }
     if (out && serial_hex.empty()) {
         return std::nullopt;
@@ -676,8 +911,8 @@ inline constexpr std::string_view host_renew_finish_path = "/kythira-metal/v1/ho
     const auto caller = renewal_caller_from(uri_sans, serial_hex);
     if (!caller) {
         return detail::refuse(403, "not_allowed",
-                              "renewal needs the host's own certificate (one "
-                              "urn:kythira:metal:host:<id> name)");
+                              "renewal needs the host's or its service VM's own "
+                              "certificate (one urn:kythira:metal:host:<id> name)");
     }
     return path == host_renew_begin_path
                ? accept_renew_begin(registry, body, *caller, now_ms)
