@@ -657,6 +657,20 @@ public:
     ///        (Requirement 8.6). Zero until the first `gc`.
     [[nodiscard]] auto safe_point() const -> std::uint64_t { return _safe_point; }
 
+    /// @brief The smallest start timestamp of a transaction holding an
+    ///        intent here, read intents included; empty when none does.
+    ///        A `gc` the leader proposes early, under version pressure,
+    ///        never passes it (`multi_raft_config::txn_gc_version_budget_bytes`).
+    [[nodiscard]] auto oldest_intent_start_ts() const -> std::optional<std::uint64_t> {
+        std::optional<std::uint64_t> out;
+        for (const auto& [key, in] : _intents) {
+            if (in._start_ts != 0 && (!out || in._start_ts < *out)) {
+                out = in._start_ts;
+            }
+        }
+        return out;
+    }
+
 private:
     struct intent {
         txn_id _txn{};

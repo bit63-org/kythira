@@ -492,6 +492,9 @@ auto from_env() -> node_options {
         to_ms("KYTHIRA_POLICY_INTERVAL_MS", get_opt("KYTHIRA_POLICY_INTERVAL_MS", "10000"));
     o._executor_stripes =
         to_u64("KYTHIRA_EXECUTOR_STRIPES", get_opt("KYTHIRA_EXECUTOR_STRIPES", "4"));
+    o._txn_version_budget_bytes =
+        to_u64("KYTHIRA_REDIS_TXN_VERSION_BUDGET_BYTES",
+               get_opt("KYTHIRA_REDIS_TXN_VERSION_BUDGET_BYTES", "268435456"));
     {
         auto s = get_opt("KYTHIRA_WIRE_SERIALIZER", "cbor");
         if (s == "cbor") {
@@ -1424,6 +1427,8 @@ auto usage() -> std::string {
            "CONFIG_REDIS_GATEWAY_SNAPSHOT_ISOLATION=y)\n"
            "  KYTHIRA_REDIS_TXN_LOCK_TTL_MS    an unheartbeated intent's lifetime      [3000]\n"
            "  KYTHIRA_REDIS_TXN_MAX_RETRIES    automatic retries after a conflict      [2]\n"
+           "  KYTHIRA_REDIS_TXN_VERSION_BUDGET_BYTES  snapshot: old versions a shard\n"
+           "                                   holds before collecting early [268435456]\n"
            "  KYTHIRA_REDIS_MAX_VALUE_BYTES                                            [8388608]\n"
            "  KYTHIRA_REDIS_MAX_CLIENTS                                                [1024]\n"
            "  KYTHIRA_REDIS_IDLE_TIMEOUT_MS                                            [300000]\n"

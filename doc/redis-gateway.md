@@ -211,6 +211,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_NOTIFY_KEYSPACE_EVENTS` | empty (off) | `notify-keyspace-events` in Redis's letters (`KEA`, `Ex`, ...) until `CONFIG SET` stores one in the catalog; see *Keyspace notifications*. A letter Redis does not know is refused at startup |
 | `KYTHIRA_REDIS_TXN_ISOLATION` | `read_committed` | Each connection's isolation until it sends `KYTHIRA.ISOLATION`. A level the build cannot give refuses to start |
 | `KYTHIRA_REDIS_TXN_MAX_RETRIES` | `2` | Automatic retries of a transaction that met another one's lock, each under a fresh transaction id |
+| `KYTHIRA_REDIS_TXN_VERSION_BUDGET_BYTES` | `268435456` | Under snapshot isolation, the bytes one shard's old versions may hold before its leader collects them early (one minute instead of ten, never past a running transaction that holds a key there); `0` always waits the full ten minutes. See *Transactions* |
 | `KYTHIRA_REDIS_TXN_LOCK_TTL_MS` | `3000` | How long a prepared write stays locked without its coordinator's heartbeat before any party may abort the transaction |
 
 `KYTHIRA_RAFT_BIND` and the host part of the two listen addresses accept:
@@ -2033,6 +2034,15 @@ What changes with the build:
 - **Old versions are collected.** Each shard keeps versions newer than its
   safe point, an oracle timestamp at least ten minutes old. A snapshot older
   than that fails with `snapshot ... is older than the safe point`; retry it.
+  A shard whose old versions hold more than
+  `KYTHIRA_REDIS_TXN_VERSION_BUDGET_BYTES` (256 MiB by default) is collected
+  early, to an oracle timestamp one minute old, never past the start of a
+  transaction holding a key on the shard. A `WATCH` left open longer than
+  that may then fail its `EXEC`. The leader reports the bytes as the
+  `kythira.multiraft.txn.gc.version_bytes` gauge, and an early collection is
+  `kythira.multiraft.txn.gc.versions` with `trigger=pressure`. Only
+  transactions read old versions: the change feed, replicas, `SCAN` and
+  `KYTHIRA.RDB EXPORT` read each key's newest value.
 - **The snapshot format changes again**, so every node of a cluster must be
   built the same way, and a tier-1 cluster cannot be upgraded to this build
   in place.

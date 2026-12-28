@@ -833,6 +833,7 @@ private:
         // persistence, and the file stack has no wrapper to hold the oracle.
         if constexpr (!Storage::on_disk && !Storage::engine) {
             cfg.oracle_group = oracle_group_in(space);
+            cfg.txn_gc_version_budget_bytes = _opt._txn_version_budget_bytes;
         }
 #else
         (void)space;
