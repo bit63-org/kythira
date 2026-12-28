@@ -27,12 +27,20 @@
 //        descriptor) blocks * block_size bytes of payload
 //        layout: the signed VolumeLayout frame (kept in descriptors: a
 //        witness applies layouts too)
+//        cut: cut_id u64 | cut kind u8 (1 snapshot, 2 clone) | 0 [7]
+//        cut_done: cut_id u64 | outcome u8 (1 ok, 2 failed) | 0 [7] |
+//                  part digest [32] (SHA-256 of the column's part on ok,
+//                  zero on failed)
+//        (cut and cut_done carry lba 0 and blocks 0; their descriptor is
+//        the command itself with the flag, design "Phase 2: snapshots")
 //
 // The block size is the group's, so a command alone does not say how
 // long its payload is; decode() takes it.
 
 #include "common/wire.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -47,6 +55,33 @@ enum class CommandKind : std::uint8_t {
     hydrate = 3,    // fills only blocks never written (the mirror copier)
     reconcile = 4,  // a new leader's own content over suspect ranges
     layout = 5,     // a VolumeLayout the controller signed
+    cut = 6,        // a snapshot or clone cut point (task 27d)
+    cut_done = 7,   // ends a cut: uploaded (ok) or given up (failed)
+};
+
+// The body of a `cut` command.
+enum class CutCommandKind : std::uint8_t {
+    snapshot = 1,
+    clone = 2,
+};
+struct CutBody {
+    static constexpr std::size_t size = 16;
+    std::uint64_t cut_id{0};
+    CutCommandKind kind{CutCommandKind::snapshot};
+    friend constexpr auto operator==(const CutBody&, const CutBody&) -> bool = default;
+};
+
+// The body of a `cut_done` command.
+enum class CutOutcome : std::uint8_t {
+    ok = 1,
+    failed = 2,
+};
+struct CutDoneBody {
+    static constexpr std::size_t size = 48;
+    std::uint64_t cut_id{0};
+    CutOutcome outcome{CutOutcome::failed};
+    std::array<std::byte, 32> part{};  // zero unless ok
+    friend constexpr auto operator==(const CutDoneBody&, const CutDoneBody&) -> bool = default;
 };
 
 namespace command_flags {
@@ -106,6 +141,10 @@ struct GroupCommand {
     [[nodiscard]] auto touches_blocks() const noexcept -> bool {
         return carries_blocks() || kind == CommandKind::zero;
     }
+    // cut and cut_done: a fixed body in `payload`, no blocks.
+    [[nodiscard]] auto is_cut() const noexcept -> bool {
+        return kind == CommandKind::cut || kind == CommandKind::cut_done;
+    }
 
     friend auto operator==(const GroupCommand&, const GroupCommand&) -> bool = default;
 };
@@ -127,6 +166,78 @@ struct GroupCommand {
         w.le32(crc);
     }
     w.bytes(c.payload);
+    return out;
+}
+
+// A `cut` command and its body, strictly (a bad body is bad_length).
+[[nodiscard]] inline auto cut_command(const CutBody& b) -> GroupCommand {
+    GroupCommand c;
+    c.kind = CommandKind::cut;
+    ak::wire::Writer w{c.payload};
+    w.le64(b.cut_id);
+    w.u8(static_cast<std::uint8_t>(b.kind));
+    for (int i = 0; i < 7; ++i) {
+        w.u8(0);
+    }
+    return c;
+}
+[[nodiscard]] inline auto cut_body(const GroupCommand& c) -> std::expected<CutBody, CommandError> {
+    if (c.kind != CommandKind::cut || c.payload.size() != CutBody::size) {
+        return std::unexpected(CommandError::bad_kind);
+    }
+    ak::wire::Reader r{c.payload};
+    const auto id = r.le64();
+    const auto kind = r.u8();
+    if (!id || !kind || *id == 0 ||
+        (*kind != static_cast<std::uint8_t>(CutCommandKind::snapshot) &&
+         *kind != static_cast<std::uint8_t>(CutCommandKind::clone))) {
+        return std::unexpected(CommandError::bad_length);
+    }
+    for (const auto b : r.rest()) {
+        if (b != std::byte{0}) {
+            return std::unexpected(CommandError::bad_length);
+        }
+    }
+    return CutBody{*id, static_cast<CutCommandKind>(*kind)};
+}
+
+[[nodiscard]] inline auto cut_done_command(const CutDoneBody& b) -> GroupCommand {
+    GroupCommand c;
+    c.kind = CommandKind::cut_done;
+    ak::wire::Writer w{c.payload};
+    w.le64(b.cut_id);
+    w.u8(static_cast<std::uint8_t>(b.outcome));
+    for (int i = 0; i < 7; ++i) {
+        w.u8(0);
+    }
+    w.bytes(b.part);
+    return c;
+}
+[[nodiscard]] inline auto cut_done_body(const GroupCommand& c)
+    -> std::expected<CutDoneBody, CommandError> {
+    if (c.kind != CommandKind::cut_done || c.payload.size() != CutDoneBody::size) {
+        return std::unexpected(CommandError::bad_kind);
+    }
+    ak::wire::Reader r{c.payload};
+    const auto id = r.le64();
+    const auto outcome = r.u8();
+    if (!id || !outcome || *id == 0 ||
+        (*outcome != static_cast<std::uint8_t>(CutOutcome::ok) &&
+         *outcome != static_cast<std::uint8_t>(CutOutcome::failed))) {
+        return std::unexpected(CommandError::bad_length);
+    }
+    for (int i = 0; i < 7; ++i) {
+        if (r.u8().value_or(1) != 0) {
+            return std::unexpected(CommandError::bad_length);
+        }
+    }
+    CutDoneBody out{*id, static_cast<CutOutcome>(*outcome), {}};
+    const auto part = r.rest();
+    std::copy(part.begin(), part.end(), out.part.begin());
+    const bool zero = std::ranges::all_of(out.part, [](std::byte x) { return x == std::byte{0}; });
+    if (zero != (out.outcome == CutOutcome::failed)) {
+        return std::unexpected(CommandError::bad_length);  // ok names a part; failed none
+    }
     return out;
 }
 
@@ -153,7 +264,7 @@ struct GroupCommand {
         return std::unexpected(CommandError::bad_version);
     }
     if (*k < static_cast<std::uint8_t>(CommandKind::write) ||
-        *k > static_cast<std::uint8_t>(CommandKind::layout)) {
+        *k > static_cast<std::uint8_t>(CommandKind::cut_done)) {
         return std::unexpected(CommandError::bad_kind);
     }
     if ((*flags & ~command_flags::all) != 0) {
@@ -172,6 +283,21 @@ struct GroupCommand {
     }
     if ((c.flags & command_flags::lost) != 0 && (c.flags & command_flags::settles) == 0) {
         return std::unexpected(CommandError::bad_flags);
+    }
+    if (c.is_cut()) {
+        const auto want = c.kind == CommandKind::cut ? CutBody::size : CutDoneBody::size;
+        if (c.blocks != 0 || c.lba != 0 || (c.flags & ~command_flags::descriptor) != 0 ||
+            r.remaining() != want) {
+            return std::unexpected(CommandError::bad_length);
+        }
+        auto rest = r.rest();
+        c.payload.assign(rest.begin(), rest.end());
+        const bool ok =
+            c.kind == CommandKind::cut ? cut_body(c).has_value() : cut_done_body(c).has_value();
+        if (!ok) {
+            return std::unexpected(CommandError::bad_length);
+        }
+        return c;
     }
     if (c.kind == CommandKind::layout) {
         if (c.blocks != 0 || c.lba != 0 || (c.flags & command_flags::restored) != 0) {

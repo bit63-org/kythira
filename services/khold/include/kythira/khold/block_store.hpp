@@ -1310,6 +1310,21 @@ public:
         return {};
     }
 
+    // Marks the chunks of [lba, lba + blocks) changed, durably, without
+    // copying anything aside: for content that may have changed in ways
+    // the store did not see (a stripe group installing a leader's
+    // snapshot over regions it missed).
+    [[nodiscard]] auto mark_changed(std::uint64_t lba, std::uint64_t blocks)
+        -> std::expected<void, StoreError> {
+        if (auto r = usable(lba, blocks); !r) {
+            return r;
+        }
+        if (!_changes) {
+            return {};
+        }
+        return mark_bits(lba >> _chunk_shift, (lba + blocks - 1) >> _chunk_shift);
+    }
+
     // The open cuts, by log index.
     [[nodiscard]] auto cuts() const -> std::vector<CutInfo> {
         std::vector<CutInfo> out;
@@ -1899,6 +1914,13 @@ private:
         if (!mark) {
             return {};
         }
+        return mark_bits(first, last);
+    }
+
+    // Sets the changes bits of chunks [first, last], durably.
+    [[nodiscard]] auto mark_bits(std::uint64_t first, std::uint64_t last)
+        -> std::expected<void, StoreError> {
+        namespace s = snapshot_format;
         std::optional<std::uint64_t> lo;
         std::uint64_t hi = 0;
         for (auto c = first; c <= last; ++c) {

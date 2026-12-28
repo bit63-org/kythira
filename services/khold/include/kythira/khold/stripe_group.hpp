@@ -526,6 +526,24 @@ public:
         if (!ranges.empty() && !_store->add_suspect(ranges)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
         }
+        // A cut the store began for an entry the log no longer holds (the
+        // store is synced before the log, so a crash can keep the cut and
+        // lose its entry) never happened.
+        for (const auto& cut : _store->cuts()) {
+            if (cut.index <= _store->apply_mark()) {
+                continue;
+            }
+            const auto it = descriptors.find(cut.index);
+            auto c = it == descriptors.end()
+                         ? std::nullopt
+                         : std::optional{decode_command(it->second, _block_size)};
+            auto body = c && *c ? cut_body(**c) : std::unexpected(CommandError::bad_kind);
+            if (!body || body->cut_id != cut.cut_id) {
+                if (!_store->end_cut(cut.cut_id, false)) {
+                    throw StripeGroupError("khold: dropping an orphan cut failed");
+                }
+            }
+        }
     }
 
     [[nodiscard]] auto apply_mark() const -> std::uint64_t {
@@ -550,6 +568,14 @@ public:
         truncate_pending(index);
         if (c->touches_blocks()) {
             _pending[index] = {c->lba, c->blocks};
+        }
+        if (_store) {
+            // Changes to a chunk count as after a cut by log index (the
+            // store copies the chunk aside for cuts before `index`).
+            _store->set_entry_index(index);
+        }
+        if (_store && c->kind == CommandKind::cut && !c->is_descriptor()) {
+            begin_cut(*c, index);
         }
         if (_store && c->touches_blocks() && !c->is_descriptor()) {
             store_command(*c);
@@ -664,6 +690,11 @@ private:
             it = _pending.erase(it);
         }
         erase_window(_window.lower_bound(index), _window.end());
+        // A cut whose entry is gone never happened; its chunks go back to
+        // `changes` for the next one.
+        if (_store && _store->tracking() && !_store->drop_cuts_from(index)) {
+            throw StripeGroupError("khold: dropping truncated cuts failed");
+        }
         if (ranges.empty()) {
             return;
         }
@@ -731,6 +762,9 @@ public:
         auto c = decode_command(bytes, _block_size);
         if (c && c->kind == CommandKind::layout) {
             apply_layout(c->payload);
+        }
+        if (c && c->is_cut()) {
+            apply_cut(*c, index);
         }
         // A reconcile (or settling zero) rewrites blocks with the content
         // every clean replica already holds; a member that missed it keeps
@@ -810,6 +844,15 @@ public:
             w.le64(region);
             w.le64(index);
         }
+        // Phase 2 (task 27d): the group's snapshot base and its open cuts.
+        w.le64(_base.cut_id);
+        w.bytes(_base.part);
+        w.le32(static_cast<std::uint32_t>(_open_cuts.size()));
+        for (const auto& [id, cut] : _open_cuts) {
+            w.le64(id);
+            w.le64(cut.index);
+            w.u8(static_cast<std::uint8_t>(cut.kind));
+        }
         return out;
     }
 
@@ -856,14 +899,54 @@ public:
             }
             written[*region] = *newest;
         }
+        // Snapshots from before phase 2 end here.
+        CutBase base;
+        std::map<std::uint64_t, OpenCut> open;
+        if (r.remaining() != 0) {
+            const auto base_cut = r.le64();
+            const auto part = r.bytes(base.part.size());
+            const auto n = r.le32();
+            if (!base_cut || !part || !n || *n > max_open_cuts) {
+                throw StripeGroupError("khold: bad group snapshot");
+            }
+            base.cut_id = *base_cut;
+            std::copy(part->begin(), part->end(), base.part.begin());
+            for (std::uint32_t i = 0; i < *n; ++i) {
+                const auto id = r.le64();
+                const auto at = r.le64();
+                const auto kind = r.u8();
+                if (!id || !at || !kind || *id == 0 ||
+                    (*kind != static_cast<std::uint8_t>(CutCommandKind::snapshot) &&
+                     *kind != static_cast<std::uint8_t>(CutCommandKind::clone))) {
+                    throw StripeGroupError("khold: bad group snapshot");
+                }
+                open[*id] = {*at, static_cast<CutCommandKind>(*kind)};
+            }
+            if (r.remaining() != 0) {
+                throw StripeGroupError("khold: bad group snapshot");
+            }
+        }
         const bool own = _store && _store->apply_mark() >= index;
         const auto mine = _applied;
         _applied = std::max(index, *applied);
         _region_blocks = *grain;
         _region_written = std::move(written);
+        _base = base;
+        _open_cuts = std::move(open);
         if (!frame->empty()) {
             _layout.reset();
             apply_layout(*frame);
+        }
+        if (_store && _store->tracking()) {
+            // A cut the snapshot no longer holds open ended in entries
+            // this member never applied; one it does not hold at all is
+            // one this member never stored (it cannot upload it).
+            for (const auto& cut : _store->cuts()) {
+                if (cut.index <= index && !_open_cuts.contains(cut.cut_id) &&
+                    !_store->end_cut(cut.cut_id, false)) {
+                    throw StripeGroupError("khold: ending a cut failed");
+                }
+            }
         }
         if (own) {
             _pending.erase(_pending.begin(), _pending.upper_bound(index));
@@ -901,11 +984,62 @@ public:
         if (!suspect.empty() && !_store->add_suspect(suspect)) {
             throw StripeGroupError("khold: recording suspect ranges failed");
         }
+        // The regions it missed changed since this member's last cut, as
+        // far as it can tell: the next cut uploads them (a superset).
+        for (const auto& r : suspect) {
+            if (!_store->mark_changed(r.lba, r.blocks)) {
+                throw StripeGroupError("khold: marking changed chunks failed");
+            }
+        }
         _store->set_apply_mark(_applied);
         _installed = std::move(installed);
     }
 
     // ── layouts ─────────────────────────────────────────────────────────────
+
+    // ── cuts (phase 2) ──────────────────────────────────────────────────────
+
+    // The column chunk in blocks: min(1 MiB, the stripe unit), so that a
+    // chunk never spans two stripe units (design "Chunks and columns").
+    static constexpr std::uint64_t max_chunk_bytes = std::uint64_t{1} << 20U;
+
+    // The cuts applied here and not yet ended, by cut ID.
+    struct OpenCut {
+        std::uint64_t index{0};
+        CutCommandKind kind{CutCommandKind::snapshot};
+        friend constexpr auto operator==(const OpenCut&, const OpenCut&) -> bool = default;
+    };
+    [[nodiscard]] auto open_cuts() const -> std::map<std::uint64_t, OpenCut> {
+        const std::lock_guard lock{_mu};
+        return _open_cuts;
+    }
+    // The last cut this group completed and the digest of its part: the
+    // base of the group's next part (zero: none yet).
+    struct CutBase {
+        std::uint64_t cut_id{0};
+        std::array<std::byte, 32> part{};
+        friend constexpr auto operator==(const CutBase&, const CutBase&) -> bool = default;
+    };
+    [[nodiscard]] auto cut_base() const -> CutBase {
+        const std::lock_guard lock{_mu};
+        return _base;
+    }
+    // Whether column chunk `c` changed since this replica's last cut
+    // (false without tracking).
+    [[nodiscard]] auto chunk_changed(std::uint64_t c) const -> bool {
+        const std::lock_guard lock{_mu};
+        return _store && _store->changed(c);
+    }
+    // Whether this data replica holds the frozen view of `cut_id` (it
+    // stored the cut's entry): only such a member can upload it.
+    [[nodiscard]] auto holds_cut(std::uint64_t cut_id) const -> bool {
+        const std::lock_guard lock{_mu};
+        if (!_store) {
+            return false;
+        }
+        const auto cuts = _store->cuts();
+        return std::ranges::any_of(cuts, [&](const CutInfo& c) { return c.cut_id == cut_id; });
+    }
 
     [[nodiscard]] auto layout() const -> std::optional<proto::VolumeLayout> {
         const std::lock_guard lock{_mu};
@@ -1476,6 +1610,8 @@ private:
                 }
                 break;
             case CommandKind::layout:
+            case CommandKind::cut:
+            case CommandKind::cut_done:
                 break;
         }
         if (!r) {
@@ -1483,6 +1619,49 @@ private:
             // leader sends it again. Anything else is the store failing.
             throw StripeGroupError(std::string{"khold: storing a command failed: "} +
                                    to_string(r.error()));
+        }
+    }
+
+    // A `cut` entry reaching a data replica (lock held): the store opens
+    // the cut at the entry's index, before any later entry is stored.
+    // Without tracking (no layout yet) there is nothing to cut; the
+    // upload then finds no frozen view and the cut fails.
+    auto begin_cut(const GroupCommand& c, std::uint64_t index) -> void {
+        const auto body = cut_body(c);
+        if (!body || !_store->tracking()) {
+            return;
+        }
+        const auto kind = body->kind == CutCommandKind::clone ? CutKind::clone : CutKind::snapshot;
+        if (auto r = _store->begin_cut(body->cut_id, index, kind); !r) {
+            if (r.error() == StoreError::bad_request) {
+                return;  // four cuts open already: this one fails at upload
+            }
+            throw StripeGroupError("khold: opening a cut failed");
+        }
+    }
+
+    // `cut` and `cut_done` applied (lock held): every member, witness
+    // included, keeps the open cuts and the group's base, which group
+    // snapshots carry; data replicas end the cut in their store.
+    auto apply_cut(const GroupCommand& c, std::uint64_t index) -> void {
+        if (c.kind == CommandKind::cut) {
+            if (const auto body = cut_body(c);
+                body && (_open_cuts.contains(body->cut_id) || _open_cuts.size() < max_open_cuts)) {
+                _open_cuts.try_emplace(body->cut_id, OpenCut{index, body->kind});
+            }
+            return;
+        }
+        const auto done = cut_done_body(c);
+        if (!done) {
+            return;
+        }
+        const auto erased = _open_cuts.erase(done->cut_id);
+        if (done->outcome == CutOutcome::ok && erased != 0) {
+            _base = {done->cut_id, done->part};
+        }
+        if (_store && _store->tracking() &&
+            !_store->end_cut(done->cut_id, done->outcome == CutOutcome::ok)) {
+            throw StripeGroupError("khold: ending a cut failed");
         }
     }
 
@@ -1501,6 +1680,14 @@ private:
             return;
         }
         _geometry = g;
+        if (_store && !_store->tracking()) {
+            // The first layout gives the chunk size; a member without a
+            // base yet counts every chunk changed (its first cut uploads
+            // all it holds; holes are skipped then). A failure fails the
+            // store, which the leader's checks see.
+            const auto chunk = std::min(g->unit_blocks(), max_chunk_bytes / _block_size);
+            (void)_store->enable_changes(chunk, true);
+        }
         _layout = std::move(*l);
         _layout_frame.assign(frame.begin(), frame.end());
         _qos.configure(*_layout, GroupQos::clock::now());
@@ -1539,6 +1726,9 @@ private:
     // Blocks a restart could not read, with the CRC their newest entry
     // gave them then (recover_suspect); in memory, rebuilt each restart.
     std::map<std::uint64_t, std::uint32_t> _unverified;
+    static constexpr std::size_t max_open_cuts = snapshot_format::max_open_cuts;
+    std::map<std::uint64_t, OpenCut> _open_cuts;
+    CutBase _base;
     std::optional<proto::VolumeLayout> _layout;
     std::vector<std::byte> _layout_frame;
     std::optional<ColumnGeometry> _geometry;
