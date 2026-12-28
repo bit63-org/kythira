@@ -8,3 +8,4 @@
 #
 # Format: <name>_defconfig  # <reason>
 
+release_defconfig  # the image release pipeline's build jobs apply it (.kiro/specs/image-release-pipeline/ task 6, not built yet)

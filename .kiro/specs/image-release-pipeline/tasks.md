@@ -19,14 +19,27 @@ still need Clark's go to create.
   whose option is off; writes `build-manifest.json` (kind, file, SHA-256,
   predicted PCR 11/13, toolchain). A CI job runs it on the test profile.
   _Requirements: 1.1-1.3, 1.5, 5.2_
+  One image per kind for every server model (design "Decisions made
+  building"): waits for antikythera's spec and build that move the
+  per-model configuration (hull.conf allow-list, helm guest
+  `helm.conf`, card init lines) out of the image into a signed,
+  measured record, and for antikythera #363.
 
-- [ ] 2. `releases/`: the fleet profile parser and `releases/fleets/test.conf`;
+- [x] 2. `releases/`: the fleet profile parser and `releases/fleets/test.conf`;
   `releases/antikythera.ref`, read by the Metal Module job's `AK_REF`;
   `releases/build-images.sh` building `discovery`, `wipe`,
   `kythira_host` (khold, S3), `service_vm` (khold with `ak-khold` from
   task 1's tree, S3) and iPXE unsigned, with the same manifest format;
   `configs/release_defconfig`. Unit tests for the parser's refusals.
   _Requirements: 1, 5.1-5.3_
+  Built as `releases/fleet_profile.py` (`check`, `make-run-keys`,
+  `resolve`), `releases/fleets/test.conf`, `releases/build-images.sh`
+  (writes `build-manifest.json`) and `releases/antikythera.ref` (the
+  Metal Module khold job now reads its pin from it). Checked by a full
+  local build of all six images with the test profile, packed and
+  verified with antikythera's `ak-image-pack` / `ak-image-sign`; two
+  builds into different directories gave identical digests (the
+  two-pool comparison is task 6).
 
 - [ ] 3. KMS signer and its AWS resources: `releases/kms-sign.py` (Sign
   raw Ed25519 and RSA PKCS#1 v1.5 SHA-256, fetch public keys); the
