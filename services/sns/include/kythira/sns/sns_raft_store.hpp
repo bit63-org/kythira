@@ -83,7 +83,10 @@ public:
         const auto bytes = encode_command(c);
         std::optional<node_id_type> hint;
         try {
-            return decode_result(_host.submit_command(_key, bytes, _timeout).get());
+            auto out = decode_result(_host.submit_command(_key, bytes, _timeout).get());
+            // Proposed here: the answer is this replica applying it.
+            raise_committed(applied_index());
+            return out;
         } catch (const shard_not_leader_exception<group_id_type, node_id_type>& e) {
             hint = e.leader_hint();
         } catch (const std::exception&) {
@@ -99,8 +102,24 @@ public:
             ++_forward_failures;
             return std::nullopt;
         }
+        raise_committed(answer->_applied_index);
         static_cast<void>(wait_applied(answer->_applied_index));
         return decode_result(answer->_result);
+    }
+
+    /// Whether this replica answers reads now: false while it has not
+    /// caught up with its group since it started, or leads it without
+    /// having applied an entry of its term, when every read answers as if
+    /// the group were empty.
+    [[nodiscard]] auto answers() const -> bool {
+        return on_replica([](const auto&) { return true; }, false);
+    }
+
+    /// The highest index a commit through this store reached: the leader's
+    /// applied index for a forwarded one, which this replica may not have
+    /// applied yet when the wait for it timed out.
+    [[nodiscard]] auto committed_index() const -> std::uint64_t {
+        return _committed.load(std::memory_order_acquire);
     }
 
     /// A command another node forwarded: proposed here only. nullopt when
@@ -374,7 +393,15 @@ private:
     std::chrono::milliseconds _timeout;
     std::string _key;
     std::atomic<std::uint64_t> _forwarded{0};
+    std::atomic<std::uint64_t> _committed{0};
     std::atomic<std::uint64_t> _forward_failures{0};
+
+    void raise_committed(std::uint64_t index) {
+        auto cur = _committed.load(std::memory_order_relaxed);
+        while (cur < index &&
+               !_committed.compare_exchange_weak(cur, index, std::memory_order_acq_rel)) {
+        }
+    }
 
     /// `f` on the replica once it has caught up; `fallback` when there is
     /// none or it has not.

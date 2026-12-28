@@ -103,7 +103,12 @@ How the steps behave:
   gone from them, and `sns_admin.py evacuate` waits until every data node
   listed says so and every group is held by a node other than the
   evacuee. A node that holds no replica of a group serves its topics
-  through the nodes that do, so clients see nothing of the move.
+  through the nodes that do, so clients see nothing of the move. A
+  replica the move adds goes on reaching the group through the others
+  until it has applied everything the node already committed there, so
+  its delivery worker never reads a cursor back and sends a message
+  twice; one the move takes away reads on at the others from where it
+  stood.
 - **Reversing.** Evacuate the other way (`--from 4 --to 1`). A node that
   was released and runs the data role again joins as a learner, even if
   `SNS_DATA_VOTERS` names it, rather than forming a group from its stale

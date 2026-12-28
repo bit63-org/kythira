@@ -674,9 +674,20 @@ public:
                         return peer_post(url, path, body);
                     },
                     g, _groups.count()));
-                groups[g]._hosted = [this, g] { return serves_reads(g); };
+                // A replica that has not caught up since it started reads
+                // as an empty group: the others answer until it has.
+                groups[g]._hosted = [this, g] { return serves_reads(g) && _stores[g]->answers(); };
                 groups[g]._fallback_topics = _remotes.back().get();
                 groups[g]._fallback_delivery = _remotes.back().get();
+                // Neither way of reaching the group reads behind what this
+                // node committed through the other (`topic_group_store`).
+                groups[g]._applied = [this, g] { return _stores[g]->applied_index(); };
+                groups[g]._floor = [this, g] {
+                    return std::max(_stores[g]->committed_index(), _remotes[g]->seen_index());
+                };
+                groups[g]._fallback_at_least = [this, g](std::uint64_t index) {
+                    _remotes[g]->observe(index);
+                };
             }
         }
         _grouped = std::make_unique<sns::grouped_topic_store>(_groups, std::move(groups));
@@ -1127,9 +1138,13 @@ private:
             }
             // The index the Subscribe commit reached here, which the
             // delivery node's read of the subscription must reach too.
+            // It went through whichever way reached the group then.
             const auto g = _groups.group_of_id(s._id);
-            const auto index =
-                local_group(g) ? _stores[g]->applied_index() : _remotes[g]->seen_index();
+            auto index = _remotes.empty() ? std::uint64_t{0} : _remotes[g]->seen_index();
+            if (!_stores.empty()) {
+                index =
+                    std::max({index, _stores[g]->applied_index(), _stores[g]->committed_index()});
+            }
             _handoff->post({._subscription_id = s._id, ._min_index = index});
         };
         _service = std::make_unique<sns::sns_service>(topics(), sc);
@@ -1195,10 +1210,12 @@ private:
     /// if it is still pending.
     void confirm_handed(const sns::confirm_request& c) {
         const auto g = _groups.group_of_id(c._subscription_id);
+        if (!_remotes.empty()) {
+            // Also the floor a replica here must reach before it answers.
+            _remotes[g]->observe(c._min_index);
+        }
         if (local_group(g)) {
             (void)_stores[g]->wait_applied(c._min_index, k_read_wait);
-        } else {
-            _remotes[g]->observe(c._min_index);
         }
         if (const auto p = sns::pending_confirmation(topics(), c._subscription_id)) {
             send_confirmation(p->first, p->second);

@@ -414,6 +414,90 @@ BOOST_FIXTURE_TEST_CASE(a_group_not_held_here_is_read_and_written_elsewhere, fix
                       std::invalid_argument);
 }
 
+BOOST_FIXTURE_TEST_CASE(a_replica_behind_this_nodes_commits_answers_only_once_it_catches_up,
+                        fixture) {
+    // A node delivers a group it reaches at the other data nodes, then an
+    // evacuation makes it a voter of that group while its new replica is
+    // still applying entries behind the cursor this node just committed
+    // there. Read then, the replica showed the old cursor and the message
+    // went out again (sns_module_test's groups_placed_apart case, under
+    // load). It answers only once it has applied that far.
+    fixture elsewhere;  // the group's replicas on the other data nodes
+    fixture replica;    // this node's own, behind them
+    std::string name;
+    for (int i = 0; name.empty(); ++i) {
+        if (groups.group_of_name(k_account, "behind-" + std::to_string(i)) == 1) {
+            name = "behind-" + std::to_string(i);
+        }
+    }
+    // Both hold the topic, its subscription and one message; the lease
+    // and cursor this node's worker commits reach only the others.
+    std::string arn;
+    for (auto* f : {&elsewhere, &replica}) {
+        arn = f->create(name);
+        f->subscribe(arn, k_queue);
+        const auto r = f->call("Publish", {{"TopicArn", arn}, {"Message", "once"}});
+        BOOST_REQUIRE_MESSAGE(r._status == 200U, r._body);
+    }
+    const auto& others = elsewhere.stores[1]->machine();
+    const auto& mine = replica.stores[1]->machine();
+    const auto topic = elsewhere.grouped.find_topic(k_account, name).value();
+    const auto sub = elsewhere.grouped.subscriptions_of(topic._id).front()._id;
+
+    bool hosted = false;
+    std::uint64_t asked = 0;
+    std::vector<sns::topic_group_store> v;
+    for (std::uint32_t g = 0; g < k_groups; ++g) {
+        v.push_back({._topics = stores[g].get(), ._delivery = states[g].get()});
+    }
+    v[1]._topics = replica.stores[1].get();
+    v[1]._delivery = replica.states[1].get();
+    v[1]._hosted = [&hosted] { return hosted; };
+    v[1]._fallback_topics = elsewhere.stores[1].get();
+    v[1]._fallback_delivery = elsewhere.states[1].get();
+    v[1]._applied = [&mine] { return std::uint64_t{mine.last_applied_index()}; };
+    // Every commit the others hold past the topic's making is this node's.
+    v[1]._floor = [&others] { return std::uint64_t{others.last_applied_index()}; };
+    v[1]._fallback_at_least = [&asked](std::uint64_t i) { asked = std::max(asked, i); };
+    sns::grouped_topic_store hybrid{groups, v};
+    sns::delivery_worker w{hybrid, targets, config()};
+
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    BOOST_TEST(others.cursor(sub, 0) == 1U);
+    BOOST_TEST(mine.cursor(sub, 0) == 0U);
+    BOOST_TEST(asked >= mine.last_applied_index());
+
+    // The replica becomes a voter, behind: the others still answer.
+    hosted = true;
+    BOOST_TEST(w.run_once()._delivered == 0U);
+    BOOST_TEST(delivered.size() == 1U);
+    BOOST_TEST(hybrid.cursor(sub, 0) == 1U);
+
+    // It applies what the worker committed (its lease, the log's trim,
+    // the cursor): from then on it answers, and a message it holds is
+    // delivered from it.
+    const sns::delivery_partition dp{topic._id, 0, 0};
+    BOOST_REQUIRE(replica.states[1]
+                      ->submit(sns::trim_log_command{
+                          ._topic_id = topic._id, ._now_ms = now, ._retention_ms = 86'400'000})
+                      .has_value());
+    const auto lease = replica.states[1]->submit(sns::acquire_lease_command{
+        ._partition = dp, ._owner = "node-1", ._now_ms = now, ._duration_ms = 30'000});
+    BOOST_REQUIRE(lease.has_value());
+    BOOST_REQUIRE(lease->_id == others.lease(dp)->_token);
+    sns::commit_delivery_command c{._partition = dp, ._owner = "node-1", ._token = lease->_id};
+    c._cursors.push_back({sub, 1});
+    BOOST_REQUIRE(replica.states[1]->submit(c).has_value());
+    BOOST_REQUIRE(mine.last_applied_index() >= others.last_applied_index());
+    BOOST_REQUIRE(replica.call("Publish", {{"TopicArn", arn}, {"Message", "local"}})._status ==
+                  200U);
+    BOOST_TEST(w.run_once()._delivered == 1U);
+    BOOST_REQUIRE(delivered.size() == 2U);
+    BOOST_TEST(delivered.back()._body == "local");
+    BOOST_TEST(mine.cursor(sub, 0) == 2U);
+    BOOST_TEST(others.cursor(sub, 0) == 1U);
+}
+
 BOOST_FIXTURE_TEST_CASE(list_topics_pages_across_groups_as_one_group_would, fixture) {
     std::set<std::string> want;
     for (int i = 0; i < 230; ++i) {
