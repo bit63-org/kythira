@@ -70,6 +70,7 @@ struct StorageDrive {
     std::uint32_t read_iops{0};   // measured random 4 KiB
     std::uint32_t write_iops{0};
     bool failed{false};
+    friend auto operator==(const StorageDrive&, const StorageDrive&) -> bool = default;
 };
 
 // Where a khold node runs (Requirement 22.1).
@@ -102,6 +103,7 @@ struct StorageServer {
     std::uint32_t link_mbps{0};
     std::vector<StorageDrive> drives;  // ascending index
     bool accepts{true};                // false while draining or down
+    friend auto operator==(const StorageServer&, const StorageServer&) -> bool = default;
 };
 
 // Per storage pool (Requirement 4.4).

@@ -136,6 +136,17 @@ kythira_khold_test(khold_controller_test khold_controller_test.cpp)
 # lost host returning only once empty.
 kythira_khold_test(khold_host_link_test khold_host_link_test.cpp)
 
+# khold_controller on the EC2 module's volume groups (task 21,
+# Requirements 18.1-18.3): every decision committed as records before
+# anything leaves the leader, a failed or stale commit dropping what was
+# sent and rebuilding from the group, a new leader rebuilding servers,
+# volumes and reservations, the EC2 backend calls (512-byte blocks,
+# classes, QoS, refusals), serving with no lease once each group reports a
+# leader; and seeded mutations of the records a new leader decodes
+# (KYTHIRA_KHOLD_FUZZ_ITERATIONS).
+kythira_khold_test(khold_hosted_controller_test khold_hosted_controller_test.cpp)
+kythira_khold_test(khold_controller_records_fuzz_test khold_controller_records_fuzz_test.cpp)
+
 # The mirror migration's copier (task 18, Requirement 15.3): hydrate
 # writes in chunks, guest writes win, progress marks, retries, holes.
 kythira_khold_test(khold_copier_test khold_copier_test.cpp)

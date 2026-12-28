@@ -1059,6 +1059,47 @@ public:
         return now - since >= _options.silent_after ? ServerHealth::unreachable_from_controller
                                                     : ServerHealth::ok;
     }
+    // What the groups' reports say about a volume now (the EC2 module's
+    // volume states and status checks, task 21). Nothing for an unknown
+    // volume.
+    struct VolumeHealth {
+        std::size_t members{0};   // (group, member) pairs in the layout
+        std::size_t reported{0};  // of them, applied the current epoch
+        std::size_t groups{0};
+        std::size_t led{0};               // groups with a member reporting leader at the epoch
+        std::size_t min_in_sync_data{0};  // in-sync data replicas in the worst group
+        std::size_t data_replicas{0};     // data replicas per group (the class)
+    };
+    [[nodiscard]] auto volume_health(std::uint64_t volume) const -> std::optional<VolumeHealth> {
+        const auto* rec = this->volume(volume);
+        if (rec == nullptr) {
+            return std::nullopt;
+        }
+        VolumeHealth h;
+        h.groups = rec->layout.groups.size();
+        std::optional<std::size_t> worst;
+        for (const auto& g : rec->layout.groups) {
+            bool led = false;
+            std::size_t data = 0;
+            for (const auto& m : g.members) {
+                ++h.members;
+                data += m.kind == proto::MemberKind::data ? 1 : 0;
+                const auto it = _status.find({g.group_id, m.server_id});
+                if (it == _status.end() || it->second.epoch < rec->layout.epoch) {
+                    continue;
+                }
+                ++h.reported;
+                led = led || it->second.state == proto::GroupMemberState::leader;
+            }
+            h.data_replicas = std::max(h.data_replicas, data);
+            h.led += led ? 1 : 0;
+            const auto in_sync = in_sync_data(g);
+            worst = worst ? std::min(*worst, in_sync) : in_sync;
+        }
+        h.min_in_sync_data = worst.value_or(0);
+        return h;
+    }
+
     // Rebuilds under way: replicas leaving for replacements not yet in sync.
     [[nodiscard]] auto rebuilding() const -> std::size_t {
         std::size_t n = 0;
