@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -258,6 +259,7 @@ BOOST_AUTO_TEST_CASE(volume_layout_vector_6_reproduces) {
                          .server_id = 7,
                          .generation = 2,
                          .mode = proto::AttachMode::rw}},
+        .source = std::nullopt,
         .signature = {}};
     check_signed_vector(
         vec::layout6, vec::layout6_signature, fields,

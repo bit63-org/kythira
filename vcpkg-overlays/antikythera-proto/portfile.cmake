@@ -11,13 +11,14 @@
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/bit63-org/antikythera.git
-    # main on 2026-12-28 with bit63-org/antikythera#362 (hull-host-agent
-    # task 12: the service VM reports service_vm_state and drive_sanitized,
-    # hardware_identity's service_vms and split bytes and the SERVICE_VM
-    # mailbox command, which kythira metal task 16 relays through the EC2
-    # module; host_power as before). Earlier pins: c3ff274 (2026-12-16,
-    # #224, the hold volume master's export/restore interface).
-    REF 68b7afc7608e43d8a6c90ad76fa0bfd9855aa129
+    # main on 2026-12-28 with bit63-org/antikythera#364, #365 and #370
+    # (khold task 27a: ObjectStore list/remove, S3 ListObjectsV2 and
+    # DELETE, group_status unhydrated_chunks; task 28a: the VolumeLayout
+    # source section; snapshot manifests of up to 2^24 chunks and the
+    # streamed manifest reader). Earlier pins: 68b7afc (2026-12-28, #362, the service VM
+    # reports and SERVICE_VM mailbox command), c3ff274 (2026-12-16, #224,
+    # the hold volume master's export/restore interface).
+    REF ddf098c37b4ae3f9275098cc824bcb6053defd9c
     FETCH_REF main
 )
 
@@ -61,6 +62,21 @@ file(INSTALL
      "${SOURCE_PATH}/src/hold/master/master.cpp"
      "${SOURCE_PATH}/src/hold/master/master_state.cpp"
      DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}/src/hold/master")
+
+# antikythera's object store client (khold task 27b: snapshots upload
+# chunks and column parts, restores fetch them): the image manifest,
+# ObjectStore and its S3 client, SigV4, the HTTP response and
+# ListObjectsV2 parsers, the streamed manifest reader, Fetcher and
+# ChunkCache. Standard library, OpenSSL
+# and common/wire.hpp only. Headers beside the proto ones, sources as
+# source for the consumer to compile (std::expected, as for the mailbox
+# codec), named in ANTIKYTHERA_PROTO_OBJSTORE_SOURCES.
+file(GLOB AK_OBJSTORE_HEADERS "${SOURCE_PATH}/src/objstore/*.hpp")
+file(GLOB AK_OBJSTORE_SOURCES "${SOURCE_PATH}/src/objstore/*.cpp")
+file(INSTALL ${AK_OBJSTORE_HEADERS}
+     DESTINATION "${CURRENT_PACKAGES_DIR}/include/antikythera/objstore")
+file(INSTALL ${AK_OBJSTORE_SOURCES}
+     DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}/src/objstore")
 
 file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/antikythera-proto-config.cmake"
      DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
