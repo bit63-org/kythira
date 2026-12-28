@@ -594,6 +594,57 @@ BOOST_AUTO_TEST_CASE(versions_share_chunks_and_gc_frees_the_unshared_ones,
     BOOST_TEST(sm.version_count() == 1U);
 }
 
+// The eviction budget's measure: a list pushed to at a new timestamp each
+// time keeps every version until collection, so the version bytes grow with
+// the square of its length while the live bytes grow with its length. A
+// shard of hot lists under snapshot isolation measured past the gigabyte
+// budget this way, and its leader evicted them (migration paths case
+// layers_split_and_merge_under_replication_both_ways, December 27, 2026).
+BOOST_AUTO_TEST_CASE(live_bytes_count_each_key_once, *boost::unit_test::timeout(30)) {
+    sm_type sm;
+    (void)sm.apply_at(gate_cmd(), 1, 1);
+    const std::string element(100, 'e');
+    for (int i = 0; i < 200; ++i) {
+        (void)sm.apply_at(
+            exec_cmd(redis_command_id::rpush, {"l", k_max_bytes, k_max_count, element}),
+            10 + static_cast<std::uint64_t>(i), 2 + static_cast<std::uint64_t>(i));
+    }
+    (void)sm.apply_at(set_cmd("s", "value"), 300, 300);
+    const auto list_bytes = sm.lookup("l")->_list->bytes();
+    BOOST_TEST(list_bytes == 200U * (element.size() + k_redis_element_overhead));
+    const auto live = std::string("l").size() + list_bytes + std::string("s").size() + 5;
+    BOOST_TEST(sm.live_size_bytes() == live);
+    BOOST_TEST(sm.version_count() == 201U);
+    BOOST_TEST(sm.approximate_size_bytes() > 50 * live);
+
+    // A snapshot and a split with an absorb rebuild the same count.
+    sm_type copy;
+    copy.restore_from_snapshot(sm.get_state(), 400);
+    BOOST_TEST(copy.live_size_bytes() == live);
+    const auto parts = sm.split_state({"m"});
+    BOOST_REQUIRE_EQUAL(parts.size(), 2U);
+    sm_type merged;
+    merged.restore_from_snapshot(parts[0], 400);
+    merged.absorb(parts[1], shard_range<std::string>{});
+    BOOST_TEST(merged.live_size_bytes() == live);
+
+    // Collection leaves the newest values alone, and so the count.
+    (void)sm.collect_garbage(300);
+    BOOST_TEST(sm.version_count() == 2U);
+    BOOST_TEST(sm.live_size_bytes() == live);
+    BOOST_TEST(sm.approximate_size_bytes() == live);
+
+    // A deletion takes the key out at once; collecting its versions later
+    // changes nothing more.
+    (void)sm.apply_at(del_cmd("l"), 400, 401);
+    BOOST_TEST(sm.live_size_bytes() == std::string("s").size() + 5);
+    (void)sm.collect_garbage(400);
+    BOOST_TEST(sm.live_size_bytes() == std::string("s").size() + 5);
+    // An overwrite counts the new value only.
+    (void)sm.apply_at(set_cmd("s", "longer value"), 500, 501);
+    BOOST_TEST(sm.live_size_bytes() == std::string("s").size() + 12);
+}
+
 BOOST_AUTO_TEST_CASE(a_typed_blob_needs_its_marker, *boost::unit_test::timeout(10)) {
     sm_type sm;
     (void)sm.apply_at(set_cmd("s", "v"), 5, 1);

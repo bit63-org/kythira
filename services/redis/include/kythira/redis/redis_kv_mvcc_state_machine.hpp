@@ -285,6 +285,17 @@ public:
     /// Keys plus every version's value: what the shard holds, old versions
     /// included, since that is what a split would move.
     [[nodiscard]] auto approximate_size_bytes() const noexcept -> std::size_t { return _bytes; }
+    /// Keys plus each live key's newest value: what the shard holds for
+    /// readers, and what evicting keys frees once their older versions are
+    /// collected. The eviction budget counts this, not
+    /// `approximate_size_bytes`: every plain write adds a version, and until
+    /// garbage collection passes them (`txn_gc_lifetime`, ten minutes by
+    /// default) a list or hash written often counts its whole body once per
+    /// write. A shard of a few megabytes of hot collections then measured
+    /// over the default gigabyte budget, and the leader evicted every key it
+    /// had seen written on every pass, since a tombstone frees nothing
+    /// before collection.
+    [[nodiscard]] auto live_size_bytes() const noexcept -> std::size_t { return _live_bytes; }
     /// Keys whose newest version is a value.
     [[nodiscard]] auto approximate_key_count() const noexcept -> std::size_t { return _live; }
     /// Live keys whose newest value carries a deadline.
@@ -725,6 +736,7 @@ private:
     auto put_version(const key_type& key, std::uint64_t ts, entry_handle entry) -> void {
         auto& versions = _store[key];
         const bool was_live = !versions.empty() && versions.front()._entry;
+        const std::size_t was_bytes = was_live ? live_bytes_of(key, *versions.front()._entry) : 0;
         const bool was_expiring = was_live && versions.front()._entry->_expire_at_ms != 0;
 
         auto pos = std::find_if(versions.begin(), versions.end(),
@@ -742,6 +754,14 @@ private:
         const bool is_expiring = is_live && versions.front()._entry->_expire_at_ms != 0;
         _live = _live - (was_live ? 1 : 0) + (is_live ? 1 : 0);
         _expiring = _expiring - (was_expiring ? 1 : 0) + (is_expiring ? 1 : 0);
+        _live_bytes =
+            _live_bytes - was_bytes + (is_live ? live_bytes_of(key, *versions.front()._entry) : 0);
+    }
+
+    /// What a live key adds to `live_size_bytes`.
+    [[nodiscard]] static auto live_bytes_of(const key_type& key, const redis_kv_value_entry& e)
+        -> std::size_t {
+        return key.size() + redis_entry_bytes(e);
     }
 
     /// A version counts its key and its value's bytes. Versions that share
@@ -763,6 +783,7 @@ private:
         _versions = 0;
         _live = 0;
         _expiring = 0;
+        _live_bytes = 0;
         for (const auto& [key, versions] : _store) {
             for (const auto& v : versions) {
                 count(key, v);
@@ -770,18 +791,21 @@ private:
             if (!versions.empty() && versions.front()._entry) {
                 ++_live;
                 _expiring += versions.front()._entry->_expire_at_ms != 0 ? 1 : 0;
+                _live_bytes += live_bytes_of(key, *versions.front()._entry);
             }
         }
     }
 
     // `collect_garbage` drops a key's newest version only when it is a
-    // deletion, so it never changes `_live` or `_expiring`.
+    // deletion, so it never changes `_live`, `_expiring` or
+    // `_live_bytes`.
     store_type _store;
     std::uint64_t _max_commit_ts{0};
     std::size_t _bytes{0};
     std::size_t _versions{0};
     std::size_t _live{0};
     std::size_t _expiring{0};
+    std::size_t _live_bytes{0};
     std::uint16_t _format_level{0};
     std::uint64_t _applied_time_ms{0};
     redis_stream_fences _fences;

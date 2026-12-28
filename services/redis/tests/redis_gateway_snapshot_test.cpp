@@ -201,6 +201,8 @@ struct gc_tuning {
     std::chrono::milliseconds _interval{std::chrono::minutes{1}};
     /// Let `SET`/`MSET` overwrite a value (the gateway's default refuses).
     bool _mutable_values = false;
+    /// The gateways' eviction budget per shard (the default is a gigabyte).
+    std::size_t _max_shard_bytes = std::size_t{1024} * 1024 * 1024;
 };
 
 class cluster {
@@ -236,6 +238,7 @@ public:
             cfg._transactions = true;
             cfg._txn_isolation = kythira::txn_isolation::snapshot;
             cfg._immutable_values = !gc._mutable_values;
+            cfg._max_shard_bytes = gc._max_shard_bytes;
             cfg._scripting = true;
             auto resolver = [this](const node_id_t& to) -> std::optional<std::string> {
                 if (to < 1 || to > _gateways.size() || !_gateways[to - 1]) {
@@ -776,6 +779,71 @@ BOOST_AUTO_TEST_CASE(plain_writes_survive_snapshot_transactions_on_the_same_keys
     for (const auto& [key, items] : lists) {
         BOOST_CHECK(bulks_of(check.call({"LRANGE", key, "0", "-1"})) == items);
     }
+}
+
+/// Versions waiting for garbage collection do not count against the
+/// eviction budget. Each plain RPUSH here commits at a new oracle
+/// timestamp, so the list keeps a version per push until the safe point
+/// passes it (ten minutes by default). Counted whole per version, 200
+/// pushes of 100 bytes measure about 2.3 MB against a list of 23 KB, and a
+/// 256 KB budget had the leader evict the list, and evict it again on every
+/// pass while its tombstone freed nothing. Over the default gigabyte, the
+/// hot lists and hashes of the migration paths case
+/// layers_split_and_merge_under_replication_both_ways were evicted the same
+/// way mid-run (December 27, 2026). Live values over the budget are still
+/// evicted.
+BOOST_AUTO_TEST_CASE(versions_waiting_for_collection_are_not_evicted,
+                     *boost::unit_test::timeout(240)) {
+    cluster c(gc_tuning{._mutable_values = true, ._max_shard_bytes = 256 * 1024});
+    BOOST_REQUIRE(c.await_all_leaders(std::chrono::seconds{20}));
+    resp_client w(c.port(1));
+    BOOST_REQUIRE_EQUAL(w.call({"AUTH", "ops", "ops-secret"}), "+OK\r\n");
+    BOOST_REQUIRE_EQUAL(w.call({"KYTHIRA.FORMAT", "UPGRADE", "3"}), "+OK\r\n");
+    const std::string element(100, 'e');
+    constexpr int k_pushes = 200;
+    const auto send = [&](const std::vector<std::string>& argv) {
+        std::string reply;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            reply = w.call(argv);
+            if (!reply.starts_with("-") || reply.find("retry") == std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        return reply;
+    };
+    const auto maintain = [&] {
+        for (int pass = 0; pass < 3; ++pass) {
+            for (node_id_t id = 1; id <= k_node_count; ++id) {
+                (void)c.gateway(id).run_maintenance();
+            }
+        }
+    };
+    const auto evictions = [&] {
+        std::uint64_t n = 0;
+        for (node_id_t id = 1; id <= k_node_count; ++id) {
+            n += c.gateway(id).stats()._evictions.load();
+        }
+        return n;
+    };
+    for (int i = 0; i < k_pushes; ++i) {
+        BOOST_REQUIRE_EQUAL(send({"RPUSH", "a/hot", element}),
+                            ":" + std::to_string(i + 1) + "\r\n");
+        if (i % 50 == 49) {
+            maintain();
+        }
+    }
+    maintain();
+    BOOST_TEST(evictions() == 0U);
+    BOOST_TEST(w.call({"LLEN", "a/hot"}) == ":" + std::to_string(k_pushes) + "\r\n");
+
+    // Live values over the budget: the leader still evicts.
+    const std::string big(100 * 1024, 'b');
+    for (int i = 0; i < 4; ++i) {
+        BOOST_REQUIRE_EQUAL(send({"SET", "a/big" + std::to_string(i), big}), "+OK\r\n");
+    }
+    maintain();
+    BOOST_TEST(evictions() > 0U);
 }
 
 /// Cross-shard scripts never lose an update (task 27, Requirement 28.5):

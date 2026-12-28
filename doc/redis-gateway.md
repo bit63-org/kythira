@@ -188,7 +188,7 @@ The Redis front end:
 | `KYTHIRA_REDIS_RANGE_DELETE_KEYS` | `1000` | Most keys one log entry of `KYTHIRA.DELPREFIX` or a flush deletes (1 to 1000000); a larger range takes several entries |
 | `KYTHIRA_REDIS_SLOWLOG_SLOWER_THAN_US` | `10000` | Commands slower than this many microseconds go to `SLOWLOG`; negative disables it, `0` logs everything |
 | `KYTHIRA_REDIS_SLOWLOG_MAX_LEN` | `128` | Entries `SLOWLOG` keeps; the oldest is dropped past it |
-| `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change) |
+| `KYTHIRA_REDIS_MAX_SHARD_BYTES` | `1073741824` | Per-shard budget; over it the leader evicts least-recently-used keys (the LRU is the leader's own view and starts over on a leadership change). Under snapshot isolation it counts each key's newest value, not the older versions waiting for garbage collection. A cluster that is a replica (`REPLICAOF`) never evicts, as a Redis replica ignores `maxmemory` by default |
 | `KYTHIRA_REDIS_SWEEP_BATCH` | `1024` | Expired keys removed per sweep command |
 | `KYTHIRA_REDIS_IMMUTABLE_VALUES` | `true` | A `SET` to an existing key with different bytes is refused. sccache keys are content hashes, so a conflicting write is a corrupted client, not an update |
 | `KYTHIRA_REDIS_MIGRATION_KMS` | (the Raft log's `KYTHIRA_RAFT_LOG_KMS`) | The KMS provider that seals `KYTHIRA.MIGRATE SECRET` values: `off`, `local`, `aws` or `kythira`, with `KYTHIRA_REDIS_MIGRATION_KMS_KEY_ID`, `_PASSPHRASE`, `_KMS_ENDPOINT`, `_KMS_REGION` and `_KMS_CA` as for the Raft log. Every gateway needs the same one |
