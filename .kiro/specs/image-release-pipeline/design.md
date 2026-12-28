@@ -269,6 +269,40 @@ and is the signal to revoke the key (Requirement 9).
   release into a local store served like a cell boot server and boots
   hull, a helm guest and a service VM from it.
 
+## Decisions made building
+
+- **One signer seam, two CLIs.** `releases/kms_sign.py` (spec name
+  `kms-sign.py`; underscored so `sb_sign.py` can import it) signs through
+  the `aws` CLI or `openssl`, never an SDK, so the sign job needs no
+  Python packages. Ed25519 uses `ED25519_SHA_512` with `MessageType RAW`
+  (pure Ed25519; descriptors and releases are far under KMS's 4096-byte
+  RAW limit); RSA sends the SHA-256 digest (`MessageType DIGEST`). Every
+  signature is verified under the key's own public key before use, so a
+  wrong key spec or a truncated reply fails at the signer.
+- **No `osslsigncode` in the sign stage.** `sb_sign.py` computes the
+  Authenticode digest, builds the SpcIndirectDataContent and signed
+  attributes exactly as `sbsign` does (contentType, signingTime,
+  messageDigest, OpenSSL's S/MIME capabilities), and attaches the
+  `WIN_CERTIFICATE` with the PE checksum itself. The signing time is an
+  input (`SOURCE_DATE_EPOCH` by default), so a signed UKI is a function of
+  its inputs, and the test is byte equality with `sbsign` rather than
+  "similar enough". It refuses a certificate that is not the signing
+  key's and an image that is already signed.
+- **The db certificate is made through the signer too**
+  (`releases/make_db_cert.py`): serial from the public key's hash,
+  validity to 9999-12-31, so the same key always gives the same
+  certificate and the private half never exists outside KMS.
+- **Key policies let administrators manage but not sign.** Only the
+  fleet's release role may `kms:Sign`; the role may sign only with the
+  fleet's two keys (by alias). Provisioning is dry run unless `--apply`.
+- **`ak-image-sign` verifies before it writes** and reads the service
+  VM marker out of the image itself. The service VM kernel compresses
+  its built-in root with zstd (`CONFIG_INITRAMFS_COMPRESSION_ZSTD`), so
+  it inflates each zstd frame in the vmlinux that is a newc archive
+  (bounded, libzstd linked into the signing tool only) and finds
+  `/etc/kythira/service-vm` there. Built without libzstd it refuses
+  such an image rather than pass it unchecked.
+
 ## Open questions
 
 1. Clark alone approves releases today (his 2026-12-28 choice: "CI
