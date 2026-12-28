@@ -6,7 +6,9 @@
 // surface's request targets and bodies, boot snapshots read back from
 // the last-copy cache, the boot uplink's power steps and power reports
 // (task 5b-2), wipe reports (task 12b), and what the boot images read
-// (task 6b): provisioning files, HTTP answers and TPM responses. Every input is answered or
+// (task 6b): provisioning files, HTTP answers and TPM responses, and the
+// last-known-good copy's record, the boot node's answer about it and drive 0's
+// first sectors (az-cold-start task 4). Every input is answered or
 // refused without reading out of bounds (the sanitizer legs run this
 // test), a report that decodes re-encodes to one that decodes the same,
 // and a boot script is only ever served for a canonical MAC.
@@ -21,6 +23,7 @@
 #include <kythira/metal/discovery.hpp>
 #include <kythira/metal/host_attestation.hpp>
 #include <kythira/metal/host_tpm.hpp>
+#include <kythira/metal/image_boot_cache.hpp>
 #include <kythira/metal/image_https.hpp>
 #include <kythira/metal/image_checks.hpp>
 #include <kythira/metal/image_heartbeat.hpp>
@@ -465,4 +468,44 @@ BOOST_AUTO_TEST_CASE(service_vm_inputs) {
         (void)m::heartbeat::parse_endpoint(mutate("vsock:2:2051", rng));
     }
     BOOST_TEST_MESSAGE(hosts << " mutated frames made a service VM's host");
+}
+
+// az-cold-start task 4: what a boot from the last-known-good copy reads
+// before it trusts anything: the copy's record off a FAT partition anyone
+// with the drive can write, the boot node's `/v1/lkg` answer, the first
+// sectors of drive 0 and the boot surface's `host` parameter.
+BOOST_AUTO_TEST_CASE(boot_cache_inputs) {
+    namespace bc = m::boot_cache;
+    std::mt19937_64 rng(23);
+    const auto record = bc::render_record({.host_id = 7,
+                                           .image = m::bytes(32, 0xAB),
+                                           .provisioning = m::bytes(32, 0x01),
+                                           .not_after = "2027-01-04T00:00:00Z"});
+    const std::string file = "kythira-metal-provisioning 1\nhost_id 7\n";
+    const auto answer = std::string(R"({"host_id":7,"action":"role_image","image":")") +
+                        std::string(64, 'a') + R"(","provisioning_sha256":")" +
+                        m::discovery_detail::hex(bc::sha256(file)) +
+                        R"(","provisioning":"kythira-metal-provisioning 1\nhost_id 7\n"})";
+    BOOST_TEST_REQUIRE(bc::parse_record(record).ok());
+    BOOST_TEST_REQUIRE(bc::parse_answer(answer).ok());
+    bc::guid g{};
+    auto gpt = bc::gpt_layout(std::uint64_t{1} << 27U, 512, g, g, g);
+    BOOST_TEST_REQUIRE(gpt.ok());
+    const std::string head(gpt->head.begin(), gpt->head.begin() + 1300);
+    int records = 0;
+    for (int i = 0; i < iterations(); ++i) {
+        if (auto r = bc::parse_record(mutate(record, rng)); r.ok()) {
+            // What parses renders back to the same record.
+            BOOST_TEST((bc::parse_record(bc::render_record(*r)).value() == *r));
+            ++records;
+        }
+        if (auto a = bc::parse_answer(mutate(answer, rng)); a.ok() && a->action == "role_image") {
+            BOOST_TEST((bc::sha256(a->provisioning) == a->provisioning_sha256));
+        }
+        const auto h = mutate(head, rng);
+        (void)bc::classify(
+            m::tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(h.data()), h.size()), 512);
+        (void)m::boot_detail::host_param(mutate("host=7&x=1", rng));
+    }
+    BOOST_TEST_MESSAGE(records << " mutated records parsed");
 }

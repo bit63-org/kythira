@@ -208,6 +208,16 @@ image instead of netbooting.
 6. An image SHALL take its per-host settings (server ID, role, layer
    addresses) from a provisioning file that the image measures before
    use, as hull's `server-id file` does, so one image serves many hosts.
+7. (Amended by `.kiro/specs/az-cold-start/` Requirement 4.) A host
+   running a Kythira host image SHALL keep its last-known-good image and
+   the one before it in a boot-cache partition on its first data drive,
+   boot that copy when its boot node names it or cannot be reached within
+   30 seconds, and netboot otherwise. Every boot the module plans
+   (provisioning, reprovisioning, wiping) SHALL be a one-time network
+   boot. The partition SHALL hold only signed images, the provisioning
+   files they booted with and their last enrollment's certificate and
+   keys sealed to the boot's PCRs: it is not an operating system install,
+   and a host still runs only immutable signed images.
 
 ### Requirement 5: Power and boot drivers
 

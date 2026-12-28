@@ -32,6 +32,47 @@ noted.
     metal Requirement 4 in its spec
   - QEMU test: boot with the boot layer down
   - _Requirements: 4.1-4.4_
+  - [x] 4a. The copy, the check and the sealed keys
+    (`image_boot_cache.hpp`, the boot node's `GET /v1/lkg?host=<id>`,
+    `kythira-metal-image`; metal Requirement 4.7 amended)
+    - Drive 0 (lowest serial), when blank, gets a GPT: a 1 GiB EFI system
+      partition `kythira-boot-cache` (FAT32) and `kythira-data`, which a
+      storage role's data file system now uses. A drive that already
+      holds a whole-drive ext4 is left alone (that host netboots until its
+      next wipe), and an image without mkfs.fat or a vfat kernel lays out
+      nothing.
+    - The LKG is `\EFI\BOOT\BOOTX64.EFI` with its provisioning file and a
+      marker credential in `BOOTX64.EFI.extra.d/`, so firmware boots it
+      with no boot entry to manage and systemd-stub hands the init the
+      same file it was promoted with (the same PCR 15). The host's boot
+      order puts the cache before the network; the workflow's power steps
+      already set a one-time network boot, so every planned boot netboots.
+    - Promotion happens after enrollment and the self-checks were taken,
+      and only when the boot node still names this image and file. A
+      different image's copy moves to `previous/`; two copies, never more.
+    - A cached boot asks the boot node for up to 30 s. Its own copy: boot
+      on, enroll and run. The previous copy: swap, rewrite its
+      provisioning file, reboot (a rollback with no download). Anything
+      else: move the copy aside (no loader left) and reboot, so the
+      firmware netboots. No answer: unseal the keys and run with the last
+      certificate, without posting self-checks.
+    - Decision: the cached enrollment's key values are sealed in the TPM
+      under the owner storage key to PCRs 7, 11 and 15, not written to
+      disk in the clear. The FAT partition is readable by anyone holding
+      the drive, and the TLS key is a primary made from those values, so
+      plain values plus the machine would make the host's key. PCRs 0
+      and 2 are left out so a firmware update does not strand a copy; the
+      wipe image's TPM clear makes every sealed copy useless. If the keys
+      do not unseal, the host waits for its boot node, retrying every
+      30 s, rather than powering off.
+    - The boot node's answer carries the provisioning file and its
+      digest (never a wipe token: a wiping host is told `wipe`), and the
+      FAT record is only a hint: everything it names is checked against
+      the boot node or the TPM before use.
+  - [ ] 4b. The image build (mkfs.fat in the host image, vfat and the
+    code pages in the kernel) and the QEMU test: a host promoted to LKG,
+    the boot node stopped, the machine powered on from its cache and
+    serving with its last certificate; then an image change netboots.
 
 - [ ] 5. Pinned instances and standing sets in EC2
   - `PinnedForColdStart`, `ec2:PinInstanceForColdStart`, control-plane

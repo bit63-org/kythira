@@ -15,6 +15,17 @@ current list of outstanding work, see [TODO.md](TODO.md).
 
 ### What Changed (December 28, 2026)
 
+- **Metal hosts boot their last good image when the boot layer is
+  down.** A host image now keeps the image it last passed with, and the
+  one before, in a small partition on its first data drive. After a
+  power outage it boots that copy, asks its boot node for 30 seconds
+  whether it is still the right one, and if nobody answers, runs with
+  the certificate it last enrolled with; its keys for that are sealed in
+  the TPM to the boot's measurements, so a stolen drive gives nothing
+  away. When the boot node names a new image, the host netboots it; when
+  it names the previous one, the host rolls back without a download.
+  The image build and a QEMU test of the outage follow.
+
 - **The cold-start graph knows about storage service VMs.** khold and
   S3 nodes that hull starts in a VM on a storage host are checked like
   any other component, and more: they must come back on their own, from

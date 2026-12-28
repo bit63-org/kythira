@@ -88,6 +88,7 @@
 
 #include <openssl/evp.h>
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -648,6 +649,37 @@ namespace boot_detail {
     return discovery_provisioning_file(mac, s.boot_node);
 }
 
+/// What host `host_id` should be booting, for its last-known-good copy
+/// (az-cold-start task 4, image_boot_cache.hpp): `{"action": ...}`, and for
+/// a role image also the image's digest and the provisioning file it is
+/// served with now (no wipe token: a wiping host's action is `wipe`).
+/// Nothing when this node does not boot that host.
+[[nodiscard]] inline auto lkg_answer(const boot_snapshot& s, std::uint64_t host_id)
+    -> std::optional<std::string> {
+    for (const auto& h : s.hosts) {
+        if (h.host_id != host_id) {
+            continue;
+        }
+        boost::json::object o;
+        o["host_id"] = h.host_id;
+        if (h.action == boot_action::role_image && h.image && !h.provisioning.empty()) {
+            o["action"] = "role_image";
+            o["image"] = api_detail::hex(h.image->digest);
+            const auto sha = tpm2::digest(
+                tpm2::alg::sha256,
+                tpm2::byte_view(reinterpret_cast<const std::uint8_t*>(h.provisioning.data()),
+                                h.provisioning.size()));
+            o["provisioning_sha256"] = api_detail::hex(sha);
+            o["provisioning"] = h.provisioning;
+        } else {
+            o["action"] = h.action == boot_action::role_image ? std::string_view("exit")
+                                                              : to_string(h.action);
+        }
+        return boost::json::serialize(o) + "\n";
+    }
+    return std::nullopt;
+}
+
 // ---- dnsmasq ---------------------------------------------------------------------
 
 /// The supervised dnsmasq's settings (design "proxyDHCP, not DHCP").
@@ -1062,6 +1094,31 @@ namespace boot_detail {
     return out;
 }
 
+/// The `host` parameter of `query`: once, a decimal id above 0.
+[[nodiscard]] inline auto host_param(std::string_view query) -> std::optional<std::uint64_t> {
+    std::optional<std::uint64_t> out;
+    std::size_t i = 0;
+    while (i <= query.size()) {
+        const auto amp = query.find('&', i);
+        const auto pair =
+            query.substr(i, amp == std::string_view::npos ? query.size() - i : amp - i);
+        if (pair.starts_with("host=")) {
+            const auto v = pair.substr(5);
+            std::uint64_t id = 0;
+            const auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), id);
+            if (out || ec != std::errc() || p != v.data() + v.size() || id == 0) {
+                return std::nullopt;
+            }
+            out = id;
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        i = amp + 1;
+    }
+    return out;
+}
+
 [[nodiscard]] inline auto error(unsigned status, std::string_view message) -> boot_response {
     return {.status = status, .body = std::string(message) + "\n"};
 }
@@ -1073,6 +1130,9 @@ namespace boot_detail {
 ///
 /// - `GET /v1/boot?mac=<mac>`: the iPXE script (`boot_script`).
 /// - `GET /v1/provisioning?mac=<mac>`: the provisioning file.
+/// - `GET /v1/lkg?host=<id>`: what that host should be booting, which a
+///   host booted from its last-known-good copy compares with the copy
+///   (`lkg_answer`).
 /// - `GET /v1/images/<sha256>.efi`: an image this node has a reason to
 ///   serve, from the image store.
 /// - `GET /v1/ipxe/<file>`: the iPXE binary, for UEFI HTTP Boot.
@@ -1214,6 +1274,23 @@ public:
                 return bd::error(404, "this boot node does not answer " + *mac);
             }
             return {.body = *out};
+        }
+        if (path == "/v1/lkg") {
+            if (!get) {
+                return bd::error(405, "use GET");
+            }
+            if (!snap) {
+                return bd::error(503, "this boot node has not reached the data layer yet");
+            }
+            const auto id = bd::host_param(query);
+            if (!id) {
+                return bd::error(400, "host must be given once, as a host id");
+            }
+            auto out = lkg_answer(*snap, *id);
+            if (!out) {
+                return bd::error(404, "this boot node does not boot host " + std::to_string(*id));
+            }
+            return {.content_type = "application/json", .body = std::move(*out)};
         }
         if (path.starts_with("/v1/images/")) {
             if (!get) {

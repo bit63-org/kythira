@@ -334,6 +334,23 @@ kythira_metal_test(metal_image_khold_vm_test metal_image_khold_vm_test.cpp)
 set_tests_properties(metal_image_khold_vm_test PROPERTIES
     LABELS "unit;metal;metal-module" TIMEOUT 60)
 
+# az-cold-start task 4, Requirements 4.1-4.4: a host image's last-known-
+# good copy (the drive 0 layout, its record, the boot node's answer, the
+# copies kept and moved); the swtpm suite seals its keys to PCRs 7, 11 and
+# 15 and finds them sealed once PCR 15 changes.
+kythira_metal_test(metal_boot_cache_test metal_boot_cache_test.cpp)
+target_link_libraries(metal_boot_cache_test PRIVATE kythira_test_support OpenSSL::SSL)
+set_tests_properties(metal_boot_cache_test PROPERTIES
+    LABELS "unit;metal;metal-module" TIMEOUT 60)
+if(KYTHIRA_METAL_SWTPM)
+    add_test(NAME metal_boot_cache_swtpm
+        COMMAND metal_boot_cache_test --run_test=swtpm_suite)
+    set_tests_properties(metal_boot_cache_swtpm PROPERTIES
+        ENVIRONMENT "KYTHIRA_METAL_SWTPM=${KYTHIRA_METAL_SWTPM}"
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+        LABELS "unit;metal;metal-module" TIMEOUT 120)
+endif()
+
 # Task 7b-2a, Requirements 4.4 and 6.1: the TPM key provider. The key
 # file and configuration codecs always; the swtpm suite loads the module
 # into a library context pointed at swtpm and runs the certificate check,
