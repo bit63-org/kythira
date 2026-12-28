@@ -47,11 +47,34 @@ a data member killed while split).
   `undrain(server)` cancels.
 - A server that will not return: `declare_lost(server)`; its replicas
   are replaced without waiting for the resync window.
+- A server that should take nothing new but keep what it holds:
+  `cordon(server)`, `uncordon(server)`.
+
+### When metal drains a host
+
+Metal never moves data; it asks khold (`HostLink` in
+`controller/host_link.hpp`, khold task 33, metal-host-lifecycle task 11).
+Each host's khold node is found by its metal `host_id`.
+
+| Metal call | khold |
+|---|---|
+| `join` | `pending` until the host's node is in the inventory, then `done` |
+| `refresh` | rack, spine and power domain into placement; `in_service` lifts a cordon, any other state cordons, `lost` also declares the server lost |
+| `drain` | proposes `drain` once; `pending` with replicas left and moving; `done` when `drained`; `refused` when a replica has no server that could take it (`drain_progress` `no_target`) |
+| forced `drain` | `declare_lost`, `done` at once, `degraded` lists each group that still had a replica there |
+| `absence` | `done` when every group keeps a majority and an in-sync data copy without the node; `pending` while another member catches up or rebuilds; `refused` otherwise |
+
+A replica whose other data copy is not in sync waits (`pending`, "waiting
+for another copy to catch up") rather than refusing. A lost server that
+metal hands back `in_service` is cordoned until no layout or retiring
+replica names it, then returns (`server_returned`). Facts arrive once per
+change and are acted on once, so a drain or cordon set on khold directly
+is not undone by metal's later passes.
 
 Proved by: `khold_sim` cases `follower_replaced`, `leader_moved`,
 `drive_loss`, `server_loss`, `follower_moved_there_and_back`,
 `leader_moved_there_and_back`; `khold_controller_test` drains, lost
-servers and moves.
+servers and moves; `khold_host_link_test` metal's calls.
 
 ## Between backends: hold to khold, khold to hold, khold to khold
 

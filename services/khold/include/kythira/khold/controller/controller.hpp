@@ -146,18 +146,21 @@ struct MigrationRecord {
 // What the controller wants committed before it acts.
 struct Decision {
     enum class Kind : std::uint8_t {
-        layout,         // the volume's next layout (a new volume at epoch 1)
-        delete_volume,  // the volume and its reservations go
-        erase_lineage,  // the lineage's key is destroyed; its IDs never return
-        drain,          // server_id takes nothing new; its replicas move off
-        undrain,        // server_id takes placements again
-        server_lost,    // the operator declared server_id lost: replace at once
-        migration,      // a mirror migration's next committed state (or its end)
+        layout,           // the volume's next layout (a new volume at epoch 1)
+        delete_volume,    // the volume and its reservations go
+        erase_lineage,    // the lineage's key is destroyed; its IDs never return
+        drain,            // server_id takes nothing new; its replicas move off
+        undrain,          // server_id takes placements again
+        server_lost,      // the operator declared server_id lost: replace at once
+        migration,        // a mirror migration's next committed state (or its end)
+        cordon,           // server_id takes nothing new; its replicas stay
+        uncordon,         // server_id takes placements again (unless draining)
+        server_returned,  // a lost server_id, drained, is back and empty
     };
     Kind kind{Kind::layout};
     std::uint64_t volume_id{0};
     std::uint64_t lineage_id{0};
-    std::uint64_t server_id{0};  // drain, undrain, server_lost
+    std::uint64_t server_id{0};  // drain, undrain, server_lost, cordon, ...
     std::optional<proto::VolumeLayout> layout;
     // Per group, the preferred leader (its leader budget is reserved there).
     std::vector<std::uint64_t> leaders;
@@ -272,6 +275,58 @@ enum class ServerHealth : std::uint8_t {
     unreachable_from_controller,  // silent to the controller (9.6)
     draining,
     lost,
+    cordoned,  // takes nothing new, keeps what it holds
+};
+
+// Why a replica on a draining server cannot move yet.
+enum class StuckReason : std::uint8_t {
+    no_target,  // no server that accepts can take it (Requirement 10.5)
+    no_source,  // no other in-sync data replica to rebuild from (9.8)
+};
+
+// One replica a drain has not moved off yet.
+struct DrainReplica {
+    std::uint64_t volume_id{0};
+    std::uint16_t group{0};  // index in the layout
+    std::uint64_t group_id{0};
+    proto::MemberKind kind{proto::MemberKind::data};
+    bool moving{false};  // a replacement is placed and rebuilding
+    std::optional<StuckReason> stuck;
+    friend auto operator==(const DrainReplica&, const DrainReplica&) -> bool = default;
+};
+
+// What is left on a server (Requirement 10.6), for a drain's poll.
+struct DrainProgress {
+    std::vector<DrainReplica> replicas;  // by volume, then group
+    [[nodiscard]] auto empty() const -> bool { return replicas.empty(); }
+    [[nodiscard]] auto moving() const -> std::size_t {
+        return static_cast<std::size_t>(std::ranges::count_if(replicas, &DrainReplica::moving));
+    }
+    [[nodiscard]] auto stuck(StuckReason why) const -> std::size_t {
+        return static_cast<std::size_t>(
+            std::ranges::count_if(replicas, [&](const auto& r) { return r.stuck == why; }));
+    }
+    friend auto operator==(const DrainProgress&, const DrainProgress&) -> bool = default;
+};
+
+// Whether every group holding a replica on a server keeps its quorum and
+// an in-sync data copy without it, for one absence (one reboot).
+enum class AbsenceVerdict : std::uint8_t {
+    ok,       // every group keeps a quorum and an in-sync data copy
+    wait,     // not now: a member elsewhere is catching up or rebuilding
+    refused,  // not without losing a group's quorum or its only copy
+};
+struct AbsenceGroup {
+    std::uint64_t volume_id{0};
+    std::uint16_t group{0};
+    std::uint64_t group_id{0};
+    AbsenceVerdict verdict{AbsenceVerdict::ok};
+    friend auto operator==(const AbsenceGroup&, const AbsenceGroup&) -> bool = default;
+};
+struct AbsenceCheck {
+    AbsenceVerdict verdict{AbsenceVerdict::ok};
+    std::vector<AbsenceGroup> blocking;  // groups that are not ok
+    friend auto operator==(const AbsenceCheck&, const AbsenceCheck&) -> bool = default;
 };
 
 enum class Error : std::uint8_t {
@@ -354,6 +409,7 @@ struct ControllerState {
     std::vector<std::uint64_t> draining;      // ascending server IDs
     std::vector<std::uint64_t> lost;          // ascending server IDs
     std::vector<MigrationRecord> migrations;  // ascending IDs
+    std::vector<std::uint64_t> cordoned;      // ascending server IDs
     friend auto operator==(const ControllerState&, const ControllerState&) -> bool = default;
 };
 
@@ -715,6 +771,31 @@ public:
         return server_decision(Decision::Kind::server_lost, server, now);
     }
 
+    // The server takes nothing new and keeps what it holds (metal's
+    // `cordoned`, and every host state that is not `in_service`).
+    [[nodiscard]] auto cordon(std::uint64_t server, Time now) -> std::expected<void, Error> {
+        return server_decision(Decision::Kind::cordon, server, now);
+    }
+    [[nodiscard]] auto uncordon(std::uint64_t server, Time now) -> std::expected<void, Error> {
+        return server_decision(Decision::Kind::uncordon, server, now);
+    }
+    // A server declared lost is back, with nothing left on it: it may take
+    // placements again (a host reprovisioned and handed back by metal).
+    // Refused while any replica or reservation still names it.
+    [[nodiscard]] auto server_returned(std::uint64_t server, Time now)
+        -> std::expected<void, Error> {
+        if (!drained(server)) {
+            return std::unexpected(Error::pending);
+        }
+        return server_decision(Decision::Kind::server_returned, server, now);
+    }
+    // Whether a server decision of this kind is proposed and not yet
+    // committed or abandoned: repeated asks do not propose again.
+    [[nodiscard]] auto server_decision_pending(Decision::Kind kind, std::uint64_t server) const
+        -> bool {
+        return _proposed_server.contains({kind, server});
+    }
+
     // Requirement 22.6: a host fault loses every placement on the host,
     // which is its one khold node (bare metal, board or service VM). A
     // service VM restart is only a node restart and needs nothing here.
@@ -749,6 +830,9 @@ public:
 
     // `d` is committed: act on it.
     auto committed(const Decision& d, Time now) -> void {
+        if (is_server_decision(d.kind)) {
+            _proposed_server.erase({d.kind, d.server_id});
+        }
         _proposed.erase(d.volume_id);
         _pending_change.erase(d.volume_id);
         switch (d.kind) {
@@ -779,6 +863,21 @@ public:
             case Decision::Kind::migration:
                 apply_migration(d, now);
                 return;
+            case Decision::Kind::cordon:
+                _cordoned.insert(d.server_id);
+                refresh_accepts(d.server_id);
+                return;
+            case Decision::Kind::uncordon:
+                _cordoned.erase(d.server_id);
+                refresh_accepts(d.server_id);
+                return;
+            case Decision::Kind::server_returned:
+                _lost.erase(d.server_id);
+                for (auto it = _failed.begin(); it != _failed.end();) {
+                    it = it->second == d.server_id ? _failed.erase(it) : std::next(it);
+                }
+                refresh_accepts(d.server_id);
+                return;
         }
     }
 
@@ -788,6 +887,10 @@ public:
         if (d.kind == Decision::Kind::migration) {
             _proposed_migrations.erase(d.migration_id);
             _proposed_migration_ends.erase(d.migration_id);
+            return;
+        }
+        if (is_server_decision(d.kind)) {
+            _proposed_server.erase({d.kind, d.server_id});
             return;
         }
         _proposed.erase(d.volume_id);
@@ -935,12 +1038,21 @@ public:
                    });
         });
     }
+    [[nodiscard]] auto draining(std::uint64_t server) const -> bool {
+        return _draining.contains(server);
+    }
+    [[nodiscard]] auto cordoned(std::uint64_t server) const -> bool {
+        return _cordoned.contains(server);
+    }
     [[nodiscard]] auto server_health(std::uint64_t server, Time now) const -> ServerHealth {
         if (_lost.contains(server)) {
             return ServerHealth::lost;
         }
         if (_draining.contains(server)) {
             return ServerHealth::draining;
+        }
+        if (_cordoned.contains(server)) {
+            return ServerHealth::cordoned;
         }
         const auto it = _heard.find(server);
         const auto since = it != _heard.end() ? it->second : _started.value_or(now);
@@ -955,6 +1067,110 @@ public:
         }
         return n;
     }
+    // Requirement 10.5-10.6: what a drain of `server` has left to move,
+    // and which replicas cannot move: no server that accepts can take
+    // them (the drain would leave the group below its replica count; a
+    // drain asked by metal is then refused), or there is no other in-sync
+    // data copy to rebuild from yet (a repair elsewhere comes first).
+    // Rebuild limits per server are ignored here: they only make a move
+    // wait its turn.
+    [[nodiscard]] auto drain_progress(std::uint64_t server) const -> DrainProgress {
+        DrainProgress out;
+        for (const auto& [id, rec] : _volumes) {
+            const auto column = column_bytes(rec.layout.capacity_blocks, rec.layout);
+            for (std::size_t gi = 0; gi < rec.layout.groups.size(); ++gi) {
+                const auto& g = rec.layout.groups[gi];
+                DrainReplica r{.volume_id = id,
+                               .group = static_cast<std::uint16_t>(gi),
+                               .group_id = g.group_id,
+                               .kind = proto::MemberKind::data,
+                               .moving = false,
+                               .stuck = std::nullopt};
+                const auto mit =
+                    std::ranges::find(g.members, server, &proto::LayoutMember::server_id);
+                if (mit == g.members.end()) {
+                    // Left the layout, its replacement still rebuilding.
+                    if (std::ranges::any_of(rec.retiring, [&](const Retiring& x) {
+                            return x.group == gi && x.member.server_id == server;
+                        })) {
+                        r.moving = true;
+                        out.replicas.push_back(r);
+                    }
+                    continue;
+                }
+                r.kind = mit->kind == proto::MemberKind::witness ? proto::MemberKind::witness
+                                                                 : proto::MemberKind::data;
+                std::vector<std::uint64_t> keep;
+                bool source = false;
+                for (const auto& o : g.members) {
+                    if (o.server_id == server) {
+                        continue;
+                    }
+                    keep.push_back(o.server_id);
+                    source = source || (o.kind != proto::MemberKind::witness &&
+                                        in_sync(g.group_id, o.server_id));
+                }
+                if (!_inventory->place_member(keep, r.kind, column, {server})) {
+                    r.stuck = StuckReason::no_target;
+                } else if (!source) {
+                    r.stuck = StuckReason::no_source;
+                }
+                out.replicas.push_back(r);
+            }
+        }
+        return out;
+    }
+
+    // Requirement 12.3 of metal-host-lifecycle, for khold: may `server` be
+    // absent for one reboot with what it holds kept? Each group it is a
+    // voter of must keep a majority of its voters and an in-sync data copy
+    // among the others. `wait` when the only shortfall is a member that is
+    // catching up or a rebuild in the group; `refused` otherwise.
+    [[nodiscard]] auto absence(std::uint64_t server) const -> AbsenceCheck {
+        AbsenceCheck out;
+        for (const auto& [id, rec] : _volumes) {
+            for (std::size_t gi = 0; gi < rec.layout.groups.size(); ++gi) {
+                const auto& g = rec.layout.groups[gi];
+                const auto mit =
+                    std::ranges::find(g.members, server, &proto::LayoutMember::server_id);
+                if (mit == g.members.end() || mit->kind == proto::MemberKind::learner) {
+                    continue;
+                }
+                std::size_t voters = 0;
+                std::size_t up = 0;
+                std::size_t data = 0;
+                bool recovering = std::ranges::any_of(
+                    rec.retiring, [&](const Retiring& r) { return r.group == gi; });
+                for (const auto& o : g.members) {
+                    if (o.kind == proto::MemberKind::learner) {
+                        recovering = true;  // a replica on its way in
+                        continue;
+                    }
+                    ++voters;
+                    if (o.server_id == server) {
+                        continue;
+                    }
+                    if (in_sync(g.group_id, o.server_id)) {
+                        ++up;
+                        data += o.kind == proto::MemberKind::witness ? 0 : 1;
+                    } else if (!_failed.contains({g.group_id, o.server_id}) &&
+                               !_lost.contains(o.server_id)) {
+                        recovering = true;  // lagging, or not reported yet
+                    }
+                }
+                if (up * 2 > voters && data > 0) {
+                    continue;
+                }
+                const auto v = recovering ? AbsenceVerdict::wait : AbsenceVerdict::refused;
+                out.blocking.push_back({id, static_cast<std::uint16_t>(gi), g.group_id, v});
+                if (v == AbsenceVerdict::refused || out.verdict == AbsenceVerdict::ok) {
+                    out.verdict = v;
+                }
+            }
+        }
+        return out;
+    }
+
     // Why the last tick() moved each member it moved, by (group, server).
     [[nodiscard]] auto last_moves() const
         -> const std::map<std::pair<std::uint64_t, std::uint64_t>, MoveReason>& {
@@ -984,6 +1200,7 @@ public:
         for (const auto& [_, m] : _migrations) {
             s.migrations.push_back(m);
         }
+        s.cordoned.assign(_cordoned.begin(), _cordoned.end());
         return s;
     }
 
@@ -1023,20 +1240,17 @@ public:
             reserve_all(rec);
         }
         _erased = s.erased;
-        const auto old = _draining;
-        const auto old_lost = _lost;
+        std::set<std::uint64_t> touched = _draining;
+        touched.insert(_lost.begin(), _lost.end());
+        touched.insert(_cordoned.begin(), _cordoned.end());
         _draining = {s.draining.begin(), s.draining.end()};
         _lost = {s.lost.begin(), s.lost.end()};
-        for (const auto id : old) {
-            refresh_accepts(id);
-        }
-        for (const auto id : old_lost) {
-            refresh_accepts(id);
-        }
-        for (const auto id : _draining) {
-            refresh_accepts(id);
-        }
-        for (const auto id : _lost) {
+        _cordoned = {s.cordoned.begin(), s.cordoned.end()};
+        touched.insert(_draining.begin(), _draining.end());
+        touched.insert(_lost.begin(), _lost.end());
+        touched.insert(_cordoned.begin(), _cordoned.end());
+        _proposed_server.clear();
+        for (const auto id : touched) {
             refresh_accepts(id);
         }
     }
@@ -1071,6 +1285,9 @@ private:
         if (server == 0 || _inventory->server(server) == nullptr) {
             return std::unexpected(Error::unknown_server);
         }
+        if (!_proposed_server.insert({kind, server}).second) {
+            return {};  // already proposed: asking again changes nothing
+        }
         Decision d;
         d.kind = kind;
         d.server_id = server;
@@ -1078,12 +1295,19 @@ private:
         return {};
     }
 
+    [[nodiscard]] static constexpr auto is_server_decision(Decision::Kind k) noexcept -> bool {
+        using K = Decision::Kind;
+        return k == K::drain || k == K::undrain || k == K::server_lost || k == K::cordon ||
+               k == K::uncordon || k == K::server_returned;
+    }
+
     auto refresh_accepts(std::uint64_t server) -> void {
         const auto* known = _inventory->server(server);
         if (known == nullptr) {
             return;
         }
-        const bool accepts = !_draining.contains(server) && !_lost.contains(server);
+        const bool accepts =
+            !_draining.contains(server) && !_lost.contains(server) && !_cordoned.contains(server);
         if (known->accepts != accepts) {
             auto s = *known;
             s.accepts = accepts;
@@ -1828,6 +2052,8 @@ private:
     std::optional<Time> _started;
     // Committed.
     std::set<std::uint64_t> _draining;
+    std::set<std::uint64_t> _cordoned;
+    std::set<std::pair<Decision::Kind, std::uint64_t>> _proposed_server;
     std::set<std::uint64_t> _lost;
     std::map<std::uint64_t, MigrationRecord> _migrations;
     // Migration decisions in flight, with their khold ends (0: hold).
