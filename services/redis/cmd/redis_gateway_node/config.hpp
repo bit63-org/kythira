@@ -167,6 +167,10 @@ struct node_options {
     std::chrono::milliseconds _rpc_timeout{1000};
     std::chrono::milliseconds _policy_interval{10000};
     std::size_t _executor_stripes{4};
+    /// Under snapshot isolation: the old-version bytes one shard holds
+    /// before its leader collects early (`multi_raft_config::
+    /// txn_gc_version_budget_bytes`); 0 waits the full lifetime.
+    std::size_t _txn_version_budget_bytes{std::size_t{256} << 20};
     wire_serializer _serializer{wire_serializer::cbor};
     /// Applied to the host's logger, every group's logger and the gateway's.
     /// `info` by default: a healthy server is quiet, and the Raft core's

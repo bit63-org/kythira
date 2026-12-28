@@ -907,6 +907,100 @@ BOOST_AUTO_TEST_CASE(old_versions_are_collected_and_old_snapshots_refused,
     fresh.rollback();
 }
 
+/// Under version pressure (multi_raft_config::txn_gc_version_budget_bytes)
+/// a shard is collected to a sample `txn_gc_pressure_lifetime` old, long
+/// before `txn_gc_lifetime`.
+BOOST_AUTO_TEST_CASE(a_shard_over_its_version_budget_is_collected_early,
+                     *boost::unit_test::timeout(90)) {
+    cluster c([](config_type& cfg) {
+        cfg.txn_gc_lifetime = std::chrono::minutes{10};
+        cfg.txn_gc_version_budget_bytes = 1;
+        cfg.txn_gc_pressure_lifetime = std::chrono::milliseconds{400};
+        cfg.txn_gc_pressure_interval = std::chrono::milliseconds{0};
+        cfg.resolver_interval = std::chrono::milliseconds{50};
+    });
+    BOOST_REQUIRE(c.await_leaders());
+
+    coordinator_type old(c.client(), options(txn_isolation::snapshot));
+    old.begin();
+    for (int i = 1; i <= 3; ++i) {
+        BOOST_REQUIRE(commit_all(c, {{"apple", std::to_string(i)}})._kind ==
+                      txn_outcome_kind::committed);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    auto state = c.gc_state(1, "apple");
+    while ((state.first <= old.start_ts() || state.second != 1) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        state = c.gc_state(1, "apple");
+    }
+    BOOST_TEST_MESSAGE("safe point " << state.first << ", start " << old.start_ts());
+    BOOST_REQUIRE(state.first > old.start_ts());
+    BOOST_TEST(state.second == 1U);
+    BOOST_CHECK_THROW(old.get("apple"), kythira::snapshot_too_old_exception);
+    old.rollback();
+    BOOST_TEST(c.value("apple") == std::optional<std::string>("3"));
+}
+
+/// Early collection never passes the start of a transaction that holds an
+/// intent on the shard, and a shard under its budget waits the lifetime.
+BOOST_AUTO_TEST_CASE(early_collection_stops_at_a_transaction_holding_a_key,
+                     *boost::unit_test::timeout(90)) {
+    cluster c([](config_type& cfg) {
+        cfg.txn_gc_lifetime = std::chrono::minutes{10};
+        cfg.txn_gc_version_budget_bytes = 1;
+        cfg.txn_gc_pressure_lifetime = std::chrono::milliseconds{200};
+        cfg.txn_gc_pressure_interval = std::chrono::milliseconds{0};
+        cfg.resolver_interval = std::chrono::milliseconds{50};
+    });
+    BOOST_REQUIRE(c.await_leaders());
+    BOOST_REQUIRE(commit_all(c, {{"apple", "0"}})._kind == txn_outcome_kind::committed);
+
+    // A writer that prepares on shard 1 and never finishes.
+    auto held = options(txn_isolation::snapshot);
+    held.lock_ttl = std::chrono::seconds{60};
+    coordinator_type writer(c.client(), held);
+    writer.set_crash_hook([](txn_step s) {
+        if (s == txn_step::prepared) {
+            throw coordinator_crashed{};
+        }
+    });
+    writer.begin();
+    writer.put("apple", set_cmd("apple", "held"));
+    BOOST_CHECK_THROW(writer.commit(), coordinator_crashed);
+    BOOST_REQUIRE(c.client().read("apple", k_timeout)._intent.has_value());
+
+    for (int i = 1; i <= 4; ++i) {
+        c.plain_set(1, "banana", std::to_string(i));
+    }
+    // Long enough for several early collections to be due.
+    std::this_thread::sleep_for(std::chrono::seconds{2});
+    const auto state = c.gc_state(1, "banana");
+    BOOST_TEST_MESSAGE("safe point " << state.first << ", writer start " << writer.start_ts());
+    BOOST_TEST(state.first <= writer.start_ts());
+    BOOST_TEST(state.second == 4U);
+}
+
+BOOST_AUTO_TEST_CASE(a_shard_under_its_version_budget_waits_the_lifetime,
+                     *boost::unit_test::timeout(90)) {
+    cluster c([](config_type& cfg) {
+        cfg.txn_gc_lifetime = std::chrono::minutes{10};
+        cfg.txn_gc_version_budget_bytes = std::size_t{1} << 30;
+        cfg.txn_gc_pressure_lifetime = std::chrono::milliseconds{200};
+        cfg.txn_gc_pressure_interval = std::chrono::milliseconds{0};
+        cfg.resolver_interval = std::chrono::milliseconds{50};
+    });
+    BOOST_REQUIRE(c.await_leaders());
+    for (int i = 1; i <= 3; ++i) {
+        c.plain_set(1, "apple", std::to_string(i));
+    }
+    std::this_thread::sleep_for(std::chrono::seconds{2});
+    const auto state = c.gc_state(1, "apple");
+    BOOST_TEST(state.first == 0U);
+    BOOST_TEST(state.second == 3U);
+}
+
 BOOST_AUTO_TEST_CASE(serializable_is_offered_and_a_stale_read_aborts_the_commit,
                      *boost::unit_test::timeout(60)) {
     const auto offered = coordinator_type::offered_isolations();

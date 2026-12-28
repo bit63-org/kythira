@@ -939,6 +939,35 @@ struct multi_raft_config {
     ///        proposes for one shard, under `mvcc::on`.
     std::chrono::milliseconds txn_gc_interval{std::chrono::minutes{1}};
 
+    /// @brief The old-version bytes one shard may hold before its leader
+    ///        collects early, under `mvcc::on`; zero never collects early.
+    ///
+    /// Every write adds a version, and `txn_gc_lifetime` keeps each one for
+    /// ten minutes by default whatever it costs: a shard of hot keys holds
+    /// every write of the last ten minutes. A shard whose state machine
+    /// reports `version_bytes()` above this budget gets a `gc` up to the
+    /// oracle sample `txn_gc_pressure_lifetime` old instead, held below the
+    /// start of every transaction that holds an intent on the shard. The
+    /// leader reports the bytes as `kythira.multiraft.txn.gc.version_bytes`
+    /// on every pass. A state machine without `version_bytes()` never
+    /// collects early.
+    std::size_t txn_gc_version_budget_bytes{std::size_t{256} << 20};
+
+    /// @brief How long a version stays readable after it is overwritten on a
+    ///        shard over `txn_gc_version_budget_bytes`.
+    ///
+    /// The floor that keeps a running transaction's snapshot: it must
+    /// exceed the longest transaction timeout, as `txn_gc_lifetime` must.
+    /// A transaction older than this that holds nothing on the shard yet,
+    /// such as a `WATCH` left open, fails with `snapshot_too_old` there,
+    /// where it would otherwise have lasted `txn_gc_lifetime`. Ignored when
+    /// it is not shorter than `txn_gc_lifetime`.
+    std::chrono::milliseconds txn_gc_pressure_lifetime{std::chrono::minutes{1}};
+
+    /// @brief The least time between two early `gc` entries for one shard.
+    ///        Each entry walks the shard's keys on every replica.
+    std::chrono::milliseconds txn_gc_pressure_interval{std::chrono::seconds{5}};
+
     /// @brief The most transactions one resolver pass resolves per group,
     ///        and the most records one cleanup entry drops.
     ///
@@ -2388,11 +2417,18 @@ private:
     auto resolver_loop() -> void;
     auto resolver_pass() -> void;
     auto resolve_group(group_state& g, resolver_group_memory& memory) -> void;
-    /// Under `mvcc::on`: sample the oracle, and return the safe point once
-    /// a sample is `txn_gc_lifetime` old.
-    auto gc_safe_point() -> std::optional<std::uint64_t>;
+    /// The safe points one resolver pass may propose: the sample
+    /// `txn_gc_lifetime` old, and the one `txn_gc_pressure_lifetime` old
+    /// for a shard over its version budget. Either is empty until a sample
+    /// is that old.
+    struct gc_points {
+        std::optional<std::uint64_t> _normal;
+        std::optional<std::uint64_t> _pressure;
+    };
+    /// Under `mvcc::on`: sample the oracle, and return the safe points.
+    auto gc_safe_point() -> gc_points;
     /// Under `mvcc::on`: propose `gc` on a shard this host leads.
-    auto collect_group(group_state& g, resolver_group_memory& memory, std::uint64_t safe_point)
+    auto collect_group(group_state& g, resolver_group_memory& memory, const gc_points& points)
         -> void;
     auto send_txn_op(const std::vector<Key>& keys, const std::vector<std::byte>& envelope,
                      bool may_forward) -> std::vector<std::byte>;

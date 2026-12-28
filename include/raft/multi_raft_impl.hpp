@@ -4300,7 +4300,8 @@ template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::resolver_pass() -> void {
     _resolver_passes.fetch_add(1, std::memory_order_relaxed);
     std::unordered_map<GroupId, resolver_group_memory> kept;
-    std::optional<std::uint64_t> safe_point;
+    gc_points safe_point;
+    bool gc_sampled = false;
     if constexpr (is_transactional_state_machine_v<typename Types::state_machine_type>) {
         if constexpr (Types::state_machine_type::k_mvcc == mvcc::on) {
             // Only a host that leads a shard proposes gc, so only it samples.
@@ -4309,6 +4310,7 @@ auto multi_raft<Types, Key, GroupId>::resolver_pass() -> void {
             });
             if (leads_a_shard) {
                 safe_point = gc_safe_point();
+                gc_sampled = true;
             }
         }
     }
@@ -4324,8 +4326,8 @@ auto multi_raft<Types, Key, GroupId>::resolver_pass() -> void {
         }
         auto memory = std::move(_resolver_memory[g->_group_id]);
         resolve_group(*g, memory);
-        if (safe_point.has_value() && !is_oracle_group(g->_group_id)) {
-            collect_group(*g, memory, *safe_point);
+        if (gc_sampled && !is_oracle_group(g->_group_id)) {
+            collect_group(*g, memory, safe_point);
         }
         kept.emplace(g->_group_id, std::move(memory));
     }
@@ -4344,9 +4346,19 @@ auto multi_raft<Types, Key, GroupId>::resolver_pass() -> void {
 // independently: a safe point is only ever a real oracle value from at least
 // one lifetime ago, whichever host proposes it, and the wrapper ignores one
 // that does not raise its own.
+//
+// Version pressure. A shard whose old versions pass
+// `txn_gc_version_budget_bytes` takes the sample `txn_gc_pressure_lifetime`
+// old instead, held at or below the oldest start timestamp of a transaction
+// with an intent on the shard. A transaction that started after that sample
+// keeps its snapshot by the same argument; one older that holds nothing on
+// the shard is past every transaction timeout or an idle WATCH, and it fails
+// with `snapshot_too_old` rather than reading a version that is gone. The
+// change feed, replication, SCAN and the RDB export read each key's newest
+// value, never an old version, so early collection takes nothing from them.
 
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
-auto multi_raft<Types, Key, GroupId>::gc_safe_point() -> std::optional<std::uint64_t> {
+auto multi_raft<Types, Key, GroupId>::gc_safe_point() -> gc_points {
     using steady = std::chrono::steady_clock;
     const auto now = steady::now();
     try {
@@ -4357,42 +4369,95 @@ auto multi_raft<Types, Key, GroupId>::gc_safe_point() -> std::optional<std::uint
         // No oracle reachable this pass; older samples still count.
         _cfg.logger.debug("multi_raft: gc could not sample the oracle", {{"error", e.what()}});
     }
+    gc_points out;
     const auto cutoff = now - _cfg.txn_gc_lifetime;
     while (_gc_samples.size() >= 2 && _gc_samples[1]._at <= cutoff) {
         _gc_samples.pop_front();
     }
-    if (_gc_samples.empty() || _gc_samples.front()._at > cutoff) {
-        return std::nullopt;
+    if (!_gc_samples.empty() && _gc_samples.front()._at <= cutoff) {
+        out._normal = _gc_samples.front()._ts;
     }
-    return _gc_samples.front()._ts;
+    if (_cfg.txn_gc_pressure_lifetime < _cfg.txn_gc_lifetime) {
+        // The newest sample at least the pressure lifetime old.
+        const auto pressure_cutoff = now - _cfg.txn_gc_pressure_lifetime;
+        for (auto it = _gc_samples.rbegin(); it != _gc_samples.rend(); ++it) {
+            if (it->_at <= pressure_cutoff) {
+                out._pressure = it->_ts;
+                break;
+            }
+        }
+    }
+    return out;
 }
 
 template<raft_types Types, shard_key Key, raft_group_id GroupId>
 auto multi_raft<Types, Key, GroupId>::collect_group(group_state& g, resolver_group_memory& memory,
-                                                    std::uint64_t safe_point) -> void {
+                                                    const gc_points& points) -> void {
     using sm_type = typename Types::state_machine_type;
     using codec_type = typename sm_type::key_codec_type;
     const auto now = std::chrono::steady_clock::now();
-    if (safe_point <= memory._gc_proposed ||
-        (memory._gc_proposed != 0 && now - memory._gc_at < _cfg.txn_gc_interval)) {
+    const auto group = detail::describe_value(g._group_id);
+
+    // How much the shard's old versions hold, and the oldest transaction
+    // an early safe point must not pass.
+    std::optional<std::size_t> version_bytes;
+    std::optional<std::uint64_t> oldest_start;
+    if constexpr (requires(const sm_type& sm) {
+                      { sm.inner().version_bytes() } -> std::convertible_to<std::size_t>;
+                  }) {
+        g._node->with_state_machine([&](sm_type& sm) {
+            version_bytes = sm.inner().version_bytes();
+            oldest_start = sm.oldest_intent_start_ts();
+        });
+        std::lock_guard lock(_txn_metrics_mutex);
+        _cfg.metrics.set_metric_name("kythira.multiraft.txn.gc.version_bytes");
+        _cfg.metrics.add_dimension("group", group);
+        _cfg.metrics.add_value(static_cast<double>(*version_bytes));
+        _cfg.metrics.emit();
+    }
+
+    std::optional<std::uint64_t> safe_point = points._normal;
+    auto interval = _cfg.txn_gc_interval;
+    bool early = false;
+    if (version_bytes && _cfg.txn_gc_version_budget_bytes != 0 &&
+        *version_bytes > _cfg.txn_gc_version_budget_bytes && points._pressure) {
+        auto pressure = *points._pressure;
+        if (oldest_start) {
+            pressure = std::min(pressure, *oldest_start);
+        }
+        if (!safe_point || pressure > *safe_point) {
+            safe_point = pressure;
+            interval = _cfg.txn_gc_pressure_interval;
+            early = true;
+        }
+    }
+    if (!safe_point || *safe_point <= memory._gc_proposed ||
+        (memory._gc_proposed != 0 && now - memory._gc_at < interval)) {
         return;
     }
-    const auto group = detail::describe_value(g._group_id);
     try {
         const auto res = decode_txn_result<Key, codec_type>(
             g._node
                 ->submit_command(
-                    encode_txn_envelope<Key, codec_type>(txn_envelope<Key>{txn_gc{safe_point}}),
+                    encode_txn_envelope<Key, codec_type>(txn_envelope<Key>{txn_gc{*safe_point}}),
                     std::max(_cfg.resolver_interval, std::chrono::milliseconds{100}))
                 .get());
         std::uint64_t dropped = 0;
         for (std::size_t i = 0; i < res._payload.size() && i < 8; ++i) {
             dropped |= static_cast<std::uint64_t>(res._payload[i]) << (8 * i);
         }
-        memory._gc_proposed = safe_point;
+        memory._gc_proposed = *safe_point;
         memory._gc_at = now;
-        emit_txn_metric("kythira.multiraft.txn.gc.versions", {{"group", group}},
+        emit_txn_metric("kythira.multiraft.txn.gc.versions",
+                        {{"group", group}, {"trigger", early ? "pressure" : "lifetime"}},
                         static_cast<std::int64_t>(dropped));
+        if (early) {
+            _cfg.logger.debug("multi_raft: collected old versions early under version pressure",
+                              {{"group", group},
+                               {"version_bytes", std::to_string(*version_bytes)},
+                               {"budget", std::to_string(_cfg.txn_gc_version_budget_bytes)},
+                               {"dropped", std::to_string(dropped)}});
+        }
     } catch (const std::exception& e) {
         _cfg.logger.debug("multi_raft: gc entry failed; retrying next pass",
                           {{"group", group}, {"error", e.what()}});

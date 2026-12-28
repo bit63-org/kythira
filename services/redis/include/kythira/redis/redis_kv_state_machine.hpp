@@ -104,6 +104,82 @@ struct redis_kv_value_entry {
 
 namespace redis_kv_detail {
 
+/// The bytes of `chunks` that `shared` does not also hold, counted as
+/// `redis_entry_bytes` counts them, plus one pointer per chunk for the
+/// chunk vector itself, which no two collections share.
+template<typename Chunk, typename Bytes>
+[[nodiscard]] auto unshared_chunk_bytes(const std::vector<std::shared_ptr<const Chunk>>& chunks,
+                                        const std::vector<std::shared_ptr<const Chunk>>* shared,
+                                        Bytes&& element_bytes) -> std::size_t {
+    std::vector<const Chunk*> held;
+    if (shared != nullptr) {
+        held.reserve(shared->size());
+        for (const auto& c : *shared) {
+            held.push_back(c.get());
+        }
+        std::sort(held.begin(), held.end());
+    }
+    std::size_t out = chunks.size() * sizeof(std::shared_ptr<const Chunk>);
+    for (const auto& c : chunks) {
+        if (std::binary_search(held.begin(), held.end(), c.get())) {
+            continue;
+        }
+        for (const auto& e : *c) {
+            out += element_bytes(e) + k_redis_element_overhead;
+        }
+    }
+    return out;
+}
+
+}  // namespace redis_kv_detail
+
+/// What dropping `older` frees while `newer` stays: the bytes of `older`
+/// that `newer` does not share (`newer` null: all of them). A collection's
+/// new version shares every chunk its write did not touch
+/// (redis_value.hpp), so an old version of a hot list holds one chunk and
+/// the chunk vector, not the list; counting the whole body per version is
+/// what made a few megabytes of hot keys measure over a gigabyte.
+[[nodiscard]] inline auto redis_entry_unshared_bytes(const redis_kv_value_entry& older,
+                                                     const redis_kv_value_entry* newer)
+    -> std::size_t {
+    if (newer == &older) {
+        return 0;
+    }
+    const bool same_type = newer != nullptr && newer->_type == older._type;
+    switch (older._type) {
+        case redis_value_type::hash: {
+            if (!older._hash || (same_type && newer->_hash == older._hash)) {
+                return 0;
+            }
+            return redis_kv_detail::unshared_chunk_bytes(
+                older._hash->chunks(),
+                same_type && newer->_hash ? &newer->_hash->chunks() : nullptr,
+                [](const auto& e) { return e.first.size() + e.second.size(); });
+        }
+        case redis_value_type::set: {
+            if (!older._set || (same_type && newer->_set == older._set)) {
+                return 0;
+            }
+            return redis_kv_detail::unshared_chunk_bytes(
+                older._set->chunks(), same_type && newer->_set ? &newer->_set->chunks() : nullptr,
+                [](const auto& e) { return e.size(); });
+        }
+        case redis_value_type::list: {
+            if (!older._list || (same_type && newer->_list == older._list)) {
+                return 0;
+            }
+            return redis_kv_detail::unshared_chunk_bytes(
+                older._list->chunks(),
+                same_type && newer->_list ? &newer->_list->chunks() : nullptr,
+                [](const auto& e) { return e.size(); });
+        }
+        default:
+            return older._value.size();
+    }
+}
+
+namespace redis_kv_detail {
+
 /// A collection's body, as snapshots and transactional reads carry it:
 /// `u32 BE n`, then each element as `u32 BE len, bytes` in the collection's
 /// order (a hash's field, then its value). The type byte is the caller's.

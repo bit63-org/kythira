@@ -645,6 +645,76 @@ BOOST_AUTO_TEST_CASE(live_bytes_count_each_key_once, *boost::unit_test::timeout(
     BOOST_TEST(sm.live_size_bytes() == std::string("s").size() + 12);
 }
 
+// The old versions of a hot list share every chunk their writes did not
+// touch, so `version_bytes` grows by a chunk and the chunk vector per push,
+// not by the list: what collection would really free, which the leader
+// compares with its version budget to collect early.
+BOOST_AUTO_TEST_CASE(version_bytes_count_only_what_old_versions_hold_alone,
+                     *boost::unit_test::timeout(30)) {
+    sm_type sm;
+    (void)sm.apply_at(gate_cmd(), 1, 1);
+    const std::string element(100, 'e');
+    for (int i = 0; i < 1000; ++i) {
+        (void)sm.apply_at(
+            exec_cmd(redis_command_id::rpush, {"l", k_max_bytes, k_max_count, element}),
+            10 + static_cast<std::uint64_t>(i), 2 + static_cast<std::uint64_t>(i));
+    }
+    // 999 old versions, each holding at most one chunk of its own (128
+    // elements), its chunk vector (chunks hold at least 64 elements after a
+    // split) and its version record.
+    const std::size_t per_version_cap =
+        sizeof(sm_type::version) +
+        k_redis_chunk_entries * (element.size() + k_redis_element_overhead) +
+        (1000 / 64 + 2) * sizeof(std::shared_ptr<const void>);
+    BOOST_TEST_MESSAGE("version bytes " << sm.version_bytes() << ", every body counted "
+                                        << sm.approximate_size_bytes() - sm.live_size_bytes());
+    BOOST_TEST(sm.version_bytes() > 0U);
+    BOOST_TEST(sm.version_bytes() <= 999U * per_version_cap);
+    // Counting each old version's whole body is several times more.
+    BOOST_TEST(sm.version_bytes() < (sm.approximate_size_bytes() - sm.live_size_bytes()) / 3);
+
+    (void)sm.collect_garbage(5000);
+    BOOST_TEST(sm.version_bytes() == 0U);
+    BOOST_TEST(sm.version_count() == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(version_bytes_follow_inserts_restores_and_collection,
+                     *boost::unit_test::timeout(30)) {
+    sm_type sm;
+    // A plain string's old versions hold their whole value.
+    (void)sm.apply_at(set_cmd("s", "aaaa"), 300, 300);
+    BOOST_TEST(sm.version_bytes() == 0U);
+    (void)sm.apply_at(set_cmd("s", "bbbbbbbb"), 301, 301);
+    BOOST_TEST(sm.version_bytes() == sizeof(sm_type::version) + 4);
+    // A deletion makes the newest value an old version too.
+    (void)sm.apply_at(del_cmd("s"), 302, 302);
+    BOOST_TEST(sm.version_bytes() == 2 * sizeof(sm_type::version) + 4 + 8);
+
+    // An insert below the newest version (a commit timestamp that lands
+    // late) recounts both of its neighbours.
+    (void)sm.apply_at(set_cmd("t", "new"), 400, 400);
+    (void)sm.apply_at(set_cmd("t", "older"), 390, 401);
+    (void)sm.apply_at(set_cmd("t", "middle!"), 395, 402);
+    const auto incremental = sm.version_bytes();
+    BOOST_TEST(incremental == 4 * sizeof(sm_type::version) + 4 + 8 + 5 + 7);
+
+    // A restore, and a split with an absorb, rebuild the same count.
+    sm_type copy;
+    copy.restore_from_snapshot(sm.get_state(), 500);
+    BOOST_TEST(copy.version_bytes() == incremental);
+    const auto parts = sm.split_state({"m"});
+    BOOST_REQUIRE_EQUAL(parts.size(), 2U);
+    sm_type merged;
+    merged.restore_from_snapshot(parts[0], 500);
+    merged.absorb(parts[1], shard_range<std::string>{});
+    BOOST_TEST(merged.version_bytes() == incremental);
+
+    // Collection frees exactly what it counted.
+    (void)sm.collect_garbage(1000);
+    BOOST_TEST(sm.version_bytes() == 0U);
+    BOOST_TEST(sm.version_count() == 1U);
+}
+
 BOOST_AUTO_TEST_CASE(a_typed_blob_needs_its_marker, *boost::unit_test::timeout(10)) {
     sm_type sm;
     (void)sm.apply_at(set_cmd("s", "v"), 5, 1);

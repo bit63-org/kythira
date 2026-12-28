@@ -92,6 +92,10 @@ public:
     struct version {
         std::uint64_t _commit_ts{0};
         entry_handle _entry;
+        /// What collecting this version would free while the next newer
+        /// one stays (`version_bytes`); zero for the newest. Kept by the
+        /// store, not carried by snapshots.
+        std::size_t _held{0};
     };
     /// Newest first.
     using version_list = std::vector<version>;
@@ -249,6 +253,7 @@ public:
             if (keep != versions.end()) {
                 for (auto old = std::next(keep); old != versions.end(); ++old) {
                     uncount(it->first, *old);
+                    _version_bytes -= old->_held;
                     ++dropped;
                 }
                 versions.erase(std::next(keep), versions.end());
@@ -273,6 +278,14 @@ public:
 
     /// Versions held, deletions included.
     [[nodiscard]] auto version_count() const noexcept -> std::size_t { return _versions; }
+
+    /// What every version but each key's newest holds that a newer version
+    /// does not share: roughly the memory garbage collection would free if
+    /// it ran now. A collection's versions share the chunks their writes
+    /// did not touch, so one write to a hot list adds a chunk and the chunk
+    /// vector here, not the list. The host compares it with
+    /// `txn_gc_version_budget_bytes` to collect early.
+    [[nodiscard]] auto version_bytes() const noexcept -> std::size_t { return _version_bytes; }
 
     /// Every version of `key`, newest first, for tests and diagnostics.
     [[nodiscard]] auto versions_of(std::string_view key) const -> version_list {
@@ -749,6 +762,13 @@ private:
             pos = versions.insert(pos, version{._commit_ts = ts, ._entry = std::move(entry)});
             count(key, *pos);
         }
+        // The new version and the one just older than it are the only ones
+        // whose newer neighbour changed.
+        const auto at = static_cast<std::size_t>(pos - versions.begin());
+        rehold(versions, at);
+        if (at + 1 < versions.size()) {
+            rehold(versions, at + 1);
+        }
 
         const bool is_live = versions.front()._entry != nullptr;
         const bool is_expiring = is_live && versions.front()._entry->_expire_at_ms != 0;
@@ -777,6 +797,26 @@ private:
         --_versions;
     }
 
+    /// What `versions[i]` alone holds against its newer neighbour. A
+    /// version costs its own record too, deletions included.
+    [[nodiscard]] static auto held_bytes(const version_list& versions, std::size_t i)
+        -> std::size_t {
+        if (i == 0) {
+            return 0;
+        }
+        const auto& v = versions[i];
+        return sizeof(version) +
+               (v._entry ? redis_entry_unshared_bytes(*v._entry, versions[i - 1]._entry.get()) : 0);
+    }
+
+    /// Recompute `versions[i]._held` and keep `_version_bytes` in step.
+    auto rehold(version_list& versions, std::size_t i) -> void {
+        auto& v = versions[i];
+        _version_bytes -= v._held;
+        v._held = held_bytes(versions, i);
+        _version_bytes += v._held;
+    }
+
     /// Rebuild every counter from the store, after a restore or an absorb.
     auto recount() -> void {
         _bytes = 0;
@@ -784,9 +824,12 @@ private:
         _live = 0;
         _expiring = 0;
         _live_bytes = 0;
-        for (const auto& [key, versions] : _store) {
-            for (const auto& v : versions) {
-                count(key, v);
+        _version_bytes = 0;
+        for (auto& [key, versions] : _store) {
+            for (std::size_t i = 0; i < versions.size(); ++i) {
+                count(key, versions[i]);
+                versions[i]._held = held_bytes(versions, i);
+                _version_bytes += versions[i]._held;
             }
             if (!versions.empty() && versions.front()._entry) {
                 ++_live;
@@ -803,6 +846,7 @@ private:
     std::uint64_t _max_commit_ts{0};
     std::size_t _bytes{0};
     std::size_t _versions{0};
+    std::size_t _version_bytes{0};
     std::size_t _live{0};
     std::size_t _expiring{0};
     std::size_t _live_bytes{0};
