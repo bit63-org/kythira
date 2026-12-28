@@ -186,8 +186,14 @@ public:
 
     /// The bodies received so far, waiting up to 20 seconds for `count`.
     auto wait(std::size_t count) -> std::vector<json::object> {
+        return wait_until([count](const auto& bodies) { return bodies.size() >= count; });
+    }
+
+    /// The bodies received so far, waiting up to 20 seconds for `done` to
+    /// hold of them.
+    template<typename Done> auto wait_until(Done done) -> std::vector<json::object> {
         std::unique_lock lock(_mu);
-        _cv.wait_for(lock, std::chrono::seconds(20), [&] { return _bodies.size() >= count; });
+        _cv.wait_for(lock, std::chrono::seconds(20), [&] { return done(_bodies); });
         return _bodies;
     }
 
@@ -1298,18 +1304,42 @@ BOOST_AUTO_TEST_CASE(groups_placed_apart_serve_every_topic_and_move_off_a_node) 
             sent.push_back(message);
         }
     };
-    const auto delivered_once = [&] {
-        const auto got = hook.wait(sent.size() + 6);
-        std::vector<std::string> messages;
+    const auto notifications = [](const std::vector<json::object>& got) {
+        std::multiset<std::string> out;
         for (const auto& m : got) {
             if (m.at("Type").as_string() == "Notification") {
-                messages.emplace_back(m.at("Message").as_string());
+                out.emplace(m.at("Message").as_string());
             }
         }
-        auto expected = sent;
-        std::sort(messages.begin(), messages.end());
-        std::sort(expected.begin(), expected.end());
-        BOOST_TEST(messages == expected, boost::test_tools::per_element());
+        return out;
+    };
+    // Waits for every message sent, not for a count: a message sent twice
+    // would fill the count and end the wait before the last one arrived,
+    // which then reads as lost. Whatever is missing or doubled is named.
+    const auto delivered_once = [&] {
+        const auto got = hook.wait_until([&](const auto& bodies) {
+            const auto have = notifications(bodies);
+            return std::ranges::all_of(sent, [&](const auto& m) { return have.contains(m); });
+        });
+        const auto messages = notifications(got);
+        const std::multiset<std::string> expected(sent.begin(), sent.end());
+        for (const auto& m : expected) {
+            BOOST_TEST(messages.count(m) == 1U,
+                       "delivered " << messages.count(m) << " times: " << m);
+        }
+        BOOST_TEST(messages.size() == expected.size());
+        if (messages != expected) {
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                if (nodes[i]) {
+                    BOOST_ERROR("node " << i + 1 << ": delivered " << nodes[i]->metric("delivered")
+                                        << ", retried " << nodes[i]->metric("delivery_retries")
+                                        << ", leases " << nodes[i]->metric("leases_acquired")
+                                        << " taken, " << nodes[i]->metric("leases_lost")
+                                        << " lost, commits held "
+                                        << nodes[i]->metric("commits_held"));
+                }
+            }
+        }
     };
     publish_all(0, "before");
     delivered_once();

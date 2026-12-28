@@ -185,16 +185,49 @@ private:
 /// group's replicas elsewhere when it does not. A group's replica can come
 /// (an evacuation adds this node) or go (one moves it away) while the node
 /// runs, so the choice is made per call rather than once.
+///
+/// Switching must not take a read back in time. Each way of reaching the
+/// group gives read-your-writes on its own (a forwarded commit waits for
+/// the replica to apply it; the fallback asks for the index its commits
+/// reached), but not across the switch: a replica that has just become a
+/// voter can still be applying entries behind what this node committed
+/// through the fallback, and the fallback knows nothing of commits made
+/// through the replica. A delivery worker that read its cursor back then
+/// sent a message again. With `_applied` and `_floor` the replica answers
+/// only once it has applied every index this node's commits to the group
+/// reached, by either way; until then calls go to the fallback, which
+/// `_fallback_at_least` first tells to read at that index or later.
 struct topic_group_store {
     topic_store* _topics = nullptr;
     delivery_state* _delivery = nullptr;
     std::function<bool()> _hosted{};
     topic_store* _fallback_topics = nullptr;
     delivery_state* _fallback_delivery = nullptr;
+    /// The index this node's replica of the group has applied.
+    std::function<std::uint64_t()> _applied{};
+    /// The highest index a commit this node made to the group reached,
+    /// through the replica or the fallback.
+    std::function<std::uint64_t()> _floor{};
+    /// Has the fallback's reads ask for at least this index.
+    std::function<void(std::uint64_t)> _fallback_at_least{};
 
     /// Whether calls go to the fallback store now.
     [[nodiscard]] auto falls_back() const -> bool {
-        return _fallback_topics != nullptr && _hosted && !_hosted();
+        if (_fallback_topics == nullptr || !_hosted) {
+            return false;
+        }
+        const auto floor = _floor ? _floor() : 0;
+        const auto applied = _applied ? _applied() : floor;
+        if (_hosted() && applied >= floor) {
+            return false;
+        }
+        if (_fallback_at_least) {
+            // What the replica already showed this node, it must not
+            // unsee: a node whose replica goes (released, or moved away)
+            // reads on from where the replica stood.
+            _fallback_at_least(std::max(floor, applied));
+        }
+        return true;
     }
     [[nodiscard]] auto topics() const -> topic_store& {
         return falls_back() ? *_fallback_topics : *_topics;
