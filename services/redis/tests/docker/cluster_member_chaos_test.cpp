@@ -837,16 +837,23 @@ void run_version(const server& srv) {
                     [&] { return slots_of(cli(1, {"CLUSTER", "NODES"}), primaries.at(t)).size(); },
                     32),
                 300s);
-            // The rest of the third in bigger steps, as for the import.
-            BOOST_REQUIRE_MESSAGE(await(
-                                      [&] {
-                                          exported = kythira_call(
-                                              1, {"KYTHIRA.CLUSTER", "EXPORT", range, "TO",
-                                                  primaries.at(t), "STEP", "256"});
-                                          return exported.starts_with("$");
-                                      },
-                                      60s),
-                                  exported);
+            // The rest of the third in bigger steps, as for the import. On a
+            // fast runner the new holder can finish the third while the
+            // killed gateway restarts: the member then owns none of it,
+            // and EXPORT says so (an import has no such answer: its
+            // re-issue just leaves nothing to import).
+            BOOST_REQUIRE_MESSAGE(
+                await(
+                    [&] {
+                        exported = kythira_call(1, {"KYTHIRA.CLUSTER", "EXPORT", range, "TO",
+                                                    primaries.at(t), "STEP", "256"});
+                        return exported.starts_with("$") ||
+                               (exported.find("no Kythira member owns any of the slots") !=
+                                    std::string::npos &&
+                                back());
+                    },
+                    60s),
+                exported);
         }
         BOOST_REQUIRE_MESSAGE(await(back, 600s), members_from_any()
                                                      << "\n"
