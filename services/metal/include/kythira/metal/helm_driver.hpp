@@ -1,0 +1,560 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+/// @file helm_driver.hpp
+/// @brief The `helm` power driver and the drive sanitizer that goes through
+///        a host's helm (.kiro/specs/metal-host-lifecycle/ task 16c, design
+///        "Power drivers"; antikythera server-provisioning Requirement 3 and
+///        hull-host-agent Requirement 11.6).
+///
+/// Metal does not sign anything a helm runs: only the EC2 module's data
+/// layer holds the controller key hull and helm accept. So the `helm`
+/// driver asks the EC2 module's helm relay (`POST /kythira-ec2/v1/helm`,
+/// EC2 `ec2_helm_relay.hpp`, task 16b) to record a `host_power` order; the
+/// server group signs it and the fleet sends it to the host's helm in
+/// order with every other command for that server. This header owns metal's
+/// side of that JSON (the module boundary keeps the two codecs apart).
+///
+/// ### Power
+///
+/// - Every order names its origin `metal:host:<id>:step:<seq>:<action>`, so
+///   the boot agent may call again after a lost answer and nothing new is
+///   recorded. An order the relay recorded but could not sign is a
+///   failure: nothing after it reaches helm until it is signed.
+/// - An order helm already answered with something other than `ok` (a
+///   refused signature, `conflict` because VMs run and the order was not
+///   forced, `use_redfish_driver` from a BlueField card asked to power on)
+///   fails the call with helm's answer, so the step fails saying why.
+/// - `read_state` is `on` while the host's helm is connected, else `off`.
+///   On a card host helm stays up while the host is off, so that is not
+///   exact; it does not need to be, because the boot agent then asks for a
+///   `cycle`, and helm boots a host that is not running when told to cycle
+///   it. A host the EC2 module declared lost fails.
+/// - A `kvm` host's helm runs inside the host: with it disconnected the
+///   host is off and no order can reach it, so `power_on` fails and says
+///   to use the host's BMC driver instead.
+/// - `set_next_boot` does nothing: helm boots an antikythera host from the
+///   boot image it holds every time.
+///
+/// ### Sanitize
+///
+/// `helm_drive_sanitizer` runs a `SERVICE_VM` sanitize for each service VM
+/// of the host's current layout that holds a released drive. hull
+/// sanitizes all of that VM's drives, which the layout change drained
+/// first (task 19). It is done once helm answered `ok` and each released
+/// drive has an `ok` result, refused when helm refused or a drive did not
+/// sanitize, and pending otherwise. The EC2 module drops a service's
+/// results when it records a new sanitize, so a result read after the
+/// order answers it.
+
+#include <kythira/metal/registry.hpp>
+#include <kythira/metal/service_layout.hpp>
+#include <kythira/metal/service_link.hpp>
+#include <kythira/metal/tpm2_wire.hpp>
+#include <kythira/metal/workflow.hpp>
+
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace kythira::metal {
+
+inline constexpr std::string_view helm_relay_path = "/kythira-ec2/v1/helm";
+
+/// antikythera `CommandStatus` values the driver names (proto/report.hpp).
+inline constexpr std::uint16_t helm_status_ok = 0;
+inline constexpr std::uint16_t helm_status_conflict = 9;
+inline constexpr std::uint16_t helm_status_use_redfish = 15;
+/// What the EC2 module records for a command hull ran but never answered.
+inline constexpr std::uint16_t helm_status_unreported = 0xFFFF;
+
+/// The reason for an antikythera `CommandStatus`, for a step's detail.
+[[nodiscard]] inline auto helm_status_reason(std::uint16_t s) -> std::string {
+    static constexpr std::array<std::string_view, 16> names{"ok",
+                                                            "accepted",
+                                                            "bad_signature",
+                                                            "stale_sequence",
+                                                            "malformed",
+                                                            "unknown_vm",
+                                                            "unknown_device",
+                                                            "unknown_volume",
+                                                            "insufficient_resources",
+                                                            "conflict",
+                                                            "timed_out",
+                                                            "internal_error",
+                                                            "unsupported",
+                                                            "wrong_server",
+                                                            "busy",
+                                                            "use_redfish_driver"};
+    if (s == helm_status_unreported) {
+        return "no outcome came (helm restarted)";
+    }
+    if (s < names.size()) {
+        return std::string(names[s]);
+    }
+    return "status " + std::to_string(s);
+}
+
+/// One order's answer from the relay.
+struct helm_order {
+    std::uint64_t seq = 0;
+    bool is_signed = false;
+};
+
+struct helm_outcome {
+    std::uint64_t seq = 0;
+    std::string origin;
+    std::uint16_t command = 0;
+    std::uint16_t status = 0;
+};
+
+struct helm_sanitized_drive {
+    service_kind service = service_kind::khold;
+    std::string result;  ///< ok, failed, unsupported or unreachable
+    std::string serial;
+};
+
+/// What the relay's `Status` says of one server.
+struct helm_status {
+    std::string state;  ///< registered, up or lost
+    bool connected = false;
+    std::vector<std::string> pending;  ///< origins of orders not yet answered
+    std::vector<helm_outcome> outcomes;
+    /// helm's hardware identity, when it reported one.
+    std::optional<std::string> profile;
+    std::vector<helm_sanitized_drive> sanitized;
+
+    [[nodiscard]] auto outcome(std::string_view origin) const -> const helm_outcome* {
+        const auto it = std::ranges::find(outcomes, origin, &helm_outcome::origin);
+        return it == outcomes.end() ? nullptr : &*it;
+    }
+};
+
+namespace helm_detail {
+
+using tpm2::failed;
+
+[[nodiscard]] inline auto u64_at(const boost::json::object& o, std::string_view key)
+    -> std::optional<std::uint64_t> {
+    const auto* v = o.if_contains(key);
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    if (v->is_uint64()) {
+        return v->get_uint64();
+    }
+    if (v->is_int64() && v->get_int64() >= 0) {
+        return static_cast<std::uint64_t>(v->get_int64());
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline auto string_at(const boost::json::object& o, std::string_view key)
+    -> std::optional<std::string> {
+    const auto* v = o.if_contains(key);
+    if (v == nullptr || !v->is_string()) {
+        return std::nullopt;
+    }
+    return std::string(v->get_string());
+}
+
+[[nodiscard]] inline auto array_at(const boost::json::object& o, std::string_view key)
+    -> const boost::json::array* {
+    const auto* v = o.if_contains(key);
+    return v == nullptr || !v->is_array() ? nullptr : &v->get_array();
+}
+
+[[nodiscard]] inline auto parse_object(std::string_view body)
+    -> tpm2::decoded<boost::json::object> {
+    boost::system::error_code ec;
+    auto v = boost::json::parse(body, ec);
+    if (ec || !v.is_object()) {
+        return failed("the helm relay answered something that is not a JSON object");
+    }
+    return std::move(v.get_object());
+}
+
+[[nodiscard]] inline auto parse_service(std::string_view s) -> std::optional<service_kind> {
+    if (s == "khold") {
+        return service_kind::khold;
+    }
+    if (s == "s3_storage") {
+        return service_kind::s3_storage;
+    }
+    return std::nullopt;
+}
+
+}  // namespace helm_detail
+
+/// Decodes the relay's answer to `Power` or `ServiceVm`.
+[[nodiscard]] inline auto decode_helm_order(std::string_view body) -> tpm2::decoded<helm_order> {
+    namespace d = helm_detail;
+    auto o = d::parse_object(body);
+    if (!o) {
+        return d::failed(o.error());
+    }
+    const auto seq = d::u64_at(*o, "Seq");
+    const auto* sig = o->if_contains("Signed");
+    if (!seq || *seq == 0 || sig == nullptr || !sig->is_bool()) {
+        return d::failed("the helm relay's order answer needs Seq and a bool Signed");
+    }
+    return helm_order{.seq = *seq, .is_signed = sig->get_bool()};
+}
+
+/// Decodes the relay's answer to `Status`. Strict on what the driver uses;
+/// fields it does not use are not read.
+[[nodiscard]] inline auto decode_helm_status(std::string_view body) -> tpm2::decoded<helm_status> {
+    namespace d = helm_detail;
+    auto o = d::parse_object(body);
+    if (!o) {
+        return d::failed(o.error());
+    }
+    helm_status out;
+    auto state = d::string_at(*o, "State");
+    const auto* connected = o->if_contains("Connected");
+    const auto* pending = d::array_at(*o, "Pending");
+    const auto* outcomes = d::array_at(*o, "Outcomes");
+    const auto* sanitized = d::array_at(*o, "Sanitized");
+    const auto* identity = o->if_contains("Identity");
+    if (!state || (*state != "registered" && *state != "up" && *state != "lost") ||
+        connected == nullptr || !connected->is_bool() || pending == nullptr ||
+        outcomes == nullptr || sanitized == nullptr || identity == nullptr ||
+        (!identity->is_null() && !identity->is_object())) {
+        return d::failed(
+            "the helm relay's status needs State, a bool Connected, Pending, Outcomes, "
+            "Sanitized and Identity");
+    }
+    out.state = std::move(*state);
+    out.connected = connected->get_bool();
+    for (const auto& v : *pending) {
+        const auto* j = v.if_object();
+        auto origin = j == nullptr ? std::nullopt : d::string_at(*j, "Origin");
+        if (!origin) {
+            return d::failed("a pending order without an Origin");
+        }
+        out.pending.push_back(std::move(*origin));
+    }
+    for (const auto& v : *outcomes) {
+        const auto* j = v.if_object();
+        if (j == nullptr) {
+            return d::failed("an outcome that is not an object");
+        }
+        const auto seq = d::u64_at(*j, "Seq");
+        auto origin = d::string_at(*j, "Origin");
+        const auto command = d::u64_at(*j, "Command");
+        const auto status = d::u64_at(*j, "Status");
+        if (!seq || !origin || !command || *command > 0xFFFF || !status || *status > 0xFFFF) {
+            return d::failed("an outcome needs Seq, Origin, Command and Status");
+        }
+        out.outcomes.push_back({.seq = *seq,
+                                .origin = std::move(*origin),
+                                .command = static_cast<std::uint16_t>(*command),
+                                .status = static_cast<std::uint16_t>(*status)});
+    }
+    if (identity->is_object()) {
+        auto profile = d::string_at(identity->get_object(), "Profile");
+        if (!profile) {
+            return d::failed("an Identity without a Profile");
+        }
+        out.profile = std::move(*profile);
+    }
+    for (const auto& v : *sanitized) {
+        const auto* j = v.if_object();
+        const auto service = j == nullptr ? std::nullopt : d::string_at(*j, "Service");
+        auto result = j == nullptr ? std::nullopt : d::string_at(*j, "Result");
+        auto serial = j == nullptr ? std::nullopt : d::string_at(*j, "Serial");
+        const auto kind = service ? d::parse_service(*service) : std::nullopt;
+        if (!kind || !result || !serial) {
+            return d::failed("a sanitized drive needs Service, Result and Serial");
+        }
+        out.sanitized.push_back(
+            {.service = *kind, .result = std::move(*result), .serial = std::move(*serial)});
+    }
+    return out;
+}
+
+/// The EC2 module's helm relay, over a transport (one POST of a body to
+/// `helm_relay_path`: the HTTP status and body, or nothing).
+class helm_relay {
+public:
+    explicit helm_relay(link_transport transport) : _transport(std::move(transport)) {}
+
+    [[nodiscard]] auto power(std::uint64_t server, std::string_view action, bool force,
+                             const std::string& origin) -> tpm2::decoded<helm_order> {
+        boost::json::object o;
+        o["Op"] = "Power";
+        o["Server"] = server;
+        o["Action"] = action;
+        o["Force"] = force;
+        o["Origin"] = origin;
+        return order(o);
+    }
+
+    [[nodiscard]] auto service_vm(std::uint64_t server, service_kind service,
+                                  std::string_view action, const std::string& origin)
+        -> tpm2::decoded<helm_order> {
+        boost::json::object o;
+        o["Op"] = "ServiceVm";
+        o["Server"] = server;
+        o["Service"] = to_string(service);
+        o["Action"] = action;
+        o["Origin"] = origin;
+        return order(o);
+    }
+
+    [[nodiscard]] auto status(std::uint64_t server, const std::string& origin_prefix)
+        -> tpm2::decoded<helm_status> {
+        boost::json::object o;
+        o["Op"] = "Status";
+        o["Server"] = server;
+        o["OriginPrefix"] = origin_prefix;
+        auto r = call(o);
+        if (!r) {
+            return tpm2::failed(r.error());
+        }
+        return decode_helm_status(*r);
+    }
+
+private:
+    auto order(const boost::json::object& o) -> tpm2::decoded<helm_order> {
+        auto r = call(o);
+        if (!r) {
+            return tpm2::failed(r.error());
+        }
+        return decode_helm_order(*r);
+    }
+
+    /// The answer's body on 200, else why not.
+    auto call(const boost::json::object& o) -> tpm2::decoded<std::string> {
+        const auto res = _transport(boost::json::serialize(o));
+        if (!res) {
+            return tpm2::failed("the EC2 module's helm relay is unreachable");
+        }
+        if (res->first != 200) {
+            std::string why =
+                "the EC2 module's helm relay answered HTTP " + std::to_string(res->first);
+            if (auto body = helm_detail::parse_object(res->second)) {
+                if (auto m = helm_detail::string_at(*body, "Message")) {
+                    why += ": " + *m;
+                }
+            }
+            return tpm2::failed(std::move(why));
+        }
+        return res->second;
+    }
+
+    link_transport _transport;
+};
+
+/// The origin prefix of everything metal asks of host `id`'s helm.
+[[nodiscard]] inline auto helm_origin_prefix(std::uint64_t host_id) -> std::string {
+    return "metal:host:" + std::to_string(host_id) + ":";
+}
+
+/// The `helm` driver of one host's current step.
+class helm_power_driver final : public host_power {
+public:
+    helm_power_driver(helm_relay& relay, std::uint64_t host_id, std::uint64_t step_seq)
+        : _relay(relay), _host(host_id), _step(step_seq) {}
+
+    /// Follows the host to its next step (the driver is kept per host).
+    auto set_step(std::uint64_t seq) -> void { _step = seq; }
+
+    [[nodiscard]] auto read_state() -> tpm2::decoded<power_state> override {
+        auto s = _relay.status(_host, helm_origin_prefix(_host));
+        if (!s) {
+            return tpm2::failed(s.error());
+        }
+        if (s->state == "lost") {
+            return tpm2::failed("the EC2 module declared server " + std::to_string(_host) +
+                                " lost; reinstate it there first");
+        }
+        return s->connected ? power_state::on : power_state::off;
+    }
+
+    [[nodiscard]] auto power_on() -> std::optional<std::string> override { return order("on"); }
+    [[nodiscard]] auto power_off() -> std::optional<std::string> override { return order("off"); }
+    [[nodiscard]] auto power_cycle() -> std::optional<std::string> override {
+        return order("cycle");
+    }
+    [[nodiscard]] auto set_next_boot(boot_source /*source*/)
+        -> std::optional<std::string> override {
+        return std::nullopt;  // helm boots the host from its own boot image
+    }
+
+private:
+    auto order(std::string_view action) -> std::optional<std::string> {
+        const auto origin =
+            helm_origin_prefix(_host) + "step:" + std::to_string(_step) + ":" + std::string(action);
+        auto s = _relay.status(_host, origin);
+        if (!s) {
+            return s.error();
+        }
+        if (const auto* o = s->outcome(origin)) {
+            return answer(action, *o);
+        }
+        if (action == "on" && !s->connected && s->profile == std::optional<std::string>{"kvm"}) {
+            return "host " + std::to_string(_host) +
+                   "'s helm runs inside it (kvm) and is not connected: power it on with its "
+                   "BMC driver";
+        }
+        // Not forced: helm refuses to take running VMs down (Requirement
+        // 3.2), and metal reaches power only once a host is drained.
+        auto r = _relay.power(_host, action, false, origin);
+        if (!r) {
+            return r.error();
+        }
+        if (!r->is_signed) {
+            return "the EC2 module recorded the " + std::string(action) +
+                   " order but could not sign it (no signing key?)";
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] auto answer(std::string_view action, const helm_outcome& o) const
+        -> std::optional<std::string> {
+        if (o.status == helm_status_ok) {
+            return std::nullopt;
+        }
+        std::string why = "helm refused " + std::string(action) + " on host " +
+                          std::to_string(_host) + ": " + helm_status_reason(o.status);
+        if (o.status == helm_status_use_redfish) {
+            why += " (a BlueField card powers its host on through the redfish driver)";
+        } else if (o.status == helm_status_conflict) {
+            why += " (VMs still run on the host)";
+        }
+        return why;
+    }
+
+    helm_relay& _relay;
+    std::uint64_t _host;
+    std::uint64_t _step;
+};
+
+/// The `helm` drivers of a boot node, one per host, kept across steps.
+class helm_drivers {
+public:
+    explicit helm_drivers(link_transport transport) : _relay(std::move(transport)) {}
+
+    [[nodiscard]] auto lookup(const host_record& h) -> host_power* {
+        if (h.power.driver != power_driver::helm) {
+            return nullptr;
+        }
+        auto& d = _drivers[h.host_id];
+        if (!d) {
+            d = std::make_unique<helm_power_driver>(_relay, h.host_id, h.step.seq);
+        }
+        d->set_step(h.step.seq);
+        return d.get();
+    }
+
+    [[nodiscard]] auto relay() -> helm_relay& { return _relay; }
+
+private:
+    helm_relay _relay;
+    std::map<std::uint64_t, std::unique_ptr<helm_power_driver>> _drivers;
+};
+
+/// Sanitizes released drives through the host's helm (task 19's
+/// `drive_sanitizer`, hull-host-agent Requirement 11.6).
+class helm_drive_sanitizer final : public drive_sanitizer {
+public:
+    explicit helm_drive_sanitizer(helm_relay& relay) : _relay(relay) {}
+
+    [[nodiscard]] auto sanitize(const host_record& host, const std::vector<std::string>& drives)
+        -> link_answer override {
+        // The service VMs of the running layout that hold a released drive.
+        std::vector<const service_vm*> vms;
+        for (const auto& vm : host.layout.vms) {
+            if (std::ranges::any_of(vm.drives, [&](const std::string& d) {
+                    return std::ranges::find(drives, d) != drives.end();
+                })) {
+                vms.push_back(&vm);
+            }
+        }
+        for (const auto& d : drives) {
+            if (std::ranges::none_of(vms, [&](const service_vm* vm) {
+                    return std::ranges::find(vm->drives, d) != vm->drives.end();
+                })) {
+                return refused("drive " + d + " is in no service VM of host " +
+                               std::to_string(host.host_id) + "'s layout");
+            }
+        }
+        const auto prefix = helm_origin_prefix(host.host_id) +
+                            "step:" + std::to_string(host.step.seq) + ":sanitize:";
+        auto s = _relay.status(host.host_id, prefix);
+        if (!s) {
+            return pending(s.error());
+        }
+        bool waiting = false;
+        std::vector<std::string> failed_drives;
+        for (const auto* vm : vms) {
+            const auto origin = prefix + std::string(to_string(vm->service));
+            const auto* o = s->outcome(origin);
+            if (o == nullptr) {
+                waiting = true;
+                if (std::ranges::find(s->pending, origin) != s->pending.end()) {
+                    continue;
+                }
+                auto r = _relay.service_vm(host.host_id, vm->service, "sanitize", origin);
+                if (!r) {
+                    return pending(r.error());
+                }
+                continue;
+            }
+            if (o->status != helm_status_ok) {
+                return refused("hull refused to sanitize the " +
+                               std::string(to_string(vm->service)) +
+                               " service VM: " + helm_status_reason(o->status));
+            }
+            for (const auto& d : vm->drives) {
+                if (std::ranges::find(drives, d) == drives.end()) {
+                    continue;
+                }
+                const auto it = std::ranges::find_if(s->sanitized, [&](const auto& r) {
+                    return r.service == vm->service && r.serial == d;
+                });
+                if (it == s->sanitized.end()) {
+                    waiting = true;
+                } else if (it->result != "ok") {
+                    failed_drives.push_back(d + " (" + it->result + ")");
+                }
+            }
+        }
+        if (!failed_drives.empty()) {
+            std::string why = "drives did not sanitize:";
+            for (const auto& f : failed_drives) {
+                why += " " + f;
+            }
+            return refused(std::move(why));
+        }
+        if (waiting) {
+            return pending("waiting for hull to sanitize " + std::to_string(drives.size()) +
+                           " drives");
+        }
+        return {.status = link_status::done, .detail = {}, .degraded = {}};
+    }
+
+private:
+    static auto pending(std::string why) -> link_answer {
+        return {.status = link_status::pending, .detail = std::move(why), .degraded = {}};
+    }
+    static auto refused(std::string why) -> link_answer {
+        return {.status = link_status::refused, .detail = std::move(why), .degraded = {}};
+    }
+
+    helm_relay& _relay;
+};
+
+}  // namespace kythira::metal

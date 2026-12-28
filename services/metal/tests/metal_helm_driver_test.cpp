@@ -1,0 +1,313 @@
+// Copyright (c) 2026 Clark Rawlins
+// SPDX-License-Identifier: Apache-2.0
+
+// The `helm` power driver and the helm drive sanitizer
+// (.kiro/specs/metal-host-lifecycle/ task 16c), against a model of the EC2
+// module's helm relay (`POST /kythira-ec2/v1/helm`, EC2 task 16b's
+// ec2_helm_relay.hpp, whose own test runs the real one; the module
+// boundary keeps metal's tests from including it):
+//
+// - orders name their step and action, so a repeated call records nothing
+//   new; an unsigned order and every answer of helm but `ok` fail with
+//   helm's reason; a kvm host that is off cannot be powered on by helm;
+// - read_state follows helm's link, and a lost server fails;
+// - the relay's errors and malformed answers fail with a reason;
+// - the sanitizer orders one sanitize per service VM holding a released
+//   drive, waits, and finishes or refuses on hull's results;
+// - a fresh step on a card host that is off powers it on, as the boot
+//   agent calls the driver.
+
+#define BOOST_TEST_MODULE metal_helm_driver_test
+#include <boost/test/unit_test.hpp>
+
+#include <kythira/metal/helm_driver.hpp>
+#include <kythira/metal/registry.hpp>
+#include <kythira/metal/service_link.hpp>
+#include <kythira/metal/workflow.hpp>
+
+#include <boost/json.hpp>
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace m = kythira::metal;
+
+namespace {
+
+/// A model of the EC2 relay's wire for one server.
+struct fake_relay {
+    struct order {
+        std::uint64_t seq = 0;
+        std::string op;
+        std::string action;
+        std::string service;
+        std::optional<std::uint16_t> status;  ///< helm's answer, once it came
+    };
+    std::uint64_t server = 5;
+    std::string state = "up";
+    bool connected = true;
+    bool can_sign = true;
+    std::optional<std::string> profile = "backplane";
+    std::map<std::string, order> orders;                         ///< by origin
+    std::vector<std::pair<std::string, std::string>> sanitized;  ///< (serial, result), s3_storage
+    std::uint64_t next_seq = 1;
+    int records = 0;
+    std::optional<std::pair<unsigned, std::string>> force_answer;
+
+    auto transport() -> m::link_transport {
+        return [this](std::string body) -> std::optional<std::pair<unsigned, std::string>> {
+            if (force_answer) {
+                if (force_answer->first == 0) {
+                    return std::nullopt;
+                }
+                return force_answer;
+            }
+            return handle(boost::json::parse(body).as_object());
+        };
+    }
+
+    auto answer_all(std::uint16_t status) -> void {
+        for (auto& [o, r] : orders) {
+            if (!r.status) {
+                r.status = status;
+            }
+        }
+    }
+
+    auto handle(const boost::json::object& o) -> std::pair<unsigned, std::string> {
+        const std::string op(o.at("Op").as_string());
+        if (o.at("Server").to_number<std::uint64_t>() != server) {
+            return {404, R"({"Error":"UnknownServer","Message":"no such server"})"};
+        }
+        if (op == "Status") {
+            const std::string prefix(o.at("OriginPrefix").as_string());
+            boost::json::object out;
+            out["State"] = state;
+            out["Connected"] = connected;
+            boost::json::array pending;
+            boost::json::array outcomes;
+            for (const auto& [origin, r] : orders) {
+                if (!origin.starts_with(prefix)) {
+                    continue;
+                }
+                if (r.status) {
+                    outcomes.push_back({{"Seq", r.seq},
+                                        {"Origin", origin},
+                                        {"Command", r.op == "Power" ? 0x8015 : 0x0062},
+                                        {"Status", *r.status},
+                                        {"Payload", ""}});
+                } else {
+                    pending.push_back(
+                        {{"Seq", r.seq}, {"Origin", origin}, {"Command", 1}, {"Signed", can_sign}});
+                }
+            }
+            out["Pending"] = pending;
+            out["Outcomes"] = outcomes;
+            boost::json::value identity;  // null: helm reported none
+            if (profile) {
+                identity = boost::json::object{{"Profile", *profile}, {"KeyCustody", nullptr}};
+            }
+            out["Identity"] = identity;
+            boost::json::array s;
+            for (const auto& [serial, result] : sanitized) {
+                s.push_back({{"Service", "s3_storage"},
+                             {"Result", result},
+                             {"Action", 4},
+                             {"Serial", serial}});
+            }
+            out["Sanitized"] = s;
+            out["ServiceVms"] = boost::json::array{};
+            return {200, boost::json::serialize(out)};
+        }
+        const std::string origin(o.at("Origin").as_string());
+        auto [it, fresh] = orders.try_emplace(origin);
+        if (fresh) {
+            ++records;
+            it->second.seq = next_seq++;
+            it->second.op = op;
+            it->second.action = std::string(o.at("Action").as_string());
+            if (const auto* sv = o.if_contains("Service")) {
+                it->second.service = std::string(sv->as_string());
+            }
+            if (op == "ServiceVm" && it->second.action == "sanitize") {
+                sanitized.clear();
+            }
+        }
+        boost::json::object out;
+        out["Seq"] = it->second.seq;
+        out["Signed"] = can_sign;
+        return {200, boost::json::serialize(out)};
+    }
+};
+
+auto helm_host() -> m::host_record {
+    m::host_record h;
+    h.host_id = 5;
+    h.kind = m::host_kind::antikythera;
+    h.power.driver = m::power_driver::helm;
+    h.step.seq = 3;
+    h.layout.vms = {{.service = m::service_kind::khold, .drives = {"K0", "K1"}},
+                    {.service = m::service_kind::s3_storage, .drives = {"S0", "S1"}}};
+    return h;
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(orders_name_their_step_and_are_recorded_once) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto h = helm_host();
+    auto* d = drivers.lookup(h);
+    BOOST_REQUIRE(d != nullptr);
+    BOOST_TEST(!d->set_next_boot(m::boot_source::network_once).has_value());
+    BOOST_TEST(!d->power_cycle().has_value());
+    BOOST_TEST(!d->power_cycle().has_value());  // a retried call
+    BOOST_TEST(relay.records == 1);
+    BOOST_REQUIRE(relay.orders.contains("metal:host:5:step:3:cycle"));
+    BOOST_TEST(relay.orders.at("metal:host:5:step:3:cycle").action == "cycle");
+    // The next step's orders are new ones, through the same driver.
+    h.step.seq = 4;
+    BOOST_TEST(drivers.lookup(h) == d);
+    BOOST_TEST(!d->power_off().has_value());
+    BOOST_TEST(relay.orders.contains("metal:host:5:step:4:off"));
+    BOOST_TEST(relay.records == 2);
+    // helm said ok: the call stays a success and records nothing.
+    relay.answer_all(m::helm_status_ok);
+    BOOST_TEST(!d->power_off().has_value());
+    BOOST_TEST(relay.records == 2);
+    // Only helm hosts have one.
+    h.power.driver = m::power_driver::redfish;
+    BOOST_TEST(drivers.lookup(h) == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(helms_refusals_and_unsigned_orders_fail_with_a_reason) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto* d = drivers.lookup(helm_host());
+    BOOST_TEST(!d->power_on().has_value());
+    relay.answer_all(m::helm_status_use_redfish);
+    const auto e = d->power_on();
+    BOOST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("use_redfish_driver") != std::string::npos);
+    BOOST_TEST(e->find("redfish driver") != std::string::npos);
+    BOOST_TEST(!d->power_off().has_value());
+    relay.answer_all(m::helm_status_conflict);
+    const auto c = d->power_off();
+    BOOST_REQUIRE(c.has_value());
+    BOOST_TEST(c->find("conflict") != std::string::npos);
+    relay.can_sign = false;
+    const auto u = d->power_cycle();
+    BOOST_REQUIRE(u.has_value());
+    BOOST_TEST(u->find("could not sign") != std::string::npos);
+    BOOST_TEST(m::helm_status_reason(m::helm_status_unreported).find("no outcome") !=
+               std::string::npos);
+    BOOST_TEST(m::helm_status_reason(99) == "status 99");
+}
+
+BOOST_AUTO_TEST_CASE(read_state_follows_helms_link_and_a_kvm_host_needs_its_bmc_to_start) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto* d = drivers.lookup(helm_host());
+    BOOST_TEST((d->read_state().value() == m::power_state::on));
+    relay.connected = false;
+    BOOST_TEST((d->read_state().value() == m::power_state::off));
+    relay.profile = "kvm";
+    const auto e = d->power_on();
+    BOOST_REQUIRE(e.has_value());
+    BOOST_TEST(e->find("BMC driver") != std::string::npos);
+    BOOST_TEST(relay.records == 0);
+    relay.state = "lost";
+    BOOST_TEST(!d->read_state().has_value());
+    BOOST_TEST(d->read_state().error().find("lost") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(the_relays_errors_and_malformed_answers_fail) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto* d = drivers.lookup(helm_host());
+    relay.force_answer = std::pair<unsigned, std::string>{0, ""};
+    BOOST_TEST(d->read_state().error().find("unreachable") != std::string::npos);
+    relay.force_answer = {503, R"({"Error":"Unavailable","Message":"retry"})"};
+    BOOST_TEST(d->power_on().value_or("").find("HTTP 503: retry") != std::string::npos);
+    relay.force_answer = {200, "[]"};
+    BOOST_TEST(!d->read_state().has_value());
+    relay.force_answer = {
+        200,
+        R"({"State":"gone","Connected":true,"Pending":[],"Outcomes":[],"Sanitized":[],"Identity":null})"};
+    BOOST_TEST(!d->read_state().has_value());
+    relay.force_answer = {
+        200,
+        R"({"State":"up","Connected":true,"Pending":[],"Outcomes":[{"Seq":1,"Origin":"x","Command":70000,"Status":0}],"Sanitized":[],"Identity":null})"};
+    BOOST_TEST(!d->read_state().has_value());
+    BOOST_TEST(!m::decode_helm_order(R"({"Seq":0,"Signed":true})").has_value());
+    BOOST_TEST(!m::decode_helm_order(R"({"Seq":2,"Signed":"yes"})").has_value());
+    BOOST_TEST(m::decode_helm_order(R"({"Seq":2,"Signed":true})").value().seq == 2U);
+    BOOST_TEST(
+        !m::decode_helm_status(
+             R"({"State":"up","Connected":true,"Pending":[],"Outcomes":[],"Sanitized":[{"Service":"hold","Result":"ok","Serial":"S0"}],"Identity":null})")
+             .has_value());
+}
+
+BOOST_AUTO_TEST_CASE(the_sanitizer_orders_each_affected_service_vm_once_and_waits_for_hull) {
+    fake_relay relay;
+    m::helm_relay r(relay.transport());
+    m::helm_drive_sanitizer s(r);
+    const auto h = helm_host();
+    const std::vector<std::string> released{"S1"};
+    auto a = s.sanitize(h, released);
+    BOOST_TEST((a.status == m::link_status::pending));
+    BOOST_TEST(relay.records == 1);
+    BOOST_REQUIRE(relay.orders.contains("metal:host:5:step:3:sanitize:s3_storage"));
+    BOOST_TEST(relay.orders.begin()->second.service == "s3_storage");
+    // Polling again orders nothing new.
+    BOOST_TEST((s.sanitize(h, released).status == m::link_status::pending));
+    BOOST_TEST(relay.records == 1);
+    relay.answer_all(m::helm_status_ok);
+    BOOST_TEST((s.sanitize(h, released).status == m::link_status::pending));
+    relay.sanitized = {{"S0", "ok"}};
+    BOOST_TEST((s.sanitize(h, released).status == m::link_status::pending));
+    relay.sanitized = {{"S0", "ok"}, {"S1", "ok"}};
+    BOOST_TEST((s.sanitize(h, released).status == m::link_status::done));
+    relay.sanitized = {{"S0", "ok"}, {"S1", "failed"}};
+    a = s.sanitize(h, released);
+    BOOST_TEST((a.status == m::link_status::refused));
+    BOOST_TEST(a.detail.find("S1 (failed)") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(the_sanitizer_refuses_what_hull_or_the_layout_refuses) {
+    fake_relay relay;
+    m::helm_relay r(relay.transport());
+    m::helm_drive_sanitizer s(r);
+    auto h = helm_host();
+    auto a = s.sanitize(h, {"X9"});
+    BOOST_TEST((a.status == m::link_status::refused));
+    BOOST_TEST(relay.records == 0);
+    // Drives of both VMs: one order each.
+    BOOST_TEST((s.sanitize(h, {"K0", "S0"}).status == m::link_status::pending));
+    BOOST_TEST(relay.records == 2);
+    relay.orders.at("metal:host:5:step:3:sanitize:khold").status = m::helm_status_conflict;
+    a = s.sanitize(h, {"K0", "S0"});
+    BOOST_TEST((a.status == m::link_status::refused));
+    BOOST_TEST(a.detail.find("khold") != std::string::npos);
+    relay.force_answer = std::pair<unsigned, std::string>{0, ""};
+    BOOST_TEST((s.sanitize(h, {"S0"}).status == m::link_status::pending));
+}
+
+BOOST_AUTO_TEST_CASE(a_fresh_step_powers_an_off_card_host_on) {
+    fake_relay relay;
+    m::helm_drivers drivers(relay.transport());
+    auto h = helm_host();
+    relay.connected = false;  // a card host whose host is off
+    auto* d = drivers.lookup(h);
+    // What the agent does for a fresh step: next boot, read, then cycle or on.
+    BOOST_TEST(!d->set_next_boot(m::boot_source::network_once).has_value());
+    const auto st = d->read_state();
+    BOOST_REQUIRE(st.has_value());
+    BOOST_TEST((st.value() == m::power_state::off));
+    BOOST_TEST(!d->power_on().has_value());
+    BOOST_TEST(relay.orders.at("metal:host:5:step:3:on").op == "Power");
+}

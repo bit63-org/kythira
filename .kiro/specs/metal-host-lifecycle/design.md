@@ -786,6 +786,25 @@ pinned one. A renewed or replaced BMC certificate is pinned again with
 `UpdateHost`. Requests carry HTTP Basic; the whole exchange runs under a
 20-second deadline.
 
+As built (task 16c, `helm_driver.hpp`): the boot node does not reach the
+fleet layer itself, and nothing in metal signs. The `helm` driver posts
+to the EC2 module's helm relay (`KYTHIRA_METAL_HELM_RELAY`, EC2
+`ec2_helm_relay.hpp`), whose server group records a `host_power` order
+in the server's outbox; its leader signs it and the fleet sends it in
+order with the server's other commands. Each order's origin is
+`metal:host:<id>:step:<seq>:<action>`, so a call repeated after a lost
+answer records nothing new, and an order helm answered with anything but
+`ok` (a BlueField card's `use_redfish_driver`, `conflict` while VMs run)
+fails the step with that answer. Metal never forces an order: it powers
+a host down only once it is drained. `read_state` is helm's link (up
+means on), which a card host's helm outlives; the engine then cycles,
+and helm boots a host that is not running when told to cycle it. A
+`kvm` host's helm runs inside the host, so with its link down `on`
+fails and names the BMC driver. Released drives are sanitized the same
+way, with one `SERVICE_VM` sanitize per service VM holding one, finished
+on hull's `drive_sanitized` results (`helm_drive_sanitizer`, ticked by
+the leader's `sanitize_agent`).
+
 As built (task 10c): for a `manual` host the boot node acts on nothing.
 It marks the power step started with the operator's task ("power on host
 7, or power cycle it if it is on, and choose network boot; then run
