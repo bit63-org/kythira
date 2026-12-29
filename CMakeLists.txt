@@ -2895,11 +2895,12 @@ if(NOT KYTHIRA_BUILD_KHOLD)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX "/services/khold/")
 endif()
 # The same holds for the EC2 sources that use antikythera's link codecs
-# (KYTHIRA_EC2_FLEET, services/ec2/README.md "Toolchains"); the rest of the
-# module is analysed as usual.
+# (KYTHIRA_EC2_FLEET, services/ec2/README.md "Toolchains"), including the
+# ec2-controller-scale tests in services/ec2/scale/; the rest of the module
+# is analysed as usual.
 if(NOT KYTHIRA_EC2_FLEET)
     list(FILTER TIDY_SOURCES EXCLUDE REGEX
-        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|helm_relay|workflow|volume_master|network_frames|network_publisher|data_groups|module)_test\\.cpp$")
+        "/services/ec2/tests/ec2_(proto_vectors|fleet|link_listener|signer|helm_relay|workflow|volume_master|network_frames|network_publisher|data_groups|module|batch_signer|vpc_stream|stream_refs|credentials|usage_stream|scale_harness)_test\\.cpp$")
 endif()
 list(SORT TIDY_SOURCES)
 

@@ -12,3 +12,16 @@
 # (entered, refused, alarmed, left by recovery or an operator), planned
 # drains, a new leader's warming window, describe and metrics.
 kythira_ec2_test(ec2_silence_tracker_test "${_ec2_dir}tests/ec2_silence_tracker_test.cpp")
+
+# Everything below uses antikythera's link codecs.
+if(NOT KYTHIRA_EC2_FLEET)
+    message(STATUS "ec2-controller-scale fleet targets: skipped (needs KYTHIRA_EC2_FLEET)")
+    return()
+endif()
+
+# Task 4, Requirements 2.1-2.4 (the kythira side): antikythera's vectors
+# 100-101 through the module's signer, batches closed at 4,096 frames or
+# 20 ms, every trailer verified and every tampering refused, refused
+# signatures keeping their batch, the single form beside the batch form.
+kythira_ec2_test(ec2_batch_signer_test "${_ec2_dir}tests/ec2_batch_signer_test.cpp")
+target_link_libraries(ec2_batch_signer_test PRIVATE kythira_ec2_fleet)
